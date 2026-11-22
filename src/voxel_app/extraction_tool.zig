@@ -1,9 +1,9 @@
-//! The selection, resource checklist, and input edges of the extraction tool.
+//! The selection, quarry confirmation, and input edges of the extraction tool.
 const std = @import("std");
 const zone = @import("extraction_zone.zig");
 
 pub const Draft = struct {
-    pub const Stage = enum { inactive, anchor, footprint, depth, ready, resources };
+    pub const Stage = enum { inactive, anchor, footprint, depth, ready, confirmation };
     pub const Issue = enum {
         no_anchor,
         no_endpoint,
@@ -30,7 +30,6 @@ pub const Draft = struct {
     stage: Stage = .inactive,
     generation: u64 = 0,
     budgets: zone.Budgets = .{},
-    filter: zone.Filter = .{},
     issue: ?Issue = null,
     target: ?[3]u32 = null,
     anchor: ?[3]u32 = null,
@@ -96,12 +95,11 @@ pub const Draft = struct {
         }
     }
 
-    pub fn openResources(self: *Draft, world_size: [3]u32) bool {
+    pub fn openConfirmation(self: *Draft, world_size: [3]u32) bool {
         if (self.stage != .ready) return false;
         self.checkBudget(world_size);
         if (self.issue != null) return false;
-        self.stage = .resources;
-        self.filter = .{};
+        self.stage = .confirmation;
         return true;
     }
 
@@ -123,7 +121,7 @@ pub const Draft = struct {
     }
 
     pub fn canSubmit(self: Draft) bool {
-        return self.stage == .resources and self.issue == null and self.filter.any();
+        return self.stage == .confirmation and self.issue == null;
     }
 };
 
@@ -164,7 +162,7 @@ test "extraction draft retains its previous bounds on a half-period tie" {
     try std.testing.expectEqual(.depth, draft.stage);
 }
 
-test "extraction draft checks cell and aligned chunk budgets and starts with seven choices" {
+test "extraction draft checks cell and aligned chunk budgets before opening confirmation" {
     const world_size = [3]u32{ 128, 96, 96 };
     var draft: Draft = .{ .budgets = .{ .max_cells = 2, .max_source_chunks = 2 } };
     draft.enter();
@@ -180,8 +178,6 @@ test "extraction draft checks cell and aligned chunk budgets and starts with sev
     try std.testing.expectEqual(null, draft.issue);
     draft.confirmClick(world_size);
     draft.confirmClick(world_size);
-    try std.testing.expect(draft.openResources(world_size));
-    try std.testing.expect(draft.filter.soil and draft.filter.sand and draft.filter.stone and draft.filter.metal_ore and draft.filter.limestone and draft.filter.coal and draft.filter.clay);
-    draft.filter = .{ .soil = false, .sand = false, .stone = false, .metal_ore = false, .limestone = false, .coal = false, .clay = false };
-    try std.testing.expect(!draft.canSubmit());
+    try std.testing.expect(draft.openConfirmation(world_size));
+    try std.testing.expect(draft.canSubmit());
 }

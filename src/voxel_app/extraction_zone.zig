@@ -1,4 +1,4 @@
-//! Canonical inclusive selection geometry and extraction filters shared by preview and authority.
+//! Canonical inclusive quarry selection geometry shared by preview and authority.
 const std = @import("std");
 const engine = @import("engine");
 const capture = @import("blueprint_capture.zig");
@@ -7,38 +7,6 @@ const chunk_size = engine.chunk_utils.CHUNK_SIZE;
 pub const Cell = [3]u32;
 pub const Budgets = capture.Budgets;
 pub const BoundsError = error{ InvalidBounds, CellBudget, ChunkBudget, Overflow };
-
-pub const Filter = packed struct(u8) {
-    soil: bool = true,
-    sand: bool = true,
-    stone: bool = true,
-    metal_ore: bool = true,
-    limestone: bool = true,
-    coal: bool = true,
-    clay: bool = true,
-    reserved: u1 = 0,
-
-    pub fn any(self: Filter) bool {
-        return self.soil or self.sand or self.stone or self.metal_ore or self.limestone or self.coal or self.clay;
-    }
-
-    pub fn valid(self: Filter) bool {
-        return self.reserved == 0 and self.any();
-    }
-
-    pub fn matches(self: Filter, material: engine.voxel_chunk.BlockType) bool {
-        return switch (material) {
-            .dirt, .grass => self.soil,
-            .sand => self.sand,
-            .stone => self.stone,
-            .metal_ore => self.metal_ore,
-            .limestone => self.limestone,
-            .coal => self.coal,
-            .clay => self.clay,
-            else => false,
-        };
-    }
-};
 
 pub const Bounds = struct {
     /// X starts in canonical storage coordinates and advances through the seam.

@@ -46,7 +46,7 @@ saved blueprint libraries, and unfinished construction sites together. Generator
 identity/version guards likewise reject unsupported algorithms. All accepted saves use the
 current game logic.
 
-Version 9 adds extraction zone bounds, resource filters, occupied cells, road slopes, and
+Version 9 adds extraction zone bounds, occupied cells, road slopes, and
 soil deadlines to the shared save transaction. When a zone changes, the WAL records the
 complete zone image alongside the changed terrain chunks and current player inventory.
 Zone bounds keep empty cells protected after reload. Saving only changed zone chunks is a

@@ -1,6 +1,6 @@
 # Persistence v1 validation
 
-Current saves use format 9 and include extraction zone bounds, filters, and owned cells.
+Current saves use format 9 and include extraction zone bounds and owned cells.
 Format 8 introduced warehouse stock and accepted deliveries. See
 [warehouse validation](validation/warehouses.md) for those snapshot and restore checks. See [construction authority validation](validation/construction-authority.md)
 for that implementation and [the ownership spec](../specs/features/construction-state-ownership.md#implementation-evidence)

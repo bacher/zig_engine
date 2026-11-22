@@ -199,7 +199,7 @@ const Game = struct {
 
     fn updateBlueprintInputBlock(game: *Game) void {
         game.clearToolInputs();
-        game.engine.setGameplayInputBlocked(game.overlay != .none or game.blueprint_tool.controlsBlocked() or game.warehouse_tool.dialog != null or game.extraction_draft.stage == .resources);
+        game.engine.setGameplayInputBlocked(game.overlay != .none or game.blueprint_tool.controlsBlocked() or game.warehouse_tool.dialog != null or game.extraction_draft.stage == .confirmation);
     }
 
     fn enterExtractionDraft(game: *Game) void {
@@ -283,7 +283,7 @@ const Game = struct {
         draft.checkBudget(game.layout().size_in_blocks);
         if (!draft.canSubmit() or game.extraction_pending != null) return;
         const client = game.world_client orelse return;
-        const submitted = client.tryRegisterExtractionZone(.{ .bounds = draft.bounds.?, .filter = draft.filter }) catch {
+        const submitted = client.tryRegisterExtractionZone(.{ .bounds = draft.bounds.? }) catch {
             game.showExtractionStatus("Could not submit the extraction zone. Try again.");
             return;
         };
@@ -299,7 +299,6 @@ const Game = struct {
         game.showExtractionStatus(switch (result.status) {
             .success => "Extraction zone created.",
             .invalid_bounds => "The authority rejected the extraction box bounds.",
-            .empty_filter => "Choose at least one resource for extraction.",
             .cell_budget => "The authority rejected the box because it exceeds the cell limit.",
             .chunk_budget => "The authority rejected the box because it exceeds the source chunk limit.",
             .overlap => "The box overlaps an extraction zone, construction site, or warehouse.",
@@ -1006,48 +1005,33 @@ const Game = struct {
         zgui.setNextWindowPos(.{ .x = screen[0] - 16, .y = 16, .pivot_x = 1 });
         _ = zgui.begin("Extraction zone status", .{ .flags = .{ .always_auto_resize = true, .no_title_bar = true, .no_collapse = true, .no_saved_settings = true, .no_focus_on_appearing = true, .no_mouse_inputs = true, .no_nav_inputs = true, .no_nav_focus = true } });
         if (draft.active()) {
-            zgui.textUnformatted("Extraction zone");
+            zgui.textUnformatted("Quarry");
             zgui.textUnformatted(switch (draft.stage) {
                 .anchor => "Mouse1 selects the first corner",
                 .footprint => "Aim at the opposite corner and click Mouse1",
                 .depth => "Mouse up/down adjusts depth. Mouse1 fixes it.",
-                .ready => "Enter chooses resources",
-                .resources => "Choose resources for automated extraction",
+                .ready => "Enter reviews the quarry",
+                .confirmation => "Confirm the quarry bounds",
                 .inactive => unreachable,
             });
             if (draft.bounds) |bounds| zgui.text("{d} × {d} × {d}", .{ bounds.size[0], bounds.size[1], bounds.size[2] });
             if (draft.issue) |issue| zgui.textUnformatted(issue.message());
-            zgui.textUnformatted(if (draft.stage == .resources) "Esc returns to the box" else "Esc or G cancels the draft");
+            zgui.textUnformatted(if (draft.stage == .confirmation) "Esc returns to the box" else "Esc or G cancels the draft");
         }
         if (pending) zgui.textUnformatted("Creating extraction zone…");
         if (status) |message| zgui.textUnformatted(message);
         zgui.end();
 
-        if (draft.stage != .resources) return;
+        if (draft.stage != .confirmation) return;
         zgui.setNextWindowPos(.{ .x = screen[0] / 2, .y = screen[1] / 2, .pivot_x = 0.5, .pivot_y = 0.5 });
-        _ = zgui.begin("Extraction resources", .{ .flags = .{ .always_auto_resize = true, .no_collapse = true, .no_saved_settings = true } });
+        _ = zgui.begin("Confirm quarry", .{ .flags = .{ .always_auto_resize = true, .no_collapse = true, .no_saved_settings = true } });
         defer zgui.end();
-        zgui.textUnformatted("Choose which resources can be extracted automatically.");
-        zgui.beginDisabled(.{ .disabled = pending });
-        inline for (.{
-            .{ "soil", "Soil (including grass-covered soil)" },
-            .{ "sand", "Sand" },
-            .{ "stone", "Natural stone" },
-            .{ "metal_ore", "Metal ore (yield unavailable)" },
-            .{ "limestone", "Limestone (yield unavailable)" },
-            .{ "coal", "Coal (yield unavailable)" },
-            .{ "clay", "Clay (yield unavailable)" },
-        }) |category| {
-            var checked = @field(draft.filter, category[0]);
-            if (zgui.checkbox(category[1], .{ .v = &checked })) @field(draft.filter, category[0]) = checked;
-        }
-        zgui.endDisabled();
-        zgui.separator();
+        zgui.textUnformatted("This quarry includes all mineable materials.");
         zgui.textUnformatted("Placement stays blocked throughout the box");
         zgui.textUnformatted("even after resources are exhausted.");
         zgui.textUnformatted("This version has no action to remove an extraction zone.");
         zgui.beginDisabled(.{ .disabled = pending or !draft.canSubmit() });
-        if (zgui.button("Create extraction zone", .{})) game.submitExtractionZone();
+        if (zgui.button("Create quarry", .{})) game.submitExtractionZone();
         zgui.endDisabled();
         zgui.sameLine(.{});
         if (zgui.button("Back to box", .{})) game.backToExtractionBox();
@@ -3327,10 +3311,10 @@ fn handleUIKeyPress(game: *Game, key_params: KeyParams) bool {
     if (game.exit_requested) return true;
     if (game.extraction_draft.active()) {
         switch (key_params.key) {
-            .escape => if (game.extraction_draft.stage == .resources) game.backToExtractionBox() else game.leaveExtractionDraft(),
+            .escape => if (game.extraction_draft.stage == .confirmation) game.backToExtractionBox() else game.leaveExtractionDraft(),
             .g => if (!key_params.mods.control) game.leaveExtractionDraft(),
             .e => game.extraction_key_needs_release = true,
-            .enter, .kp_enter => if (game.extraction_draft.openResources(game.layout().size_in_blocks)) game.updateBlueprintInputBlock(),
+            .enter, .kp_enter => if (game.extraction_draft.openConfirmation(game.layout().size_in_blocks)) game.updateBlueprintInputBlock(),
             else => {},
         }
         return true;
@@ -5925,7 +5909,7 @@ test "near extraction composes terrain, preserves optimistic inventory, and reco
     const other_local: [3]u5 = .{ 31, 11, 5 };
     const face = @import("extraction_zone_state.zig").worldCell(@bitCast(coords), transformations.index(face_local));
     const other = @import("extraction_zone_state.zig").worldCell(@bitCast(coords), transformations.index(other_local));
-    const claim: extraction_stream.Record = .{ .id = 1, .bounds = .{ .min = face, .size = .{ 1, 2, 1 } }, .filter = .{} };
+    const claim: extraction_stream.Record = .{ .id = 1, .bounds = .{ .min = face, .size = .{ 1, 2, 1 } } };
     const owned = [_]extraction_stream.Cell{
         .{ .index = transformations.index(face_local), .value = .{ .material = .stone } },
         .{ .index = transformations.index(other_local), .value = .{ .material = .dirt, .constructed = true, .grass_due = 123 } },
@@ -6081,7 +6065,7 @@ test "near extraction service handoff and delta reach the normal Game subscripti
     }
     try std.testing.expectEqual(.stone, game.world.?.physicalBlock(block) orelse return error.MissingInitialTerrain);
 
-    _ = try editor.tryRegisterExtractionZone(.{ .bounds = .{ .min = block, .size = .{ 1, 1, 1 } }, .filter = .{} });
+    _ = try editor.tryRegisterExtractionZone(.{ .bounds = .{ .min = block, .size = .{ 1, 1, 1 } } });
     for (0..5000) |_| {
         _ = game.receiveChunks();
         if (game.world.?.extraction_sources.contains(id)) break;
@@ -7916,7 +7900,7 @@ test "extraction draft cancels ordinary holds and consumes E and Mouse1 until re
     try std.testing.expectEqual(.mouse, game.block_interaction.requested.?);
 }
 
-test "extraction draft stays unavailable to the spectator and checklist draws within the display" {
+test "extraction draft stays unavailable to the spectator and confirmation draws within the display" {
     zgui.init(std.testing.allocator);
     defer zgui.deinit();
     zgui.io.setIniFilename(null);
@@ -7938,15 +7922,12 @@ test "extraction draft stays unavailable to the spectator and checklist draws wi
     game.extraction_draft.bounds = .{ .min = StreamingTest.toolTarget(), .size = .{ 5, 5, 8 } };
     try std.testing.expect(handleUIKeyPress(game, .{ .key = .enter, .mods = .{} }));
     try std.testing.expect(game.extraction_draft.canSubmit());
-    game.extraction_draft.filter = @bitCast(@as(u8, 0));
-    game.submitExtractionZone();
-    try std.testing.expect(!game.extraction_draft.canSubmit());
     try std.testing.expectEqual(null, game.extraction_pending);
     for (0..2) |frame| {
         zgui.newFrame();
         game.drawExtractionUI();
         if (frame > 0) {
-            _ = zgui.begin("Extraction resources", .{});
+            _ = zgui.begin("Confirm quarry", .{});
             const position = zgui.getWindowPos();
             const size = zgui.getWindowSize();
             const screen = zgui.io.getDisplaySize();
@@ -7981,15 +7962,13 @@ test "extraction draft submits only a confirmed selection and handles authority 
         game.extraction_draft.stage = .ready;
         game.extraction_draft.bounds = bounds;
         try std.testing.expect(handleUIKeyPress(game, enter));
-        try std.testing.expectEqual(.resources, game.extraction_draft.stage);
+        try std.testing.expectEqual(.confirmation, game.extraction_draft.stage);
         game.extraction_draft.budgets.max_cells = 199;
         game.submitExtractionZone();
         try std.testing.expectEqual(null, game.extraction_pending);
         try std.testing.expectEqual(.cell_budget, game.extraction_draft.issue.?);
         game.extraction_draft.budgets.max_cells = 200;
         if (!confirm) {
-            game.extraction_draft.filter = @bitCast(@as(u8, 0));
-            game.submitExtractionZone();
             try std.testing.expectEqual(null, game.extraction_pending);
             try std.testing.expect(handleUIKeyPress(game, escape));
             try std.testing.expect(handleUIKeyPress(game, escape));

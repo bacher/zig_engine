@@ -3635,7 +3635,7 @@ test "failed blueprint preflight never notifies or fulfills preceding changes" {
     try std.testing.expect(client.blueprints.targetAt(.{ 31, 10, 10 }) != null);
 }
 
-test "zone claim discovery invalidates cached placements and permits manual mining of unchecked stone" {
+test "zone claim discovery invalidates cached placements and permits manual mining of quarry stone" {
     const a = std.testing.allocator;
     var world = try World.init(a, &test_layout);
     defer world.deinit();
@@ -3648,7 +3648,6 @@ test "zone claim discovery invalidates cached placements and permits manual mini
     const record: @import("extraction_zone_state.zig").Record = .{
         .id = 1,
         .bounds = .{ .min = stone, .size = .{ 2, 1, 1 } },
-        .filter = .{ .stone = false },
     };
     try world.installExtractionClaims(id, &.{record});
     try std.testing.expect(!before.isCurrent(&world));

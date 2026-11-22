@@ -2585,7 +2585,6 @@ pub const WorldDataService = struct {
 
     fn extractionZoneRegistrationAllowed(self: *const WorldDataService, registration: extraction_zone_commands.Registration) !void {
         const state = &self.worker_state;
-        if (!registration.filter.valid()) return error.InvalidFilter;
         if (!try state.zones.canRegister(registration.bounds, self.limits.extraction_zone_budgets)) return error.ConflictingClaim;
         if (self.store) |store| try registration.bounds.validate(self.layout.size_in_blocks, store.limits.zones.zone_budgets);
         const width = self.layout.size_in_blocks[0];
@@ -2637,7 +2636,6 @@ pub const WorldDataService = struct {
                 return;
             }
             reply.status = switch (err) {
-                error.InvalidFilter => .empty_filter,
                 error.InvalidBounds => .invalid_bounds,
                 error.CellBudget, error.Overflow => .cell_budget,
                 error.ChunkBudget => .chunk_budget,
@@ -2724,7 +2722,7 @@ pub const WorldDataService = struct {
         try self.dirty_surfaces.ensureUnusedCapacity(self.allocator, @intCast(touched.items.len));
         const revision = try std.math.add(u64, state.next_surface_revision, 1);
         const live = state.liveAllocator(self.allocator);
-        const record = try state.zones.register(live, bounds, registration.filter, self.limits.extraction_zone_budgets, cells.items);
+        const record = try state.zones.register(live, bounds, self.limits.extraction_zone_budgets, cells.items);
 
         // The zone state registration and the terrain part commit on one worker
         // turn. No allocation, save capture or publication can split the handoff.
@@ -9701,7 +9699,6 @@ test "extraction authority checks aligned source and cell budgets before retaini
     const width = test_layout.size_in_blocks[0];
     const registration: extraction_zone_commands.Registration = .{
         .bounds = .{ .min = .{ width - 1, 31, 63 }, .size = .{ 2, 2, 2 } },
-        .filter = .{},
     };
     service.limits.extraction_zone_budgets = .{ .max_cells = 7, .max_source_chunks = 8 };
     try std.testing.expectError(error.CellBudget, service.tryRegisterExtractionZone(registration));
@@ -9743,7 +9740,6 @@ test "extraction handoff transfers every mutable material while preserving the c
     defer before.deinit(a);
     const record = try service.tryRegisterExtractionZone(.{
         .bounds = .{ .min = .{ 10, 10, 0 }, .size = .{ 6, 1, z + 1 } },
-        .filter = .{ .sand = false, .stone = false, .limestone = false, .coal = false, .clay = false },
     });
     const raw = state.modified_chunks.getPtr(id).?;
     for (materials, 10..) |material, x| {
@@ -9752,7 +9748,7 @@ test "extraction handoff transfers every mutable material while preserving the c
         const owned = state.zones.cellAt(.{ @intCast(x), 10, z }).?;
         try std.testing.expectEqual(material, owned.material);
         try std.testing.expectEqual(material == .planks, owned.constructed);
-        try std.testing.expectEqual(material == .grass or material == .metal_ore, record.filter.matches(material));
+        try std.testing.expectEqual(record.id, state.zones.recordAt(.{ @intCast(x), 10, z }).?.id);
     }
     try std.testing.expectEqual(.forbidden, rules.BlockType.metal_ore.miningPolicy());
     try std.testing.expectEqual(rules.BlockType.deeprock, raw.content.getBlock(.{ 10, 10, 0 }));
@@ -9784,7 +9780,7 @@ test "extraction handoff finishes construction soil initialization at the queued
     try state.modified_chunks.put(a, id, chunk);
     try service.construction_grass.append(a, .{ .instance = .{ .id = 31, .definition_id = 8, .owner = 1, .origin = cell, .rotation = 0 }, .chunk_id = id, .completion_tick = 120 });
     state.tick = 400;
-    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = cell, .size = .{ 1, 1, 1 } }, .filter = .{} });
+    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = cell, .size = .{ 1, 1, 1 } } });
 
     const deadline = 120 + transformations.transformation_delay;
     try std.testing.expectEqual(@as(?u64, deadline), state.zones.cellAt(cell).?.grass_due);
@@ -9820,17 +9816,17 @@ test "extraction claims conflict in both registration orders with blueprint cavi
     const first_warehouse = try warehouse_layout.Geometry.fromMinimum(size, .{ 20, 20, 180 }, .{ 2, 2 });
     _ = try state.warehouses.register(a, first_warehouse, .dirt);
 
-    try std.testing.expectError(error.ConflictingClaim, service.tryRegisterExtractionZone(.{ .bounds = .{ .min = .{ 101, 10, 180 }, .size = .{ 1, 1, 1 } }, .filter = .{} }));
-    try std.testing.expectError(error.ConflictingClaim, service.tryRegisterExtractionZone(.{ .bounds = .{ .min = .{ 19, 20, 181 }, .size = .{ 1, 1, 1 } }, .filter = .{} }));
+    try std.testing.expectError(error.ConflictingClaim, service.tryRegisterExtractionZone(.{ .bounds = .{ .min = .{ 101, 10, 180 }, .size = .{ 1, 1, 1 } } }));
+    try std.testing.expectError(error.ConflictingClaim, service.tryRegisterExtractionZone(.{ .bounds = .{ .min = .{ 19, 20, 181 }, .size = .{ 1, 1, 1 } } }));
     try std.testing.expectEqual(@as(u32, 0), state.modified_chunks.count());
 
-    const adjacent = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = .{ 103, 10, 180 }, .size = .{ 1, 1, 1 } }, .filter = .{} });
+    const adjacent = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = .{ 103, 10, 180 }, .size = .{ 1, 1, 1 } } });
     try std.testing.expectEqual(@as(u64, 1), adjacent.id);
-    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = .{ 121, 10, 180 }, .size = .{ 1, 1, 1 } }, .filter = .{} });
+    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = .{ 121, 10, 180 }, .size = .{ 1, 1, 1 } } });
     try std.testing.expectError(error.Overlap, service.tryBeginBlueprintApplication(.{ .client = &fixture.client, .request_id = 1, .owner = 1, .definition_id = 1, .origin = .{ 120, 10, 180 }, .rotation = 0 }));
 
     const later_warehouse = try warehouse_layout.Geometry.fromMinimum(size, .{ 40, 20, 180 }, .{ 2, 2 });
-    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = .{ 39, 20, 181 }, .size = .{ 1, 1, 1 } }, .filter = .{} });
+    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = .{ 39, 20, 181 }, .size = .{ 1, 1, 1 } } });
     const request: WarehouseRequest = .{ .client = &fixture.client, .request_id = 2, .payload = .{
         .actor = .{ .viewpoint = .{ 0, 0, 0 } },
         .action = .{ .register = .{ .aim_cell = later_warehouse.origin, .material = .dirt } },
@@ -9863,7 +9859,7 @@ test "extraction keeps real and planned supports and rejects an old simulation e
     try std.testing.expectEqual(OperationStatus.success, chunk.apply(a, .{ 10, 10, 7 }, .{ .put = .pallet }));
     try state.modified_chunks.put(a, id, chunk);
     try installFulfillmentTestSite(state, a, .{ 12, 10, 71 }, .{ 1, 1, 1 }, &.{.pallet});
-    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = stone, .size = .{ 5, 1, 1 } }, .filter = .{ .stone = false } });
+    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = stone, .size = .{ 5, 1, 1 } } });
     const observed_sequence = state.modified_chunks.get(id).?.cell_changes.sequence;
     for ([_][3]u32{ stone, planned }, 1..) |cell, request_id| {
         service.processAdmitted(.{ .operation = .{ .client = &fixture.client, .request_id = request_id, .operation = .{ .block = cell, .action = .remove, .player = .{ .id = 1, .expected_sequence = observed_sequence } } } });
@@ -9890,7 +9886,7 @@ test "extraction keeps real and planned supports and rejects an old simulation e
     try std.testing.expect(state.zones.recordAt(independent) != null);
 }
 
-test "extraction manual stone and planks yield inventory with only soil selected" {
+test "extraction manual stone and planks yield inventory in the same quarry" {
     const fixture = try PersistenceFixture.init(.{});
     defer fixture.deinit();
     const client = try fixture.service.createClient();
@@ -9898,9 +9894,9 @@ test "extraction manual stone and planks yield inventory with only soil selected
     const stone: [3]u32 = .{ 11, 10, 47 };
     const plank: [3]u32 = .{ 16, 10, 48 };
     const outside: [3]u32 = .{ 5, 10, 48 };
-    const filter: extraction_zone.Filter = .{ .sand = false, .stone = false, .metal_ore = false, .limestone = false, .coal = false, .clay = false };
+
     try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = plank, .action = .{ .put = .planks } }));
-    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = stone, .size = .{ 6, 1, 2 } }, .filter = filter });
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = stone, .size = .{ 6, 1, 2 } } });
     const observed_player: @FieldType(BlockOperation, "player") = .{ .id = 1, .expected_sequence = 1 };
     const crushed = try PersistenceFixture.operationResult(client, .{ .block = stone, .action = .remove, .player = observed_player });
     try std.testing.expectEqual(OperationStatus.success, crushed.status);
@@ -9919,7 +9915,7 @@ test "extraction manual stone and planks yield inventory with only soil selected
     defer deinitResponses(&replies);
     try waitForResponses(client, &replies, 1);
     const snapshot = replies.items[0];
-    try std.testing.expectEqualDeep(filter, snapshot.extraction_zone.?.snapshot.claims[0].filter);
+    try std.testing.expectEqualDeep(stone, snapshot.extraction_zone.?.snapshot.claims[0].bounds.min);
     const blocks = snapshot.data.blocks.chunk.content;
     try std.testing.expectEqual(rules.BlockType.none, blocks.getBlock(world_module.splitBlockCoords(stone)[1]));
     try std.testing.expectEqual(rules.BlockType.none, blocks.getBlock(world_module.splitBlockCoords(plank)[1]));
@@ -9948,7 +9944,7 @@ test "extraction near publication shares one exact-base delta with miner and obs
     try waitForResponses(neighbor, &neighbor_views, 1);
     try std.testing.expectEqual(rules.BlockType.stone, miner_views.items[0].data.blocks.chunk.content.getBlock(.{ 31, 10, 15 }));
 
-    try PersistenceFixture.registerZone(miner, .{ .bounds = .{ .min = origin, .size = .{ 1, 10, 1 } }, .filter = .{} });
+    try PersistenceFixture.registerZone(miner, .{ .bounds = .{ .min = origin, .size = .{ 1, 10, 1 } } });
     try waitForResponses(miner, &miner_views, 2);
     try waitForResponses(observer, &observer_views, 2);
     for ([_]ChunkResponse{ miner_views.items[1], observer_views.items[1] }, [_]u64{ miner_token, observer_token }) |response, token| {
@@ -10012,7 +10008,7 @@ test "extraction near publication clears the pallet source when a zone pallet is
     const observer = try fixture.service.createClient();
     const block: [3]u32 = .{ 10, 10, 48 };
     try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(authority, .{ .block = block, .action = .{ .put = .pallet } }));
-    try PersistenceFixture.registerZone(authority, .{ .bounds = .{ .min = block, .size = .{ 1, 1, 1 } }, .filter = .{} });
+    try PersistenceFixture.registerZone(authority, .{ .bounds = .{ .min = block, .size = .{ 1, 1, 1 } } });
     const token = observer.requestChunks(.{ 0, 0 }, 1, 2);
     var replies: std.ArrayList(ChunkResponse) = .empty;
     defer deinitResponses(&replies);
@@ -14429,7 +14425,6 @@ const BlueprintSoilApplyTest = struct {
             service.worker_state.modified_chunks.getPtr(lower_id).?.metadata.timed.cancel(transformations.index(.{ 10, 10, 31 }));
             _ = try service.tryRegisterExtractionZone(.{
                 .bounds = .{ .min = .{ 42, 42, 127 }, .size = .{ 5, 1, 1 } },
-                .filter = .{},
             });
         }
         try self.base.client.subscriptions.put(a, lower_id, .{ .id = 1, .mode = .blocks });
@@ -15289,7 +15284,7 @@ test "extraction zone soil deadlines survive construction handoff, exposure, and
     const exposed: u64 = 680;
     const original_due = completed + transformations.transformation_delay;
     const exposed_due = exposed + transformations.transformation_delay;
-    const filter: extraction_zone.Filter = @bitCast(@as(u8, 1));
+
     {
         var fixture: BlueprintSaveFixture = undefined;
         try fixture.init();
@@ -15307,7 +15302,7 @@ test "extraction zone soil deadlines survive construction handoff, exposure, and
         try std.testing.expectEqual(@as(usize, 2), service.construction_grass.items.len);
 
         state.tick = registered;
-        _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = left, .size = .{ 2, 1, 1 } }, .filter = filter });
+        _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = left, .size = .{ 2, 1, 1 } } });
         try std.testing.expectEqual(@as(usize, 0), service.construction_grass.items.len);
         try std.testing.expectEqual(@as(?u64, original_due), state.zones.cellAt(left).?.grass_due);
         const placed = try state.tryApplyOperation(a, .{ .block = cover, .action = .{ .put = .water } });
@@ -15334,7 +15329,7 @@ test "extraction zone soil deadlines survive construction handoff, exposure, and
     const service = &restored.service;
     const state = &service.worker_state;
     try service.restoreExtractionZones(&durable.store);
-    try std.testing.expectEqualDeep(filter, state.zones.recordAt(right).?.filter);
+    try std.testing.expectEqualDeep(left, state.zones.recordAt(right).?.bounds.min);
     try std.testing.expect(state.zones.cellAt(left).?.constructed and state.zones.cellAt(right).?.constructed);
     try std.testing.expectEqual(@as(?u64, original_due), state.zones.cellAt(left).?.grass_due);
     try std.testing.expectEqual(@as(?u64, exposed_due), state.zones.cellAt(right).?.grass_due);
@@ -17188,7 +17183,7 @@ test "extraction zone service and client compose the same mixed chunk" {
     terrain.flags.is_unreachable = true;
     terrain.chunk_revision = 9;
     const road = @import("road_data.zig").Slope{ .downhill = .positive_x, .length = 4, .section = 1, .high_endpoint = .{ 28, 10, 70 } };
-    _ = try state.zones.register(a, .{ .min = .{ 30, 10, 70 }, .size = .{ 2, 2, 1 } }, .{}, .{}, &.{
+    _ = try state.zones.register(a, .{ .min = .{ 30, 10, 70 }, .size = .{ 2, 2, 1 } }, .{}, &.{
         .{ .cell = .{ 31, 10, 70 }, .value = .{ .material = .stone } },
         .{ .cell = .{ 30, 10, 70 }, .value = .{ .material = .custom, .constructed = true, .slope = road } },
         .{ .cell = .{ 31, 11, 70 }, .value = .{ .material = .dirt, .grass_due = 42 } },
@@ -17300,7 +17295,6 @@ test "extraction zone public mining retry saves protected air and exactly one in
     const stone: [3]u32 = .{ f.layout.size_in_blocks[0] - 1, 10, 20 };
     const request: extraction_zone_commands.Registration = .{
         .bounds = .{ .min = stone, .size = .{ 2, 1, 1 } },
-        .filter = .{ .stone = false },
     };
     try PersistenceFixture.registerZone(client, request);
     const mine: BlockOperation = .{ .block = stone, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } };
@@ -17335,7 +17329,6 @@ test "extraction zone public mining retry saves protected air and exactly one in
         const snapshot = response.extraction_zone.?.snapshot;
         try std.testing.expectEqual(response.data.blocks.chunk.chunk_revision, snapshot.terrain_revision);
         try std.testing.expectEqual(@as(usize, 1), snapshot.claims.len);
-        try std.testing.expectEqualDeep(request.filter, snapshot.claims[0].filter);
         try std.testing.expectEqualDeep(request.bounds, snapshot.claims[0].bounds);
         if (response.coords[0] == 0) {
             try std.testing.expectEqual(@as(usize, 1), snapshot.cells.len);
@@ -17377,7 +17370,7 @@ test "extraction zone road across a claim retains its slope after restart and re
         .action = .{ .put = .country_road_adaptive },
     }));
     try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = low, .action = .{ .put = .country_road_solid } }));
-    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = .{ 33, 65, z }, .size = .{ 1, 1, 1 } }, .filter = .{} });
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = .{ 33, 65, z }, .size = .{ 1, 1, 1 } } });
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
     try f.reopen();
     const reader = try f.service.createClient();
@@ -17416,7 +17409,7 @@ test "extraction zone soil gained and inherited deadlines survive restart and fo
     }));
     const cover = [3]u32{ 10, 10, 49 };
     try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = cover, .action = .{ .put = .snow } }));
-    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = .{ 10, 10, 48 }, .size = .{ 3, 1, 1 } }, .filter = .{} });
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = .{ 10, 10, 48 }, .size = .{ 3, 1, 1 } } });
     try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = cover, .action = .remove }));
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
     try f.reopen();
@@ -17471,7 +17464,7 @@ test "extraction zone shafts preserve the surrounding walls and pallet support t
         const bottom = top - depth + 1;
         const rim = [3]u32{ 9, 12, top };
         try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(editor, .{ .block = .{ 9, 12, top + 1 }, .action = .{ .put = .pallet } }));
-        try PersistenceFixture.registerZone(editor, .{ .bounds = .{ .min = .{ 10, 10, bottom }, .size = .{ 5, 5, depth } }, .filter = .{} });
+        try PersistenceFixture.registerZone(editor, .{ .bounds = .{ .min = .{ 10, 10, bottom }, .size = .{ 5, 5, depth } } });
         for (0..depth) |layer| for (10..15) |y| for (10..15) |x| {
             const result = try PersistenceFixture.operationResult(editor, .{ .block = .{ @intCast(x), @intCast(y), top - @as(u32, @intCast(layer)) }, .action = .remove });
             try std.testing.expectEqual(OperationStatus.success, result.status);
@@ -17515,7 +17508,6 @@ test "extraction far surfaces coalesce ten removals and expose either owner acro
     const chunks = [_]ChunkCoords{ .{ 0, 0, level }, .{ 1, 0, level } };
     _ = try service.tryRegisterExtractionZone(.{
         .bounds = .{ .min = .{ 31, 4, top - 9 }, .size = .{ 1, 20, 10 } },
-        .filter = .{},
     });
     // The observer holds only surfaces on both sides of the seam. Warm up its
     // initial snapshots before measuring the incremental mining workload.
@@ -17590,7 +17582,6 @@ test "extraction zone baselines make progress after a lagging reader releases th
     }
     const zone = try service.tryRegisterExtractionZone(.{
         .bounds = .{ .min = .{ 0, 10, 20 }, .size = .{ 3 * CHUNK_SIZE, 1, 1 } },
-        .filter = .{},
     });
     for (0..3) |x| {
         const id = test_layout.encodeChunkId(x, 0, 0);
@@ -17740,7 +17731,7 @@ pub const ExtractionZoneSaveBenchmark = if (@import("builtin").is_test) struct {
                 .min = .{ @intCast(i % 32 * @max(CHUNK_SIZE, workload.size[0])), @intCast(i / 32 * @max(CHUNK_SIZE, workload.size[1])), CHUNK_SIZE },
                 .size = workload.size,
             };
-            _ = try service.tryRegisterExtractionZone(.{ .bounds = bounds, .filter = .{} });
+            _ = try service.tryRegisterExtractionZone(.{ .bounds = bounds });
             if (workload.occupancy == .occupied) continue;
             // Prepare the already-mined fixture outside the timed window.
             // The measured single removal below follows the normal edit path.

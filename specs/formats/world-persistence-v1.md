@@ -536,9 +536,9 @@ empty. A nonempty image starts with `ZGEXTR01` (8 bytes), zone revision (u64), z
 (u32), and occupied-chunk count (u32).
 
 Each zone record stores its minimum canonical X/Y/Z ([3]u32), inclusive extents ([3]u32),
-and filter (u8). Records appear in creation order with one-based IDs given by their
-position. Filter bits 0 through 6 represent soil, sand, natural stone, metal ore, limestone,
-coal, and clay. Bit 7 is reserved and must be zero. A filter must select at least one category.
+and a legacy resource mask (u8). Writers emit 0x7f. Readers accept historical masks from
+1 through 127 and load every record as a quarry covering all mineable materials. Zero and
+values with bit 7 set remain invalid. Records appear in creation order with one-based IDs.
 
 Only chunks with occupied zone cells follow. Chunks are sorted by Z, Y, then X. Each chunk
 starts with canonical X/Y/Z chunk coordinates ([3]u32) and occupied cell count (u16). Each

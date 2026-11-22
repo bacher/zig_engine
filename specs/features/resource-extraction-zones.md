@@ -8,7 +8,7 @@ status: implemented
 
 ## Intent
 
-A player marks a volume of ground and chooses which resources the simulation may extract there.
+A player marks a volume of ground as a quarry for all mineable materials.
 Confirmation creates a persistent simulation object. The ground stays in place until
 individual extractions succeed.
 
@@ -41,31 +41,27 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
   whole blocks while XY and top Z stay fixed. The HUD shows width × length × depth.
   The bottom is top Z − depth + 1. Clamp at the world boundary. Depth selection works
   without a ray hit, a visible bottom face, or a camera move. Click to fix the depth.
-- R4. Enter on the finished box opens the resource checklist for automated extraction. Every offered
-  category starts checked. Offer soil (including grass-covered soil), sand, natural stone, metal ore,
-  limestone, coal, and clay. Match the material in the ground before any yield conversion.
-  Air and immutable deeprock are never resource choices. Require at least one checked
-  category to confirm. Before confirmation, tell the player that placement stays blocked
-  throughout the box after exhaustion and that v1 has no action to remove the zone. Escape in the dialog returns to the box. Canceling the draft
-  before confirmation leaves the world untouched.
+- R4. Enter opens the quarry confirmation dialog. The quarry includes every mineable material.
+  Tell the player that placement stays blocked throughout the box after exhaustion and that v1
+  has no action to remove the zone. Escape returns to the box. Canceling leaves the world untouched.
 - R5. On confirmation the authority validates the current bounds and claims, then commits
-  the zone identity, bounds, filter, and transfer of all mutable occupied cells to simulation
-  together. This includes unchecked materials and previously placed blocks. Retain material,
+  the zone identity, bounds, and transfer of all mutable occupied cells to simulation
+  together. This includes materials with no mining yield and previously placed blocks. Retain material,
   generated/constructed provenance, support participation, and applicable soil timers.
   Canonical deeprock stays under the world floor's immutable authority. A failed registration
   leaves every cell and claim with its original owner.
 - R6. Reserve the entire box against placement for the zone's lifetime, including original
-  air, unchecked cells, and excavated cells. Enforce this on ordinary placement, blueprint
+  air, occupied cells, and excavated cells. Enforce this on ordinary placement, blueprint
   admission, and other writers at the authority. Reject a box that
   intersects another zone, an active construction box, or any registered warehouse claim.
   Reject a conflicting registration in the reverse order as well. Face adjacency is allowed.
 - R7. Collision, targeting, rendering, and support queries observe the same physical blocks
   before and after handoff. Direct all subsequent edits to the current owner. Save/load
-  restores the zone, its filter, remaining blocks and protected air coherently. An excavation
+  restores the zone, remaining blocks and protected air coherently. An excavation
   must not reveal a second terrain copy or regenerate a mined block on reload.
 - R8. For each requested extraction, check the current cell, configured mining
   outcome, ownership, and ordinary removal rules against the world with that one cell
-  removed. Apply the zone filter only to automated extraction. Protect affected real and planned constructions inside and outside the box.
+  removed. Protect affected real and planned constructions inside and outside the box.
   If a dependent would lose required support, leave the cell and inventory unchanged and
   return the ordinary diagnostic. Other cells remain eligible for independent checks.
   Designation itself requires no proof that every selected block can eventually be mined.
@@ -134,15 +130,24 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
   returned `would_remove_support`. The 20-level limit governs the supported height of
   crushed stone, rebar, and reinforced concrete. Natural stone has no shaft-depth limit
   above the immutable world floor.
-- Q2. **What does checking ore enable today?** It selects that resource for future automated extraction. Current mining yields dirt for grass and crushed stone for natural stone.
-  Metal ore, limestone, coal, and clay have no configured usable mining result. Preserve
-  those choices across reload and leave such cells intact until a usable output exists.
-  The checklist should identify these currently unavailable yields. [Mining capability](world-generation.md#mining-capability-and-immutable-world-floor)
+- Q2. **What can a quarry yield?** Mining uses the ordinary outcome for each block, including
+  dirt for grass and crushed stone for natural stone. Metal ore, limestone, coal, and clay
+  stay in place until they have a usable mining outcome. [Mining capability](world-generation.md#mining-capability-and-immutable-world-floor)
 - Q3. **Who can extract in v1?** Players can manually extract any ordinarily mineable block in the
-  zone, including unchecked resources and materials absent from the checklist. The usual
+  zone, including previously placed materials. The usual
   reach, timing, inventory, and structural checks apply. Designating ground grants no
   inventory items and starts no work. Zone retirement and handback are deferred, so even
   an exhausted zone keeps its placement restriction in this first version.
+
+## Planned quarry support rules
+
+When checking a new structure outside a designated quarry, treat its whole volume as
+excavated from the moment of registration. A planned warehouse pallet, for example, needs
+a valid foundation even if the stone inside the quarry is eventually removed. Physical
+occupancy still governs player movement and mining. The current implementation uses ordinary
+per-block support checks. The proposed layer-by-layer optimization, its depth limit, and
+the treatment of existing dependencies are described in the
+[simulation notes](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage).
 
 ## Acceptance Criteria
 
@@ -152,12 +157,11 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
 - AC2. GIVEN a 5×5 footprint WHEN the player moves the mouse to depth 8 with the bottom
   fully buried THEN the frame spans eight layers, the top stays fixed, and the HUD shows
   5×5×8. Reversing mouse movement can reduce it to one layer.
-- AC3. GIVEN a fixed box WHEN Enter opens the filter THEN all seven categories are checked.
-  Clearing all disables confirmation. Canceling before submission leaves no claim.
+- AC3. GIVEN a fixed box WHEN Enter opens confirmation THEN the player can create a quarry
+  covering all mineable materials or return to the box. Canceling leaves no claim.
 - AC4. GIVEN a box containing grass, sand, stone, ore, deeprock, and air WHEN confirmed
-  with only soil and ore checked THEN simulation owns every mutable occupied cell, the initial
-  physical view is identical, grass matches soil, sand and stone are excluded from automated extraction, and ore
-  retains its selected but currently unmineable status.
+  THEN simulation owns every mutable occupied cell. The physical view stays identical and
+  ordinary mining eligibility and yields still apply.
 - AC5. GIVEN a zone WHEN placement targets original air or a mined cell, including via a
   blueprint, THEN authority rejects it. An otherwise legal placement just outside succeeds.
 - AC6. GIVEN intersecting zone and construction or warehouse claims, or two intersecting
@@ -171,12 +175,11 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
   that cell, preserves its material, and issues no item. An independent legal cell in the
   same zone can still be removed.
 - AC9. GIVEN a partially mined zone crossing a chunk boundary WHEN chunks unload and the
-  world is saved and reloaded THEN the same zone and filter are present, mined cells stay
+  world is saved and reloaded THEN the same zone is present, mined cells stay
   empty and protected, and remaining cells still have exactly one authority.
-- AC10. GIVEN a zone with only soil checked, an exposed natural stone block (unchecked),
-  and a plank block (absent from the checklist) WHEN the player manually mines each under
-  ordinary valid conditions THEN the removals yield crushed stone and planks respectively.
-  Both cells remain protected against placement and the filter still selects only soil.
+- AC10. GIVEN a quarry containing exposed natural stone and planks WHEN the player manually mines
+  each under ordinary valid conditions THEN the removals yield crushed stone and planks respectively.
+  Both cells remain protected against placement.
 - AC11. GIVEN independently configurable cell and chunk ceilings WHEN a box meets both
   limits THEN budget admission succeeds. WHEN a box exceeds either ceiling by one while
   inside the other, or its volume arithmetic overflows, THEN preview disables confirmation
@@ -199,7 +202,7 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
   an adjacent column remains free. An endpoint exactly W/2 from the anchor cannot commit.
 - AC16. GIVEN an unfinished E hold WHEN the player presses G, holds E through cancellation
   and returns to gameplay THEN no ordinary edit is submitted until release and a fresh
-  press. Repeat for Mouse1 and for a press that begins inside the checklist.
+  press. Repeat for Mouse1 and for a press that begins inside the confirmation dialog.
 - AC17. GIVEN a 5×5 footprint in natural stone with a pallet on the rim WHEN 32 layers
   are removed top-down THEN all 800 removals succeed, the walls and floor remain intact,
   and mining the pallet's own support still fails.
@@ -239,7 +242,7 @@ and UI for editing or retiring a confirmed zone.
 
 1. Extend the selection UI using the blueprint frame and hints. Keep the surface anchor and
    screen-space depth calculation in an extraction draft alongside `blueprint_tool.zig`.
-2. Define a simulation-owned zone with stable ID, canonical bounds, resource mask and
+2. Define a simulation-owned zone with stable ID, canonical bounds and
    chunk-addressable cell state. Coordinate registration with `world_data_service.zig`,
    existing construction ownership, and `warehouse_claims.zig`. Preserve the physical
    view and soil deadlines across the handoff and durable capture.
@@ -250,7 +253,7 @@ and UI for editing or retiring a confirmed zone.
 
 ## Tasks
 
-- [x] T1. Implement selection, depth adjustment, HUD and checklist (AC1–AC3, AC11, AC15, AC16, AC18).
+- [x] T1. Implement selection, depth adjustment, HUD and confirmation dialog (AC1–AC3, AC11, AC15, AC16, AC18).
 - [x] T2. Implement atomic registration, overlap checks, composed reads and persistence
   (AC4, AC6, AC9, AC11–AC15, AC19).
 - [x] T3. Integrate placement protection and support-safe single-cell extraction
@@ -261,7 +264,7 @@ and UI for editing or retiring a confirmed zone.
 
 ### Validation
 
-The game tests exercise the G sequence from a surface hit through the resource dialog,
+The game tests exercise the G sequence from a surface hit through the confirmation dialog,
 including a buried 5×5×8 preview, release of held controls, and confirmation through the
 world service. The service tests excavate a 5×5×8 mixed shaft and a 5×5×32 natural-stone
 shaft, inspect the resulting walls and floor, and reject mining the pallet's support.
@@ -293,6 +296,6 @@ wall time across all 20 batches for building and copying the surfaces. To repeat
   replaces the complete zone image. After mining one block from a full 128×128×64 zone,
   preparing the capture took 81.8 ms on the service executor and produced 3,146,222 bytes
   of zone data (ReleaseFast, median of three runs). Compare executor time, WAL bytes and
-  reopen time on the same workloads. Recovery must preserve the bounds and filter of an
+  reopen time on the same workloads. Recovery must preserve the bounds of an
   exhausted zone, clear the last occupied cell of a depleted chunk, and restore the terrain
   and inventory from the same commit. [Measurements and reproduction](../../docs/validation/extraction-zone-persistence.md)

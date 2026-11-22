@@ -3,13 +3,11 @@ const CommandIdentity = @import("construction_state.zig").CommandIdentity;
 
 pub const Registration = struct {
     bounds: zone.Bounds,
-    filter: zone.Filter,
 };
 
 pub const Status = enum {
     success,
     invalid_bounds,
-    empty_filter,
     cell_budget,
     chunk_budget,
     overlap,

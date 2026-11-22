@@ -44,7 +44,7 @@ Each mutable fact needs a clear authoritative source and a defined way to coordi
 | --- | --- |
 | Base terrain, including immutable deeprock, chunk storage/loading, and terrain publication | World-data service |
 | Active construction target cells, their physical contents, progress, and saved state until handback | Simulation on the service executor |
-| Extraction zone bounds, resource filters, and remaining mutable blocks | Simulation on the service executor |
+| Extraction zone bounds and remaining mutable blocks | Simulation on the service executor |
 | Accepted operations and deliveries, their timing, paid costs, and obligations | Simulation |
 | Persistent warehouse objects, stock, incoming capacity, configuration, geometry, and lifecycle | Simulation |
 | Indexes for discovering work, dependencies, and routing | Simulation, updated from relevant world changes |
@@ -302,9 +302,27 @@ The [warehouse lifecycle decision](../specs/features/warehouses.md#q4--empty-is-
 
 These are gameplay rules, not a selected lifecycle implementation. The scope of general production follow-up obligations, including later output-delivery work, remains under SIM-15. The [game vision](game-vision.md#stopping-reactivating-and-dismantling-objects) records the same lifecycle.
 
+## Automated extraction and delivery to storage
+
+Mining one block in a designated zone and hauling its yield to the nearest eligible warehouse form one task. Select the destination before mining begins. At acceptance the warehouse must accept the yielded material, have room for it, and be reachable. Reserve that capacity and pay the operating cost of both phases at task start. If no eligible destination is available, the block stays in place and work waits. The task finishes when the warehouse receives the cargo against its reservation.
+
+The first automated mining method is a quarry. Every block with an ordinary mining yield is a candidate. The general rule allows exposed columns to advance independently. Horizontal tunnel mining will be a separate method with access from a reachable vertical face.
+
+From designation onward, structural checks in the surrounding world treat the entire quarry as already excavated. For example, a new pallet above the rim must have a valid foundation with all quarry cells counted as air. Use this view for new construction, including blueprints, and for outside edits that could remove an alternative support. It covers the whole quarry even when only its upper layers qualify for simplified mining. Actual blocks remain available for walking, targeting, and mining until removed. At designation, account for existing structures and accepted blueprints that already rely on the quarry.
+
+**Proposed quarry optimization.** At registration, evaluate the physical and planned dependents of a hypothetical excavation. If the entire depth is safe, work downwards one layer at a time. If only an upper portion is safe, record the first excluded level and finish the proven layers above it. At the excluded level use ordinary per-block checks and allow independent legal columns to advance. A blocker at the top starts the quarry in ordinary mode. Missing data or an inconclusive proof also leaves that work in ordinary mode.
+
+Skipping support checks within the proven layers requires safety at intermediate steps as well as at the final depth. A placed block may temporarily depend on a neighbor in the same layer even if both disappear in the final excavation. For example, a conservative implementation could end the fast path above the first layer containing a constructed block whose intermediate support has not been proved, or a block that cannot be mined. The proof must also account for dependencies beyond the immediate walls and for nearby quarries. How to compute the safe depth and maintain it across changes to existing dependencies remains open. The intended fast path reads only the current nonempty layer for support decisions.
+
+Starting the task also removes the source block. At acceptance, check the current block and its mining outcome. Use ordinary support checks unless a valid quarry proof covers that removal. If removal would break required support, the entire start fails. On success the source cell immediately becomes protected air in the zone. From that point it supplies no structural support and cannot yield a second block.
+
+Clients show the same NPC mining the block and then carrying its yield. While the mining animation plays, a client may keep the block visible and solid for local player movement. A client-side queue can track these temporary colliders until the mining phase ends. Support checks, extraction eligibility, and route planning read the authoritative world, where that cell is already empty.
+
+How to rank eligible warehouses by distance remains open.
+
 ## Production and outbound delivery are separate jobs
 
-Moving a produced block to storage is a separate task from producing it. Once the block has been produced, a storage destination is sought. A courier starts transporting it when the required resources are available, consuming the full food cost and any other operating consumables at departure. The produced block itself becomes the delivery's cargo.
+Moving a block produced at a workstation to storage is a separate task from producing it. Once the block has been produced, a storage destination is sought. A courier starts transporting it when the required resources are available, consuming the full food cost and any other operating consumables at departure. The produced block itself becomes the delivery's cargo.
 
 In the first version, calculate travel duration when the delivery starts and do not recheck or replan its route afterward. Its accepted food cost and travel duration are not recalculated in response to world changes along the route. This is a deliberate performance simplification. The fixed duration is measured in simulation time; coordinated slowdown under overload changes how quickly that time advances in real time.
 
