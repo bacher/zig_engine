@@ -145,8 +145,9 @@ When checking a new structure outside a designated quarry, treat its whole volum
 excavated from the moment of registration. A planned warehouse pallet, for example, needs
 a valid foundation even if the stone inside the quarry is eventually removed. Physical
 occupancy still governs player movement and mining. The current implementation uses ordinary
-per-block support checks. The proposed layer-by-layer optimization, its depth limit, and
-the treatment of existing dependencies are described in the
+per-block support checks. For automated mining, the agreed cutoff is the first layer
+containing an unmineable block or a removal whose structural safety cannot be established.
+Use ordinary per-block checks from that layer down. The registration and mining rules are described in the
 [simulation notes](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage).
 
 ## Acceptance Criteria
