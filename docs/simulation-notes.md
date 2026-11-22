@@ -306,6 +306,8 @@ These are gameplay rules, not a selected lifecycle implementation. The scope of 
 
 Mining one block in a designated zone and hauling its yield to the nearest eligible warehouse form one task. Select the destination before mining begins. At acceptance the warehouse must accept the yielded material, have room for it, and be reachable. Reserve that capacity and pay the operating cost of both phases at task start. If no eligible destination is available, the block stays in place and work waits. The task finishes when the warehouse receives the cargo against its reservation.
 
+For the first version, consider eligible warehouse candidates in order of straight-line distance from the extraction site, taking wrapped X into account. Try to find a usable route to each candidate in turn. As soon as one is found, select that warehouse and stop the search, even if a farther warehouse might have a shorter walking route.
+
 The first automated mining method is a quarry. Every block with an ordinary mining yield is a candidate. The general rule allows exposed columns to advance independently. Horizontal tunnel mining will be a separate method with access from a reachable vertical face.
 
 From designation onward, structural checks in the surrounding world treat the entire quarry as already excavated. For example, a new pallet above the rim must have a valid foundation with all quarry cells counted as air. Use this view for new construction, including blueprints, and for outside edits that could remove an alternative support. It covers the whole quarry even when only its upper layers qualify for simplified mining. Actual blocks remain available for walking, targeting, and mining until removed. At designation, account for existing structures and accepted blueprints that already rely on the quarry.
@@ -317,8 +319,6 @@ A placed block may depend on a neighbor in the same layer even if both disappear
 Starting the task also removes the source block. At acceptance, check the current block and its mining outcome. Use ordinary support checks unless a valid quarry proof covers that removal. If removal would break required support, the entire start fails. On success the source cell immediately becomes protected air in the zone. From that point it supplies no structural support and cannot yield a second block.
 
 Clients show the same NPC mining the block and then carrying its yield. While the mining animation plays, a client may keep the block visible and solid for local player movement. A client-side queue can track these temporary colliders until the mining phase ends. Support checks, extraction eligibility, and route planning read the authoritative world, where that cell is already empty.
-
-How to rank eligible warehouses by distance remains open.
 
 ## Production and outbound delivery are separate jobs
 
