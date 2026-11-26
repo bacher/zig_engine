@@ -403,6 +403,12 @@ Completing an accepted journey despite route changes is an intended gameplay rul
 
 ### Routing across roads and terrain
 
+First-version [quarry deliveries](simulation-notes.md#automated-extraction-and-delivery-to-storage)
+use straight-line travel to the nearest otherwise eligible warehouse, accounting for wrapped X
+and ignoring terrain, walls, and walking access. The route-aware ideas below are deferred for
+those deliveries. A later iteration will add route search; early courier movement will likely
+permit flight and access beyond current player movement, with concrete traversal rules still open.
+
 Roads increase movement speed and reduce food consumption, so couriers should usually prefer them. Route quality should be reasonable from the player's perspective; mathematically optimal routes are not required.
 
 Precomputed connectivity maps and/or route graphs may help plan across many chunks. A useful system must consider that a courier may benefit from entering or leaving a road partway along it, rather than only at endpoints.

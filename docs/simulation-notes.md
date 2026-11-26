@@ -281,8 +281,10 @@ Warehouse-bound deliveries require aggregate capacity reserved at departure unde
 Warehouse [Q15](../specs/features/warehouses.md#q15--courier-loading-and-unloading-points-wh-02)
 defines pickup/drop-off candidates along every side of the base-level clearance halo,
 excluding diagonal corners: at most twenty cells, independent of current stock or active
-capacity. A new delivery requires a route to eligible endpoints under ordinary traversal
-rules, while warehouse registration/manual use does not require courier access. The cargo
+capacity. Its general route-aware policy requires a route to eligible endpoints under
+the applicable courier traversal rules. First-version quarry deliveries use the
+[straight-line exception](#automated-extraction-and-delivery-to-storage) without terrain
+or endpoint-floor checks. Warehouse registration/manual use does not require courier access. The cargo
 transfer addresses the warehouse registration, not the courier's visual position or a
 named storage slot. Subsequent endpoint/route loss follows the existing accepted-journey
 policy and cannot block handover. These are warehouse endpoint contracts; route search,
@@ -304,7 +306,7 @@ These are gameplay rules, not a selected lifecycle implementation. The scope of 
 
 ## Automated extraction and delivery to storage
 
-Mining one block in a designated zone and hauling its yield to the nearest eligible warehouse form one task. Select the destination before mining begins. At acceptance the warehouse must accept the yielded material, have room for it, and be reachable. Reserve that capacity and pay the operating cost of both phases at task start. If no eligible destination is available, the block stays in place and work waits. The task finishes when the warehouse receives the cargo against its reservation.
+Mining one block in a designated zone and hauling its yield to the nearest eligible warehouse form one task. Select the destination before mining begins. At acceptance the warehouse must accept the yielded material, have room for it, and allow new work under its lifecycle rules. First-version quarry transport uses the straight-line policy below without terrain-reachability checks. Reserve that capacity and pay the operating cost of both phases at task start. If no eligible destination is available, the block stays in place and work waits. The task finishes when the warehouse receives the cargo against its reservation.
 
 New quarry work requires replenishment demand at its destination. Use the [warehouse Q2 deficit](../specs/features/warehouses.md#q2--what-does-active-capacity-restrict), `max(0, 4A - C - I)`, where A is the number of active pallet columns, C is stored stock, and I is accepted incoming quantity. A quarry task contributes to I from acceptance, including its extraction phase. Once stored stock plus accepted incoming goods reaches the target, do not start further extraction for that warehouse, even if buffer capacity remains. Already accepted extraction and delivery finish normally.
 
@@ -312,7 +314,9 @@ Resume demand processing in response to relevant changes. Stock removal, warehou
 
 Unmet demand remains pending when no task can start. Reconsider affected work when a relevant prerequisite changes, such as an extraction place becoming free or food becoming available. Find affected work without continuously polling unchanged warehouses or scanning all warehouses and quarries. These rules partially resolve **SIM-12** and **WH-03**; concrete queues and indexes, notification reliability, processing budgets, and allocation among competing suppliers remain open.
 
-For the first version, consider eligible warehouse candidates in order of straight-line distance from the extraction site, taking wrapped X into account. Try to find a usable route to each candidate in turn. As soon as one is found, select that warehouse and stop the search, even if a farther warehouse might have a shorter walking route.
+For the first version, select the nearest otherwise eligible warehouse by straight-line distance from the extraction site, taking wrapped X into account. Transport follows a straight line and ignores surrounding terrain: couriers may pass through walls and cross unsupported space. Do not search for a traversable route or require a walking path into or out of the quarry, an exit ramp, or a walkable warehouse endpoint. This replaces the earlier proposal to try routes to candidates in distance order. Demand, capacity, payment, lifecycle, structural safety, and extraction-order rules still apply. Both phases retain their accepted simulation-time schedule and cost; formulas for duration and food remain to be specified.
+
+Add terrain-aware route search in a later iteration. Early versions of that routing will likely allow flying couriers to reach places inaccessible under current player movement rules; this is a direction to explore, not a selected flight or traversal model. Define those movement rules and reconsider destination search when routing enters scope. Clients may adapt presentation independently, without making successful extraction or delivery depend on a visually traversable path.
 
 The first automated mining method is a quarry. Every block with an ordinary mining yield is a candidate. The general rule allows exposed columns to advance independently. Horizontal tunnel mining will be a separate method with access from a reachable vertical face.
 
@@ -330,7 +334,7 @@ A placed block may depend on a neighbor in the same layer even if both disappear
 
 Starting the task also removes the source block. At acceptance, check the current block and its mining outcome. Use ordinary support checks unless a valid quarry proof covers that removal. If removal would break required support, the entire start fails. On success the source cell immediately becomes protected air in the zone. From that point it supplies no structural support and cannot yield a second block.
 
-Clients show the same NPC mining the block and then carrying its yield. While the mining animation plays, a client may keep the block visible and solid for local player movement. A client-side queue can track these temporary colliders until the mining phase ends. Support checks, extraction eligibility, and route planning read the authoritative world, where that cell is already empty.
+Clients show the same NPC mining the block and then carrying its yield. While the mining animation plays, a client may keep the block visible and solid for local player movement. A client-side queue can track these temporary colliders until the mining phase ends. Support checks and extraction eligibility read the authoritative world, where that cell is already empty. Later terrain-aware routing must also use that authoritative state; first-version quarry transport requires no terrain queries along the delivery path.
 
 ## Production and outbound delivery are separate jobs
 
@@ -344,7 +348,7 @@ The [travel policy](game-vision.md#responding-to-world-changes-during-travel) ap
 
 ## NPC movement does not create congestion
 
-In the first version, NPCs do not collide with or block one another in the simulation. Opposing couriers on a narrow bridge and crowds near a warehouse do not create traffic queues or change travel duration or food costs. Terrain and road properties still matter for route planning.
+In the first version, NPCs do not collide with or block one another in the simulation. Opposing couriers on a narrow bridge and crowds near a warehouse do not create traffic queues or change travel duration or food costs. Terrain and road properties belong to the later route-aware model; first-version quarry transport follows the straight-line, terrain-independent policy above.
 
 Movement separation will likely be added as a visual effect to reduce overlap between displayed NPCs. It must not change authoritative routes, progress, arrival times, resource costs, or work outcomes. No visual avoidance algorithm is selected, and the simulation must behave identically without this visual effect or when different players observe the activity.
 

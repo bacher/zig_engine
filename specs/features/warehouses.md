@@ -612,6 +612,8 @@ historical context, not a requirement to restore them for warehouses.
   not govern resource acceptance or completion, and access points add no congestion or
   exclusive dock reservations. Concrete routing and endpoint-selection algorithms remain
   part of the separate logistics design.
+  First-version quarry deliveries use Q15's scoped straight-line exception: surrounding
+  terrain, endpoint floors, and walking connectivity do not gate their admission.
 
 ### Player inventory authority
 
@@ -1513,6 +1515,16 @@ snapshot/version/commit mechanics remain implementation review under the existin
 architecture; the accepted result must satisfy the coherent publication contract.
 
 ### Q15 — Courier loading and unloading points (WH-02)
+
+**FIRST-VERSION QUARRY EXCEPTION, 2026-11-26:**
+[Quarry deliveries](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage)
+travel in a straight line ignoring terrain, including walls. For those deliveries, the
+route and walkable-floor requirements in R55 and the general policy below are deferred;
+no terrain-connectivity search is required for admission. Endpoint geometry and transfers
+by warehouse identity remain applicable, as do demand, capacity, payment, and lifecycle
+prerequisites. Terrain-aware routing will follow later; likely flying couriers require their
+own traversal rules rather than an assumption that player movement defines courier access.
+The flight model is not yet selected.
 
 **CONFIRMED 2026-11-12: courier access from any traversable side.** Use the cells directly
 beside the base in its reserved halo as potential loading/unloading endpoints. For inclusive
@@ -2477,11 +2489,14 @@ that runtime implementation or performance validation has been completed.
   set contains exactly the 2w+2h side-adjacent base-level halo cells, excludes diagonal-only
   corners, and has at most twenty candidates, including across a chunk or wrapped-X boundary.
 - AC131: GIVEN several potential endpoints with different route availability WHEN planning
-  a new delivery THEN any ordinarily traversable reachable side may be selected; neither
-  access to the layout origin nor access to the particular cargo slot is required.
+  a delivery under the general route-aware policy THEN any ordinarily traversable reachable
+  side may be selected; neither access to the layout origin nor access to the particular
+  cargo slot is required.
 - AC132: GIVEN an otherwise valid warehouse base without a usable courier route WHEN it
   registers THEN route absence does not reject creation or manual use under player rules,
-  but no new automatic delivery starts without the required route and other prerequisites.
+  but a delivery under the general route-aware policy requires a usable route. First-version
+  quarry deliveries may start through walls or without a walkable endpoint under Q15's
+  straight-line exception; all other admission prerequisites still apply.
 - AC133: GIVEN a fixed footprint WHEN C, I, A, material, or derived layout changes THEN
   potential endpoint geometry remains unchanged and stock transfer does not rebuild it.
 - AC134: GIVEN an accepted delivery WHEN its endpoint floor or another route segment
