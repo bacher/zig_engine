@@ -612,7 +612,7 @@ historical context, not a requirement to restore them for warehouses.
   not govern resource acceptance or completion, and access points add no congestion or
   exclusive dock reservations. Concrete routing and endpoint-selection algorithms remain
   part of the separate logistics design.
-  First-version quarry deliveries use Q15's scoped straight-line exception: surrounding
+  First-version quarry deliveries use Q15's scoped terrain-independent transport exception: surrounding
   terrain, endpoint floors, and walking connectivity do not gate their admission.
 
 ### Player inventory authority
@@ -1518,7 +1518,7 @@ architecture; the accepted result must satisfy the coherent publication contract
 
 **FIRST-VERSION QUARRY EXCEPTION, 2026-11-26:**
 [Quarry deliveries](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage)
-travel in a straight line ignoring terrain, including walls. For those deliveries, the
+use axis-aligned travel ignoring terrain, including walls. For those deliveries, the
 route and walkable-floor requirements in R55 and the general policy below are deferred;
 no terrain-connectivity search is required for admission. Endpoint geometry and transfers
 by warehouse identity remain applicable, as do demand, capacity, payment, and lifecycle
@@ -2496,7 +2496,7 @@ that runtime implementation or performance validation has been completed.
   registers THEN route absence does not reject creation or manual use under player rules,
   but a delivery under the general route-aware policy requires a usable route. First-version
   quarry deliveries may start through walls or without a walkable endpoint under Q15's
-  straight-line exception; all other admission prerequisites still apply.
+  terrain-independent transport exception; all other admission prerequisites still apply.
 - AC133: GIVEN a fixed footprint WHEN C, I, A, material, or derived layout changes THEN
   potential endpoint geometry remains unchanged and stock transfer does not rebuild it.
 - AC134: GIVEN an accepted delivery WHEN its endpoint floor or another route segment

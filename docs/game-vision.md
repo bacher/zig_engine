@@ -248,6 +248,8 @@ This lets players take even a continuously busy object out of service while pres
 
 ### Food as the cost of labor and delivery
 
+For initial simulation development, food is always available and never depleted for any work. Food dispensers and their coverage are not prerequisites until that feature is implemented. The finite-food economy below remains the intended later model. Initial quarry transport already has an agreed [duration and food-cost formula](simulation-notes.md#extraction-duration-travel-and-food).
+
 Food spoils over time. It also pays for work and transport: for example, producing one unit at a workstation consumes food, and a courier consumes food to move goods. Food deliveries have higher priority than ordinary goods.
 
 A delivery starts only when enough food is available from the configured supply source. Longer deliveries require more food, including the cost of transporting that food itself. This can impose a practical delivery radius: roads permit longer journeys by reducing travel time and food cost, while off-road travel supports shorter ones. Better preservation technologies extend reach by keeping food usable for longer.
@@ -353,7 +355,7 @@ A client may keep one visible worker at a continuously operating workstation acr
 
 ### NPC movement and visual separation
 
-In the first version, NPCs do not collide with or block each other and do not generate traffic congestion in the simulation. Two couriers can use a narrow passage in opposite directions without waiting for each other. Other NPCs do not change a delivery's route, duration, or food cost; terrain and roads still determine traversability and travel costs.
+In the first version, NPCs do not collide with or block each other and do not generate traffic congestion in the simulation. Two couriers can use a narrow passage in opposite directions without waiting for each other. Other NPCs do not change a delivery's route, duration, or food cost. First-version quarry deliveries ignore terrain under the transport policy below; terrain and road costs belong to later route-aware travel.
 
 Visualization will likely separate displayed movement to reduce overlap between NPCs. This is purely a presentation effect: it cannot change authoritative positions or progress, schedules, resource costs, or production and delivery outcomes. The simulation behaves the same whether this visual effect is present or absent, and regardless of who observes the NPCs. No visual separation algorithm is chosen here.
 
@@ -404,8 +406,8 @@ Completing an accepted journey despite route changes is an intended gameplay rul
 ### Routing across roads and terrain
 
 First-version [quarry deliveries](simulation-notes.md#automated-extraction-and-delivery-to-storage)
-use straight-line travel to the nearest otherwise eligible warehouse, accounting for wrapped X
-and ignoring terrain, walls, and walking access. The route-aware ideas below are deferred for
+select the nearest otherwise eligible warehouse by straight-line distance, accounting for wrapped X
+and use axis-aligned travel ignoring terrain, walls, and walking access. The route-aware ideas below are deferred for
 those deliveries. A later iteration will add route search; early courier movement will likely
 permit flight and access beyond current player movement, with concrete traversal rules still open.
 
