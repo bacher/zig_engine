@@ -4419,7 +4419,7 @@ fn drawBlockActionProgress(hold: player_interaction.Interaction.Hold) void {
     const max: [2]f32 = .{ min[0] + 64 * scale, min[1] + 8 * scale };
     const inner_min: [2]f32 = .{ min[0] + scale, min[1] + scale };
     const inner_max: [2]f32 = .{ max[0] - scale, max[1] - scale };
-    const progress: f32 = @floatCast(std.math.clamp(hold.elapsed / hold.duration(), 0, 1));
+    const progress: f32 = @floatCast(hold.progress());
     const list = zgui.getForegroundDrawList();
     list.addRectFilled(.{
         .pmin = min,
@@ -4808,7 +4808,7 @@ test "mouse look without holding a button and removal in the same frame use the 
         fixture.game.updatePlayer(false);
         fixture.game.updateBlockTool();
         if (!spectating) {
-            fixture.engine.frame_delta = player_interaction.extraction_seconds;
+            fixture.engine.frame_delta = fixture.game.block_interaction.holding.?.duration();
             fixture.game.updateBlockTool();
         }
 
@@ -4916,7 +4916,7 @@ test "nearest-vertex previews and actions agree in both block and control modes 
             handleMouseButtonPress(&fixture.game, .{ .button = .left, .mods = .{} });
             fixture.game.updateBlockTool();
             if (!spectating) {
-                fixture.engine.frame_delta = if (mode == .putting) player_interaction.placement_seconds else player_interaction.extraction_seconds;
+                fixture.engine.frame_delta = fixture.game.block_interaction.holding.?.duration();
                 fixture.game.updateBlockTool();
             }
             try std.testing.expectEqual(1, fixture.game.world.?.pending_operations.items.len);
@@ -6883,7 +6883,7 @@ test "shutdown cannot save ahead of optimistic edits that have not been admitted
     game.player = PlayerController.init(allocator, .{ 0, 0, 0 });
     game.block_interaction.press(.key);
     game.updateBlockTool();
-    fixture.engine.frame_delta = 3;
+    fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
     game.updateBlockTool();
     game.flushBlockOperations();
     try std.testing.expectEqual(voxel_chunk_module.BlockType.sand, game.heldMaterial().?);
@@ -6976,7 +6976,7 @@ test "snapshot rebase allocation failure renews subscription and accepts replace
     try std.testing.expectEqual(@as(usize, 0), game.world.?.pending_operations.items.len);
 }
 
-test "player holds E or mouse for three seconds to extract and one second to place" {
+test "player holds E or mouse for one second to extract sand and one second to place" {
     for ([_]player_interaction.Source{ .key, .mouse }) |source| {
         var fixture: StreamingTest = .{};
         fixture.init();
@@ -6986,12 +6986,12 @@ test "player holds E or mouse for three seconds to extract and one second to pla
         const target = StreamingTest.toolTarget();
         game.block_interaction.press(source);
         game.updateBlockTool();
-        fixture.engine.frame_delta = 2.5;
+        fixture.engine.frame_delta = 0.75;
         game.updateBlockTool();
         try std.testing.expect(try game.world.?.isBlockSolid(target));
         try std.testing.expectEqual(null, game.heldMaterial());
         try std.testing.expectEqual(0, game.world.?.pending_operations.items.len);
-        fixture.engine.frame_delta = 0.5;
+        fixture.engine.frame_delta = 0.25;
         game.updateBlockTool();
         try std.testing.expect(!try game.world.?.isBlockSolid(target));
         try std.testing.expectEqual(voxel_chunk_module.BlockType.sand, game.heldMaterial().?);
@@ -7017,6 +7017,52 @@ test "player holds E or mouse for three seconds to extract and one second to pla
         try fixture.acknowledgePlayer(2, .success, null);
         game.updateBlockTool();
         try std.testing.expectEqual(null, game.block_interaction.holding);
+    }
+}
+
+test "player extraction progress and edits use source material duration" {
+    const Case = struct { material: voxel_chunk_module.BlockType, seconds: f64 };
+    for ([_]Case{
+        .{ .material = .leaves, .seconds = 0.5 },
+        .{ .material = .sand, .seconds = 1 },
+        .{ .material = .grass, .seconds = 1.5 },
+        .{ .material = .crushed_stone, .seconds = 1.5 },
+        .{ .material = .planks, .seconds = 2 },
+        .{ .material = .tree_trunk, .seconds = 3 },
+        .{ .material = .stone, .seconds = 6 },
+        .{ .material = .reinforced_concrete, .seconds = 6 },
+    }) |case| {
+        for ([_]player_interaction.Source{ .key, .mouse }) |source| {
+            var fixture: StreamingTest = .{};
+            fixture.init();
+            defer fixture.deinit();
+            try fixture.preparePlayerToolTest();
+            fixture.changeToolMaterial(case.material);
+            const game = &fixture.game;
+            const target = StreamingTest.toolTarget();
+            game.block_interaction.press(source);
+            game.updateBlockTool();
+            try std.testing.expectEqual(case.material, game.block_interaction.holding.?.material);
+            try std.testing.expectEqual(case.seconds, game.block_interaction.holding.?.duration());
+            fixture.engine.frame_delta = case.seconds / 2;
+            game.updateBlockTool();
+            try std.testing.expectEqual(@as(f64, 0.5), game.block_interaction.holding.?.progress());
+            try std.testing.expect(try game.world.?.isBlockSolid(target));
+            try std.testing.expectEqual(null, game.heldMaterial());
+            try std.testing.expectEqual(0, game.world.?.pending_operations.items.len);
+            fixture.engine.frame_delta = case.seconds / 2 - 0.125;
+            game.updateBlockTool();
+            try std.testing.expect(game.block_interaction.holding.?.progress() < 1);
+            try std.testing.expect(try game.world.?.isBlockSolid(target));
+            try std.testing.expectEqual(null, game.heldMaterial());
+            try std.testing.expectEqual(0, game.world.?.pending_operations.items.len);
+            fixture.engine.frame_delta = 0.125;
+            game.updateBlockTool();
+            try std.testing.expect(!try game.world.?.isBlockSolid(target));
+            try std.testing.expectEqual(case.material.minedType(), game.heldMaterial());
+            try std.testing.expectEqual(null, game.block_interaction.holding);
+            try std.testing.expectEqual(1, game.world.?.pending_operations.items.len);
+        }
     }
 }
 
@@ -7046,7 +7092,7 @@ test "early release and same-frame repress restart work without editing terrain 
         if (placing) game.block_interaction.inventory = .sand;
         handleKeyPress(game, .{ .key = .e, .mods = .{} });
         game.updateBlockTool();
-        fixture.engine.frame_delta = if (placing) 0.75 else 2.5;
+        fixture.engine.frame_delta = 0.75;
         game.updateBlockTool();
         handleKeyRelease(game, .{ .key = .e, .mods = .{} });
         try std.testing.expectEqual(null, game.block_interaction.holding);
@@ -7082,7 +7128,7 @@ test "player inventory preserves mining conversions and blocks Tab X and materia
         try std.testing.expectEqual(null, game.block_interaction.holding);
         handleKeyPress(game, .{ .key = .e, .mods = .{} });
         game.updateBlockTool();
-        fixture.engine.frame_delta = 3;
+        fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
         game.updateBlockTool();
         try std.testing.expectEqual(material.minedType(), game.heldMaterial().?);
         handleKeyPress(game, .{ .key = .tab, .mods = .{} });
@@ -7101,7 +7147,7 @@ test "changing target range terrain or focus cancels player work without automat
         const game = &fixture.game;
         handleKeyPress(game, .{ .key = .e, .mods = .{} });
         game.updateBlockTool();
-        fixture.engine.frame_delta = 2;
+        fixture.engine.frame_delta = 0.5;
         game.updateBlockTool();
         switch (cause) {
             0 => fixture.camera.updateView(zmath.rotationY(math.pi / 2.0)),
@@ -7136,7 +7182,7 @@ test "inventory waits for acknowledgement and rejection restores extraction and 
         if (placing) game.block_interaction.inventory = .sand;
         game.block_interaction.press(.key);
         game.updateBlockTool();
-        fixture.engine.frame_delta = if (placing) 1 else 3;
+        fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
         game.updateBlockTool();
         try std.testing.expect(game.block_interaction.pending != null);
         const before = if (placing) @as(?voxel_chunk_module.BlockType, .sand) else null;
@@ -7187,7 +7233,7 @@ test "real service reconciles NPC-winning extraction and placement conflicts" {
         if (placing) {
             game.block_interaction.press(.key);
             game.updateBlockTool();
-            fixture.engine.frame_delta = 3;
+            fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
             game.updateBlockTool();
             game.flushBlockOperations();
             while (game.block_interaction.pending != null) try fixture.waitAndApplyPackages();
@@ -7198,7 +7244,7 @@ test "real service reconciles NPC-winning extraction and placement conflicts" {
         _ = try StreamingTest.serviceOperation(npc, .{ .block = target, .action = if (placing) .{ .put = .snow } else .remove });
         game.block_interaction.press(.mouse);
         game.updateBlockTool();
-        fixture.engine.frame_delta = if (placing) 1 else 3;
+        fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
         game.updateBlockTool();
         try std.testing.expectEqual(if (placing) null else @as(?voxel_chunk_module.BlockType, .sand), game.heldMaterial());
         game.flushBlockOperations();
@@ -7243,7 +7289,7 @@ test "player work survives unrelated cell edits and cancels a same-material repl
         const target = StreamingTest.toolTarget();
         game.block_interaction.press(.key);
         game.updateBlockTool();
-        fixture.engine.frame_delta = 1;
+        fixture.engine.frame_delta = 0.5;
         game.updateBlockTool();
         const coords, const local = world_module.splitBlockCoords(target);
         var snapshot = try game.world.?.getChunk(coords).?.tryClone(std.testing.allocator);
@@ -7255,7 +7301,7 @@ test "player work survives unrelated cell edits and cancels a same-material repl
         }
         snapshot.chunk_revision += 1;
         try game.world.?.insertChunk(coords, snapshot);
-        fixture.engine.frame_delta = 2;
+        fixture.engine.frame_delta = 0.5;
         game.updateBlockTool();
         try std.testing.expectEqual(null, game.block_interaction.holding);
         try std.testing.expectEqual(if (replace_target) null else @as(?voxel_chunk_module.BlockType, .sand), game.heldMaterial());

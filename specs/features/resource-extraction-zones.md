@@ -131,8 +131,10 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
   crushed stone, rebar, and reinforced concrete. Natural stone has no shaft-depth limit
   above the immutable world floor.
 - Q2. **What can a quarry yield?** Mining uses the ordinary outcome for each block, including
-  dirt for grass and crushed stone for natural stone. Metal ore, limestone, coal, and clay
-  stay in place until they have a usable mining outcome. [Mining capability](world-generation.md#mining-capability-and-immutable-world-floor)
+  dirt for grass and crushed stone for natural stone. The [planned material extension](#material-yields-and-extraction-duration)
+  adds metal ore, limestone, clay, and coal, each yielding one block of its own type.
+  The current implementation still rejects mining those four materials; the extension
+  must include their inventory, warehouse, and persistence flow.
 - Q3. **Who can extract in v1?** Players can manually extract any ordinarily mineable block in the
   zone, including previously placed materials. The usual
   reach, timing, inventory, and structural checks apply. Designating ground grants no
@@ -149,6 +151,48 @@ per-block support checks. For automated mining, the agreed cutoff is the first l
 containing an unmineable block or a removal whose structural safety cannot be established.
 Use ordinary per-block checks from that layer down. The registration and mining rules are described in the
 [simulation notes](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage).
+
+## Material yields and extraction duration
+
+**Agreed 2026-11-26.** Extend ordinary mining as well as quarry extraction with the
+requirements below. Manual material timing and the shared NPC duration definition are
+implemented; R15/R17 and automatic extraction remain planned. The material extension
+replaces the temporary prohibition on mining the four raw resources in the world-generation
+implementation. No processing recipe is needed before enabling these yields.
+
+- R15. Make `metal_ore`, `limestone`, `clay`, and `coal` explicitly mineable. Removing one
+  source block yields exactly one carried or delivered block with that same `BlockType`.
+  The source cell becomes air under the applicable manual or automated extraction rules;
+  keeping the type refers to the yield. Preserve grass-to-dirt and natural-stone-to-crushed-stone
+  conversions. Deeprock remains immutable, and other unconfigured materials retain
+  default-deny mining.
+- R16. Use a shared extraction-speed definition for each source material. Relative to a
+  three-second base, `player_seconds = 3 / speed_modifier` and
+  `npc_seconds = 3 * player_seconds`. These are initial balance values, independent of
+  the haul duration. Placement remains one second. Observer edits remain instant.
+- R17. Integrate all four same-type yields with the one-block inventory, matching-material
+  warehouse selection and stock, delivery cargo, acknowledgments, and coherent save/load.
+  A warehouse unit of a raw resource uses the existing one-block stock/capacity rules.
+  Define a supported way for a player to empty the carried slot before enabling manual
+  mining, including when no matching warehouse is available; placement or another usable
+  transfer path must be specified during implementation. Mining permission alone does not
+  choose new construction/support rules or grant blueprint-capture permission.
+
+| Source material | Speed modifier | Player extraction | NPC extraction |
+| --- | --- | --- | --- |
+| Leaves | 6× | 0.5 s | 1.5 s |
+| Water, snow, sand | 3× | 1 s | 3 s |
+| Dirt, grass-covered dirt, crushed stone, clay | 2× | 1.5 s | 4.5 s |
+| Planks | 1.5× | 2 s | 6 s |
+| Tree trunk, rebar, both country-road forms, pallet, coal | 1× | 3 s | 9 s |
+| Limestone | 2/3× | 4.5 s | 13.5 s |
+| Natural stone, reinforced concrete, metal ore | 0.5× | 6 s | 18 s |
+
+Formed adaptive roads use their road material's duration. Leaves still yield no item;
+the NPC column alone does not add automatic foliage clearing or water logistics.
+Read the source material before any mining conversion, so natural stone takes six player
+seconds while previously stored or placed crushed stone takes 1.5 seconds.
+The shared values live in [extraction_timing.zig](../../src/voxel_app/extraction_timing.zig).
 
 ## Acceptance Criteria
 
@@ -226,6 +270,28 @@ Use ordinary per-block checks from that layer down. The registration and mining 
   batch THEN one complete surface per affected subscribed chunk exposes the adjoining terrain.
   Mining terrain on the other side exposes the surviving zone cells in the same way.
 
+### Material and timing follow-up
+
+AC1–AC22 cover the implemented zone-designation scope. Complete these additional checks
+when implementing R15–R17:
+
+- AC23. GIVEN an otherwise legal manual extraction of any of the four raw resources, inside
+  or outside a quarry, WHEN it succeeds THEN the source becomes air and the initially empty
+  inventory holds exactly one item of the original type. A rejected or retried operation
+  cannot duplicate the item or partially remove the source. Save/reopen preserves the
+  coherent cell/slot outcome and lets the player subsequently empty the slot.
+- AC24. GIVEN an enabled matching warehouse with demand and the other prerequisites WHEN
+  automated quarry extraction of one of the four raw resources starts THEN it reserves
+  capacity for that same type, removes the source once, and delivers one unit. Save/load
+  during either phase retains the yield, reservation, and progress without duplicate cargo
+  or payment; warehouse stock and carried items also round-trip with the same type.
+- AC25. GIVEN a source material in the table WHEN timed extraction runs THEN manual work
+  uses its player duration and NPC work takes three times as long. Manual work submits no
+  removal before that duration; its progress bar and cancellation use the same duration.
+  Material conversions do not change the source duration, placement stays one second,
+  and no timing change makes deeprock mineable.
+
+
 ## Constraints
 
 Use the existing world topology, including wrapped X, finite Y/Z, and unique canonical cells
@@ -235,9 +301,11 @@ data requires authoritative resolution before a mutation commits.
 
 ## Out of Scope
 
-Worker assignment, task ordering, accessibility and hauling, extraction rates, new mineral
-items or yields, production and recipes, advanced extraction methods, collapse physics,
-and UI for editing or retiring a confirmed zone.
+The original zone-designation scope excludes worker assignment, task ordering,
+accessibility and hauling. The material extension above adds planned raw-resource support
+and the shared timing definition used by manual extraction. Production
+recipes, advanced extraction methods, collapse physics, and UI for editing or retiring a
+confirmed zone remain outside this specification.
 
 ## Plan
 
@@ -262,8 +330,18 @@ and UI for editing or retiring a confirmed zone.
 - [x] T4. Deliver near zone snapshots and deltas, and coalesce distant surfaces (AC21–AC22).
 - [x] T-val. Verify AC1–AC22 through client and service entry points, including shafts, protected
   supports, reload after partial excavation, and near and distant publication.
+- [x] T5. Implement the shared per-material extraction durations and manual progress/cancellation
+  integration; provide the NPC 3× duration for later simulation integration (R16, manual portion of AC25).
+- [ ] T6. Enable the four same-type mining yields with inventory use/transfer, warehouse material
+  eligibility, and coherent persistence; verify manual and automated paths as they enter scope
+  (R15–R17, AC23–AC24). Review saved-value validation and format compatibility explicitly.
 
 ### Validation
+
+Manual timing tests exercise keyboard and mouse extraction before and at each selected
+deadline, the shared HUD progress calculation, source-to-yield conversions, and cancellation.
+The timing table also checks the 3× NPC duration and preserves the current forbidden mining
+policy for the four pending raw resources. These tests do not validate their future item flow.
 
 The game tests exercise the G sequence from a surface hit through the confirmation dialog,
 including a buried 5×5×8 preview, release of held controls, and confirmation through the

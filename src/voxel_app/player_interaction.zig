@@ -3,8 +3,8 @@ const std = @import("std");
 const world = @import("world.zig");
 const OperationResult = @import("world_data_service.zig").OperationResult;
 const BlockType = @import("engine").voxel_chunk.BlockType;
+const extraction_timing = @import("extraction_timing.zig");
 
-pub const extraction_seconds: f64 = 3;
 pub const placement_seconds: f64 = 1;
 pub const Source = enum { key, mouse };
 
@@ -24,9 +24,15 @@ pub const Interaction = struct {
 
         pub fn duration(self: Hold) f64 {
             return switch (self.operation.action) {
-                .remove => extraction_seconds,
+                // Unconfigured sources retain a positive hold before ordinary
+                // removal validation rejects them; timing grants no capability.
+                .remove => extraction_timing.playerSeconds(self.material) orelse extraction_timing.base_player_seconds,
                 .put => placement_seconds,
             };
+        }
+
+        pub fn progress(self: Hold) f64 {
+            return std.math.clamp(self.elapsed / self.duration(), 0, 1);
         }
     };
 
@@ -106,11 +112,29 @@ pub const Interaction = struct {
     }
 };
 
+test "placement and forbidden source holds keep positive durations and bounded progress" {
+    var hold: Interaction.Hold = .{
+        .source = .key,
+        .operation = .{ .block = .{ 0, 0, 0 }, .action = .{ .put = .sand } },
+        .material = .stone,
+        .elapsed = 0.5,
+    };
+    try std.testing.expectEqual(@as(f64, 1), hold.duration());
+    try std.testing.expectEqual(@as(f64, 0.5), hold.progress());
+    hold.operation.action = .remove;
+    hold.material = .deeprock;
+    hold.elapsed = 0;
+    try std.testing.expectEqual(@as(f64, 3), hold.duration());
+    try std.testing.expectEqual(@as(f64, 0), hold.progress());
+    hold.elapsed = 4;
+    try std.testing.expectEqual(@as(f64, 1), hold.progress());
+}
+
 test "release cancels even between frames and switching controls cannot extend a hold" {
     var interaction: Interaction = .{};
     interaction.press(.key);
     try std.testing.expectEqual(Source.key, interaction.requested.?);
-    interaction.holding = .{ .source = .key, .operation = .{ .block = .{ 0, 0, 0 }, .action = .remove }, .material = .stone, .elapsed = 2.9 };
+    interaction.holding = .{ .source = .key, .operation = .{ .block = .{ 0, 0, 0 }, .action = .remove }, .material = .stone, .elapsed = 5.9 };
     interaction.requested = null;
     interaction.press(.mouse);
     interaction.release(.key);

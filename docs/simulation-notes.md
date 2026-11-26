@@ -342,6 +342,13 @@ Clients show the same NPC mining the block and then carrying its yield. While th
 
 Each material has an extraction-speed modifier. Use the source block's material, before conversion to its mining yield. NPC extraction takes three times as long as player extraction of that material. Delivery duration is independent of the carried material.
 
+The [material extension and initial timing table](../specs/features/resource-extraction-zones.md#material-yields-and-extraction-duration)
+set `player_seconds = 3 / speed_modifier` and `npc_seconds = 3 * player_seconds`.
+Metal ore, limestone, clay, and coal must become mineable, each yielding one block of its
+own type for inventory and warehouse delivery. Their initial player durations are 6, 4.5,
+1.5, and 3 seconds respectively. The specification tracks the pending runtime, inventory,
+storage, and persistence integration; these materials are still unmineable in the current code.
+
 For first-version quarry deliveries, let dx be the shortest signed displacement along wrapped X, dy the signed Y displacement, and dz the destination height minus the extraction height, all measured in block units. Travel duration in simulation seconds is:
 
 ```text

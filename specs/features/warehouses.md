@@ -1328,6 +1328,14 @@ dirt item under construction Q6. Ores, coal, limestone, clay, and deeprock do no
 extraction/item-use rules from this feature. Taking warehouse cargo preserves its stored identity without invoking
 terrain-mining conversions. The client chooser and all mutation paths share R44's contract.
 
+**Planned raw-resource extension, 2026-11-26:** the
+[extraction specification](resource-extraction-zones.md#material-yields-and-extraction-duration)
+adds metal ore, limestone, clay, and coal as same-type mining yields and matching warehouse
+cargo. Extend R44's material allowlist, the chooser, stock/delivery admission, carried-item
+transfers, and saved-value validation together when implementing that extension. One unit
+uses ordinary stock and reserved-capacity accounting. The current eleven-material warehouse
+implementation does not yet accept these four items. Deeprock remains ineligible.
+
 **CONFIRMED 2026-11-11 — pallets as carried items.** A player with empty hands can recover
 an unregistered pallet in three seconds, receiving one pallet in the existing one-slot
 inventory, and install it elsewhere in one second. These are ordinary terrain actions,
