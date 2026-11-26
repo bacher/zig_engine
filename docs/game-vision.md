@@ -329,6 +329,12 @@ The initial performance target is 100,000 simultaneous work and delivery tasks, 
 
 ### Persistent work independent of observation
 
+The planned [first simulation prototype](simulation-notes.md#first-simulation-prototype) covers
+automated quarry extraction and delivery to storage with save/recovery partway through
+either phase. Food is temporarily unlimited and transport ignores terrain under the agreed
+timing rules. NPC models and work animations are deferred; the client must already receive task
+state sufficient for its later implementation.
+
 Simulation time advances while the world is running and not paused. Closed worlds and stopped servers have no offline progress; loading resumes saved time and task progress without catching up to real time. A running dedicated server may continue with no connected players. The [world-time rules](simulation-notes.md#world-time-and-no-offline-progress) distinguish server downtime from a player's absence.
 
 At normal load, simulation seconds advance at the same rate as real seconds; task times use millisecond resolution without requiring a millisecond update loop. In-game day length is a separate balance choice. Independent events need no global ordering or deterministic replay, while causality, resource consistency, and gameplay priorities remain enforced. Single-player pause stops the world; multiplayer menus do not, but the owner or an administrator may pause it explicitly. System sleep or a whole-process debugger stop adds no simulation time and does not trigger catch-up when execution resumes. Scheduled events remain intact; ordinary event-processing delays are a separate policy.

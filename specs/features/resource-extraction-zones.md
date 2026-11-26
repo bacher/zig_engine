@@ -152,6 +152,16 @@ containing an unmineable block or a removal whose structural safety cannot be es
 Use ordinary per-block checks from that layer down. The registration and mining rules are described in the
 [simulation notes](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage).
 
+## Planned automated prototype
+
+The [first simulation prototype](../../docs/simulation-notes.md#first-simulation-prototype)
+extends the existing zones with automatic extraction and warehouse delivery as one task,
+including coherent save/reopen during either phase. It uses unlimited food and
+terrain-independent transport with the agreed timing formula. NPC rendering and animation
+are deferred, while client access to task identities, source/yield/destination, authoritative
+phase/status, and timing is required in that prototype. This remains planned automation;
+zone designation alone still starts no work in the current implementation.
+
 ## Material yields and extraction duration
 
 **Agreed 2026-11-26.** Extend ordinary mining as well as quarry extraction with the
@@ -335,6 +345,8 @@ confirmed zone remain outside this specification.
 - [ ] T6. Enable the four same-type mining yields with inventory use/transfer, warehouse material
   eligibility, and coherent persistence; verify manual and automated paths as they enter scope
   (R15–R17, AC23–AC24). Review saved-value validation and format compatibility explicitly.
+- [ ] T7. Implement the agreed automatic quarry-to-warehouse prototype with save/recovery
+  during both phases and client task-state publication, before adding NPC visualization.
 
 ### Validation
 

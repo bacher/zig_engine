@@ -12,11 +12,55 @@ Without player intervention, the simulation should not pay synchronization overh
 
 Simulation logic should benefit from that guarantee: it must not need rollback handling for losing an edit conflict to a player. The guarantee must be established by the future coordination model, rather than assumed while conflicts remain possible. Handling player edits, conflicts between simulation workers, and unrelated failures still needs design; this rule does not imply that every simulation action is infallible.
 
+## First simulation prototype
+
+The first playable simulation result is the automated quarry-to-warehouse chain: choose
+an eligible destination, accept extraction and delivery as one task, remove the source,
+finish the extraction phase, and hand the yield over to warehouse stock. Use the agreed
+[quarry rules](#automated-extraction-and-delivery-to-storage), including demand, capacity
+reservations, extraction concurrency, and material-dependent timing. This scope resolves
+**SIM-01** and defines the planned first prototype.
+
+Food is always available and never depleted, with no dispenser or coverage prerequisite.
+Transport ignores terrain and uses the agreed direct-displacement time calculation;
+future movement is along axes without diagonals. Terrain-aware pathfinding and finite-food
+mechanics are later work. Production chains and automatic construction are outside this
+first scenario.
+
+Save and load must work partway through extraction and partway through delivery. Restore
+the task's phase, assigned and actual start times, accepted schedule, cargo, paid status,
+destination reservation, obligations, and occupied extraction places coherently with the
+removed source and warehouse stock. Resume remaining work without repeating extraction,
+creating a second yield, reserving twice, or adding offline progress. Resume active regions
+without scanning the whole world. Concrete records, indexes, and recovery mechanisms remain
+under **SIM-13** and **SIM-08**.
+
+The prototype omits NPC models, work animations, and temporary visual-block colliders.
+It must already deliver a usable task view to the client for later visualization. That view
+must identify the task and its authoritative phase/status and provide enough information for:
+
+- Locating the quarry/source cell and destination warehouse registration, including its location.
+- Identifying the original source material and the cargo type and quantity.
+- Reconstructing extraction and travel progress from assigned/actual start times, phase timing,
+  and the simulation-time reference, preserving the distinction for compensated starts.
+
+Clients must receive current task state when observing already-running work, including
+after loading, and learn when work has authoritatively completed or left their observed set.
+An elapsed deadline alone does not prove completion or warehouse handover. Task data must
+be available through the real client boundary even while no models are rendered. Use bounded
+discovery/publication for selected areas, preserving simulation progress without observers;
+exact task encoding, subscription/index design, and future presentation remain under **SIM-19**.
+
+Prototype acceptance must demonstrate the full source-to-stock transition, save/reopen
+during each phase without duplicate effects, and client access to active task state and its
+completion without rendering NPCs. Performance workloads and numerical budgets remain
+under **SIM-02** and **SIM-03**.
+
 ## Local workforce and client-side NPCs
 
 NPCs do not need to exist persistently in the simulated world. Work can begin automatically once its prerequisites, including the necessary resources and food, are satisfied. There is no additional requirement to find an individually available worker, bring that worker to the job, or return them afterward. The local workforce model does not introduce a separate finite pool of free NPCs as a start condition.
 
-The simulation tracks work and delivery state, including cargo, resource payment, schedules, and progress. Clients visualize these tasks with NPC models. A continuously operating workstation may keep the same visible worker across successive operations. For a delivery, a courier model may appear, visually approach the pickup point, and show the transport. After completion, it may walk away and disappear or be reused for a nearby delivery starting at that time.
+The simulation tracks work and delivery state, including cargo, resource payment, schedules, and progress. Later clients visualize these tasks with NPC models; the first prototype supplies task data without rendering them. A continuously operating workstation may keep the same visible worker across successive operations. For a delivery, a courier model may appear, visually approach the pickup point, and show the transport. After completion, it may walk away and disappear or be reused for a nearby delivery starting at that time.
 
 Appearance, approach, departure, and model reuse are presentation choices. They must not delay authoritative task starts or completion, add food costs or empty journeys, or determine whether work can begin. Reusing a nearby model is optional; a new delivery never waits for one to become available. Separate clients may make different presentation choices without changing the shared simulation.
 
@@ -336,7 +380,7 @@ A placed block may depend on a neighbor in the same layer even if both disappear
 
 Starting the task also removes the source block. At acceptance, check the current block and its mining outcome. Use ordinary support checks unless a valid quarry proof covers that removal. If removal would break required support, the entire start fails. On success the source cell immediately becomes protected air in the zone. From that point it supplies no structural support and cannot yield a second block.
 
-Clients show the same NPC mining the block and then carrying its yield. While the mining animation plays, a client may keep the block visible and solid for local player movement. A client-side queue can track these temporary colliders until the mining phase ends. Support checks and extraction eligibility read the authoritative world, where that cell is already empty. Later terrain-aware routing must also use that authoritative state; first-version quarry transport requires no terrain queries along the delivery path.
+When visualization is added, clients show the same NPC mining the block and then carrying its yield. While the mining animation plays, a client may keep the block visible and solid for local player movement. A client-side queue can track these temporary colliders until the mining phase ends. Support checks and extraction eligibility read the authoritative world, where that cell is already empty. Later terrain-aware routing must also use that authoritative state; first-version quarry transport requires no terrain queries along the delivery path. The first prototype implements client task data without this rendering or temporary-collider layer.
 
 ### Extraction duration, travel, and food
 
