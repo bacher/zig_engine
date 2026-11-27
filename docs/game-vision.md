@@ -226,17 +226,32 @@ of client rendering and terrain residency. The specification defines the corresp
 [ownership](../specs/features/warehouses.md#q16--simulation-owned-warehouse-state-versus-pallet-owned-metadata)
 and [streaming](../specs/features/warehouses.md#q24--warehouse-object-subscriptions-and-client-retention)
 contracts. [Packed blocks](packed-blocks.md) and [multiblock structures](multiblock-structures.md)
-provide reusable concepts for later storage and production features. These are planned
-features; the warehouse implementation is still pending.
+provide reusable concepts for later storage and production features.
 
-The initial material-flow idea is demand-driven:
+Production's planned input/output flow is:
 
 1. A workstation requests the inputs needed for one unit of work from a warehouse within its local radius.
 2. The warehouse aggregates requests from the workstations it serves.
 3. Couriers deliver inputs to the workstation.
 4. Once the workstation produces an item, it places an order to transport that output to a warehouse.
 
-This combines pull requests for inputs with an explicit delivery request for outputs. The overall choice between push, pull, or a hybrid economy is still open; this sequence captures the current idea rather than prescribing a complete scheduling system.
+The selected logistics direction is [hybrid, event-driven demand and supply matching](simulation-notes.md#event-driven-demand-and-supply-matching).
+Consumers retain material requests; sources retain available stock, finished output, or
+eligible extraction opportunities. Relevant changes on either side trigger bounded
+reconsideration with combined notifications, and unsuccessful matching retains unmet demand.
+Quarries primarily seek destinations, production/construction request inputs, and finished
+outputs request removal. Transfer directions and role preferences apply independently of
+the trigger. Concrete indexes, arbitration, and execution topology remain to be designed.
+
+Planned [warehouse roles and balancing](simulation-notes.md#warehouse-roles-and-balancing)
+distinguish requesting, normal, and providing storage by their permitted inter-warehouse
+transfers. All three accept extraction/production output and supply production/construction.
+Normal-warehouse balancing uses nearest neighbors in a local road-connected chain and must
+have hysteresis, accounting for goods already promised. The nearest-neighbor restriction
+applies only to balancing; other permitted deliveries may connect their endpoints directly
+within the applicable supply and transport rules. Concrete balancing thresholds remain open.
+An ordinary warehouse may supply requesting warehouses, production, and construction below
+its own target stock; that target creates replenishment demand rather than a protected reserve.
 
 ### Stopping, reactivating, and dismantling objects
 
@@ -456,7 +471,7 @@ The [simulation open questions](simulation-open-questions.md) turn the simulatio
 | Area | Decision still needed |
 | --- | --- |
 | Economy and power | Food-only energy versus separate fuel/electricity; which progression stages earn their complexity. |
-| Logistics | Push/pull balance, supply radii, food payment source, allocation between competing jobs, priorities, replenishment controls, and non-warehouse production obligations when stopping or dismantling. All required resources are consumed at the start of an operation or delivery. |
+| Logistics | Hybrid matching implementation, supply radii, food payment source, allocation between competing jobs, priority arbitration, balancing thresholds, replenishment controls, and non-warehouse production obligations when stopping or dismantling. All required resources are consumed at the start of an operation or delivery. |
 | Routing | Mixed terrain versus road-centered travel; route representation; visual adaptation to changed terrain; cargo/task outcomes for explicit order cancellation and exceptional failures. Active routes are not rechecked in the first version; destinations cannot be dismantled while deliveries remain outstanding. |
 | Settlements | Building recognition, service coverage, settlement growth, and needs at each technology level, using local workforce rather than persistent individual NPCs. |
 | Construction | Long-term weight/span rules and large-scale concrete workflows. The blueprint specification fixes its first-iteration gameplay; technical resource limits need implementation measurements. |

@@ -350,6 +350,88 @@ The [warehouse lifecycle decision](../specs/features/warehouses.md#q4--empty-is-
 
 These are gameplay rules, not a selected lifecycle implementation. The scope of general production follow-up obligations, including later output-delivery work, remains under SIM-15. The [game vision](game-vision.md#stopping-reactivating-and-dismantling-objects) records the same lifecycle.
 
+## Event-driven demand and supply matching
+
+Use a hybrid logistics model: consumers retain demand, sources retain available supply
+or eligible work opportunities, and relevant changes on either side trigger matching.
+Demand and supply are facts that persist while unmatched, rather than one-shot messages
+whose unsuccessful handling loses the opportunity to start work.
+
+| Link | Primary demand or supply origin |
+| --- | --- |
+| Quarry to warehouse | A ready quarry offers an eligible extraction opportunity and seeks the nearest eligible warehouse with demand |
+| Warehouse to production | The production facility requests its required input materials |
+| Production to warehouse | A finished result creates an offer for outbound delivery |
+| Warehouse to construction | The construction site requests required materials |
+| Warehouse to warehouse | Stock, demand, role restrictions, and balancing rules determine eligible pairs |
+
+An extraction offer is not yet an extracted item or accepted task. Production and its
+outbound delivery remain separate jobs; this matching model does not decide production's
+output-slot policy or how much input a facility buffers in advance.
+
+An existing warehouse deficit can start work when a quarry's extraction place becomes
+free; an already ready quarry can start when warehouse demand appears. Stock availability,
+finished outputs, lifecycle changes, and other relevant prerequisites likewise cause affected
+work to be reconsidered. Combine repeated notifications and process matching in bounded
+batches. Find eligible candidates through scoped indexes or reusable search results without
+polling unchanged objects, broadcasting every deficit to all sources, or scanning the world.
+
+At acceptance, coherently commit the source effects, cargo ownership, required operating
+payment, and destination capacity reservation where required. Account for accepted incoming
+quantity against remaining demand. A warehouse's incoming promises count against demand
+but cannot be offered as available source stock. A failed or deferred match creates no
+accepted obligation and leaves unmet demand discoverable for later reconsideration.
+Accepted work retains its existing accounting, completion, and retry guarantees.
+
+Permitted transfer directions and role preferences apply regardless of which side triggered
+the search. Matching is a logical responsibility of simulation; its concrete queues, indexes,
+candidate arbitration, ownership, and execution topology remain under **WH-03**, **SIM-12**,
+and **SIM-08**. The first prototype implements the quarry-to-warehouse case; other links
+enter scope with their respective features.
+
+## Warehouse roles and balancing
+
+The author's warehouse-role notes describe planned inter-warehouse behavior. These roles
+are not implemented and do not change the first quarry prototype's scope. All roles accept
+eligible goods from extraction and production and supply production and construction;
+their differences concern warehouse-to-warehouse transfers:
+
+| Role | Receives from other warehouses | Sends to other warehouses |
+| --- | --- | --- |
+| Requesting | Normal and providing, with no role-based preference between those sources | None, including other requesting warehouses |
+| Normal | Normal and providing, preferring providing sources | Normal and requesting, preferring requesting destinations |
+| Providing | None | Normal and requesting, preferring requesting destinations |
+
+Normal warehouses seek proportional stock balance with other normal warehouses in their
+local road-connected area. Only this balancing uses transfers between nearest neighbors
+in the warehouse chain. Other permitted inter-warehouse transfers, including supplies to
+requesting warehouses, may go directly to an eligible destination without relay through
+each intermediate normal warehouse. Role restrictions, priorities, and the applicable
+supply-area and transport rules still apply; their concrete range and discovery policies
+remain under **WH-03** and **SIM-17**. Road connectivity belongs to later logistics;
+first-version quarry transport retains its terrain-independent policy.
+
+An enabled normal warehouse may supply requesting warehouses, production, and construction
+even when that takes its stock below its own target. The target drives replenishment;
+it is not a protected minimum inventory. Such departures remove actual available stock
+and may create new replenishment demand.
+
+Balancing must use hysteresis so small changes in relative fill do not repeatedly enable
+and disable new balancing work or schedule opposite-direction transfers. Already accepted
+deliveries complete under their fixed plans; hysteresis governs only new balancing starts.
+Compare proportional fill with accepted incoming quantities included, so goods already
+promised do not provoke redundant balancing. Exact activation and stopping thresholds
+and the transfer-quantity rule remain to be designed and tuned.
+For equal-capacity warehouses, moving one unit from stock 40/39 merely swaps the imbalance
+to 39/40 and must not become an endless balancing exchange. This hysteresis is specific
+to normal-warehouse balancing: the agreed one-block deficit is still sufficient to resume
+quarry replenishment, and deliveries to requesting warehouses, production, and construction
+do not inherit a balancing threshold.
+
+These transfer policies govern the [event-driven matching model](#event-driven-demand-and-supply-matching).
+Concrete source selection, priority arbitration, balancing thresholds, and supply areas
+remain open under **WH-03**.
+
 ## Automated extraction and delivery to storage
 
 Mining one block in a designated zone and hauling its yield to the nearest eligible warehouse form one task. Select the destination before mining begins. At acceptance the warehouse must accept the yielded material, have room for it, and allow new work under its lifecycle rules. First-version quarry transport uses the terrain-independent transport policy below without terrain-reachability checks. Reserve that capacity and pay the operating cost of both phases at task start. If no eligible destination is available, the block stays in place and work waits. The task finishes when the warehouse receives the cargo against its reservation.
