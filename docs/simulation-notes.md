@@ -413,7 +413,7 @@ shrink or move the reference box as extraction or construction proceeds, and do 
 this range test from each work cell. Demand, material, stock, capacity, lifecycle, and other
 start prerequisites still apply independently.
 
-Keep the actual work cell as the reference for selecting the nearest eligible warehouse.
+The agreed reference for selecting the nearest eligible warehouse is the actual work cell.
 The whole-object range test defines a shared spatial candidate set, not one warehouse
 ordering for every cell. Reuse that candidate geometry across tasks; warehouse registration,
 removal, or geometry changes can affect it, while ordinary stock changes affect current
@@ -422,10 +422,12 @@ returns.
 
 A baseline nearest search can filter current prerequisites and take the minimum squared
 wrapped distance from the work cell in one pass, without sorting all candidates or taking
-a square root per comparison. More elaborate indexes or a reusable center-based ordering
-may accelerate this lookup while preserving the block-relative result. Measure start rates,
-candidate counts, and total processing cost before adopting center-relative selection as
-a gameplay simplification; no performance win for that change has been established.
+a square root per comparison. The expected working case is that the sphere of radius
+`object_radius + 100 metres` yields a candidate list small enough for this local scan.
+Validate that expectation under **SIM-03** by measuring candidate counts and lookup cost
+against task-start rates, object sizes, and warehouse density. More elaborate indexes or
+a reusable center-based ordering may accelerate lookup while preserving the block-relative
+selection rule.
 
 This is an intentional enclosing-sphere approximation, not the exact distance to the box
 or a maximum journey length. It can include warehouses more than 100 metres from the actual
