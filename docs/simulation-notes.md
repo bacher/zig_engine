@@ -389,6 +389,45 @@ candidate arbitration, ownership, and execution topology remain under **WH-03**,
 and **SIM-08**. The first prototype implements the quarry-to-warehouse case; other links
 enter scope with their respective features.
 
+## Supply reach and actual haul distance
+
+For quarry extraction and construction supply, evaluate warehouse range for the whole
+object using its original designated bounding box. Let Co be the object's geometric center,
+Cw the warehouse's stable geometric center, and w, l, h the object's full width, length,
+and depth/height in metres. Define:
+
+```text
+object_radius = sqrt(w*w + l*l + h*h) / 2
+supply_distance = max(0, euclidean_distance(Cw, Co) - object_radius)
+eligible_by_range = supply_distance <= 100 metres
+```
+
+Use the whole physical box dimensions, including every designated block. Compute centers
+in locally unwrapped X coordinates and use the shortest wrapped X displacement in the
+distance. The warehouse center is based on its registered geometry and does not move
+with stock rearrangement or changes to active capacity. Clamping a negative distance to
+zero does not change eligibility.
+
+Spatial eligibility is the same for every cell of that quarry or construction site. Do not
+shrink or move the reference box as extraction or construction proceeds, and do not repeat
+this range test from each work cell. Demand, material, stock, capacity, lifecycle, and other
+start prerequisites still apply independently.
+
+This is an intentional enclosing-sphere approximation, not the exact distance to the box
+or a maximum journey length. It can include warehouses more than 100 metres from the actual
+surface of an elongated object. A permitted warehouse serves the entire object even when
+some individual work cells are farther away.
+
+Actual transport time and food cost use the specific extracted block or construction
+placement cell and the warehouse's transport endpoint under the agreed displacement
+formulas. Do not use the adjusted supply distance or the object's center to shorten a
+task's journey. Accepted schedules retain the existing fixed-plan rules.
+
+The object radius can be computed once. Candidate eligibility can use squared center
+distance against `(100 + object_radius)^2`, avoiding a square root for every candidate.
+Exact warehouse endpoint geometry and remaining supply-range policies belong to **SIM-17**
+and **WH-03**.
+
 ## Warehouse roles and balancing
 
 The author's warehouse-role notes describe planned inter-warehouse behavior. These roles
@@ -410,6 +449,25 @@ each intermediate normal warehouse. Role restrictions, priorities, and the appli
 supply-area and transport rules still apply; their concrete range and discovery policies
 remain under **WH-03** and **SIM-17**. Road connectivity belongs to later logistics;
 first-version quarry transport retains its terrain-independent policy.
+
+Road-connected balancing between normal warehouses is exempt from the 100-metre supply
+limit and may span long distances. A separate large limit, such as 5000 metres, remains an
+option for later design; no such numerical balancing cap has been selected.
+
+The author's proposed neighbor test compares a direct link A-C with a detour through
+a nearer warehouse B. Let R1 be distance A-B, R2 distance A-C, and R3 distance B-C:
+
+```text
+allow_direct_neighbor = (R1 + R3) / R2 > 1.25
+```
+
+This expresses a 25% detour tolerance, but the complete neighbor algorithm is not yet
+selected. In particular, applying the test alone can disconnect balancing on a connected
+road: warehouses at coordinates 0, 1, 100, and 101 each retain only their nearby partner.
+The proposed correction is to let B exclude A-C only when R3 < R2 as well, so that B
+actually approaches C. This correction, comparison against multiple nearer warehouses,
+the geometric-versus-road distance metric, and symmetry/connectivity of the resulting
+neighbor graph still need to be settled before implementation.
 
 An enabled normal warehouse may supply requesting warehouses, production, and construction
 even when that takes its stock below its own target. The target drives replenishment;
@@ -442,7 +500,7 @@ Resume demand processing in response to relevant changes. Stock removal, warehou
 
 Unmet demand remains pending when no task can start. Reconsider affected work when a relevant prerequisite changes, such as an extraction place becoming free or food becoming available. Find affected work without continuously polling unchanged warehouses or scanning all warehouses and quarries. These rules partially resolve **SIM-12** and **WH-03**; concrete queues and indexes, notification reliability, processing budgets, and allocation among competing suppliers remain open.
 
-For the first version, select the nearest otherwise eligible warehouse by straight-line distance from the extraction site, taking wrapped X into account. Transport ignores surrounding terrain and uses axis-aligned movement without diagonal segments: couriers may pass through walls and cross unsupported space. Do not search for a traversable route or require a walking path into or out of the quarry, an exit ramp, or a walkable warehouse endpoint. Demand, capacity, payment, lifecycle, structural safety, and extraction-order rules still apply. Both phases retain their accepted simulation-time schedule and cost under the timing rules below.
+For the first version, filter warehouses by the [whole-quarry supply reach](#supply-reach-and-actual-haul-distance), then select the nearest otherwise eligible warehouse by straight-line distance from the extraction site, taking wrapped X into account. Transport ignores surrounding terrain and uses axis-aligned movement without diagonal segments: couriers may pass through walls and cross unsupported space. Do not search for a traversable route or require a walking path into or out of the quarry, an exit ramp, or a walkable warehouse endpoint. Demand, capacity, payment, lifecycle, structural safety, and extraction-order rules still apply. Both phases retain their accepted simulation-time schedule and cost under the timing rules below.
 
 Add terrain-aware route search in a later iteration. Early versions of that routing will likely allow flying couriers to reach places inaccessible under current player movement rules; this is a direction to explore, not a selected flight or traversal model. Define those movement rules and reconsider destination search when routing enters scope. Clients may adapt presentation independently, without making successful extraction or delivery depend on a visually traversable path.
 

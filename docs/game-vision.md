@@ -253,6 +253,14 @@ within the applicable supply and transport rules. Concrete balancing thresholds 
 An ordinary warehouse may supply requesting warehouses, production, and construction below
 its own target stock; that target creates replenishment demand rather than a protected reserve.
 
+[Quarry and construction supply reach](simulation-notes.md#supply-reach-and-actual-haul-distance)
+is limited to 100 metres after subtracting half the object's full bounding-box diagonal
+from the warehouse-to-object center distance. Use the original box throughout the object's
+work, so a warehouse is spatially eligible for every work cell or none. Actual transport
+uses the specific work cell and warehouse endpoint for its timing and cost. Road-connected
+normal-warehouse balancing is exempt from this 100-metre limit; a large optional cap and
+the exact neighbor-selection rule remain open.
+
 ### Stopping, reactivating, and dismantling objects
 
 Stopping and dismantling are separate actions. A player can stop a simulation object without destroying it. It then accepts no new work, but already accepted operations and deliveries complete normally. A workstation finishes its current operation; a warehouse continues receiving deliveries already committed to it. These completions do not automatically enable new work on the stopped object.
