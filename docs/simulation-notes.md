@@ -413,6 +413,20 @@ shrink or move the reference box as extraction or construction proceeds, and do 
 this range test from each work cell. Demand, material, stock, capacity, lifecycle, and other
 start prerequisites still apply independently.
 
+Keep the actual work cell as the reference for selecting the nearest eligible warehouse.
+The whole-object range test defines a shared spatial candidate set, not one warehouse
+ordering for every cell. Reuse that candidate geometry across tasks; warehouse registration,
+removal, or geometry changes can affect it, while ordinary stock changes affect current
+admission eligibility. A temporarily full warehouse must remain discoverable when demand
+returns.
+
+A baseline nearest search can filter current prerequisites and take the minimum squared
+wrapped distance from the work cell in one pass, without sorting all candidates or taking
+a square root per comparison. More elaborate indexes or a reusable center-based ordering
+may accelerate this lookup while preserving the block-relative result. Measure start rates,
+candidate counts, and total processing cost before adopting center-relative selection as
+a gameplay simplification; no performance win for that change has been established.
+
 This is an intentional enclosing-sphere approximation, not the exact distance to the box
 or a maximum journey length. It can include warehouses more than 100 metres from the actual
 surface of an elongated object. A permitted warehouse serves the entire object even when
@@ -454,20 +468,21 @@ Road-connected balancing between normal warehouses is exempt from the 100-metre 
 limit and may span long distances. A separate large limit, such as 5000 metres, remains an
 option for later design; no such numerical balancing cap has been selected.
 
-The author's proposed neighbor test compares a direct link A-C with a detour through
-a nearer warehouse B. Let R1 be distance A-B, R2 distance A-C, and R3 distance B-C:
+The neighbor test compares a direct link A-C with a detour through a nearer warehouse B.
+Let R1 be distance A-B, R2 distance A-C, and R3 distance B-C. B may exclude direct
+neighbor C only when both conditions hold:
 
 ```text
-allow_direct_neighbor = (R1 + R3) / R2 > 1.25
+exclude_direct_neighbor_via_B = (R3 < R2) && (R1 + R3 <= 1.25 * R2)
 ```
 
-This expresses a 25% detour tolerance, but the complete neighbor algorithm is not yet
-selected. In particular, applying the test alone can disconnect balancing on a connected
-road: warehouses at coordinates 0, 1, 100, and 101 each retain only their nearby partner.
-The proposed correction is to let B exclude A-C only when R3 < R2 as well, so that B
-actually approaches C. This correction, comparison against multiple nearer warehouses,
-the geometric-versus-road distance metric, and symmetry/connectivity of the resulting
-neighbor graph still need to be settled before implementation.
+This combines the agreed 25% detour tolerance with the agreed requirement that B actually
+approaches C. If R3 >= R2, that intermediary cannot exclude C even when its detour is
+short. Without the progress condition, warehouses on one road at coordinates 0, 1, 100,
+and 101 would each retain only their nearby partner, disconnecting balancing between the
+two pairs. Comparison against multiple nearer warehouses, the geometric-versus-road
+distance metric, and symmetry/connectivity of the complete neighbor graph remain to be
+settled before implementation.
 
 An enabled normal warehouse may supply requesting warehouses, production, and construction
 even when that takes its stock below its own target. The target drives replenishment;

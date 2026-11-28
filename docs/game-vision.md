@@ -259,7 +259,11 @@ from the warehouse-to-object center distance. Use the original box throughout th
 work, so a warehouse is spatially eligible for every work cell or none. Actual transport
 uses the specific work cell and warehouse endpoint for its timing and cost. Road-connected
 normal-warehouse balancing is exempt from this 100-metre limit; a large optional cap and
-the exact neighbor-selection rule remain open.
+the complete neighbor-graph algorithm remain open. A nearer intermediary may exclude a
+direct balancing neighbor only if it is closer to that neighbor and its detour is at most
+1.25 times the direct distance. Within the permitted supply area, nearest-warehouse
+selection retains the actual work cell as its reference; shared candidate data can be
+reused without adopting one center-relative ordering for the entire object.
 
 ### Stopping, reactivating, and dismantling objects
 
