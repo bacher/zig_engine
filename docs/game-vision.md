@@ -243,6 +243,11 @@ Quarries primarily seek destinations, production/construction request inputs, an
 outputs request removal. Transfer directions and role preferences apply independently of
 the trigger. Concrete indexes, arbitration, and execution topology remain to be designed.
 
+Competing eligible quarries receive warehouse demand in successful task-acceptance order,
+with incoming reservation and demand reduction committed together. Bounded processing
+provides opportunities across quarries and regions; demand allocation has no equal-share
+quota or additional nearest-quarry requirement.
+
 Planned [warehouse roles and balancing](simulation-notes.md#warehouse-roles-and-balancing)
 distinguish requesting, normal, and providing storage by their permitted inter-warehouse
 transfers. All three accept extraction/production output and supply production/construction.

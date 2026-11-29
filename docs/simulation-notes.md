@@ -383,9 +383,21 @@ but cannot be offered as available source stock. A failed or deferred match crea
 accepted obligation and leaves unmet demand discoverable for later reconsideration.
 Accepted work retains its existing accounting, completion, and retry guarantees.
 
+When several eligible quarries compete for the same warehouse deficit, the first
+successfully accepted task gets the demand, including its incoming-capacity reservation.
+Preliminary planning or starting a check creates no priority or reservation. After each
+acceptance, later starts use the remaining demand; if it is exhausted, they wait or consider
+another eligible destination under the existing nearest-warehouse rule.
+
+Use bounded processing batches and give different quarries and regions opportunities to
+progress. This is scheduler fairness, not a guarantee that scarce demand is divided equally.
+There are no quarry allocation quotas or additional requirement that a warehouse choose
+its nearest quarry; each quarry still chooses its nearest eligible warehouse from the
+actual work cell.
+
 Permitted transfer directions and role preferences apply regardless of which side triggered
 the search. Matching is a logical responsibility of simulation; its concrete queues, indexes,
-candidate arbitration, ownership, and execution topology remain under **WH-03**, **SIM-12**,
+priority arbitration, ownership, and execution topology remain under **WH-03**, **SIM-12**,
 and **SIM-08**. The first prototype implements the quarry-to-warehouse case; other links
 enter scope with their respective features.
 
