@@ -310,9 +310,34 @@ Repeated processing is allowed, but repeated effects are not. Retrying the same 
 
 These are logical consistency requirements, including operations spanning ownership boundaries, not a requirement for a universal world transaction system or any particular lock or queue. Their implementation must preserve authoritative accounting while retaining the already allowed lag in client publication and eligible condition checks.
 
-Saved and recovered task state, paid status, resources, cargo, and results must describe a coherent outcome of these transitions. This does not require synchronous disk persistence after every start or completion. Warehouse Q18 accepts a common capture cut and shared WAL, with coherent loss of recent unsaved progress permitted and no per-item disk synchronization. Save frequency, integration details, and any numeric crash-loss bound remain under **SIM-13**.
+Saved and recovered task state, paid status, resources, cargo, and results must describe a coherent outcome of these transitions. This does not require synchronous disk persistence after every start or completion. Warehouse Q18 accepts a common capture cut and shared WAL, with coherent loss of recent unsaved progress permitted and no per-item disk synchronization. The [save policy](#save-cadence-and-crash-recovery) retains the current cadence without a hard crash-loss limit; concrete capture/recovery integration remains under **SIM-13**.
 
 These task-boundary and duplicate-effect rules partially resolve **SIM-09**. Coordination across components and chunks, recognition of retries, and recovery from partial implementation failures remain to be designed with **SIM-08** and **SIM-13**. **WH-01** now selects aggregate warehouse capacity reservation at departure and reserved handover. [Warehouse Q2](../specs/features/warehouses.md#q2--what-does-active-capacity-restrict) fixes reduced capacity: target 4A, new admission within 6A including present stock and incoming promises, and preservation of existing stock/promises within the full 6N footprint. Capacity changes do not revoke accepted deliveries; A=0 blocks new additions while enabled outgoing work and manual draining remain possible. Cancellation or exceptional gameplay failures stay under **SIM-16**.
+
+## Save cadence and crash recovery
+
+For the first simulation prototype, retain the existing persistence settings: attempt
+autosave every 60 seconds of monotonic real time while the world is open, including pause;
+request base compaction every 600 seconds; and retain save-on-exit. Simulation tasks extend
+the shared world capture/WAL boundary rather than acquiring an independent autosave path.
+
+Keep the current 180-second overdue-save threshold while unsaved work exists, measured
+since the last durable acknowledgement. Starting or retrying a save and releasing captured
+sources do not reset that age. Overdue policy prioritizes completing a save and may permit
+a visible capture-related pause in world changes while rendering and UI remain responsive.
+Source release can resume live work before disk synchronization finishes.
+
+There is no hard maximum crash-loss window and no new policy that halts all world progress
+until a fresh save is durable. Slow or failed saves can extend possible rollback. Only a
+durable WAL commit establishes recoverable progress, and its capture cut may precede its
+acknowledgement: the time since acknowledgement alone does not measure the rollback window.
+
+Recovery restores one coherent cut of terrain, simulation time, tasks, resources, cargo,
+reservations, and player state. Post-cut progress may roll back together; recovery must not
+leave partial transfers or duplicate effects. Measure capture/write cost, recoverable-cut
+freshness, and simulation throughput at representative load under **SIM-03**. This settles
+the cadence and loss-policy portion of **SIM-13**; task records, indexes, and concrete
+capture/recovery mechanisms remain open.
 
 ## Workstation example
 
