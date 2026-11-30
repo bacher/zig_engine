@@ -342,6 +342,11 @@ A player may stop a workstation. It stops accepting new work, finishes already a
 
 ## Stopping is separate from dismantling
 
+For the first simulation version, Stop is sufficient: there is no player cancellation
+of already accepted operations or deliveries. Stopping future work preserves completion
+of accepted obligations. This settles the cancellation-feature scope of **SIM-16**;
+exceptional failures still require their own accounting/recovery rules.
+
 Players must be able to withdraw an object from active simulation without destroying it. Stopping closes it to new work while preserving its participation in outstanding obligations until they finish. For example, a stopped warehouse still receives deliveries it has already accepted, but accepts no new ones. Stopping does not cancel accepted work or remove its destination.
 
 Once outstanding operations and deliveries finish, the object remains intact and inactive. The player can later enable it again or explicitly dismantle it. Stopping does not queue automatic deletion, and dismantling is allowed only after the object has stopped and its outstanding obligations are complete. This avoids requiring a continuously busy object to become idle by chance before it can be taken out of service.
@@ -349,6 +354,30 @@ Once outstanding operations and deliveries finish, the object remains intact and
 The [warehouse lifecycle decision](../specs/features/warehouses.md#q4--empty-is-not-obligation-free-wh-04) applies this rule to both incoming and outgoing automatic deliveries, keeps manual extraction available while stopping/stopped, and requires stopped, empty, obligation-free storage for unregister or material change. Material change preserves registration and stopped status; only explicit Enable reopens automatic admission. Accepted warehouse deliveries finish normally, and save/load retains the stopped intent and outstanding work.
 
 These are gameplay rules, not a selected lifecycle implementation. The scope of general production follow-up obligations, including later output-delivery work, remains under SIM-15. The [game vision](game-vision.md#stopping-reactivating-and-dismantling-objects) records the same lifecycle.
+
+## Future warehouse Retire mode
+
+Retire is planned after the first simulation version. It prioritizes evacuating stored
+goods, with normal warehouses as the preferred recipients. Evacuation requires new
+outgoing deliveries, so Retire is distinct from Stop's refusal of all new automatic work.
+
+A normal warehouse in Retire may send goods over roads to other normal warehouses
+without the 100-metre supply limit. This is an evacuation delivery, separate from ordinary
+normal-warehouse balancing; balancing-only nearest-neighbor restrictions do not govern
+this transfer. Other range policies remain under **WH-03** and **SIM-17**.
+
+Retire preserves accepted incoming and outgoing deliveries, their cargo, and capacity
+promises. An accepted arrival may add goods that then need evacuation. All new evacuation
+deliveries still require ordinary destination capacity reservations and lifecycle admission.
+Priority alone does not waive those checks or authorize discarding goods. Empty stock
+with outstanding obligations is still insufficient for unregister or dismantling.
+
+Before implementation, **WH-06** must settle new incoming admission and replenishment
+demand while retiring; role exceptions, especially requesting warehouses' normal export
+prohibition; which fallback recipients are allowed; whether receiving buffer space above
+the normal target may be used; priority arbitration; and entry, cancellation of the mode,
+and transition after evacuation. No automatic deletion or completed-evacuation mode change
+is selected. These future decisions do not expand the first prototype.
 
 ## Event-driven demand and supply matching
 
@@ -590,7 +619,7 @@ In the first version, calculate travel duration when the delivery starts and do 
 
 Visualization may adjust the NPC's motion to fit current terrain, for example to avoid walking through the air after terrain changes. This is purely visual and must not feed changes back into simulation state, travel timing, food costs, or delivery outcomes. It does not introduce simulation route checks, including when the NPC is observed by several players.
 
-The [travel policy](game-vision.md#responding-to-world-changes-during-travel) applies this simplification to active deliveries; updated routing information serves new deliveries. Stopping a destination preserves already accepted deliveries, and ordinary player dismantling cannot remove it while those obligations remain. Explicit order cancellation and exceptional failures are separate questions whose cargo and task outcomes remain unspecified; they do not introduce route checks in the first version.
+The [travel policy](game-vision.md#responding-to-world-changes-during-travel) applies this simplification to active deliveries; updated routing information serves new deliveries. Stopping a destination preserves already accepted deliveries, and ordinary player dismantling cannot remove it while those obligations remain. Player cancellation of accepted work is outside the first version. Exceptional failures still need cargo and task outcomes under SIM-16; they do not introduce route checks in the first version.
 
 ## NPC movement does not create congestion
 

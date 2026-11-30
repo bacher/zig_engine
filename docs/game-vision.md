@@ -272,11 +272,20 @@ reused without adopting one center-relative ordering for the entire object.
 
 ### Stopping, reactivating, and dismantling objects
 
+The first simulation version uses Stop without player cancellation of accepted operations
+or deliveries; accepted obligations finish normally.
+
 Stopping and dismantling are separate actions. A player can stop a simulation object without destroying it. It then accepts no new work, but already accepted operations and deliveries complete normally. A workstation finishes its current operation; a warehouse continues receiving deliveries already committed to it. These completions do not automatically enable new work on the stopped object.
 
 After its outstanding obligations finish, the object remains intact and inactive until the player explicitly enables it again. The player may instead dismantle it once it has stopped and all outstanding operations and deliveries are complete. Stopping does not request or trigger automatic deletion.
 
 This lets players take even a continuously busy object out of service while preserving accepted work. The [warehouse lifecycle](../specs/features/warehouses.md#q4--empty-is-not-obligation-free-wh-04) keeps manual extraction available while stopped and requires all accepted deliveries to finish and stored goods to be removed before unregister or material change. General production follow-up obligations remain separately specified. The [simulation notes](simulation-notes.md#stopping-is-separate-from-dismantling) preserve these boundaries without selecting an implementation.
+
+A later [warehouse Retire mode](simulation-notes.md#future-warehouse-retire-mode) will
+prioritize emptying stock, preferably into normal warehouses. A normal warehouse in that
+mode may evacuate goods over roads to other normal warehouses beyond the 100-metre limit.
+Accepted deliveries keep their obligations; the remaining admission, role, and mode-transition
+rules are future design work. Retire is not part of the first simulation version.
 
 ### Food as the cost of labor and delivery
 
@@ -446,7 +455,7 @@ In the first version, an active delivery's route is not rechecked or replanned a
 
 Visualization may adapt the displayed motion to current terrain, for example to keep an NPC from walking through the air where a bridge used to be. These adjustments are purely visual: they must not change authoritative world state, travel progress, arrival time, food costs, or delivery outcomes. They must not make the simulation depend on whether, or by how many players, the courier is observed.
 
-Completing an accepted journey despite route changes is an intended gameplay rule; its acceptability does not depend on those changes being rare. Stopping a destination does not cancel its accepted deliveries, and ordinary player dismantling cannot remove it while they remain outstanding. Explicit order cancellation and exceptional failures still need cargo and task policies; they do not introduce route revalidation in the first version. These choices guide the upcoming simulation and do not describe implemented courier behavior.
+Completing an accepted journey despite route changes is an intended gameplay rule; its acceptability does not depend on those changes being rare. Stopping a destination does not cancel its accepted deliveries, and ordinary player dismantling cannot remove it while they remain outstanding. Player cancellation of accepted work is outside the first version. Exceptional failures still need cargo and task policies; they do not introduce route revalidation in the first version. These choices guide the upcoming simulation and do not describe implemented courier behavior.
 
 ### Routing across roads and terrain
 
@@ -496,7 +505,7 @@ The [simulation open questions](simulation-open-questions.md) turn the simulatio
 | --- | --- |
 | Economy and power | Food-only energy versus separate fuel/electricity; which progression stages earn their complexity. |
 | Logistics | Hybrid matching implementation, supply radii, food payment source, allocation between competing jobs, priority arbitration, balancing thresholds, replenishment controls, and non-warehouse production obligations when stopping or dismantling. All required resources are consumed at the start of an operation or delivery. |
-| Routing | Mixed terrain versus road-centered travel; route representation; visual adaptation to changed terrain; cargo/task outcomes for explicit order cancellation and exceptional failures. Active routes are not rechecked in the first version; destinations cannot be dismantled while deliveries remain outstanding. |
+| Routing | Mixed terrain versus road-centered travel; route representation; visual adaptation to changed terrain; cargo/task outcomes for future cancellation and exceptional failures. Active routes are not rechecked in the first version; destinations cannot be dismantled while deliveries remain outstanding. |
 | Settlements | Building recognition, service coverage, settlement growth, and needs at each technology level, using local workforce rather than persistent individual NPCs. |
 | Construction | Long-term weight/span rules and large-scale concrete workflows. The blueprint specification fixes its first-iteration gameplay; technical resource limits need implementation measurements. |
 | Storage | Spoilage, preservation, permafrost, and food-crate stack behavior. |

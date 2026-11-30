@@ -930,8 +930,15 @@ Keep lifecycle checks local to established task/obligation bookkeeping, without 
 all deliveries or polling each warehouse's world footprint. An initial manual-only version
 may have no delivery obligations, but must preserve the same Stop/Enable and empty-unregister
 contract. Physical state representation, scheduling wake-ups, and shared SIM-15/SIM-16
-production/cancellation details remain implementation or separate simulation work; no
+production obligations and exceptional-failure details remain implementation or separate simulation work; no
 cancel/refund feature or automatic stock disposal is introduced by this decision.
+
+The later [Retire mode](../../docs/simulation-notes.md#future-warehouse-retire-mode) is a
+planned evacuation feature, separate from the implemented Stop/Enable contract above.
+It prioritizes emptying into normal warehouses and permits normal-to-normal evacuation
+over roads beyond 100 metres. New incoming admission, role overrides, destination demand
+versus buffer use, priorities, and mode transitions remain under **WH-06**. Accepted
+obligations retain the established completion guarantees.
 
 ### Q5 — Exact center and ordering
 
