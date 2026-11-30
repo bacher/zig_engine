@@ -25,6 +25,10 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
 
 ## Requirements
 
+R1–R14 describe the implemented designation foundation. The planned strict quarry
+admission below supersedes the permissive registration and per-cell support policy in
+R5/R7/R8 when automated v1 is implemented. Current runtime registration is still permissive.
+
 - R1. Pressing G during gameplay enters extraction selection. Use the blueprint-style frame
   and show the current step and its controls in the upper-right HUD. Entering cancels any unfinished ordinary mining or placement hold. The draft
   and dialog own mouse and keyboard interaction (including E). On exit a held control
@@ -135,7 +139,7 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
   adds metal ore, limestone, clay, and coal, each yielding one block of its own type.
   The current implementation still rejects mining those four materials; the extension
   must include their inventory, warehouse, and persistence flow.
-- Q3. **Who can extract in v1?** Players can manually extract any ordinarily mineable block in the
+- Q3. **Who can extract in the implemented foundation?** Players can manually extract any ordinarily mineable block in the
   zone, including previously placed materials. The usual
   reach, timing, inventory, and structural checks apply. Designating ground grants no
   inventory items and starts no work. Zone retirement and handback are deferred, so even
@@ -143,14 +147,47 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
 
 ## Planned quarry support rules
 
-When checking a new structure outside a designated quarry, treat its whole volume as
-excavated from the moment of registration. A planned warehouse pallet, for example, needs
-a valid foundation even if the stone inside the quarry is eventually removed. Physical
-occupancy still governs player movement and mining. The current implementation uses ordinary
-per-block support checks. For automated mining, the agreed cutoff is the first layer
-containing an unmineable block or a removal whose structural safety cannot be established.
-Use ordinary per-block checks from that layer down. The registration and mining rules are described in the
-[simulation notes](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage).
+**Agreed 2026-11-30; not yet implemented.** Automated v1 accepts only fully extractable
+quarries, and every accepted quarry uses simplified mining. This replaces the earlier
+safe-upper-prefix and ordinary-check fallback proposal.
+
+- R18. Before registering the zone, establish that its entire selected volume can be
+  emptied under every extraction order that v1 permits. Include surviving constructions
+  outside and inside the box and accepted blueprint targets in the completed logical view.
+  A safe final empty box alone does not prove safe intermediate removals, including between
+  constructed cells in the same layer. A nonempty cell without a supported v1 automatic
+  removal outcome prevents admission; immutable deeprock cannot be silently left behind.
+  Reject the whole selection when full extraction is impossible or cannot be established
+  within the supported proof. Missing dependencies may defer validation; they never grant
+  simplified admission. No ownership, claim, or inventory effect precedes successful admission.
+- R19. From admission onward, the whole quarry is air for structural support of every
+  construction outside it, even while physical blocks remain. Enforce this on new
+  placements/blueprints and subsequent outside changes. Include already designated
+  quarries in the hypothetical view, and preserve their extraction guarantees when admitting
+  another zone. Protect still-existing internal constructions during allowed intermediate
+  states. Generated terrain retains its exemption from construction validation.
+- R20. Accepted quarries use the simplified top-down layer scheme throughout their full
+  depth. There is no excluded lower level, partial admission, or ordinary support-check
+  mining mode. Mining must not repeat outside structural searches per block. Per-task
+  checks still establish the current source identity/ownership, supported outcome, resource
+  accounting, demand, and destination reservation. Lack of current warehouse availability,
+  demand, free capacity, or food is an operational wait, not a structural admission failure.
+- R21. Every later mutation, including manual extraction, an outside support edit, or
+  another quarry's registration, must preserve the full-extraction guarantee and the
+  ordering assumptions it relies on. Reject or defer a mutation if this cannot be established
+  before commit. Committing a damaging change and switching the quarry to ordinary checks
+  is not a recovery policy. Save/load must preserve or re-establish the guarantee before
+  simplified work resumes; previously saved permissive zones do not acquire it automatically.
+  Concrete proof maintenance, bounded validation, and format compatibility remain design work.
+
+Admission may be conservative: reject cases outside the supported validation strategy
+instead of searching all possible removal schedules. The guarantee covers the orders
+actually allowed by the simplified scheme.
+
+Physical blocks still govern movement, targeting, and rendering until removed. The current
+implementation and its tests retain R8's ordinary per-cell checks until this planned change
+is implemented. The [simulation notes](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage)
+record the full task, timing, and layer-transition contracts.
 
 ## Planned automated prototype
 
@@ -280,10 +317,11 @@ The shared values live in [extraction_timing.zig](../../src/voxel_app/extraction
   batch THEN one complete surface per affected subscribed chunk exposes the adjoining terrain.
   Mining terrain on the other side exposes the surviving zone cells in the same way.
 
-### Material and timing follow-up
+### Planned follow-ups
 
-AC1–AC22 cover the implemented zone-designation scope. Complete these additional checks
-when implementing R15–R17:
+AC1–AC22 cover the implemented permissive zone-designation scope. Complete the following
+checks when implementing R15–R21; existing support and deeprock handoff tests do not establish
+strict full-volume admission or simplified mining.
 
 - AC23. GIVEN an otherwise legal manual extraction of any of the four raw resources, inside
   or outside a quarry, WHEN it succeeds THEN the source becomes air and the initially empty
@@ -300,6 +338,24 @@ when implementing R15–R17:
   removal before that duration; its progress bar and cancellation use the same duration.
   Material conversions do not change the source duration, placement stays one second,
   and no timing change makes deeprock mineable.
+- AC26. GIVEN existing or accepted planned constructions that lose required support when
+  the proposed quarry is fully empty WHEN registration is checked THEN reject the whole
+  selection before transferring any cells or acquiring claims. An independently supported
+  surrounding construction does not by itself prevent registration.
+- AC27. GIVEN an unsafe intermediate removal, a blocker in a lower layer, or an occupied
+  cell without a supported automatic removal outcome WHEN registration is checked THEN
+  no partial quarry or ordinary-mode lower portion is accepted. Cover immutable deeprock
+  and missing/inconclusive proof data explicitly.
+- AC28. GIVEN an accepted quarry whose physical blocks remain WHEN a new outside placement,
+  blueprint, or destructive edit would rely on those blocks THEN reject that dependency.
+  Cover two nearby quarries whose combined removal would lose an alternative support and
+  still-existing constructed cells inside either zone.
+- AC29. GIVEN an accepted quarry WHEN simplified work runs through every layer, resumes
+  after save/load, or interleaves with manual edits and nearby changes THEN the admitted
+  extraction guarantee remains valid without per-block outside support searches. A mutation
+  that would invalidate it is rejected or deferred before commit. Economic waiting preserves
+  admission, and a saved permissive zone is not treated as certified without validation or an
+  explicit format-compatibility decision.
 
 
 ## Constraints
@@ -347,6 +403,9 @@ confirmed zone remain outside this specification.
   (R15–R17, AC23–AC24). Review saved-value validation and format compatibility explicitly.
 - [ ] T7. Implement the agreed automatic quarry-to-warehouse prototype with save/recovery
   during both phases and client task-state publication, before adding NPC visualization.
+- [ ] T8. Implement strict full-volume quarry admission, the external virtual-air support
+  view, and preservation of the simplified-mining guarantee across all writers and reload
+  (R18–R21, AC26–AC29). Replace the permissive runtime policy and its affected tests together.
 
 ### Validation
 
