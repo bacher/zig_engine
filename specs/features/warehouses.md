@@ -888,8 +888,9 @@ one coherent obligation; their physical storage/coordination is not decided here
 Stopping and reconfiguration must preserve promises. Q4 specifies management/lifecycle;
 Q2 applies capacity reductions immediately while preserving promised physical room in
 the unchanged 6N footprint, including disabled columns. Arrival-only checks with cargo waiting for
-space are not the chosen normal policy. Delayed data/service processing and exceptional
-failure/cancellation still need their own policies without losing cargo or reservations.
+space are not the chosen normal policy. Delayed processing retains cargo and reservations
+until handover; exceptional failures still need their own policies. Player cancellation of
+accepted work is excluded from the first simulation version under SIM-16.
 
 ### Q4 — Empty is not obligation-free (WH-04)
 
@@ -2725,7 +2726,8 @@ require unregister, ordinary rebuilding, and new registration.
 Executor-local warehouse interfaces implement capacity, accepted cargo handover and lifecycle;
 the future scheduler must establish its own routing/payment prerequisites before calling them. Q2/Q3/Q4 fix reduced-capacity demand/admission/layout,
 departure reservations, and stop/enable contracts. Full demand allocation and exceptional
-failure/cancellation remain separate work rather than being implied by excluding the scheduler.
+failure policies remain separate work rather than being implied by excluding the scheduler.
+Player cancellation of accepted work is excluded from the first simulation version under SIM-16.
 
 ## Plan
 
