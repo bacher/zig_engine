@@ -2696,6 +2696,13 @@ pub const WorldDataService = struct {
         defer touched.deinit(self.allocator);
         var chunks = bounds.chunks(world_size);
         while (chunks.next()) |coords| try touched.append(self.allocator, self.layout.encodeChunkCoords(@bitCast(coords)));
+        // Terminal failures must not pin clean sources loaded for this request,
+        // including a prefix promoted before allocation failed. Deferred work
+        // keeps its dependencies so loading one source cannot evict another.
+        errdefer |err| switch (@as(anyerror, err)) {
+            error.DependencyPending, error.CapturePending, error.JournalBackpressure => {},
+            else => for (touched.items) |id| self.evictChunkIfEligible(id),
+        };
         try self.extractionZoneTerrainCapacity(touched.items);
         for (touched.items) |id| if (self.source_holds.contains(id)) {
             if (self.job) |job| job.prioritize(touched.items);
@@ -5725,28 +5732,31 @@ pub const WorldDataService = struct {
         defer candidates.deinit(self.allocator);
         var chunks = self.worker_state.modified_chunks.iterator();
         while (chunks.next()) |entry| {
-            const id = entry.key_ptr.*;
-            const clean_generated = entry.value_ptr.chunk_revision == 0 and (self.catalog == null or self.catalog.?.revision(id) == null);
-            if ((!clean_generated and self.base_revisions.get(id) != entry.value_ptr.chunk_revision) or self.source_holds.contains(id)) continue;
-            var subscribed = false;
-            for (self.clients.items) |client| if (client.subscriptions.contains(id)) {
-                subscribed = true;
-                break;
-            };
-            if (subscribed) continue;
-            var lazy = true;
-            for (entry.value_ptr.metadata.timed.events.items) |timer| if (!timer.kind.isLazy()) {
-                lazy = false;
-                break;
-            };
-            if (!lazy) continue;
-            candidates.append(self.allocator, id) catch return;
+            if (self.chunkEvictable(entry.key_ptr.*, entry.value_ptr)) candidates.append(self.allocator, entry.key_ptr.*) catch return;
         }
-        for (candidates.items) |id| {
-            const removed = self.worker_state.modified_chunks.fetchRemove(id).?;
-            removed.value.deinit(self.worker_state.liveAllocator(self.allocator));
-            _ = self.worker_state.timed_chunks.remove(id);
-        }
+        for (candidates.items) |id| self.evictResidentChunk(id);
+    }
+
+    fn chunkEvictable(self: *const WorldDataService, id: ChunkId, chunk: *const WorldChunk) bool {
+        const clean_generated = chunk.chunk_revision == 0 and (self.catalog == null or self.catalog.?.revision(id) == null);
+        if ((!clean_generated and self.base_revisions.get(id) != chunk.chunk_revision) or self.source_holds.contains(id)) return false;
+        for (self.clients.items) |client| if (client.subscriptions.contains(id)) return false;
+        for (chunk.metadata.timed.events.items) |timer| if (!timer.kind.isLazy()) return false;
+        return true;
+    }
+
+    /// Call only after the current operation has released its terrain borrows.
+    /// Queued requests hold intents; asynchronous encoder borrows are source-held.
+    fn evictChunkIfEligible(self: *WorldDataService, id: ChunkId) void {
+        const chunk = self.worker_state.modified_chunks.getPtr(id) orelse return;
+        if (!self.chunkEvictable(id, chunk)) return;
+        self.evictResidentChunk(id);
+    }
+
+    fn evictResidentChunk(self: *WorldDataService, id: ChunkId) void {
+        const removed = self.worker_state.modified_chunks.fetchRemove(id).?;
+        removed.value.deinit(self.worker_state.liveAllocator(self.allocator));
+        _ = self.worker_state.timed_chunks.remove(id);
     }
 
     fn processTransformations(self: *WorldDataService) void {
@@ -10144,6 +10154,84 @@ test "extraction public material rejection replays without changing mixed terrai
         // no registered warehouse, demand, or capacity reservation.
         try PersistenceFixture.registerZone(try f.service.createClient(), .{ .bounds = .{ .min = source, .size = .{ 1, 1, 1 } } });
     };
+}
+
+test "extraction rejected cold zones release clean sources including partial promotion under a small live budget" {
+    const block_bytes = @sizeOf(@import("world_chunk_data.zig").WorldChunkData);
+    const f = try PersistenceFixture.init(.{ .live_bytes = 3 * block_bytes + 8192 });
+    defer f.deinit();
+    const client = try f.service.createClient();
+    const dirty: [3]u32 = .{ 10, 10, 65 };
+    const accepted: [3]u32 = .{ 11, 10, 65 };
+    try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = dirty, .action = .{ .put = .coal } }));
+    try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = accepted, .action = .{ .put = .metal_ore } }));
+    const retained_bytes = f.service.budget.?.stats().used;
+    try std.testing.expect(retained_bytes >= block_bytes);
+    for (0..16) |index| {
+        const request: extraction_zone_commands.Registration = .{ .bounds = .{
+            .min = .{ @intCast(index % 4 * CHUNK_SIZE), @intCast(index / 4 * CHUNK_SIZE), 0 },
+            .size = .{ 1, 1, 1 },
+        } };
+        const submitted = try client.tryRegisterExtractionZone(request);
+        const rejected = try PersistenceFixture.waitZoneResult(client, submitted.command, request);
+        try std.testing.expectEqual(.unsupported_material, rejected.status);
+        try std.testing.expect(client.acknowledgeExternalCommand(submitted.command));
+        try std.testing.expectEqual(retained_bytes, f.service.budget.?.stats().used);
+    }
+    // Two cold chunks fit beside the dirty source. A third fails promotion,
+    // before material collection; the already-promoted prefix must be released.
+    const oversized: extraction_zone_commands.Registration = .{ .bounds = .{ .min = .{ 0, 0, 0 }, .size = .{ 1, 3 * CHUNK_SIZE, 1 } } };
+    const submitted = try client.tryRegisterExtractionZone(oversized);
+    const failed = try PersistenceFixture.waitZoneResult(client, submitted.command, oversized);
+    try std.testing.expectEqual(.resource_exhausted, failed.status);
+    try std.testing.expect(client.acknowledgeExternalCommand(submitted.command));
+    try std.testing.expect(f.service.budget.?.stats().rejections != 0);
+    try std.testing.expectEqual(retained_bytes, f.service.budget.?.stats().used);
+
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = accepted, .size = .{ 1, 1, 1 } } });
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    const reopened = try f.service.createClient();
+    const dirty_result = try PersistenceFixture.operationResult(reopened, .{ .block = dirty, .action = .remove });
+    try std.testing.expectEqual(OperationStatus.success, dirty_result.status);
+    try std.testing.expectEqual(rules.BlockType.coal, dirty_result.mined_type.?);
+    const zone_result = try PersistenceFixture.operationResult(reopened, .{ .block = accepted, .action = .remove });
+    try std.testing.expectEqual(OperationStatus.success, zone_result.status);
+    try std.testing.expectEqual(rules.BlockType.metal_ore, zone_result.mined_type.?);
+}
+
+test "extraction source cleanup preserves dirty WAL subscribed and borrowed data with ordinary eviction rules" {
+    const a = std.testing.allocator;
+    var fixture: BlueprintSaveFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const state = &service.worker_state;
+    var ids: [6]ChunkId = undefined;
+    for (&ids, 0..) |*id, x| {
+        const coords: ChunkCoords = .{ @intCast(x), 0, 0 };
+        id.* = test_layout.encodeChunkCoords(coords);
+        try state.ensureResident(a, coords);
+    }
+    // IDs 0 and 1 are clean generated and installed-base data. The remaining
+    // sources have unsaved edits, WAL-only durability, a subscriber, or a borrow.
+    state.modified_chunks.getPtr(ids[1]).?.chunk_revision = 5;
+    try service.base_revisions.put(a, ids[1], 5);
+    state.modified_chunks.getPtr(ids[2]).?.chunk_revision = 7;
+    try service.base_revisions.put(a, ids[2], 6);
+    state.modified_chunks.getPtr(ids[3]).?.chunk_revision = 8;
+    try service.base_revisions.put(a, ids[3], 7);
+    try service.wal_revisions.put(a, ids[3], 8);
+    try fixture.client.subscriptions.put(a, ids[4], .{ .id = 1, .mode = .blocks });
+    const borrowed = persistence.Source.freeze(ids[5], 1, state.modified_chunks.getPtr(ids[5]).?);
+    try service.source_holds.put(a, ids[5], 1);
+    for (ids) |id| service.evictChunkIfEligible(id);
+    try std.testing.expect(!state.modified_chunks.contains(ids[0]));
+    try std.testing.expect(!state.modified_chunks.contains(ids[1]));
+    for (ids[2..]) |id| try std.testing.expect(state.modified_chunks.contains(id));
+    try std.testing.expectEqual(@intFromEnum(rules.BlockType.deeprock), borrowed.blocks.?[0]);
+    try std.testing.expectEqual(@as(u64, 7), state.modified_chunks.get(ids[2]).?.chunk_revision);
+    try std.testing.expectEqual(@as(u64, 8), state.modified_chunks.get(ids[3]).?.chunk_revision);
 }
 
 test "extraction claims conflict in both registration orders with blueprint cavities and warehouse clearance" {
