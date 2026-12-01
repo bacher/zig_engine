@@ -1,5 +1,5 @@
-//! Admission-only external support. Physical ownership and terrain are never
-//! changed by this view; every designated quarry is hypothetical air.
+//! Admission-only support. Physical ownership and terrain are never changed by
+//! this view; other designated quarries are always hypothetical air.
 const std = @import("std");
 const engine = @import("engine");
 const rules = @import("block_rules.zig");
@@ -12,7 +12,7 @@ pub const Dependencies = std.AutoHashMapUnmanaged(consts.ChunkId, void);
 pub const Limits = struct {
     /// Includes discovery, selected sources, and on-demand support reads.
     max_dependency_chunks: usize = 4 * (geometry.Budgets{}).max_source_chunks,
-    /// Total for one command, including both worlds and dependency retries.
+    /// Total for one command: internal roots, external comparisons, and retries.
     max_reads: usize = 16 * (geometry.Budgets{}).max_cells,
 };
 /// Roots counts validator passes, including a baseline or a repeated cold prefix.
@@ -47,6 +47,8 @@ pub fn retainDependency(allocator: std.mem.Allocator, dependencies: *Dependencie
 }
 
 pub const View = struct {
+    const Candidate = union(enum) { empty, present, surviving_root: geometry.Cell };
+
     allocator: std.mem.Allocator,
     physical: rules.Reader,
     blueprints: *const runtime.State,
@@ -54,9 +56,10 @@ pub const View = struct {
     candidate: geometry.Bounds,
     dependencies: *Dependencies,
     limits: Limits,
+    max_checks: usize = (geometry.Budgets{}).max_cells,
     reads: usize = 0,
     checks: usize = 0,
-    candidate_empty: bool = true,
+    candidate_state: Candidate = .empty,
     changed_read: bool = false,
     failure: ?anyerror = null,
 
@@ -73,9 +76,14 @@ pub const View = struct {
         }
         self.reads += 1;
         if (self.candidate.contains(self.physical.layout.size_in_blocks[0], cell)) {
+            if (self.candidate_state == .surviving_root) {
+                const root = self.candidate_state.surviving_root;
+                if (cell[2] >= root[2] and !std.mem.eql(u32, &cell, &root)) return .none;
+                return self.physical.block_at(self.physical.context, cell);
+            }
             const actual = self.physical.block_at(self.physical.context, cell) orelse return null;
             self.changed_read = self.changed_read or actual != .none;
-            return if (self.candidate_empty) .none else actual;
+            return if (self.candidate_state == .empty) .none else actual;
         }
         if (self.zones.recordAt(cell) != null) return .none;
         const id = self.physical.layout.encodeChunkCoords(.{ @intCast(cell[0] / consts.CHUNK_SIZE), @intCast(cell[1] / consts.CHUNK_SIZE), @intCast(cell[2] / consts.CHUNK_SIZE) });
@@ -92,9 +100,10 @@ pub const View = struct {
         return self.physical.isImmutable(.{ cell[0], cell[1], cell[2] });
     }
 
-    fn checkWorld(self: *View, cell: geometry.Cell, candidate_empty: bool) !?rules.Failure {
+    fn checkWorld(self: *View, cell: geometry.Cell, candidate_state: Candidate) !?rules.Failure {
+        if (self.checks >= self.max_checks) return error.QuarrySupportUnproven;
         self.checks += 1;
-        self.candidate_empty = candidate_empty;
+        self.candidate_state = candidate_state;
         self.changed_read = false;
         var validator: rules.Validator = .{ .allocator = self.allocator, .reader = self.reader(), .cache_limit = 8192 };
         defer validator.deinit();
@@ -109,16 +118,32 @@ pub const View = struct {
     /// Compare the same completed world with only the candidate restored; both
     /// passes and every retry share the command's total read allowance.
     pub fn check(self: *View, cell: geometry.Cell) !?rules.Failure {
-        const removed = (try self.checkWorld(cell, true)) orelse return null;
+        const removed = (try self.checkWorld(cell, .empty)) orelse return null;
         // Resolve unknown reads before deciding that this root is unrelated.
         if (removed.reason == .missing_data) return removed;
         if (!self.changed_read) return null;
-        const baseline = (try self.checkWorld(cell, false)) orelse return removed;
+        const baseline = (try self.checkWorld(cell, .present)) orelse return removed;
         if (baseline.reason == .missing_data or baseline.reason == .support_search_limit) return baseline;
         if (removed.reason == .support_search_limit) return removed;
         // Both views establish an ordinary unsupported outcome. Registration
         // cannot be blamed for an existing invalid pallet or soil footprint.
         return null;
+    }
+
+    /// While this root survives, top-down removal cannot have touched lower
+    /// candidate cells. Upper cells are unread by ordinary support rules. Its
+    /// least-support state therefore retains the root and lower cells, masking
+    /// every peer in its layer. Adding same-layer peers only adds horizontal
+    /// routes or independent crushed bridges: direct sources/platforms below
+    /// the layer and the crushed run length stay fixed, and minimum-height
+    /// route selection preserves existing support. No insertion-legality or
+    /// natural-terrain assumption is needed for those peers. Retained contents
+    /// of other claims are air additions to a positive support witness, including
+    /// crushed-column resets; see quarry-intermediate-support-admission.md.
+    pub fn checkInternal(self: *View, cell: geometry.Cell) !?rules.Failure {
+        var rejected = (try self.checkWorld(cell, .{ .surviving_root = cell })) orelse return null;
+        rejected.subject = .{ cell[0], cell[1], cell[2] };
+        return rejected;
     }
 };
 
@@ -143,4 +168,155 @@ test "quarry support discovery clips finite edges and counts canonical wrapped c
     const tiny = try engine.WorldLayout.init(.{ .size_in_chunks = .{ 2, 2, 2 } });
     const whole = try rootRegion(&tiny, .{ .min = .{ 0, 0, 0 }, .size = .{ 16, 1, 1 } }, 2);
     try std.testing.expectEqual(@as(u32, if (engine.WorldLayout.wrap_x) 64 else 44), whole.size[0]);
+}
+
+/// Small full-validator oracle. Production checks one state per internal root;
+/// tests enumerate every physical top-down order, independently in each claim.
+/// Extraction-phase completion is deliberately absent: an empty layer permits
+/// the next layer even if upper phases have not finished.
+const OrderFixture = struct {
+    const Source = struct { cell: geometry.Cell, constructed: bool, owner: u8 };
+    const Orders = struct { safe: bool = true, prefixes: usize = 0, complete: usize = 0 };
+    layout: engine.WorldLayout = engine.WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } }) catch unreachable,
+    candidate: geometry.Bounds,
+    blocks: std.AutoHashMapUnmanaged(geometry.Cell, rules.BlockType) = .empty,
+    sources: std.ArrayList(Source) = .empty,
+    zones: zones_module.State = .init(.{ 128, 128, 128 }),
+    blueprints: runtime.State = .{},
+    removed: u64 = 0,
+
+    fn deinit(self: *OrderFixture) void {
+        self.blocks.deinit(std.testing.allocator);
+        self.sources.deinit(std.testing.allocator);
+        self.zones.deinit(std.testing.allocator);
+        self.blueprints.deinit(std.testing.allocator);
+    }
+
+    fn otherQuarry(self: *OrderFixture, bounds: geometry.Bounds) !void {
+        _ = try self.zones.register(std.testing.allocator, bounds, .{}, &.{});
+    }
+
+    fn put(self: *OrderFixture, cell: geometry.Cell, material: rules.BlockType, constructed: bool) !void {
+        try self.blocks.put(std.testing.allocator, cell, material);
+        const owner: u8 = if (self.candidate.contains(self.layout.size_in_blocks[0], cell)) 0 else if (self.zones.recordAt(cell) != null) 1 else return;
+        std.debug.assert(self.sources.items.len < 63);
+        try self.sources.append(std.testing.allocator, .{ .cell = cell, .constructed = constructed, .owner = owner });
+    }
+
+    fn bit(index: usize) u64 {
+        return @as(u64, 1) << @as(u6, @intCast(index));
+    }
+
+    fn read(raw: *anyopaque, cell: geometry.Cell) ?rules.BlockType {
+        const self: *OrderFixture = @ptrCast(@alignCast(raw));
+        for (self.sources.items, 0..) |source, index| {
+            if (self.removed & bit(index) != 0 and std.mem.eql(u32, &cell, &source.cell)) return .none;
+        }
+        return self.blocks.get(cell) orelse .none;
+    }
+
+    fn reader(self: *OrderFixture) rules.Reader {
+        return .{ .layout = &self.layout, .context = self, .block_at = read };
+    }
+
+    fn enumerate(self: *OrderFixture, removed: u64, result: *Orders) !void {
+        self.removed = removed;
+        defer self.removed = removed;
+        result.prefixes += 1;
+        for (self.sources.items, 0..) |source, index| {
+            if (source.owner != 0 or !source.constructed or removed & bit(index) != 0) continue;
+            var validator: rules.Validator = .{ .allocator = std.testing.allocator, .reader = self.reader() };
+            defer validator.deinit();
+            if (validator.checkExisting(.{ source.cell[0], source.cell[1], source.cell[2] }) != null) result.safe = false;
+            try std.testing.expect(!validator.allocation_failed);
+        }
+        var terminal = true;
+        for (self.sources.items, 0..) |source, index| {
+            if (removed & bit(index) != 0) continue;
+            terminal = false;
+            const eligible = for (self.sources.items, 0..) |peer, peer_index| {
+                if (peer.owner == source.owner and peer.cell[2] > source.cell[2] and removed & bit(peer_index) == 0) break false;
+            } else true;
+            if (eligible) try self.enumerate(removed | bit(index), result);
+        }
+        if (terminal) result.complete += 1;
+    }
+
+    fn expectAgreement(self: *OrderFixture, expected: bool) !Orders {
+        var dependencies: Dependencies = .empty;
+        defer dependencies.deinit(std.testing.allocator);
+        var view: View = .{ .allocator = std.testing.allocator, .physical = self.reader(), .blueprints = &self.blueprints, .zones = &self.zones, .candidate = self.candidate, .dependencies = &dependencies, .limits = .{} };
+        var admitted = true;
+        for (self.sources.items) |source| {
+            if (source.owner == 0 and source.constructed and try view.checkInternal(source.cell) != null) admitted = false;
+        }
+        var orders: Orders = .{};
+        try self.enumerate(0, &orders);
+        try std.testing.expectEqual(expected, admitted);
+        try std.testing.expectEqual(admitted, orders.safe);
+        try std.testing.expect(orders.complete > 0);
+        return orders;
+    }
+};
+
+test "quarry intermediate support agrees with every small same-layer and lower-foundation order" {
+    for ([_]rules.BlockType{ .dirt, .sand, .tree_trunk, .planks, .crushed_stone, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet, .metal_ore, .limestone, .clay, .coal }) |material| {
+        var fixture: OrderFixture = .{ .candidate = .{ .min = .{ 40, 40, 69 }, .size = .{ 2, 1, 2 } } };
+        defer fixture.deinit();
+        // Both bottom cells remain until every top cell is physically gone.
+        // Placed raw rock retains its actual single-cell foundation semantics.
+        for (67..70) |z| for (39..42) |y| for (39..43) |x| {
+            try fixture.put(.{ @intCast(x), @intCast(y), @intCast(z) }, .limestone, true);
+        };
+        try fixture.put(.{ 40, 40, 70 }, material, true);
+        try fixture.put(.{ 41, 40, 70 }, material, true);
+        const orders = try fixture.expectAgreement(true);
+        try std.testing.expectEqual(@as(usize, 4), orders.complete);
+    }
+}
+
+test "quarry intermediate support rejects a same-layer bridge after an upper physical removal" {
+    var fixture: OrderFixture = .{ .candidate = .{ .min = .{ 40, 40, 70 }, .size = .{ 2, 1, 2 } } };
+    defer fixture.deinit();
+    try fixture.put(.{ 41, 40, 69 }, .limestone, false);
+    try fixture.put(.{ 40, 40, 70 }, .planks, true);
+    try fixture.put(.{ 41, 40, 70 }, .planks, true);
+    try fixture.put(.{ 40, 40, 71 }, .metal_ore, false);
+    const orders = try fixture.expectAgreement(false);
+    try std.testing.expectEqual(@as(usize, 2), orders.complete);
+}
+
+test "quarry intermediate support exempts natural geology and accepts an internal pallet on external stone" {
+    var natural: OrderFixture = .{ .candidate = .{ .min = .{ 40, 40, 69 }, .size = .{ 2, 1, 2 } } };
+    defer natural.deinit();
+    for ([_]geometry.Cell{ .{ 40, 40, 69 }, .{ 41, 40, 69 }, .{ 40, 40, 70 }, .{ 41, 40, 70 } }, [_]rules.BlockType{ .stone, .sand, .dirt, .coal }) |cell, material| try natural.put(cell, material, false);
+    _ = try natural.expectAgreement(true);
+
+    var pallet: OrderFixture = .{ .candidate = .{ .min = .{ 40, 40, 70 }, .size = .{ 1, 1, 1 } } };
+    defer pallet.deinit();
+    try pallet.put(.{ 40, 40, 69 }, .stone, false);
+    try pallet.put(.{ 40, 40, 70 }, .pallet, true);
+    _ = try pallet.expectAgreement(true);
+}
+
+test "quarry intermediate support rejects a tempting bridge side in another claim" {
+    var fixture: OrderFixture = .{ .candidate = .{ .min = .{ 40, 40, 70 }, .size = .{ 1, 1, 1 } } };
+    defer fixture.deinit();
+    try fixture.otherQuarry(.{ .min = .{ 41, 40, 69 }, .size = .{ 1, 1, 2 } });
+    for ([_]geometry.Cell{ .{ 39, 40, 69 }, .{ 39, 40, 70 }, .{ 41, 40, 69 }, .{ 41, 40, 70 } }) |cell| try fixture.put(cell, .limestone, false);
+    try fixture.put(.{ 40, 40, 70 }, .crushed_stone, true);
+    _ = try fixture.expectAgreement(false);
+}
+
+test "quarry intermediate support retains an independent bridge when another claim lengthens a crushed column" {
+    var fixture: OrderFixture = .{ .candidate = .{ .min = .{ 40, 40, 71 }, .size = .{ 1, 1, 1 } } };
+    defer fixture.deinit();
+    try fixture.otherQuarry(.{ .min = .{ 40, 40, 64 }, .size = .{ 1, 1, 6 } });
+    try fixture.put(.{ 40, 40, 63 }, .limestone, false);
+    for (64..70) |z| try fixture.put(.{ 40, 40, @intCast(z) }, .crushed_stone, true);
+    for ([_]geometry.Cell{ .{ 39, 40, 69 }, .{ 39, 40, 70 }, .{ 41, 40, 69 }, .{ 41, 40, 70 } }) |cell| try fixture.put(cell, .limestone, false);
+    try fixture.put(.{ 40, 40, 70 }, .crushed_stone, true);
+    try fixture.put(.{ 40, 40, 71 }, .crushed_stone, true);
+    const orders = try fixture.expectAgreement(true);
+    try std.testing.expectEqual(@as(usize, 7), orders.complete);
 }

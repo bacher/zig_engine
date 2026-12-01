@@ -1,0 +1,107 @@
+# Quarry internal intermediate-state admission
+
+New registration now checks surviving constructed cells inside the candidate, alongside
+the existing material screen and final-empty external check. This is an admission snapshot
+proof for the candidate. Protecting earlier quarries' internal roots during another admission
+and maintaining these proofs through later edits remain separate work. There is no stored
+certificate, simplified extraction, automatic task, or present save-format change.
+
+For each candidate root at height Z, `quarry_support.View.checkInternal` preserves that
+root, masks every other candidate cell at or above Z, and retains every lower candidate
+cell. Other quarry claims are air; the outside world includes completed blueprint targets.
+Discovery reuses constructed provenance, target-group and warehouse indexes already used
+by external admission. Natural geology contributes no internal roots. Authored ore,
+limestone, coal and clay retain their actual material semantics and provenance.
+
+## Why one state per root suffices
+
+While the root survives, top-down removal cannot have removed a lower candidate cell.
+Any same-layer peer may already be gone, and every upper layer can be physically empty.
+Ordinary support never reads above the root. Extraction phase completion does not restrict
+this argument: physical removal permits the next layer while upper phases still occupy
+extraction places. Thus every allowed physical state differs from the checked state only
+by same-layer candidate peers and retained cells in other claims.
+
+Same-layer candidate peers can only add routes. Pallet/road floors, earth/sand footprints,
+stable platforms, and vertical foundations are below this layer and stay fixed. Plank and
+reinforced connectivity gains eligible nodes and filled corners; its direct sources stay
+fixed. The validator selects the minimum supported height. Crushed runs and their lower
+resets stay fixed, while same-layer peers can add independently supported bridge sides.
+They cannot remove an existing bridge or select a worse height instead of a better route.
+
+Other claims may still contain cells at arbitrary lower heights, so the same-layer
+argument alone is insufficient. Their retained contents fill cells that were air in the
+proof. The ordinary predicates preserve an already established positive support witness
+under those additions:
+
+- Footprint membership, required center/adjacent rows, platforms, eligible floors, material
+  family links, raw-rock foundations, and bridge-side requirements are positive predicates.
+  A successful fixed route remains available and its minimum height cannot increase.
+- Ore, limestone and coal are single-block foundation resets even when placed without
+  support; clay participates in platforms. Literal stone still requires the ordinary full
+  platform for direct wood/mineral support. Nothing is reinterpreted as crushed stone.
+- The crushed six-cell limit needs an extra argument. A long run that already passes has
+  a foundation/platform reset or independent bridge among its first six cells. Those
+  positive witnesses persist. If a short run grows because air below it is filled, ordinary
+  support in the original short run must have reached a foundation/platform or independent
+  bridge before that air gap: direct crushed support only follows lower crushed cells and
+  cannot terminate successfully at air or an incompatible material. That reset lies within
+  the original run of at most six cells. The long-run bridge fallback examines it after
+  the extension. Both bridge orientations and the direct route retain minimum-height
+  selection, so the new column cannot suppress the old supported route.
+
+This uses the actual material predicates; it does not assume the restored cells are legal
+new placements. Support recursion descends in Z, and horizontal searches use direct lower
+sources, so unsupported same-level cycles supply no witness. Every retained witness stays
+in the original root's fixed support window. Unknown or clipped alternatives cannot defeat
+a known route; when no complete route is established the normal validator refuses or defers.
+
+Consequently a successful root proof survives every mixture of other-quarry removals and
+same-layer candidate removals at the admission snapshot. Independently supported external
+terrain remains available, including a pallet's stone floor just below the box. Later
+mutations of those supports are outside this admission-only result.
+
+## Bounds and refusal
+
+Internal passes share the existing 1,024 dependency-chunk, 16,777,216 read, and configured
+selection-cell root ceilings with external comparisons and all cold retries. Each pass
+has a fresh cache capped at 8,192 entries. Root enforcement now occurs at each validator
+pass, so baselines and repeated cold prefixes consume the same cumulative allowance.
+No production removal schedule is enumerated. Natural-only source collections add no
+internal validator work or second source-volume scan.
+
+Refusal precedes queued soil initialization, ownership transfer, claims, inventory and
+durable revisions. Actual unsupported roots return `would_remove_support`; clipped
+searches or exhausted proof ceilings return `support_unproven`; unresolved/failed reads
+retain the existing defer/data result. The UI now explains that an allowed removal can
+leave a construction unsupported, covering intermediate and final-empty failures.
+
+Current-format restoration and manual extraction retain their existing behavior. When
+proof maintenance and certification activate, the required save version will increase
+and older worlds will receive the normal version error. No migration, old-zone
+recertification, or legacy manual mode is required. Save/reopen within the new format must
+preserve accepted extraction and delivery phases.
+
+## Validation
+
+The small oracle enumerates every top-down physical removal order in one or two independent
+claims and rechecks every surviving candidate constructed root with a fresh ordinary
+validator. It compares that result with the one-state admission proof for 14 actual
+material families, lower candidate foundations, natural geology, an internal pallet on
+external stone, a same-layer plank bridge after upper physical removal, a tempting bridge
+side in another claim, and a neighboring claim that extends a crushed column beyond six
+cells while an independent bridge remains. Enumeration exists only in tests.
+
+Authority coverage also checks completed outside blueprint support, refusal before queued
+soil work and revisions, cold persisted internal provenance, shared read/root/dependency
+ceilings over retries, and an inconclusive route beyond the ordinary support radius.
+The existing 2,048-cell natural-source work-counter fixture still performs zero root passes
+and zero support reads; its independently supported outside-pallet case still uses one
+root pass and two reads, with 18 dependency IDs and one generated source chunk in both.
+
+Focused commands:
+
+```sh
+zig build test-world-service -Dtest-filter='quarry intermediate' --summary all -j2
+zig build test-world-service -Dtest-filter='extraction' --summary all -j2
+```
