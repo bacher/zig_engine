@@ -30,8 +30,8 @@ nine bounded seeds with the road planner: the target, plus four XY neighbors on 
 layer and layer above. It resolves persisted metadata before treating a seed as unformed,
 then fetches/gates a run only for its removed section or matching high/low endpoint. An
 unrelated neighboring run contributes no distant member dependencies. The common commit may
-also need raw target/below chunks and boundary
-updates. These reads preserve physical side effects without loading the external structural
+also need raw target/below chunks and boundary updates. These reads preserve physical side
+effects without loading the external structural
 validation envelope.
 
 ## Derived frontier
@@ -114,3 +114,27 @@ Initial cutover verified at `1e86389` on 2026-12-01 with Zig 0.16.0 in Debug:
 The complete run includes the codec allocation-failure sweeps and the persistence, construction,
 streaming, source-identity, road, soil, and raw-resource integration suites. No automatic quarry
 job or its phase recovery is claimed by these checks.
+
+## Review follow-up for #87
+
+Road dependency discovery now shares `roads.removalSeeds` and `Context.removalRevertsRun`
+with the commit planner. It retains the removed section's run and any run whose high/low
+endpoint is the target; a neighboring unrelated run cannot add distant member read/write
+dependencies. A public certified-stone command beside a formed twelve-section road succeeds
+with another member chunk cold and explicitly unavailable. Both stored road chunks remain
+byte-identical. Existing own-section, endpoint, wrapped-road, capture, and replay checks pass.
+
+WAL compatibility classification now follows envelope/world-identity and header-digest
+validation. The existing checksum-valid version-9 fixture still returns `UnsupportedFormat`.
+New old/future version-byte damage with a stale digest returns `Corruption`, with both the
+WAL header and base file unchanged after rejection.
+
+Follow-up verification in Debug:
+
+| Command | Result |
+| --- | --- |
+| `zig build test-world-service -Dtest-filter='unrelated formed road' --summary all -j3` | 9/9 passed |
+| `zig build test-persistence -Dtest-filter=WAL --summary all -j3` | 10/10 passed |
+| `zig build test-app -Dtest-filter=quarry --summary all -j3` | 87/87 passed |
+| `zig build test-world test-world-service test-persistence --summary all -j3` | 22/22 steps succeeded; 1,582 passed, 3 skipped |
+| `zig build --summary all -j3` | 25/25 steps succeeded |
