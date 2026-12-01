@@ -377,6 +377,10 @@ historical context, not a requirement to restore them for warehouses.
   generic custom cells are ineligible regardless of movement collision. Classify the
   material without inspecting road shape or rerunning the floor's placement validator.
   This is a local material support rule, not a lock on all ground under the air border.
+  New pallet placements and warehouse registrations treat every registered quarry volume
+  as air for this floor check, including occupied saved permissive zones, under
+  [quarry R19](resource-extraction-zones.md#implemented-support-for-new-ordinary-placements).
+  Previously registered warehouses retain their existing restoration checks.
 
 ### Deterministic filling variation
 

@@ -3100,7 +3100,7 @@ pub const WorldDataService = struct {
             var x = geometry.bounds.xmin;
             while (x <= geometry.bounds.xmax) : (x += 1) {
                 const floor = geometry.worldCell(self.layout.size_in_blocks, .{ x, y, -1 }) orelse return error.InvalidSupport;
-                const material = ReadContext.read(context, floor) orelse return error.MissingData;
+                const material = context.reader().getSupport(floor) orelse return error.MissingData;
                 if (!material.canSupportPallet()) return error.InvalidSupport;
             }
         }
@@ -17189,6 +17189,58 @@ test "warehouse authority current candidate guards full clearance floor and plan
     try std.testing.expectEqual(@as(u32, 0), fixture.service.worker_state.warehouses.records.count());
 }
 
+test "warehouse quarry support authority checks every member floor before registration" {
+    const a = std.testing.allocator;
+    // The last floor lies across both chunk boundaries from the clicked pallet.
+    for ([_][3]u32{ .{ 31, 31, 69 }, .{ 32, 32, 69 }, .{ 30, 31, 69 } }, 0..) |floor, case| {
+        var fixture: WarehouseAuthorityFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const service = &fixture.service;
+        const state = &service.worker_state;
+        const clicked: [3]u32 = .{ 31, 31, 70 };
+        const geometry = try fixture.base(clicked, .{ 2, 2 });
+        state.zones = .init(test_layout.size_in_blocks);
+        // A retained permissive zone can predate these outside pallets. Its
+        // occupied floor is still real terrain, but cannot admit a new warehouse.
+        _ = try state.zones.register(a, .{ .min = floor, .size = .{ 1, 1, 1 } }, .{}, &.{.{ .cell = floor, .value = .{ .material = .stone } }});
+        const coords, const local = world_module.splitBlockCoords(floor);
+        const id = test_layout.encodeChunkCoords(coords);
+        const chunk = state.modified_chunks.getPtr(id).?;
+        if (chunk.content.getBlock(local) != .none) try std.testing.expectEqual(OperationStatus.success, try chunk.tryApply(a, local, .remove));
+        const terrain_revision = chunk.chunk_revision;
+        const zone_revision = state.zones.revision;
+        service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.dirt);
+        var physical: ReadContext = .{ .state = state, .allocator = a };
+        defer physical.deinit();
+        try std.testing.expectEqual(rules.BlockType.stone, ReadContext.read(&physical, floor).?);
+        try std.testing.expectEqualDeep(geometry, try warehouse_recognition.recognize(test_layout.size_in_blocks, clicked, .{ .context = &WorldDataService.WarehouseCandidate{ .context = &physical }, .pallet = WorldDataService.WarehouseCandidate.pallet }));
+
+        const payload: warehouse_commands.Payload = .{ .actor = .{ .player_id = 1, .viewpoint = WarehouseAuthorityFixture.view(clicked) }, .action = .{ .register = .{ .aim_cell = clicked, .material = .dirt } } };
+        const command = fixture.client.nextExternalCommand();
+        _ = try fixture.client.tryWarehouseCommand(command, payload);
+        fixture.drainRequests();
+        const result = (try fixture.client.tryWarehouseCommand(command, payload)).outcome.?.warehouse;
+        const valid = case == 2; // A quarry below the air halo needs no floor.
+        try std.testing.expectEqual(@as(@TypeOf(result.status), if (valid) .success else .rejected), result.status);
+        if (valid) {
+            try std.testing.expectEqualDeep(geometry, result.warehouse.?.geometry);
+        } else {
+            try std.testing.expectEqual(warehouse_commands.Rejection.invalid_support, result.rejection.?);
+            try std.testing.expectEqual(@as(u64, 0), state.warehouses.revision);
+            try std.testing.expectEqual(@as(u64, 1), state.warehouses.next_id);
+            try std.testing.expectEqual(@as(u32, 0), state.warehouses.claims.by_chunk.count());
+        }
+        try std.testing.expectEqual(@as(u32, @intFromBool(valid)), state.warehouses.records.count());
+        try std.testing.expectEqual(valid, service.lifecycle.unsaved_work);
+        try std.testing.expectEqual(zone_revision, state.zones.revision);
+        try std.testing.expectEqual(terrain_revision, state.modified_chunks.get(id).?.chunk_revision);
+        try std.testing.expectEqual(rules.BlockType.stone, ReadContext.read(&physical, floor).?);
+        try std.testing.expectEqual(rules.BlockType.pallet, ReadContext.read(&physical, clicked).?);
+        try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.dirt)), service.players.get(1).?.inventory);
+    }
+}
+
 test "warehouse authority manual transfer preserves player stock and accepted incoming room" {
     const a = std.testing.allocator;
     var fixture: WarehouseAuthorityFixture = undefined;
@@ -17709,6 +17761,48 @@ fn waitWarehouseCommand(client: *Client, submission: commands.Submission, payloa
         try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     return error.TestWarehouseTimeout;
+}
+
+test "warehouse quarry support restores legacy registrations while refusing new ones" {
+    const a = std.testing.allocator;
+    var fixture: WarehousePersistenceTest = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const authority = &fixture.authority;
+    const service = &authority.service;
+    const state = &service.worker_state;
+    const original = try state.warehouses.register(a, try authority.base(.{ 10, 10, 70 }, .{ 1, 1 }), .dirt);
+    const candidate: [3]u32 = .{ 14, 10, 70 };
+    _ = try authority.base(candidate, .{ 1, 1 });
+    state.zones = .init(test_layout.size_in_blocks);
+    // Seed the permissive saved state directly: both an existing registration
+    // and an ordinary pallet have occupied quarry floors outside their bodies.
+    _ = try state.zones.register(a, .{ .min = .{ 10, 10, 69 }, .size = .{ 5, 1, 1 } }, .{}, &.{
+        .{ .cell = .{ 10, 10, 69 }, .value = .{ .material = .stone } },
+        .{ .cell = .{ 14, 10, 69 }, .value = .{ .material = .stone } },
+    });
+    for ([_]u32{ 10, 14 }) |x| {
+        const coords, const local = world_module.splitBlockCoords(.{ x, 10, 69 });
+        try std.testing.expectEqual(OperationStatus.success, try state.modified_chunks.getPtr(test_layout.encodeChunkCoords(coords)).?.tryApply(a, local, .remove));
+    }
+    try service.beginCapture(1, false);
+    try BlueprintJournalBudgetTest.waitJob(service);
+    try fixture.store.compact();
+    const restored = try WorldDataService.createPersistent(std.testing.io, a, &test_layout, .flat, &fixture.store, .{});
+    defer restored.destroy();
+    try std.testing.expectEqualDeep(original.geometry, restored.worker_state.warehouses.records.get(original.identity.id).?.geometry);
+    const zone_revision = restored.worker_state.zones.revision;
+    const warehouse_revision = restored.worker_state.warehouses.revision;
+    const client = try restored.createClient();
+    const payload: warehouse_commands.Payload = .{ .actor = .{ .viewpoint = WarehouseAuthorityFixture.view(candidate) }, .action = .{ .register = .{ .aim_cell = candidate, .material = .dirt } } };
+    const result = try waitWarehouseCommand(client, try client.trySubmitWarehouse(payload), payload);
+    try std.testing.expectEqual(.rejected, result.status);
+    try std.testing.expectEqual(warehouse_commands.Rejection.invalid_support, result.rejection.?);
+    try std.testing.expectEqual(@as(u32, 1), restored.worker_state.warehouses.records.count());
+    try std.testing.expectEqual(warehouse_revision, restored.worker_state.warehouses.revision);
+    try std.testing.expectEqual(zone_revision, restored.worker_state.zones.revision);
+    try std.testing.expectEqual(@as(u64, 1), fixture.store.sequence);
+    try std.testing.expect(!restored.lifecycle.unsaved_work);
 }
 
 test "warehouse authority public dispatcher saves retried stock and player transfers at one fence" {
