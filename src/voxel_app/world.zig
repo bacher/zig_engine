@@ -540,7 +540,7 @@ fn preflightEdit(reader: block_rules.Reader, operation: BlockOperation, ready: *
 }
 
 fn validatePhysicalEdit(allocator: std.mem.Allocator, reader: block_rules.Reader, constructed: []const block_rules.Cell, edit: PhysicalEdit) EditResult {
-    var validator: block_rules.Validator = .{ .allocator = allocator, .reader = reader, .edit = .{ .cell = edit.cell, .material = edit.material } };
+    var validator: block_rules.Validator = .{ .allocator = allocator, .reader = reader, .edit = .{ .cell = edit.cell, .material = edit.material }, .support_view = if (edit.removal) .physical else .virtual_air };
     defer validator.deinit();
     var failure = if (edit.material != .none) validator.checkPlacement(edit.cell, edit.material) else null;
     // Legal empty-cell additions preserve existing support; removals still need its proof.
@@ -632,14 +632,14 @@ pub fn validateCompletedEdit(allocator: std.mem.Allocator, physical: block_rules
     }
     const material = edit.material;
     if (operation.action == .put) {
-        var physical_validator: block_rules.Validator = .{ .allocator = allocator, .reader = physical, .edit = .{ .cell = cell, .material = material } };
+        var physical_validator: block_rules.Validator = .{ .allocator = allocator, .reader = physical, .edit = .{ .cell = cell, .material = material }, .support_view = .virtual_air };
         defer physical_validator.deinit();
         const failure = physical_validator.checkPlacement(cell, material);
         if (physical_validator.allocation_failed) return .{ .status = .resource_exhausted };
         if (failure) |reason| return .{ .status = if (reason.reason == .missing_data) .missing_data else .constraint_violation, .failure = reason };
     }
     var completed: blueprint_runtime.CompletedReader = .{ .physical = physical, .state = state };
-    var validator: block_rules.Validator = .{ .allocator = allocator, .reader = completed.reader(), .edit = .{ .cell = cell, .material = material } };
+    var validator: block_rules.Validator = .{ .allocator = allocator, .reader = completed.reader(), .edit = .{ .cell = cell, .material = material }, .support_view = if (operation.action == .put) .virtual_air else .physical };
     defer validator.deinit();
     var failure = if (operation.action == .put) validator.checkPlacement(cell, material) else null;
     if (operation.action == .remove) {
@@ -700,6 +700,7 @@ pub const World = struct {
     ordinary_preview_counter: if (@import("builtin").is_test) ?*usize else void = if (@import("builtin").is_test) null else {},
     road_plan_counter: if (@import("builtin").is_test) ?*usize else void = if (@import("builtin").is_test) null else {},
     physical_read_counter: if (@import("builtin").is_test) ?*usize else void = if (@import("builtin").is_test) null else {},
+    support_claim_probe_counter: if (@import("builtin").is_test) ?*usize else void = if (@import("builtin").is_test) null else {},
 
     pub fn init(allocator: std.mem.Allocator, layout: *const WorldLayout) !World {
         const owned_layout = try allocator.create(WorldLayout);
@@ -852,7 +853,13 @@ pub const World = struct {
     }
 
     pub fn invalidateExtractionSource(self: *World, id: ChunkId) void {
-        if (self.extraction_sources.getPtr(id)) |source| source.valid = false;
+        if (self.extraction_sources.getPtr(id)) |source| if (source.valid) {
+            source.valid = false;
+            if (self.chunks.getPtr(id)) |chunk| {
+                self.validation_revision +%= 1;
+                chunk.validation_revision = self.validation_revision;
+            }
+        };
     }
 
     pub fn extractionSourceValid(self: *const World, id: ChunkId) bool {
@@ -1098,7 +1105,25 @@ pub const World = struct {
     }
 
     pub fn reader(self: *const World) block_rules.Reader {
-        return .{ .layout = self.layout, .context = @constCast(self), .block_at = readBlock, .custom_shape_at = readShape, .immutable_at = immutableAt, .mutation_allowed = claimedMutationAllowed, .playable_y_inset = self.playable_y_inset };
+        return .{ .layout = self.layout, .context = @constCast(self), .block_at = readBlock, .custom_shape_at = readShape, .immutable_at = immutableAt, .mutation_allowed = claimedMutationAllowed, .support_air = if (self.extraction_claims.count() == 0) null else .{ .context = self, .contains = placementAirAt }, .playable_y_inset = self.playable_y_inset };
+    }
+
+    fn placementAirAt(context: *const anyopaque, block: [3]u32) ?bool {
+        const self: *const World = @ptrCast(@alignCast(context));
+        const coords, _ = splitBlockCoords(block);
+        const id = self.layout.encodeChunkCoords(coords);
+        const claims = self.extraction_claims.get(id) orelse return false;
+        // Chunks without claims retain the physical reader's availability gate.
+        if (!self.chunks.contains(id) or !self.extractionSourceValid(id)) return null;
+        if (self.construction_availability) |availability|
+            if (!availability.chunk_available(availability.context, id)) return null;
+        for (claims) |zone| {
+            if (comptime @import("builtin").is_test) if (self.support_claim_probe_counter) |counter| {
+                counter.* += 1;
+            };
+            if (zone.bounds.contains(self.layout.size_in_blocks[0], block)) return true;
+        }
+        return false;
     }
 
     /// Captures the merged local logical view without treating missing blocks as
@@ -3736,4 +3761,174 @@ test "zone claim discovery invalidates cached placements and permits manual mini
     const mine = world.previewOperation(.{ .block = stone, .action = .remove });
     try std.testing.expectEqual(OperationStatus.success, mine.status);
     try std.testing.expectEqual(BlockType.crushed_stone, mine.mined_type.?);
+}
+
+test "ordinary quarry placement masks support on every shared fast path while retaining physical removal" {
+    const a = std.testing.allocator;
+    for (0..3) |sites| {
+        var world = try World.init(a, &test_layout);
+        defer world.deinit();
+        const target: [3]u32 = .{ 10, 10, 71 };
+        const record: extraction_zone_state.Record = .{ .id = 1, .bounds = .{ .min = .{ 9, 9, 68 }, .size = .{ 3, 3, 3 } } };
+        var cells = record.bounds.cells(world.layout.size_in_blocks[0]);
+        while (cells.next()) |cell| try setTestPhysical(&world, cell, .limestone);
+        if (sites != 0) try insertTestBlueprint(&world, 1, if (sites == 1) .{ 200, 200, 70 } else .{ 25, 25, 74 }, .{ 1, 1, 1 }, &.{.water});
+        const materials = [_]BlockType{ .dirt, .sand, .tree_trunk, .planks, .crushed_stone, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet };
+        for (materials) |material| try std.testing.expectEqual(OperationStatus.success, world.previewOperation(.{ .block = target, .action = .{ .put = material } }).status);
+
+        const coords, _ = splitBlockCoords(target);
+        const id = world.layout.encodeChunkCoords(coords);
+        const before = world.validationWindow(target);
+        try world.installExtractionClaims(id, &.{record});
+        try std.testing.expect(!before.isCurrent(&world));
+        for (materials) |material| {
+            const put: BlockOperation = .{ .block = target, .action = .{ .put = material } };
+            try std.testing.expectEqual(OperationStatus.constraint_violation, validateEdit(a, world.reader(), &.{}, put).status);
+            try std.testing.expectEqual(OperationStatus.constraint_violation, world.tryOperation(put).status);
+        }
+        try std.testing.expectEqual(@as(usize, 0), world.pending_operations.items.len);
+        try std.testing.expectEqual(BlockType.none, world.physicalBlock(target).?);
+        try std.testing.expectEqual(BlockType.limestone, world.reader().get(.{ 10, 10, 70 }).?);
+        try std.testing.expect(try world.isBlockSolid(.{ 10, 10, 70 }));
+        // A material with no foundation requirement stays independently legal.
+        try std.testing.expectEqual(OperationStatus.success, world.previewOperation(.{ .block = target, .action = .{ .put = .limestone } }).status);
+        try std.testing.expectEqual(OperationStatus.already_exists, world.previewOperation(.{ .block = .{ 10, 10, 70 }, .action = .{ .put = .limestone } }).status);
+
+        // Model a pre-existing permissive dependent. Its manual removal proof
+        // still reads physical quarry cells rather than certifying the old save.
+        try setTestPhysical(&world, target, .pallet);
+        try world.chunks.getPtr(id).?.metadata.tryMarkConstructed(a, transformations.index(splitBlockCoords(target)[1]));
+        const removed = world.previewOperation(.{ .block = .{ 10, 10, 70 }, .action = .remove });
+        try std.testing.expectEqual(OperationStatus.constraint_violation, removed.status);
+        try std.testing.expectEqual(block_rules.Reason.would_remove_support, removed.failure.?.reason);
+        try std.testing.expectEqual(OperationStatus.success, world.previewOperation(.{ .block = target, .action = .remove }).status);
+        world.chunks.getPtr(id).?.changeType(splitBlockCoords(target)[1], .planks);
+        for ([_][3]u32{ .{ 11, 10, 71 }, .{ 12, 10, 71 } }) |cell| {
+            try setTestPhysical(&world, cell, .planks);
+            try world.chunks.getPtr(id).?.metadata.tryMarkConstructed(a, transformations.index(splitBlockCoords(cell)[1]));
+        }
+        try setTestPhysical(&world, .{ 12, 10, 70 }, .limestone);
+        // The old roof still has physical support inside the quarry. Guards
+        // against this later outside destructive edit belong to proof maintenance.
+        try std.testing.expectEqual(OperationStatus.success, world.previewOperation(.{ .block = .{ 12, 10, 70 }, .action = .remove }).status);
+    }
+}
+
+test "ordinary quarry placement combines wrapped claims and retains a legal alternative route" {
+    if (!WorldLayout.wrap_x) return;
+    var world = try World.init(std.testing.allocator, &test_layout);
+    defer world.deinit();
+    const width = world.layout.size_in_blocks[0];
+    const target: [3]u32 = .{ 0, 10, 71 };
+    try setTestPhysical(&world, .{ width - 2, 10, 70 }, .limestone);
+    try setTestPhysical(&world, .{ 2, 10, 70 }, .limestone);
+    for ([_]u32{ width - 2, width - 1, 1, 2 }) |x| try setTestPhysical(&world, .{ x, 10, 71 }, .planks);
+    const put: BlockOperation = .{ .block = target, .action = .{ .put = .planks } };
+    try std.testing.expectEqual(OperationStatus.success, world.previewOperation(put).status);
+    const left: extraction_zone_state.Record = .{ .id = 1, .bounds = .{ .min = .{ width - 2, 10, 70 }, .size = .{ 3, 1, 1 } } };
+    const right: extraction_zone_state.Record = .{ .id = 2, .bounds = .{ .min = .{ 2, 10, 70 }, .size = .{ 1, 1, 1 } } };
+    const left_id = world.layout.encodeChunkCoords(splitBlockCoords(left.bounds.min)[0]);
+    const right_id = world.layout.encodeChunkCoords(splitBlockCoords(right.bounds.min)[0]);
+    try world.installExtractionClaims(left_id, &.{left});
+    try world.installExtractionClaims(right_id, &.{left});
+    try std.testing.expectEqual(OperationStatus.success, world.previewOperation(put).status);
+    const before = world.validationWindow(target);
+    try world.installExtractionClaims(right_id, &.{ left, right });
+    try std.testing.expect(!before.isCurrent(&world));
+    try std.testing.expectEqual(OperationStatus.constraint_violation, world.tryOperation(put).status);
+    try std.testing.expectEqual(BlockType.limestone, world.physicalBlock(left.bounds.min).?);
+    try std.testing.expectEqual(BlockType.limestone, world.physicalBlock(right.bounds.min).?);
+    try std.testing.expectEqual(@as(usize, 0), world.pending_operations.items.len);
+}
+
+test "ordinary quarry placement source invalidation and reload invalidate a stationary window" {
+    const a = std.testing.allocator;
+    var world = try World.init(a, &test_layout);
+    defer world.deinit();
+    const support: [3]u32 = .{ 10, 10, 63 };
+    const target: [3]u32 = .{ 10, 10, 64 };
+    try world.insertChunk(splitBlockCoords(target)[0], WorldChunk.initEmpty());
+    const coords, const local = splitBlockCoords(support);
+    const id = world.layout.encodeChunkCoords(coords);
+    const record: extraction_zone_state.Record = .{ .id = 1, .bounds = .{ .min = support, .size = .{ 1, 1, 1 } } };
+    const snapshot: extraction_zone_stream.Snapshot = .{ .chunk_id = id, .subscription_id = 7, .terrain_revision = 0, .revision = 1, .claims = &.{record}, .cells = &.{.{ .index = transformations.index(local), .value = .{ .material = .limestone } }} };
+    var terrain = WorldChunk.initEmpty();
+    try world.insertStreamedTerrain(coords, &terrain, 7, 0, .{ .snapshot = snapshot });
+    const put: BlockOperation = .{ .block = target, .action = .{ .put = .pallet } };
+    try std.testing.expectEqual(OperationStatus.constraint_violation, world.previewOperation(put).status);
+    const before = world.validationWindow(target);
+    world.invalidateExtractionSource(id);
+    try std.testing.expect(!before.isCurrent(&world));
+    try std.testing.expectEqual(OperationStatus.missing_data, world.previewOperation(put).status);
+    const invalidated = world.validationWindow(target);
+    world.invalidateExtractionSource(id); // No repeated work for the same gap.
+    try std.testing.expect(invalidated.isCurrent(&world));
+    terrain = WorldChunk.initEmpty();
+    try world.insertStreamedTerrain(coords, &terrain, 8, 0, .{ .snapshot = .{ .chunk_id = id, .subscription_id = 8, .terrain_revision = 0, .revision = 1, .claims = snapshot.claims, .cells = snapshot.cells } });
+    try std.testing.expect(!invalidated.isCurrent(&world));
+    try std.testing.expectEqual(OperationStatus.constraint_violation, world.previewOperation(put).status);
+    world.removeChunk(coords);
+    try std.testing.expectEqual(OperationStatus.missing_data, world.previewOperation(put).status);
+}
+
+test "ordinary quarry placement only probes claims in the read chunk" {
+    const a = std.testing.allocator;
+    var world = try World.init(a, &test_layout);
+    defer world.deinit();
+    try setTestPhysical(&world, .{ 10, 10, 70 }, .limestone);
+    const put: BlockOperation = .{ .block = .{ 10, 10, 71 }, .action = .{ .put = .pallet } };
+    var probes: usize = 0;
+    var reads: usize = 0;
+    world.support_claim_probe_counter = &probes;
+    world.physical_read_counter = &reads;
+    try std.testing.expectEqual(OperationStatus.success, world.previewOperation(put).status);
+    const original_reads = reads;
+    const before = world.validationWindow(put.block);
+    const records = try a.alloc(extraction_zone_state.Record, 1024);
+    defer a.free(records);
+    for (records, 0..) |*record, i| record.* = .{ .id = i + 1, .bounds = .{ .min = .{ 200 + @as(u32, @intCast(i % 16)), 200 + @as(u32, @intCast(i / 16 % 16)), 70 + @as(u32, @intCast(i / 256)) }, .size = .{ 1, 1, 1 } } };
+    // All records are outside the placement's fixed window. The per-chunk
+    // claim index, rather than a global zone list, selects support candidates.
+    const distant_id = world.layout.encodeChunkCoords(splitBlockCoords(.{ 200, 200, 70 })[0]);
+    try world.installExtractionClaims(distant_id, records);
+    try std.testing.expect(before.isCurrent(&world));
+    reads = 0;
+    try std.testing.expectEqual(OperationStatus.success, world.previewOperation(put).status);
+    try std.testing.expectEqual(original_reads, reads);
+    try std.testing.expectEqual(@as(usize, 0), probes);
+}
+
+test "ordinary quarry placement defers unknown claim discovery instead of using physical support" {
+    const Discovery = struct {
+        known: bool = false,
+        claimed: bool = false,
+        probes: usize = 0,
+
+        fn contains(context: *const anyopaque, _: [3]u32) ?bool {
+            const self: *@This() = @constCast(@as(*const @This(), @ptrCast(@alignCast(context))));
+            self.probes += 1;
+            return if (self.known) self.claimed else null;
+        }
+    };
+    const a = std.testing.allocator;
+    var world = try World.init(a, &test_layout);
+    defer world.deinit();
+    try setTestPhysical(&world, .{ 10, 10, 70 }, .limestone);
+    try insertTestBlueprint(&world, 1, .{ 25, 25, 74 }, .{ 1, 1, 1 }, &.{.water});
+    var discovery: Discovery = .{};
+    var reader = world.reader();
+    reader.support_air = .{ .context = &discovery, .contains = Discovery.contains };
+    const put: BlockOperation = .{ .block = .{ 10, 10, 71 }, .action = .{ .put = .pallet } };
+    try std.testing.expectEqual(BlockType.limestone, reader.get(.{ 10, 10, 70 }).?);
+    try std.testing.expectEqual(OperationStatus.missing_data, validateEdit(a, reader, &.{}, put).status);
+    try std.testing.expectEqual(OperationStatus.missing_data, validateCompletedEdit(a, reader, &world.blueprints, &.{}, put).status);
+    discovery.known = true;
+    discovery.claimed = true;
+    try std.testing.expectEqual(OperationStatus.constraint_violation, validateCompletedEdit(a, reader, &world.blueprints, &.{}, put).status);
+    discovery.claimed = false;
+    discovery.probes = 0;
+    try std.testing.expectEqual(OperationStatus.success, validateCompletedEdit(a, reader, &world.blueprints, &.{}, put).status);
+    // The completed wrapper retains the mask's bound discovery context, and
+    // both physical-world and completed-world support passes consult it.
+    try std.testing.expectEqual(@as(usize, 2), discovery.probes);
 }

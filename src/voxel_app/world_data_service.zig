@@ -6033,7 +6033,12 @@ const ReadContext = struct {
     }
 
     fn reader(self: *ReadContext) rules.Reader {
-        return .{ .layout = self.state.layout, .context = self, .block_at = read, .custom_shape_at = readShape, .immutable_at = immutableAt, .mutation_allowed = mutationAllowed, .playable_y_inset = self.state.generator.playableYInset() };
+        return .{ .layout = self.state.layout, .context = self, .block_at = read, .custom_shape_at = readShape, .immutable_at = immutableAt, .mutation_allowed = mutationAllowed, .support_air = if (self.state.zones.records.items.len == 0) null else .{ .context = self.state, .contains = placementAirAt }, .playable_y_inset = self.state.generator.playableYInset() };
+    }
+
+    fn placementAirAt(raw: *const anyopaque, block: [3]u32) ?bool {
+        const state: *const WorkerState = @ptrCast(@alignCast(raw));
+        return state.zones.recordAt(block) != null;
     }
 
     fn mutationAllowed(raw: *anyopaque, block: [3]u32, replacement: rules.BlockType) ?rules.Failure {
@@ -9523,7 +9528,8 @@ test "raw resource foundation extraction preserves actual dependents inventory a
     for ([_]rules.BlockType{ .metal_ore, .limestone, .clay, .coal }) |material| {
         for ([_]bool{ false, true }) |zoned| {
             const f = try PersistenceFixture.init(.{});
-            defer f.deinit();
+            var service_live = true;
+            defer if (service_live) f.deinit() else f.deinitStopped();
             var client = try f.service.createClient();
             client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
             if (material == .clay) {
@@ -9539,10 +9545,34 @@ test "raw resource foundation extraction preserves actual dependents inventory a
             if (zoned) try PersistenceFixture.registerZone(client, .{
                 .bounds = .{ .min = .{ 11, 11, 63 }, .size = .{ 3, 3, 3 } },
             });
-            try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = dependent, .action = .{ .put = .planks } }));
+            if (!zoned) try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = dependent, .action = .{ .put = .planks } }));
             try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
             if (zoned) {
-                try f.reopen();
+                // A permissive old save could already contain this dependent.
+                // New ordinary placement now refuses it, and reversing the
+                // public registration order would fail the admission proof.
+                f.service.destroy();
+                service_live = false;
+                const saved = (try f.store.readChunk(a, f.layout.encodeChunkCoords(coords))).?;
+                defer a.free(saved);
+                var legacy = try format.decodeChunk(a, f.store.world_uuid, saved, f.store.dimensions);
+                defer legacy.deinit(a);
+                const dependent_index = transformations.index(world_module.splitBlockCoords(dependent)[1]);
+                legacy.blocks[dependent_index] = @intFromEnum(rules.BlockType.planks);
+                // All edits in this raw chunk were transferred to the zone.
+                var previous = try format.decodeMetadata(a, legacy.blocks, legacy.metadata, f.store.dimensions);
+                defer previous.deinit(a);
+                try std.testing.expectEqual(@as(usize, 0), previous.construction.len);
+                const metadata = try format.encodeMetadata(a, .{ .roads = previous.roads, .construction = &.{dependent_index}, .timers = previous.timers });
+                defer a.free(metadata);
+                const encoded = try format.encodeChunk(a, f.store.world_uuid, .{ .id = legacy.id, .revision = legacy.revision + 1, .is_unreachable = false, .blocks = legacy.blocks, .metadata = metadata });
+                defer a.free(encoded);
+                try f.store.beginSnapshot(f.store.sequence + 1, f.store.global, f.store.players, f.store.player_count, 1);
+                try f.store.appendChunk(encoded);
+                _ = try f.store.commitSnapshot();
+                try f.store.compact();
+                f.service = try WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, .{});
+                service_live = true;
                 client = try f.service.createClient();
             }
 
@@ -10922,6 +10952,75 @@ test "extraction manual stone and planks yield inventory in the same quarry" {
     const blocks = snapshot.data.blocks.chunk.content;
     try std.testing.expectEqual(rules.BlockType.none, blocks.getBlock(world_module.splitBlockCoords(stone)[1]));
     try std.testing.expectEqual(rules.BlockType.none, blocks.getBlock(world_module.splitBlockCoords(plank)[1]));
+}
+
+test "ordinary quarry placement public authority and client reject new pallet support before and after reload" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |player| {
+        const f = try PersistenceFixture.init(.{});
+        defer f.deinit();
+        var client = try f.service.createClient();
+        if (player) {
+            client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+            try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = .{ 14, 10, 48 }, .action = .{ .put = .pallet } }));
+            const acquired = try PersistenceFixture.operationResult(client, .{ .block = .{ 14, 10, 48 }, .action = .remove, .player = .{ .id = 1, .expected_sequence = 1 } });
+            try std.testing.expectEqual(OperationStatus.success, acquired.status);
+            try std.testing.expectEqual(@as(?rules.BlockType, .pallet), acquired.player_inventory.?.material);
+        }
+        const source: [3]u32 = .{ 10, 10, 47 };
+        const target: [3]u32 = .{ 10, 10, 48 };
+        try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = source, .size = .{ 1, 1, 1 } } });
+        const put: BlockOperation = .{ .block = target, .action = .{ .put = .pallet }, .player = if (player) .{ .id = 1, .expected_sequence = 0 } else null };
+        for (0..2) |restart| {
+            if (restart != 0) {
+                try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+                try f.reopen();
+                client = try f.service.createClient();
+            }
+            const viewer = try f.service.createClient();
+            const coords, _ = world_module.splitBlockCoords(target);
+            _ = viewer.requestChunks(.{ coords[0], coords[1] }, coords[2], coords[2] + 1);
+            var view = try world_module.World.init(a, &f.layout);
+            defer view.deinit();
+            const before = try waitForExtractionClientView(viewer, &view, coords, null);
+            try std.testing.expectEqual(rules.BlockType.stone, view.physicalBlock(source).?);
+            try std.testing.expect(try view.isBlockSolid(source));
+            try std.testing.expectEqual(OperationStatus.constraint_violation, view.tryOperation(put).status);
+            try std.testing.expectEqual(@as(usize, 0), view.pending_operations.items.len);
+            const rejected = try PersistenceFixture.operationResult(client, put);
+            try std.testing.expectEqual(OperationStatus.constraint_violation, rejected.status);
+            try std.testing.expectEqual(rules.Reason.incompatible_support, rejected.failure.?.reason);
+            if (player) try std.testing.expectEqual(@as(?rules.BlockType, .pallet), rejected.player_inventory.?.material);
+            // Authority refusal changes neither the source nor the target's
+            // physical revision, metadata, claim, or carried pallet.
+            _ = viewer.requestChunks(.{ coords[0], coords[1] }, coords[2], coords[2] + 1);
+            const after = try waitForExtractionClientView(viewer, &view, coords, null);
+            try std.testing.expectEqual(before.chunk_revision, after.chunk_revision);
+            try std.testing.expectEqual(rules.BlockType.stone, view.physicalBlock(source).?);
+            try std.testing.expectEqual(rules.BlockType.none, view.physicalBlock(target).?);
+        }
+        const accepted = try PersistenceFixture.operationResult(client, .{ .block = .{ 14, 10, 48 }, .action = .{ .put = .pallet }, .player = put.player });
+        try std.testing.expectEqual(OperationStatus.success, accepted.status);
+        if (player) try std.testing.expectEqual(null, accepted.player_inventory.?.material);
+    }
+}
+
+test "ordinary quarry placement public authority accepts an independent lateral route" {
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    const client = try f.service.createClient();
+    const source: [3]u32 = .{ 10, 10, 47 };
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = source, .size = .{ 1, 1, 1 } } });
+    try std.testing.expectEqual(OperationStatus.constraint_violation, try PersistenceFixture.operation(client, .{ .block = .{ 10, 10, 48 }, .action = .{ .put = .planks } }));
+    // Build toward the quarry from the intact platform two cells away. Each
+    // new cell uses the shared ordinary validator and remains outside the box.
+    for ([_]u32{ 12, 11, 10 }) |x| try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = .{ x, 10, 48 }, .action = .{ .put = .planks } }));
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    const restored = try f.service.createClient();
+    const extracted = try PersistenceFixture.operationResult(restored, .{ .block = source, .action = .remove });
+    try std.testing.expectEqual(OperationStatus.success, extracted.status);
+    try std.testing.expectEqual(rules.BlockType.crushed_stone, extracted.mined_type.?);
 }
 
 test "extraction near publication shares one exact-base delta with miner and observer" {
@@ -18386,6 +18485,11 @@ test "extraction legacy permissive zones restore without material readmission or
         const local = world_module.splitBlockCoords(cell)[1];
         raw.content.blocks.blocks[local[2]][local[1]][local[0]] = .none;
     }
+    // An ordinary empty destination immediately above the old quarry remains
+    // subject to the new support rule, without rewriting its legacy contents.
+    const new_pallet: [3]u32 = .{ 10, 10, 5 };
+    const new_local = world_module.splitBlockCoords(new_pallet)[1];
+    raw.content.blocks.blocks[new_local[2]][new_local[1]][new_local[0]] = .none;
     const metadata = try format.encodeMetadata(a, .{});
     defer a.free(metadata);
     const id = f.layout.encodeChunkId(0, 0, 0);
@@ -18412,6 +18516,9 @@ test "extraction legacy permissive zones restore without material readmission or
 
     const client = try f.service.createClient();
     client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    const unsupported = try PersistenceFixture.operationResult(client, .{ .block = new_pallet, .action = .{ .put = .pallet } });
+    try std.testing.expectEqual(OperationStatus.constraint_violation, unsupported.status);
+    try std.testing.expectEqual(rules.Reason.incompatible_support, unsupported.failure.?.reason);
     const cleared = try PersistenceFixture.operationResult(client, .{ .block = leaf, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } });
     try std.testing.expectEqual(OperationStatus.success, cleared.status);
     try std.testing.expectEqual(null, cleared.mined_type);
@@ -18429,6 +18536,14 @@ test "extraction legacy permissive zones restore without material readmission or
     try std.testing.expectEqual(rules.BlockType.stone, f.service.worker_state.zones.cellAt(stone).?.material);
     try std.testing.expectEqual(null, f.service.worker_state.zones.cellAt(leaf));
     try std.testing.expectEqual(null, f.service.worker_state.zones.cellAt(water));
+    const after_load = try f.service.createClient();
+    const still_unsupported = try PersistenceFixture.operationResult(after_load, .{ .block = new_pallet, .action = .{ .put = .pallet } });
+    try std.testing.expectEqual(OperationStatus.constraint_violation, still_unsupported.status);
+    try std.testing.expectEqual(rules.Reason.incompatible_support, still_unsupported.failure.?.reason);
+    // Legacy manual mining still uses the physical world and ordinary yields.
+    const mined_stone = try PersistenceFixture.operationResult(after_load, .{ .block = stone, .action = .remove });
+    try std.testing.expectEqual(OperationStatus.success, mined_stone.status);
+    try std.testing.expectEqual(rules.BlockType.crushed_stone, mined_stone.mined_type.?);
 }
 
 test "extraction zone public mining retry saves protected air and exactly one inventory item" {

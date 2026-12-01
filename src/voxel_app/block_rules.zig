@@ -99,6 +99,13 @@ pub const Reader = struct {
     /// Owner-specific guards are consulted for every prepared runtime write,
     /// including indirect road/soil mutations. Reads still expose real material.
     mutation_allowed: ?*const fn (*anyopaque, [3]u32, BlockType) ?Failure = null,
+    /// Only new ordinary placement uses this virtual-air mask. Keep its bound
+    /// context independent: completed-world readers wrap the physical context.
+    /// Unknown claim discovery is missing support data, never permission.
+    support_air: ?struct {
+        context: *const anyopaque,
+        contains: *const fn (*const anyopaque, [3]u32) ?bool,
+    } = null,
     /// Reserved polar rows, measured in storage blocks at each finite Y edge.
     playable_y_inset: u32 = 0,
 
@@ -114,6 +121,14 @@ pub const Reader = struct {
     pub fn get(self: Reader, cell: Cell) ?BlockType {
         const normalized = self.normalize(cell) orelse return .none;
         return self.block_at(self.context, .{ @intCast(normalized[0]), @intCast(normalized[1]), @intCast(normalized[2]) });
+    }
+
+    /// The validator has already normalized and bounded this support probe.
+    fn getSupport(self: Reader, block: [3]u32) ?BlockType {
+        if (self.support_air) |air| {
+            if (air.contains(air.context, block) orelse return null) return .none;
+        }
+        return self.block_at(self.context, block);
     }
 
     pub fn displacement(self: Reader, cell: Cell, center: Cell) Cell {
@@ -204,6 +219,9 @@ fn rememberError(previous: *?ReadError, next: ReadError) void {
 pub const Validator = struct {
     allocator: std.mem.Allocator,
     reader: Reader,
+    /// Select once per validator; caches certify exactly this support view.
+    /// Ordinary new placements select virtual_air at their shared entry point.
+    support_view: enum { physical, virtual_air } = .physical,
     /// Hypothetical edited contents; validation never mutates the world.
     edit: ?struct { cell: Cell, material: BlockType } = null,
     cache: Cache = .empty,
@@ -259,7 +277,8 @@ pub const Validator = struct {
         if (self.edit) |edit| {
             if (@reduce(.And, normalized == edit.cell)) return edit.material;
         }
-        return self.reader.get(normalized) orelse {
+        const block: [3]u32 = .{ @intCast(normalized[0]), @intCast(normalized[1]), @intCast(normalized[2]) };
+        return (if (self.support_view == .virtual_air) self.reader.getSupport(block) else self.reader.block_at(self.reader.context, block)) orelse {
             if (self.missing == null) self.missing = normalized;
             self.markIncomplete();
             return error.MissingData;

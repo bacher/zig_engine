@@ -7385,6 +7385,136 @@ test "invalid local placement retains the carried block without submitting a tra
     try std.testing.expectEqualStrings("Soil needs a supporting block directly below it.", game.block_action_error.message(0).?);
 }
 
+test "ordinary quarry placement refreshes a stationary preview and rejects player and observer edits" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |player| {
+        var fixture: StreamingTest = .{};
+        fixture.init();
+        defer fixture.deinit();
+        try fixture.prepareSupportedToolTest();
+        const game = &fixture.game;
+        const world = &game.world.?;
+        const focus = StreamingTest.toolTarget();
+        const target: [3]u32 = .{ focus[0], focus[1] - 1, focus[2] };
+        const support: [3]u32 = .{ target[0], target[1], target[2] - 1 };
+        const coords, const local = world_module.splitBlockCoords(support);
+        const id = game.layout().encodeChunkCoords(coords);
+        const claim: extraction_stream.Record = .{ .id = 1, .bounds = .{ .min = support, .size = .{ 1, 1, 1 } } };
+        game.control_mode = if (player) .player else .spectator;
+        game.block_mode = .putting;
+        game.selected_material = .sand;
+        if (player) game.block_interaction.inventory = .sand;
+        var calls: usize = 0;
+        world.preview_call_counter = &calls;
+        game.updateBlockFocus();
+        try std.testing.expectEqualDeep(target, game.current_placement_preview.?.block);
+        try std.testing.expectEqual(world_module.OperationStatus.success, game.current_placement_preview.?.result.status);
+        game.updateBlockFocus();
+        try std.testing.expectEqual(@as(usize, 1), calls);
+
+        var raw = world.getChunk(coords).?.clone(a);
+        try std.testing.expectEqual(world_module.OperationStatus.success, raw.apply(a, local, .remove));
+        raw.chunk_revision = 5;
+        try fixture.subscribe(coords, 7, .blocks);
+        try fixture.apply(&.{.{
+            .coords = coords,
+            .subscription_id = 7,
+            .chunk_revision = 5,
+            .data = .{ .blocks = .{ .chunk = raw } },
+            .extraction_zone = .{ .snapshot = .{ .chunk_id = id, .subscription_id = 7, .terrain_revision = 5, .revision = 1, .claims = try a.dupe(extraction_stream.Record, &.{claim}), .cells = try a.dupe(extraction_stream.Cell, &.{.{ .index = transformations.index(local), .value = .{ .material = .stone } }}) } },
+        }});
+        game.updateBlockFocus();
+        try std.testing.expectEqualDeep(target, game.current_placement_preview.?.block);
+        try std.testing.expectEqual(world_module.OperationStatus.constraint_violation, game.current_placement_preview.?.result.status);
+        try std.testing.expectEqual(@as(usize, 2), calls);
+        game.updateBlockFocus();
+        try std.testing.expectEqual(@as(usize, 2), calls);
+        try std.testing.expect(try world.isBlockSolid(support));
+        try std.testing.expectEqual(focus, (try block_targeting.findTarget(world, fixture.camera.position, fixture.camera.forwardDirection(), .removing)).?);
+
+        if (player) {
+            game.block_interaction.press(.key);
+            game.updateBlockTool();
+            fixture.engine.frame_delta = 1;
+        } else handleKeyPress(game, .{ .key = .e, .mods = .{} });
+        game.updateBlockTool();
+        try std.testing.expectEqual(@as(usize, 0), world.pending_operations.items.len);
+        try std.testing.expectEqual(voxel_chunk_module.BlockType.none, world.physicalBlock(target).?);
+        if (player) {
+            try std.testing.expectEqual(@as(?voxel_chunk_module.BlockType, .sand), game.block_interaction.inventory);
+            try std.testing.expectEqual(null, game.block_interaction.pending);
+        }
+
+        game.invalidateExtractionChunk(id);
+        game.updateBlockFocus();
+        try std.testing.expectEqual(world_module.OperationStatus.missing_data, game.current_placement_preview.?.result.status);
+        try std.testing.expectEqual(@as(usize, 4), calls); // One real edit plus the refreshed preview.
+        try std.testing.expectEqual(null, world.physicalBlock(support));
+    }
+}
+
+test "ordinary quarry placement real service refusal rolls prediction back and retains inventory" {
+    const a = std.testing.allocator;
+    const service = try WorldDataService.create(std.testing.io, a, &test_layout, .flat);
+    defer service.destroy();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    game.world_client = try service.createClient();
+    const editor = try service.createClient();
+    const original = StreamingTest.toolTarget();
+    const target: [3]u32 = .{ original[0] + 8, original[1], original[2] - consts.CHUNK_SIZE / 2 };
+    const backing: [3]u32 = .{ target[0], target[1] + 1, target[2] };
+    try std.testing.expectEqual(world_module.OperationStatus.success, (try StreamingTest.serviceOperation(editor, .{ .block = target, .action = .{ .put = .sand } })).status);
+    try std.testing.expectEqual(world_module.OperationStatus.success, (try StreamingTest.serviceOperation(editor, .{ .block = backing, .action = .{ .put = .limestone } })).status);
+    game.world_client.?.publishCheckpoint(.{ .id = game.player_id, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    const coords, _ = world_module.splitBlockCoords(target);
+    const token = game.world_client.?.requestChunks(.{ coords[0], coords[1] }, coords[2], coords[2] + 1);
+    try fixture.subscribe(coords, token, .blocks);
+    try fixture.waitAndApplyPackages();
+    fixture.camera.updatePosition(.{ 8.5, 0.5, 0.5 - consts.CHUNK_SIZE / 2 });
+    game.block_interaction.press(.key);
+    game.updateBlockTool();
+    fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
+    game.updateBlockTool();
+    game.flushBlockOperations();
+    while (game.block_interaction.pending != null) try fixture.waitAndApplyPackages();
+    game.block_interaction.release(.key);
+    try std.testing.expectEqual(@as(?voxel_chunk_module.BlockType, .sand), game.heldMaterial());
+
+    const source: [3]u32 = .{ target[0], target[1], target[2] - 1 };
+    const registration: extraction_commands.Registration = .{ .bounds = .{ .min = source, .size = .{ 1, 1, 1 } } };
+    const submitted = try editor.tryRegisterExtractionZone(registration);
+    var registered = false;
+    for (0..5000) |_| {
+        const retry = try editor.tryRegisterExtractionZoneCommand(submitted.command, registration);
+        if (retry.outcome) |outcome| {
+            try std.testing.expectEqual(.success, outcome.extraction_zone.status);
+            registered = true;
+            break;
+        }
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(registered);
+    // Withhold the new baseline until the old, physically supported prediction
+    // has been submitted. Authority must independently reject its dependency.
+    game.block_interaction.press(.mouse);
+    game.updateBlockTool();
+    fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
+    game.updateBlockTool();
+    try std.testing.expectEqual(null, game.heldMaterial());
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.sand, game.world.?.physicalBlock(target).?);
+    game.flushBlockOperations();
+    while (game.block_interaction.pending != null) try fixture.waitAndApplyPackages();
+    try std.testing.expectEqual(@as(?voxel_chunk_module.BlockType, .sand), game.heldMaterial());
+    try std.testing.expectEqual(@as(usize, 0), game.world.?.pending_operations.items.len);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.none, game.world.?.physicalBlock(target).?);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.stone, game.world.?.physicalBlock(source).?);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.limestone, game.world.?.physicalBlock(backing).?);
+    try std.testing.expect(game.block_action_error.message(0) != null);
+}
+
 test "player work survives unrelated cell edits and cancels a same-material replacement" {
     for ([_]bool{ false, true }) |replace_target| {
         var fixture: StreamingTest = .{};
