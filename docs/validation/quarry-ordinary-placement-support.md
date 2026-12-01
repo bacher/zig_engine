@@ -6,9 +6,10 @@ The shared ordinary validator has an explicit support view per instance. New put
 quarry claims as virtual air in both physical-world and completed-world support passes.
 New warehouses on existing pallets use the same support reader for every member's floor.
 Preflight occupancy, pallet recognition, clearance, and immutable guards keep physical reads.
-Removal validators, blueprint application/fulfillment, existing warehouse restoration, road
-composition, and packed cargo retain their existing paths. This adds no certificate or
-save-format field.
+Existing warehouse restoration, road composition, and packed cargo retain their existing
+paths. Blueprint support and [outside destructive edits](quarry-outside-removal-support.md)
+have since added their own guards. Ordinary removal retains its first physical proof.
+This adds no certificate or save-format field.
 
 Focused regressions cover:
 
@@ -40,9 +41,9 @@ Focused regressions cover:
 - A legacy permissive save with water, foliage, and immutable-floor claims. Restore keeps
   its saved bytes and ownership, manual mining remains ordinary, and new outside pallet
   placement rejects quarry support before and after another save/reopen.
-- Existing physical removal behavior: dependent pallets still protect their floor, while
-  an outside support removal can still use a surviving quarry support route. General
-  destructive-edit proof maintenance remains separate work.
+- Physical removal behavior: dependent pallets still protect their floor. The later
+  outside-removal guard also refuses to replace the final real support route with quarry
+  contents, while retaining ordinary mining within current uncertified zones.
 - 1,024 distant claims with zero claim-bounds probes, unchanged physical-read work, and an
   unchanged local validation window for an unrelated placement.
 
@@ -56,5 +57,5 @@ zig build test-world-service -Dtest-filter='extraction legacy permissive'
 zig build test-world-service test-app -Dtest-filter='warehouse quarry support'
 ```
 
-The broader full-extraction proof, internal and interleaved removal safety, future
-blueprint and destructive-edit guards, certification, and automatic work remain unimplemented.
+The broader full-extraction proof, internal and interleaved extraction guarantees,
+certification, and automatic work remain unimplemented.

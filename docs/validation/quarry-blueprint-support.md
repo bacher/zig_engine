@@ -50,6 +50,6 @@ Focused Debug command passed, 43 tests across the three entry-point suites:
 zig build test-world test-world-service test-app -Dtest-filter='blueprint quarry support' --summary all -j2
 ```
 
-The existing ordinary/manual removal checks remain physical. Internal/interleaved extraction
-proof, later destructive-edit guards, certification, and simplified/automatic mining remain
-separate work. No save-format change is introduced.
+Ordinary/manual removal retains its physical proof; [outside destructive edits](quarry-outside-removal-support.md)
+now also preserve virtual-air support. Internal/interleaved extraction proof, certification,
+and simplified/automatic mining remain separate work. No save-format change is introduced.
