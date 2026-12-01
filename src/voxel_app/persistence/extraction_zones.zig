@@ -191,34 +191,65 @@ pub const Capture = struct {
     }
 };
 
-pub fn encodeChanges(allocator: std.mem.Allocator, state: *const model.State, base_revision: u64, limits: Limits) !Capture {
-    const size = try encodedChangesSize(state, limits);
-    const overhead = try changesMemoryBound(state);
-    const versions = try allocator.alloc(model.State.ChunkVersion, state.dirty_chunks.items.len);
-    errdefer allocator.free(versions);
-    for (state.dirty_chunks.items, versions) |coords, *version| version.* = .{ .coords = coords, .revision = state.chunk(coords).?.persistence_revision };
-    std.mem.sort(model.State.ChunkVersion, versions, {}, struct {
-        fn less(_: void, a: model.State.ChunkVersion, b: model.State.ChunkVersion) bool {
-            return chunkLess({}, a.coords, b.coords);
-        }
-    }.less);
-    const bytes = try allocator.alloc(u8, size);
-    errdefer allocator.free(bytes);
-    @memcpy(bytes[0..changes_magic.len], changes_magic);
-    var pos: usize = changes_magic.len;
-    format.put(u64, bytes, &pos, base_revision);
-    format.put(u64, bytes, &pos, state.revision);
-    format.put(u32, bytes, &pos, @intCast(state.durable_record_count));
-    format.put(u32, bytes, &pos, @intCast(state.records.items.len - state.durable_record_count));
-    format.put(u32, bytes, &pos, @intCast(versions.len));
-    for (state.records.items[state.durable_record_count..]) |record| {
-        try record.bounds.validate(state.world_size, limits.zone_budgets);
-        for (record.bounds.min) |coordinate| format.put(u32, bytes, &pos, coordinate);
-        for (record.bounds.size) |count| format.put(u32, bytes, &pos, count);
+pub const CapturePlan = struct {
+    encoded_size: usize,
+    overhead_bytes: usize,
+    revision: u64,
+    record_base: usize,
+    record_count: usize,
+    chunk_count: usize,
+
+    pub fn init(state: *const model.State, limits: Limits) !CapturePlan {
+        return .{
+            .encoded_size = try encodedChangesSize(state, limits),
+            .overhead_bytes = try changesMemoryBound(state),
+            .revision = state.revision,
+            .record_base = state.durable_record_count,
+            .record_count = state.records.items.len,
+            .chunk_count = state.dirty_chunks.items.len,
+        };
     }
-    for (versions) |version| try writeChunk(bytes, &pos, state, version.coords);
-    std.debug.assert(pos == bytes.len);
-    return .{ .bytes = bytes, .versions = versions, .record_count = state.records.items.len, .overhead_bytes = overhead };
+
+    /// Consume this preflight in the same authority turn. Revision and count
+    /// checks reject reuse after edits or durable acknowledgment without walking
+    /// occupied cells again. The plan owns no borrowed cell storage.
+    pub fn encode(self: CapturePlan, allocator: std.mem.Allocator, state: *const model.State, base_revision: u64, limits: Limits) !Capture {
+        if (self.revision != state.revision or self.record_base != state.durable_record_count or
+            self.record_count != state.records.items.len or self.chunk_count != state.dirty_chunks.items.len) return error.StaleExtractionZoneCapture;
+        if (self.encoded_size > limits.max_changes_bytes) return error.Capacity;
+        const size = self.encoded_size;
+        const overhead = self.overhead_bytes;
+        const versions = try allocator.alloc(model.State.ChunkVersion, state.dirty_chunks.items.len);
+        errdefer allocator.free(versions);
+        for (state.dirty_chunks.items, versions) |coords, *version| version.* = .{ .coords = coords, .revision = state.chunk(coords).?.persistence_revision };
+        std.mem.sort(model.State.ChunkVersion, versions, {}, struct {
+            fn less(_: void, a: model.State.ChunkVersion, b: model.State.ChunkVersion) bool {
+                return chunkLess({}, a.coords, b.coords);
+            }
+        }.less);
+        const bytes = try allocator.alloc(u8, size);
+        errdefer allocator.free(bytes);
+        @memcpy(bytes[0..changes_magic.len], changes_magic);
+        var pos: usize = changes_magic.len;
+        format.put(u64, bytes, &pos, base_revision);
+        format.put(u64, bytes, &pos, state.revision);
+        format.put(u32, bytes, &pos, @intCast(state.durable_record_count));
+        format.put(u32, bytes, &pos, @intCast(state.records.items.len - state.durable_record_count));
+        format.put(u32, bytes, &pos, @intCast(versions.len));
+        for (state.records.items[state.durable_record_count..]) |record| {
+            try record.bounds.validate(state.world_size, limits.zone_budgets);
+            for (record.bounds.min) |coordinate| format.put(u32, bytes, &pos, coordinate);
+            for (record.bounds.size) |count| format.put(u32, bytes, &pos, count);
+        }
+        for (versions) |version| try writeChunk(bytes, &pos, state, version.coords);
+        std.debug.assert(pos == bytes.len);
+        return .{ .bytes = bytes, .versions = versions, .record_count = state.records.items.len, .overhead_bytes = overhead };
+    }
+};
+
+pub fn encodeChanges(allocator: std.mem.Allocator, state: *const model.State, base_revision: u64, limits: Limits) !Capture {
+    const plan = try CapturePlan.init(state, limits);
+    return plan.encode(allocator, state, base_revision, limits);
 }
 
 fn readCell(reader: *format.Reader, world_size: model.Cell) !model.OwnedCell {
@@ -473,9 +504,10 @@ pub const Snapshot = struct {
     }
 
     pub fn prepare(self: *Snapshot, bytes: []const u8, world_size: model.Cell, limits: Limits) !Prepared {
-        // Validate before any count-controlled allocation or capacity growth.
-        try validateChanges(bytes, world_size, limits);
         var reader: format.Reader = .{ .bytes = bytes };
+        // The checked header bounds each native array count by the payload's
+        // minimum wire extent before allocation. Validate fields while building
+        // owned records, then require exact consumption before publishing them.
         const header = try readChangeHeader(&reader, limits);
         if (header.base_revision != self.revision or header.record_base != self.records.items.len) return error.InvalidExtractionZone;
         var size = self.encoded_size;
@@ -503,6 +535,7 @@ pub const Snapshot = struct {
             update.* = .{ .coords = chunk.coords, .bytes = try a.dupe(u8, chunk.bytes[0..length]) };
             initialized += 1;
         }
+        try reader.done();
         if (size > limits.max_bytes) return error.Capacity;
         try self.records.ensureUnusedCapacity(a, records.len);
         try self.chunks.ensureUnusedCapacity(a, added);
@@ -768,4 +801,67 @@ test "incremental extraction capture and writer leave an unchanged occupied chun
     defer restored.deinit(a);
     try std.testing.expectEqual(@as(?u64, 100), restored.cellAt(changed).?.grass_due);
     try std.testing.expectEqual(@import("engine").voxel_chunk.BlockType.stone, restored.cellAt(untouched).?.material);
+}
+
+test "incremental extraction capture plan rejects edits and durable acknowledgment after preflight" {
+    const a = std.testing.allocator;
+    const world_size: model.Cell = .{ 128, 128, 128 };
+    const soil: model.Cell = .{ 10, 10, 20 };
+    var state = model.State.init(world_size);
+    defer state.deinit(a);
+    _ = try state.register(a, .{ .min = soil, .size = .{ 1, 1, 1 } }, .{}, &.{.{ .cell = soil, .value = .{ .material = .dirt } }});
+    const old_plan = try CapturePlan.init(&state, .{});
+    try state.setGrass(a, soil, 42);
+    try std.testing.expectError(error.StaleExtractionZoneCapture, old_plan.encode(a, &state, 0, .{}));
+    const plan = try CapturePlan.init(&state, .{});
+    var capture = try plan.encode(a, &state, 0, .{});
+    defer capture.deinit(a);
+    try std.testing.expectEqual(plan.encoded_size, capture.bytes.len);
+    try std.testing.expectEqual(plan.overhead_bytes, capture.overhead_bytes);
+    state.acknowledgeCapture(capture.record_count, capture.versions);
+    try std.testing.expectError(error.StaleExtractionZoneCapture, plan.encode(a, &state, 0, .{}));
+}
+
+test "incremental extraction one-pass preparation validates exact extents late cells and count bounds before publication" {
+    const a = std.testing.allocator;
+    const world_size: model.Cell = .{ 128, 128, 128 };
+    var state = model.State.init(world_size);
+    defer state.deinit(a);
+    _ = try state.register(a, .{ .min = .{ 10, 10, 20 }, .size = .{ 33, 1, 1 } }, .{}, &.{
+        .{ .cell = .{ 10, 10, 20 }, .value = .{ .material = .stone } },
+        .{ .cell = .{ 11, 10, 20 }, .value = .{ .material = .stone } },
+        .{ .cell = .{ 42, 10, 20 }, .value = .{ .material = .dirt } },
+    });
+    var capture = try encodeChanges(a, &state, 0, .{});
+    defer capture.deinit(a);
+    var saved: Snapshot = .{ .allocator = a };
+    defer saved.deinit();
+    for (0..capture.bytes.len) |length| {
+        if (saved.prepare(capture.bytes[0..length], world_size, .{})) |prepared| {
+            var invalid = prepared;
+            invalid.deinit();
+            return error.AcceptedPartialZoneUpdate;
+        } else |_| {}
+        try std.testing.expectEqual(@as(usize, 0), saved.records.items.len);
+        try std.testing.expectEqual(@as(usize, 0), saved.chunks.count());
+    }
+    const malformed = try a.alloc(u8, capture.bytes.len + 1);
+    defer a.free(malformed);
+    @memcpy(malformed[0..capture.bytes.len], capture.bytes);
+    malformed[capture.bytes.len] = 0;
+    try std.testing.expectError(error.InvalidFormat, saved.prepare(malformed, world_size, .{}));
+    malformed[capture.bytes.len - 1] = @intFromEnum(engine.voxel_chunk.BlockType.water);
+    try std.testing.expectError(error.InvalidExtractionZone, saved.prepare(malformed[0..capture.bytes.len], world_size, .{}));
+    @memcpy(malformed[0..capture.bytes.len], capture.bytes);
+    const first_cell = changes_header_size + zone_size + chunk_header_size;
+    @memcpy(malformed[first_cell + 3 ..][0..2], malformed[first_cell..][0..2]);
+    try std.testing.expectError(error.InvalidExtractionZone, saved.prepare(malformed[0..capture.bytes.len], world_size, .{}));
+    @memcpy(malformed[0..capture.bytes.len], capture.bytes);
+    std.mem.writeInt(u32, malformed[32..36], std.math.maxInt(u32), .little);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    var bounded: Snapshot = .{ .allocator = failing.allocator() };
+    defer bounded.deinit();
+    // Impossible counts are rejected without attempting a native allocation.
+    try std.testing.expectError(error.InvalidExtractionZone, bounded.prepare(malformed[0..capture.bytes.len], world_size, .{}));
+    try std.testing.expectEqual(@as(usize, 0), saved.encoded_size);
 }

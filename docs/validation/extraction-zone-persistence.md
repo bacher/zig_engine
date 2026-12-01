@@ -42,45 +42,65 @@ second measured write. The historical full-image WAL measurements remain below. 
 resource-mask byte was removed in format 10, making current full images one byte smaller
 per zone than that historical table.
 
-## Format 11 measurements
+## Final post-review format 11 measurements
 
 Run on 2026-12-01, macOS 26.7.3 (25G342), arm64, Zig 0.16.0, `ReleaseFast`. Times are
-medians of three independent samples; byte counts agree within each case.
-[Raw samples](extraction-zone-incremental-benchmark.txt)
+medians of three independent samples; byte counts agree within each case and with the
+initial submitted implementation. [Final post-review raw samples](extraction-zone-incremental-review-benchmark.txt)
 
 | Zones | Bounds per zone | Occupancy | Remaining cells | Capture wall ms | Capture CPU ms | Zone update bytes | Full-zone bytes | WAL bytes | Full WAL model |
 | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | — | control | 0 | 0.040 | 0.039 | 0 | 0 | 502 | 502 |
-| 1 | 16×16×4 | occupied | 1,023 | 0.165 | 0.164 | 3,119 | 3,131 | 3,855 | 3,867 |
-| 1 | 16×16×4 | partial | 511 | 0.333 | 0.332 | 1,583 | 1,595 | 2,319 | 2,331 |
-| 1 | 16×16×4 | exhausted | 0 | 0.204 | 0.203 | 50 | 48 | 786 | 784 |
-| 32 | 16×16×4 | occupied | 32,767 | 0.187 | 0.187 | 3,119 | 99,541 | 3,855 | 100,277 |
-| 32 | 16×16×4 | partial | 16,383 | 0.142 | 0.141 | 1,583 | 50,389 | 2,319 | 51,125 |
-| 32 | 16×16×4 | exhausted | 0 | 0.107 | 0.106 | 50 | 792 | 786 | 1,528 |
-| 256 | 16×16×4 | occupied | 262,143 | 0.440 | 0.430 | 3,119 | 796,181 | 3,855 | 796,917 |
-| 256 | 16×16×4 | partial | 131,071 | 0.271 | 0.270 | 1,583 | 402,965 | 2,319 | 403,701 |
-| 256 | 16×16×4 | exhausted | 0 | 0.122 | 0.121 | 50 | 6,168 | 786 | 6,904 |
-| 1 | 128×128×64 | occupied | 1,048,575 | 4.618 | 4.606 | 98,351 | 3,146,221 | 98,591 | 3,146,461 |
-| 1 | 128×128×64 | partial | 524,287 | 2.011 | 1.994 | 49,199 | 1,573,357 | 49,439 | 1,573,597 |
-| 1 | 128×128×64 | exhausted | 0 | 0.096 | 0.096 | 50 | 48 | 290 | 288 |
+| 0 | — | control | 0 | 0.112 | 0.110 | 0 | 0 | 502 | 502 |
+| 1 | 16×16×4 | occupied | 1,023 | 0.205 | 0.204 | 3,119 | 3,131 | 3,855 | 3,867 |
+| 1 | 16×16×4 | partial | 511 | 0.262 | 0.261 | 1,583 | 1,595 | 2,319 | 2,331 |
+| 1 | 16×16×4 | exhausted | 0 | 0.204 | 0.200 | 50 | 48 | 786 | 784 |
+| 32 | 16×16×4 | occupied | 32,767 | 0.218 | 0.206 | 3,119 | 99,541 | 3,855 | 100,277 |
+| 32 | 16×16×4 | partial | 16,383 | 0.072 | 0.072 | 1,583 | 50,389 | 2,319 | 51,125 |
+| 32 | 16×16×4 | exhausted | 0 | 0.093 | 0.092 | 50 | 792 | 786 | 1,528 |
+| 256 | 16×16×4 | occupied | 262,143 | 0.239 | 0.237 | 3,119 | 796,181 | 3,855 | 796,917 |
+| 256 | 16×16×4 | partial | 131,071 | 0.213 | 0.211 | 1,583 | 402,965 | 2,319 | 403,701 |
+| 256 | 16×16×4 | exhausted | 0 | 0.136 | 0.134 | 50 | 6,168 | 786 | 6,904 |
+| 1 | 128×128×64 | occupied | 1,048,575 | 3.716 | 3.716 | 98,351 | 3,146,221 | 98,591 | 3,146,461 |
+| 1 | 128×128×64 | partial | 524,287 | 1.851 | 1.842 | 49,199 | 1,573,357 | 49,439 | 1,573,597 |
+| 1 | 128×128×64 | exhausted | 0 | 0.076 | 0.075 | 50 | 48 | 290 | 288 |
 
 | Zones | Bounds per zone | Occupancy | Capture-to-finish ms | Writer CPU ms | Preparation CPU ms | Store open ms | Service restore ms | Reopen ms | Base bytes |
 | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 0 | — | control | 12.550 | 0.427 | 0.354 | 23.855 | 0.081 | 23.917 | 568 |
-| 1 | 16×16×4 | occupied | 14.806 | 0.720 | 0.597 | 28.384 | 0.894 | 29.451 | 3,933 |
-| 1 | 16×16×4 | partial | 15.443 | 1.658 | 1.312 | 29.239 | 1.540 | 30.779 | 2,397 |
-| 1 | 16×16×4 | exhausted | 15.541 | 1.515 | 1.207 | 29.319 | 0.883 | 29.786 | 850 |
-| 32 | 16×16×4 | occupied | 14.464 | 0.601 | 0.495 | 37.924 | 13.978 | 51.169 | 117,889 |
-| 32 | 16×16×4 | partial | 13.929 | 0.569 | 0.456 | 36.113 | 11.041 | 47.154 | 68,737 |
-| 32 | 16×16×4 | exhausted | 13.900 | 0.569 | 0.455 | 35.039 | 6.249 | 41.288 | 19,140 |
-| 256 | 16×16×4 | occupied | 15.980 | 1.764 | 1.391 | 119.938 | 74.616 | 194.554 | 941,313 |
-| 256 | 16×16×4 | partial | 14.664 | 1.517 | 1.168 | 102.799 | 63.472 | 166.271 | 548,097 |
-| 256 | 16×16×4 | exhausted | 13.859 | 1.158 | 0.892 | 99.994 | 39.589 | 139.578 | 151,300 |
-| 1 | 128×128×64 | occupied | 19.749 | 1.449 | 1.239 | 94.497 | 99.782 | 194.279 | 3,148,697 |
-| 1 | 128×128×64 | partial | 16.737 | 0.891 | 0.704 | 64.683 | 60.408 | 125.091 | 1,575,833 |
-| 1 | 128×128×64 | exhausted | 12.815 | 0.483 | 0.395 | 32.689 | 12.738 | 45.427 | 2,524 |
+| 0 | — | control | 13.509 | 0.881 | 0.739 | 25.738 | 0.211 | 25.949 | 568 |
+| 1 | 16×16×4 | occupied | 13.853 | 1.247 | 0.996 | 26.496 | 1.102 | 27.365 | 3,933 |
+| 1 | 16×16×4 | partial | 12.813 | 1.160 | 0.930 | 29.696 | 1.410 | 30.109 | 2,397 |
+| 1 | 16×16×4 | exhausted | 14.615 | 1.456 | 1.220 | 25.442 | 0.620 | 26.061 | 850 |
+| 32 | 16×16×4 | occupied | 14.033 | 0.704 | 0.572 | 38.836 | 12.347 | 50.774 | 117,889 |
+| 32 | 16×16×4 | partial | 13.761 | 0.554 | 0.477 | 33.269 | 10.735 | 44.004 | 68,737 |
+| 32 | 16×16×4 | exhausted | 13.890 | 0.728 | 0.603 | 33.877 | 5.625 | 39.977 | 19,140 |
+| 256 | 16×16×4 | occupied | 13.784 | 0.855 | 0.700 | 89.121 | 68.229 | 156.496 | 941,313 |
+| 256 | 16×16×4 | partial | 13.833 | 0.907 | 0.754 | 99.078 | 60.890 | 158.370 | 548,097 |
+| 256 | 16×16×4 | exhausted | 13.804 | 0.871 | 0.729 | 94.710 | 34.602 | 128.799 | 151,300 |
+| 1 | 128×128×64 | occupied | 17.567 | 0.954 | 0.784 | 91.999 | 97.637 | 189.636 | 3,148,697 |
+| 1 | 128×128×64 | partial | 16.868 | 0.852 | 0.667 | 62.351 | 59.015 | 121.366 | 1,575,833 |
+| 1 | 128×128×64 | exhausted | 13.890 | 0.559 | 0.467 | 33.551 | 12.416 | 45.967 | 2,524 |
 
-A dense 128×128×64 quarry now freezes 98,351 zone bytes in 4.606 ms executor CPU and
+### Initial submitted versus final post-review medians
+
+Both runs use the workload/settings above on the same OS/Zig installation. Initial values
+refer to the submitted `6afd6d4` implementation; final values include reused capture preflight,
+one-pass update preparation/applied replay, early raw-base release and reopened export checks.
+[Initial submitted raw samples](extraction-zone-incremental-benchmark.txt) remain available.
+Microsecond-scale and full-sync timings vary between runs, including the zero-zone control;
+the comparison does not imply that every case becomes faster.
+
+| Workload | Metric | Initial submitted | Final post-review |
+| --- | --- | ---: | ---: |
+| 1 × 128×128×64 occupied | Capture CPU ms | 4.606 | 3.716 |
+| 1 × 128×128×64 occupied | Preparation CPU ms | 1.239 | 0.784 |
+| 1 × 128×128×64 occupied | Writer CPU ms | 1.449 | 0.954 |
+| 1 × 128×128×64 occupied | Capture-to-finish ms | 19.749 | 17.567 |
+| 1 × 128×128×64 occupied | Store open ms | 94.497 | 91.999 |
+| 256 × 16×16×4 occupied | Capture CPU ms | 0.430 | 0.237 |
+| 1 × 128×128×64 partial | Capture CPU ms | 1.994 | 1.842 |
+| 1 × 128×128×64 exhausted | Service restore ms | 12.738 | 12.416 |
+
+A dense 128×128×64 quarry now freezes 98,351 zone bytes in 3.716 ms executor CPU and
 commits 98,591 WAL bytes. The historical full capture was about 82–85 ms and 3,146,462 WAL
 bytes. Only one of its 32 zone chunks is rewritten. For 256 small occupied zones, one
 changed chunk produces the same 3,119 zone bytes as a single small zone rather than the
@@ -92,19 +112,26 @@ A final-cell tombstone costs 50 bytes even when its complete exhausted claim wou
 writes no update. Appending one all-air claim writes 60 bytes (36-byte update header plus
 24-byte bounds), without recapturing occupied chunks that share its space.
 
-Capture still walks/sorts every occupied cell in each dirty chunk (up to 32,768 cells),
-plus dirty chunk descriptors and appended bounds. Terrain capture still builds its ordinary
+Capture sizes every occupied cell in each dirty chunk (up to 32,768 cells), then reuses that
+preflight when sorting/serializing them; it also copies dirty descriptors and appended bounds.
+The plan checks revision/counts and rejects stale reuse without another occupied-cell walk. Terrain capture still builds its ordinary
 resident-dirty manifest. The dirty zone directory is bounded by claimed chunks and reserved
 on registration; cell/timer/road commits allocate nothing for durable tracking. Dirty revisions
 are independent of the 64-entry client history. Writer preparation retains changed buffers,
 checks resulting full-image capacity arithmetically, and reserves native table growth before
 the footer; it never scans or concatenates the unchanged zone payloads for an ordinary WAL cut.
+Update-header counts/minimum extents are checked before native arrays are allocated, and fields
+are validated during one preparation pass with exact consumption required before publication.
+Applied replay prepares after footer/digest verification. Verification-only/already-applied
+history and complete zone payloads with torn final framing retain strict field checks.
 
 Reopen remains a whole-state operation: retained WAL sections are verified, the current base
 is compacted fully, claim/frontier/deadline indexes are rebuilt, and all claimed terrain is
-checked. The large exhausted case still spends 12.738 ms in service restore despite a 50-byte
-update. Frozen compaction generations also copy complete encoded zone state. This change
-improves incremental save work; it does not make startup or compaction incremental.
+checked. The large exhausted case still spends 12.416 ms in service restore despite a 50-byte
+update. Frozen compaction generations also copy complete encoded zone state. The raw base
+zone image is released after decode/anchor hashing, so its up-to-32-MiB allocation no longer
+overlaps replay/compaction. This change improves incremental save work; it does not make
+startup or compaction incremental.
 
 ## Recovery and lifetime checks
 
@@ -121,21 +148,30 @@ improves incremental save work; it does not make startup or compaction increment
 - An unchanged live chunk is deliberately poisoned so a full capture would reject it. The
   incremental capture succeeds, and Store retains that chunk's existing encoded buffer.
 - Compaction holds old buffers while a newer transaction replaces/removes chunks; installing
-  the older base preserves the newer live cut and WAL. Save-as exports complete current state.
+  the older base preserves the newer live cut and WAL. Save-as closes/reopens the actual export
+  directory and compares its canonical zone bytes before restoring it. An allocation monitor
+  verifies that the raw base read and recovery-compaction encoding never overlap.
+- Reused capture plans reject intervening edits or durable acknowledgment. One-pass preparation
+  still rejects impossible counts before allocation, partial/trailing bytes, duplicate cells,
+  and late invalid materials. Applied replay, already-applied verification and complete-payload
+  torn tails reject invalid cells without publishing a partial zone cut.
 - Version-9/10 base and checksum-valid WAL files are rejected read-only. Damaged version bytes
   with stale header digests still report corruption. Format-10 quarry certification semantics
   and immutable-floor, warehouse-floor, cargo, terrain-hole and frontier checks remain active.
 
 ## Verification
 
-Final Debug validation on 2026-12-01 includes the unchanged-chunk locality regression:
+Post-review validation on 2026-12-01:
 
 | Command | Result |
 | --- | --- |
 | `zig build --summary all -j3` | 25/25 steps succeeded |
-| `zig build test --summary all -j3` | 58/58 steps succeeded; 3,993 passed, 8 skipped |
-| `zig build test-world-service test-persistence -Dtest-filter=extraction --summary all -j3` | Earlier focused run: 96/96 passed; the final full suite includes the additional locality case |
-| `zig build bench-extraction-save -Doptimize=ReleaseFast --summary all -j3` | 39 measured samples completed; 9/9 benchmark/imported tests passed |
+| `zig build test-world-service test-persistence -Dtest-filter=extraction --summary all -j3` | 106/106 passed, including allocation failure, raw-image lifetime, reopened export, stale-plan and single-pass parsing regressions |
+| `zig build bench-extraction-save -Doptimize=ReleaseFast --summary all -j3` | 39 final measured samples completed; 9/9 benchmark/imported tests passed |
+
+The initial submitted implementation (`6afd6d4`) also passed the complete Debug suite:
+`zig build test --summary all -j3`, 58/58 steps, 3,993 passed and 8 skipped. This is the
+pre-review full-suite result, separate from the post-review focused and benchmark runs above.
 
 ## Historical full-image measurements
 

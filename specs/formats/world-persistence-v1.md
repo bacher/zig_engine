@@ -582,16 +582,23 @@ Unlisted chunks retain their previous image. Appending an all-air claim needs on
 even when it shares a chunk with existing occupied cells. Duplicate or unsorted chunk/cell
 identities, malformed extents, unsupported cells, and unconsumed bytes are rejected.
 
-The current full-image and update limits are independently 32 MiB. Counts and framing are
-validated before count-sized allocation. Capture freezes only dirty chunks and appended bounds;
+The current full-image and update limits are independently 32 MiB. The update header's counts
+and minimum wire extents are checked before count-sized allocation. Preparation validates fields
+while building owned records and requires exact consumption before publishing them. Capture
+reuses its size/memory preflight in the same authority turn; revision/count checks reject stale
+plans without rescanning occupied cells. It freezes only dirty chunks and appended bounds;
 its durable dirty set and captured persistence revisions are separate from the client delta
 history. A failed capture/transaction acknowledges nothing. Successful commit acknowledges only
 its captured metadata prefix and matching chunk revisions, so later cell, timer, slope, or
 registration changes remain dirty. Writer preparation owns changed encoded chunk buffers and
 reserves fallible table growth before the footer; commit publishes the complete transaction
 without allocation. Base creation, save-as, and compaction assemble the canonical full image.
-Store replay validates and applies incremental records, but startup still compacts a full base
-and service recovery validates the complete reserved terrain volume.
+Applied replay checks the complete footer/digest before its one field-validation/build pass.
+Verification-only and already-applied history retain strict validation without native preparation;
+a complete zone payload in an incomplete transaction still receives its field/framing checks.
+The raw base zone image is freed after decode and snapshot-zero hashing, before replay or
+compaction. Startup still compacts a full base and service recovery validates the complete
+reserved terrain volume.
 
 Recovery rebuilds chunk claim references, support indexes, layer occupancy/frontiers, and
 grass deadline queues. The zone bounds reserve original and excavated air. Each occupied

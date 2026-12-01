@@ -5350,9 +5350,8 @@ pub const WorldDataService = struct {
         const warehouse_prepare_bytes = if (warehouse_changed) try warehouse_wire.preparationMemoryBoundCounts(self.worker_state.warehouses.records.count(), self.worker_state.warehouses.delivery_state.records.count(), store.limits.warehouses) else 0;
         const warehouse_capture_bytes = try std.math.add(usize, try std.math.mul(usize, warehouse_snapshot_bytes, 2), warehouse_prepare_bytes);
         const zone_changed = self.worker_state.zones.revision != self.durable_zone_revision;
-        const zone_snapshot_bytes = if (zone_changed) try zone_wire.encodedChangesSize(&self.worker_state.zones, store.limits.zones) else 0;
-        const zone_scratch = if (zone_changed) try zone_wire.changesMemoryBound(&self.worker_state.zones) else 0;
-        const zone_capture_bytes = try std.math.add(usize, try std.math.mul(usize, zone_snapshot_bytes, 2), zone_scratch);
+        const zone_plan = if (zone_changed) try zone_wire.CapturePlan.init(&self.worker_state.zones, store.limits.zones) else null;
+        const zone_capture_bytes = if (zone_plan) |plan| try std.math.add(usize, try std.math.mul(usize, plan.encoded_size, 2), plan.overhead_bytes) else 0;
         for (self.clients.items) |client| {
             client.checkpoint_mutex.lockUncancelable(self.io);
             if (client.latest_checkpoint) |latest| {
@@ -5404,7 +5403,7 @@ pub const WorldDataService = struct {
         errdefer self.allocator.free(pending_work);
         const warehouse_snapshot = if (warehouse_changed) try warehouse_wire.encodeState(self.allocator, &self.worker_state.warehouses, store.limits.warehouses) else null;
         errdefer if (warehouse_snapshot) |bytes| self.allocator.free(bytes);
-        var zone_capture = if (zone_changed) try zone_wire.encodeChanges(self.allocator, &self.worker_state.zones, self.durable_zone_revision, store.limits.zones) else null;
+        var zone_capture = if (zone_plan) |plan| try plan.encode(self.allocator, &self.worker_state.zones, self.durable_zone_revision, store.limits.zones) else null;
         errdefer if (zone_capture) |*capture| capture.deinit(self.allocator);
         var sources: std.ArrayList(persistence.Source) = .empty;
         errdefer sources.deinit(self.allocator);

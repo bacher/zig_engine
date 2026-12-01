@@ -239,9 +239,6 @@ pub const Store = struct {
         try deferred_work.validate(self.pending_work, desc.dimensions, limits.max_pending_work);
         self.warehouses = try readAlloc(a, base, warehouse_start + 8, warehouse_len);
         try validateWarehouses(a, self.warehouses, desc.dimensions, limits.warehouses);
-        const zone_bytes = try readAlloc(a, base, zone_start + 8, zone_len);
-        defer a.free(zone_bytes);
-        self.zones = try zone_records.Snapshot.decode(a, zone_bytes, try zoneWorldSize(desc.dimensions), limits.zones);
         var anchor = hasher("ZGW-INIT-1\x00");
         anchor.update(&self.world_uuid);
         hashInt(&anchor, u32, version);
@@ -260,7 +257,14 @@ pub const Store = struct {
         hashInt(&anchor, u64, warehouse_len);
         anchor.update(self.warehouses);
         hashInt(&anchor, u64, zone_len);
-        anchor.update(zone_bytes);
+        {
+            // Decode owns its record buffers. Release the raw base image after
+            // its final hash read, before replay and full compaction overlap it.
+            const zone_bytes = try readAlloc(a, base, zone_start + 8, zone_len);
+            defer a.free(zone_bytes);
+            self.zones = try zone_records.Snapshot.decode(a, zone_bytes, try zoneWorldSize(desc.dimensions), limits.zones);
+            anchor.update(zone_bytes);
+        }
         hashInt(&anchor, u64, chunk_count);
         var cursor = chunk_start;
         var previous: ?u32 = null;
@@ -896,7 +900,9 @@ pub const Store = struct {
             const zone_bytes = if (retains_zones) &.{} else try readAlloc(self.allocator, file, cursor, zone_len);
             defer self.allocator.free(zone_bytes);
             cursor = try add(cursor, zone_len);
-            if (!retains_zones) try zone_records.validateChanges(zone_bytes, try zoneWorldSize(self.dimensions), self.limits.zones);
+            // Verification and already-applied history need no native state.
+            // Applied commits validate while preparing after footer verification.
+            if (!retains_zones and !apply) try zone_records.validateChanges(zone_bytes, try zoneWorldSize(self.dimensions), self.limits.zones);
             var hash = hasher("ZGW-WALTX-1\x00");
             hash.update(&segment.header);
             hash.update(&header);
@@ -929,6 +935,10 @@ pub const Store = struct {
                 hash.update(bytes);
                 cursor = try add(cursor, bytes.len);
             }
+            // A complete zone payload in an incomplete transaction still gets
+            // its strict field/framing checks, without allocating prepared state.
+            if (apply and !retains_zones and (segment.tail or size - cursor < 56))
+                try zone_records.validateChanges(zone_bytes, try zoneWorldSize(self.dimensions), self.limits.zones);
             if (segment.tail) break;
             if (size - cursor < 56) {
                 try partialMarker(file, cursor, size, "ZGTXEND1");
@@ -2865,10 +2875,18 @@ test "incremental extraction WAL compaction freezes old buffers and save-as expo
     defer a.free(target_path);
     target.deinit();
     var exported = try Store.create(a, target_path, .{ .world_uuid = f.store.world_uuid, .descriptor = f.store.descriptor, .global = f.store.global, .players = f.store.players, .player_count = f.store.player_count, .zones = saved }, .{});
+    var exported_alive = true;
     defer {
-        exported.deinit();
+        if (exported_alive) exported.deinit();
         std.Io.Dir.cwd().deleteTree(std.testing.io, target_path) catch {};
     }
+    exported.deinit();
+    exported_alive = false;
+    exported = try Store.open(a, target_path, .{});
+    exported_alive = true;
+    const exported_bytes = try exported.zones.encode(a);
+    defer a.free(exported_bytes);
+    try std.testing.expectEqualSlices(u8, canonical, exported_bytes);
     var exported_zones = try exported.zones.restore(a, T.world_size, .{});
     defer exported_zones.deinit(a);
     try std.testing.expectEqual(null, exported_zones.cellAt(T.first));
@@ -2878,4 +2896,94 @@ test "incremental extraction WAL compaction freezes old buffers and save-as expo
     const reopened = try f.store.zones.encode(a);
     defer a.free(reopened);
     try std.testing.expectEqualSlices(u8, canonical, reopened);
+}
+
+test "incremental extraction base decode releases its raw image before recovery compaction allocates another" {
+    const ImageAllocations = struct {
+        backing: std.mem.Allocator,
+        image_size: usize,
+        allocations: usize = 0,
+        live: usize = 0,
+        peak: usize = 0,
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const bytes = self.backing.rawAlloc(len, alignment, ra) orelse return null;
+            if (len == self.image_size) {
+                self.allocations += 1;
+                self.live += 1;
+                self.peak = @max(self.peak, self.live);
+            }
+            return bytes;
+        }
+        fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+            return false;
+        }
+        fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+            return null;
+        }
+        fn free(context: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (bytes.len == self.image_size) self.live -= 1;
+            self.backing.rawFree(bytes, alignment, ra);
+        }
+    };
+    const a = std.testing.allocator;
+    const T = IncrementalZoneTest;
+    var f = try Fixture.init();
+    defer f.deinit();
+    var state = try T.seed(a);
+    defer state.deinit(a);
+    try T.commit(&f.store, &state, 10, &.{});
+    try f.store.compact();
+    const tick = format.encodeGlobal(20);
+    try f.store.beginSnapshot(2, &tick, &.{}, 0, 0);
+    _ = try f.store.commitSnapshot();
+    var images: ImageAllocations = .{ .backing = a, .image_size = f.store.zones.encoded_size };
+    f.store.deinit();
+    f.store = try Store.open(images.allocator(), f.path, .{});
+    // One raw base read, then one full-image encode for recovery compaction.
+    try std.testing.expectEqual(@as(usize, 2), images.allocations);
+    try std.testing.expectEqual(@as(usize, 1), images.peak);
+    try std.testing.expectEqual(@as(usize, 0), images.live);
+    try std.testing.expectEqual(@as(u64, 2), f.store.base_sequence);
+}
+
+test "incremental extraction replay verification and complete-payload torn tails reject invalid cells" {
+    const a = std.testing.allocator;
+    const T = IncrementalZoneTest;
+    var f = try Fixture.init();
+    defer f.deinit();
+    var state = try T.seed(a);
+    defer state.deinit(a);
+    try T.commit(&f.store, &state, 10, &.{});
+    const segment = &f.store.segments.items[f.store.active.?];
+    const original = try readAlloc(a, segment.file, 0, segment.end);
+    defer a.free(original);
+    const malformed = try a.dupe(u8, original);
+    defer a.free(malformed);
+    // This fixture has no terrain records; the final zone flag precedes footer.
+    malformed[malformed.len - 56 - 1] = @intFromEnum(@import("engine").voxel_chunk.BlockType.water);
+    var hash = hasher("ZGW-WALTX-1\x00");
+    hash.update(malformed[0..120]);
+    hash.update(malformed[120 .. malformed.len - 32]);
+    hash.final(malformed[malformed.len - 32 ..][0..32]);
+    try segment.file.write(malformed, 0);
+    // Verification includes history already incorporated by the live Store.
+    try std.testing.expectError(error.InvalidExtractionZone, f.store.scan(segment, false));
+    const retained = f.store.zones;
+    f.store.zones = .{ .allocator = a };
+    defer {
+        f.store.zones.deinit();
+        f.store.zones = retained;
+    }
+    // Applied replay verifies the footer, then validates fields as it prepares.
+    try std.testing.expectError(error.InvalidExtractionZone, f.store.scan(segment, true));
+    try std.testing.expectEqual(@as(usize, 0), f.store.zones.records.items.len);
+    try segment.file.truncate(segment.end - 17);
+    for ([_]bool{ false, true }) |apply| {
+        try std.testing.expectError(error.InvalidExtractionZone, f.store.scan(segment, apply));
+    }
 }
