@@ -55,7 +55,10 @@ Focused regressions cover:
   becoming removable after its internal dependent is mined.
 - Harmful and harmless manual lower-layer holes while an upper source remains. A small
   full-validator oracle enumerates all remaining top-down schedules after each hole and
-  agrees with the root proof, including an independent alternative.
+  agrees with the root proof, including an independent alternative. The same tiny fixtures
+  also run proposed lower-layer and external support removals through real `validateEdit`,
+  comparing its result with every remaining schedule for a valid alternative and a route
+  owned by another quarry. Immediate physical validation passes in all these cases.
 - Unknown support and owner bounds, clipped proofs, missing-data priority, and resolution
   through a complete independent route without an internal legacy exception.
 - Zero added physical reads for top-down and natural-only edits. Thirty distant constructed

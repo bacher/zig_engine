@@ -4315,6 +4315,16 @@ test "quarry outside removal defers unknown claim discovery and resumes after re
     try std.testing.expectEqual(OperationStatus.success, validateEdit(a, reader, &roots, operation).status);
 }
 
+test "quarry removal orders real edit guard agrees with every remaining tiny extraction schedule" {
+    try quarry_support.Testing.expectRemovalAgreement(struct {
+        fn validate(reader: block_rules.Reader, constructed: []const block_rules.Cell, edited: [3]u32) !bool {
+            const result = validateEdit(std.testing.allocator, reader, constructed, .{ .block = edited, .action = .remove });
+            try std.testing.expect(result.status == .success or result.status == .constraint_violation);
+            return result.status == .success;
+        }
+    }.validate);
+}
+
 test "quarry removal orders protect an internal route hidden by same-layer peers until the dependent is mined" {
     const a = std.testing.allocator;
     var world = try World.init(a, &test_layout);

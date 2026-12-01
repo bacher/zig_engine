@@ -278,6 +278,22 @@ const OrderFixture = struct {
         return .{ .layout = &self.layout, .context = self, .block_at = read };
     }
 
+    fn claimedReader(self: *OrderFixture) rules.Reader {
+        var result = self.reader();
+        result.support_air = .{ .context = self, .contains = claimed, .quarry_at = quarryAt };
+        return result;
+    }
+
+    fn claimed(raw: *const anyopaque, cell: geometry.Cell) ?bool {
+        return (quarryAt(raw, cell) catch return null) != null;
+    }
+
+    fn quarryAt(raw: *const anyopaque, cell: geometry.Cell) error{MissingData}!?geometry.Bounds {
+        const self: *const OrderFixture = @ptrCast(@alignCast(raw));
+        if (self.candidate.contains(self.layout.size_in_blocks[0], cell)) return self.candidate;
+        return if (self.zones.recordAt(cell)) |record| record.bounds else null;
+    }
+
     fn enumerate(self: *OrderFixture, removed: u64, result: *Orders) !void {
         self.removed = removed;
         defer self.removed = removed;
@@ -325,18 +341,52 @@ const OrderFixture = struct {
     }
 };
 
+fn manualHoleFixture(case: usize, internal: bool) !OrderFixture {
+    var fixture: OrderFixture = .{ .candidate = .{ .min = .{ 40, 40, if (internal) 69 else 70 }, .size = .{ 3, 1, if (internal) 3 else 2 } } };
+    errdefer fixture.deinit();
+    for (40..43) |x| try fixture.put(.{ @intCast(x), 40, 69 }, .limestone, false);
+    try fixture.put(.{ 40, 40, 70 }, .planks, true);
+    try fixture.put(.{ 41, 40, 70 }, .planks, true);
+    try fixture.put(.{ 40, 40, 71 }, .metal_ore, false);
+    if (case >= 2) {
+        if (case == 3) try fixture.otherQuarry(.{ .min = .{ 39, 40, 69 }, .size = .{ 1, 1, 2 } });
+        try fixture.put(.{ 39, 40, 69 }, .limestone, false);
+        try fixture.put(.{ 39, 40, 70 }, .planks, case == 3);
+    }
+    return fixture;
+}
+
+/// Inject the real edit entry point from world tests without importing world
+/// back into its shared support module. Every fixture remains fully known.
+pub const Testing = if (@import("builtin").is_test) struct {
+    pub fn expectRemovalAgreement(comptime validate: anytype) !void {
+        for ([_]bool{ false, true }) |internal| for (0..4) |case| {
+            var fixture = try manualHoleFixture(case, internal);
+            defer fixture.deinit();
+            var roots: std.ArrayList(rules.Cell) = .empty;
+            defer roots.deinit(std.testing.allocator);
+            for (fixture.sources.items) |source| if (source.constructed) {
+                try roots.append(std.testing.allocator, .{ source.cell[0], source.cell[1], source.cell[2] });
+            };
+            const edited: geometry.Cell = .{ if (case == 0) 42 else 40, 40, 69 };
+            // Immediate physical support passes even in the unsafe cases: the
+            // same-layer peer can support the root until that peer is mined.
+            try std.testing.expect(try validate(fixture.reader(), roots.items, edited));
+            const accepted = try validate(fixture.claimedReader(), roots.items, edited);
+            const removed = if (internal) OrderFixture.bit(if (case == 0) 2 else 0) else removed: {
+                try std.testing.expect(fixture.blocks.remove(edited));
+                break :removed 0;
+            };
+            const orders = try fixture.expectRemainingAgreement(removed, case == 0 or case == 2);
+            try std.testing.expectEqual(orders.safe, accepted);
+        };
+    }
+} else struct {};
+
 test "quarry removal orders least-support proof agrees with all schedules after manual lower holes" {
     for (0..3) |case| {
-        var fixture: OrderFixture = .{ .candidate = .{ .min = .{ 40, 40, 69 }, .size = .{ 3, 1, 3 } } };
+        var fixture = try manualHoleFixture(case, true);
         defer fixture.deinit();
-        for (40..43) |x| try fixture.put(.{ @intCast(x), 40, 69 }, .limestone, false);
-        try fixture.put(.{ 40, 40, 70 }, .planks, true);
-        try fixture.put(.{ 41, 40, 70 }, .planks, true);
-        try fixture.put(.{ 40, 40, 71 }, .metal_ore, false);
-        if (case == 2) {
-            try fixture.put(.{ 39, 40, 69 }, .limestone, false);
-            try fixture.put(.{ 39, 40, 70 }, .planks, false);
-        }
         // X=42 is a harmless hole; X=40 removes a root's own lower support.
         // The remaining schedules start with the occupied upper layer and may
         // remove either plank first, independently of extraction phase timing.
