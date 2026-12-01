@@ -771,8 +771,10 @@ mechanisms without overriding those contracts.
   passes before readiness, preserving saved ownership without whole-world scans/preloads.
   Runtime cursors/repeat flags remain volatile. See [unfinished world work](deferred-world-work.md)
   for canonical encoding, membership generations, bounds, and validation. Format 4 introduced
-  these keys. The current format-10 gates reject development formats 1–9 without migration. Version 10
-  requires the certified-quarry invariant and rebuilds derived occupied-layer frontiers on reopen.
+  these keys. The current format-11 gates reject development formats 1–10 without migration. Version 10
+  introduced the certified-quarry invariant and derived occupied-layer frontiers on reopen.
+  Version 11 captures appended permanent bounds and changed zone chunks in the same transaction;
+  empty-chunk updates explicitly remove old occupied cells, and later/failed cuts remain dirty.
 
 ## Clarifications
 

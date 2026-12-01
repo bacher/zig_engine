@@ -31,7 +31,7 @@ const Transaction = struct {
     blueprint_changes: blueprint_records.Prepared,
     pending_work: []u8,
     warehouses: ?[]u8 = null,
-    zones: ?[]u8 = null,
+    zones: ?zone_records.Prepared = null,
 };
 pub const Store = struct {
     allocator: std.mem.Allocator,
@@ -47,7 +47,7 @@ pub const Store = struct {
     /// Canonical complete set belonging to the latest durable snapshot.
     pending_work: []u8 = &.{},
     warehouses: []u8 = &.{},
-    zones: []u8 = &.{},
+    zones: zone_records.Snapshot = .{},
     sequence: u64,
     digest: Digest,
     base: io.File,
@@ -131,8 +131,8 @@ pub const Store = struct {
         self.pending_work = pending_work;
         self.warehouses = try a.dupe(u8, initial.warehouses);
         errdefer a.free(self.warehouses);
-        self.zones = try a.dupe(u8, initial.zones);
-        errdefer a.free(self.zones);
+        self.zones = try zone_records.Snapshot.decode(a, initial.zones, try zoneWorldSize(desc.dimensions), limits.zones);
+        errdefer self.zones.deinit();
         self.blueprints = blueprints;
         errdefer {
             self.index.deinit();
@@ -239,8 +239,6 @@ pub const Store = struct {
         try deferred_work.validate(self.pending_work, desc.dimensions, limits.max_pending_work);
         self.warehouses = try readAlloc(a, base, warehouse_start + 8, warehouse_len);
         try validateWarehouses(a, self.warehouses, desc.dimensions, limits.warehouses);
-        self.zones = try readAlloc(a, base, zone_start + 8, zone_len);
-        try validateZones(self.zones, desc.dimensions, limits.zones);
         var anchor = hasher("ZGW-INIT-1\x00");
         anchor.update(&self.world_uuid);
         hashInt(&anchor, u32, version);
@@ -259,7 +257,14 @@ pub const Store = struct {
         hashInt(&anchor, u64, warehouse_len);
         anchor.update(self.warehouses);
         hashInt(&anchor, u64, zone_len);
-        anchor.update(self.zones);
+        {
+            // Decode owns its record buffers. Release the raw base image after
+            // its final hash read, before replay and full compaction overlap it.
+            const zone_bytes = try readAlloc(a, base, zone_start + 8, zone_len);
+            defer a.free(zone_bytes);
+            self.zones = try zone_records.Snapshot.decode(a, zone_bytes, try zoneWorldSize(desc.dimensions), limits.zones);
+            anchor.update(zone_bytes);
+        }
         hashInt(&anchor, u64, chunk_count);
         var cursor = chunk_start;
         var previous: ?u32 = null;
@@ -305,7 +310,7 @@ pub const Store = struct {
         self.blueprints.deinit();
         self.allocator.free(self.pending_work);
         self.allocator.free(self.warehouses);
-        self.allocator.free(self.zones);
+        self.zones.deinit();
         self.* = undefined;
     }
     pub fn snapshotCatalog(self: *const Store) !BaseCatalog {
@@ -364,6 +369,8 @@ pub const Store = struct {
         return self.beginSnapshotWithZones(sequence, global, players, player_count, changed_count, blueprint_changes, pending_work, warehouses, null);
     }
 
+    /// A non-null zone value is an incremental ZGEXDL01 update. Empty bytes do
+    /// not clear permanent claims; null retains the preceding zone cut.
     pub fn beginSnapshotWithZones(self: *Store, sequence: u64, global: []const u8, players: []const u8, player_count: u64, changed_count: u64, blueprint_changes: []const u8, pending_work: []const u8, warehouses: ?[]const u8, zones: ?[]const u8) !void {
         if (self.phase != .ready or self.transaction != null) return error.WriterBusy;
         if (sequence <= self.sequence) return error.InvalidSequence;
@@ -372,7 +379,7 @@ pub const Store = struct {
         try format.validatePlayers(players, player_count);
         try deferred_work.validate(pending_work, self.dimensions, self.limits.max_pending_work);
         if (warehouses) |bytes| try validateWarehouses(self.allocator, bytes, self.dimensions, self.limits.warehouses);
-        if (zones) |bytes| try validateZones(bytes, self.dimensions, self.limits.zones);
+
         var prepared = try self.blueprints.prepare(blueprint_changes, self.dimensions, self.limits.blueprints);
         errdefer if (self.transaction == null) prepared.deinit();
         if (self.active == null) try self.newSegment();
@@ -389,9 +396,9 @@ pub const Store = struct {
         errdefer if (self.transaction == null) self.allocator.free(work);
         const warehouse_copy = if (warehouses) |bytes| try self.allocator.dupe(u8, bytes) else null;
         errdefer if (self.transaction == null) if (warehouse_copy) |bytes| self.allocator.free(bytes);
-        const zone_copy = if (zones) |bytes| try self.allocator.dupe(u8, bytes) else null;
-        errdefer if (self.transaction == null) if (zone_copy) |bytes| self.allocator.free(bytes);
-        var tx: Transaction = .{ .sequence = sequence, .global = g, .players = p, .player_count = player_count, .expected = changed_count, .start = s.end, .cursor = s.end, .hash = hasher("ZGW-WALTX-1\x00"), .chunks = std.AutoHashMap(u32, Location).init(self.allocator), .blueprint_changes = prepared, .pending_work = work, .warehouses = warehouse_copy, .zones = zone_copy };
+        var zone_prepared = if (zones) |bytes| try self.zones.prepare(bytes, try zoneWorldSize(self.dimensions), self.limits.zones) else null;
+        errdefer if (self.transaction == null) if (zone_prepared) |*prepared_zones| prepared_zones.deinit();
+        var tx: Transaction = .{ .sequence = sequence, .global = g, .players = p, .player_count = player_count, .expected = changed_count, .start = s.end, .cursor = s.end, .hash = hasher("ZGW-WALTX-1\x00"), .chunks = std.AutoHashMap(u32, Location).init(self.allocator), .blueprint_changes = prepared, .pending_work = work, .warehouses = warehouse_copy, .zones = zone_prepared };
         tx.hash.update(&s.header);
         var header: [84]u8 = @splat(0);
         @memcpy(header[0..8], "ZGTXBEG1");
@@ -490,9 +497,9 @@ pub const Store = struct {
             self.allocator.free(self.warehouses);
             self.warehouses = bytes;
         }
-        if (tx.zones) |bytes| {
-            self.allocator.free(self.zones);
-            self.zones = bytes;
+        if (tx.zones) |*prepared_zones| {
+            self.zones.apply(prepared_zones);
+            prepared_zones.deinit();
         }
         tx.blueprint_changes.deinit();
         tx.chunks.deinit();
@@ -520,7 +527,7 @@ pub const Store = struct {
             tx.blueprint_changes.deinit();
             self.allocator.free(tx.pending_work);
             if (tx.warehouses) |bytes| self.allocator.free(bytes);
-            if (tx.zones) |bytes| self.allocator.free(bytes);
+            if (tx.zones) |*prepared_zones| prepared_zones.deinit();
             tx.chunks.deinit();
             self.transaction = null;
         }
@@ -595,8 +602,8 @@ pub const Store = struct {
         errdefer a.free(pending_work);
         const warehouses = try a.dupe(u8, self.warehouses);
         errdefer a.free(warehouses);
-        const zones = try a.dupe(u8, self.zones);
-        errdefer a.free(zones);
+        var zones = try self.zones.clone(a);
+        errdefer zones.deinit();
         var frozen: Store = .{ .allocator = a, .directory = dir, .limits = self.limits, .world_uuid = self.world_uuid, .dimensions = self.dimensions, .descriptor = descriptor, .global = global, .players = players, .player_count = self.player_count, .sequence = self.sequence, .digest = self.digest, .base = base, .base_sequence = self.base_sequence, .index = std.AutoHashMap(u32, Location).init(a) };
         frozen.pending_work = pending_work;
         frozen.warehouses = warehouses;
@@ -885,7 +892,7 @@ pub const Store = struct {
             const zone_length = get(u64, &zone_prefix, 0);
             const retains_zones = zone_length == std.math.maxInt(u64);
             const zone_len = if (retains_zones) 0 else zone_length;
-            if (zone_len > self.limits.zones.max_bytes) return error.Capacity;
+            if (zone_len > self.limits.zones.max_changes_bytes) return error.Capacity;
             if (zone_len > size - cursor) {
                 segment.tail = true;
                 break;
@@ -893,7 +900,9 @@ pub const Store = struct {
             const zone_bytes = if (retains_zones) &.{} else try readAlloc(self.allocator, file, cursor, zone_len);
             defer self.allocator.free(zone_bytes);
             cursor = try add(cursor, zone_len);
-            if (!retains_zones) try validateZones(zone_bytes, self.dimensions, self.limits.zones);
+            // Verification and already-applied history need no native state.
+            // Applied commits validate while preparing after footer verification.
+            if (!retains_zones and !apply) try zone_records.validateChanges(zone_bytes, try zoneWorldSize(self.dimensions), self.limits.zones);
             var hash = hasher("ZGW-WALTX-1\x00");
             hash.update(&segment.header);
             hash.update(&header);
@@ -926,6 +935,10 @@ pub const Store = struct {
                 hash.update(bytes);
                 cursor = try add(cursor, bytes.len);
             }
+            // A complete zone payload in an incomplete transaction still gets
+            // its strict field/framing checks, without allocating prepared state.
+            if (apply and !retains_zones and (segment.tail or size - cursor < 56))
+                try zone_records.validateChanges(zone_bytes, try zoneWorldSize(self.dimensions), self.limits.zones);
             if (segment.tail) break;
             if (size - cursor < 56) {
                 try partialMarker(file, cursor, size, "ZGTXEND1");
@@ -963,8 +976,8 @@ pub const Store = struct {
                 errdefer self.allocator.free(new_work);
                 const new_warehouses = if (!retains_warehouses) try self.allocator.dupe(u8, warehouse_bytes) else null;
                 errdefer if (new_warehouses) |bytes| self.allocator.free(bytes);
-                const new_zones = if (!retains_zones) try self.allocator.dupe(u8, zone_bytes) else null;
-                errdefer if (new_zones) |bytes| self.allocator.free(bytes);
+                var new_zones = if (!retains_zones) try self.zones.prepare(zone_bytes, try zoneWorldSize(self.dimensions), self.limits.zones) else null;
+                defer if (new_zones) |*prepared_zones| prepared_zones.deinit();
                 var prepared = try self.blueprints.prepare(blueprint_changes, self.dimensions, self.limits.blueprints);
                 defer prepared.deinit();
                 var it = changed.iterator();
@@ -981,10 +994,7 @@ pub const Store = struct {
                     self.allocator.free(self.warehouses);
                     self.warehouses = bytes;
                 }
-                if (new_zones) |bytes| {
-                    self.allocator.free(self.zones);
-                    self.zones = bytes;
-                }
+                if (new_zones) |*prepared_zones| self.zones.apply(prepared_zones);
                 self.sequence = sequence;
                 self.digest = digest;
             }
@@ -1068,7 +1078,9 @@ pub const Store = struct {
         const work_start = try add(try add(blueprint_start, 8), blueprint_bytes.len);
         const warehouse_start = try add(try add(work_start, 8), self.pending_work.len);
         const zone_start = try add(try add(warehouse_start, 8), self.warehouses.len);
-        const chunk_start = try add(try add(zone_start, 8), self.zones.len);
+        const zone_bytes = try self.zones.encode(self.allocator);
+        defer self.allocator.free(zone_bytes);
+        const chunk_start = try add(try add(zone_start, 8), zone_bytes.len);
         try output.write(self.descriptor, 120);
         try output.write(self.global, 120 + self.descriptor.len);
         try output.write(self.players, player_start);
@@ -1085,9 +1097,9 @@ pub const Store = struct {
         try output.write(&warehouse_prefix, warehouse_start);
         try output.write(self.warehouses, warehouse_start + 8);
         var zone_prefix: [8]u8 = undefined;
-        put(u64, &zone_prefix, 0, self.zones.len);
+        put(u64, &zone_prefix, 0, zone_bytes.len);
         try output.write(&zone_prefix, zone_start);
-        try output.write(self.zones, zone_start + 8);
+        try output.write(zone_bytes, zone_start + 8);
         var cursor = chunk_start;
         for (ids, 0..) |id, i| {
             try self.checkpoint();
@@ -2192,7 +2204,7 @@ test "nested creation propagates mkdir namespace and fullflush failures without 
     }
 }
 
-test "version nine development worlds are rejected read only by both base and WAL gates" {
+fn rejectDevelopmentVersion(version: u32) !void {
     const a = std.testing.allocator;
     var model = io.Model.init(a);
     defer model.deinit();
@@ -2203,7 +2215,7 @@ test "version nine development worlds are rejected read only by both base and WA
     const original_base = try readAlloc(a, f.store.base, 0, try f.store.base.size());
     defer a.free(original_base);
     var old_header: [120]u8 = original_base[0..120].*;
-    put(u32, &old_header, 8, 9);
+    put(u32, &old_header, 8, version);
     try f.store.base.write(&old_header, 0);
     const wal_name = try a.dupeZ(u8, f.store.segments.items[0].name);
     defer a.free(wal_name);
@@ -2243,7 +2255,7 @@ test "version nine development worlds are rejected read only by both base and WA
         const wal = try dir.file(wal_name, false);
         defer wal.close();
         var header = original_wal;
-        put(u32, &header, 8, 9);
+        put(u32, &header, 8, version);
         var h = hasher("ZGW-WALHDR-1\x00");
         h.update(header[0..88]);
         h.final(header[88..120]);
@@ -2257,7 +2269,7 @@ test "version nine development worlds are rejected read only by both base and WA
         defer wal.close();
         var rejected: [120]u8 = undefined;
         try wal.read(&rejected, 0);
-        try std.testing.expectEqual(@as(u32, 9), get(u32, &rejected, 8));
+        try std.testing.expectEqual(version, get(u32, &rejected, 8));
         try std.testing.expectEqual(@as(u64, 120), try wal.size());
         const base = try dir.file("world.base", false);
         defer base.close();
@@ -2268,6 +2280,14 @@ test "version nine development worlds are rejected read only by both base and WA
     }
     f.store = try Store.open(a, f.path, .{});
     try std.testing.expectEqual(@as(u64, 0), f.store.sequence);
+}
+
+test "version nine development worlds are rejected read only by both base and WAL gates" {
+    try rejectDevelopmentVersion(9);
+}
+
+test "version ten full-zone WAL worlds are rejected read only by both base and WAL gates" {
+    try rejectDevelopmentVersion(10);
 }
 
 test "damaged WAL version bytes are corruption before compatibility classification" {
@@ -2292,7 +2312,7 @@ test "damaged WAL version bytes are corruption before compatibility classificati
         wal.write(&original_header, 0) catch unreachable;
         f.store = Store.open(a, f.path, .{}) catch unreachable;
     }
-    for ([_]u32{ 9, format.current_write_version + 1 }) |version| {
+    for ([_]u32{ 9, 10, format.current_write_version + 1 }) |version| {
         var damaged = original_header;
         put(u32, &damaged, 8, version);
         try wal.write(&damaged, 0);
@@ -2742,6 +2762,228 @@ fn validateWarehouses(a: std.mem.Allocator, bytes: []const u8, dimensions: [3]u3
 
 fn validateZones(bytes: []const u8, dimensions: [3]u32, limits: zone_records.Limits) !void {
     if (bytes.len == 0) return;
-    const size: [3]u32 = .{ try std.math.mul(u32, dimensions[0], 32), try std.math.mul(u32, dimensions[1], 32), try std.math.mul(u32, dimensions[2], 32) };
-    try zone_records.validate(bytes, size, limits);
+    try zone_records.validate(bytes, try zoneWorldSize(dimensions), limits);
+}
+
+fn zoneWorldSize(dimensions: [3]u32) ![3]u32 {
+    var size: [3]u32 = undefined;
+    for (&size, dimensions) |*axis, chunks| axis.* = try std.math.mul(u32, chunks, 32);
+    return size;
+}
+
+const IncrementalZoneTest = struct {
+    const model = @import("../extraction_zone_state.zig");
+    const world_size: model.Cell = .{ 128, 128, 128 };
+    const first: model.Cell = .{ 31, 10, 20 };
+    const second: model.Cell = .{ 32, 10, 20 };
+
+    fn seed(a: std.mem.Allocator) !model.State {
+        var state = model.State.init(world_size);
+        errdefer state.deinit(a);
+        _ = try state.register(a, .{ .min = first, .size = .{ 2, 1, 1 } }, .{}, &.{
+            .{ .cell = first, .value = .{ .material = .stone } },
+            .{ .cell = second, .value = .{ .material = .dirt } },
+        });
+        return state;
+    }
+
+    fn commit(store: *Store, state: *model.State, tick: u64, player: []const u8) !void {
+        var capture = try zone_records.encodeChanges(store.allocator, state, store.zones.revision, store.limits.zones);
+        defer capture.deinit(store.allocator);
+        const global = format.encodeGlobal(tick);
+        try store.beginSnapshotWithZones(store.sequence + 1, &global, player, @intFromBool(player.len != 0), 0, &.{}, &.{}, null, capture.bytes);
+        _ = try store.commitSnapshot();
+        state.acknowledgeCapture(capture.record_count, capture.versions);
+    }
+};
+
+test "incremental extraction WAL torn prefixes and footer preserve the previous terrain-independent player and zone cut for retry" {
+    const a = std.testing.allocator;
+    const T = IncrementalZoneTest;
+    const old_player = try format.encodePlayer(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    const new_player = try format.encodePlayer(.{ .id = 1, .inventory = @intFromEnum(@import("engine").voxel_chunk.BlockType.crushed_stone), .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    // Ten prefix writes (including zero-length fields) and the commit footer.
+    for (0..11) |failure_at| {
+        var f = try Fixture.init();
+        defer f.deinit();
+        var state = try T.seed(a);
+        defer state.deinit(a);
+        try T.commit(&f.store, &state, 10, &old_player);
+        try std.testing.expect(state.removeCell(T.first));
+        var capture = try zone_records.encodeChanges(a, &state, f.store.zones.revision, .{});
+        defer capture.deinit(a);
+        const global = format.encodeGlobal(20);
+        var faults: io.Faults = .{ .operation = .write, .after = failure_at, .partial_write = 17 };
+        f.store.setFaults(&faults);
+        const attempt: ?anyerror = blk: {
+            f.store.beginSnapshotWithZones(2, &global, &new_player, 1, 0, &.{}, &.{}, null, capture.bytes) catch |err| break :blk err;
+            _ = f.store.commitSnapshot() catch |err| break :blk err;
+            break :blk null;
+        };
+        try std.testing.expectEqual(@as(?anyerror, error.Io), attempt);
+        f.store.setFaults(null);
+        // Close without repair: recovery must ignore the actual torn final cut.
+        f.store.deinit();
+        f.store = try Store.open(a, f.path, .{});
+        try std.testing.expectEqual(@as(u64, 1), f.store.sequence);
+        try std.testing.expectEqual(@as(u64, 10), try format.decodeGlobal(f.store.global));
+        try std.testing.expectEqualSlices(u8, &old_player, f.store.players);
+        var before = try f.store.zones.restore(a, T.world_size, .{});
+        defer before.deinit(a);
+        try std.testing.expect(before.cellAt(T.first) != null);
+        try std.testing.expectEqual(@as(usize, 1), state.dirty_chunks.items.len);
+        try T.commit(&f.store, &state, 20, &new_player);
+        try std.testing.expectEqual(@as(usize, 0), state.dirty_chunks.items.len);
+        try std.testing.expectEqualSlices(u8, &new_player, f.store.players);
+        try std.testing.expect(!f.store.zones.chunks.contains(T.model.cellChunk(T.first)));
+        try std.testing.expectEqual(@as(usize, 1), f.store.zones.records.items.len);
+        try std.testing.expectError(error.InvalidExtractionZone, f.store.beginSnapshotWithZones(3, &global, &new_player, 1, 0, &.{}, &.{}, null, capture.bytes));
+        try std.testing.expectEqual(@as(u64, 2), f.store.sequence);
+    }
+}
+
+test "incremental extraction WAL compaction freezes old buffers and save-as exports the complete latest image" {
+    const a = std.testing.allocator;
+    const T = IncrementalZoneTest;
+    var f = try Fixture.init();
+    defer f.deinit();
+    var state = try T.seed(a);
+    defer state.deinit(a);
+    try T.commit(&f.store, &state, 10, &.{});
+    var compact = try f.store.prepareCompaction();
+    var compact_alive = true;
+    defer if (compact_alive) compact.deinit();
+    try std.testing.expect(state.removeCell(T.first));
+    try state.setGrass(a, T.second, 4242);
+    try T.commit(&f.store, &state, 20, &.{});
+    try std.testing.expect(compact.store.zones.chunks.contains(T.model.cellChunk(T.first)));
+    try compact.run();
+    try f.store.installCompaction(&compact);
+    try std.testing.expectEqual(@as(u64, 1), f.store.base_sequence);
+    try std.testing.expectEqual(@as(u64, 2), f.store.sequence);
+    try std.testing.expect(!f.store.zones.chunks.contains(T.model.cellChunk(T.first)));
+    compact.deinit();
+    compact_alive = false;
+    const canonical = try zone_records.encodeState(a, &state, .{});
+    defer a.free(canonical);
+    const saved = try f.store.zones.encode(a);
+    defer a.free(saved);
+    try std.testing.expectEqualSlices(u8, canonical, saved);
+    var target = try Fixture.init();
+    // Replace only this disposable target directory with a separate new world.
+    const target_path = try a.dupeZ(u8, target.path);
+    defer a.free(target_path);
+    target.deinit();
+    var exported = try Store.create(a, target_path, .{ .world_uuid = f.store.world_uuid, .descriptor = f.store.descriptor, .global = f.store.global, .players = f.store.players, .player_count = f.store.player_count, .zones = saved }, .{});
+    var exported_alive = true;
+    defer {
+        if (exported_alive) exported.deinit();
+        std.Io.Dir.cwd().deleteTree(std.testing.io, target_path) catch {};
+    }
+    exported.deinit();
+    exported_alive = false;
+    exported = try Store.open(a, target_path, .{});
+    exported_alive = true;
+    const exported_bytes = try exported.zones.encode(a);
+    defer a.free(exported_bytes);
+    try std.testing.expectEqualSlices(u8, canonical, exported_bytes);
+    var exported_zones = try exported.zones.restore(a, T.world_size, .{});
+    defer exported_zones.deinit(a);
+    try std.testing.expectEqual(null, exported_zones.cellAt(T.first));
+    try std.testing.expectEqual(@as(?u64, 4242), exported_zones.cellAt(T.second).?.grass_due);
+    f.store.deinit();
+    f.store = try Store.open(a, f.path, .{});
+    const reopened = try f.store.zones.encode(a);
+    defer a.free(reopened);
+    try std.testing.expectEqualSlices(u8, canonical, reopened);
+}
+
+test "incremental extraction base decode releases its raw image before recovery compaction allocates another" {
+    const ImageAllocations = struct {
+        backing: std.mem.Allocator,
+        image_size: usize,
+        allocations: usize = 0,
+        live: usize = 0,
+        peak: usize = 0,
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+        fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            const bytes = self.backing.rawAlloc(len, alignment, ra) orelse return null;
+            if (len == self.image_size) {
+                self.allocations += 1;
+                self.live += 1;
+                self.peak = @max(self.peak, self.live);
+            }
+            return bytes;
+        }
+        fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+            return false;
+        }
+        fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+            return null;
+        }
+        fn free(context: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            if (bytes.len == self.image_size) self.live -= 1;
+            self.backing.rawFree(bytes, alignment, ra);
+        }
+    };
+    const a = std.testing.allocator;
+    const T = IncrementalZoneTest;
+    var f = try Fixture.init();
+    defer f.deinit();
+    var state = try T.seed(a);
+    defer state.deinit(a);
+    try T.commit(&f.store, &state, 10, &.{});
+    try f.store.compact();
+    const tick = format.encodeGlobal(20);
+    try f.store.beginSnapshot(2, &tick, &.{}, 0, 0);
+    _ = try f.store.commitSnapshot();
+    var images: ImageAllocations = .{ .backing = a, .image_size = f.store.zones.encoded_size };
+    f.store.deinit();
+    f.store = try Store.open(images.allocator(), f.path, .{});
+    // One raw base read, then one full-image encode for recovery compaction.
+    try std.testing.expectEqual(@as(usize, 2), images.allocations);
+    try std.testing.expectEqual(@as(usize, 1), images.peak);
+    try std.testing.expectEqual(@as(usize, 0), images.live);
+    try std.testing.expectEqual(@as(u64, 2), f.store.base_sequence);
+}
+
+test "incremental extraction replay verification and complete-payload torn tails reject invalid cells" {
+    const a = std.testing.allocator;
+    const T = IncrementalZoneTest;
+    var f = try Fixture.init();
+    defer f.deinit();
+    var state = try T.seed(a);
+    defer state.deinit(a);
+    try T.commit(&f.store, &state, 10, &.{});
+    const segment = &f.store.segments.items[f.store.active.?];
+    const original = try readAlloc(a, segment.file, 0, segment.end);
+    defer a.free(original);
+    const malformed = try a.dupe(u8, original);
+    defer a.free(malformed);
+    // This fixture has no terrain records; the final zone flag precedes footer.
+    malformed[malformed.len - 56 - 1] = @intFromEnum(@import("engine").voxel_chunk.BlockType.water);
+    var hash = hasher("ZGW-WALTX-1\x00");
+    hash.update(malformed[0..120]);
+    hash.update(malformed[120 .. malformed.len - 32]);
+    hash.final(malformed[malformed.len - 32 ..][0..32]);
+    try segment.file.write(malformed, 0);
+    // Verification includes history already incorporated by the live Store.
+    try std.testing.expectError(error.InvalidExtractionZone, f.store.scan(segment, false));
+    const retained = f.store.zones;
+    f.store.zones = .{ .allocator = a };
+    defer {
+        f.store.zones.deinit();
+        f.store.zones = retained;
+    }
+    // Applied replay verifies the footer, then validates fields as it prepares.
+    try std.testing.expectError(error.InvalidExtractionZone, f.store.scan(segment, true));
+    try std.testing.expectEqual(@as(usize, 0), f.store.zones.records.items.len);
+    try segment.file.truncate(segment.end - 17);
+    for ([_]bool{ false, true }) |apply| {
+        try std.testing.expectError(error.InvalidExtractionZone, f.store.scan(segment, apply));
+    }
 }

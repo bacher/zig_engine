@@ -67,6 +67,10 @@ pub const Chunk = struct {
     revision: u64 = 0,
     history_base: u64 = 0,
     history: [history_capacity]BlockIndex = undefined,
+    /// Persistence tracks complete occupied images independently of the bounded
+    /// client delta history. Claim-only changes do not dirty an occupied image.
+    persistence_revision: u64 = 0,
+    persistence_dirty: bool = false,
 
     pub const Changes = struct {
         chunk: *const Chunk,
@@ -144,6 +148,7 @@ pub fn worldCell(coords: Cell, index: BlockIndex) Cell {
 }
 
 pub const State = struct {
+    pub const ChunkVersion = struct { coords: Cell, revision: u64 };
     /// Derived from occupied cells, never serialized or published as a certificate.
     /// A layer is advanced at physical removal, independently of future task phases.
     const Frontier = struct {
@@ -178,6 +183,10 @@ pub const State = struct {
     grass_chunks: std.AutoHashMapUnmanaged(Cell, void) = .empty,
     material_counts: MaterialCounts = .{},
     revision: u64 = 0,
+    durable_record_count: usize = 0,
+    /// At most one entry per claimed chunk, with all capacity reserved during
+    /// registration so cell/timer/road commits remain allocation-free.
+    dirty_chunks: std.ArrayList(Cell) = .empty,
 
     pub fn init(world_size: Cell) State {
         return .{ .world_size = world_size };
@@ -191,6 +200,7 @@ pub const State = struct {
         self.frontiers.deinit(allocator);
         self.records.deinit(allocator);
         self.grass_chunks.deinit(allocator);
+        self.dirty_chunks.deinit(allocator);
         self.* = .{};
     }
 
@@ -259,7 +269,7 @@ pub const State = struct {
         const entry = self.by_chunk.getPtr(cellChunk(cell)).?;
         const index = cellIndex(cell);
         std.debug.assert(entry.cells.contains(index));
-        self.recordCellChange(entry, index);
+        self.recordCellChange(entry, index, cellChunk(cell));
     }
 
     pub fn setSoilMaterial(self: *State, cell: Cell, material: engine.voxel_chunk.BlockType) void {
@@ -270,12 +280,39 @@ pub const State = struct {
         std.debug.assert(material != .grass or value.grass_due == null);
         if (value.material == material) return;
         value.material = material;
-        self.recordCellChange(entry, index);
+        self.recordCellChange(entry, index, cellChunk(cell));
     }
 
-    fn recordCellChange(self: *State, entry: *Chunk, index: BlockIndex) void {
+    fn recordCellChange(self: *State, entry: *Chunk, index: BlockIndex, coords: Cell) void {
         entry.recordCellChange(index);
+        self.dirtyChunk(entry, coords);
         self.touch();
+    }
+
+    fn dirtyChunk(self: *State, entry: *Chunk, coords: Cell) void {
+        entry.persistence_revision +%= 1;
+        if (entry.persistence_revision == 0) entry.persistence_revision = 1;
+        if (entry.persistence_dirty) return;
+        entry.persistence_dirty = true;
+        self.dirty_chunks.appendAssumeCapacity(coords);
+    }
+
+    /// Only a successfully committed cut retires dirty images. An edit after
+    /// capture keeps its entry even when the older image finishes writing.
+    pub fn acknowledgeCapture(self: *State, record_count: usize, versions: []const ChunkVersion) void {
+        std.debug.assert(record_count >= self.durable_record_count and record_count <= self.records.items.len);
+        self.durable_record_count = record_count;
+        for (versions) |version| {
+            const entry = self.by_chunk.getPtr(version.coords).?;
+            if (entry.persistence_revision == version.revision) entry.persistence_dirty = false;
+        }
+        var retained: usize = 0;
+        for (self.dirty_chunks.items) |coords| {
+            if (!self.by_chunk.getPtr(coords).?.persistence_dirty) continue;
+            self.dirty_chunks.items[retained] = coords;
+            retained += 1;
+        }
+        self.dirty_chunks.items.len = retained;
     }
 
     pub fn removeCell(self: *State, cell: Cell) bool {
@@ -300,7 +337,7 @@ pub const State = struct {
             if (entry.timed.events.items.len == 0) _ = self.grass_chunks.remove(coords);
         }
         self.material_counts.remove(removed.value);
-        self.recordCellChange(entry, index);
+        self.recordCellChange(entry, index, cellChunk(cell));
         return true;
     }
 
@@ -327,7 +364,7 @@ pub const State = struct {
             if (entry.timed.events.items.len == 0) _ = self.grass_chunks.remove(coords);
         }
         value.grass_due = due;
-        self.recordCellChange(entry, index);
+        self.recordCellChange(entry, index, cellChunk(cell));
     }
 
     pub fn setGrass(self: *State, allocator: std.mem.Allocator, cell: Cell, due: ?transformations.Tick) !void {
@@ -395,6 +432,7 @@ pub const State = struct {
             if (!self.by_chunk.contains(coords)) new_count = try std.math.add(u32, new_count, 1);
         }
         try self.by_chunk.ensureUnusedCapacity(allocator, new_count);
+        try self.dirty_chunks.ensureTotalCapacity(allocator, try std.math.add(usize, self.by_chunk.count(), new_count));
         var timed_chunks: u32 = 0;
         var counts = source_chunks.iterator();
         while (counts.next()) |entry| {
@@ -440,6 +478,7 @@ pub const State = struct {
         }
         counts = source_chunks.iterator();
         while (counts.next()) |entry| {
+            self.dirtyChunk(self.by_chunk.getPtr(entry.key_ptr.*).?, entry.key_ptr.*);
             if (entry.value_ptr.timers == 0) continue;
             self.grass_chunks.putAssumeCapacity(entry.key_ptr.*, {});
             self.by_chunk.getPtr(entry.key_ptr.*).?.sortGrass();
@@ -474,6 +513,9 @@ pub const State = struct {
         var keys = self.grass_chunks.keyIterator();
         while (keys.next()) |key| self.by_chunk.getPtr(key.*).?.sortGrass();
         self.revision = revision;
+        self.durable_record_count = self.records.items.len;
+        for (self.dirty_chunks.items) |coords| self.by_chunk.getPtr(coords).?.persistence_dirty = false;
+        self.dirty_chunks.clearRetainingCapacity();
     }
 };
 

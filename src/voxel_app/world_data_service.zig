@@ -4076,7 +4076,7 @@ pub const WorldDataService = struct {
     fn restoreExtractionZones(self: *WorldDataService, saved: *storage.Store) !void {
         const world_size = self.layout.size_in_blocks;
         const live = self.worker_state.liveAllocator(self.allocator);
-        var zones = try zone_wire.decodeState(live, saved.zones, world_size, saved.limits.zones);
+        var zones = try saved.zones.restore(live, world_size, saved.limits.zones);
         errdefer zones.deinit(live);
         if (zones.records.items.len != 0) {
             const constructions = &self.worker_state.blueprints;
@@ -5324,7 +5324,7 @@ pub const WorldDataService = struct {
             required = try std.math.add(usize, required, try std.math.mul(usize, 2, try warehouse_wire.encodedSize(warehouses, deliveries)));
             required = try std.math.add(usize, required, try warehouse_wire.preparationMemoryBoundCounts(warehouses, deliveries, store.limits.warehouses));
         }
-        required = try std.math.add(usize, required, try std.math.mul(usize, 2, zone.size));
+        required = try std.math.add(usize, required, try std.math.mul(usize, 2, zone.changes_size));
         required = try std.math.add(usize, required, zone.scratch);
         if (required > self.limits.working_bytes) return error.WorkingCapacityExceeded;
     }
@@ -5350,9 +5350,8 @@ pub const WorldDataService = struct {
         const warehouse_prepare_bytes = if (warehouse_changed) try warehouse_wire.preparationMemoryBoundCounts(self.worker_state.warehouses.records.count(), self.worker_state.warehouses.delivery_state.records.count(), store.limits.warehouses) else 0;
         const warehouse_capture_bytes = try std.math.add(usize, try std.math.mul(usize, warehouse_snapshot_bytes, 2), warehouse_prepare_bytes);
         const zone_changed = self.worker_state.zones.revision != self.durable_zone_revision;
-        const zone_snapshot_bytes = if (zone_changed) try zone_wire.encodedSize(&self.worker_state.zones, store.limits.zones) else 0;
-        const zone_scratch = if (zone_changed) try zone_wire.encodingScratchBound(&self.worker_state.zones) else 0;
-        const zone_capture_bytes = try std.math.mul(usize, zone_snapshot_bytes, 2);
+        const zone_plan = if (zone_changed) try zone_wire.CapturePlan.init(&self.worker_state.zones, store.limits.zones) else null;
+        const zone_capture_bytes = if (zone_plan) |plan| try std.math.add(usize, try std.math.mul(usize, plan.encoded_size, 2), plan.overhead_bytes) else 0;
         for (self.clients.items) |client| {
             client.checkpoint_mutex.lockUncancelable(self.io);
             if (client.latest_checkpoint) |latest| {
@@ -5385,7 +5384,7 @@ pub const WorldDataService = struct {
         preflight_bytes = try std.math.add(usize, preflight_bytes, blueprint_prepare_bytes);
         preflight_bytes = try std.math.add(usize, preflight_bytes, journal_capacity_bytes);
         preflight_bytes = try std.math.add(usize, preflight_bytes, warehouse_capture_bytes);
-        preflight_bytes = try std.math.add(usize, preflight_bytes, try std.math.add(usize, zone_capture_bytes, zone_scratch));
+        preflight_bytes = try std.math.add(usize, preflight_bytes, zone_capture_bytes);
         // A bounded smaller queue lets an admitted journal drain without
         // dropping operations or separating blueprint progress from terrain.
         var job_limits = self.limits;
@@ -5404,8 +5403,8 @@ pub const WorldDataService = struct {
         errdefer self.allocator.free(pending_work);
         const warehouse_snapshot = if (warehouse_changed) try warehouse_wire.encodeState(self.allocator, &self.worker_state.warehouses, store.limits.warehouses) else null;
         errdefer if (warehouse_snapshot) |bytes| self.allocator.free(bytes);
-        const zone_snapshot = if (zone_changed) try zone_wire.encodeState(self.allocator, &self.worker_state.zones, store.limits.zones) else null;
-        errdefer if (zone_snapshot) |bytes| self.allocator.free(bytes);
+        var zone_capture = if (zone_plan) |plan| try plan.encode(self.allocator, &self.worker_state.zones, self.durable_zone_revision, store.limits.zones) else null;
+        errdefer if (zone_capture) |*capture| capture.deinit(self.allocator);
         var sources: std.ArrayList(persistence.Source) = .empty;
         errdefer sources.deinit(self.allocator);
         try sources.ensureTotalCapacityPrecise(self.allocator, source_count);
@@ -5445,7 +5444,7 @@ pub const WorldDataService = struct {
         const bookkeeping = try std.math.add(usize, try std.math.mul(usize, self.completion_ring.capacity, @sizeOf(persistence.Event)), try std.math.add(usize, try std.math.mul(usize, self.source_holds.capacity(), @sizeOf(u32) + @sizeOf(u64) + 16), try std.math.add(usize, try std.math.mul(usize, sources.capacity, @sizeOf(persistence.Source)), try std.math.add(usize, player_ids.len * @sizeOf(u64), 256))));
         const frozen = try sources.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(frozen);
-        job.* = .{ .allocator = self.allocator, .io = self.io, .store = store, .store_mutex = &self.store_mutex, .limits = job_limits, .notify = .{ .context = self, .send = notifyPersistence }, .epoch = self.capture_epoch, .sequence = try std.math.add(u64, self.status.durable_sequence, 1), .tick = self.worker_state.tick, .final = final, .sources = frozen, .players = players, .player_count = self.players.count(), .blueprint_changes = blueprint_changes, .blueprint_summary = blueprint_summary, .blueprint_journal_reserved_bytes = journal_capacity_bytes, .pending_work = pending_work, .warehouse_snapshot = warehouse_snapshot, .zone_snapshot = zone_snapshot };
+        job.* = .{ .allocator = self.allocator, .io = self.io, .store = store, .store_mutex = &self.store_mutex, .limits = job_limits, .notify = .{ .context = self, .send = notifyPersistence }, .epoch = self.capture_epoch, .sequence = try std.math.add(u64, self.status.durable_sequence, 1), .tick = self.worker_state.tick, .final = final, .sources = frozen, .players = players, .player_count = self.players.count(), .blueprint_changes = blueprint_changes, .blueprint_summary = blueprint_summary, .blueprint_journal_reserved_bytes = journal_capacity_bytes, .pending_work = pending_work, .warehouse_snapshot = warehouse_snapshot, .zone_capture = zone_capture };
         const job_manifest = try std.math.mul(usize, source_count, @sizeOf(persistence.Source) + 2 + @sizeOf([]u8));
         const job_baseline = try std.math.add(usize, try std.math.add(usize, warehouse_capture_bytes, zone_capture_bytes), try std.math.add(usize, try std.math.add(usize, blueprint_prepare_bytes, try persistence.pendingWorkMemoryBound(pending_work.len)), try std.math.add(usize, job_limits.output_bytes, try std.math.add(usize, job_manifest, try std.math.add(usize, players.len + blueprint_changes.len, try std.math.add(usize, scratch_peak, @sizeOf(persistence.Job)))))));
         job.extra_working_bytes = @max(bookkeeping, preflight_bytes - job_baseline);
@@ -5505,7 +5504,11 @@ pub const WorldDataService = struct {
                 self.status.wal_committed_ns = committed_at;
                 if (self.captured_warehouse_revision) |revision| self.durable_warehouse_revision = revision;
                 self.captured_warehouse_revision = null;
-                if (self.captured_zone_revision) |revision| self.durable_zone_revision = revision;
+                if (self.captured_zone_revision) |revision| {
+                    const capture = job.zone_capture.?;
+                    self.worker_state.zones.acknowledgeCapture(capture.record_count, capture.versions);
+                    self.durable_zone_revision = revision;
+                }
                 self.captured_zone_revision = null;
                 for (job.sources) |source| self.wal_revisions.putAssumeCapacity(source.id, source.revision);
                 const committed_ops = self.captured_blueprint_operations;
@@ -9617,7 +9620,7 @@ test "raw resource foundation extraction preserves actual dependents inventory a
             defer before.deinit(a);
             const players_before = try a.dupe(u8, f.store.players);
             defer a.free(players_before);
-            const zones_before = try a.dupe(u8, f.store.zones);
+            const zones_before = try f.store.zones.encode(a);
             defer a.free(zones_before);
             try std.testing.expectEqual(zoned, zones_before.len != 0);
             try std.testing.expectEqual(observed.chunk_revision, before.revision);
@@ -9641,7 +9644,7 @@ test "raw resource foundation extraction preserves actual dependents inventory a
             try std.testing.expectEqualSlices(u8, before.blocks, after.blocks);
             try std.testing.expectEqualSlices(u8, before.metadata, after.metadata);
             try std.testing.expectEqualSlices(u8, players_before, f.store.players);
-            try std.testing.expectEqualSlices(u8, zones_before, f.store.zones);
+            try expectSavedZoneBytes(zones_before, &f.store);
         }
     }
 }
@@ -10345,7 +10348,7 @@ test "quarry neighboring support public authority preserves an older pallet floo
         try std.testing.expectEqual(.success, acquired.status);
         try std.testing.expectEqual(@as(?rules.BlockType, .crushed_stone), acquired.player_inventory.?.material);
         try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-        const saved_zones = try a.dupe(u8, f.store.zones);
+        const saved_zones = try f.store.zones.encode(a);
         defer a.free(saved_zones);
         const saved_players = try a.dupe(u8, f.store.players);
         defer a.free(saved_players);
@@ -10371,7 +10374,7 @@ test "quarry neighboring support public authority preserves an older pallet floo
         try std.testing.expect(client.acknowledgeExternalCommand(command.command));
         try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
         try std.testing.expectEqual(saved_count, f.store.index.count());
-        try std.testing.expectEqualSlices(u8, saved_zones, f.store.zones);
+        try expectSavedZoneBytes(saved_zones, &f.store);
         try std.testing.expectEqualSlices(u8, saved_players, f.store.players);
         const unchanged_chunk = (try f.store.readChunk(a, id)).?;
         defer a.free(unchanged_chunk);
@@ -10576,7 +10579,7 @@ test "quarry neighboring support charges empty retained cells before a cold read
             for (service.read_requests.items.items) |*read| read.deinit();
             service.read_requests.deinit(a);
         }
-        service.worker_state.zones = try zone_wire.decodeState(a, saved.store.zones, saved.layout.size_in_blocks, saved.store.limits.zones);
+        service.worker_state.zones = try saved.store.zones.restore(a, saved.layout.size_in_blocks, saved.store.limits.zones);
         try std.testing.expect(service.worker_state.zones.recordAt(empty) != null);
         try std.testing.expectEqual(null, service.worker_state.zones.cellAt(empty));
         // Resolve only the persisted discovery/source chunk. The lower claimed
@@ -10814,7 +10817,7 @@ test "extraction external support public cold dependent refusal replays and save
     try std.testing.expect(client.acknowledgeExternalCommand(command.command));
     try std.testing.expectEqual(.complete, (try fixture.waitSave(fixture.service.requestSave(true))).phase);
     try std.testing.expectEqual(saved_count, fixture.store.index.count());
-    try std.testing.expectEqual(@as(usize, 0), fixture.store.zones.len);
+    try std.testing.expectEqual(@as(usize, 0), fixture.store.zones.encoded_size);
     try std.testing.expectEqualSlices(u8, saved_players, fixture.store.players);
     const after = (try fixture.store.readChunk(a, root_id)).?;
     defer a.free(after);
@@ -11010,7 +11013,7 @@ test "extraction external support public cold read failure leaves no claim and a
     const missing = try PersistenceFixture.waitZoneResult(client, first.command, registration);
     try std.testing.expectEqual(.missing_data, missing.status);
     try std.testing.expectEqual(null, missing.zone_id);
-    try std.testing.expectEqual(@as(usize, 0), fixture.store.zones.len);
+    try std.testing.expectEqual(@as(usize, 0), fixture.store.zones.encoded_size);
     try std.testing.expect(client.acknowledgeExternalCommand(first.command));
     fixture.store.setFaults(null);
     // Save's explicit retry clears transient dependency failures. It cannot
@@ -11020,7 +11023,7 @@ test "extraction external support public cold read failure leaves no claim and a
     const resolved = try PersistenceFixture.waitZoneResult(client, second.command, registration);
     try std.testing.expectEqual(.would_remove_support, resolved.status);
     try std.testing.expectEqual(rules.Cell{ 0, 31, 32 }, resolved.failure.?.subject);
-    try std.testing.expectEqual(@as(usize, 0), fixture.store.zones.len);
+    try std.testing.expectEqual(@as(usize, 0), fixture.store.zones.encoded_size);
 }
 
 test "extraction external support retains the command read budget across an outside cold baseline dependency" {
@@ -11304,7 +11307,7 @@ test "extraction public material rejection replays without changing mixed terrai
         try std.testing.expectError(error.StaleCommand, client.tryRegisterExtractionZoneCommand(submitted.command, request));
         try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
 
-        try std.testing.expectEqual(@as(usize, 0), f.store.zones.len);
+        try std.testing.expectEqual(@as(usize, 0), f.store.zones.encoded_size);
         try std.testing.expectEqual(count_before, f.store.index.count());
         try std.testing.expectEqualSlices(u8, players_before, f.store.players);
         const source_after = try f.store.readChunk(a, source_id);
@@ -11606,7 +11609,7 @@ test "quarry outside removal public cold authority preserves saved claims invent
     // Admission succeeds using the real route across the chunk boundary.
     try PersistenceFixture.registerZone(builder, .{ .bounds = .{ .min = quarry, .size = .{ 1, 1, 1 } } });
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-    const saved_zones = try a.dupe(u8, f.store.zones);
+    const saved_zones = try f.store.zones.encode(a);
     defer a.free(saved_zones);
     const saved_players = try a.dupe(u8, f.store.players);
     defer a.free(saved_players);
@@ -11639,7 +11642,7 @@ test "quarry outside removal public cold authority preserves saved claims invent
         try std.testing.expectEqual(rules.Reason.would_remove_support, result.failure.?.reason);
     }
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
-    try std.testing.expectEqualSlices(u8, saved_zones, f.store.zones);
+    try expectSavedZoneBytes(saved_zones, &f.store);
     try std.testing.expectEqualSlices(u8, saved_players, f.store.players);
     const after_left = (try f.store.readChunk(a, left_id)).?;
     defer a.free(after_left);
@@ -11688,7 +11691,7 @@ test "quarry removal orders public cold authority refuses peer-masked loss atomi
         try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = .{ 31, 10, 50 }, .action = .{ .put = .metal_ore } }));
         try PersistenceFixture.registerZone(builder, .{ .bounds = .{ .min = if (below_layer) support else root, .size = .{ 2, 1, if (below_layer) 3 else 2 } } });
         try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-        const saved_zones = try a.dupe(u8, f.store.zones);
+        const saved_zones = try f.store.zones.encode(a);
         defer a.free(saved_zones);
         const saved_players = try a.dupe(u8, f.store.players);
         defer a.free(saved_players);
@@ -11717,7 +11720,7 @@ test "quarry removal orders public cold authority refuses peer-masked loss atomi
         const observer = try f.service.createClient();
         try std.testing.expectEqual(OperationStatus.constraint_violation, try PersistenceFixture.operation(observer, .{ .block = support, .action = .remove }));
         try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
-        try std.testing.expectEqualSlices(u8, saved_zones, f.store.zones);
+        try expectSavedZoneBytes(saved_zones, &f.store);
         try std.testing.expectEqualSlices(u8, saved_players, f.store.players);
         const after_left = (try f.store.readChunk(a, left_id)).?;
         defer a.free(after_left);
@@ -18911,12 +18914,12 @@ test "warehouse quarry support rejects fabricated restored registrations on quar
     try service.beginCapture(1, false);
     try BlueprintJournalBudgetTest.waitJob(service);
     try fixture.store.compact();
-    const saved_zones = try a.dupe(u8, fixture.store.zones);
+    const saved_zones = try fixture.store.zones.encode(a);
     defer a.free(saved_zones);
     const saved_warehouses = try a.dupe(u8, fixture.store.warehouses);
     defer a.free(saved_warehouses);
     try std.testing.expectError(error.InvalidWarehouseTerrain, WorldDataService.createPersistent(std.testing.io, a, &test_layout, .flat, &fixture.store, .{}));
-    try std.testing.expectEqualSlices(u8, saved_zones, fixture.store.zones);
+    try expectSavedZoneBytes(saved_zones, &fixture.store);
     try std.testing.expectEqualSlices(u8, saved_warehouses, fixture.store.warehouses);
     try std.testing.expectEqual(@as(u64, 1), fixture.store.sequence);
 }
@@ -19796,14 +19799,16 @@ test "extraction restore rejects fabricated immutable floor claims without chang
     const record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = id, .revision = 7, .is_unreachable = false, .blocks = std.mem.asBytes(&raw.content.blocks.blocks), .metadata = metadata });
     defer a.free(record);
     const global = format.encodeGlobal(0);
-    try f.store.beginSnapshotWithZones(1, &global, &.{}, 0, 1, &.{}, &.{}, null, encoded_zones);
+    var changes = try zone_wire.encodeChanges(a, &zones, 0, .{});
+    defer changes.deinit(a);
+    try f.store.beginSnapshotWithZones(1, &global, &.{}, 0, 1, &.{}, &.{}, null, changes.bytes);
     try f.store.appendChunk(record);
     _ = try f.store.commitSnapshot();
     try f.store.compact();
-    // A checksum-valid v10 image does not make an immutable overlap extractable.
+    // A checksum-valid current image does not make an immutable overlap extractable.
     try std.testing.expectError(error.InvalidExtractionZoneTerrain, WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, .{}));
     try std.testing.expectEqual(@as(u64, 1), f.store.sequence);
-    try std.testing.expectEqualSlices(u8, encoded_zones, f.store.zones);
+    try expectSavedZoneBytes(encoded_zones, &f.store);
     const after = (try f.store.readChunk(a, id)).?;
     defer a.free(after);
     try std.testing.expectEqualSlices(u8, record, after);
@@ -20163,9 +20168,14 @@ pub const ExtractionZoneSaveBenchmark = if (@import("builtin").is_test) struct {
         dirty_sources: usize = 0,
         capture_wall_ns: i96 = 0,
         capture_cpu_ns: i96 = 0,
+        capture_to_finish_ns: i96 = 0,
+        writer_cpu_ns: u64 = 0,
+        preparation_cpu_ns: u64 = 0,
+        dirty_zone_chunks: usize = 0,
         store_open_ns: i96 = 0,
         service_restore_ns: i96 = 0,
         zone_bytes: usize = 0,
+        full_zone_bytes: usize = 0,
         wal_transaction_bytes: u64 = 0,
         base_bytes: u64 = 0,
     };
@@ -20221,9 +20231,16 @@ pub const ExtractionZoneSaveBenchmark = if (@import("builtin").is_test) struct {
             result.capture_cpu_ns = Io.Clock.cpu_thread.now(io).toNanoseconds() - cpu_start;
             result.capture_wall_ns = persistence.now(io) - capture_start;
             result.dirty_sources = service.job.?.sources.len;
-            result.zone_bytes = if (service.job.?.zone_snapshot) |bytes| bytes.len else 0;
+            result.zone_bytes = if (service.job.?.zone_capture) |capture| capture.bytes.len else 0;
+            result.dirty_zone_chunks = if (service.job.?.zone_capture) |capture| capture.versions.len else 0;
             try std.testing.expectEqual(@as(usize, 1), result.dirty_sources);
+            const job = service.job.?;
+            job.writer.await(io);
+            result.capture_to_finish_ns = job.finished_ns - capture_start;
+            result.writer_cpu_ns = job.writer_cpu_ns;
+            result.preparation_cpu_ns = job.preparation_cpu_ns;
             try BlueprintJournalBudgetTest.waitJob(service);
+            result.full_zone_bytes = try zone_wire.encodedSize(&service.worker_state.zones, store.limits.zones);
             const wal = store.segments.items[store.active.?];
             result.wal_transaction_bytes = wal.end - wal.header.len;
         }
@@ -20238,7 +20255,7 @@ pub const ExtractionZoneSaveBenchmark = if (@import("builtin").is_test) struct {
         defer restored.destroy();
         result.base_bytes = try reopened.base.size();
         try std.testing.expectEqual(@as(u64, 2), reopened.sequence);
-        try std.testing.expectEqual(result.zone_bytes, reopened.zones.len);
+        try std.testing.expectEqual(result.full_zone_bytes, reopened.zones.encoded_size);
         try std.testing.expectEqual(workload.count, restored.worker_state.zones.records.items.len);
         try std.testing.expectEqual(result.remaining, restored.worker_state.zones.material_counts.occupied);
         try std.testing.expectEqual(workload.count != 0, restored.worker_state.zones.recordAt(target) != null);
@@ -20266,3 +20283,95 @@ pub const ExtractionZoneSaveBenchmark = if (@import("builtin").is_test) struct {
         }
     }
 } else void;
+
+fn expectSavedZoneBytes(expected: []const u8, saved: *const storage.Store) !void {
+    const bytes = try saved.zones.encode(std.testing.allocator);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualSlices(u8, expected, bytes);
+}
+
+test "incremental extraction public saves retain later same-chunk mining while background WAL IO is blocked" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const f = try PersistenceFixture.init(.{ .capture_wait_ns = 10 * std.time.ns_per_s, .player_wait_ns = 10 * std.time.ns_per_s });
+    defer f.deinit();
+    const first = try f.service.createClient();
+    const second = try f.service.createClient();
+    first.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    second.publishCheckpoint(.{ .id = 2, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    const cell: [3]u32 = .{ 10, 10, 20 };
+    const peer: [3]u32 = .{ 11, 10, 20 };
+    const bounds: extraction_zone.Bounds = .{ .min = cell, .size = .{ 2, 1, 1 } };
+    try PersistenceFixture.registerZone(first, .{ .bounds = bounds });
+    try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(first, .{ .block = cell, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } }));
+    var gate: ServiceWriteGate = .{};
+    var faults: storage.io.Faults = .{ .enabled = false, .context = &gate, .hook = ServiceWriteGate.hook };
+    f.store.setFaults(&faults);
+    defer gate.released.set(io);
+    const intent = f.service.requestSave(false);
+    try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    _ = try waitServiceSources(f.service, true);
+    // This public mutation advances the same zone/terrain chunk after its old
+    // snapshot was detached. It may complete while the writer holds Store.
+    try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(second, .{ .block = peer, .action = .remove, .player = .{ .id = 2, .expected_sequence = 0 } }));
+    gate.released.set(io);
+    try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(intent)).phase);
+    f.store.setFaults(null);
+    {
+        var cut = try f.store.zones.restore(a, f.layout.size_in_blocks, .{});
+        defer cut.deinit(a);
+        try std.testing.expectEqual(null, cut.cellAt(cell));
+        try std.testing.expectEqual(rules.BlockType.stone, cut.cellAt(peer).?.material);
+        var reader: format.Reader = .{ .bytes = f.store.players };
+        try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.crushed_stone)), (try format.readPlayer(&reader)).inventory);
+        try std.testing.expectEqual(@as(?u8, null), (try format.readPlayer(&reader)).inventory);
+    }
+    try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    var recovered = try f.store.zones.restore(a, f.layout.size_in_blocks, .{});
+    defer recovered.deinit(a);
+    try std.testing.expectEqual(null, recovered.cellAt(cell));
+    try std.testing.expectEqual(null, recovered.cellAt(peer));
+    try std.testing.expectEqualDeep(bounds, recovered.recordAt(peer).?.bounds);
+    try std.testing.expectEqual(null, recovered.highestOccupiedLayer(1));
+    var reader: format.Reader = .{ .bytes = f.store.players };
+    for (0..2) |_| try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.crushed_stone)), (try format.readPlayer(&reader)).inventory);
+    const raw = (try f.store.readChunk(a, f.layout.encodeChunkCoords(.{ 0, 0, 0 }))).?;
+    defer a.free(raw);
+    var decoded = try format.decodeChunk(a, f.store.world_uuid, raw, .{ 4, 4, 4 });
+    defer decoded.deinit(a);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(rules.BlockType.none)), decoded.blocks[transformations.index(.{ 10, 10, 20 })]);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(rules.BlockType.none)), decoded.blocks[transformations.index(.{ 11, 10, 20 })]);
+}
+
+test "incremental extraction public save retries an explicit empty chunk after a partial WAL write" {
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    const client = try f.service.createClient();
+    client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    const cell: [3]u32 = .{ 10, 10, 20 };
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = cell, .size = .{ 1, 1, 1 } } });
+    try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } }));
+    var faults: storage.io.Faults = .{ .operation = .write, .partial_write = 17 };
+    f.store.setFaults(&faults);
+    try std.testing.expectEqual(persistence.Phase.failed, (try f.waitSave(f.service.requestSave(false))).phase);
+    f.store.setFaults(null);
+    try std.testing.expectEqual(@as(u64, 1), f.store.sequence);
+    {
+        var cut = try f.store.zones.restore(a, f.layout.size_in_blocks, .{});
+        defer cut.deinit(a);
+        try std.testing.expect(cut.cellAt(cell) != null);
+    }
+    try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    var recovered = try f.store.zones.restore(a, f.layout.size_in_blocks, .{});
+    defer recovered.deinit(a);
+    try std.testing.expectEqual(null, recovered.cellAt(cell));
+    try std.testing.expectEqual(@as(u64, 1), recovered.recordAt(cell).?.id);
+    try std.testing.expectEqual(@as(usize, 0), f.store.zones.chunks.count());
+    var reader: format.Reader = .{ .bytes = f.store.players };
+    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.crushed_stone)), (try format.readPlayer(&reader)).inventory);
+}

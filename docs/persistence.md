@@ -34,7 +34,7 @@ versions only, not intermediate development builds, including builds between rel
 
 The game runs one current gameplay/construction logic. It does not select historical rules
 from a world or blueprint. Compatibility with older file encodings is separate: the current
-implementation reads and writes format 10. Formats 1–9 are incompatible development
+implementation reads and writes format 11. Formats 1–10 are incompatible development
 saves and are rejected as whole worlds. The base and WAL readers enforce the supported inclusive
 range through `minimum_readable_version` and `current_write_version`.
 
@@ -49,9 +49,9 @@ current game logic.
 Metal ore, limestone, clay, and coal use their existing IDs 16–19 in the one-slot
 inventory, warehouse stock, and accepted delivery cargo. This extends the allowed material
 values without changing inventory schema 1. The extension originally landed in format 9;
-format 10 keeps those IDs and their ordinary placement/support rules.
+format 11 keeps those IDs and their ordinary placement/support rules.
 
-Version 10 activates certified quarry extraction. All supported quarries were admitted and
+Version 10 introduced certified quarry extraction. All supported quarries were admitted and
 maintained under the full extraction guarantee; no per-zone certificate or legacy manual
 mode is saved. Its `ZGEXTR02` zone schema removes the obsolete resource mask. Restore validates
 supported outcomes, unique ownership, terrain holes, and exclusion of immutable floor cells,
@@ -61,10 +61,10 @@ version mismatches both return `UnsupportedFormat`, and rejected worlds remain u
 [Entry points and validation](validation/certified-quarry-extraction.md)
 
 Version 9 introduced extraction zone bounds, occupied cells, road slopes, and
-soil deadlines to the shared save transaction. When a zone changes, the WAL records the
-complete zone image alongside the changed terrain chunks and current player inventory.
-Zone bounds keep empty cells protected after reload. Saving only changed zone chunks is a
-[follow-up improvement](../specs/features/resource-extraction-zones.md#follow-up-improvements).
+soil deadlines to the shared save transaction. Version 11 journals appended permanent bounds
+and changed zone chunks alongside terrain and player inventory. Empty-chunk updates remove
+previous occupied data while permanent bounds keep empty cells protected after reload.
+[Incremental persistence and measurements](validation/extraction-zone-persistence.md).
 
 Version 8 added simulation-owned warehouses and
 accepted delivery cargo. Pallet material has explicit ID 23. Version 7 introduced
@@ -124,6 +124,17 @@ Library capacity and exhausted IDs reject a new definition with a terminal resou
 When the uncommitted journal fills, the service retains the submitted definition, saves
 the already accepted prefix, and retries publication after that writer finishes. Ephemeral
 worlds allocate no persistence journal.
+
+Zone captures freeze appended permanent bounds and only changed zone chunks. Each occupied
+chunk is replaced completely; a zero-cell update explicitly removes its former cells while
+keeping permanent claims. All-air registration writes only its new bounds, including when the
+claim shares a chunk with an older quarry. A pre-reserved dirty list tracks cell, road-shape,
+and soil-deadline changes independently of client delta history. Commit acknowledges captured
+chunk revisions and the captured bounds prefix; newer edits and failed saves remain dirty.
+The writer prepares and applies changed encoded buffers in the same WAL transaction as terrain,
+players, warehouses, and globals. It does not reconstruct a full zone image per WAL update.
+Base creation, compaction and save-as still encode full images; reopen still compacts and checks
+all claimed terrain. [Measurements and recovery checks](validation/extraction-zone-persistence.md)
 
 Every durable capture saves the complete set of unfinished world-work obligations with
 terrain, blueprint progress, inventory, and global state. The initial kind is road-shape

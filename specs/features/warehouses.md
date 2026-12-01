@@ -380,7 +380,7 @@ historical context, not a requirement to restore them for warehouses.
   New pallet placements and warehouse registrations treat every registered quarry volume
   as air for this floor check under
   [quarry R19](resource-extraction-zones.md#implemented-support-for-new-ordinary-placements).
-  Format-10 restoration likewise rejects a registered warehouse with a quarry-owned floor;
+  Current-format restoration likewise rejects a registered warehouse with a quarry-owned floor;
   older permissive worlds are incompatible.
 
 ### Deterministic filling variation
