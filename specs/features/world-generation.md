@@ -292,6 +292,14 @@ and the format-7 gate. Other generation requirements and historical measurements
 
 ### Mining capability and immutable world floor
 
+**Planned material extension, 2026-11-26:** the
+[extraction specification](resource-extraction-zones.md#material-yields-and-extraction-duration)
+now selects same-type mining yields for metal ore, limestone, clay, and coal, with explicit
+inventory/warehouse/persistence integration. This supersedes their temporary unmineable
+status below when that extension is implemented. The original world-generation delivery
+and current runtime still use the R36–R37 restrictions. Default-deny for other unconfigured
+materials and deeprock's permanent protection remain in force.
+
 - R36: Mining/removal eligibility is an explicit material capability, independent of
   placement, collision, face occlusion, and structural support. Default newly added or
   unconfigured materials to forbidden mining rather than yielding their own block ID.

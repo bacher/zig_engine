@@ -13,6 +13,8 @@ pub const Limits = struct {
 const magic = "ZGEXTR01";
 const header_size = 24;
 const zone_size = 25;
+// Format 9 readers expect a nonempty seven-bit resource mask. Quarries include all materials.
+const legacy_all_resources: u8 = 0x7f;
 const chunk_header_size = 14;
 const custom_wire_material = 24;
 
@@ -104,7 +106,7 @@ pub fn encodeState(allocator: std.mem.Allocator, state: *const model.State, limi
         try record.bounds.validate(state.world_size, limits.zone_budgets);
         for (record.bounds.min) |coordinate| format.put(u32, bytes, &pos, coordinate);
         for (record.bounds.size) |count| format.put(u32, bytes, &pos, count);
-        format.put(u8, bytes, &pos, @bitCast(record.filter));
+        format.put(u8, bytes, &pos, legacy_all_resources);
     }
     var ordered: [format.cell_count]model.BlockIndex = undefined;
     for (chunks[0..chunk_count]) |coords| {
@@ -179,10 +181,10 @@ fn read(allocator: std.mem.Allocator, bytes: []const u8, world_size: model.Cell,
         var bounds: model.Bounds = undefined;
         for (&bounds.min) |*coordinate| coordinate.* = try reader.int(u32);
         for (&bounds.size) |*count| count.* = try reader.int(u32);
-        const filter: model.Filter = @bitCast(try reader.int(u8));
-        if (!filter.valid()) return error.InvalidExtractionZone;
+        const legacy_mask = try reader.int(u8);
+        if (legacy_mask == 0 or legacy_mask > legacy_all_resources) return error.InvalidExtractionZone;
         if (state) |owned| {
-            _ = try owned.register(allocator, bounds, filter, limits.zone_budgets, &.{});
+            _ = try owned.register(allocator, bounds, limits.zone_budgets, &.{});
         } else try bounds.validate(world_size, limits.zone_budgets);
     }
     var previous_chunk: ?model.Cell = null;
@@ -229,8 +231,7 @@ fn sparseStateRoundtrip(a: std.mem.Allocator) !void {
     const road: model.Cell = .{ 127, 31, 7 };
     const mined: model.Cell = .{ 0, 31, 7 };
     const soil: model.Cell = .{ 127, 32, 7 };
-    const filter: model.Filter = @bitCast(@as(u8, 0b1001));
-    const record = try state.register(a, bounds, filter, .{}, &.{
+    const record = try state.register(a, bounds, .{}, &.{
         .{ .cell = road, .value = .{ .material = .custom, .constructed = true, .slope = .{
             .high_endpoint = .{ 126, 31, 7 },
             .downhill = .positive_x,
@@ -243,6 +244,10 @@ fn sparseStateRoundtrip(a: std.mem.Allocator) !void {
     try std.testing.expect(state.removeCell(mined));
     const wire = try encodeState(a, &state, .{});
     defer a.free(wire);
+    const mask_index = header_size + zone_size - 1;
+    try std.testing.expectEqual(legacy_all_resources, wire[mask_index]);
+    // Older format 9 saves could select individual resources.
+    wire[mask_index] = 0b1001;
     try validate(wire, world_size, .{});
     var decoded = try decodeState(a, wire, world_size, .{});
     defer decoded.deinit(a);
@@ -256,11 +261,43 @@ fn sparseStateRoundtrip(a: std.mem.Allocator) !void {
     try std.testing.expectEqual(4242, decoded.chunk(soil_chunk).?.timed.events.items[0].due_tick);
     const roundtrip = try encodeState(a, &decoded, .{});
     defer a.free(roundtrip);
+    wire[mask_index] = legacy_all_resources;
     try std.testing.expectEqualSlices(u8, wire, roundtrip);
 }
 
 test "extraction zones preserve seam claims protected air road shapes and deadlines through the codec" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, sparseStateRoundtrip, .{});
+}
+
+test "extraction zone legacy masks validate decode and canonicalize all byte values" {
+    const a = std.testing.allocator;
+    const world_size: model.Cell = .{ 128, 128, 128 };
+    var state = model.State.init(world_size);
+    defer state.deinit(a);
+    const record = try state.register(a, .{ .min = .{ 10, 10, 10 }, .size = .{ 1, 1, 1 } }, .{}, &.{});
+    const canonical = try encodeState(a, &state, .{});
+    defer a.free(canonical);
+    const mask_index = header_size + zone_size - 1;
+    try std.testing.expectEqual(@as(u8, 0x7f), canonical[mask_index]);
+    const wire = try a.dupe(u8, canonical);
+    defer a.free(wire);
+
+    for (0..256) |mask| {
+        wire[mask_index] = @intCast(mask);
+        if (mask >= 1 and mask <= 127) {
+            try validate(wire, world_size, .{});
+            var decoded = try decodeState(a, wire, world_size, .{});
+            defer decoded.deinit(a);
+            try std.testing.expectEqualDeep(record, decoded.get(record.id).?);
+            const roundtrip = try encodeState(a, &decoded, .{});
+            defer a.free(roundtrip);
+            try std.testing.expectEqual(@as(u8, 0x7f), roundtrip[mask_index]);
+            try std.testing.expectEqualSlices(u8, canonical, roundtrip);
+        } else {
+            try std.testing.expectError(error.InvalidExtractionZone, validate(wire, world_size, .{}));
+            try std.testing.expectError(error.InvalidExtractionZone, decodeState(a, wire, world_size, .{}));
+        }
+    }
 }
 
 test "extraction zone save admission budgets future grass deadlines and formed roads" {
@@ -269,14 +306,14 @@ test "extraction zone save admission budgets future grass deadlines and formed r
     defer state.deinit(a);
     const soil: model.Cell = .{ 10, 10, 10 };
     const road: model.Cell = .{ 11, 10, 10 };
-    _ = try state.register(a, .{ .min = soil, .size = .{ 1, 1, 1 } }, .{}, .{}, &.{.{ .cell = soil, .value = .{ .material = .dirt } }});
+    _ = try state.register(a, .{ .min = soil, .size = .{ 1, 1, 1 } }, .{}, &.{.{ .cell = soil, .value = .{ .material = .dirt } }});
     const bounds: model.Bounds = .{ .min = road, .size = .{ 1, 1, 1 } };
     const source: []const model.SourceCell = &.{.{ .cell = road, .value = .{ .material = .custom } }};
     const worst_size = header_size + 2 * zone_size + chunk_header_size + 2 * 3 + 8 + 21;
     try std.testing.expectError(error.Capacity, admissionBound(&state, bounds, source, .{ .max_bytes = worst_size - 1 }));
     const bound = try admissionBound(&state, bounds, source, .{ .max_bytes = worst_size });
     try std.testing.expectEqual(worst_size, bound.size);
-    _ = try state.register(a, bounds, .{}, .{}, source);
+    _ = try state.register(a, bounds, .{}, source);
     try state.setGrass(a, soil, 18);
     state.cellPtr(road).?.slope = .{ .high_endpoint = soil, .downhill = .positive_x, .length = 3, .section = 1 };
     state.markCellChanged(road);

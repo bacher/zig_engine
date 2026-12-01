@@ -12,11 +12,55 @@ Without player intervention, the simulation should not pay synchronization overh
 
 Simulation logic should benefit from that guarantee: it must not need rollback handling for losing an edit conflict to a player. The guarantee must be established by the future coordination model, rather than assumed while conflicts remain possible. Handling player edits, conflicts between simulation workers, and unrelated failures still needs design; this rule does not imply that every simulation action is infallible.
 
+## First simulation prototype
+
+The first playable simulation result is the automated quarry-to-warehouse chain: choose
+an eligible destination, accept extraction and delivery as one task, remove the source,
+finish the extraction phase, and hand the yield over to warehouse stock. Use the agreed
+[quarry rules](#automated-extraction-and-delivery-to-storage), including demand, capacity
+reservations, extraction concurrency, and material-dependent timing. This scope resolves
+**SIM-01** and defines the planned first prototype.
+
+Food is always available and never depleted, with no dispenser or coverage prerequisite.
+Transport ignores terrain and uses the agreed direct-displacement time calculation;
+future movement is along axes without diagonals. Terrain-aware pathfinding and finite-food
+mechanics are later work. Production chains and automatic construction are outside this
+first scenario.
+
+Save and load must work partway through extraction and partway through delivery. Restore
+the task's phase, assigned and actual start times, accepted schedule, cargo, paid status,
+destination reservation, obligations, and occupied extraction places coherently with the
+removed source and warehouse stock. Resume remaining work without repeating extraction,
+creating a second yield, reserving twice, or adding offline progress. Resume active regions
+without scanning the whole world. Concrete records, indexes, and recovery mechanisms remain
+under **SIM-13** and **SIM-08**.
+
+The prototype omits NPC models, work animations, and temporary visual-block colliders.
+It must already deliver a usable task view to the client for later visualization. That view
+must identify the task and its authoritative phase/status and provide enough information for:
+
+- Locating the quarry/source cell and destination warehouse registration, including its location.
+- Identifying the original source material and the cargo type and quantity.
+- Reconstructing extraction and travel progress from assigned/actual start times, phase timing,
+  and the simulation-time reference, preserving the distinction for compensated starts.
+
+Clients must receive current task state when observing already-running work, including
+after loading, and learn when work has authoritatively completed or left their observed set.
+An elapsed deadline alone does not prove completion or warehouse handover. Task data must
+be available through the real client boundary even while no models are rendered. Use bounded
+discovery/publication for selected areas, preserving simulation progress without observers;
+exact task encoding, subscription/index design, and future presentation remain under **SIM-19**.
+
+Prototype acceptance must demonstrate the full source-to-stock transition, save/reopen
+during each phase without duplicate effects, and client access to active task state and its
+completion without rendering NPCs. Performance workloads and numerical budgets remain
+under **SIM-02** and **SIM-03**.
+
 ## Local workforce and client-side NPCs
 
 NPCs do not need to exist persistently in the simulated world. Work can begin automatically once its prerequisites, including the necessary resources and food, are satisfied. There is no additional requirement to find an individually available worker, bring that worker to the job, or return them afterward. The local workforce model does not introduce a separate finite pool of free NPCs as a start condition.
 
-The simulation tracks work and delivery state, including cargo, resource payment, schedules, and progress. Clients visualize these tasks with NPC models. A continuously operating workstation may keep the same visible worker across successive operations. For a delivery, a courier model may appear, visually approach the pickup point, and show the transport. After completion, it may walk away and disappear or be reused for a nearby delivery starting at that time.
+The simulation tracks work and delivery state, including cargo, resource payment, schedules, and progress. Later clients visualize these tasks with NPC models; the first prototype supplies task data without rendering them. A continuously operating workstation may keep the same visible worker across successive operations. For a delivery, a courier model may appear, visually approach the pickup point, and show the transport. After completion, it may walk away and disappear or be reused for a nearby delivery starting at that time.
 
 Appearance, approach, departure, and model reuse are presentation choices. They must not delay authoritative task starts or completion, add food costs or empty journeys, or determine whether work can begin. Reusing a nearby model is optional; a new delivery never waits for one to become available. Separate clients may make different presentation choices without changing the shared simulation.
 
@@ -44,13 +88,13 @@ Each mutable fact needs a clear authoritative source and a defined way to coordi
 | --- | --- |
 | Base terrain, including immutable deeprock, chunk storage/loading, and terrain publication | World-data service |
 | Active construction target cells, their physical contents, progress, and saved state until handback | Simulation on the service executor |
-| Extraction zone bounds, resource filters, and remaining mutable blocks | Simulation on the service executor |
+| Extraction zone bounds and remaining mutable blocks | Simulation on the service executor |
 | Accepted operations and deliveries, their timing, paid costs, and obligations | Simulation |
 | Persistent warehouse objects, stock, incoming capacity, configuration, geometry, and lifecycle | Simulation |
 | Indexes for discovering work, dependencies, and routing | Simulation, updated from relevant world changes |
 | NPC models, animation, and visual movement separation | Client |
 
-Simulation should process its own task state without repeatedly querying the world-data service for information already established. A delivery can retain its completion time and paid status without reading the route's blocks again while it progresses. Query world data when a decision actually needs it, subject to the existing condition-check policies. The [warehouse authority decision](../specs/features/warehouses.md#q16--simulation-owned-warehouse-state-versus-pallet-owned-metadata) places stock, aggregate incoming promises, active capacity, geometry, and lifecycle in a persistent simulation object addressed by WarehouseId. World-data retains physical pallets/base terrain and derived per-chunk identity/bounds claims. Accepted deliveries own cargo removed from available stock. The central layout origin serves bounds/hash arithmetic only; no pallet owns inventory. [Q17](../specs/features/warehouses.md#q17--player-inventory-and-manual-warehouse-transfers) retains player inventory in world-data service, preserving ordinary terrain/inventory transitions. Manual warehouse transfers must update both owners coherently. [Q18](../specs/features/warehouses.md#q18--atomic-transfers-and-coherent-durable-capture) accepts coherent live commit and a common durable capture without per-item disk synchronization. Q22 selects the initial shared executor; concrete record, capture, and safe-reader integration remains implementation work. Do not introduce independently writable copies of the same resource count.
+Simulation should process its own task state without repeatedly querying the world-data service for information already established. A delivery can retain its completion time and paid status without reading the route's blocks again while it progresses. Query world data when a decision actually needs it, subject to the existing condition-check policies. The [warehouse authority decision](../specs/features/warehouses.md#q16--simulation-owned-warehouse-state-versus-pallet-owned-metadata) places stock, aggregate incoming promises, active capacity, geometry, and lifecycle in a persistent simulation object addressed by WarehouseId. World-data retains physical pallets/base terrain and derived per-chunk identity/bounds claims. Accepted deliveries own cargo removed from available stock. The central layout origin serves bounds/hash arithmetic only; no pallet owns inventory. [Q17](../specs/features/warehouses.md#q17--player-inventory-and-manual-warehouse-transfers) retains player inventory in world-data service, preserving ordinary terrain/inventory transitions. Manual warehouse transfers must update both owners coherently. [Q18](../specs/features/warehouses.md#q18--atomic-transfers-and-coherent-durable-capture) accepts coherent live commit and a common durable capture without per-item disk synchronization. Q22 selects the shared executor used by the implemented warehouse records, transfers, publication, and capture. Automatic task integration and broader simulation access/scheduling remain design work. Do not introduce independently writable copies of the same resource count.
 
 Exclusive mutation access for a batch of work is an accepted design direction: an executor may receive the right to modify a defined set of data, perform several changes, and publish the result with less per-edit coordination. This does not select chunks as the ownership unit, permanently bind data to a thread, or choose a lock or messaging mechanism. Component responsibility remains distinct from temporary write access; a simulation executor may modify world-data service data through such a grant without creating a second authoritative copy.
 
@@ -240,6 +284,8 @@ Logical inconsistency also does not permit memory races, torn reads of compound 
 
 ## Consume resources at start
 
+Until food dispensers are implemented, all work uses a temporary unlimited-food assumption: food is always available and never runs out. Initial simulation work does not require dispenser coverage, a food source, or finite food inventory. The consumption rules below define the eventual finite-food model; this temporary assumption does not relax accounting for materials, cargo, or warehouse reservations.
+
 All inputs and operating resources required for an operation or delivery are consumed in full at its successful start. For production, this includes the recipe ingredients and the full food cost. For delivery, the full food cost and any other required operating consumables are paid at departure. If the necessary resources are unavailable, the work cannot start.
 
 The [late-processing exception](#late-processing-and-dependent-work) permits an assigned simulation-time start earlier than actual acceptance. In that case, consumption occurs at acceptance, before the task or its result is committed, and food need only be available at that processing moment. This is an explicit exception to historical payment timing, not permission to defer payment after acceptance.
@@ -264,9 +310,34 @@ Repeated processing is allowed, but repeated effects are not. Retrying the same 
 
 These are logical consistency requirements, including operations spanning ownership boundaries, not a requirement for a universal world transaction system or any particular lock or queue. Their implementation must preserve authoritative accounting while retaining the already allowed lag in client publication and eligible condition checks.
 
-Saved and recovered task state, paid status, resources, cargo, and results must describe a coherent outcome of these transitions. This does not require synchronous disk persistence after every start or completion. Warehouse Q18 accepts a common capture cut and shared WAL, with coherent loss of recent unsaved progress permitted and no per-item disk synchronization. Save frequency, integration details, and any numeric crash-loss bound remain under **SIM-13**.
+Saved and recovered task state, paid status, resources, cargo, and results must describe a coherent outcome of these transitions. This does not require synchronous disk persistence after every start or completion. Warehouse Q18 accepts a common capture cut and shared WAL, with coherent loss of recent unsaved progress permitted and no per-item disk synchronization. The [save policy](#save-cadence-and-crash-recovery) retains the current cadence without a hard crash-loss limit; concrete capture/recovery integration remains under **SIM-13**.
 
-These task-boundary and duplicate-effect rules partially resolve **SIM-09**. Coordination across components and chunks, recognition of retries, and recovery from partial implementation failures remain to be designed with **SIM-08** and **SIM-13**. **WH-01** now selects aggregate warehouse capacity reservation at departure and reserved handover. [Warehouse Q2](../specs/features/warehouses.md#q2--what-does-active-capacity-restrict) fixes reduced capacity: target 4A, new admission within 6A including present stock and incoming promises, and preservation of existing stock/promises within the full 6N footprint. Capacity changes do not revoke accepted deliveries; A=0 blocks new additions while enabled outgoing work and manual draining remain possible. Cancellation or exceptional gameplay failures stay under **SIM-16**.
+These task-boundary and duplicate-effect rules partially resolve **SIM-09**. Coordination across components and chunks, recognition of retries, and recovery from partial implementation failures remain to be designed with **SIM-08** and **SIM-13**. **WH-01** now selects aggregate warehouse capacity reservation at departure and reserved handover. [Warehouse Q2](../specs/features/warehouses.md#q2--what-does-active-capacity-restrict) fixes reduced capacity: target 4A, new admission within 6A including present stock and incoming promises, and preservation of existing stock/promises within the full 6N footprint. Capacity changes do not revoke accepted deliveries; A=0 blocks new additions while enabled outgoing work and manual draining remain possible. Exceptional gameplay failures stay under **SIM-16**; player cancellation of accepted work is excluded from the first version.
+
+## Save cadence and crash recovery
+
+For the first simulation prototype, retain the existing persistence settings: attempt
+autosave every 60 seconds of monotonic real time while the world is open, including pause;
+request base compaction every 600 seconds; and retain save-on-exit. Simulation tasks extend
+the shared world capture/WAL boundary rather than acquiring an independent autosave path.
+
+Keep the current 180-second overdue-save threshold while unsaved work exists, measured
+since the last durable acknowledgement. Starting or retrying a save and releasing captured
+sources do not reset that age. Overdue policy prioritizes completing a save and may permit
+a visible capture-related pause in world changes while rendering and UI remain responsive.
+Source release can resume live work before disk synchronization finishes.
+
+There is no hard maximum crash-loss window and no new policy that halts all world progress
+until a fresh save is durable. Slow or failed saves can extend possible rollback. Only a
+durable WAL commit establishes recoverable progress, and its capture cut may precede its
+acknowledgement: the time since acknowledgement alone does not measure the rollback window.
+
+Recovery restores one coherent cut of terrain, simulation time, tasks, resources, cargo,
+reservations, and player state. Post-cut progress may roll back together; recovery must not
+leave partial transfers or duplicate effects. Measure capture/write cost, recoverable-cut
+freshness, and simulation throughput at representative load under **SIM-03**. This settles
+the cadence and loss-policy portion of **SIM-13**; task records, indexes, and concrete
+capture/recovery mechanisms remain open.
 
 ## Workstation example
 
@@ -281,8 +352,10 @@ Warehouse-bound deliveries require aggregate capacity reserved at departure unde
 Warehouse [Q15](../specs/features/warehouses.md#q15--courier-loading-and-unloading-points-wh-02)
 defines pickup/drop-off candidates along every side of the base-level clearance halo,
 excluding diagonal corners: at most twenty cells, independent of current stock or active
-capacity. A new delivery requires a route to eligible endpoints under ordinary traversal
-rules, while warehouse registration/manual use does not require courier access. The cargo
+capacity. Its general route-aware policy requires a route to eligible endpoints under
+the applicable courier traversal rules. First-version quarry deliveries use the
+[terrain-independent transport exception](#automated-extraction-and-delivery-to-storage) without terrain
+or endpoint-floor checks. Warehouse registration/manual use does not require courier access. The cargo
 transfer addresses the warehouse registration, not the courier's visual position or a
 named storage slot. Subsequent endpoint/route loss follows the existing accepted-journey
 policy and cannot block handover. These are warehouse endpoint contracts; route search,
@@ -294,6 +367,11 @@ A player may stop a workstation. It stops accepting new work, finishes already a
 
 ## Stopping is separate from dismantling
 
+For the first simulation version, Stop is sufficient: there is no player cancellation
+of already accepted operations or deliveries. Stopping future work preserves completion
+of accepted obligations. This settles the cancellation-feature scope of **SIM-16**;
+exceptional failures still require their own accounting/recovery rules.
+
 Players must be able to withdraw an object from active simulation without destroying it. Stopping closes it to new work while preserving its participation in outstanding obligations until they finish. For example, a stopped warehouse still receives deliveries it has already accepted, but accepts no new ones. Stopping does not cancel accepted work or remove its destination.
 
 Once outstanding operations and deliveries finish, the object remains intact and inactive. The player can later enable it again or explicitly dismantle it. Stopping does not queue automatic deletion, and dismantling is allowed only after the object has stopped and its outstanding obligations are complete. This avoids requiring a continuously busy object to become idle by chance before it can be taken out of service.
@@ -302,19 +380,275 @@ The [warehouse lifecycle decision](../specs/features/warehouses.md#q4--empty-is-
 
 These are gameplay rules, not a selected lifecycle implementation. The scope of general production follow-up obligations, including later output-delivery work, remains under SIM-15. The [game vision](game-vision.md#stopping-reactivating-and-dismantling-objects) records the same lifecycle.
 
+## Future warehouse Retire mode
+
+Retire is planned after the first simulation version. It prioritizes evacuating stored
+goods, with normal warehouses as the preferred recipients. Evacuation requires new
+outgoing deliveries, so Retire is distinct from Stop's refusal of all new automatic work.
+
+A normal warehouse in Retire may send goods over roads to other normal warehouses
+without the 100-metre supply limit. This is an evacuation delivery, separate from ordinary
+normal-warehouse balancing; balancing-only nearest-neighbor restrictions do not govern
+this transfer. Other range policies remain under **WH-03** and **SIM-17**.
+
+Retire preserves accepted incoming and outgoing deliveries, their cargo, and capacity
+promises. An accepted arrival may add goods that then need evacuation. All new evacuation
+deliveries still require ordinary destination capacity reservations and lifecycle admission.
+Priority alone does not waive those checks or authorize discarding goods. Empty stock
+with outstanding obligations is still insufficient for unregister or dismantling.
+
+Before implementation, **WH-06** must settle new incoming admission and replenishment
+demand while retiring; role exceptions, especially requesting warehouses' normal export
+prohibition; which fallback recipients are allowed; whether receiving buffer space above
+the normal target may be used; priority arbitration; and entry, cancellation of the mode,
+and transition after evacuation. No automatic deletion or completed-evacuation mode change
+is selected. These future decisions do not expand the first prototype.
+
+## Event-driven demand and supply matching
+
+Use a hybrid logistics model: consumers retain demand, sources retain available supply
+or eligible work opportunities, and relevant changes on either side trigger matching.
+Demand and supply are facts that persist while unmatched, rather than one-shot messages
+whose unsuccessful handling loses the opportunity to start work.
+
+| Link | Primary demand or supply origin |
+| --- | --- |
+| Quarry to warehouse | A ready quarry offers an eligible extraction opportunity and seeks the nearest eligible warehouse with demand |
+| Warehouse to production | The production facility requests its required input materials |
+| Production to warehouse | A finished result creates an offer for outbound delivery |
+| Warehouse to construction | The construction site requests required materials |
+| Warehouse to warehouse | Stock, demand, role restrictions, and balancing rules determine eligible pairs |
+
+An extraction offer is not yet an extracted item or accepted task. Production and its
+outbound delivery remain separate jobs; this matching model does not decide production's
+output-slot policy or how much input a facility buffers in advance.
+
+An existing warehouse deficit can start work when a quarry's extraction place becomes
+free; an already ready quarry can start when warehouse demand appears. Stock availability,
+finished outputs, lifecycle changes, and other relevant prerequisites likewise cause affected
+work to be reconsidered. Combine repeated notifications and process matching in bounded
+batches. Find eligible candidates through scoped indexes or reusable search results without
+polling unchanged objects, broadcasting every deficit to all sources, or scanning the world.
+
+At acceptance, coherently commit the source effects, cargo ownership, required operating
+payment, and destination capacity reservation where required. Account for accepted incoming
+quantity against remaining demand. A warehouse's incoming promises count against demand
+but cannot be offered as available source stock. A failed or deferred match creates no
+accepted obligation and leaves unmet demand discoverable for later reconsideration.
+Accepted work retains its existing accounting, completion, and retry guarantees.
+
+When several eligible quarries compete for the same warehouse deficit, the first
+successfully accepted task gets the demand, including its incoming-capacity reservation.
+Preliminary planning or starting a check creates no priority or reservation. After each
+acceptance, later starts use the remaining demand; if it is exhausted, they wait or consider
+another eligible destination under the existing nearest-warehouse rule.
+
+Use bounded processing batches and give different quarries and regions opportunities to
+progress. This is scheduler fairness, not a guarantee that scarce demand is divided equally.
+There are no quarry allocation quotas or additional requirement that a warehouse choose
+its nearest quarry; each quarry still chooses its nearest eligible warehouse from the
+actual work cell.
+
+Permitted transfer directions and role preferences apply regardless of which side triggered
+the search. Matching is a logical responsibility of simulation; its concrete queues, indexes,
+priority arbitration, ownership, and execution topology remain under **WH-03**, **SIM-12**,
+and **SIM-08**. The first prototype implements the quarry-to-warehouse case; other links
+enter scope with their respective features.
+
+## Supply reach and actual haul distance
+
+For quarry extraction and construction supply, evaluate warehouse range for the whole
+object using its original designated bounding box. Let Co be the object's geometric center,
+Cw the warehouse's stable geometric center, and w, l, h the object's full width, length,
+and depth/height in metres. Define:
+
+```text
+object_radius = sqrt(w*w + l*l + h*h) / 2
+supply_distance = max(0, euclidean_distance(Cw, Co) - object_radius)
+eligible_by_range = supply_distance <= 100 metres
+```
+
+Use the whole physical box dimensions, including every designated block. Compute centers
+in locally unwrapped X coordinates and use the shortest wrapped X displacement in the
+distance. The warehouse center is based on its registered geometry and does not move
+with stock rearrangement or changes to active capacity. Clamping a negative distance to
+zero does not change eligibility.
+
+Spatial eligibility is the same for every cell of that quarry or construction site. Do not
+shrink or move the reference box as extraction or construction proceeds, and do not repeat
+this range test from each work cell. Demand, material, stock, capacity, lifecycle, and other
+start prerequisites still apply independently.
+
+The agreed reference for selecting the nearest eligible warehouse is the actual work cell.
+The whole-object range test defines a shared spatial candidate set, not one warehouse
+ordering for every cell. Reuse that candidate geometry across tasks; warehouse registration,
+removal, or geometry changes can affect it, while ordinary stock changes affect current
+admission eligibility. A temporarily full warehouse must remain discoverable when demand
+returns.
+
+A baseline nearest search can filter current prerequisites and take the minimum squared
+wrapped distance from the work cell in one pass, without sorting all candidates or taking
+a square root per comparison. The expected working case is that the sphere of radius
+`object_radius + 100 metres` yields a candidate list small enough for this local scan.
+Validate that expectation under **SIM-03** by measuring candidate counts and lookup cost
+against task-start rates, object sizes, and warehouse density. More elaborate indexes or
+a reusable center-based ordering may accelerate lookup while preserving the block-relative
+selection rule.
+
+This is an intentional enclosing-sphere approximation, not the exact distance to the box
+or a maximum journey length. It can include warehouses more than 100 metres from the actual
+surface of an elongated object. A permitted warehouse serves the entire object even when
+some individual work cells are farther away.
+
+Actual transport time and food cost use the specific extracted block or construction
+placement cell and the warehouse's transport endpoint under the agreed displacement
+formulas. Do not use the adjusted supply distance or the object's center to shorten a
+task's journey. Accepted schedules retain the existing fixed-plan rules.
+
+The object radius can be computed once. Candidate eligibility can use squared center
+distance against `(100 + object_radius)^2`, avoiding a square root for every candidate.
+Exact warehouse endpoint geometry and remaining supply-range policies belong to **SIM-17**
+and **WH-03**.
+
+## Warehouse roles and balancing
+
+The author's warehouse-role notes describe planned inter-warehouse behavior. These roles
+are not implemented and do not change the first quarry prototype's scope. All roles accept
+eligible goods from extraction and production and supply production and construction;
+their differences concern warehouse-to-warehouse transfers:
+
+| Role | Receives from other warehouses | Sends to other warehouses |
+| --- | --- | --- |
+| Requesting | Normal and providing, with no role-based preference between those sources | None, including other requesting warehouses |
+| Normal | Normal and providing, preferring providing sources | Normal and requesting, preferring requesting destinations |
+| Providing | None | Normal and requesting, preferring requesting destinations |
+
+Normal warehouses seek proportional stock balance with other normal warehouses in their
+local road-connected area. Only this balancing uses transfers between nearest neighbors
+in the warehouse chain. Other permitted inter-warehouse transfers, including supplies to
+requesting warehouses, may go directly to an eligible destination without relay through
+each intermediate normal warehouse. Role restrictions, priorities, and the applicable
+supply-area and transport rules still apply; their concrete range and discovery policies
+remain under **WH-03** and **SIM-17**. Road connectivity belongs to later logistics;
+first-version quarry transport retains its terrain-independent policy.
+
+Road-connected balancing between normal warehouses is exempt from the 100-metre supply
+limit and may span long distances. A separate large limit, such as 5000 metres, remains an
+option for later design; no such numerical balancing cap has been selected.
+
+The neighbor test compares a direct link A-C with a detour through a nearer warehouse B.
+Let R1 be distance A-B, R2 distance A-C, and R3 distance B-C. B may exclude direct
+neighbor C only when both conditions hold:
+
+```text
+exclude_direct_neighbor_via_B = (R3 < R2) && (R1 + R3 <= 1.25 * R2)
+```
+
+This combines the agreed 25% detour tolerance with the agreed requirement that B actually
+approaches C. If R3 >= R2, that intermediary cannot exclude C even when its detour is
+short. Without the progress condition, warehouses on one road at coordinates 0, 1, 100,
+and 101 would each retain only their nearby partner, disconnecting balancing between the
+two pairs. Comparison against multiple nearer warehouses, the geometric-versus-road
+distance metric, and symmetry/connectivity of the complete neighbor graph remain to be
+settled before implementation.
+
+An enabled normal warehouse may supply requesting warehouses, production, and construction
+even when that takes its stock below its own target. The target drives replenishment;
+it is not a protected minimum inventory. Such departures remove actual available stock
+and may create new replenishment demand.
+
+Balancing must use hysteresis so small changes in relative fill do not repeatedly enable
+and disable new balancing work or schedule opposite-direction transfers. Already accepted
+deliveries complete under their fixed plans; hysteresis governs only new balancing starts.
+Compare proportional fill with accepted incoming quantities included, so goods already
+promised do not provoke redundant balancing. Exact activation and stopping thresholds
+and the transfer-quantity rule remain to be designed and tuned.
+For equal-capacity warehouses, moving one unit from stock 40/39 merely swaps the imbalance
+to 39/40 and must not become an endless balancing exchange. This hysteresis is specific
+to normal-warehouse balancing: the agreed one-block deficit is still sufficient to resume
+quarry replenishment, and deliveries to requesting warehouses, production, and construction
+do not inherit a balancing threshold.
+
+These transfer policies govern the [event-driven matching model](#event-driven-demand-and-supply-matching).
+Concrete source selection, priority arbitration, balancing thresholds, and supply areas
+remain open under **WH-03**.
+
+## Automated extraction and delivery to storage
+
+Mining one block in a designated zone and hauling its yield to the nearest eligible warehouse form one task. Select the destination before mining begins. At acceptance the warehouse must accept the yielded material, have room for it, and allow new work under its lifecycle rules. First-version quarry transport uses the terrain-independent transport policy below without terrain-reachability checks. Reserve that capacity and pay the operating cost of both phases at task start. If no eligible destination is available, the block stays in place and work waits. The task finishes when the warehouse receives the cargo against its reservation.
+
+New quarry work requires replenishment demand at its destination. Use the [warehouse Q2 deficit](../specs/features/warehouses.md#q2--what-does-active-capacity-restrict), `max(0, 4A - C - I)`, where A is the number of active pallet columns, C is stored stock, and I is accepted incoming quantity. A quarry task contributes to I from acceptance, including its extraction phase. Once stored stock plus accepted incoming goods reaches the target, do not start further extraction for that warehouse, even if buffer capacity remains. Already accepted extraction and delivery finish normally.
+
+Resume demand processing in response to relevant changes. Stock removal, warehouse creation or enabling, and target increases can create or reopen demand. A deficit of one block is sufficient; the first version has no additional lower-stock threshold for restarting extraction. Processing may briefly defer and combine repeated notifications, using current demand when handled. Consider eligible quarries with available blocks, free extraction places, and the other start prerequisites. Each accepted start coherently increases incoming quantity and reduces the remaining deficit, so competing starts cannot all consume the same demand. Arrival of an already reserved delivery transfers its quantity from I to C and does not itself change the deficit.
+
+Unmet demand remains pending when no task can start. Reconsider affected work when a relevant prerequisite changes, such as an extraction place becoming free or food becoming available. Find affected work without continuously polling unchanged warehouses or scanning all warehouses and quarries. These rules partially resolve **SIM-12** and **WH-03**; concrete queues and indexes, notification reliability, processing budgets, and allocation among competing suppliers remain open.
+
+For the first version, filter warehouses by the [whole-quarry supply reach](#supply-reach-and-actual-haul-distance), then select the nearest otherwise eligible warehouse by straight-line distance from the extraction site, taking wrapped X into account. Transport ignores surrounding terrain and uses axis-aligned movement without diagonal segments: couriers may pass through walls and cross unsupported space. Do not search for a traversable route or require a walking path into or out of the quarry, an exit ramp, or a walkable warehouse endpoint. Demand, capacity, payment, lifecycle, structural safety, and extraction-order rules still apply. Both phases retain their accepted simulation-time schedule and cost under the timing rules below.
+
+Add terrain-aware route search in a later iteration. Early versions of that routing will likely allow flying couriers to reach places inaccessible under current player movement rules; this is a direction to explore, not a selected flight or traversal model. Define those movement rules and reconsider destination search when routing enters scope. Clients may adapt presentation independently, without making successful extraction or delivery depend on a visually traversable path.
+
+The first automated mining method is a quarry. Only fully extractable zones are admitted, and all admitted quarries use simplified top-down layer mining over their full depth. Horizontal tunnel mining will be a separate method with access from a reachable vertical face.
+
+A quarry may run at most `max(1, round(x * y / 5))` extraction phases concurrently, where `x` and `y` are its designated width and length in blocks and rounding is to the nearest integer. Its depth does not affect this limit. A 5-by-5 quarry allows five simultaneous extractions and a 10-by-10 quarry allows twenty. Each started extraction occupies one place until its extraction phase ends in simulation time. Removing the physical block at task start retains that occupied place through the phase. Once extraction finishes, another eligible extraction may start while the same task's NPC carries its yield to the warehouse. The delivery retains its cargo, capacity reservation, and obligations until handover.
+
+For layer-by-layer mining, a free extraction place may begin work in the next layer as soon as the current layer is physically empty, even while extraction phases in the upper layer are still running. Layer ordering follows physical block removal at task start. The quarry's concurrency limit applies to all running extraction phases across all layers; moving to a lower layer does not free places occupied by unfinished upper-layer extractions.
+
+Lack of demand can hold up this layer transition. If the remaining upper-layer blocks have no eligible destination with demand, leave them in place even when materials below are in demand. For example, a quarry waits for demand for its remaining upper-layer stone before reaching the ore underneath. Other eligible work in the current layer may continue; lack of demand does not authorize bypassing the layer order or extracting surplus merely to expose deeper material.
+
+For automated v1, the [strict quarry admission contract](../specs/features/resource-extraction-zones.md#planned-quarry-support-rules) accepts a zone only when its entire volume can be extracted. Before committing registration, verify affected existing constructions and accepted blueprint targets in the completed logical world with the quarry empty. Also establish safety of all intermediate states allowed by top-down layer removal, including still-existing constructed cells inside the zone. An impossible or inconclusive full-extraction proof rejects the selection or defers validation; it never admits a partial quarry. Immutable cells and other contents without a supported automatic removal outcome cannot be left behind as exceptions.
+
+From successful designation onward, no construction outside the quarry may use any of its cells for support. New placements, accepted blueprints, and later outside changes must use a support view where all designated quarry volumes are air. New quarry admission must preserve earlier quarries' guarantees, including safe interleavings and still-existing internal constructions. Physical blocks remain available for movement, targeting, and rendering until extracted; generated terrain remains exempt from construction validation.
+
+This strict decision supersedes the earlier safe-upper-prefix, first-excluded-level, and ordinary-check fallback rules. Every admitted quarry uses simplified mining throughout. Registration must carry the structural work so ordinary task starts do not repeat outside support searches. A missing destination, warehouse demand, capacity, or food may still pause work; admission guarantees extraction capability and structural safety, not immediate economic readiness.
+
+Later mutations, including manual mining, must preserve the admission guarantee and its extraction-order assumptions before they commit. If a proposed change cannot be shown safe, reject or defer it. Do not commit a change that breaks the guarantee and then fall back to ordinary checks. Proof representation/maintenance, bounded registration work, and restore/compatibility of previously permissive zones remain implementation questions. The current runtime still admits permissive zones and checks individual removals; it does not implement this strict contract yet.
+
+Starting a task removes the source block. Acceptance checks the current source identity and ownership, supported outcome, allowed layer, and admission guarantee alongside payment and the destination reservation. On success the source cell immediately becomes protected air in the zone, supplies no support, and cannot yield a second block.
+
+When visualization is added, clients show the same NPC mining the block and then carrying its yield. While the mining animation plays, a client may keep the block visible and solid for local player movement. A client-side queue can track these temporary colliders until the mining phase ends. Support checks and extraction eligibility read the authoritative world, where that cell is already empty. Later terrain-aware routing must also use that authoritative state; first-version quarry transport requires no terrain queries along the delivery path. The first prototype implements client task data without this rendering or temporary-collider layer.
+
+### Extraction duration, travel, and food
+
+Each material has an extraction-speed modifier. Use the source block's material, before conversion to its mining yield. NPC extraction takes three times as long as player extraction of that material. Delivery duration is independent of the carried material.
+
+The [material extension and initial timing table](../specs/features/resource-extraction-zones.md#material-yields-and-extraction-duration)
+set `player_seconds = 3 / speed_modifier` and `npc_seconds = 3 * player_seconds`.
+Metal ore, limestone, clay, and coal must become mineable, each yielding one block of its
+own type for inventory and warehouse delivery. Their initial player durations are 6, 4.5,
+1.5, and 3 seconds respectively. The specification tracks the pending runtime, inventory,
+storage, and persistence integration; these materials are still unmineable in the current code.
+
+For first-version quarry deliveries, let dx be the shortest signed displacement along wrapped X, dy the signed Y displacement, and dz the destination height minus the extraction height, all measured in block units. Travel duration in simulation seconds is:
+
+```text
+travel_seconds = (abs(dx) + abs(dy) + 2 * abs(dz)) * 0.5
+```
+
+A horizontal block takes 0.5 seconds; a vertical block takes 1 second in either direction. Future NPC transport animations move along one axis at a time, with no diagonal motion. The precise axis order and endpoint-selection rule remain open. Warehouse selection retains the agreed straight-line distance ordering; the duration calculation uses the axis distances above. Terrain does not introduce detours or block transport in this version.
+
+The food cost of transport is:
+
+```text
+travel_food = (abs(dx) + abs(dy) + abs(dz) * (dz > 0 ? 5 : 2)) * 10
+```
+
+Each horizontal block costs 10 food units, each upward block 50, and each downward block 20. There is no vertical surcharge at equal heights. The formula multiplies the ascent/descent rate by the magnitude of the height difference; it is not a fixed charge per journey. For dx=3, dy=4, and dz=2, travel takes 5.5 seconds and costs 170 food units; with dz=-2 it still takes 5.5 seconds but costs 110 units.
+
+Set the extraction and delivery schedule and their operating costs when accepting the combined task. The temporary unlimited-food assumption above covers both phases and all other work. Finite dispenser integration and the food cost of extraction itself remain to be specified before food becomes a limited resource.
+
 ## Production and outbound delivery are separate jobs
 
-Moving a produced block to storage is a separate task from producing it. Once the block has been produced, a storage destination is sought. A courier starts transporting it when the required resources are available, consuming the full food cost and any other operating consumables at departure. The produced block itself becomes the delivery's cargo.
+Moving a block produced at a workstation to storage is a separate task from producing it. Once the block has been produced, a storage destination is sought. A courier starts transporting it when the required resources are available, consuming the full food cost and any other operating consumables at departure. The produced block itself becomes the delivery's cargo.
 
 In the first version, calculate travel duration when the delivery starts and do not recheck or replan its route afterward. Its accepted food cost and travel duration are not recalculated in response to world changes along the route. This is a deliberate performance simplification. The fixed duration is measured in simulation time; coordinated slowdown under overload changes how quickly that time advances in real time.
 
 Visualization may adjust the NPC's motion to fit current terrain, for example to avoid walking through the air after terrain changes. This is purely visual and must not feed changes back into simulation state, travel timing, food costs, or delivery outcomes. It does not introduce simulation route checks, including when the NPC is observed by several players.
 
-The [travel policy](game-vision.md#responding-to-world-changes-during-travel) applies this simplification to active deliveries; updated routing information serves new deliveries. Stopping a destination preserves already accepted deliveries, and ordinary player dismantling cannot remove it while those obligations remain. Explicit order cancellation and exceptional failures are separate questions whose cargo and task outcomes remain unspecified; they do not introduce route checks in the first version.
+The [travel policy](game-vision.md#responding-to-world-changes-during-travel) applies this simplification to active deliveries; updated routing information serves new deliveries. Stopping a destination preserves already accepted deliveries, and ordinary player dismantling cannot remove it while those obligations remain. Player cancellation of accepted work is outside the first version. Exceptional failures still need cargo and task outcomes under SIM-16; they do not introduce route checks in the first version.
 
 ## NPC movement does not create congestion
 
-In the first version, NPCs do not collide with or block one another in the simulation. Opposing couriers on a narrow bridge and crowds near a warehouse do not create traffic queues or change travel duration or food costs. Terrain and road properties still matter for route planning.
+In the first version, NPCs do not collide with or block one another in the simulation. Opposing couriers on a narrow bridge and crowds near a warehouse do not create traffic queues or change travel duration or food costs. Terrain and road properties belong to the later route-aware model; first-version quarry transport follows the terrain-independent, axis-aligned policy above.
 
 Movement separation will likely be added as a visual effect to reduce overlap between displayed NPCs. It must not change authoritative routes, progress, arrival times, resource costs, or work outcomes. No visual avoidance algorithm is selected, and the simulation must behave identically without this visual effect or when different players observe the activity.
 

@@ -8,7 +8,7 @@ status: implemented
 
 ## Intent
 
-A player marks a volume of ground and chooses which resources the simulation may extract there.
+A player marks a volume of ground as a quarry for all mineable materials.
 Confirmation creates a persistent simulation object. The ground stays in place until
 individual extractions succeed.
 
@@ -24,6 +24,10 @@ here because a mining zone holds real terrain and continues to reserve the space
 a block is removed. [Construction ownership](construction-state-ownership.md) · [Warehouse claims](warehouses.md)
 
 ## Requirements
+
+R1–R14 describe the implemented designation foundation. The planned strict quarry
+admission below supersedes the permissive registration and per-cell support policy in
+R5/R7/R8 when automated v1 is implemented. Current runtime registration is still permissive.
 
 - R1. Pressing G during gameplay enters extraction selection. Use the blueprint-style frame
   and show the current step and its controls in the upper-right HUD. Entering cancels any unfinished ordinary mining or placement hold. The draft
@@ -41,31 +45,27 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
   whole blocks while XY and top Z stay fixed. The HUD shows width × length × depth.
   The bottom is top Z − depth + 1. Clamp at the world boundary. Depth selection works
   without a ray hit, a visible bottom face, or a camera move. Click to fix the depth.
-- R4. Enter on the finished box opens the resource checklist for automated extraction. Every offered
-  category starts checked. Offer soil (including grass-covered soil), sand, natural stone, metal ore,
-  limestone, coal, and clay. Match the material in the ground before any yield conversion.
-  Air and immutable deeprock are never resource choices. Require at least one checked
-  category to confirm. Before confirmation, tell the player that placement stays blocked
-  throughout the box after exhaustion and that v1 has no action to remove the zone. Escape in the dialog returns to the box. Canceling the draft
-  before confirmation leaves the world untouched.
+- R4. Enter opens the quarry confirmation dialog. The quarry includes every mineable material.
+  Tell the player that placement stays blocked throughout the box after exhaustion and that v1
+  has no action to remove the zone. Escape returns to the box. Canceling leaves the world untouched.
 - R5. On confirmation the authority validates the current bounds and claims, then commits
-  the zone identity, bounds, filter, and transfer of all mutable occupied cells to simulation
-  together. This includes unchecked materials and previously placed blocks. Retain material,
+  the zone identity, bounds, and transfer of all mutable occupied cells to simulation
+  together. This includes materials with no mining yield and previously placed blocks. Retain material,
   generated/constructed provenance, support participation, and applicable soil timers.
   Canonical deeprock stays under the world floor's immutable authority. A failed registration
   leaves every cell and claim with its original owner.
 - R6. Reserve the entire box against placement for the zone's lifetime, including original
-  air, unchecked cells, and excavated cells. Enforce this on ordinary placement, blueprint
+  air, occupied cells, and excavated cells. Enforce this on ordinary placement, blueprint
   admission, and other writers at the authority. Reject a box that
   intersects another zone, an active construction box, or any registered warehouse claim.
   Reject a conflicting registration in the reverse order as well. Face adjacency is allowed.
 - R7. Collision, targeting, rendering, and support queries observe the same physical blocks
   before and after handoff. Direct all subsequent edits to the current owner. Save/load
-  restores the zone, its filter, remaining blocks and protected air coherently. An excavation
+  restores the zone, remaining blocks and protected air coherently. An excavation
   must not reveal a second terrain copy or regenerate a mined block on reload.
 - R8. For each requested extraction, check the current cell, configured mining
   outcome, ownership, and ordinary removal rules against the world with that one cell
-  removed. Apply the zone filter only to automated extraction. Protect affected real and planned constructions inside and outside the box.
+  removed. Protect affected real and planned constructions inside and outside the box.
   If a dependent would lose required support, leave the cell and inventory unchanged and
   return the ordinary diagnostic. Other cells remain eligible for independent checks.
   Designation itself requires no proof that every selected block can eventually be mined.
@@ -134,15 +134,112 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
   returned `would_remove_support`. The 20-level limit governs the supported height of
   crushed stone, rebar, and reinforced concrete. Natural stone has no shaft-depth limit
   above the immutable world floor.
-- Q2. **What does checking ore enable today?** It selects that resource for future automated extraction. Current mining yields dirt for grass and crushed stone for natural stone.
-  Metal ore, limestone, coal, and clay have no configured usable mining result. Preserve
-  those choices across reload and leave such cells intact until a usable output exists.
-  The checklist should identify these currently unavailable yields. [Mining capability](world-generation.md#mining-capability-and-immutable-world-floor)
-- Q3. **Who can extract in v1?** Players can manually extract any ordinarily mineable block in the
-  zone, including unchecked resources and materials absent from the checklist. The usual
+- Q2. **What can a quarry yield?** Mining uses the ordinary outcome for each block, including
+  dirt for grass and crushed stone for natural stone. The [planned material extension](#material-yields-and-extraction-duration)
+  adds metal ore, limestone, clay, and coal, each yielding one block of its own type.
+  The current implementation still rejects mining those four materials; the extension
+  must include their inventory, warehouse, and persistence flow.
+- Q3. **Who can extract in the implemented foundation?** Players can manually extract any ordinarily mineable block in the
+  zone, including previously placed materials. The usual
   reach, timing, inventory, and structural checks apply. Designating ground grants no
   inventory items and starts no work. Zone retirement and handback are deferred, so even
   an exhausted zone keeps its placement restriction in this first version.
+
+## Planned quarry support rules
+
+**Agreed 2026-11-30; not yet implemented.** Automated v1 accepts only fully extractable
+quarries, and every accepted quarry uses simplified mining. This replaces the earlier
+safe-upper-prefix and ordinary-check fallback proposal.
+
+- R18. Before registering the zone, establish that its entire selected volume can be
+  emptied under every extraction order that v1 permits. Include surviving constructions
+  outside and inside the box and accepted blueprint targets in the completed logical view.
+  A safe final empty box alone does not prove safe intermediate removals, including between
+  constructed cells in the same layer. A nonempty cell without a supported v1 automatic
+  removal outcome prevents admission; immutable deeprock cannot be silently left behind.
+  Reject the whole selection when full extraction is impossible or cannot be established
+  within the supported proof. Missing dependencies may defer validation; they never grant
+  simplified admission. No ownership, claim, or inventory effect precedes successful admission.
+- R19. From admission onward, the whole quarry is air for structural support of every
+  construction outside it, even while physical blocks remain. Enforce this on new
+  placements/blueprints and subsequent outside changes. Include already designated
+  quarries in the hypothetical view, and preserve their extraction guarantees when admitting
+  another zone. Protect still-existing internal constructions during allowed intermediate
+  states. Generated terrain retains its exemption from construction validation.
+- R20. Accepted quarries use the simplified top-down layer scheme throughout their full
+  depth. There is no excluded lower level, partial admission, or ordinary support-check
+  mining mode. Mining must not repeat outside structural searches per block. Per-task
+  checks still establish the current source identity/ownership, supported outcome, resource
+  accounting, demand, and destination reservation. Lack of current warehouse availability,
+  demand, free capacity, or food is an operational wait, not a structural admission failure.
+- R21. Every later mutation, including manual extraction, an outside support edit, or
+  another quarry's registration, must preserve the full-extraction guarantee and the
+  ordering assumptions it relies on. Reject or defer a mutation if this cannot be established
+  before commit. Committing a damaging change and switching the quarry to ordinary checks
+  is not a recovery policy. Save/load must preserve or re-establish the guarantee before
+  simplified work resumes; previously saved permissive zones do not acquire it automatically.
+  Concrete proof maintenance, bounded validation, and format compatibility remain design work.
+
+Admission may be conservative: reject cases outside the supported validation strategy
+instead of searching all possible removal schedules. The guarantee covers the orders
+actually allowed by the simplified scheme.
+
+Physical blocks still govern movement, targeting, and rendering until removed. The current
+implementation and its tests retain R8's ordinary per-cell checks until this planned change
+is implemented. The [simulation notes](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage)
+record the full task, timing, and layer-transition contracts.
+
+## Planned automated prototype
+
+The [first simulation prototype](../../docs/simulation-notes.md#first-simulation-prototype)
+extends the existing zones with automatic extraction and warehouse delivery as one task,
+including coherent save/reopen during either phase. It uses unlimited food and
+terrain-independent transport with the agreed timing formula. NPC rendering and animation
+are deferred, while client access to task identities, source/yield/destination, authoritative
+phase/status, and timing is required in that prototype. This remains planned automation;
+zone designation alone still starts no work in the current implementation.
+
+## Material yields and extraction duration
+
+**Agreed 2026-11-26.** Extend ordinary mining as well as quarry extraction with the
+requirements below. Manual material timing and the shared NPC duration definition are
+implemented; R15/R17 and automatic extraction remain planned. The material extension
+replaces the temporary prohibition on mining the four raw resources in the world-generation
+implementation. No processing recipe is needed before enabling these yields.
+
+- R15. Make `metal_ore`, `limestone`, `clay`, and `coal` explicitly mineable. Removing one
+  source block yields exactly one carried or delivered block with that same `BlockType`.
+  The source cell becomes air under the applicable manual or automated extraction rules;
+  keeping the type refers to the yield. Preserve grass-to-dirt and natural-stone-to-crushed-stone
+  conversions. Deeprock remains immutable, and other unconfigured materials retain
+  default-deny mining.
+- R16. Use a shared extraction-speed definition for each source material. Relative to a
+  three-second base, `player_seconds = 3 / speed_modifier` and
+  `npc_seconds = 3 * player_seconds`. These are initial balance values, independent of
+  the haul duration. Placement remains one second. Observer edits remain instant.
+- R17. Integrate all four same-type yields with the one-block inventory, matching-material
+  warehouse selection and stock, delivery cargo, acknowledgments, and coherent save/load.
+  A warehouse unit of a raw resource uses the existing one-block stock/capacity rules.
+  Define a supported way for a player to empty the carried slot before enabling manual
+  mining, including when no matching warehouse is available; placement or another usable
+  transfer path must be specified during implementation. Mining permission alone does not
+  choose new construction/support rules or grant blueprint-capture permission.
+
+| Source material | Speed modifier | Player extraction | NPC extraction |
+| --- | --- | --- | --- |
+| Leaves | 6× | 0.5 s | 1.5 s |
+| Water, snow, sand | 3× | 1 s | 3 s |
+| Dirt, grass-covered dirt, crushed stone, clay | 2× | 1.5 s | 4.5 s |
+| Planks | 1.5× | 2 s | 6 s |
+| Tree trunk, rebar, both country-road forms, pallet, coal | 1× | 3 s | 9 s |
+| Limestone | 2/3× | 4.5 s | 13.5 s |
+| Natural stone, reinforced concrete, metal ore | 0.5× | 6 s | 18 s |
+
+Formed adaptive roads use their road material's duration. Leaves still yield no item;
+the NPC column alone does not add automatic foliage clearing or water logistics.
+Read the source material before any mining conversion, so natural stone takes six player
+seconds while previously stored or placed crushed stone takes 1.5 seconds.
+The shared values live in [extraction_timing.zig](../../src/voxel_app/extraction_timing.zig).
 
 ## Acceptance Criteria
 
@@ -152,12 +249,11 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
 - AC2. GIVEN a 5×5 footprint WHEN the player moves the mouse to depth 8 with the bottom
   fully buried THEN the frame spans eight layers, the top stays fixed, and the HUD shows
   5×5×8. Reversing mouse movement can reduce it to one layer.
-- AC3. GIVEN a fixed box WHEN Enter opens the filter THEN all seven categories are checked.
-  Clearing all disables confirmation. Canceling before submission leaves no claim.
+- AC3. GIVEN a fixed box WHEN Enter opens confirmation THEN the player can create a quarry
+  covering all mineable materials or return to the box. Canceling leaves no claim.
 - AC4. GIVEN a box containing grass, sand, stone, ore, deeprock, and air WHEN confirmed
-  with only soil and ore checked THEN simulation owns every mutable occupied cell, the initial
-  physical view is identical, grass matches soil, sand and stone are excluded from automated extraction, and ore
-  retains its selected but currently unmineable status.
+  THEN simulation owns every mutable occupied cell. The physical view stays identical and
+  ordinary mining eligibility and yields still apply.
 - AC5. GIVEN a zone WHEN placement targets original air or a mined cell, including via a
   blueprint, THEN authority rejects it. An otherwise legal placement just outside succeeds.
 - AC6. GIVEN intersecting zone and construction or warehouse claims, or two intersecting
@@ -171,12 +267,11 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
   that cell, preserves its material, and issues no item. An independent legal cell in the
   same zone can still be removed.
 - AC9. GIVEN a partially mined zone crossing a chunk boundary WHEN chunks unload and the
-  world is saved and reloaded THEN the same zone and filter are present, mined cells stay
+  world is saved and reloaded THEN the same zone is present, mined cells stay
   empty and protected, and remaining cells still have exactly one authority.
-- AC10. GIVEN a zone with only soil checked, an exposed natural stone block (unchecked),
-  and a plank block (absent from the checklist) WHEN the player manually mines each under
-  ordinary valid conditions THEN the removals yield crushed stone and planks respectively.
-  Both cells remain protected against placement and the filter still selects only soil.
+- AC10. GIVEN a quarry containing exposed natural stone and planks WHEN the player manually mines
+  each under ordinary valid conditions THEN the removals yield crushed stone and planks respectively.
+  Both cells remain protected against placement.
 - AC11. GIVEN independently configurable cell and chunk ceilings WHEN a box meets both
   limits THEN budget admission succeeds. WHEN a box exceeds either ceiling by one while
   inside the other, or its volume arithmetic overflows, THEN preview disables confirmation
@@ -199,7 +294,7 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
   an adjacent column remains free. An endpoint exactly W/2 from the anchor cannot commit.
 - AC16. GIVEN an unfinished E hold WHEN the player presses G, holds E through cancellation
   and returns to gameplay THEN no ordinary edit is submitted until release and a fresh
-  press. Repeat for Mouse1 and for a press that begins inside the checklist.
+  press. Repeat for Mouse1 and for a press that begins inside the confirmation dialog.
 - AC17. GIVEN a 5×5 footprint in natural stone with a pallet on the rim WHEN 32 layers
   are removed top-down THEN all 800 removals succeed, the walls and floor remain intact,
   and mining the pallet's own support still fails.
@@ -222,6 +317,47 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
   batch THEN one complete surface per affected subscribed chunk exposes the adjoining terrain.
   Mining terrain on the other side exposes the surviving zone cells in the same way.
 
+### Planned follow-ups
+
+AC1–AC22 cover the implemented permissive zone-designation scope. Complete the following
+checks when implementing R15–R21; existing support and deeprock handoff tests do not establish
+strict full-volume admission or simplified mining.
+
+- AC23. GIVEN an otherwise legal manual extraction of any of the four raw resources, inside
+  or outside a quarry, WHEN it succeeds THEN the source becomes air and the initially empty
+  inventory holds exactly one item of the original type. A rejected or retried operation
+  cannot duplicate the item or partially remove the source. Save/reopen preserves the
+  coherent cell/slot outcome and lets the player subsequently empty the slot.
+- AC24. GIVEN an enabled matching warehouse with demand and the other prerequisites WHEN
+  automated quarry extraction of one of the four raw resources starts THEN it reserves
+  capacity for that same type, removes the source once, and delivers one unit. Save/load
+  during either phase retains the yield, reservation, and progress without duplicate cargo
+  or payment; warehouse stock and carried items also round-trip with the same type.
+- AC25. GIVEN a source material in the table WHEN timed extraction runs THEN manual work
+  uses its player duration and NPC work takes three times as long. Manual work submits no
+  removal before that duration; its progress bar and cancellation use the same duration.
+  Material conversions do not change the source duration, placement stays one second,
+  and no timing change makes deeprock mineable.
+- AC26. GIVEN existing or accepted planned constructions that lose required support when
+  the proposed quarry is fully empty WHEN registration is checked THEN reject the whole
+  selection before transferring any cells or acquiring claims. An independently supported
+  surrounding construction does not by itself prevent registration.
+- AC27. GIVEN an unsafe intermediate removal, a blocker in a lower layer, or an occupied
+  cell without a supported automatic removal outcome WHEN registration is checked THEN
+  no partial quarry or ordinary-mode lower portion is accepted. Cover immutable deeprock
+  and missing/inconclusive proof data explicitly.
+- AC28. GIVEN an accepted quarry whose physical blocks remain WHEN a new outside placement,
+  blueprint, or destructive edit would rely on those blocks THEN reject that dependency.
+  Cover two nearby quarries whose combined removal would lose an alternative support and
+  still-existing constructed cells inside either zone.
+- AC29. GIVEN an accepted quarry WHEN simplified work runs through every layer, resumes
+  after save/load, or interleaves with manual edits and nearby changes THEN the admitted
+  extraction guarantee remains valid without per-block outside support searches. A mutation
+  that would invalidate it is rejected or deferred before commit. Economic waiting preserves
+  admission, and a saved permissive zone is not treated as certified without validation or an
+  explicit format-compatibility decision.
+
+
 ## Constraints
 
 Use the existing world topology, including wrapped X, finite Y/Z, and unique canonical cells
@@ -231,15 +367,17 @@ data requires authoritative resolution before a mutation commits.
 
 ## Out of Scope
 
-Worker assignment, task ordering, accessibility and hauling, extraction rates, new mineral
-items or yields, production and recipes, advanced extraction methods, collapse physics,
-and UI for editing or retiring a confirmed zone.
+The original zone-designation scope excludes worker assignment, task ordering,
+accessibility and hauling. The material extension above adds planned raw-resource support
+and the shared timing definition used by manual extraction. Production
+recipes, advanced extraction methods, collapse physics, and UI for editing or retiring a
+confirmed zone remain outside this specification.
 
 ## Plan
 
 1. Extend the selection UI using the blueprint frame and hints. Keep the surface anchor and
    screen-space depth calculation in an extraction draft alongside `blueprint_tool.zig`.
-2. Define a simulation-owned zone with stable ID, canonical bounds, resource mask and
+2. Define a simulation-owned zone with stable ID, canonical bounds and
    chunk-addressable cell state. Coordinate registration with `world_data_service.zig`,
    existing construction ownership, and `warehouse_claims.zig`. Preserve the physical
    view and soil deadlines across the handoff and durable capture.
@@ -250,7 +388,7 @@ and UI for editing or retiring a confirmed zone.
 
 ## Tasks
 
-- [x] T1. Implement selection, depth adjustment, HUD and checklist (AC1–AC3, AC11, AC15, AC16, AC18).
+- [x] T1. Implement selection, depth adjustment, HUD and confirmation dialog (AC1–AC3, AC11, AC15, AC16, AC18).
 - [x] T2. Implement atomic registration, overlap checks, composed reads and persistence
   (AC4, AC6, AC9, AC11–AC15, AC19).
 - [x] T3. Integrate placement protection and support-safe single-cell extraction
@@ -258,10 +396,31 @@ and UI for editing or retiring a confirmed zone.
 - [x] T4. Deliver near zone snapshots and deltas, and coalesce distant surfaces (AC21–AC22).
 - [x] T-val. Verify AC1–AC22 through client and service entry points, including shafts, protected
   supports, reload after partial excavation, and near and distant publication.
+- [x] T5. Implement the shared per-material extraction durations and manual progress/cancellation
+  integration; provide the NPC 3× duration for later simulation integration (R16, manual portion of AC25).
+- [ ] T6. Enable the four same-type mining yields with inventory use/transfer, warehouse material
+  eligibility, and coherent persistence; verify manual and automated paths as they enter scope
+  (R15–R17, AC23–AC24). Review saved-value validation and format compatibility explicitly.
+- [ ] T7. Implement the agreed automatic quarry-to-warehouse prototype with save/recovery
+  during both phases and client task-state publication, before adding NPC visualization.
+- [ ] T8. Implement strict full-volume quarry admission, the external virtual-air support
+  view, and preservation of the simplified-mining guarantee across all writers and reload
+  (R18–R21, AC26–AC29). Replace the permissive runtime policy and its affected tests together.
 
 ### Validation
 
-The game tests exercise the G sequence from a surface hit through the resource dialog,
+Manual timing tests exercise keyboard and mouse extraction before and at each selected
+deadline, the shared HUD progress calculation, source-to-yield conversions, and cancellation.
+The timing table also checks the 3× NPC duration and preserves the current forbidden mining
+policy for the four pending raw resources. Known forbidden materials show the ordinary
+rejection immediately without starting a hold; the rejected press must be released before
+another attempt can begin. These tests do not validate the raw resources' future item flow.
+
+A separate codec regression checks all 256 legacy resource-mask bytes through validation
+and decoding: masks 1–127 load and re-encode as 0x7f; zero and every value with bit 7 set
+are rejected. The existing allocation-failure sweep remains separate.
+
+The game tests exercise the G sequence from a surface hit through the confirmation dialog,
 including a buried 5×5×8 preview, release of held controls, and confirmation through the
 world service. The service tests excavate a 5×5×8 mixed shaft and a 5×5×32 natural-stone
 shaft, inspect the resulting walls and floor, and reject mining the pallet's support.
@@ -293,6 +452,6 @@ wall time across all 20 batches for building and copying the surfaces. To repeat
   replaces the complete zone image. After mining one block from a full 128×128×64 zone,
   preparing the capture took 81.8 ms on the service executor and produced 3,146,222 bytes
   of zone data (ReleaseFast, median of three runs). Compare executor time, WAL bytes and
-  reopen time on the same workloads. Recovery must preserve the bounds and filter of an
+  reopen time on the same workloads. Recovery must preserve the bounds of an
   exhausted zone, clear the last occupied cell of a depleted chunk, and restore the terrain
   and inventory from the same commit. [Measurements and reproduction](../../docs/validation/extraction-zone-persistence.md)

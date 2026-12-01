@@ -144,7 +144,7 @@ fn publicationScenario(a: std.mem.Allocator) !void {
     const road: state_module.Cell = .{ 127, 11, 10 };
     const stone: state_module.Cell = .{ 127, 12, 10 };
     const across_seam: state_module.Cell = .{ 0, 10, 10 };
-    _ = try state.register(a, .{ .min = soil, .size = .{ 2, 3, 1 } }, .{}, .{}, &.{
+    _ = try state.register(a, .{ .min = soil, .size = .{ 2, 3, 1 } }, .{}, &.{
         .{ .cell = soil, .value = .{ .material = .dirt, .constructed = true, .grass_due = 30 } },
         .{ .cell = road, .value = .{ .material = .custom } },
         .{ .cell = stone, .value = .{ .material = .stone } },
@@ -180,7 +180,7 @@ fn publicationScenario(a: std.mem.Allocator) !void {
 
     const previous_revision = batch.revision;
     const adjacent: state_module.Cell = .{ 127, 13, 10 };
-    _ = try state.register(a, .{ .min = adjacent, .size = .{ 1, 1, 1 } }, .{}, .{}, &.{});
+    _ = try state.register(a, .{ .min = adjacent, .size = .{ 1, 1, 1 } }, .{}, &.{});
     try std.testing.expectEqual(null, deltaBytes(&state, coords, previous_revision));
     var refreshed = try snapshot(a, &state, coords, 71, 10, 11);
     defer refreshed.deinit(a);
@@ -198,7 +198,7 @@ test "extraction zone stream bounds history and falls back for an expired base" 
     var state = state_module.State.init(.{ 128, 128, 128 });
     defer state.deinit(a);
     const soil: state_module.Cell = .{ 10, 10, 10 };
-    _ = try state.register(a, .{ .min = soil, .size = .{ 1, 1, 1 } }, .{}, .{}, &.{.{ .cell = soil, .value = .{ .material = .dirt } }});
+    _ = try state.register(a, .{ .min = soil, .size = .{ 1, 1, 1 } }, .{}, &.{.{ .cell = soil, .value = .{ .material = .dirt } }});
     const coords = state_module.cellChunk(soil);
     const base = state.revisionAt(coords);
     for (0..state_module.Chunk.history_capacity + 1) |i| state.setSoilMaterial(soil, if (i % 2 == 0) .grass else .dirt);

@@ -44,6 +44,7 @@ const world_engine = @import("./world_engine_glue.zig");
 const transformations = @import("block_transformations.zig");
 const block_targeting = @import("block_targeting.zig");
 const block_coordinates = @import("block_coordinates.zig");
+const block_rules = @import("block_rules.zig");
 const blueprint = @import("blueprint.zig");
 const blueprint_capture = @import("blueprint_capture.zig");
 const BlueprintTool = @import("blueprint_tool.zig").BlueprintTool;
@@ -199,7 +200,7 @@ const Game = struct {
 
     fn updateBlueprintInputBlock(game: *Game) void {
         game.clearToolInputs();
-        game.engine.setGameplayInputBlocked(game.overlay != .none or game.blueprint_tool.controlsBlocked() or game.warehouse_tool.dialog != null or game.extraction_draft.stage == .resources);
+        game.engine.setGameplayInputBlocked(game.overlay != .none or game.blueprint_tool.controlsBlocked() or game.warehouse_tool.dialog != null or game.extraction_draft.stage == .confirmation);
     }
 
     fn enterExtractionDraft(game: *Game) void {
@@ -283,7 +284,7 @@ const Game = struct {
         draft.checkBudget(game.layout().size_in_blocks);
         if (!draft.canSubmit() or game.extraction_pending != null) return;
         const client = game.world_client orelse return;
-        const submitted = client.tryRegisterExtractionZone(.{ .bounds = draft.bounds.?, .filter = draft.filter }) catch {
+        const submitted = client.tryRegisterExtractionZone(.{ .bounds = draft.bounds.? }) catch {
             game.showExtractionStatus("Could not submit the extraction zone. Try again.");
             return;
         };
@@ -299,7 +300,6 @@ const Game = struct {
         game.showExtractionStatus(switch (result.status) {
             .success => "Extraction zone created.",
             .invalid_bounds => "The authority rejected the extraction box bounds.",
-            .empty_filter => "Choose at least one resource for extraction.",
             .cell_budget => "The authority rejected the box because it exceeds the cell limit.",
             .chunk_budget => "The authority rejected the box because it exceeds the source chunk limit.",
             .overlap => "The box overlaps an extraction zone, construction site, or warehouse.",
@@ -1006,48 +1006,33 @@ const Game = struct {
         zgui.setNextWindowPos(.{ .x = screen[0] - 16, .y = 16, .pivot_x = 1 });
         _ = zgui.begin("Extraction zone status", .{ .flags = .{ .always_auto_resize = true, .no_title_bar = true, .no_collapse = true, .no_saved_settings = true, .no_focus_on_appearing = true, .no_mouse_inputs = true, .no_nav_inputs = true, .no_nav_focus = true } });
         if (draft.active()) {
-            zgui.textUnformatted("Extraction zone");
+            zgui.textUnformatted("Quarry");
             zgui.textUnformatted(switch (draft.stage) {
                 .anchor => "Mouse1 selects the first corner",
                 .footprint => "Aim at the opposite corner and click Mouse1",
                 .depth => "Mouse up/down adjusts depth. Mouse1 fixes it.",
-                .ready => "Enter chooses resources",
-                .resources => "Choose resources for automated extraction",
+                .ready => "Enter reviews the quarry",
+                .confirmation => "Confirm the quarry bounds",
                 .inactive => unreachable,
             });
             if (draft.bounds) |bounds| zgui.text("{d} × {d} × {d}", .{ bounds.size[0], bounds.size[1], bounds.size[2] });
             if (draft.issue) |issue| zgui.textUnformatted(issue.message());
-            zgui.textUnformatted(if (draft.stage == .resources) "Esc returns to the box" else "Esc or G cancels the draft");
+            zgui.textUnformatted(if (draft.stage == .confirmation) "Esc returns to the box" else "Esc or G cancels the draft");
         }
         if (pending) zgui.textUnformatted("Creating extraction zone…");
         if (status) |message| zgui.textUnformatted(message);
         zgui.end();
 
-        if (draft.stage != .resources) return;
+        if (draft.stage != .confirmation) return;
         zgui.setNextWindowPos(.{ .x = screen[0] / 2, .y = screen[1] / 2, .pivot_x = 0.5, .pivot_y = 0.5 });
-        _ = zgui.begin("Extraction resources", .{ .flags = .{ .always_auto_resize = true, .no_collapse = true, .no_saved_settings = true } });
+        _ = zgui.begin("Confirm quarry", .{ .flags = .{ .always_auto_resize = true, .no_collapse = true, .no_saved_settings = true } });
         defer zgui.end();
-        zgui.textUnformatted("Choose which resources can be extracted automatically.");
-        zgui.beginDisabled(.{ .disabled = pending });
-        inline for (.{
-            .{ "soil", "Soil (including grass-covered soil)" },
-            .{ "sand", "Sand" },
-            .{ "stone", "Natural stone" },
-            .{ "metal_ore", "Metal ore (yield unavailable)" },
-            .{ "limestone", "Limestone (yield unavailable)" },
-            .{ "coal", "Coal (yield unavailable)" },
-            .{ "clay", "Clay (yield unavailable)" },
-        }) |category| {
-            var checked = @field(draft.filter, category[0]);
-            if (zgui.checkbox(category[1], .{ .v = &checked })) @field(draft.filter, category[0]) = checked;
-        }
-        zgui.endDisabled();
-        zgui.separator();
+        zgui.textUnformatted("This quarry includes all mineable materials.");
         zgui.textUnformatted("Placement stays blocked throughout the box");
         zgui.textUnformatted("even after resources are exhausted.");
         zgui.textUnformatted("This version has no action to remove an extraction zone.");
         zgui.beginDisabled(.{ .disabled = pending or !draft.canSubmit() });
-        if (zgui.button("Create extraction zone", .{})) game.submitExtractionZone();
+        if (zgui.button("Create quarry", .{})) game.submitExtractionZone();
         zgui.endDisabled();
         zgui.sameLine(.{});
         if (zgui.button("Back to box", .{})) game.backToExtractionBox();
@@ -2289,6 +2274,14 @@ const Game = struct {
             const chunk = world.getChunk(coords) orelse return;
             _ = local;
             const physical = world.reader().get(.{ block[0], block[1], block[2] }) orelse return;
+            if (interaction.inventory == null and physical.miningPolicy() == .forbidden) {
+                const cell: block_rules.Cell = .{ block[0], block[1], block[2] };
+                game.showBlockEditError(.{ .status = .constraint_violation, .failure = .{
+                    .reason = if (world.reader().isImmutable(cell)) .immutable_cell else .mining_forbidden,
+                    .subject = cell,
+                } });
+                return;
+            }
             interaction.holding = .{
                 .source = source,
                 .operation = .{
@@ -3327,10 +3320,10 @@ fn handleUIKeyPress(game: *Game, key_params: KeyParams) bool {
     if (game.exit_requested) return true;
     if (game.extraction_draft.active()) {
         switch (key_params.key) {
-            .escape => if (game.extraction_draft.stage == .resources) game.backToExtractionBox() else game.leaveExtractionDraft(),
+            .escape => if (game.extraction_draft.stage == .confirmation) game.backToExtractionBox() else game.leaveExtractionDraft(),
             .g => if (!key_params.mods.control) game.leaveExtractionDraft(),
             .e => game.extraction_key_needs_release = true,
-            .enter, .kp_enter => if (game.extraction_draft.openResources(game.layout().size_in_blocks)) game.updateBlueprintInputBlock(),
+            .enter, .kp_enter => if (game.extraction_draft.openConfirmation(game.layout().size_in_blocks)) game.updateBlueprintInputBlock(),
             else => {},
         }
         return true;
@@ -4435,7 +4428,7 @@ fn drawBlockActionProgress(hold: player_interaction.Interaction.Hold) void {
     const max: [2]f32 = .{ min[0] + 64 * scale, min[1] + 8 * scale };
     const inner_min: [2]f32 = .{ min[0] + scale, min[1] + scale };
     const inner_max: [2]f32 = .{ max[0] - scale, max[1] - scale };
-    const progress: f32 = @floatCast(std.math.clamp(hold.elapsed / hold.duration(), 0, 1));
+    const progress: f32 = @floatCast(hold.progress());
     const list = zgui.getForegroundDrawList();
     list.addRectFilled(.{
         .pmin = min,
@@ -4824,7 +4817,7 @@ test "mouse look without holding a button and removal in the same frame use the 
         fixture.game.updatePlayer(false);
         fixture.game.updateBlockTool();
         if (!spectating) {
-            fixture.engine.frame_delta = player_interaction.extraction_seconds;
+            fixture.engine.frame_delta = fixture.game.block_interaction.holding.?.duration();
             fixture.game.updateBlockTool();
         }
 
@@ -4932,7 +4925,7 @@ test "nearest-vertex previews and actions agree in both block and control modes 
             handleMouseButtonPress(&fixture.game, .{ .button = .left, .mods = .{} });
             fixture.game.updateBlockTool();
             if (!spectating) {
-                fixture.engine.frame_delta = if (mode == .putting) player_interaction.placement_seconds else player_interaction.extraction_seconds;
+                fixture.engine.frame_delta = fixture.game.block_interaction.holding.?.duration();
                 fixture.game.updateBlockTool();
             }
             try std.testing.expectEqual(1, fixture.game.world.?.pending_operations.items.len);
@@ -5925,7 +5918,7 @@ test "near extraction composes terrain, preserves optimistic inventory, and reco
     const other_local: [3]u5 = .{ 31, 11, 5 };
     const face = @import("extraction_zone_state.zig").worldCell(@bitCast(coords), transformations.index(face_local));
     const other = @import("extraction_zone_state.zig").worldCell(@bitCast(coords), transformations.index(other_local));
-    const claim: extraction_stream.Record = .{ .id = 1, .bounds = .{ .min = face, .size = .{ 1, 2, 1 } }, .filter = .{} };
+    const claim: extraction_stream.Record = .{ .id = 1, .bounds = .{ .min = face, .size = .{ 1, 2, 1 } } };
     const owned = [_]extraction_stream.Cell{
         .{ .index = transformations.index(face_local), .value = .{ .material = .stone } },
         .{ .index = transformations.index(other_local), .value = .{ .material = .dirt, .constructed = true, .grass_due = 123 } },
@@ -6081,7 +6074,7 @@ test "near extraction service handoff and delta reach the normal Game subscripti
     }
     try std.testing.expectEqual(.stone, game.world.?.physicalBlock(block) orelse return error.MissingInitialTerrain);
 
-    _ = try editor.tryRegisterExtractionZone(.{ .bounds = .{ .min = block, .size = .{ 1, 1, 1 } }, .filter = .{} });
+    _ = try editor.tryRegisterExtractionZone(.{ .bounds = .{ .min = block, .size = .{ 1, 1, 1 } } });
     for (0..5000) |_| {
         _ = game.receiveChunks();
         if (game.world.?.extraction_sources.contains(id)) break;
@@ -6899,7 +6892,7 @@ test "shutdown cannot save ahead of optimistic edits that have not been admitted
     game.player = PlayerController.init(allocator, .{ 0, 0, 0 });
     game.block_interaction.press(.key);
     game.updateBlockTool();
-    fixture.engine.frame_delta = 3;
+    fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
     game.updateBlockTool();
     game.flushBlockOperations();
     try std.testing.expectEqual(voxel_chunk_module.BlockType.sand, game.heldMaterial().?);
@@ -6992,7 +6985,7 @@ test "snapshot rebase allocation failure renews subscription and accepts replace
     try std.testing.expectEqual(@as(usize, 0), game.world.?.pending_operations.items.len);
 }
 
-test "player holds E or mouse for three seconds to extract and one second to place" {
+test "player holds E or mouse for one second to extract sand and one second to place" {
     for ([_]player_interaction.Source{ .key, .mouse }) |source| {
         var fixture: StreamingTest = .{};
         fixture.init();
@@ -7002,12 +6995,12 @@ test "player holds E or mouse for three seconds to extract and one second to pla
         const target = StreamingTest.toolTarget();
         game.block_interaction.press(source);
         game.updateBlockTool();
-        fixture.engine.frame_delta = 2.5;
+        fixture.engine.frame_delta = 0.75;
         game.updateBlockTool();
         try std.testing.expect(try game.world.?.isBlockSolid(target));
         try std.testing.expectEqual(null, game.heldMaterial());
         try std.testing.expectEqual(0, game.world.?.pending_operations.items.len);
-        fixture.engine.frame_delta = 0.5;
+        fixture.engine.frame_delta = 0.25;
         game.updateBlockTool();
         try std.testing.expect(!try game.world.?.isBlockSolid(target));
         try std.testing.expectEqual(voxel_chunk_module.BlockType.sand, game.heldMaterial().?);
@@ -7033,6 +7026,101 @@ test "player holds E or mouse for three seconds to extract and one second to pla
         try fixture.acknowledgePlayer(2, .success, null);
         game.updateBlockTool();
         try std.testing.expectEqual(null, game.block_interaction.holding);
+    }
+}
+
+test "player extraction progress and edits use source material duration" {
+    const Case = struct { material: voxel_chunk_module.BlockType, seconds: f64 };
+    for ([_]Case{
+        .{ .material = .leaves, .seconds = 0.5 },
+        .{ .material = .sand, .seconds = 1 },
+        .{ .material = .grass, .seconds = 1.5 },
+        .{ .material = .crushed_stone, .seconds = 1.5 },
+        .{ .material = .planks, .seconds = 2 },
+        .{ .material = .tree_trunk, .seconds = 3 },
+        .{ .material = .stone, .seconds = 6 },
+        .{ .material = .reinforced_concrete, .seconds = 6 },
+    }) |case| {
+        for ([_]player_interaction.Source{ .key, .mouse }) |source| {
+            var fixture: StreamingTest = .{};
+            fixture.init();
+            defer fixture.deinit();
+            try fixture.preparePlayerToolTest();
+            fixture.changeToolMaterial(case.material);
+            const game = &fixture.game;
+            const target = StreamingTest.toolTarget();
+            game.block_interaction.press(source);
+            game.updateBlockTool();
+            try std.testing.expectEqual(case.material, game.block_interaction.holding.?.material);
+            try std.testing.expectEqual(case.seconds, game.block_interaction.holding.?.duration());
+            fixture.engine.frame_delta = case.seconds / 2;
+            game.updateBlockTool();
+            try std.testing.expectEqual(@as(f64, 0.5), game.block_interaction.holding.?.progress());
+            try std.testing.expect(try game.world.?.isBlockSolid(target));
+            try std.testing.expectEqual(null, game.heldMaterial());
+            try std.testing.expectEqual(0, game.world.?.pending_operations.items.len);
+            fixture.engine.frame_delta = case.seconds / 2 - 0.125;
+            game.updateBlockTool();
+            try std.testing.expect(game.block_interaction.holding.?.progress() < 1);
+            try std.testing.expect(try game.world.?.isBlockSolid(target));
+            try std.testing.expectEqual(null, game.heldMaterial());
+            try std.testing.expectEqual(0, game.world.?.pending_operations.items.len);
+            fixture.engine.frame_delta = 0.125;
+            game.updateBlockTool();
+            try std.testing.expect(!try game.world.?.isBlockSolid(target));
+            try std.testing.expectEqual(case.material.minedType(), game.heldMaterial());
+            try std.testing.expectEqual(null, game.block_interaction.holding);
+            try std.testing.expectEqual(1, game.world.?.pending_operations.items.len);
+        }
+    }
+}
+
+test "player extraction immediately rejects known forbidden materials and consumes the press" {
+    for ([_]voxel_chunk_module.BlockType{ .metal_ore, .limestone, .clay, .coal, .deeprock }) |material| {
+        for ([_]player_interaction.Source{ .key, .mouse }) |source| {
+            var fixture: StreamingTest = .{};
+            fixture.init();
+            defer fixture.deinit();
+            try fixture.preparePlayerToolTest();
+            const game = &fixture.game;
+            const target = StreamingTest.toolTarget();
+            const coords, const local = world_module.splitBlockCoords(target);
+            const data = game.world.?.getChunk(coords).?.content.blocks;
+            // Initialize the fixture directly: runtime edits cannot create or replace deeprock.
+            data.blocks[local[2]][local[1]][local[0]] = material;
+            game.block_interaction.press(source);
+            game.updateBlockTool();
+            try std.testing.expect(game.block_action_error.message(0) != null);
+            try std.testing.expectEqualStrings(
+                if (material == .deeprock) "Deeprock cannot be changed." else "This material cannot be mined yet.",
+                game.block_action_error.message(0).?,
+            );
+            try std.testing.expectEqual(null, game.block_interaction.holding);
+            try std.testing.expectEqual(null, game.block_interaction.requested);
+            try std.testing.expectEqual(null, game.block_interaction.pending);
+            try std.testing.expectEqual(null, game.heldMaterial());
+            try std.testing.expectEqual(material, game.world.?.physicalBlock(target).?);
+            try std.testing.expectEqual(0, game.world.?.pending_operations.items.len);
+
+            // Holding the rejected press cannot repeat the error or begin work
+            // when the target becomes mineable.
+            fixture.engine.time = 10;
+            fixture.engine.frame_delta = 10;
+            game.updateBlockTool();
+            try std.testing.expectEqual(null, game.block_action_error.message(10));
+            try std.testing.expectEqual(material, game.world.?.physicalBlock(target).?);
+            data.blocks[local[2]][local[1]][local[0]] = .sand;
+            game.block_interaction.press(source);
+            game.updateBlockTool();
+            try std.testing.expectEqual(null, game.block_interaction.holding);
+            try std.testing.expectEqual(voxel_chunk_module.BlockType.sand, game.world.?.physicalBlock(target).?);
+            try std.testing.expectEqual(0, game.world.?.pending_operations.items.len);
+
+            game.block_interaction.release(source);
+            game.block_interaction.press(source);
+            game.updateBlockTool();
+            try std.testing.expectEqual(@as(f64, 0), game.block_interaction.holding.?.elapsed);
+        }
     }
 }
 
@@ -7062,7 +7150,7 @@ test "early release and same-frame repress restart work without editing terrain 
         if (placing) game.block_interaction.inventory = .sand;
         handleKeyPress(game, .{ .key = .e, .mods = .{} });
         game.updateBlockTool();
-        fixture.engine.frame_delta = if (placing) 0.75 else 2.5;
+        fixture.engine.frame_delta = 0.75;
         game.updateBlockTool();
         handleKeyRelease(game, .{ .key = .e, .mods = .{} });
         try std.testing.expectEqual(null, game.block_interaction.holding);
@@ -7098,7 +7186,7 @@ test "player inventory preserves mining conversions and blocks Tab X and materia
         try std.testing.expectEqual(null, game.block_interaction.holding);
         handleKeyPress(game, .{ .key = .e, .mods = .{} });
         game.updateBlockTool();
-        fixture.engine.frame_delta = 3;
+        fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
         game.updateBlockTool();
         try std.testing.expectEqual(material.minedType(), game.heldMaterial().?);
         handleKeyPress(game, .{ .key = .tab, .mods = .{} });
@@ -7117,7 +7205,7 @@ test "changing target range terrain or focus cancels player work without automat
         const game = &fixture.game;
         handleKeyPress(game, .{ .key = .e, .mods = .{} });
         game.updateBlockTool();
-        fixture.engine.frame_delta = 2;
+        fixture.engine.frame_delta = 0.5;
         game.updateBlockTool();
         switch (cause) {
             0 => fixture.camera.updateView(zmath.rotationY(math.pi / 2.0)),
@@ -7152,7 +7240,7 @@ test "inventory waits for acknowledgement and rejection restores extraction and 
         if (placing) game.block_interaction.inventory = .sand;
         game.block_interaction.press(.key);
         game.updateBlockTool();
-        fixture.engine.frame_delta = if (placing) 1 else 3;
+        fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
         game.updateBlockTool();
         try std.testing.expect(game.block_interaction.pending != null);
         const before = if (placing) @as(?voxel_chunk_module.BlockType, .sand) else null;
@@ -7203,7 +7291,7 @@ test "real service reconciles NPC-winning extraction and placement conflicts" {
         if (placing) {
             game.block_interaction.press(.key);
             game.updateBlockTool();
-            fixture.engine.frame_delta = 3;
+            fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
             game.updateBlockTool();
             game.flushBlockOperations();
             while (game.block_interaction.pending != null) try fixture.waitAndApplyPackages();
@@ -7214,7 +7302,7 @@ test "real service reconciles NPC-winning extraction and placement conflicts" {
         _ = try StreamingTest.serviceOperation(npc, .{ .block = target, .action = if (placing) .{ .put = .snow } else .remove });
         game.block_interaction.press(.mouse);
         game.updateBlockTool();
-        fixture.engine.frame_delta = if (placing) 1 else 3;
+        fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
         game.updateBlockTool();
         try std.testing.expectEqual(if (placing) null else @as(?voxel_chunk_module.BlockType, .sand), game.heldMaterial());
         game.flushBlockOperations();
@@ -7259,7 +7347,7 @@ test "player work survives unrelated cell edits and cancels a same-material repl
         const target = StreamingTest.toolTarget();
         game.block_interaction.press(.key);
         game.updateBlockTool();
-        fixture.engine.frame_delta = 1;
+        fixture.engine.frame_delta = 0.5;
         game.updateBlockTool();
         const coords, const local = world_module.splitBlockCoords(target);
         var snapshot = try game.world.?.getChunk(coords).?.tryClone(std.testing.allocator);
@@ -7271,7 +7359,7 @@ test "player work survives unrelated cell edits and cancels a same-material repl
         }
         snapshot.chunk_revision += 1;
         try game.world.?.insertChunk(coords, snapshot);
-        fixture.engine.frame_delta = 2;
+        fixture.engine.frame_delta = 0.5;
         game.updateBlockTool();
         try std.testing.expectEqual(null, game.block_interaction.holding);
         try std.testing.expectEqual(if (replace_target) null else @as(?voxel_chunk_module.BlockType, .sand), game.heldMaterial());
@@ -7916,7 +8004,7 @@ test "extraction draft cancels ordinary holds and consumes E and Mouse1 until re
     try std.testing.expectEqual(.mouse, game.block_interaction.requested.?);
 }
 
-test "extraction draft stays unavailable to the spectator and checklist draws within the display" {
+test "extraction draft stays unavailable to the spectator and confirmation draws within the display" {
     zgui.init(std.testing.allocator);
     defer zgui.deinit();
     zgui.io.setIniFilename(null);
@@ -7938,15 +8026,12 @@ test "extraction draft stays unavailable to the spectator and checklist draws wi
     game.extraction_draft.bounds = .{ .min = StreamingTest.toolTarget(), .size = .{ 5, 5, 8 } };
     try std.testing.expect(handleUIKeyPress(game, .{ .key = .enter, .mods = .{} }));
     try std.testing.expect(game.extraction_draft.canSubmit());
-    game.extraction_draft.filter = @bitCast(@as(u8, 0));
-    game.submitExtractionZone();
-    try std.testing.expect(!game.extraction_draft.canSubmit());
     try std.testing.expectEqual(null, game.extraction_pending);
     for (0..2) |frame| {
         zgui.newFrame();
         game.drawExtractionUI();
         if (frame > 0) {
-            _ = zgui.begin("Extraction resources", .{});
+            _ = zgui.begin("Confirm quarry", .{});
             const position = zgui.getWindowPos();
             const size = zgui.getWindowSize();
             const screen = zgui.io.getDisplaySize();
@@ -7981,15 +8066,13 @@ test "extraction draft submits only a confirmed selection and handles authority 
         game.extraction_draft.stage = .ready;
         game.extraction_draft.bounds = bounds;
         try std.testing.expect(handleUIKeyPress(game, enter));
-        try std.testing.expectEqual(.resources, game.extraction_draft.stage);
+        try std.testing.expectEqual(.confirmation, game.extraction_draft.stage);
         game.extraction_draft.budgets.max_cells = 199;
         game.submitExtractionZone();
         try std.testing.expectEqual(null, game.extraction_pending);
         try std.testing.expectEqual(.cell_budget, game.extraction_draft.issue.?);
         game.extraction_draft.budgets.max_cells = 200;
         if (!confirm) {
-            game.extraction_draft.filter = @bitCast(@as(u8, 0));
-            game.submitExtractionZone();
             try std.testing.expectEqual(null, game.extraction_pending);
             try std.testing.expect(handleUIKeyPress(game, escape));
             try std.testing.expect(handleUIKeyPress(game, escape));

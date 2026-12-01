@@ -46,7 +46,7 @@ saved blueprint libraries, and unfinished construction sites together. Generator
 identity/version guards likewise reject unsupported algorithms. All accepted saves use the
 current game logic.
 
-Version 9 adds extraction zone bounds, resource filters, occupied cells, road slopes, and
+Version 9 adds extraction zone bounds, occupied cells, road slopes, and
 soil deadlines to the shared save transaction. When a zone changes, the WAL records the
 complete zone image alongside the changed terrain chunks and current player inventory.
 Zone bounds keep empty cells protected after reload. Saving only changed zone chunks is a
@@ -92,7 +92,7 @@ soil carries a non-executable `initialize_grass` marker whose token identifies t
 a later ordinary replacement cancels it. Deferred initialization only converts matching markers,
 so an older obligation cannot replace a newer exposure deadline, including after restart.
 
-Autosave attempts run every 60 seconds and compaction is requested every 10 minutes. Only a durable WAL commit establishes saved progress; the interval is not a maximum loss window. Base compaction allows exact-version dirty chunks to unload and retires covered journals after durable installation.
+Autosave attempts run every 60 seconds of monotonic real time, including while paused, and compaction is requested every 10 minutes. The current overdue-save threshold is 180 seconds since the last durable acknowledgement while unsaved work exists. It raises save priority under the existing capture policy; it does not establish a hard crash-loss window. Only a durable WAL commit establishes saved progress, and that save represents its capture cut rather than the later acknowledgement time. The first simulation prototype [retains this policy](simulation-notes.md#save-cadence-and-crash-recovery). Base compaction allows exact-version dirty chunks to unload and retires covered journals after durable installation.
 
 Saved blueprints belong to the selected world's player identity. Immutable definitions are
 shared by active construction instances and retained while referenced. Definitions, instance

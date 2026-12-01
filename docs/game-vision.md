@@ -226,19 +226,54 @@ of client rendering and terrain residency. The specification defines the corresp
 [ownership](../specs/features/warehouses.md#q16--simulation-owned-warehouse-state-versus-pallet-owned-metadata)
 and [streaming](../specs/features/warehouses.md#q24--warehouse-object-subscriptions-and-client-retention)
 contracts. [Packed blocks](packed-blocks.md) and [multiblock structures](multiblock-structures.md)
-provide reusable concepts for later storage and production features. These are planned
-features; the warehouse implementation is still pending.
+provide reusable concepts for later storage and production features.
 
-The initial material-flow idea is demand-driven:
+Production's planned input/output flow is:
 
 1. A workstation requests the inputs needed for one unit of work from a warehouse within its local radius.
 2. The warehouse aggregates requests from the workstations it serves.
 3. Couriers deliver inputs to the workstation.
 4. Once the workstation produces an item, it places an order to transport that output to a warehouse.
 
-This combines pull requests for inputs with an explicit delivery request for outputs. The overall choice between push, pull, or a hybrid economy is still open; this sequence captures the current idea rather than prescribing a complete scheduling system.
+The selected logistics direction is [hybrid, event-driven demand and supply matching](simulation-notes.md#event-driven-demand-and-supply-matching).
+Consumers retain material requests; sources retain available stock, finished output, or
+eligible extraction opportunities. Relevant changes on either side trigger bounded
+reconsideration with combined notifications, and unsuccessful matching retains unmet demand.
+Quarries primarily seek destinations, production/construction request inputs, and finished
+outputs request removal. Transfer directions and role preferences apply independently of
+the trigger. Concrete indexes, arbitration, and execution topology remain to be designed.
+
+Competing eligible quarries receive warehouse demand in successful task-acceptance order,
+with incoming reservation and demand reduction committed together. Bounded processing
+provides opportunities across quarries and regions; demand allocation has no equal-share
+quota or additional nearest-quarry requirement.
+
+Planned [warehouse roles and balancing](simulation-notes.md#warehouse-roles-and-balancing)
+distinguish requesting, normal, and providing storage by their permitted inter-warehouse
+transfers. All three accept extraction/production output and supply production/construction.
+Normal-warehouse balancing uses nearest neighbors in a local road-connected chain and must
+have hysteresis, accounting for goods already promised. The nearest-neighbor restriction
+applies only to balancing; other permitted deliveries may connect their endpoints directly
+within the applicable supply and transport rules. Concrete balancing thresholds remain open.
+An ordinary warehouse may supply requesting warehouses, production, and construction below
+its own target stock; that target creates replenishment demand rather than a protected reserve.
+
+[Quarry and construction supply reach](simulation-notes.md#supply-reach-and-actual-haul-distance)
+is limited to 100 metres after subtracting half the object's full bounding-box diagonal
+from the warehouse-to-object center distance. Use the original box throughout the object's
+work, so a warehouse is spatially eligible for every work cell or none. Actual transport
+uses the specific work cell and warehouse endpoint for its timing and cost. Road-connected
+normal-warehouse balancing is exempt from this 100-metre limit; a large optional cap and
+the complete neighbor-graph algorithm remain open. A nearer intermediary may exclude a
+direct balancing neighbor only if it is closer to that neighbor and its detour is at most
+1.25 times the direct distance. Within the permitted supply area, nearest-warehouse
+selection retains the actual work cell as its reference; shared candidate data can be
+reused without adopting one center-relative ordering for the entire object.
 
 ### Stopping, reactivating, and dismantling objects
+
+The first simulation version uses Stop without player cancellation of accepted operations
+or deliveries; accepted obligations finish normally.
 
 Stopping and dismantling are separate actions. A player can stop a simulation object without destroying it. It then accepts no new work, but already accepted operations and deliveries complete normally. A workstation finishes its current operation; a warehouse continues receiving deliveries already committed to it. These completions do not automatically enable new work on the stopped object.
 
@@ -246,7 +281,15 @@ After its outstanding obligations finish, the object remains intact and inactive
 
 This lets players take even a continuously busy object out of service while preserving accepted work. The [warehouse lifecycle](../specs/features/warehouses.md#q4--empty-is-not-obligation-free-wh-04) keeps manual extraction available while stopped and requires all accepted deliveries to finish and stored goods to be removed before unregister or material change. General production follow-up obligations remain separately specified. The [simulation notes](simulation-notes.md#stopping-is-separate-from-dismantling) preserve these boundaries without selecting an implementation.
 
+A later [warehouse Retire mode](simulation-notes.md#future-warehouse-retire-mode) will
+prioritize emptying stock, preferably into normal warehouses. A normal warehouse in that
+mode may evacuate goods over roads to other normal warehouses beyond the 100-metre limit.
+Accepted deliveries keep their obligations; the remaining admission, role, and mode-transition
+rules are future design work. Retire is not part of the first simulation version.
+
 ### Food as the cost of labor and delivery
+
+For initial simulation development, food is always available and never depleted for any work. Food dispensers and their coverage are not prerequisites until that feature is implemented. The finite-food economy below remains the intended later model. Initial quarry transport already has an agreed [duration and food-cost formula](simulation-notes.md#extraction-duration-travel-and-food).
 
 Food spoils over time. It also pays for work and transport: for example, producing one unit at a workstation consumes food, and a courier consumes food to move goods. Food deliveries have higher priority than ordinary goods.
 
@@ -327,6 +370,19 @@ The initial performance target is 100,000 simultaneous work and delivery tasks, 
 
 ### Persistent work independent of observation
 
+The planned [first simulation prototype](simulation-notes.md#first-simulation-prototype) covers
+automated quarry extraction and delivery to storage with save/recovery partway through
+either phase. Food is temporarily unlimited and transport ignores terrain under the agreed
+timing rules. NPC models and work animations are deferred; the client must already receive task
+state sufficient for its later implementation.
+
+The planned [strict quarry admission](../specs/features/resource-extraction-zones.md#planned-quarry-support-rules)
+rejects selections that cannot be fully extracted safely, including allowed intermediate
+removals. Every admitted quarry uses simplified layer mining for its full depth. From
+designation, quarry cells provide no support to outside constructions, and later changes
+must preserve the extraction guarantee. Missing warehouse demand or capacity still causes
+ordinary operational waiting. This replaces the earlier partial-quarry/fallback proposal.
+
 Simulation time advances while the world is running and not paused. Closed worlds and stopped servers have no offline progress; loading resumes saved time and task progress without catching up to real time. A running dedicated server may continue with no connected players. The [world-time rules](simulation-notes.md#world-time-and-no-offline-progress) distinguish server downtime from a player's absence.
 
 At normal load, simulation seconds advance at the same rate as real seconds; task times use millisecond resolution without requiring a millisecond update loop. In-game day length is a separate balance choice. Independent events need no global ordering or deterministic replay, while causality, resource consistency, and gameplay priorities remain enforced. Single-player pause stops the world; multiplayer menus do not, but the owner or an administrator may pause it explicitly. System sleep or a whole-process debugger stop adds no simulation time and does not trigger catch-up when execution resumes. Scheduled events remain intact; ordinary event-processing delays are a separate policy.
@@ -353,7 +409,7 @@ A client may keep one visible worker at a continuously operating workstation acr
 
 ### NPC movement and visual separation
 
-In the first version, NPCs do not collide with or block each other and do not generate traffic congestion in the simulation. Two couriers can use a narrow passage in opposite directions without waiting for each other. Other NPCs do not change a delivery's route, duration, or food cost; terrain and roads still determine traversability and travel costs.
+In the first version, NPCs do not collide with or block each other and do not generate traffic congestion in the simulation. Two couriers can use a narrow passage in opposite directions without waiting for each other. Other NPCs do not change a delivery's route, duration, or food cost. First-version quarry deliveries ignore terrain under the transport policy below; terrain and road costs belong to later route-aware travel.
 
 Visualization will likely separate displayed movement to reduce overlap between NPCs. This is purely a presentation effect: it cannot change authoritative positions or progress, schedules, resource costs, or production and delivery outcomes. The simulation behaves the same whether this visual effect is present or absent, and regardless of who observes the NPCs. No visual separation algorithm is chosen here.
 
@@ -399,9 +455,15 @@ In the first version, an active delivery's route is not rechecked or replanned a
 
 Visualization may adapt the displayed motion to current terrain, for example to keep an NPC from walking through the air where a bridge used to be. These adjustments are purely visual: they must not change authoritative world state, travel progress, arrival time, food costs, or delivery outcomes. They must not make the simulation depend on whether, or by how many players, the courier is observed.
 
-Completing an accepted journey despite route changes is an intended gameplay rule; its acceptability does not depend on those changes being rare. Stopping a destination does not cancel its accepted deliveries, and ordinary player dismantling cannot remove it while they remain outstanding. Explicit order cancellation and exceptional failures still need cargo and task policies; they do not introduce route revalidation in the first version. These choices guide the upcoming simulation and do not describe implemented courier behavior.
+Completing an accepted journey despite route changes is an intended gameplay rule; its acceptability does not depend on those changes being rare. Stopping a destination does not cancel its accepted deliveries, and ordinary player dismantling cannot remove it while they remain outstanding. Player cancellation of accepted work is outside the first version. Exceptional failures still need cargo and task policies; they do not introduce route revalidation in the first version. These choices guide the upcoming simulation and do not describe implemented courier behavior.
 
 ### Routing across roads and terrain
+
+First-version [quarry deliveries](simulation-notes.md#automated-extraction-and-delivery-to-storage)
+select the nearest otherwise eligible warehouse by straight-line distance, accounting for wrapped X
+and use axis-aligned travel ignoring terrain, walls, and walking access. The route-aware ideas below are deferred for
+those deliveries. A later iteration will add route search; early courier movement will likely
+permit flight and access beyond current player movement, with concrete traversal rules still open.
 
 Roads increase movement speed and reduce food consumption, so couriers should usually prefer them. Route quality should be reasonable from the player's perspective; mathematically optimal routes are not required.
 
@@ -442,8 +504,8 @@ The [simulation open questions](simulation-open-questions.md) turn the simulatio
 | Area | Decision still needed |
 | --- | --- |
 | Economy and power | Food-only energy versus separate fuel/electricity; which progression stages earn their complexity. |
-| Logistics | Push/pull balance, supply radii, food payment source, allocation between competing jobs, priorities, replenishment controls, and non-warehouse production obligations when stopping or dismantling. All required resources are consumed at the start of an operation or delivery. |
-| Routing | Mixed terrain versus road-centered travel; route representation; visual adaptation to changed terrain; cargo/task outcomes for explicit order cancellation and exceptional failures. Active routes are not rechecked in the first version; destinations cannot be dismantled while deliveries remain outstanding. |
+| Logistics | Hybrid matching implementation, supply radii, food payment source, allocation between competing jobs, priority arbitration, balancing thresholds, replenishment controls, and non-warehouse production obligations when stopping or dismantling. All required resources are consumed at the start of an operation or delivery. |
+| Routing | Mixed terrain versus road-centered travel; route representation; visual adaptation to changed terrain; cargo/task outcomes for future cancellation and exceptional failures. Active routes are not rechecked in the first version; destinations cannot be dismantled while deliveries remain outstanding. |
 | Settlements | Building recognition, service coverage, settlement growth, and needs at each technology level, using local workforce rather than persistent individual NPCs. |
 | Construction | Long-term weight/span rules and large-scale concrete workflows. The blueprint specification fixes its first-iteration gameplay; technical resource limits need implementation measurements. |
 | Storage | Spoilage, preservation, permafrost, and food-crate stack behavior. |

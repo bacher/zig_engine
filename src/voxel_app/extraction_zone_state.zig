@@ -8,14 +8,12 @@ const chunk_size = engine.chunk_utils.CHUNK_SIZE;
 
 pub const Cell = geometry.Cell;
 pub const Bounds = geometry.Bounds;
-pub const Filter = geometry.Filter;
 pub const Id = u64;
 pub const BlockIndex = transformations.BlockIndex;
 
 pub const Record = struct {
     id: Id,
     bounds: Bounds,
-    filter: Filter,
 };
 
 pub const OwnedCell = struct {
@@ -311,8 +309,7 @@ pub const State = struct {
 
     /// All allocations and cell checks finish before the first claim or cell is
     /// published. The service can commit its prepared terrain holes afterwards.
-    pub fn register(self: *State, allocator: std.mem.Allocator, bounds: Bounds, filter: Filter, budgets: geometry.Budgets, source: []const SourceCell) !Record {
-        if (!filter.valid()) return error.InvalidFilter;
+    pub fn register(self: *State, allocator: std.mem.Allocator, bounds: Bounds, budgets: geometry.Budgets, source: []const SourceCell) !Record {
         if (!try self.canRegister(bounds, budgets)) return error.ConflictingClaim;
         if (source.len > try bounds.volume()) return error.InvalidCell;
         const SourceChunk = struct {
@@ -377,7 +374,7 @@ pub const State = struct {
             }
         }
 
-        const record: Record = .{ .id = id, .bounds = bounds, .filter = filter };
+        const record: Record = .{ .id = id, .bounds = bounds };
         self.records.appendAssumeCapacity(record);
         chunks = bounds.chunks(self.world_size);
         while (chunks.next()) |coords| {
@@ -433,20 +430,19 @@ fn claimWithCells(a: std.mem.Allocator) !void {
     const stone: Cell = .{ 127, 31, 8 };
     const plank: Cell = .{ 0, 31, 8 };
     const air: Cell = .{ 0, 32, 8 };
-    const original = try state.register(a, bounds, @bitCast(@as(u8, 1)), .{}, &.{
+    const original = try state.register(a, bounds, .{}, &.{
         .{ .cell = stone, .value = .{ .material = .stone } },
         .{ .cell = plank, .value = .{ .material = .planks, .constructed = true } },
     });
     try std.testing.expectEqual(original.id, state.recordAt(air).?.id);
     try std.testing.expectEqual(null, state.cellAt(air));
     try std.testing.expect(!state.cellAt(stone).?.constructed);
-    try std.testing.expect(!original.filter.matches(state.cellAt(stone).?.material));
     try std.testing.expectEqualSlices(BlockIndex, &.{cellIndex(plank)}, state.constructedInChunk(cellChunk(plank)));
     try std.testing.expect(state.removeCell(plank));
     try std.testing.expectEqual(original.id, state.recordAt(plank).?.id);
     try std.testing.expectEqual(null, state.cellAt(plank));
     try std.testing.expectEqual(0, state.constructedInChunk(cellChunk(plank)).len);
-    try std.testing.expectError(error.ConflictingClaim, state.register(a, bounds, .{}, .{}, &.{}));
+    try std.testing.expectError(error.ConflictingClaim, state.register(a, bounds, .{}, &.{}));
 }
 
 test "sparse extraction ownership preserves provenance and protected air across the seam" {

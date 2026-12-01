@@ -612,6 +612,8 @@ historical context, not a requirement to restore them for warehouses.
   not govern resource acceptance or completion, and access points add no congestion or
   exclusive dock reservations. Concrete routing and endpoint-selection algorithms remain
   part of the separate logistics design.
+  First-version quarry deliveries use Q15's scoped terrain-independent transport exception: surrounding
+  terrain, endpoint floors, and walking connectivity do not gate their admission.
 
 ### Player inventory authority
 
@@ -886,8 +888,9 @@ one coherent obligation; their physical storage/coordination is not decided here
 Stopping and reconfiguration must preserve promises. Q4 specifies management/lifecycle;
 Q2 applies capacity reductions immediately while preserving promised physical room in
 the unchanged 6N footprint, including disabled columns. Arrival-only checks with cargo waiting for
-space are not the chosen normal policy. Delayed data/service processing and exceptional
-failure/cancellation still need their own policies without losing cargo or reservations.
+space are not the chosen normal policy. Delayed processing retains cargo and reservations
+until handover; exceptional failures still need their own policies. Player cancellation of
+accepted work is excluded from the first simulation version under SIM-16.
 
 ### Q4 — Empty is not obligation-free (WH-04)
 
@@ -928,8 +931,15 @@ Keep lifecycle checks local to established task/obligation bookkeeping, without 
 all deliveries or polling each warehouse's world footprint. An initial manual-only version
 may have no delivery obligations, but must preserve the same Stop/Enable and empty-unregister
 contract. Physical state representation, scheduling wake-ups, and shared SIM-15/SIM-16
-production/cancellation details remain implementation or separate simulation work; no
+production obligations and exceptional-failure details remain implementation or separate simulation work; no
 cancel/refund feature or automatic stock disposal is introduced by this decision.
+
+The later [Retire mode](../../docs/simulation-notes.md#future-warehouse-retire-mode) is a
+planned evacuation feature, separate from the implemented Stop/Enable contract above.
+It prioritizes emptying into normal warehouses and permits normal-to-normal evacuation
+over roads beyond 100 metres. New incoming admission, role overrides, destination demand
+versus buffer use, priorities, and mode transitions remain under **WH-06**. Accepted
+obligations retain the established completion guarantees.
 
 ### Q5 — Exact center and ordering
 
@@ -1326,6 +1336,14 @@ dirt item under construction Q6. Ores, coal, limestone, clay, and deeprock do no
 extraction/item-use rules from this feature. Taking warehouse cargo preserves its stored identity without invoking
 terrain-mining conversions. The client chooser and all mutation paths share R44's contract.
 
+**Planned raw-resource extension, 2026-11-26:** the
+[extraction specification](resource-extraction-zones.md#material-yields-and-extraction-duration)
+adds metal ore, limestone, clay, and coal as same-type mining yields and matching warehouse
+cargo. Extend R44's material allowlist, the chooser, stock/delivery admission, carried-item
+transfers, and saved-value validation together when implementing that extension. One unit
+uses ordinary stock and reserved-capacity accounting. The current eleven-material warehouse
+implementation does not yet accept these four items. Deeprock remains ineligible.
+
 **CONFIRMED 2026-11-11 — pallets as carried items.** A player with empty hands can recover
 an unregistered pallet in three seconds, receiving one pallet in the existing one-slot
 inventory, and install it elsewhere in one second. These are ordinary terrain actions,
@@ -1513,6 +1531,16 @@ snapshot/version/commit mechanics remain implementation review under the existin
 architecture; the accepted result must satisfy the coherent publication contract.
 
 ### Q15 — Courier loading and unloading points (WH-02)
+
+**FIRST-VERSION QUARRY EXCEPTION, 2026-11-26:**
+[Quarry deliveries](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage)
+use axis-aligned travel ignoring terrain, including walls. For those deliveries, the
+route and walkable-floor requirements in R55 and the general policy below are deferred;
+no terrain-connectivity search is required for admission. Endpoint geometry and transfers
+by warehouse identity remain applicable, as do demand, capacity, payment, and lifecycle
+prerequisites. Terrain-aware routing will follow later; likely flying couriers require their
+own traversal rules rather than an assumption that player movement defines courier access.
+The flight model is not yet selected.
 
 **CONFIRMED 2026-11-12: courier access from any traversable side.** Use the cells directly
 beside the base in its reserved halo as potential loading/unloading endpoints. For inclusive
@@ -2477,11 +2505,14 @@ that runtime implementation or performance validation has been completed.
   set contains exactly the 2w+2h side-adjacent base-level halo cells, excludes diagonal-only
   corners, and has at most twenty candidates, including across a chunk or wrapped-X boundary.
 - AC131: GIVEN several potential endpoints with different route availability WHEN planning
-  a new delivery THEN any ordinarily traversable reachable side may be selected; neither
-  access to the layout origin nor access to the particular cargo slot is required.
+  a delivery under the general route-aware policy THEN any ordinarily traversable reachable
+  side may be selected; neither access to the layout origin nor access to the particular
+  cargo slot is required.
 - AC132: GIVEN an otherwise valid warehouse base without a usable courier route WHEN it
   registers THEN route absence does not reject creation or manual use under player rules,
-  but no new automatic delivery starts without the required route and other prerequisites.
+  but a delivery under the general route-aware policy requires a usable route. First-version
+  quarry deliveries may start through walls or without a walkable endpoint under Q15's
+  terrain-independent transport exception; all other admission prerequisites still apply.
 - AC133: GIVEN a fixed footprint WHEN C, I, A, material, or derived layout changes THEN
   potential endpoint geometry remains unchanged and stock transfer does not rebuild it.
 - AC134: GIVEN an accepted delivery WHEN its endpoint floor or another route segment
@@ -2695,7 +2726,8 @@ require unregister, ordinary rebuilding, and new registration.
 Executor-local warehouse interfaces implement capacity, accepted cargo handover and lifecycle;
 the future scheduler must establish its own routing/payment prerequisites before calling them. Q2/Q3/Q4 fix reduced-capacity demand/admission/layout,
 departure reservations, and stop/enable contracts. Full demand allocation and exceptional
-failure/cancellation remain separate work rather than being implied by excluding the scheduler.
+failure policies remain separate work rather than being implied by excluding the scheduler.
+Player cancellation of accepted work is excluded from the first simulation version under SIM-16.
 
 ## Plan
 
