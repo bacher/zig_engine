@@ -2833,10 +2833,11 @@ pub const WorldDataService = struct {
             var indices = roots.iterator(.{});
             while (indices.next()) |index| {
                 const cell = absoluteCell(@bitCast(coords), @intCast(index));
-                if (!region.contains(self.layout.size_in_blocks[0], cell) or state.zones.recordAt(cell) != null) continue;
-                // The existing indexed discovery already includes candidate
-                // provenance. Natural geology adds no roots or internal work.
-                const rejected = (if (bounds.contains(self.layout.size_in_blocks[0], cell)) view.checkInternal(cell) else view.check(cell)) catch |err| {
+                if (!region.contains(self.layout.size_in_blocks[0], cell)) continue;
+                // Chunk provenance includes candidate and surviving zone roots.
+                // Natural geology adds no roots or internal work.
+                const own_bounds: ?extraction_zone.Bounds = if (bounds.contains(self.layout.size_in_blocks[0], cell)) bounds else if (state.zones.recordAt(cell)) |record| record.bounds else null;
+                const rejected = (if (own_bounds) |owned| view.checkInternal(cell, owned) else view.check(cell)) catch |err| {
                     if (physical.failure) |read_error| return read_error;
                     return err;
                 };
@@ -2859,6 +2860,7 @@ pub const WorldDataService = struct {
         var roots = std.StaticBitSet(CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE).initEmpty();
         const state = &self.worker_state;
         if (state.modified_chunks.getPtr(id)) |chunk| for (chunk.metadata.constructed.items) |index| roots.set(index);
+        for (state.zones.constructedInChunk(@bitCast(self.layout.decodeChunkId(id)))) |index| roots.set(index);
         // Target groups include pending and already fulfilled simulation cells;
         // transferred groups have their provenance in world-data metadata.
         for (state.blueprints.chunkInstances(id)) |instance_id| {
@@ -10344,6 +10346,320 @@ test "extraction intermediate support shares cold retry read root and dependency
         }
         if (budget == 1) try std.testing.expectEqual(@as(usize, 3), fixture.service.extraction_support_stats.reads);
         if (budget == 2) try std.testing.expectEqual(@as(usize, 1), fixture.service.extraction_support_stats.roots);
+    }
+}
+
+test "quarry neighboring support public authority preserves an older pallet floor until the pallet is mined" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |cold| {
+        const f = try PersistenceFixture.init(.{});
+        defer f.deinit();
+        var client = try f.service.createClient();
+        client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+        const root: [3]u32 = .{ 31, 31, 48 };
+        const floor: [3]u32 = .{ 31, 31, 47 };
+        const id = f.layout.encodeChunkCoords(world_module.splitBlockCoords(root)[0]);
+        try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = root, .action = .{ .put = .pallet } }));
+        try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = root, .size = .{ 1, 1, 1 } } });
+        const acquired = try PersistenceFixture.operationResult(client, .{ .block = .{ 10, 10, 20 }, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } });
+        try std.testing.expectEqual(.success, acquired.status);
+        try std.testing.expectEqual(@as(?rules.BlockType, .crushed_stone), acquired.player_inventory.?.material);
+        try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+        const saved_zones = try a.dupe(u8, f.store.zones);
+        defer a.free(saved_zones);
+        const saved_players = try a.dupe(u8, f.store.players);
+        defer a.free(saved_players);
+        const saved_chunk = (try f.store.readChunk(a, id)).?;
+        defer a.free(saved_chunk);
+        const saved_count = f.store.index.count();
+        if (cold) {
+            try f.reopen();
+            client = try f.service.createClient();
+        }
+        const registration: extraction_zone_commands.Registration = .{ .bounds = .{ .min = floor, .size = .{ 1, 1, 1 } } };
+        const command = try client.tryRegisterExtractionZone(registration);
+        const refused = try PersistenceFixture.waitZoneResult(client, command.command, registration);
+        try std.testing.expectEqual(.would_remove_support, refused.status);
+        try std.testing.expectEqual(rules.Reason.incompatible_support, refused.failure.?.cause.?);
+        try std.testing.expectEqual(rules.Cell{ 31, 31, 48 }, refused.failure.?.subject);
+        try std.testing.expectEqual(null, refused.zone_id);
+        try std.testing.expectEqual(@as(usize, 1), f.service.extraction_support_stats.roots);
+        try std.testing.expectEqual(@as(usize, 2), f.service.extraction_support_stats.reads);
+        const replay = try client.tryRegisterExtractionZoneCommand(command.command, registration);
+        try std.testing.expectEqual(.replayed, replay.disposition);
+        try std.testing.expectEqualDeep(refused, replay.outcome.?.extraction_zone);
+        try std.testing.expect(client.acknowledgeExternalCommand(command.command));
+        try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+        try std.testing.expectEqual(saved_count, f.store.index.count());
+        try std.testing.expectEqualSlices(u8, saved_zones, f.store.zones);
+        try std.testing.expectEqualSlices(u8, saved_players, f.store.players);
+        const unchanged_chunk = (try f.store.readChunk(a, id)).?;
+        defer a.free(unchanged_chunk);
+        try std.testing.expectEqualSlices(u8, saved_chunk, unchanged_chunk);
+        try std.testing.expect(f.service.worker_state.zones.cellAt(root).?.constructed);
+        try std.testing.expectEqual(null, f.service.worker_state.zones.recordAt(floor));
+
+        const mined = try PersistenceFixture.operationResult(client, .{ .block = root, .action = .remove });
+        try std.testing.expectEqual(.success, mined.status);
+        try std.testing.expectEqual(@as(?rules.BlockType, .pallet), mined.mined_type);
+        try PersistenceFixture.registerZone(client, registration);
+        try std.testing.expectEqual(@as(usize, 2), f.service.worker_state.zones.records.items.len);
+        try std.testing.expectEqual(null, f.service.worker_state.zones.cellAt(root));
+        try std.testing.expect(f.service.worker_state.zones.recordAt(root) != null);
+        try std.testing.expectEqual(@as(usize, 0), f.service.extraction_support_stats.roots);
+        try std.testing.expectEqual(@as(usize, 0), f.service.extraction_support_stats.reads);
+    }
+}
+
+test "quarry neighboring support public authority preserves actual material rules" {
+    const a = std.testing.allocator;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    for ([_]rules.BlockType{ .dirt, .sand, .tree_trunk, .planks, .crushed_stone, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet, .metal_ore, .limestone, .clay, .coal }) |material| {
+        const service = try WorldDataService.create(std.testing.io, a, &layout, .flat);
+        defer service.destroy();
+        const client = try service.createClient();
+        const root: [3]u32 = .{ 10, 10, 48 };
+        try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = root, .action = .{ .put = material } }));
+        try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = root, .size = .{ 1, 1, 1 } } });
+        const registration: extraction_zone_commands.Registration = .{ .bounds = .{ .min = .{ 10, 10, 47 }, .size = .{ 1, 1, 1 } } };
+        const command = try client.tryRegisterExtractionZone(registration);
+        const result = try PersistenceFixture.waitZoneResult(client, command.command, registration);
+        const independent = switch (material) {
+            .metal_ore, .limestone, .clay, .coal => true,
+            else => false,
+        };
+        try std.testing.expectEqual(if (independent) extraction_zone_commands.Status.success else .would_remove_support, result.status);
+        try std.testing.expectEqual(@as(usize, if (independent) 2 else 1), service.worker_state.zones.records.items.len);
+        if (!independent) try std.testing.expectEqual(rules.Cell{ 10, 10, 48 }, result.failure.?.subject);
+    }
+}
+
+test "quarry neighboring support public authority masks older peers and accepts a wrapped independent alternative" {
+    const a = std.testing.allocator;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    for ([_]rules.BlockType{ .planks, .rebar, .reinforced_concrete }) |material| {
+        const service = try WorldDataService.create(std.testing.io, a, &layout, .flat);
+        defer service.destroy();
+        const client = try service.createClient();
+        const root: [3]u32 = .{ 0, 31, 49 };
+        for ([_]u32{ 0, 1, 127 }) |x| try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ x, 31, 48 }, .action = .{ .put = .limestone } }));
+        for ([_]u32{ 0, 1 }) |x| try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ x, 31, 49 }, .action = .{ .put = material } }));
+        try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ 0, 31, 50 }, .action = .{ .put = .metal_ore } }));
+        try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = root, .size = .{ 2, 1, 2 } } });
+        const registration: extraction_zone_commands.Registration = .{ .bounds = .{ .min = .{ 0, 31, 48 }, .size = .{ 1, 1, 1 } } };
+        const command = try client.tryRegisterExtractionZone(registration);
+        const refused = try PersistenceFixture.waitZoneResult(client, command.command, registration);
+        // The still-present peer at X=1 may be mined before this root, even
+        // after the upper physical layer has gone. It cannot certify the root.
+        try std.testing.expectEqual(.would_remove_support, refused.status);
+        try std.testing.expectEqual(rules.Cell{ 0, 31, 49 }, refused.failure.?.subject);
+        try std.testing.expect(client.acknowledgeExternalCommand(command.command));
+        try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ 127, 31, 49 }, .action = .{ .put = material } }));
+        try PersistenceFixture.registerZone(client, registration);
+        try std.testing.expectEqual(material, service.worker_state.zones.cellAt(root).?.material);
+        try std.testing.expectEqual(@as(usize, 2), service.worker_state.zones.records.items.len);
+    }
+}
+
+test "quarry neighboring support public authority permits a completed outside blueprint route" {
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    const client = try f.service.createClient();
+    client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    for (9..12) |y| for (8..11) |x| try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ @intCast(x), @intCast(y), 48 }, .action = .{ .put = .limestone } }));
+    const root: [3]u32 = .{ 10, 10, 49 };
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = root, .action = .{ .put = .planks } }));
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = root, .size = .{ 1, 1, 1 } } });
+    const compiled = try blueprint.compile(a, .{ .size = .{ 1, 1, 1 }, .cells = &.{.planks} }, .{ .horizontal_limit = blueprint.horizontalLimit(&f.layout) });
+    try std.testing.expect(compiled == .valid);
+    var candidate = compiled.valid;
+    const save_id = client.trySaveBlueprint(1, "Independent quarry support", &candidate) catch |err| {
+        candidate.deinit(a);
+        return err;
+    };
+    const saved = try waitQuarryTestBlueprint(client, save_id);
+    try std.testing.expectEqual(.success, saved.status);
+    const applied = try waitQuarryTestBlueprint(client, try client.tryApplyBlueprint(1, saved.definition_id.?, .{ 9, 10, 49 }, 0));
+    try std.testing.expectEqual(.success, applied.status);
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = .{ 10, 10, 48 }, .size = .{ 1, 1, 1 } } });
+    try std.testing.expectEqual(@as(u32, 1), f.service.worker_state.blueprints.instances.get(applied.instance_id.?).?.remaining);
+    try std.testing.expectEqual(rules.BlockType.planks, f.service.worker_state.zones.cellAt(root).?.material);
+}
+
+test "quarry neighboring support public authority combines independent claims and keeps a real crushed bridge" {
+    const a = std.testing.allocator;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const service = try WorldDataService.create(std.testing.io, a, &layout, .flat);
+    defer service.destroy();
+    const client = try service.createClient();
+    for ([_][3]u32{ .{ 40, 10, 48 }, .{ 39, 10, 48 }, .{ 39, 10, 49 }, .{ 41, 10, 48 }, .{ 41, 10, 49 } }) |cell| try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = .limestone } }));
+    const root: [3]u32 = .{ 40, 10, 49 };
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = root, .action = .{ .put = .crushed_stone } }));
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = .{ 41, 10, 48 }, .size = .{ 1, 1, 2 } } });
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = root, .size = .{ 1, 1, 1 } } });
+    const registration: extraction_zone_commands.Registration = .{ .bounds = .{ .min = .{ 40, 10, 48 }, .size = .{ 1, 1, 1 } } };
+    const command = try client.tryRegisterExtractionZone(registration);
+    const refused = try PersistenceFixture.waitZoneResult(client, command.command, registration);
+    try std.testing.expectEqual(.would_remove_support, refused.status);
+    try std.testing.expectEqual(rules.Cell{ 40, 10, 49 }, refused.failure.?.subject);
+    try std.testing.expect(client.acknowledgeExternalCommand(command.command));
+    // The right bridge side belongs to a separately progressing quarry. A real
+    // Y bridge remains available after either other claim is independently empty.
+    for ([_][3]u32{ .{ 40, 9, 48 }, .{ 40, 9, 49 }, .{ 40, 11, 48 }, .{ 40, 11, 49 } }) |cell| try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = .limestone } }));
+    try PersistenceFixture.registerZone(client, registration);
+    try std.testing.expectEqual(rules.BlockType.crushed_stone, service.worker_state.zones.cellAt(root).?.material);
+    try std.testing.expectEqual(@as(usize, 3), service.worker_state.zones.records.items.len);
+}
+
+test "quarry neighboring support shares read root and dependency ceilings across an older root's cold retry" {
+    const a = std.testing.allocator;
+    for (0..4) |budget| {
+        const f = try PersistenceFixture.init(.{});
+        defer f.deinit();
+        var client = try f.service.createClient();
+        for ([_][3]u32{ .{ 10, 10, 63 }, .{ 10, 10, 64 }, .{ 10, 10, 65 }, .{ 11, 10, 64 } }, [_]rules.BlockType{ .limestone, .tree_trunk, .tree_trunk, .limestone }) |cell, material| try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = material } }));
+        try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = .{ 10, 10, 64 }, .size = .{ 1, 1, 2 } } });
+        try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+        f.service.destroy();
+        const registration: extraction_zone_commands.Registration = .{ .bounds = .{ .min = .{ 11, 10, 64 }, .size = .{ 1, 1, 1 } } };
+        var limits: persistence.Limits = .{};
+        switch (budget) {
+            0 => {},
+            1 => limits.extraction_zone_support.max_reads = 7,
+            2 => limits.extraction_zone_budgets.max_cells = 3,
+            3 => {
+                const region = try quarry_support.rootRegion(&f.layout, registration.bounds, 1024);
+                const counts = region.chunks(f.layout.size_in_blocks).counts;
+                limits.extraction_zone_support.max_dependency_chunks = @as(usize, counts[0]) * counts[1] * counts[2];
+            },
+            else => unreachable,
+        }
+        f.service = try WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, limits);
+        client = try f.service.createClient();
+        const command = try client.tryRegisterExtractionZone(registration);
+        const result = try PersistenceFixture.waitZoneResult(client, command.command, registration);
+        try std.testing.expectEqual(if (budget == 0) extraction_zone_commands.Status.success else .support_unproven, result.status);
+        try std.testing.expectEqual(@as(usize, if (budget == 0) 2 else 1), f.service.worker_state.zones.records.items.len);
+        try std.testing.expect(f.service.extraction_support_stats.reads <= limits.extraction_zone_support.max_reads);
+        try std.testing.expect(f.service.extraction_support_stats.roots <= limits.extraction_zone_budgets.max_cells);
+        try std.testing.expect(f.service.extraction_support_stats.dependency_chunks <= limits.extraction_zone_support.max_dependency_chunks);
+        try std.testing.expectEqual(@as(u32, 0), f.service.extraction_dependencies.count());
+        if (budget == 0) {
+            try std.testing.expectEqual(@as(usize, 4), f.service.extraction_support_stats.roots);
+            try std.testing.expectEqual(@as(usize, 8), f.service.extraction_support_stats.reads);
+        }
+        if (budget == 1) try std.testing.expectEqual(@as(usize, 7), f.service.extraction_support_stats.reads);
+        if (budget == 2) try std.testing.expectEqual(@as(usize, 3), f.service.extraction_support_stats.roots);
+    }
+}
+
+test "quarry neighboring support charges empty retained cells before a cold read and across retries" {
+    const a = std.testing.allocator;
+    const saved = try PersistenceFixture.init(.{});
+    defer saved.deinit();
+    const client = try saved.service.createClient();
+    const root: [3]u32 = .{ 10, 10, 64 };
+    const empty: [3]u32 = .{ 10, 10, 63 };
+    for ([_][3]u32{ .{ 11, 10, 63 }, .{ 11, 10, 64 }, root, .{ 12, 10, 64 } }, [_]rules.BlockType{ .limestone, .planks, .planks, .limestone }) |cell, material| try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = material } }));
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = empty, .size = .{ 1, 1, 2 } } });
+    try std.testing.expectEqual(.complete, (try saved.waitSave(saved.service.requestSave(true))).phase);
+    const registration: extraction_zone_commands.Registration = .{ .bounds = .{ .min = .{ 12, 10, 64 }, .size = .{ 1, 1, 1 } } };
+    const lower = saved.layout.encodeChunkCoords(world_module.splitBlockCoords(empty)[0]);
+    const upper = saved.layout.encodeChunkCoords(world_module.splitBlockCoords(root)[0]);
+    const region = try quarry_support.rootRegion(&saved.layout, registration.bounds, 1024);
+    const counts = region.chunks(saved.layout.size_in_blocks).counts;
+    const discovery_count = @as(usize, counts[0]) * counts[1] * counts[2];
+    try std.testing.expect(!region.contains(saved.layout.size_in_blocks[0], empty));
+    for ([_]bool{ false, true }) |spare_chunk| {
+        var service: WorldDataService = .{
+            .layout = &saved.layout,
+            .io = std.testing.io,
+            .allocator = a,
+            .worker = undefined,
+            .worker_state = .{ .layout = &saved.layout, .generator = try WorldGenerator.prepare(.flat, a, &saved.layout) },
+            .catalog = try saved.store.snapshotCatalog(),
+        };
+        service.worker_state.persistence_service = &service;
+        defer service.worker_state.deinit(a);
+        defer service.catalog.?.deinit();
+        defer service.blueprint_road_queue.deinit(a);
+        defer service.dirty_surfaces.deinit(a);
+        defer service.base_revisions.deinit(a);
+        defer service.wal_revisions.deinit(a);
+        defer service.read_pending.deinit(a);
+        defer service.deferred_reads.deinit(a);
+        defer service.read_failed.deinit(a);
+        defer service.loaded_ring.deinit(a);
+        defer service.extraction_dependencies.deinit(a);
+        defer {
+            for (service.read_requests.items.items) |*read| read.deinit();
+            service.read_requests.deinit(a);
+        }
+        service.worker_state.zones = try zone_wire.decodeState(a, saved.store.zones, saved.layout.size_in_blocks, saved.store.limits.zones);
+        try std.testing.expect(service.worker_state.zones.recordAt(empty) != null);
+        try std.testing.expectEqual(null, service.worker_state.zones.cellAt(empty));
+        // Resolve only the persisted discovery/source chunk. The lower claimed
+        // air remains cold, and this authority's read queue is advanced by hand.
+        var source = (try service.catalog.?.prepareRead(upper)).?;
+        defer source.deinit();
+        try service.installLoaded(upper, source.revision, try service.readPersisted(&source));
+        service.limits.extraction_zone_support.max_dependency_chunks = discovery_count + @intFromBool(spare_chunk);
+        if (!spare_chunk) {
+            try std.testing.expectError(error.QuarrySupportUnproven, service.tryRegisterExtractionZone(registration));
+            try std.testing.expectEqual(@as(u32, 0), service.read_pending.count());
+            try std.testing.expectEqual(@as(usize, 0), service.read_requests.items.items.len);
+            try std.testing.expectEqual(discovery_count, service.extraction_support_stats.dependency_chunks);
+            try std.testing.expectEqual(@as(usize, 1), service.worker_state.zones.records.items.len);
+        } else {
+            for (0..2) |_| {
+                service.read_discovered = false;
+                try std.testing.expectError(error.DependencyPending, service.tryRegisterExtractionZone(registration));
+                try std.testing.expect(service.extraction_dependencies.contains(lower));
+                try std.testing.expectEqual(discovery_count + 1, service.extraction_dependencies.count());
+                try std.testing.expectEqual(@as(u32, 1), service.read_pending.count());
+                try std.testing.expectEqual(@as(usize, 1), service.read_requests.items.items.len);
+            }
+            var reads: std.ArrayList(storage.BaseRead) = .empty;
+            defer {
+                for (reads.items) |*read| read.deinit();
+                reads.deinit(a);
+            }
+            service.read_requests.takeAll(service.io, &reads);
+            const read = &reads.items[0];
+            try std.testing.expectEqual(lower, read.id);
+            service.processRequest(.{ .chunk_loaded = .{ .id = read.id, .revision = read.revision, .result = try service.readPersisted(read) } });
+            service.read_discovered = false;
+            _ = try service.tryRegisterExtractionZone(registration);
+            try std.testing.expectEqual(discovery_count + 1, service.extraction_support_stats.dependency_chunks);
+            try std.testing.expectEqual(@as(usize, 5), service.extraction_support_stats.roots);
+            try std.testing.expectEqual(@as(usize, 2), service.worker_state.zones.records.items.len);
+        }
+        try std.testing.expectEqual(@as(u32, 0), service.extraction_dependencies.count());
+    }
+}
+
+test "quarry neighboring support public authority only checks constructed indexes inside the reverse envelope" {
+    const a = std.testing.allocator;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 16, 16, 4 } });
+    const service = try WorldDataService.create(std.testing.io, a, &layout, .flat);
+    defer service.destroy();
+    const client = try service.createClient();
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ 99, 100, 48 }, .action = .{ .put = .pallet } }));
+    for (200..229) |x| try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ @intCast(x), 100, 48 }, .action = .{ .put = .pallet } }));
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = .{ 99, 100, 48 }, .size = .{ 130, 1, 1 } } });
+    for ([_]u32{ 100, 128 }) |x| {
+        // X=128 excludes the local pallet by one cell while still discovering
+        // its chunk. The 29 remote pallets share its large owning quarry.
+        const nearby = x == 100;
+        const registration: extraction_zone_commands.Registration = .{ .bounds = .{ .min = .{ x, 100, 47 }, .size = .{ 1, 1, 1 } } };
+        try PersistenceFixture.registerZone(client, registration);
+        const region = try quarry_support.rootRegion(&layout, registration.bounds, 1024);
+        const counts = region.chunks(layout.size_in_blocks).counts;
+        try std.testing.expectEqual(@as(usize, @intFromBool(nearby)), service.extraction_support_stats.roots);
+        try std.testing.expectEqual(@as(usize, if (nearby) 2 else 0), service.extraction_support_stats.reads);
+        try std.testing.expectEqual(@as(usize, counts[0]) * counts[1] * counts[2], service.extraction_support_stats.dependency_chunks);
+        std.debug.print("quarry neighboring admission existing_roots=30 nearby={any} roots={d} support_reads={d} dependency_chunks={d}\n", .{ nearby, service.extraction_support_stats.roots, service.extraction_support_stats.reads, service.extraction_support_stats.dependency_chunks });
     }
 }
 
