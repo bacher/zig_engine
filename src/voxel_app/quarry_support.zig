@@ -1,5 +1,5 @@
-//! Admission-only support. Physical ownership and terrain are never changed by
-//! this view; other designated quarries are always hypothetical air.
+//! Quarry support proofs. Physical ownership and terrain are never changed by
+//! these views; other designated quarries are always hypothetical air.
 const std = @import("std");
 const engine = @import("engine");
 const rules = @import("block_rules.zig");
@@ -17,6 +17,42 @@ pub const Limits = struct {
 };
 /// Roots counts validator passes, including a baseline or a repeated cold prefix.
 pub const Stats = struct { roots: usize = 0, reads: usize = 0, dependency_chunks: usize = 0 };
+
+/// The least-support world for a surviving constructed root. Admission and later
+/// destructive edits use this same mask. The outside reader supplies completed
+/// construction and hypothetical quarry air; retained own-quarry cells stay real.
+pub const InternalView = struct {
+    pub const Root = struct {
+        cell: geometry.Cell,
+        bounds: geometry.Bounds,
+
+        pub fn classify(self: Root, world_width: u32, cell: geometry.Cell) enum { masked, retained, outside } {
+            if (!self.bounds.contains(world_width, cell)) return .outside;
+            return if (cell[2] >= self.cell[2] and !std.mem.eql(u32, &cell, &self.cell)) .masked else .retained;
+        }
+    };
+
+    physical: rules.Reader,
+    outside: rules.Reader,
+    root: Root,
+
+    pub fn reader(self: *InternalView) rules.Reader {
+        return .{ .layout = self.physical.layout, .periodic_x = self.physical.periodic_x, .context = self, .block_at = read, .playable_y_inset = self.physical.playable_y_inset };
+    }
+
+    fn read(raw: *anyopaque, cell: geometry.Cell) ?rules.BlockType {
+        const self: *InternalView = @ptrCast(@alignCast(raw));
+        return self.blockAt(cell);
+    }
+
+    fn blockAt(self: InternalView, cell: geometry.Cell) ?rules.BlockType {
+        return switch (self.root.classify(self.physical.layout.size_in_blocks[0], cell)) {
+            .masked => .none,
+            .retained => self.physical.block_at(self.physical.context, cell),
+            .outside => self.outside.getSupport(cell),
+        };
+    }
+};
 
 /// A root's reads never go above it or farther than the ordinary support radius.
 /// Enumerate the reverse envelope, then clip finite edges and deduplicate X.
@@ -50,7 +86,7 @@ pub const View = struct {
     const Candidate = union(enum) {
         empty,
         present,
-        surviving_root: struct { cell: geometry.Cell, bounds: geometry.Bounds },
+        surviving_root: InternalView.Root,
     };
 
     allocator: std.mem.Allocator,
@@ -80,12 +116,16 @@ pub const View = struct {
         }
         self.reads += 1;
         if (self.candidate_state == .surviving_root) {
-            const root = self.candidate_state.surviving_root;
-            if (root.bounds.contains(self.physical.layout.size_in_blocks[0], cell)) {
-                if (cell[2] >= root.cell[2] and !std.mem.eql(u32, &cell, &root.cell)) return .none;
-                return self.physicalAt(cell);
-            }
+            return switch (self.candidate_state.surviving_root.classify(self.physical.layout.size_in_blocks[0], cell)) {
+                .masked => .none,
+                .retained => self.physicalAt(cell),
+                .outside => self.outsideAt(cell),
+            };
         }
+        return self.outsideAt(cell);
+    }
+
+    fn outsideAt(self: *View, cell: geometry.Cell) ?rules.BlockType {
         if (self.candidate.contains(self.physical.layout.size_in_blocks[0], cell)) {
             const actual = self.physicalAt(cell) orelse return null;
             self.changed_read = self.changed_read or actual != .none;
@@ -238,6 +278,22 @@ const OrderFixture = struct {
         return .{ .layout = &self.layout, .context = self, .block_at = read };
     }
 
+    fn claimedReader(self: *OrderFixture) rules.Reader {
+        var result = self.reader();
+        result.support_air = .{ .context = self, .contains = claimed, .quarry_at = quarryAt };
+        return result;
+    }
+
+    fn claimed(raw: *const anyopaque, cell: geometry.Cell) ?bool {
+        return (quarryAt(raw, cell) catch return null) != null;
+    }
+
+    fn quarryAt(raw: *const anyopaque, cell: geometry.Cell) error{MissingData}!?geometry.Bounds {
+        const self: *const OrderFixture = @ptrCast(@alignCast(raw));
+        if (self.candidate.contains(self.layout.size_in_blocks[0], cell)) return self.candidate;
+        return if (self.zones.recordAt(cell)) |record| record.bounds else null;
+    }
+
     fn enumerate(self: *OrderFixture, removed: u64, result: *Orders) !void {
         self.removed = removed;
         defer self.removed = removed;
@@ -262,22 +318,83 @@ const OrderFixture = struct {
     }
 
     fn expectAgreement(self: *OrderFixture, expected: bool) !Orders {
+        return self.expectRemainingAgreement(0, expected);
+    }
+
+    fn expectRemainingAgreement(self: *OrderFixture, removed: u64, expected: bool) !Orders {
+        self.removed = removed;
         var dependencies: Dependencies = .empty;
         defer dependencies.deinit(std.testing.allocator);
         var view: View = .{ .allocator = std.testing.allocator, .physical = self.reader(), .blueprints = &self.blueprints, .zones = &self.zones, .candidate = self.candidate, .dependencies = &dependencies, .limits = .{} };
         var admitted = true;
-        for (self.sources.items) |source| {
+        for (self.sources.items, 0..) |source, index| {
+            if (removed & bit(index) != 0) continue;
             const own_bounds = if (source.owner == 0) self.candidate else self.zones.get(source.owner).?.bounds;
             if (source.constructed and try view.checkInternal(source.cell, own_bounds) != null) admitted = false;
         }
         var orders: Orders = .{};
-        try self.enumerate(0, &orders);
+        try self.enumerate(removed, &orders);
         try std.testing.expectEqual(expected, admitted);
         try std.testing.expectEqual(admitted, orders.safe);
         try std.testing.expect(orders.complete > 0);
         return orders;
     }
 };
+
+fn manualHoleFixture(case: usize, internal: bool) !OrderFixture {
+    var fixture: OrderFixture = .{ .candidate = .{ .min = .{ 40, 40, if (internal) 69 else 70 }, .size = .{ 3, 1, if (internal) 3 else 2 } } };
+    errdefer fixture.deinit();
+    for (40..43) |x| try fixture.put(.{ @intCast(x), 40, 69 }, .limestone, false);
+    try fixture.put(.{ 40, 40, 70 }, .planks, true);
+    try fixture.put(.{ 41, 40, 70 }, .planks, true);
+    try fixture.put(.{ 40, 40, 71 }, .metal_ore, false);
+    if (case >= 2) {
+        if (case == 3) try fixture.otherQuarry(.{ .min = .{ 39, 40, 69 }, .size = .{ 1, 1, 2 } });
+        try fixture.put(.{ 39, 40, 69 }, .limestone, false);
+        try fixture.put(.{ 39, 40, 70 }, .planks, case == 3);
+    }
+    return fixture;
+}
+
+/// Inject the real edit entry point from world tests without importing world
+/// back into its shared support module. Every fixture remains fully known.
+pub const Testing = if (@import("builtin").is_test) struct {
+    pub fn expectRemovalAgreement(comptime validate: anytype) !void {
+        for ([_]bool{ false, true }) |internal| for (0..4) |case| {
+            var fixture = try manualHoleFixture(case, internal);
+            defer fixture.deinit();
+            var roots: std.ArrayList(rules.Cell) = .empty;
+            defer roots.deinit(std.testing.allocator);
+            for (fixture.sources.items) |source| if (source.constructed) {
+                try roots.append(std.testing.allocator, .{ source.cell[0], source.cell[1], source.cell[2] });
+            };
+            const edited: geometry.Cell = .{ if (case == 0) 42 else 40, 40, 69 };
+            // Immediate physical support passes even in the unsafe cases: the
+            // same-layer peer can support the root until that peer is mined.
+            try std.testing.expect(try validate(fixture.reader(), roots.items, edited));
+            const accepted = try validate(fixture.claimedReader(), roots.items, edited);
+            const removed = if (internal) OrderFixture.bit(if (case == 0) 2 else 0) else removed: {
+                try std.testing.expect(fixture.blocks.remove(edited));
+                break :removed 0;
+            };
+            const orders = try fixture.expectRemainingAgreement(removed, case == 0 or case == 2);
+            try std.testing.expectEqual(orders.safe, accepted);
+        };
+    }
+} else struct {};
+
+test "quarry removal orders least-support proof agrees with all schedules after manual lower holes" {
+    for (0..3) |case| {
+        var fixture = try manualHoleFixture(case, true);
+        defer fixture.deinit();
+        // X=42 is a harmless hole; X=40 removes a root's own lower support.
+        // The remaining schedules start with the occupied upper layer and may
+        // remove either plank first, independently of extraction phase timing.
+        const removed = OrderFixture.bit(if (case == 0) 2 else 0);
+        const orders = try fixture.expectRemainingAgreement(removed, case != 1);
+        try std.testing.expectEqual(@as(usize, 4), orders.complete);
+    }
+}
 
 test "quarry intermediate support agrees with every small same-layer and lower-foundation order" {
     for ([_]rules.BlockType{ .dirt, .sand, .tree_trunk, .planks, .crushed_stone, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet, .metal_ore, .limestone, .clay, .coal }) |material| {
