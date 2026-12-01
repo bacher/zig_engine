@@ -60,13 +60,17 @@ command reconciliation. No global frontier fanout or new client protocol is requ
 
 ## Persistence boundary
 
-The writer and minimum reader both require version 10. The base and WAL readers report
-`UnsupportedFormat` for version 9 before world effects, preserving the rejected files.
+Certification was introduced in format 10. The current writer and minimum reader require
+version 11 for [incremental zone persistence](extraction-zone-persistence.md). The base and WAL
+readers report `UnsupportedFormat` for versions 9 and 10 before world effects, preserving the
+rejected files.
 WAL classification follows recognizable-envelope, world-identity, and header-digest checks;
 a damaged version byte with a stale digest reports `Corruption` instead of incompatibility.
-The current zone image is `ZGEXTR02`; each zone stores just its 24-byte bounds, with creation
-order determining identity. The historical resource mask is removed. There is no per-zone
-certificate, migration, background recertification, or legacy manual mode.
+The current full base/initial zone image remains `ZGEXTR02`; each zone stores just its
+24-byte bounds, with creation order determining identity. The historical resource mask is removed. There is no per-zone
+certificate, migration, background recertification, or legacy manual mode. Format-11 WAL
+updates append bounds and replace only changed chunks; this retains the same certified
+registration and mutation history guarantee.
 
 Decode/restore validate schema fields, supported cargo outcomes, unique ownership, terrain
 holes, canonical immutable-floor exclusion (including exhausted claims), and ordinary

@@ -1,10 +1,10 @@
 //! Versioned wire codecs. All wire storage is bytes, never native struct layout.
 const std = @import("std");
 const generation_settings = @import("../generation_settings.zig");
-// Version 10 requires fully admitted quarries and preserves their extraction
-// guarantee through every writer. Older development worlds are incompatible.
-pub const current_write_version: u32 = 10;
-pub const minimum_readable_version: u32 = 10;
+// Version 11 journals incremental zone chunks and append-only permanent bounds.
+// It retains version 10's fully admitted quarry extraction guarantee.
+pub const current_write_version: u32 = 11;
+pub const minimum_readable_version: u32 = 11;
 pub const Uuid = [16]u8;
 pub const Digest = [32]u8;
 pub const cell_count = 32768;

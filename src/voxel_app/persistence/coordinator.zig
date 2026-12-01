@@ -5,6 +5,7 @@ const format = @import("format.zig");
 const storage = @import("storage.zig");
 const blueprints = @import("blueprints.zig");
 const warehouses = @import("warehouses.zig");
+const zones = @import("extraction_zones.zig");
 const deferred_work = @import("../deferred_world_work.zig");
 const world = @import("../world.zig");
 const transformations = @import("../block_transformations.zig");
@@ -125,8 +126,9 @@ pub const Job = struct {
     /// Null retains the preceding complete warehouse state; owned immutable
     /// bytes otherwise belong to the same complete-operation capture fence.
     warehouse_snapshot: ?[]u8 = null,
-    /// A detached zone snapshot shares this Job's block and inventory cut.
-    zone_snapshot: ?[]u8 = null,
+    /// Detached changed zone chunks and appended bounds share this block and
+    /// inventory cut. Their lifetime is independent of subsequent authority edits.
+    zone_capture: ?zones.Capture = null,
     /// The service supplies exact new-instance bitmap sizes. Direct callers
     /// derive a conservative summary without reading the writer-owned State.
     blueprint_summary: ?blueprints.PrepareSummary = null,
@@ -154,6 +156,9 @@ pub const Job = struct {
     encoded_bytes: u64 = 0,
     write_ns: u64 = 0,
     commit_ns: u64 = 0,
+    preparation_cpu_ns: u64 = 0,
+    writer_cpu_ns: u64 = 0,
+    finished_ns: i96 = 0,
     installed_catalog: ?storage.BaseCatalog = null,
     start_ready: bool = false,
     start_failed: bool = false,
@@ -199,7 +204,7 @@ pub const Job = struct {
         self.working_reserved_bytes = try std.math.add(usize, self.limits.output_bytes, try std.math.add(usize, manifest, try std.math.add(usize, self.players.len + self.blueprint_changes.len, scratch + @sizeOf(Job))));
         self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, blueprint_prepare);
         if (self.warehouse_snapshot) |bytes| self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, try std.math.add(usize, try std.math.mul(usize, bytes.len, 2), try warehouses.preparationMemoryBound(bytes, self.store.limits.warehouses)));
-        if (self.zone_snapshot) |bytes| self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, try std.math.mul(usize, bytes.len, 2));
+        if (self.zone_capture) |capture| self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, try std.math.add(usize, try std.math.mul(usize, capture.bytes.len, 2), capture.overhead_bytes));
         self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, try pendingWorkMemoryBound(self.pending_work.len));
         self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, self.extra_working_bytes);
         if (self.working_reserved_bytes > self.limits.working_bytes) return error.WorkingCapacityExceeded;
@@ -286,7 +291,7 @@ pub const Job = struct {
         self.allocator.free(self.blueprint_changes);
         self.allocator.free(self.pending_work);
         if (self.warehouse_snapshot) |bytes| self.allocator.free(bytes);
-        if (self.zone_snapshot) |bytes| self.allocator.free(bytes);
+        if (self.zone_capture) |*capture| capture.deinit(self.allocator);
         self.allocator.destroy(self);
     }
     fn emit(self: *Job, event: Event) void {
@@ -378,6 +383,7 @@ pub const Job = struct {
         self.mutex.unlock(self.io);
     }
     fn write(self: *Job) void {
+        const cpu_start = Io.Clock.cpu_thread.now(self.io).toNanoseconds();
         self.writeAll() catch |err| {
             self.cancel();
             // Cancellation/source release does not wait for WAL repair.
@@ -386,16 +392,22 @@ pub const Job = struct {
             self.store.cancelSnapshot() catch {};
             self.store.repair() catch {};
             self.store_mutex.unlock(self.io);
+            self.writer_cpu_ns = @intCast(@max(0, Io.Clock.cpu_thread.now(self.io).toNanoseconds() - cpu_start));
+            self.finished_ns = now(self.io);
             self.emit(.{ .finished = .{ .epoch = self.epoch, .failure = err } });
             return;
         };
+        self.writer_cpu_ns = @intCast(@max(0, Io.Clock.cpu_thread.now(self.io).toNanoseconds() - cpu_start));
+        self.finished_ns = now(self.io);
         self.emit(.{ .finished = .{ .epoch = self.epoch, .failure = null } });
     }
     fn writeAll(self: *Job) !void {
         self.store_mutex.lockUncancelable(self.io);
         defer self.store_mutex.unlock(self.io);
         const global = format.encodeGlobal(self.tick);
-        try self.store.beginSnapshotWithZones(self.sequence, &global, self.players, self.player_count, self.sources.len, self.blueprint_changes, self.pending_work, self.warehouse_snapshot, self.zone_snapshot);
+        const preparation_cpu_start = Io.Clock.cpu_thread.now(self.io).toNanoseconds();
+        try self.store.beginSnapshotWithZones(self.sequence, &global, self.players, self.player_count, self.sources.len, self.blueprint_changes, self.pending_work, self.warehouse_snapshot, if (self.zone_capture) |capture| capture.bytes else null);
+        self.preparation_cpu_ns = @intCast(@max(0, Io.Clock.cpu_thread.now(self.io).toNanoseconds() - preparation_cpu_start));
         while (true) {
             self.mutex.lockUncancelable(self.io);
             while (self.output_head == self.output.items.len and !self.encoder_finished)

@@ -21,7 +21,7 @@ test "extraction zone save and reopen benchmark" {
 
 fn report(workload: adapter.Workload, iteration: usize) !void {
     const result = try adapter.sample(workload);
-    std.debug.print("\nextraction_save zones={d} size={d}x{d}x{d} occupancy={s} sample={d} claimed={d} remaining={d} dirty_sources={d} capture_wall_ms={d:.3} capture_cpu_ms={d:.3} store_open_ms={d:.3} service_restore_ms={d:.3} reopen_ms={d:.3} zone_bytes={d} wal_transaction_bytes={d} base_bytes={d}\n", .{
+    std.debug.print("\nextraction_save zones={d} size={d}x{d}x{d} occupancy={s} sample={d} claimed={d} remaining={d} dirty_sources={d} dirty_zone_chunks={d} capture_wall_ms={d:.3} capture_cpu_ms={d:.3} capture_to_finish_ms={d:.3} writer_cpu_ms={d:.3} preparation_cpu_ms={d:.3} store_open_ms={d:.3} service_restore_ms={d:.3} reopen_ms={d:.3} zone_bytes={d} full_zone_bytes={d} wal_transaction_bytes={d} full_wal_model_bytes={d} base_bytes={d}\n", .{
         workload.count,
         workload.size[0],
         workload.size[1],
@@ -31,13 +31,19 @@ fn report(workload: adapter.Workload, iteration: usize) !void {
         result.claimed,
         result.remaining,
         result.dirty_sources,
+        result.dirty_zone_chunks,
         ms(result.capture_wall_ns),
         ms(result.capture_cpu_ns),
+        ms(result.capture_to_finish_ns),
+        ms(result.writer_cpu_ns),
+        ms(result.preparation_cpu_ns),
         ms(result.store_open_ns),
         ms(result.service_restore_ns),
         ms(result.store_open_ns + result.service_restore_ns),
         result.zone_bytes,
+        result.full_zone_bytes,
         result.wal_transaction_bytes,
+        result.wal_transaction_bytes - result.zone_bytes + result.full_zone_bytes,
         result.base_bytes,
     });
 }

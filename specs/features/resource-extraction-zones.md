@@ -31,7 +31,7 @@ top-down intermediate-state proofs for the candidate and affected earlier quarri
 outside placements, warehouse registrations, blueprint applications/fills, and destructive
 edits enforce R19's virtual-air support rule. Destructive block edits also preserve the
 remaining internal top-down orders, including manual mining below the upper layer.
-Format 10 activates certified top-layer mining without per-block outside support searches.
+Format 10 introduced certified top-layer mining without per-block outside support searches.
 Manual below-layer edits retain the immediate and remaining-order proofs. Designation starts
 no automatic work; task scheduling and delivery remain T7.
 
@@ -168,7 +168,7 @@ no automatic work; task scheduling and delivery remain T7.
 **Agreed 2026-11-30; material screen, external admission check, ordinary placement, new
 warehouse registration, blueprint support, outside destructive edits, and internal
 admission proofs for candidate and affected earlier quarries implemented 2026-12-01.
-Destructive block edits maintain those internal proofs. Format 10 activates certified
+Destructive block edits maintain those internal proofs. Format 10 introduced certified
 manual extraction; automatic tasks remain T7.** Every accepted quarry is fully extractable
 and uses simplified mining for its highest occupied layer. This replaces the earlier
 safe-upper-prefix and ordinary-check fallback proposal.
@@ -201,8 +201,9 @@ safe-upper-prefix and ordinary-check fallback proposal.
   is not a recovery policy. New-format save/load must preserve the guarantee before simplified
   work resumes, including saves during extraction and delivery. Activation raises the required
   save version and rejects older worlds through the normal version error. No old-save migration,
-  recertification, or legacy manual mode is required. Certification is implicit in format 10
-  and the checked authoritative registration/mutation paths, with no per-zone certificate bit.
+  recertification, or legacy manual mode is required. Certification was introduced in format 10
+  and is implicit in supported saves and the checked authoritative registration/mutation paths,
+  with no per-zone certificate bit.
 
 Admission may be conservative: reject cases outside the supported validation strategy
 instead of searching all possible removal schedules. The guarantee covers the orders
@@ -248,7 +249,8 @@ outside structural data. Initial targeting and timed submission remain available
 refusal restores the cell and carried item through ordinary reconciliation. Missing or
 invalidated target/source data still defers. Client claims never authorize the service fast path.
 
-Version 10 is required for both base files and WAL headers. Old worlds are rejected before
+Version 11 is required for both base files and WAL headers; it retains format 10's
+certification semantics and adds incremental zone persistence. Old worlds are rejected before
 world effects and left unchanged. Recovery validates current schema fields, supported cargo
 outcomes, unique ownership, terrain holes, immutable-floor exclusion, checksums, and the
 coherent save cut, then rebuilds the frontier. It trusts the checked writer history for the
@@ -387,7 +389,7 @@ Authority, client prediction, observer, and legacy producer submissions share th
 Cold persisted dependent metadata resolves through the existing bounded edit dependencies;
 unknown data defers validation before commit. Refusals retain physical blocks, claims,
 provenance, inventory, and revisions, and stale predictions reconcile through the existing
-command result. Format 10 preserves this invariant across reload; automatic tasks remain T7.
+command result. The supported format preserves this invariant across reload; automatic tasks remain T7.
 [Validation](../../docs/validation/quarry-outside-removal-support.md)
 
 ### Implemented maintenance across destructive block edits
@@ -424,7 +426,7 @@ ownership transfer preserve their existing completed-world and physical semantic
 additional material-removal writer bypass was found in these paths. Future material
 replacements with different support semantics will need the same pre-commit protection.
 Current saves retain this guard after restoration for outside and below-layer removals.
-The certified top-layer path is active in format 10; automatic work remains T7.
+The certified top-layer path introduced in format 10 remains active; automatic work remains T7.
 [Validation](../../docs/validation/quarry-removal-orders.md)
 
 ## Planned automated prototype
@@ -584,7 +586,7 @@ internal intermediate-state checks are implemented, as is AC28 for new ordinary 
 warehouse registrations, blueprint applications/fills and outside destructive edits.
 AC28 also preserves affected existing internal roots during another admission and later
 destructive block edits, including below-layer manual mining. Certification, simplified manual
-extraction, and coherent recovery are implemented in format 10. AC24 and AC29's automatic
+extraction, and coherent recovery have been implemented since format 10. AC24 and AC29's automatic
 task progress and recovery remain T7.
 
 - AC23. GIVEN an otherwise legal manual extraction of any of the four raw resources, inside
@@ -672,7 +674,7 @@ confirmed zone remain outside this specification.
   integration; provide the NPC 3× duration for later simulation integration (R16, manual portion of AC25).
 - [x] T6. Enable the four same-type manual mining yields with inventory use/transfer, warehouse
   material eligibility, and coherent persistence (R15–R17, AC23). This landed in format 9/schema 1
-  with the explicit material-value extension; current saves require format 10. Automated extraction remains T7/AC24.
+  with the explicit material-value extension; current saves require format 11. Automated extraction remains T7/AC24.
 - [ ] T7. Implement the agreed automatic quarry-to-warehouse prototype with save/recovery
   during both phases and client task-state publication, before adding NPC visualization.
 - [x] T8. Implement strict full-volume quarry admission, the external virtual-air support
@@ -714,7 +716,7 @@ Raw-resource verification on 2026-12-01:
 
 The current zone codec rejects the old schema and sources without a supported cargo outcome.
 Its allocation-failure sweep also checks sparse ownership, frontier reconstruction, roads,
-and soil deadlines. The obsolete resource-mask byte is absent from format 10.
+and soil deadlines. The obsolete resource-mask byte has been absent since format 10.
 
 The game tests exercise the G sequence from a surface hit through the confirmation dialog,
 including a buried 5×5×8 preview, release of held controls, and confirmation through the
@@ -741,13 +743,17 @@ future network framing, and the initial load. A ReleaseFast run took 13.0 ms of 
 wall time across all 20 batches for building and copying the surfaces. To repeat, run
 `zig build test-world-service -Doptimize=ReleaseFast -Dtest-filter='extraction far surfaces'`.
 
-### Follow-up improvements
+### Incremental persistence
 
-- Evaluate saving only the extraction-zone chunks changed since the last durable capture.
-  The current format already saves changed terrain chunks individually. A change to any zone currently
-  replaces the complete zone image. After mining one block from a full 128×128×64 zone,
-  preparing the capture took 81.8 ms on the service executor and produced 3,146,222 bytes
-  of zone data (ReleaseFast, median of three runs). Compare executor time, WAL bytes and
-  reopen time on the same workloads. Recovery must preserve the bounds of an
-  exhausted zone, clear the last occupied cell of a depleted chunk, and restore the terrain
-  and inventory from the same commit. [Measurements and reproduction](../../docs/validation/extraction-zone-persistence.md)
+Format 11 captures appended permanent bounds and only changed zone chunks in the same WAL
+transaction as terrain, inventory, warehouses and globals. Empty chunks explicitly remove
+the previous occupied image; exhausted and all-air claims retain their bounds and stable IDs.
+An all-air registration can append metadata without rewriting occupied cells already in the
+same chunk. Durable dirty revisions remain separate from client history, including when that
+history overflows or another edit arrives during background I/O. Failed writes acknowledge
+nothing; retries and compaction preserve the newer dirty state.
+
+Base creation, save-as, compaction and reopening still assemble or validate complete state.
+The executor cost, actual WAL bytes, writer CPU/full-sync completion, sparse/dense/exhausted
+workloads, and remaining reopen costs are recorded in
+[measurements and reproduction](../../docs/validation/extraction-zone-persistence.md).
