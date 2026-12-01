@@ -124,7 +124,7 @@ test "quarry support discovery clips finite edges and counts canonical wrapped c
         try unique.put(std.testing.allocator, id, {});
     }
     try std.testing.expectError(error.QuarrySupportUnproven, rootRegion(&layout, .{ .min = .{ 127, 31, 31 }, .size = .{ 2, 2, 2 } }, unique.count() - 1));
-    const tiny = try engine.WorldLayout.init(.{ .size_in_chunks = .{ 1, 1, 1 } });
-    const whole = try rootRegion(&tiny, .{ .min = .{ 0, 0, 0 }, .size = .{ 1, 1, 1 } }, 1);
-    try std.testing.expectEqual(@as(u32, if (engine.WorldLayout.wrap_x) 32 else 29), whole.size[0]);
+    const tiny = try engine.WorldLayout.init(.{ .size_in_chunks = .{ 2, 2, 2 } });
+    const whole = try rootRegion(&tiny, .{ .min = .{ 0, 0, 0 }, .size = .{ 16, 1, 1 } }, 2);
+    try std.testing.expectEqual(@as(u32, if (engine.WorldLayout.wrap_x) 64 else 44), whole.size[0]);
 }
