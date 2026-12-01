@@ -1,12 +1,14 @@
 # Quarry support for new ordinary placements
 
-Implemented 2026-12-01 for the new ordinary placement portion of R19/AC28.
+Implemented 2026-12-01 for new ordinary placements and warehouse registration under R19/AC28.
 
 The shared ordinary validator has an explicit support view per instance. New puts use
 quarry claims as virtual air in both physical-world and completed-world support passes.
-Preflight occupancy and immutable guards keep physical reads. Removal validators,
-blueprint application/fulfillment, existing pallet-warehouse registration, road composition,
-and packed cargo retain their existing paths. This adds no certificate or save-format field.
+New warehouses on existing pallets use the same support reader for every member's floor.
+Preflight occupancy, pallet recognition, clearance, and immutable guards keep physical reads.
+Removal validators, blueprint application/fulfillment, existing warehouse restoration, road
+composition, and packed cargo retain their existing paths. This adds no certificate or
+save-format field.
 
 Focused regressions cover:
 
@@ -26,6 +28,13 @@ Focused regressions cover:
 - Public authority and composed client refusal of a new pallet before and after reload,
   unchanged source/target revisions on refusal, retained inventory, and a successful pallet
   placement on an independent outside floor.
+- Authoritative warehouse registration rejects an occupied permissive quarry floor beneath
+  either end of a multi-pallet base, including across chunk boundaries; a quarry below only
+  the air halo remains valid. Replaying a refusal retains warehouse IDs, claims, revisions,
+  physical blocks, quarry contents, and player inventory. Client confirmation rechecks the
+  farthest member's floor and reports missing floor residency or invalidated discovery.
+- Save/reopen retains an already registered warehouse on a permissive quarry floor, while
+  refusing a new warehouse on another occupied floor in the same saved zone.
 - A legacy permissive save with water, foliage, and immutable-floor claims. Restore keeps
   its saved bytes and ownership, manual mining remains ordinary, and new outside pallet
   placement rejects quarry support before and after another save/reopen.
@@ -42,6 +51,7 @@ zig build test-world -Dtest-filter='ordinary quarry placement'
 zig build test-world-service -Dtest-filter='ordinary quarry placement'
 zig build test-app -Dtest-filter='ordinary quarry placement'
 zig build test-world-service -Dtest-filter='extraction legacy permissive'
+zig build test-world-service test-app -Dtest-filter='warehouse quarry support'
 ```
 
 The broader full-extraction proof, internal and interleaved removal safety, future

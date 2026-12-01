@@ -682,7 +682,10 @@ const Game = struct {
                     if (geometry.containsMember(.{ x, y, z })) {
                         if (material != .pallet) return false;
                         const below = geometry.worldCell(world.layout.size_in_blocks, .{ x, y, -1 }) orelse return false;
-                        const floor = world.physicalBlock(below) orelse return false;
+                        const floor = world.reader().getSupport(below) orelse {
+                            game.block_action_error.show(warehouse_tool_module.message(.missing_data), game.engine.time);
+                            return false;
+                        };
                         if (!floor.canSupportPallet()) {
                             game.block_action_error.show(warehouse_tool_module.message(.invalid_support), game.engine.time);
                             return false;
@@ -9868,6 +9871,60 @@ test "warehouse creation preview allows shared unknown halos but rejects body co
     const adjacent = try warehouse_layout.Geometry.fromMinimum(game.layout().size_in_blocks, .{ 41, 40, 40 }, .{ 1, 1 });
     _ = try world.warehouses.installChunk(game.allocator, id, 1, 2, &.{.{ .identity = identity, .geometry = adjacent }});
     try std.testing.expect(!game.warehousePreviewValid(candidate));
+}
+
+test "warehouse quarry support preview rechecks every floor and waits for missing data" {
+    const a = std.testing.allocator;
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const world = &game.world.?;
+    const minimum: [3]u32 = .{ 40, 40, 32 };
+    const candidate = try warehouse_layout.Geometry.fromMinimum(game.layout().size_in_blocks, minimum, .{ 2, 2 });
+    const floor_coords: ChunkCoords = .{ 1, 1, 0 };
+    try world.insertChunk(floor_coords, WorldChunk.initEmpty());
+    try world.insertChunk(.{ 1, 1, 1 }, WorldChunk.initEmpty());
+    for (40..42) |y| for (40..42) |x| {
+        world.setBlockUnchecked(.{ @intCast(x), @intCast(y), 31 }, .stone);
+        world.setBlockUnchecked(.{ @intCast(x), @intCast(y), 32 }, .pallet);
+    };
+    world.pending_operations.clearRetainingCapacity();
+    try std.testing.expect(game.warehousePreviewValid(candidate));
+    // Floor residency is independent of the pallet/clearance chunk. A stale
+    // creation dialog must wait for its floor instead of submitting.
+    var raw = world.getChunk(floor_coords).?.clone(a);
+    world.removeChunk(floor_coords);
+    try std.testing.expect(!game.warehousePreviewValid(candidate));
+    try std.testing.expectEqualStrings(warehouse_tool_module.message(.missing_data), game.block_action_error.message(0).?);
+    try world.insertChunk(floor_coords, raw);
+    try std.testing.expect(game.warehousePreviewValid(candidate));
+
+    // Keep a quarry under only the farthest pallet, with its stone still
+    // physically present after the ownership handoff.
+    const floor: [3]u32 = .{ 41, 41, 31 };
+    const local = world_module.splitBlockCoords(floor)[1];
+    const id = game.layout().encodeChunkCoords(floor_coords);
+    raw = world.getChunk(floor_coords).?.clone(a);
+    try std.testing.expectEqual(world_module.OperationStatus.success, raw.apply(a, local, .remove));
+    raw.chunk_revision = 5;
+    try fixture.subscribe(floor_coords, 7, .blocks);
+    try fixture.apply(&.{.{
+        .coords = floor_coords,
+        .subscription_id = 7,
+        .chunk_revision = 5,
+        .data = .{ .blocks = .{ .chunk = raw } },
+        .extraction_zone = .{ .snapshot = .{ .chunk_id = id, .subscription_id = 7, .terrain_revision = 5, .revision = 1, .claims = try a.dupe(extraction_stream.Record, &.{.{ .id = 1, .bounds = .{ .min = floor, .size = .{ 1, 1, 1 } } }}), .cells = try a.dupe(extraction_stream.Cell, &.{.{ .index = transformations.index(local), .value = .{ .material = .stone } }}) } },
+    }});
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.stone, world.physicalBlock(floor).?);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.pallet, world.physicalBlock(minimum).?);
+    try std.testing.expect(!game.warehousePreviewValid(candidate));
+    try std.testing.expectEqualStrings(warehouse_tool_module.message(.invalid_support), game.block_action_error.message(0).?);
+    world.invalidateExtractionSource(id);
+    try std.testing.expect(!game.warehousePreviewValid(candidate));
+    try std.testing.expectEqualStrings(warehouse_tool_module.message(.missing_data), game.block_action_error.message(0).?);
+    try std.testing.expectEqual(@as(usize, 0), world.pending_operations.items.len);
+    try std.testing.expectEqual(@as(u32, 0), world.warehouses.objects.count());
 }
 
 test "warehouse Mouse2 management keeps physics live and reads current lifecycle state" {

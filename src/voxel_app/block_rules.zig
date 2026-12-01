@@ -99,8 +99,9 @@ pub const Reader = struct {
     /// Owner-specific guards are consulted for every prepared runtime write,
     /// including indirect road/soil mutations. Reads still expose real material.
     mutation_allowed: ?*const fn (*anyopaque, [3]u32, BlockType) ?Failure = null,
-    /// Only new ordinary placement uses this virtual-air mask. Keep its bound
-    /// context independent: completed-world readers wrap the physical context.
+    /// New ordinary placements and warehouse registrations use this virtual-air
+    /// mask for support. Keep its bound context independent: completed-world
+    /// readers wrap the physical context.
     /// Unknown claim discovery is missing support data, never permission.
     support_air: ?struct {
         context: *const anyopaque,
@@ -123,8 +124,9 @@ pub const Reader = struct {
         return self.block_at(self.context, .{ @intCast(normalized[0]), @intCast(normalized[1]), @intCast(normalized[2]) });
     }
 
-    /// The validator has already normalized and bounded this support probe.
-    fn getSupport(self: Reader, block: [3]u32) ?BlockType {
+    /// Callers must normalize and bound this support probe first. Physical
+    /// occupancy readers remain independent of the virtual-air mask.
+    pub fn getSupport(self: Reader, block: [3]u32) ?BlockType {
         if (self.support_air) |air| {
             if (air.contains(air.context, block) orelse return null) return .none;
         }
