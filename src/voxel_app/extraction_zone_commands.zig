@@ -12,6 +12,8 @@ pub const Status = enum {
     chunk_budget,
     overlap,
     unsupported_material,
+    would_remove_support,
+    support_unproven,
     missing_data,
     resource_exhausted,
 };
@@ -21,4 +23,5 @@ pub const Result = struct {
     command: ?CommandIdentity = null,
     status: Status,
     zone_id: ?u64 = null,
+    failure: ?@import("block_rules.zig").Failure = null,
 };
