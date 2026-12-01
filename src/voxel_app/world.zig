@@ -574,7 +574,9 @@ pub fn validateBlueprintFulfillment(physical: block_rules.Reader, state: *const 
         missing: bool = false,
         fn read(context: *anyopaque, block: [3]u32) ?BlockType {
             const self: *@This() = @ptrCast(@alignCast(context));
-            const material = self.physical.block_at(self.physical.context, block);
+            // Quarry claims mask only these five structural neighbors. Target
+            // occupancy and write guards above must keep their physical reads.
+            const material = self.physical.getSupport(block);
             if (material == null) self.missing = true;
             return material;
         }
@@ -2818,6 +2820,94 @@ test "blueprint optimistic fulfillment uses at most five support reads and no or
     client.acknowledgeOperationResult(5, .success);
     try std.testing.expectEqual(@as(u32, 1), client.blueprints.instances.get(1).?.remaining);
     try std.testing.expect(client.blueprints.targetAt(cell) == null);
+}
+
+test "blueprint quarry support client masks below and XY while preserving physical occupancy" {
+    const a = std.testing.allocator;
+    const Occupied = struct {
+        fn read(_: *anyopaque, _: [3]u32) ?BlockType {
+            return .stone;
+        }
+        fn air(_: *const anyopaque, _: [3]u32) ?bool {
+            return true;
+        }
+    };
+    const cases = [_]struct { target: BlockType, neighbor: BlockType }{
+        .{ .target = .planks, .neighbor = .planks },
+        .{ .target = .crushed_stone, .neighbor = .limestone },
+        .{ .target = .rebar, .neighbor = .reinforced_concrete },
+        .{ .target = .dirt, .neighbor = .grass },
+    };
+    for (cases) |case| {
+        var world = try World.init(a, &test_layout);
+        defer world.deinit();
+        const cell: [3]u32 = .{ 31, 10, 70 };
+        const below: [3]u32 = .{ 31, 10, 69 };
+        const right: [3]u32 = .{ 32, 10, 70 };
+        const left: [3]u32 = .{ 30, 10, 70 };
+        try setTestPhysical(&world, below, .grass);
+        try setTestPhysical(&world, right, case.neighbor);
+        try insertTestBlueprint(&world, 1, cell, .{ 1, 1, 1 }, &.{case.target});
+        const operation: BlockOperation = .{ .block = cell, .action = .{ .put = case.target }, .blueprint = .{ .instance_id = 1, .cell_index = 0 } };
+        try std.testing.expectEqual(OperationStatus.success, world.previewOperation(operation).status);
+        const first: extraction_zone_state.Record = .{ .id = 1, .bounds = .{ .min = below, .size = .{ 1, 1, 1 } } };
+        const second: extraction_zone_state.Record = .{ .id = 2, .bounds = .{ .min = right, .size = .{ 1, 1, 1 } } };
+        try world.installExtractionClaims(world.layout.encodeChunkCoords(splitBlockCoords(below)[0]), &.{first});
+        // The real XY route remains valid until its separate quarry is known.
+        try std.testing.expectEqual(OperationStatus.success, world.previewOperation(operation).status);
+        try world.installExtractionClaims(world.layout.encodeChunkCoords(splitBlockCoords(right)[0]), &.{second});
+        var reads: usize = 0;
+        var ordinary: usize = 0;
+        var road_plans: usize = 0;
+        world.physical_read_counter = &reads;
+        world.ordinary_preview_counter = &ordinary;
+        world.road_plan_counter = &road_plans;
+        try std.testing.expectEqual(OperationStatus.constraint_violation, world.tryOperation(operation).status);
+        try std.testing.expect(reads <= 6); // Occupancy plus at most five support neighbors.
+        try std.testing.expectEqual(@as(usize, 0), ordinary);
+        try std.testing.expectEqual(@as(usize, 0), road_plans);
+        try std.testing.expectEqual(@as(usize, 0), world.pending_operations.items.len);
+        try std.testing.expectEqual(@as(u32, 1), world.blueprints.instances.get(1).?.remaining);
+        try std.testing.expectEqual(case.neighbor, world.physicalBlock(right).?);
+        try std.testing.expectEqual(BlockType.grass, world.plannedBlock(below).?);
+        try std.testing.expect(try world.isBlockSolid(below));
+
+        // An independent real neighbor resumes the same legacy obligation.
+        try setTestPhysical(&world, left, case.neighbor);
+        try std.testing.expectEqual(OperationStatus.success, world.tryOperation(operation).status);
+        try std.testing.expectEqual(@as(usize, 1), world.pending_operations.items.len);
+        world.pending_operations.items[0].request_id = 1;
+        world.acknowledgeOperationResult(1, .constraint_violation);
+        // Target occupancy must never be read through the support mask.
+        const occupied: block_rules.Reader = .{ .layout = world.layout, .context = &world, .block_at = Occupied.read, .support_air = .{ .context = &world, .contains = Occupied.air } };
+        try std.testing.expectEqual(OperationStatus.already_exists, validateBlueprintFulfillment(occupied, &world.blueprints, operation).status);
+    }
+}
+
+test "blueprint quarry support waits for invalidated discovery without ordinary validation" {
+    const a = std.testing.allocator;
+    var world = try World.init(a, &test_layout);
+    defer world.deinit();
+    const cell: [3]u32 = .{ 10, 10, 64 };
+    const below: [3]u32 = .{ 10, 10, 63 };
+    const coords, const local = splitBlockCoords(below);
+    const id = world.layout.encodeChunkCoords(coords);
+    try world.insertChunk(splitBlockCoords(cell)[0], WorldChunk.initEmpty());
+    try insertTestBlueprint(&world, 1, cell, .{ 1, 1, 1 }, &.{.planks});
+    const record: extraction_zone_state.Record = .{ .id = 1, .bounds = .{ .min = below, .size = .{ 1, 1, 1 } } };
+    const snapshot: extraction_zone_stream.Snapshot = .{ .chunk_id = id, .subscription_id = 7, .terrain_revision = 0, .revision = 1, .claims = &.{record}, .cells = &.{.{ .index = transformations.index(local), .value = .{ .material = .grass } }} };
+    var terrain = WorldChunk.initEmpty();
+    try world.insertStreamedTerrain(coords, &terrain, 7, 0, .{ .snapshot = snapshot });
+    const operation: BlockOperation = .{ .block = cell, .action = .{ .put = .planks }, .blueprint = .{ .instance_id = 1, .cell_index = 0 } };
+    try std.testing.expectEqual(OperationStatus.constraint_violation, world.previewOperation(operation).status);
+    world.invalidateExtractionSource(id);
+    try std.testing.expectEqual(OperationStatus.missing_data, world.tryOperation(operation).status);
+    try std.testing.expectEqual(@as(usize, 0), world.pending_operations.items.len);
+    terrain = WorldChunk.initEmpty();
+    try world.insertStreamedTerrain(coords, &terrain, 7, 0, .{ .snapshot = snapshot });
+    try std.testing.expectEqual(OperationStatus.constraint_violation, world.previewOperation(operation).status);
+    try setTestPhysical(&world, .{ 11, 10, 64 }, .planks);
+    try std.testing.expectEqual(OperationStatus.success, world.previewOperation(operation).status);
 }
 
 test "blueprint target identity, unknown capture data, and whole-box extraction restrictions" {

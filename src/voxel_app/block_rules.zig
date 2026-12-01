@@ -99,8 +99,8 @@ pub const Reader = struct {
     /// Owner-specific guards are consulted for every prepared runtime write,
     /// including indirect road/soil mutations. Reads still expose real material.
     mutation_allowed: ?*const fn (*anyopaque, [3]u32, BlockType) ?Failure = null,
-    /// New ordinary placements and warehouse registrations use this virtual-air
-    /// mask for support. Keep its bound context independent: completed-world
+    /// New ordinary placements, warehouse registrations, and blueprint fills use
+    /// this virtual-air mask for support. Keep its context independent: completed-world
     /// readers wrap the physical context.
     /// Unknown claim discovery is missing support data, never permission.
     support_air: ?struct {

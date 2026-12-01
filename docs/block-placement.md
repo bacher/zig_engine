@@ -88,9 +88,12 @@ chunk composition, and cargo accounting retain physical reads.
 
 Support probes use chunk claim indexes within the same 28-cell window. Unknown support or
 incomplete near discovery cannot confirm placement. Previously saved permissive zones retain
-their claims, contents, and ordinary manual mining; new ordinary placements after load use
-the same support view. Blueprint application/fulfillment, registration of existing pallet
-warehouses, and outside destructive-edit proof maintenance remain separate work. See the
+their claims, contents, and ordinary manual mining; new ordinary placements and warehouse
+registrations after load use the same support view. Blueprint applications also require
+their complete stable bottom platforms outside all quarry claims, including legacy floor
+claims. Blueprint fills apply that mask to their five support neighbors, while keeping target
+occupancy physical. Existing sites keep progress and can resume with eligible independent
+support. Outside destructive-edit proof maintenance remains separate work. See the
 [quarry specification](../specs/features/resource-extraction-zones.md#implemented-support-for-new-ordinary-placements).
 
 ### Blueprint normalization
@@ -116,8 +119,9 @@ selection/definition limits in [R54/Q25](../specs/features/blueprints.md#horizon
 
 Full designs are validated at creation and composed with the destination at application.
 Subsequent blueprint-directed structural approval must inspect no more than the real block
-directly below and four immediate XY neighbors. Any real block below passes
-this cheap rule; with air below, an eligible real XY neighbor is required. This deliberately permits temporarily
+directly below and four immediate XY neighbors, treating every quarry volume as air for support.
+An eligible real block below passes this cheap rule; with air below, an eligible real XY
+neighbor is required. This deliberately permits temporarily
 unsupported intermediate states without repeating ordinary height/span or dependent searches.
 
 For cheap fulfillment with air below, an eligible real XY neighbor is a matching logical

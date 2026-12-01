@@ -39,7 +39,8 @@ pub fn eligibleHorizontalSupport(required: BlockType, neighbor: BlockType) bool 
 }
 
 /// This structural path performs one below read and at most four XY reads.
-/// `physical` must expose actual terrain only; unknown data supplies no proof.
+/// `physical` exposes real support neighbors with quarry claims treated as air;
+/// miniatures and unknown data supply no proof. Occupancy is checked separately.
 pub fn checkFulfillment(physical: rules.Reader, cell: rules.Cell, required: BlockType) bool {
     const below = physical.get(cell - rules.Cell{ 0, 0, 1 }) orelse return false;
     if (below != .none and below != .pallet) return true;
@@ -628,7 +629,16 @@ test "fulfillment uses at most five physical reads and shared directed material 
     try std.testing.expect(materialMatches(.dirt, .grass));
     try std.testing.expect(!materialMatches(.rebar, .reinforced_concrete));
     physical.below = null;
+    physical.reads = 0;
+    // Unknown below data defers before the known eligible XY neighbor is read.
     try std.testing.expect(!checkFulfillment(reader, .{ 10, 10, 10 }, .reinforced_concrete));
+    try std.testing.expectEqual(@as(usize, 1), physical.reads);
+    physical.below = .none;
+    physical.neighbors = .{ null, .none, .none, .rebar };
+    physical.reads = 0;
+    // Unknown XY data does not veto a later known eligible XY route.
+    try std.testing.expect(checkFulfillment(reader, .{ 10, 10, 10 }, .reinforced_concrete));
+    try std.testing.expectEqual(@as(usize, 5), physical.reads);
     physical.below = .pallet;
     physical.neighbors = .{ .pallet, .pallet, .pallet, .pallet };
     try std.testing.expect(!checkFulfillment(reader, .{ 10, 10, 10 }, .planks));
