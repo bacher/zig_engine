@@ -4177,43 +4177,60 @@ test "quarry outside removal skips distant claim indexes without extra structura
 test "quarry outside removal does not treat missing or clipped virtual evidence as a prior defect" {
     const Probe = struct {
         world: *const World,
-        missing: bool,
+        missing: ?[3]u32,
 
         fn read(raw: *anyopaque, cell: [3]u32) ?BlockType {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.missing and std.mem.eql(u32, &cell, &.{ 19, 9, 69 })) return null;
+            if (self.missing) |missing| if (std.mem.eql(u32, &cell, &missing)) return null;
             return self.world.physicalBlock(cell);
         }
     };
     const a = std.testing.allocator;
-    for ([_]bool{ false, true }) |missing| {
+    const Case = enum { missing, clipped, both };
+    for (std.enums.values(Case)) |case| {
         var world = try World.init(a, &test_layout);
         defer world.deinit();
-        const root: [3]u32 = if (missing) .{ 20, 10, 71 } else .{ 38, 10, 74 };
+        const root: [3]u32 = if (case == .missing) .{ 20, 10, 71 } else .{ 38, 10, 74 };
         const quarry: [3]u32 = .{ root[0] - 1, root[1], root[2] - 1 };
-        const source: [3]u32 = .{ if (missing) 12 else 10, 10, 70 };
+        const source: [3]u32 = .{ if (case == .missing) 12 else 10, 10, 70 };
         try setTestPhysical(&world, source, .limestone);
         try setTestPhysical(&world, root, .planks);
-        try setTestPhysical(&world, .{ root[0], root[1], root[2] - 1 }, .dirt);
+        const foundation: [3]u32 = .{ root[0], root[1], root[2] - 1 };
+        try setTestPhysical(&world, foundation, if (case == .both) .limestone else .dirt);
         try setTestPhysical(&world, .{ quarry[0], quarry[1], root[2] }, .planks);
         try setTestPhysical(&world, quarry, .limestone);
         const claim: extraction_zone_state.Record = .{ .id = 1, .bounds = .{ .min = quarry, .size = .{ 1, 1, 1 } } };
         try world.installExtractionClaims(world.layout.encodeChunkCoords(splitBlockCoords(quarry)[0]), &.{claim});
-        var probe: Probe = .{ .world = &world, .missing = missing };
+        var probe: Probe = .{ .world = &world, .missing = switch (case) {
+            .missing => .{ 19, 9, 69 },
+            .clipped => null,
+            .both => foundation,
+        } };
         const reader: block_rules.Reader = .{ .layout = world.layout, .context = &probe, .block_at = Probe.read, .support_air = world.reader().support_air };
         const roots = [_]block_rules.Cell{.{ root[0], root[1], root[2] }};
         const operation: BlockOperation = .{ .block = source, .action = .remove };
         const refused = validateEdit(a, reader, &roots, operation);
-        try std.testing.expectEqual(if (missing) OperationStatus.missing_data else .constraint_violation, refused.status);
-        try std.testing.expectEqual(if (missing) block_rules.Reason.missing_data else .support_search_limit, refused.failure.?.cause.?);
+        try std.testing.expectEqual(if (case == .clipped) OperationStatus.constraint_violation else .missing_data, refused.status);
+        try std.testing.expectEqual(if (case == .clipped) block_rules.Reason.support_search_limit else .missing_data, refused.failure.?.cause.?);
         try std.testing.expectEqual(BlockType.limestone, world.physicalBlock(source).?);
-        if (missing) {
+        if (case == .missing) {
             // Platform diagnostics can prefer a definite material failure even
             // after reading an unknown corner. Comparison must retain evidence.
             var raw: block_rules.Validator = .{ .allocator = a, .reader = reader, .support_view = .virtual_air, .edit = .{ .cell = .{ source[0], source[1], source[2] }, .material = .none } };
             defer raw.deinit();
             try std.testing.expectEqual(block_rules.Reason.earth_requires_stable_platform, raw.checkExisting(roots[0]).?.reason);
             try std.testing.expect(!raw.check_complete);
+        }
+        if (case == .both) {
+            const diagnostics = @import("block_diagnostics.zig");
+            var buffer: [diagnostics.message_capacity]u8 = undefined;
+            const message = diagnostics.errorMessageForResult(refused, &buffer).?;
+            try std.testing.expect(std.mem.startsWith(u8, message, diagnostics.description(.missing_data)));
+            try std.testing.expect(std.mem.indexOf(u8, message, diagnostics.description(.support_search_limit)) == null);
+            probe.missing = null;
+            // Loading this in-window route resolves the edit even though the
+            // earlier search also encountered a clipped lateral branch.
+            try std.testing.expectEqual(OperationStatus.success, validateEdit(a, reader, &roots, operation).status);
         }
     }
 }
@@ -4242,4 +4259,45 @@ test "quarry outside removal defers unknown claim discovery and resumes after re
     try std.testing.expectEqual(OperationStatus.constraint_violation, validateEdit(a, reader, &roots, operation).status);
     try setTestPhysical(&world, .{ 11, 10, 70 }, .limestone);
     try std.testing.expectEqual(OperationStatus.success, validateEdit(a, reader, &roots, operation).status);
+}
+
+test "quarry outside removal keeps missing data ahead of a clipped baseline branch" {
+    const Probe = struct {
+        world: *const World,
+        fn read(raw: *anyopaque, cell: [3]u32) ?BlockType {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u32, &cell, &.{ 9, 9, 70 })) return null;
+            return self.world.physicalBlock(cell);
+        }
+    };
+    const a = std.testing.allocator;
+    var world = try World.init(a, &test_layout);
+    defer world.deinit();
+    const source: [3]u32 = .{ 10, 10, 70 };
+    const root: block_rules.Cell = .{ 10, 10, 98 };
+    try setTestPhysical(&world, source, .dirt);
+    // Generated trunks are not dependent roots. The constructed roof has a
+    // short physical quarry route and an old, unsupported vertical alternative.
+    for (71..98) |z| try setTestPhysical(&world, .{ 10, 10, @intCast(z) }, .tree_trunk);
+    try setTestPhysical(&world, .{ 10, 10, 98 }, .planks);
+    try setTestPhysical(&world, .{ 11, 10, 98 }, .planks);
+    const quarry: [3]u32 = .{ 11, 10, 97 };
+    try setTestPhysical(&world, quarry, .limestone);
+    const claim: extraction_zone_state.Record = .{ .id = 1, .bounds = .{ .min = quarry, .size = .{ 1, 1, 1 } } };
+    try world.installExtractionClaims(world.layout.encodeChunkCoords(splitBlockCoords(quarry)[0]), &.{claim});
+    var probe: Probe = .{ .world = &world };
+    const reader: block_rules.Reader = .{ .layout = world.layout, .context = &probe, .block_at = Probe.read, .support_air = world.reader().support_air };
+    // Only the restored edit exposes its platform probes below the root's
+    // lower window boundary. Those probes also encounter an unknown corner.
+    var after: block_rules.Validator = .{ .allocator = a, .reader = reader, .support_view = .virtual_air, .edit = .{ .cell = .{ 10, 10, 70 }, .material = .none } };
+    defer after.deinit();
+    try std.testing.expect(after.checkExisting(root) != null);
+    try std.testing.expect(after.check_complete);
+    var before: block_rules.Validator = .{ .allocator = a, .reader = reader, .support_view = .virtual_air, .edit = .{ .cell = .{ 10, 10, 70 }, .material = .dirt } };
+    defer before.deinit();
+    try std.testing.expect(before.checkExisting(root) != null);
+    try std.testing.expect(before.missing != null and before.outside != null);
+    const refused = validateEdit(a, reader, &.{root}, .{ .block = source, .action = .remove });
+    try std.testing.expectEqual(OperationStatus.missing_data, refused.status);
+    try std.testing.expectEqual(block_rules.Reason.missing_data, refused.failure.?.cause.?);
 }

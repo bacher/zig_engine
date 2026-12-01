@@ -27,7 +27,9 @@ Focused regressions cover:
   exemption, surviving internal constructed roots, and ordinary mining within a claim.
 - Unknown claim discovery, unknown platform evidence hidden by a material failure, and
   support searches clipped by the original edit window. Known missing data never becomes
-  an existing-defect exception.
+  an existing-defect exception. When unknown and clipped branches coexist, both the
+  post-edit and baseline comparison retain the retryable missing-data diagnostic. Loading
+  an unknown independent foundation permits the edit and clears the client's error.
 - Unchanged physical-read work and zero claim-bounds probes with a distant claim.
 - Public cold save/reopen across a chunk boundary. Player command refusal replays without
   applying and becomes stale after acknowledgment; observer and legacy producer commands

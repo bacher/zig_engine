@@ -823,6 +823,12 @@ pub const Validator = struct {
         return self.checkDependentsCompared(cells, true, baseline);
     }
 
+    fn incompleteFailure(self: *Validator, cell: Cell) Failure {
+        // An in-window unknown may resolve to a legal route even when another
+        // branch clips. Keep that retryable diagnostic in either comparison.
+        return self.readFailure(if (self.missing != null) error.MissingData else error.SupportWindowExceeded, cell).rejected;
+    }
+
     fn checkDependentsCompared(self: *Validator, cells: []const Cell, removal: bool, baseline: ?*Validator) ?Failure {
         for (cells) |cell| {
             if (self.edit) |edit| if (@reduce(.And, edit.cell == cell)) continue;
@@ -833,10 +839,10 @@ pub const Validator = struct {
                     // Missing or clipped evidence cannot establish an existing
                     // defect. A definite unsupported result in both views can.
                     if (!self.check_complete) {
-                        result = self.readFailure(if (self.missing != null and self.outside == null) error.MissingData else error.SupportWindowExceeded, cell).rejected;
+                        result = self.incompleteFailure(cell);
                     } else if (reason.reason != .missing_data) if (before.checkExisting(cell)) |previous| {
                         if (!before.check_complete) {
-                            result = before.readFailure(if (before.missing != null and before.outside == null) error.MissingData else error.SupportWindowExceeded, cell).rejected;
+                            result = before.incompleteFailure(cell);
                         } else if (previous.reason == .missing_data or previous.reason == .support_search_limit) {
                             result = previous;
                         } else if (reason.reason != .support_search_limit) continue;
