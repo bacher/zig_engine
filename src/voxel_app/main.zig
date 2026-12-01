@@ -7040,6 +7040,10 @@ test "player extraction progress and edits use source material duration" {
         .{ .material = .tree_trunk, .seconds = 3 },
         .{ .material = .stone, .seconds = 6 },
         .{ .material = .reinforced_concrete, .seconds = 6 },
+        .{ .material = .metal_ore, .seconds = 6 },
+        .{ .material = .limestone, .seconds = 4.5 },
+        .{ .material = .clay, .seconds = 1.5 },
+        .{ .material = .coal, .seconds = 3 },
     }) |case| {
         for ([_]player_interaction.Source{ .key, .mouse }) |source| {
             var fixture: StreamingTest = .{};
@@ -7076,7 +7080,7 @@ test "player extraction progress and edits use source material duration" {
 }
 
 test "player extraction immediately rejects known forbidden materials and consumes the press" {
-    for ([_]voxel_chunk_module.BlockType{ .metal_ore, .limestone, .clay, .coal, .deeprock }) |material| {
+    for ([_]voxel_chunk_module.BlockType{.deeprock}) |material| {
         for ([_]player_interaction.Source{ .key, .mouse }) |source| {
             var fixture: StreamingTest = .{};
             fixture.init();
@@ -7120,6 +7124,47 @@ test "player extraction immediately rejects known forbidden materials and consum
             game.block_interaction.press(source);
             game.updateBlockTool();
             try std.testing.expectEqual(@as(f64, 0), game.block_interaction.holding.?.elapsed);
+        }
+    }
+}
+
+test "raw resource manual mining and one second placement preserve material and source timing" {
+    for ([_]voxel_chunk_module.BlockType{ .metal_ore, .limestone, .clay, .coal }) |material| {
+        for ([_]player_interaction.Source{ .key, .mouse }) |source| {
+            var fixture: StreamingTest = .{};
+            fixture.init();
+            defer fixture.deinit();
+            try fixture.preparePlayerToolTest();
+            const game = &fixture.game;
+            const target = StreamingTest.toolTarget();
+            fixture.changeToolMaterial(material);
+            const extraction_seconds = @import("extraction_timing.zig").playerSeconds(material).?;
+            game.block_interaction.press(source);
+            game.updateBlockTool();
+            fixture.engine.frame_delta = extraction_seconds;
+            game.updateBlockTool();
+            try std.testing.expectEqual(material, game.heldMaterial().?);
+            try fixture.acknowledgePlayer(1, .success, material);
+            game.block_interaction.release(source);
+            game.block_interaction.press(source);
+            game.updateBlockTool();
+            try std.testing.expectEqual(@as(f64, 1), game.block_interaction.holding.?.duration());
+            fixture.engine.frame_delta = 0.75;
+            game.updateBlockTool();
+            try std.testing.expectEqual(material, game.heldMaterial().?);
+            try std.testing.expectEqual(voxel_chunk_module.BlockType.none, game.world.?.physicalBlock(target).?);
+            fixture.engine.frame_delta = 0.25;
+            game.updateBlockTool();
+            try std.testing.expectEqual(null, game.heldMaterial());
+            try std.testing.expectEqual(material, game.world.?.physicalBlock(target).?);
+            try fixture.acknowledgePlayer(2, .success, null);
+            game.block_interaction.release(source);
+            game.block_interaction.press(source);
+            game.updateBlockTool();
+            try std.testing.expectEqual(extraction_seconds, game.block_interaction.holding.?.duration());
+            fixture.engine.frame_delta = extraction_seconds;
+            game.updateBlockTool();
+            try std.testing.expectEqual(material, game.heldMaterial().?);
         }
     }
 }

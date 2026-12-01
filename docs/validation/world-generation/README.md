@@ -7,6 +7,11 @@ called `surface`/surface extraction. Current benchmarks emit the new names; the 
 also accepts the archived labels and preserves the input names in its output. Recorded
 measurements and their hashes are preserved.
 
+Material behavior recorded here describes the 2026-10-26 generation baseline. The later
+[2026-12-01 raw-resource extension](../../../specs/features/resource-extraction-zones.md#material-yields-and-extraction-duration)
+enables manual mining, placement, inventory, warehouse transfers, and persistence for
+ore, limestone, clay, and coal. It does not add generation-validation results to this report.
+
 The default profile is generator **2 / version 1**, natural, seed **12345**, with
 **2048 × 1024 × 32 chunks**. Beaches are available but disabled by default.
 
@@ -60,8 +65,8 @@ to preserve whole, separated crowns across chunks and the X seam.
 The runtime shares allocation-free climate queries, default-deny mining policy,
 and canonical mutation guards. Climate changes soil rendering while saved soil
 and timers retain their existing meaning. Water and foliage are opaque,
-colliding cubes. Ore, limestone, clay, and coal remain unmineable pending usable
-resource flows. Both playable natural and flat profiles have seeded, contiguous
+colliding cubes. In this recorded baseline, ore, limestone, clay, and coal were unmineable
+pending usable resource flows. Both playable natural and flat profiles have seeded, contiguous
 1–3-block deeprock; invalid saved floors are rejected before publication.
 Legacy generator IDs 0/1 are rejected explicitly.
 
@@ -522,6 +527,7 @@ broad quality/performance distributions still need separate seed suites; other a
 support scope and receive no special growth handling. The fixed desert transition collar
 is tuned for 2:1 maps; on extreme tall/narrow experimental layouts, adjacent X columns
 can cross the collar and produce abrupt relief changes. F1 foundation/pile rules, F2 NPC/farm
-execution, and F3 material-definition consolidation remain deferred. Clay currently supports a
-packed-soil-style stable platform without soil timers, while its mining remains
-forbidden until its use flow exists.
+execution, and F3 material-definition consolidation remain deferred. In the recorded baseline,
+natural clay supported a packed-soil-style stable platform without soil timers, while
+mining was forbidden pending its use flow. The later item extension linked above supersedes
+that mining restriction; placed clay keeps the same material support behavior as natural clay.

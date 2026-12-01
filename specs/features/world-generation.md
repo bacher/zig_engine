@@ -292,29 +292,29 @@ and the format-7 gate. Other generation requirements and historical measurements
 
 ### Mining capability and immutable world floor
 
-**Planned material extension, 2026-11-26:** the
+**Raw-resource item extension, 2026-12-01:** the
 [extraction specification](resource-extraction-zones.md#material-yields-and-extraction-duration)
-now selects same-type mining yields for metal ore, limestone, clay, and coal, with explicit
-inventory/warehouse/persistence integration. This supersedes their temporary unmineable
-status below when that extension is implemented. The original world-generation delivery
-and current runtime still use the R36–R37 restrictions. Default-deny for other unconfigured
-materials and deeprock's permanent protection remain in force.
+implements same-type manual mining yields for metal ore, limestone, clay, and coal with
+inventory, warehouse, and persistence support. Placed blocks retain their raw identity and
+the same geological support semantics as before mining. The temporary prohibition in the original 2026-10-23
+generation delivery is superseded. Default-deny for other unconfigured materials and
+deeprock's permanent protection remain in force. Automatic quarry tasks remain planned.
 
 - R36: Mining/removal eligibility is an explicit material capability, independent of
   placement, collision, face occlusion, and structural support. Default newly added or
   unconfigured materials to forbidden mining rather than yielding their own block ID.
-  Ore, limestone, clay, and coal remain visible, solid geological resources but cannot be
-  mined until their usable result and interaction flow are explicitly configured. Existing
-  configured materials, including sand, retain their mining conversions. A separately
+  Ore, limestone, clay, and coal are configured to yield exactly one item of their own
+  type. Inventory, placement, and warehouse transfers provide their usable item flow.
+  Existing configured materials, including sand, retain their mining conversions. A separately
   configured non-resource removal without an item, such as clearing foliage, is permitted;
   an absent result alone never grants permission to delete a block. Share this policy
   between client prediction and authoritative player, spectator-edit, and simulation
   removal paths. Rejection changes no blocks, inventory, timers, metadata, or revisions.
 - R37: A successful item-yielding extraction must produce an item supported by the current
   inventory/persistence schema with an implemented way to use it and empty the slot.
-  For the current single-block inventory, only its configured placeable mining results
-  satisfy that contract; do not insert new unplaceable raw resources and strand the slot.
-  Future resource features must configure the complete use/transfer flow before enabling
+  Current inventory items are placeable. The four raw results can
+  be placed under extraction R22 or put into a matching warehouse to free the slot.
+  Future resource features must configure their complete use/transfer flow before enabling
   their mining. Preserve the current empty-slot prerequisite for player mining, including
   foliage clearing: an occupied slot rejects removal without changing the carried item.
   Explicit removal without an item succeeds with `mined_type = null`, keeps the initially
@@ -504,6 +504,9 @@ materials and deeprock's permanent protection remain in force.
   A14: CONFIRMED on 2026-10-23, addressing [PR #37's inventory review comment](https://github.com/bacher/zig_engine/pull/37#discussion_r4349879370):
   they cannot be mined until explicitly configured with a supported usable result/flow.
   This is a temporary resource-development state, not an intended finished-game dead end.
+  The 2026-12-01 item extension configures ore, limestone, clay, and coal with same-type
+  yields, placement, warehouse transfers, and persistence; the earlier prohibition no
+  longer applies to those four materials.
   Use an explicit default-deny mining capability that also supports permanently unmineable
   materials. Foliage clearing is an explicit no-item removal, not an implicit exception for
   arbitrary unconfigured resource types, and must handle a null result safely.
@@ -523,8 +526,9 @@ materials and deeprock's permanent protection remain in force.
 
 - Q17: How does generated clay support construction?
   A17: CONFIRMED on 2026-10-23: use packed-soil support, including the complete stable
-  platform requirement, without compaction or grass timers. Clay remains unmineable until
-  its resource flow is configured.
+  platform requirement, without compaction or grass timers. The 2026-12-01 item extension
+  enables clay mining and placement; placed clay retains the same soil-platform support
+  without grass timers as natural clay.
 - Q18: Which continental construction should the implementation use?
   A18: CONFIRMED on 2026-10-23 after reviewing analytic prototype seed maps: retain
   coarse-grid growth with protected cores. The analytic prototype was too regular.
@@ -659,7 +663,7 @@ consolidation tasks remain separate.
   under the reserved tree-clearance patch; the live standing-space search remains temperate,
   shallow small clay/sand/coal deposits are reachable in the configured local land region
   without ocean crossing, and the final standing-space check accepts current blocks.
-  Physical reachability does not enable mining of unconfigured clay/coal. [R23, R29, R36]
+  Mining uses the explicit configured outcomes for clay, sand, and coal. [R23, R29, R36]
 - AC15: GIVEN trees spanning all three chunk axes and the X seam WHEN generating chunks
   separately, in reverse order, and after eviction THEN complete 4–5-trunk-block trees
   reassemble identically, with no overlaps, terrain intersections, or forbidden climate
@@ -710,7 +714,7 @@ consolidation tasks remain separate.
   and cache-evicted regeneration workloads THEN sample counts, allocations/scratch, column
   build and chunk/surface times are reported separately, and any enabled beach default meets
   the measured regeneration budget without increasing residency to hide its cost. [R20, R32, R35]
-- AC28: GIVEN an unconfigured material or an unconfigured ore/limestone/clay/coal block
+- AC28: GIVEN an unconfigured material
   WHEN player prediction, authority, spectator edits, or simulation requests its removal
   THEN the operation is explicitly rejected and its block, inventory, timers, metadata,
   and revisions remain unchanged. A newly added material receives this default without
@@ -913,15 +917,18 @@ and the slow material oracle protect deposits, crowns, water, and deeprock.
 Generator ID 2/version 1 has mandatory natural/flat settings profiles and seeded deeprock.
 Runtime integration shares climate queries, mining policy, and canonical mutation guards;
 render-only soil appearances do not enter saves. Both profiles reject invalid restored floors
-before publishing chunks. Clay uses packed-soil-style support without soil timers, and new
-raw resources remain unmineable. Beaches are implemented as a bounded optional overlay and
+before publishing chunks. Natural clay uses packed-soil-style support without soil timers.
+The 2026-12-01 item extension makes the four raw resources mineable with same-type yields;
+placed raw blocks retain their original material support behavior. Beaches are implemented as a bounded optional overlay and
 remain disabled by default after measuring location-dependent regeneration cost.
 
-The [validation report](../../docs/validation/world-generation/README.md) records current
+The [validation report](../../docs/validation/world-generation/README.md) records generation
 AC1–AC52 evidence, seed maps/raw measurements, memory and regeneration timings,
 CPU/build results, retained earlier GPU evidence, and execution limits. The temperate
 extension rechecks affected baseline criteria, nine fixed seed/profile worlds, composed
 height/forest/spawn fixtures, and a 256-seed default-profile suite under T31–T36.
+Its original raw-resource mining restriction describes the generation delivery before
+the 2026-12-01 item extension; it is not the current item/placement contract.
 Numerical terrain tuning remains provisional for visual review. F1–F3 remain deferred: stronger foundations/piles, NPC/farm
 execution, and material-definition consolidation.
 
@@ -1394,8 +1401,10 @@ and starter pockets ensure early sand access does not require reaching the equat
 optional beach. Resource descriptors describe the original world; remaining stock always
 comes from current authoritative blocks. Mining methods are later consumers of the same
 deposit geometry and do not change its generation.
-Descriptors and physical starter access do not grant mining permission: resource materials
-remain forbidden until their complete usable-result flow is configured under R36–R37.
+Descriptors and physical starter access do not grant mining permission; explicit material
+capabilities do. The four raw resources now have the usable item/placement flow configured
+by the [2026-12-01 extension](resource-extraction-zones.md#material-yields-and-extraction-duration)
+under R36–R37. Other unconfigured materials retain default-deny mining.
 
 ### Vegetation and trees
 
@@ -1482,9 +1491,10 @@ mining, placement, and foundation categories. Do not let an enum addition accide
 all soil timers or construction privileges. Proposed consolidated ore/limestone/coal host
 blocks act as natural rock for support; clay is cohesive natural ground with an explicitly
 chosen soil-like support category, without grass/compaction timers.
-New raw resources need not be placeable building materials before their material design.
-Sand is the already placeable exception. Ore, limestone, clay, and coal remain unmineable
-until explicitly configured with supported usable results. Deeprock is opaque, colliding,
+The 2026-12-01 item extension explicitly configures ore, limestone, clay, and coal as
+same-type mining yields, inventory items, warehouse cargo, and placeable blocks. Natural
+and placed blocks share the raw-material support categories above. Other new resources
+still require an explicit usable flow. Deeprock is opaque, colliding,
 non-placeable stable direct support, with forbidden removal and permanent mutation protection.
 These categories require review in the material phase; generic non-air occupancy is not a
 foundation contract.

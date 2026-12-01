@@ -613,10 +613,18 @@ Each material has an extraction-speed modifier. Use the source block's material,
 
 The [material extension and initial timing table](../specs/features/resource-extraction-zones.md#material-yields-and-extraction-duration)
 set `player_seconds = 3 / speed_modifier` and `npc_seconds = 3 * player_seconds`.
-Metal ore, limestone, clay, and coal must become mineable, each yielding one block of its
-own type for inventory and warehouse delivery. Their initial player durations are 6, 4.5,
-1.5, and 3 seconds respectively. The specification tracks the pending runtime, inventory,
-storage, and persistence integration; these materials are still unmineable in the current code.
+Manual mining of metal ore, limestone, clay, and coal yields one block of the source type.
+The inventory, matching warehouse stock/cargo, manual transfers, and persistence support
+these items. Their player durations are 6, 4.5, 1.5, and 3 seconds respectively, and the
+shared NPC durations are three times those values. Automatic quarry tasks remain planned.
+
+**Raw placement clarified 2026-12-01:** all four items may be placed in one second and
+retain the same structural behavior as before mining. Their actual block type, appearance,
+mining yield, and extraction duration remain the raw material. Ore, limestone, and coal
+keep their natural-rock foundation semantics; clay keeps its soil-platform support without
+grass timers. Blueprint capture still excludes the four raw
+types. This supplies a way to empty the player's slot without a warehouse and does not
+implement automatic extraction or strict quarry admission.
 
 For first-version quarry deliveries, let dx be the shortest signed displacement along wrapped X, dy the signed Y displacement, and dz the destination height minus the extraction height, all measured in block units. Travel duration in simulation seconds is:
 

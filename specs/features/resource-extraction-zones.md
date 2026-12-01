@@ -135,10 +135,9 @@ R5/R7/R8 when automated v1 is implemented. Current runtime registration is still
   crushed stone, rebar, and reinforced concrete. Natural stone has no shaft-depth limit
   above the immutable world floor.
 - Q2. **What can a quarry yield?** Mining uses the ordinary outcome for each block, including
-  dirt for grass and crushed stone for natural stone. The [planned material extension](#material-yields-and-extraction-duration)
-  adds metal ore, limestone, clay, and coal, each yielding one block of its own type.
-  The current implementation still rejects mining those four materials; the extension
-  must include their inventory, warehouse, and persistence flow.
+  dirt for grass and crushed stone for natural stone. Metal ore, limestone, clay, and coal
+  each yield one block of their own type. The [material extension](#material-yields-and-extraction-duration)
+  supports their manual mining, placement, inventory, warehouse transfers, and persistence.
 - Q3. **Who can extract in the implemented foundation?** Players can manually extract any ordinarily mineable block in the
   zone, including previously placed materials. The usual
   reach, timing, inventory, and structural checks apply. Designating ground grants no
@@ -201,11 +200,11 @@ zone designation alone still starts no work in the current implementation.
 
 ## Material yields and extraction duration
 
-**Agreed 2026-11-26.** Extend ordinary mining as well as quarry extraction with the
-requirements below. Manual material timing and the shared NPC duration definition are
-implemented; R15/R17 and automatic extraction remain planned. The material extension
-replaces the temporary prohibition on mining the four raw resources in the world-generation
-implementation. No processing recipe is needed before enabling these yields.
+**Yield/timing agreed 2026-11-26; raw placement selected 2026-12-01.** Manual same-type
+mining, inventory/warehouse transfers, placement, and persistence are implemented alongside
+the shared timing definition. Automatic quarry tasks remain planned under T7. This replaces
+the four resources' temporary mining prohibition in the world-generation delivery. No
+processing recipe is required for these yields.
 
 - R15. Make `metal_ore`, `limestone`, `clay`, and `coal` explicitly mineable. Removing one
   source block yields exactly one carried or delivered block with that same `BlockType`.
@@ -220,10 +219,17 @@ implementation. No processing recipe is needed before enabling these yields.
 - R17. Integrate all four same-type yields with the one-block inventory, matching-material
   warehouse selection and stock, delivery cargo, acknowledgments, and coherent save/load.
   A warehouse unit of a raw resource uses the existing one-block stock/capacity rules.
-  Define a supported way for a player to empty the carried slot before enabling manual
-  mining, including when no matching warehouse is available; placement or another usable
-  transfer path must be specified during implementation. Mining permission alone does not
-  choose new construction/support rules or grant blueprint-capture permission.
+  Players can empty the carried slot by ordinary placement under R22 or by a warehouse put.
+  Stored and accepted-cargo identities remain raw. This item flow does not implement
+  automatic extraction or grant blueprint-capture permission.
+- R22. All four raw materials may be placed in one second and retain the same material
+  and structural behavior before mining and after placement. Preserve their actual
+  `BlockType`, appearance, item identity, mining yield, and source-material extraction
+  duration. Structural rules use the actual raw material: ore, limestone, and coal keep
+  their natural-rock foundation semantics; clay keeps its soil-platform support without
+  grass timers. Preserve these rules through ownership transfer, client composition,
+  and save/reload. Ordinary placement still records constructed provenance. Blueprint
+  capture continues to reject all four raw types.
 
 | Source material | Speed modifier | Player extraction | NPC extraction |
 | --- | --- | --- | --- |
@@ -317,11 +323,12 @@ The shared values live in [extraction_timing.zig](../../src/voxel_app/extraction
   batch THEN one complete surface per affected subscribed chunk exposes the adjoining terrain.
   Mining terrain on the other side exposes the surviving zone cells in the same way.
 
-### Planned follow-ups
+### Material integration and planned follow-ups
 
-AC1–AC22 cover the implemented permissive zone-designation scope. Complete the following
-checks when implementing R15–R21; existing support and deeprock handoff tests do not establish
-strict full-volume admission or simplified mining.
+AC1–AC22 cover the implemented permissive zone-designation scope. AC23, the manual portion
+of AC25, and AC30–AC31 cover the raw-resource item/placement extension. AC24 and AC26–AC29
+remain planned automatic-extraction and strict-admission checks. Existing support and
+deeprock handoff tests do not establish strict full-volume admission or simplified mining.
 
 - AC23. GIVEN an otherwise legal manual extraction of any of the four raw resources, inside
   or outside a quarry, WHEN it succeeds THEN the source becomes air and the initially empty
@@ -356,6 +363,14 @@ strict full-volume admission or simplified mining.
   that would invalidate it is rejected or deferred before commit. Economic waiting preserves
   admission, and a saved permissive zone is not treated as certified without validation or an
   explicit format-compatibility decision.
+- AC30. GIVEN any of the four carried raw materials WHEN it is legally placed THEN one
+  second of work consumes the item and creates that raw type with constructed provenance.
+  Its material support behavior remains the same as before mining. Re-mining yields the
+  raw type at its own extraction duration.
+- AC31. GIVEN natural and placed blocks of the same raw type WHEN streamed, transferred
+  into a zone, saved, and reloaded THEN their material identities remain equal while
+  both retain that raw type's geological support rules and ordinary provenance metadata.
+  Capturing either raw block in a blueprint still rejects it.
 
 
 ## Constraints
@@ -368,8 +383,8 @@ data requires authoritative resolution before a mutation commits.
 ## Out of Scope
 
 The original zone-designation scope excludes worker assignment, task ordering,
-accessibility and hauling. The material extension above adds planned raw-resource support
-and the shared timing definition used by manual extraction. Production
+accessibility and hauling. The material extension above adds manual raw-resource mining,
+placement, storage, persistence, and the shared timing definition. Production
 recipes, advanced extraction methods, collapse physics, and UI for editing or retiring a
 confirmed zone remain outside this specification.
 
@@ -398,23 +413,34 @@ confirmed zone remain outside this specification.
   supports, reload after partial excavation, and near and distant publication.
 - [x] T5. Implement the shared per-material extraction durations and manual progress/cancellation
   integration; provide the NPC 3× duration for later simulation integration (R16, manual portion of AC25).
-- [ ] T6. Enable the four same-type mining yields with inventory use/transfer, warehouse material
-  eligibility, and coherent persistence; verify manual and automated paths as they enter scope
-  (R15–R17, AC23–AC24). Review saved-value validation and format compatibility explicitly.
+- [x] T6. Enable the four same-type manual mining yields with inventory use/transfer, warehouse
+  material eligibility, and coherent persistence (R15–R17, AC23). Retain format 9/schema 1
+  with the explicit material-value extension. Automated extraction remains T7/AC24.
 - [ ] T7. Implement the agreed automatic quarry-to-warehouse prototype with save/recovery
   during both phases and client task-state publication, before adding NPC visualization.
 - [ ] T8. Implement strict full-volume quarry admission, the external virtual-air support
   view, and preservation of the simplified-mining guarantee across all writers and reload
   (R18–R21, AC26–AC29). Replace the permissive runtime policy and its affected tests together.
+- [x] T9. Permit all four raw materials to be placed with their unchanged actual-material
+  support behavior and mining yield (R22, AC30–AC31).
 
 ### Validation
 
 Manual timing tests exercise keyboard and mouse extraction before and at each selected
 deadline, the shared HUD progress calculation, source-to-yield conversions, and cancellation.
-The timing table also checks the 3× NPC duration and preserves the current forbidden mining
-policy for the four pending raw resources. Known forbidden materials show the ordinary
+The timing table also checks the 3× NPC duration. Raw-resource integration tests cover
+manual mining and one-second placement with keyboard and mouse, unchanged support behavior,
+warehouse transfers, command retries, and coherent persistence inside and outside zones.
+Known forbidden materials show the ordinary
 rejection immediately without starting a hold; the rejected press must be released before
-another attempt can begin. These tests do not validate the raw resources' future item flow.
+another attempt can begin. No automatic quarry task or strict-admission result is claimed here.
+
+Raw-resource verification on 2026-12-01:
+
+- `zig build test --summary all -j3`: 58/58 steps succeeded; 3,486 passed and 8 skipped.
+- `zig build test-world-service -Dtest-filter='raw resource' --summary all -j2`:
+  13/13 tests passed, including warehouse/placement save/reopen and repeated cargo handover.
+- `zig build --summary all -j2`: 25/25 steps succeeded.
 
 A separate codec regression checks all 256 legacy resource-mask bytes through validation
 and decoding: masks 1–127 load and re-encode as 0x7f; zero and every value with bit 7 set

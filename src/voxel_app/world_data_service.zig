@@ -9243,7 +9243,132 @@ test "player transfers own inventory across checkpoints saves and game restarts"
     try std.testing.expectEqual(@as(u8, @intFromEnum(rules.BlockType.crushed_stone)), chunk.blocks[15 * 1024 + 10 * 32 + 10]);
 }
 
-test "forbidden resource mining and no-item foliage clearing preserve inventory and saved edits" {
+test "raw resource public mining preserves same type through zones retries placement and warehouse saves" {
+    const a = std.testing.allocator;
+    for ([_]rules.BlockType{ .metal_ore, .limestone, .clay, .coal }) |resource| {
+        const f = try PersistenceFixture.init(.{});
+        defer f.deinit();
+        f.service.destroy();
+        var blocks = [_]u8{0} ** format.cell_count;
+        const ordinary: [3]u32 = .{ 4, 5, 40 };
+        const zoned: [3]u32 = .{ 5, 5, 40 };
+        const occupied_target: [3]u32 = .{ 6, 5, 40 };
+        const pallet: [3]u32 = .{ 12, 10, 40 };
+        for ([_][3]u5{ .{ 4, 5, 8 }, .{ 5, 5, 8 }, .{ 6, 5, 8 } }) |cell|
+            blocks[transformations.index(cell)] = @intFromEnum(resource);
+        blocks[transformations.index(.{ 12, 10, 8 })] = @intFromEnum(rules.BlockType.pallet);
+        blocks[transformations.index(.{ 12, 10, 7 })] = @intFromEnum(rules.BlockType.stone);
+        const metadata = try format.encodeMetadata(a, .{});
+        defer a.free(metadata);
+        const encoded = try format.encodeChunk(a, f.store.world_uuid, .{
+            .id = f.layout.encodeChunkId(0, 0, 1),
+            .revision = 1,
+            .is_unreachable = false,
+            .blocks = &blocks,
+            .metadata = metadata,
+        });
+        defer a.free(encoded);
+        const global = format.encodeGlobal(0);
+        try f.store.beginSnapshot(1, &global, &.{}, 0, 1);
+        try f.store.appendChunk(encoded);
+        _ = try f.store.commitSnapshot();
+        try f.store.compact();
+        f.service = try WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, .{});
+        var client = try f.service.createClient();
+        client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+        var viewpoint: [3]f64 = undefined;
+        inline for (0..3) |axis| viewpoint[axis] = @as(f64, @floatFromInt(pallet[axis])) - @as(f64, @floatFromInt(f.layout.origin_chunk[axis] * CHUNK_SIZE)) + 0.5;
+        const registration: warehouse_commands.Payload = .{
+            .actor = .{ .player_id = 1, .viewpoint = viewpoint },
+            .action = .{ .register = .{ .aim_cell = pallet, .material = resource } },
+        };
+        const registration_command = try client.trySubmitWarehouse(registration);
+        const registered = try waitWarehouseCommand(client, registration_command, registration);
+        try std.testing.expect(client.acknowledgeExternalCommand(registration_command.command));
+        try std.testing.expectEqual(.success, registered.status);
+        const warehouse_id = registered.warehouse.?.identity.id;
+        try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = zoned, .size = .{ 2, 1, 1 } } });
+        const ordinary_result = try PersistenceFixture.operationResult(client, .{ .block = ordinary, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } });
+        try std.testing.expectEqual(.success, ordinary_result.status);
+        try std.testing.expectEqual(resource, ordinary_result.mined_type.?);
+        try std.testing.expectEqual(resource, ordinary_result.player_inventory.?.material.?);
+        const occupied = try PersistenceFixture.operationResult(client, .{ .block = occupied_target, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } });
+        try std.testing.expectEqual(.inventory_mismatch, occupied.status);
+        try std.testing.expectEqual(resource, occupied.player_inventory.?.material.?);
+
+        var deposit: warehouse_commands.Payload = .{
+            .actor = .{ .player_id = 1, .viewpoint = viewpoint },
+            .action = .{ .transfer = .{ .identity = registered.warehouse.?.identity, .aim_cell = pallet, .material = resource, .direction = .put } },
+        };
+        const deposit_command = try client.trySubmitWarehouse(deposit);
+        const deposited = try waitWarehouseCommand(client, deposit_command, deposit);
+        try std.testing.expect(client.acknowledgeExternalCommand(deposit_command.command));
+        try std.testing.expectEqual(.success, deposited.status);
+        try std.testing.expectEqual(@as(u16, 1), deposited.warehouse.?.stock);
+        try std.testing.expectEqual(null, deposited.player_inventory.?.material);
+
+        const mine: BlockOperation = .{ .block = zoned, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } };
+        const command = client.nextExternalCommand();
+        _ = try client.trySubmitOperationCommand(command, mine, null);
+        try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+        const replay = try client.trySubmitOperationCommand(command, mine, null);
+        try std.testing.expectEqual(.replayed, replay.disposition);
+        try std.testing.expectEqual(.success, replay.outcome.?.operation.status);
+        try std.testing.expectEqual(resource, replay.outcome.?.operation.mined_type.?);
+        try std.testing.expect(client.acknowledgeExternalCommand(command));
+        try std.testing.expectError(error.StaleCommand, client.trySubmitOperationCommand(command, mine, null));
+
+        try f.reopen();
+        try std.testing.expectEqual(@as(?u8, @intFromEnum(resource)), f.service.restoredPlayer(1).?.inventory);
+        var saved = try warehouse_wire.decodeState(a, f.store.warehouses, @bitCast(f.layout.size_in_blocks), f.service.world_session, .{});
+        defer saved.deinit(a);
+        const restored_warehouse = saved.records.get(warehouse_id).?;
+        try std.testing.expectEqual(resource, restored_warehouse.material);
+        try std.testing.expectEqual(@as(u16, 1), restored_warehouse.stock);
+        client = try f.service.createClient();
+        client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+        try std.testing.expectEqual(.already_removed, try PersistenceFixture.operation(client, .{ .block = ordinary, .action = .remove }));
+        try std.testing.expectEqual(.already_removed, try PersistenceFixture.operation(client, .{ .block = zoned, .action = .remove }));
+        const still_present = try PersistenceFixture.operationResult(client, .{ .block = occupied_target, .action = .remove });
+        try std.testing.expectEqual(.success, still_present.status);
+        try std.testing.expectEqual(resource, still_present.mined_type.?);
+        const protected = try PersistenceFixture.operationResult(client, .{ .block = zoned, .action = .{ .put = .snow } });
+        try std.testing.expectEqual(rules.Reason.extraction_zone_claim, protected.failure.?.reason);
+        deposit.action.transfer.identity = restored_warehouse.identity;
+        const after_load = try waitWarehouseCommand(client, try client.trySubmitWarehouse(deposit), deposit);
+        try std.testing.expectEqual(.success, after_load.status);
+        try std.testing.expectEqual(@as(u16, 2), after_load.warehouse.?.stock);
+        try std.testing.expectEqual(null, after_load.player_inventory.?.material);
+        try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+        try f.reopen();
+        try std.testing.expectEqual(null, f.service.restoredPlayer(1).?.inventory);
+        var final_state = try warehouse_wire.decodeState(a, f.store.warehouses, @bitCast(f.layout.size_in_blocks), f.service.world_session, .{});
+        defer final_state.deinit(a);
+        try std.testing.expectEqual(resource, final_state.records.get(warehouse_id).?.material);
+        try std.testing.expectEqual(@as(u16, 2), final_state.records.get(warehouse_id).?.stock);
+
+        client = try f.service.createClient();
+        client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+        var take = deposit;
+        take.action.transfer.identity = final_state.records.get(warehouse_id).?.identity;
+        take.action.transfer.direction = .take;
+        const taken = try waitWarehouseCommand(client, try client.trySubmitWarehouse(take), take);
+        try std.testing.expectEqual(.success, taken.status);
+        try std.testing.expectEqual(resource, taken.player_inventory.?.material.?);
+        const replacement: [3]u32 = .{ 40, 40, 48 };
+        const placed = try PersistenceFixture.operationResult(client, .{ .block = replacement, .action = .{ .put = resource }, .player = .{ .id = 1, .expected_sequence = 0 } });
+        try std.testing.expectEqual(.success, placed.status);
+        try std.testing.expectEqual(null, placed.player_inventory.?.material);
+        try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+        try f.reopen();
+        try std.testing.expectEqual(null, f.service.restoredPlayer(1).?.inventory);
+        const mined_again = try PersistenceFixture.operationResult(try f.service.createClient(), .{ .block = replacement, .action = .remove });
+        try std.testing.expectEqual(.success, mined_again.status);
+        try std.testing.expectEqual(resource, mined_again.mined_type.?);
+    }
+}
+
+test "no-item foliage clearing preserves inventory and saved edits" {
     const f = try PersistenceFixture.init(.{});
     defer f.deinit();
     f.service.destroy();
@@ -9254,8 +9379,6 @@ test "forbidden resource mining and no-item foliage clearing preserve inventory 
     const destination = [3]u32{ 10, 2, 40 };
     blocks[transformations.index(.{ 1, 2, 8 })] = @intFromEnum(rules.BlockType.leaves);
     blocks[transformations.index(.{ 9, 2, 8 })] = @intFromEnum(rules.BlockType.snow);
-    const resources = [_]rules.BlockType{ .metal_ore, .limestone, .clay, .coal };
-    for (resources, 0..) |resource, i| blocks[transformations.index(.{ @intCast(4 + i), 5, 8 })] = @intFromEnum(resource);
     const metadata = try format.encodeMetadata(a, .{});
     defer a.free(metadata);
     const id = f.layout.encodeChunkId(0, 0, 1);
@@ -9269,15 +9392,6 @@ test "forbidden resource mining and no-item foliage clearing preserve inventory 
     f.service = try WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, .{});
     var client = try f.service.createClient();
     client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
-    for (resources, 0..) |_, i| {
-        const block = [3]u32{ @intCast(4 + i), 5, 40 };
-        for ([_]bool{ false, true }) |player| {
-            const result = try PersistenceFixture.operationResult(client, .{ .block = block, .action = .remove, .player = if (player) .{ .id = 1, .expected_sequence = 0 } else null });
-            try std.testing.expectEqual(OperationStatus.constraint_violation, result.status);
-            try std.testing.expectEqual(rules.Reason.mining_forbidden, result.failure.?.reason);
-            try std.testing.expectEqual(@as(?rules.BlockType, null), result.mined_type);
-        }
-    }
     const acquired = try PersistenceFixture.operationResult(client, .{ .block = snow, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } });
     try std.testing.expectEqual(OperationStatus.success, acquired.status);
     try std.testing.expectEqual(rules.BlockType.snow, acquired.player_inventory.?.material.?);
@@ -9298,12 +9412,6 @@ test "forbidden resource mining and no-item foliage clearing preserve inventory 
     client = try f.service.createClient();
     const gone = try PersistenceFixture.operationResult(client, .{ .block = leaf, .action = .remove });
     try std.testing.expectEqual(OperationStatus.already_removed, gone.status);
-    for (resources, 0..) |resource, i| {
-        const result = try PersistenceFixture.operationResult(client, .{ .block = .{ @intCast(4 + i), 5, 40 }, .action = .remove });
-        try std.testing.expectEqual(OperationStatus.constraint_violation, result.status);
-        try std.testing.expectEqual(rules.Reason.mining_forbidden, result.failure.?.reason);
-        try std.testing.expectEqual(@as(?rules.BlockType, null), resource.minedType());
-    }
 }
 
 test "player extraction rejects a replacement even when the replacement has the same material" {
@@ -9750,7 +9858,6 @@ test "extraction handoff transfers every mutable material while preserving the c
         try std.testing.expectEqual(material == .planks, owned.constructed);
         try std.testing.expectEqual(record.id, state.zones.recordAt(.{ @intCast(x), 10, z }).?.id);
     }
-    try std.testing.expectEqual(.forbidden, rules.BlockType.metal_ore.miningPolicy());
     try std.testing.expectEqual(rules.BlockType.deeprock, raw.content.getBlock(.{ 10, 10, 0 }));
     try std.testing.expectEqual(null, state.zones.cellAt(.{ 10, 10, 0 }));
     try std.testing.expectEqual(null, state.zones.cellAt(.{ 15, 10, z }));
@@ -16646,6 +16753,69 @@ test "warehouse authority public dispatcher saves retried stock and player trans
     const replay = try client.tryWarehouseCommand(submitted.command, take);
     try std.testing.expectEqual(.replayed, replay.disposition);
     try std.testing.expectEqual(@as(u16, 0), replay.outcome.?.warehouse.warehouse.?.stock);
+}
+
+test "raw resource warehouse cargo and carried inventory survive coherent capture and handover retry" {
+    const a = std.testing.allocator;
+    for ([_]rules.BlockType{ .metal_ore, .limestone, .clay, .coal }) |resource| {
+        var fixture: WarehousePersistenceTest = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const authority = &fixture.authority;
+        const service = &authority.service;
+        const state = &service.worker_state.warehouses;
+        const source = try state.register(a, try authority.base(.{ 10, 10, 70 }, .{ 1, 1 }), resource);
+        const destination = try state.register(a, try authority.base(.{ 20, 10, 70 }, .{ 1, 1 }), resource);
+        try state.getPtr(source.identity).?.put(resource, 4);
+        const taken = try service.tryWarehouseAction(.{
+            .client = &authority.client,
+            .request_id = 1,
+            .payload = .{
+                .actor = .{ .player_id = 1, .viewpoint = WarehouseAuthorityFixture.view(.{ 10, 10, 70 }) },
+                .action = .{ .transfer = .{ .identity = source.identity, .aim_cell = .{ 10, 10, 70 }, .material = resource, .direction = .take } },
+            },
+        }, null);
+        try std.testing.expectEqual(@as(u16, 3), taken.warehouse.?.stock);
+        try std.testing.expectEqual(@as(?u8, @intFromEnum(resource)), service.players.get(1).?.inventory);
+        const start: WorldDataService.WarehouseSimulationTransition = .{ .start = .{
+            .id = 1,
+            .source = source.identity,
+            .destination = destination.identity,
+            .material = resource,
+            .quantity = 2,
+        } };
+        var results: [1]WorldDataService.WarehouseSimulationResult = undefined;
+        try service.applyWarehouseSimulationBatch(&.{start}, &results);
+        try std.testing.expectEqual(.applied, try results[0]);
+        try service.applyWarehouseSimulationBatch(&.{start}, &results);
+        try std.testing.expectEqual(.replayed, try results[0]);
+        try std.testing.expectEqual(@as(u16, 1), state.get(source.identity).?.stock);
+        try std.testing.expectEqual(@as(u16, 2), state.get(destination.identity).?.incoming);
+        try service.beginCapture(1, false);
+        try BlueprintJournalBudgetTest.waitJob(service);
+        try fixture.reopen();
+
+        var restored: WarehouseAuthorityFixture = undefined;
+        try restored.restore(&fixture.store);
+        defer restored.deinit();
+        const restored_state = &restored.service.worker_state.warehouses;
+        try std.testing.expectEqual(@as(?u8, @intFromEnum(resource)), restored.service.players.get(1).?.inventory);
+        try std.testing.expectEqual(resource, restored_state.records.get(source.identity.id).?.material);
+        try std.testing.expectEqual(@as(u16, 1), restored_state.records.get(source.identity.id).?.stock);
+        try std.testing.expectEqual(@as(u16, 2), restored_state.records.get(destination.identity.id).?.incoming);
+        try std.testing.expectEqual(resource, restored_state.delivery_state.records.get(1).?.intent.material);
+        try std.testing.expectEqual(@as(u16, 2), restored_state.delivery_state.records.get(1).?.cargo);
+        try restored.service.applyWarehouseSimulationBatch(&.{.{ .handover = 1 }}, &results);
+        try std.testing.expectEqual(.applied, try results[0]);
+        try restored.service.applyWarehouseSimulationBatch(&.{.{ .handover = 1 }}, &results);
+        try std.testing.expectEqual(.replayed, try results[0]);
+        try std.testing.expectEqual(@as(u16, 1), restored_state.records.get(source.identity.id).?.stock);
+        try std.testing.expectEqual(@as(u16, 2), restored_state.records.get(destination.identity.id).?.stock);
+        try std.testing.expectEqual(@as(u16, 0), restored_state.records.get(destination.identity.id).?.incoming);
+        try std.testing.expectEqual(@as(u32, 0), restored_state.records.get(source.identity.id).?.obligations);
+        try std.testing.expectEqual(@as(u32, 0), restored_state.records.get(destination.identity.id).?.obligations);
+        try restored_state.validate(a);
+    }
 }
 
 test "warehouse authority capture freezes cargo inventory and terrain while later handover stays dirty" {

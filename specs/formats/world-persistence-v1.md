@@ -72,6 +72,11 @@ gameplay change also advances the write version and raises the minimum to exclud
 even when record layouts are unchanged. This world-level gate covers saved blueprint definitions
 and unfinished instances without independent rule-version fields or migration.
 
+The raw-resource item extension retains format 9 and inventory schema 1: IDs 16–19 now
+qualify as carried items and warehouse cargo, using the existing material bytes. No record
+layout changes. Current readers accept earlier format-9 saves under the current gameplay
+rules; earlier builds can reject saves containing the newly accepted item values.
+
 Validate material membership before publishing a typed chunk, including chunks with no
 metadata. Accepted raw IDs are 0–6, 8–20, 23 (pallet), and 255. Legacy packed dirt ID 7 is reserved
 and rejected, as are all other IDs. Raw and RLE decoding must yield exactly 32,768 bytes
@@ -341,7 +346,7 @@ Each player record has this layout:
 Legacy inventory schema 0 has a zero payload length and occupies 52 bytes in total;
 reading it initializes an empty slot. Current inventory schema 1 has a one-byte payload,
 so every newly encoded player record occupies 53 bytes. Payload byte 0 denotes an empty
-slot; bytes 2, 4, 5, 6, 8 through 14, and 23 are the carried materials. Reject other
+slot; bytes 2, 4, 5, 6, 8 through 14, 16 through 19, and 23 are the carried materials. Reject other
 values, unsupported inventory schemas, incorrect payload lengths, and nonfinite
 coordinates/angles. Player schema remains 1. Read each player using its declared record
 length, then validate exactly the declared player count in ascending ID order.
@@ -505,7 +510,7 @@ Retained delivery records follow in strictly increasing ID order, each exactly 4
 Nonempty image length must equal `48 + 51*warehouse_count + 48*delivery_count` exactly.
 The current limits are 4,096 warehouses, 4,096 retained tasks and 2 MiB image bytes. A
 full record-cap image is 405,552 bytes. Counts, multiplication and bounds are checked before
-allocation. Cargo materials are IDs 2, 4, 6 and 8–14 or 23. The image has no separate checksum:
+allocation. Cargo materials are IDs 2, 5, 6, 8–14, 16–19, and 23. The image has no separate checksum:
 its enclosing base physical checksum, initial anchor or WAL digest covers all its bytes.
 
 IDs/lifetimes are nonzero; warehouse IDs and delivery endpoint IDs lie below the next warehouse

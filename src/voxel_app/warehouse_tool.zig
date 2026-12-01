@@ -5,7 +5,7 @@ const layout = @import("warehouse_layout.zig");
 const interaction = @import("player_interaction.zig");
 const BlockType = @import("engine").voxel_chunk.BlockType;
 pub const transfer_seconds: f64 = 0.1;
-pub const materials = [_]BlockType{ .dirt, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet };
+pub const materials = [_]BlockType{ .dirt, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet, .metal_ore, .limestone, .clay, .coal };
 pub const Tool = struct {
     pub const Dialog = union(enum) {
         creation: struct { aim_cell: layout.Cell, geometry: layout.Geometry, material: BlockType = .dirt },
@@ -95,6 +95,13 @@ pub fn message(reason: commands.Rejection) []const u8 {
         .busy => "The world is busy. Try again shortly.",
         .invalid_actor => "The current viewpoint is unavailable.",
     };
+}
+
+test "warehouse material chooser includes every eligible cargo exactly once" {
+    for (std.enums.values(BlockType)) |material| {
+        const count = std.mem.count(BlockType, &materials, &.{material});
+        try std.testing.expectEqual(@as(usize, if (material.canStoreInWarehouse()) 1 else 0), count);
+    }
 }
 
 test "warehouse release and modal close cancel holds without losing pending result ownership" {

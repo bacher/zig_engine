@@ -178,6 +178,64 @@ test "warehouse codec restores one cargo promise cut under a fresh session" {
     try std.testing.expectEqual(@as(u64, 1), final.delivery_state.completed_through);
 }
 
+test "warehouse codec raw resources preserve stock accepted cargo and destination promises" {
+    const a = std.testing.allocator;
+    for ([_]model.BlockType{ .metal_ore, .limestone, .clay, .coal }) |material| {
+        var state = model.State.init(7, .{ 128, 128, 128 });
+        defer state.deinit(a);
+        const first = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 10, 10, 31 }, .{ 1, 1 }), material);
+        const second = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 20, 10, 31 }, .{ 1, 1 }), material);
+        try state.getPtr(first.identity).?.put(material, 5);
+        try state.getPtr(second.identity).?.put(material, 1);
+        _ = try state.startDelivery(a, 1, first.identity, second.identity, material, 2);
+        const bytes = try encodeState(a, &state, .{});
+        defer a.free(bytes);
+        try std.testing.expectEqual(header_size + 2 * record_size + delivery_size, bytes.len);
+        var restored = try decodeState(a, bytes, state.world_size, 8, .{});
+        defer restored.deinit(a);
+        const source = restored.records.get(first.identity.id).?;
+        const destination = restored.records.get(second.identity.id).?;
+        const task = restored.delivery_state.records.get(1).?;
+        try std.testing.expectEqual(material, source.material);
+        try std.testing.expectEqual(material, destination.material);
+        try std.testing.expectEqual(material, task.intent.material);
+        try std.testing.expectEqual(@as(u16, 3), source.stock);
+        try std.testing.expectEqual(@as(u16, 1), destination.stock);
+        try std.testing.expectEqual(@as(u16, 2), destination.incoming);
+        try std.testing.expectEqual(@as(u16, 2), task.cargo);
+        try std.testing.expectEqual(@as(u16, 2), task.remaining_promise);
+        try std.testing.expectEqual(@as(u32, 1), source.obligations);
+        try std.testing.expectEqual(@as(u32, 1), destination.obligations);
+        try std.testing.expectEqual(@as(u64, 8), task.intent.source.world_session);
+        try std.testing.expectEqual(@as(u64, 8), task.intent.destination.world_session);
+        const roundtrip = try encodeState(a, &restored, .{});
+        defer a.free(roundtrip);
+        try std.testing.expectEqualSlices(u8, bytes, roundtrip);
+        _ = try restored.handover(1);
+        _ = try restored.handover(1);
+        try std.testing.expectEqual(@as(u16, 3), restored.records.get(second.identity.id).?.stock);
+        try std.testing.expectEqual(@as(u16, 0), restored.records.get(second.identity.id).?.incoming);
+        const completed = try encodeState(a, &restored, .{});
+        defer a.free(completed);
+        var final = try decodeState(a, completed, state.world_size, 9, .{});
+        defer final.deinit(a);
+        try std.testing.expectEqual(material, final.records.get(second.identity.id).?.material);
+        try std.testing.expectEqual(@as(u16, 3), final.records.get(second.identity.id).?.stock);
+        try std.testing.expectEqual(@as(u64, 1), final.delivery_state.completed_through);
+    }
+}
+
+test "warehouse codec material bytes accept only supported cargo including raw resources" {
+    for (0..256) |raw| {
+        const bytes = [_]u8{@intCast(raw)};
+        var reader: format.Reader = .{ .bytes = &bytes };
+        switch (raw) {
+            2, 5, 6, 8...14, 16...19, 23 => try std.testing.expectEqual(raw, @intFromEnum(try readMaterial(&reader))),
+            else => try std.testing.expectError(error.InvalidWarehouse, readMaterial(&reader)),
+        }
+    }
+}
+
 fn allocationRoundtrip(a: std.mem.Allocator) !void {
     var state = model.State.init(7, .{ 128, 128, 128 });
     defer state.deinit(a);
