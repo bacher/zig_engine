@@ -378,9 +378,10 @@ historical context, not a requirement to restore them for warehouses.
   material without inspecting road shape or rerunning the floor's placement validator.
   This is a local material support rule, not a lock on all ground under the air border.
   New pallet placements and warehouse registrations treat every registered quarry volume
-  as air for this floor check, including occupied saved permissive zones, under
+  as air for this floor check under
   [quarry R19](resource-extraction-zones.md#implemented-support-for-new-ordinary-placements).
-  Previously registered warehouses retain their existing restoration checks.
+  Format-10 restoration likewise rejects a registered warehouse with a quarry-owned floor;
+  older permissive worlds are incompatible.
 
 ### Deterministic filling variation
 

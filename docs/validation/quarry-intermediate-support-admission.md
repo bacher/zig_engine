@@ -1,5 +1,10 @@
 # Quarry internal intermediate-state admission
 
+This report records the implementation before the format-10 cutover on 2026-12-01.
+Current certification, client prediction, persistence rules, and replacements for permissive-save fixtures are in
+[certified quarry extraction](certified-quarry-extraction.md). Historical validation totals
+and behavior below describe that earlier stage.
+
 New registration checks surviving constructed cells inside the candidate and affected earlier
 quarries, alongside the material screen and final-empty external check. This preserves their
 permitted top-down orders across another admission. The later

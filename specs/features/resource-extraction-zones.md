@@ -31,8 +31,9 @@ top-down intermediate-state proofs for the candidate and affected earlier quarri
 outside placements, warehouse registrations, blueprint applications/fills, and destructive
 edits enforce R19's virtual-air support rule. Destructive block edits also preserve the
 remaining internal top-down orders, including manual mining below the upper layer.
-Certification and simplified mining remain planned; current mining retains R8's ordinary
-per-cell support checks and designation starts no automatic work.
+Format 10 activates certified top-layer mining without per-block outside support searches.
+Manual below-layer edits retain the immediate and remaining-order proofs. Designation starts
+no automatic work; task scheduling and delivery remain T7.
 
 - R1. Pressing G during gameplay enters extraction selection. Use the blueprint-style frame
   and show the current step and its controls in the upper-right HUD. Entering cancels any unfinished ordinary mining or placement hold. The draft
@@ -64,8 +65,8 @@ per-cell support checks and designation starts no automatic work.
   Retain material, generated/constructed provenance, support participation, and applicable
   soil timers. A failed registration leaves every cell and claim with its original owner
   and makes no inventory change. Material rejection also leaves queued construction-soil
-  initialization untouched. Previously saved permissive zones restore under their existing
-  ownership and ordinary mining rules; restore does not reapply the new material screen.
+  initialization untouched. Format 10 excludes earlier permissive saves through the normal
+  incompatible-version error. Decoding validates the supported outcomes and terrain ownership.
   New registrations also enforce the external and candidate/earlier-quarry internal support checks below before soil
   initialization or ownership transfer.
 - R6. Reserve the entire box against placement for the zone's lifetime, including original
@@ -78,13 +79,13 @@ per-cell support checks and designation starts no automatic work.
   described below. Direct all subsequent edits to the current owner. Save/load
   restores the zone, remaining blocks and protected air coherently. An excavation
   must not reveal a second terrain copy or regenerate a mined block on reload.
-- R8. For each requested extraction, check the current cell, configured mining
-  outcome, ownership, and ordinary removal rules against the world with that one cell
-  removed. Protect affected real and planned constructions inside and outside the box.
-  If a dependent would lose required support, leave the cell and inventory unchanged and
-  return the ordinary diagnostic. Other cells remain eligible for independent checks.
-  The material screen does not prove that every selected block can eventually be mined
-  without violating structural rules.
+- R8. For each requested extraction, check the current physical source, supported mining
+  outcome, ownership, immutable/owner guards, and inventory. Authority uses the admitted
+  guarantee for a source in the highest occupied layer, without dependent enumeration or
+  outside structural searches. Manual below-layer mining must separately prove immediate
+  safety and every remaining permitted extraction order. A refusal leaves the cell and
+  inventory unchanged. Client prediction may optimistically submit a known quarry source
+  when chunk snapshots cannot establish the global layer; authority resolves it.
 - R9. Preview and authority independently check the inclusive volume (including air) and
   number of distinct intersected source chunks, accounting for alignment and wrapped X.
   Use checked arithmetic and the shared blueprint capture budgets as initial limits
@@ -156,19 +157,20 @@ per-cell support checks and designation starts no automatic work.
   supports their manual mining, placement, inventory, warehouse transfers, and persistence.
 - Q3. **Who can extract in the implemented foundation?** Players can manually extract any ordinarily mineable block in the
   zone, including previously placed materials. The usual
-  reach, timing, inventory, and structural checks apply. Designating ground grants no
+  reach, timing, inventory, and authoritative structural guarantee apply. Designating ground grants no
   inventory items and starts no work. Zone retirement and handback are deferred, so even
   an exhausted zone keeps its placement restriction in this first version.
 
-## Planned quarry support rules
+<a id="planned-quarry-support-rules"></a>
+
+## Quarry support rules
 
 **Agreed 2026-11-30; material screen, external admission check, ordinary placement, new
 warehouse registration, blueprint support, outside destructive edits, and internal
 admission proofs for candidate and affected earlier quarries implemented 2026-12-01.
-Destructive block edits now maintain those internal proofs as well.**
-Certification activation and simplified mining remain planned. Automated v1 accepts only
-fully extractable quarries, and every accepted quarry
-uses simplified mining. This replaces the earlier
+Destructive block edits maintain those internal proofs. Format 10 activates certified
+manual extraction; automatic tasks remain T7.** Every accepted quarry is fully extractable
+and uses simplified mining for its highest occupied layer. This replaces the earlier
 safe-upper-prefix and ordinary-check fallback proposal.
 
 - R18. Before registering the zone, establish that its entire selected volume can be
@@ -199,8 +201,8 @@ safe-upper-prefix and ordinary-check fallback proposal.
   is not a recovery policy. New-format save/load must preserve the guarantee before simplified
   work resumes, including saves during extraction and delivery. Activation raises the required
   save version and rejects older worlds through the normal version error. No old-save migration,
-  recertification, or legacy manual mode is required. Certification and activation of
-  simplified extraction remain implementation work.
+  recertification, or legacy manual mode is required. Certification is implicit in format 10
+  and the checked authoritative registration/mutation paths, with no per-zone certificate bit.
 
 Admission may be conservative: reject cases outside the supported validation strategy
 instead of searching all possible removal schedules. The guarantee covers the orders
@@ -214,15 +216,47 @@ floor is refused until the pallet is mined. After the dependent is removed, that
 longer has this obligation. Later destructive block edits preserve the same root-specific
 proof before commit, even when physical peers currently provide another route.
 
-**Manual mining and future certified zones:** a player may mine below the current
+**Manual mining in certified zones:** a player may mine below the current
 automatic layer only when a separate pre-commit proof establishes that the immediate
 removal and all remaining permitted extraction orders stay safe. This check is implemented
 alongside ordinary per-cell destruction. Future automatic work remains top-down.
 
-Physical blocks still govern movement, targeting, and rendering until removed. New and
-previously saved zones retain R8's ordinary per-cell checks until the full proof and its
-maintenance are implemented. The [simulation notes](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage)
+Physical blocks still govern movement, targeting, and rendering until removed. Supported
+quarries use R8's certified top-layer path and separately prove manual lower-layer edits.
+The [simulation notes](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage)
 record the full task, timing, and layer-transition contracts.
+
+### Certified extraction and recovery
+
+The authoritative zone state retains occupied counts by Z layer and the highest occupied
+layer. Registration and sparse restore derive this index from bounded zone contents.
+Physical removal decrements it in the same allocation-free commit as the source tombstone;
+empty layers are skipped as the frontier descends. Queries never rescan the volume or allocate,
+and exhausted zones retain their claims. Every retry checks the current source and frontier.
+
+The public service command branches before ordinary dependency preloading, dependent
+enumeration, and structural validation. A real source in the highest layer uses physical
+source/outcome and mutation guards, then the common inventory, road/soil, revision, capture,
+publication, and replay path. It fetches only needed physical road seeds/run members and
+commit dependencies, with zero outside support searches. Other manual removals retain the
+ordinary immediate proof and remaining-order proof.
+
+A client normally has only some chunks of a quarry. A known occupied cell directly above
+can identify a lower-layer edit and retain ordinary prediction. Otherwise a current local
+quarry source is predicted optimistically without proving the global frontier or consulting
+outside structural data. Initial targeting and timed submission remain available; authority
+refusal restores the cell and carried item through ordinary reconciliation. Missing or
+invalidated target/source data still defers. Client claims never authorize the service fast path.
+
+Version 10 is required for both base files and WAL headers. Old worlds are rejected before
+world effects and left unchanged. Recovery validates current schema fields, supported cargo
+outcomes, unique ownership, terrain holes, immutable-floor exclusion, checksums, and the
+coherent save cut, then rebuilds the frontier. It trusts the checked writer history for the
+structural guarantee and does not replay admission on startup. The format is an integrity
+boundary, not authentication of arbitrarily hand-forged worlds. No migration, background
+certification, or per-zone manual-only mode exists.
+
+[Entry points and validation](../../docs/validation/certified-quarry-extraction.md)
 
 ### Implemented external support admission
 
@@ -231,8 +265,8 @@ warehouse base pallets, and accepted blueprint targets in the completed logical 
 the candidate and every existing quarry volume treated as air. A legal independent support
 route permits admission. Generated terrain is not enumerated as a constructed dependent.
 Physical material reads for the outcome screen, ownership, collision, and rendering remain
-separate from this hypothetical support view. Saved permissive zones keep their stored claims,
-contents, and manual behavior; including their volume as air grants them no certificate.
+separate from this hypothetical support view. Every quarry in a supported save was admitted
+under the current guarantee; earlier permissive formats are incompatible.
 
 Discovery uses chunk indexes in the reverse ordinary support envelope: XY expanded by 28
 cells, from the candidate bottom through 28 cells above its top. Normalize wrapped X and
@@ -256,7 +290,8 @@ bounded dependency set survives data waits and releases evictable sources on ter
 
 This external pass establishes the final-empty external condition in AC26. Candidate and earlier-quarry
 internal admission checks and later destructive-edit maintenance are described below.
-These checks do not persist a certificate or enable simplified or automatic mining.
+These checks establish admission; the format-10 authoritative path uses that guarantee
+for simplified manual extraction. Automatic work remains T7.
 [Validation](../../docs/validation/quarry-external-support-admission.md)
 
 ### Implemented internal support admission
@@ -279,11 +314,9 @@ share the same cumulative root, read, and dependency ceilings. Unsupported or in
 roots reject before soil initialization or transfer. The [proof and differential tests](../../docs/validation/quarry-intermediate-support-admission.md)
 cover same-layer routes and independently progressing neighboring quarries, including
 crushed-column resets. Existing internal roots require a positive proof without a legacy
-baseline exception. Because current uncertified builds still allow ordinary manual edits,
-a prior unsupported or inconclusive intermediate state may conservatively prevent a nearby
-selection; admission does not repair existing data. The destructive-edit guard below now
-maintains the proof after admission. Current saves restore without readmission; later edits
-use the new guard. Certification and simplified extraction still require a new save version.
+baseline exception. The destructive-edit guard below maintains the proof after admission.
+Current-format saves restore without structural readmission and rebuild their frontier;
+the format-10 cutoff excludes worlds written before that invariant was enforced.
 
 ### Implemented support for new ordinary placements
 
@@ -301,12 +334,8 @@ invalidate the affected cached previews, including while the camera is stationar
 checks the placement again before changing terrain or inventory; a rejection reconciles the
 prediction and retains the carried item.
 
-Existing permissive saves retain their claims, contents, and ordinary manual mining without
-readmission, a format change, or certification. New ordinary outside placements after load
-use the same virtual-air support view.
-
 New warehouses on existing pallets check every member's directly supporting floor through
-that view, including occupied floors in previously saved permissive quarry claims. Authority
+that view. Restored registrations cannot have quarry floors either. Authority
 rechecks before registration; client dialog opening and confirmation use the same rule and
 cannot accept missing floor or discovery data. Pallet recognition and clearance keep their
 physical reads, and previously registered warehouses keep their restoration rules. A refusal
@@ -318,8 +347,8 @@ creates no warehouse or claim and changes no terrain, quarry contents, or invent
 
 New applications require every cell of each certified bottom platform to be outside all
 quarry claims. Detached admission copies raw terrain, where quarry-owned cells are air,
-and restores fulfilled construction contents. Old permissive claims may retain canonical
-deeprock in raw terrain; source-chunk claim intersections mask those floor strata too.
+and restores fulfilled construction contents. Canonical deeprock cannot belong to or be
+covered by a supported quarry claim.
 The whole rotated instance box remains excluded from quarries, including cavities, so
 target occupancy and admitted soil effects keep their physical semantics. Registration
 advances every touched terrain revision, including air-only claims; the existing source
@@ -333,10 +362,8 @@ unknown below discovery defers the fill with missing data, even beside a known e
 neighbor. When below is known air (including quarry-masked air) or a pallet, an eligible
 independent real XY neighbor permits the fill. Unknown XY data supplies no support but
 does not veto another known eligible XY neighbor. Previously applied sites and fulfilled
-progress restore without readmission or cancellation. An unfinished legacy site that relied solely
-on quarry contents keeps its obligation and waits until eligible independent support exists.
-Physical capture, collision, targeting, rendering, and ordinary manual mining retain their
-existing views. [Validation](../../docs/validation/quarry-blueprint-support.md)
+progress restore with their existing independent support and paid progress. Physical capture,
+collision, targeting, and rendering retain their existing views. [Validation](../../docs/validation/quarry-blueprint-support.md)
 
 ### Implemented support for outside destructive edits
 
@@ -360,8 +387,7 @@ Authority, client prediction, observer, and legacy producer submissions share th
 Cold persisted dependent metadata resolves through the existing bounded edit dependencies;
 unknown data defers validation before commit. Refusals retain physical blocks, claims,
 provenance, inventory, and revisions, and stale predictions reconcile through the existing
-command result. Save/load adds no certification or format change. Stored certificates and
-simplified extraction remain planned.
+command result. Format 10 preserves this invariant across reload; automatic tasks remain T7.
 [Validation](../../docs/validation/quarry-outside-removal-support.md)
 
 ### Implemented maintenance across destructive block edits
@@ -379,11 +405,12 @@ Inside a claim, only constructed roots strictly above the edited cell in that sa
 can lose retained support. Other quarries already mask it, and roots at or below its layer
 already mask it or do not read above themselves. Ordinary top-down mining therefore adds
 no internal structural searches. A harmless lower-layer hole can pass, while one that
-would leave a future top-down order unsafe refuses before commit. The immediate physical
-destruction proof remains active for every removal at this intermediate stage.
+would leave a future top-down order unsafe refuses before commit. Certified top-layer
+removals skip both proofs because admission and later writers already establish their safety.
 
-Both authority and client prediction use this guard before roads, terrain, inventory, or
-optimistic action publication. Observer and service commands use the same dispatch. Root
+Authority uses this guard before roads, terrain, inventory, or publication. Client prediction
+uses it when a local source is known to be below-layer; otherwise quarry mining can be
+optimistic and is reconciled by authority. Observer and service commands use the same dispatch. Root
 enumeration uses existing constructed indexes in the edit's bounded chunk window; support
 reads retain the intersection of the edit's and root's 28-cell windows, with a fresh cache
 capped at 8,192 entries for each internal root. There is no whole-quarry scan, repeated
@@ -396,8 +423,8 @@ metadata. Blueprint boxes remain disjoint from quarry claims, while fulfillment 
 ownership transfer preserve their existing completed-world and physical semantics. No
 additional material-removal writer bypass was found in these paths. Future material
 replacements with different support semantics will need the same pre-commit protection.
-Current saves use this guard after restoration; certification, the incompatible save
-cutoff, the zero-outside-probe extraction path, and automatic work remain separate work.
+Current saves retain this guard after restoration for outside and below-layer removals.
+The certified top-layer path is active in format 10; automatic work remains T7.
 [Validation](../../docs/validation/quarry-removal-orders.md)
 
 ## Planned automated prototype
@@ -483,8 +510,8 @@ The shared values live in [extraction_timing.zig](../../src/voxel_app/extraction
   deeprock, reject the entire box with a material diagnostic before ownership, claim, inventory,
   or queued soil-initialization effects. Cover generated/constructed cells and wrapped/chunk
   boundaries. Replaying the rejected command repeats its result without effects. A supported
-  box requires no existing warehouse or demand. Previously saved permissive zones containing
-  unsupported materials or the immutable floor still restore and use ordinary mining rules.
+  box requires no existing warehouse or demand. Older permissive saves are rejected through
+  the version gate; unsupported sources and immutable overlaps are invalid current-format data.
 - AC5. GIVEN a zone WHEN placement targets original air or a mined cell, including via a
   blueprint, THEN authority rejects it. An otherwise legal placement just outside succeeds.
 - AC6. GIVEN intersecting zone and construction or warehouse claims, or two intersecting
@@ -493,8 +520,8 @@ The shared values live in [extraction_timing.zig](../../src/voxel_app/extraction
 - AC7. GIVEN the Q1 shaft WHEN ordinary, authorized removals proceed one cell at a time from
   the top THEN the full 5×5×8 interior becomes air, all surrounding wall blocks survive,
   and natural stone yields crushed stone.
-- AC8. GIVEN an in-zone cell supplying the only required support for a real pallet or an
-  adjacent planned construction WHEN its removal is attempted THEN the authority rejects
+- AC8. GIVEN a below-layer in-zone cell supplying the only required support for a surviving
+  construction in that quarry WHEN manual removal is attempted THEN the authority rejects
   that cell, preserves its material, and issues no item. An independent legal cell in the
   same zone can still be removed.
 - AC9. GIVEN a partially mined zone crossing a chunk boundary WHEN chunks unload and the
@@ -556,9 +583,9 @@ AC26's final-empty external support check and AC27's unsupported-content and can
 internal intermediate-state checks are implemented, as is AC28 for new ordinary placements,
 warehouse registrations, blueprint applications/fills and outside destructive edits.
 AC28 also preserves affected existing internal roots during another admission and later
-destructive block edits, including below-layer manual mining. AC24 and AC29's certification,
-simplified extraction, and task/recovery activation remain planned. Current admission and
-restoration do not establish full certification or simplified mining.
+destructive block edits, including below-layer manual mining. Certification, simplified manual
+extraction, and coherent recovery are implemented in format 10. AC24 and AC29's automatic
+task progress and recovery remain T7.
 
 - AC23. GIVEN an otherwise legal manual extraction of any of the four raw resources, inside
   or outside a quarry, WHEN it succeeds THEN the source becomes air and the initially empty
@@ -644,18 +671,16 @@ confirmed zone remain outside this specification.
 - [x] T5. Implement the shared per-material extraction durations and manual progress/cancellation
   integration; provide the NPC 3× duration for later simulation integration (R16, manual portion of AC25).
 - [x] T6. Enable the four same-type manual mining yields with inventory use/transfer, warehouse
-  material eligibility, and coherent persistence (R15–R17, AC23). Retain format 9/schema 1
-  with the explicit material-value extension. Automated extraction remains T7/AC24.
+  material eligibility, and coherent persistence (R15–R17, AC23). This landed in format 9/schema 1
+  with the explicit material-value extension; current saves require format 10. Automated extraction remains T7/AC24.
 - [ ] T7. Implement the agreed automatic quarry-to-warehouse prototype with save/recovery
   during both phases and client task-state publication, before adding NPC visualization.
-- [ ] T8. Implement strict full-volume quarry admission, the external virtual-air support
+- [x] T8. Implement strict full-volume quarry admission, the external virtual-air support
   view, and preservation of the simplified-mining guarantee across all writers and reload
-  (R18–R21, AC26–AC29). The material screen, admission-time final-empty external check,
-  new ordinary placement, warehouse registration, blueprint support, and outside destructive
-  guards and internal/intermediate proofs for candidate and affected earlier quarries are
-  implemented, including maintenance of internal proofs across destructive block edits and
-  safe below-layer manual mining. Certification activation with a new required save version
-  and simplified removal remain.
+  (R18–R21, AC26–AC29). Format 10 activates the certified manual top-layer path, implicit
+  certification, derived frontier, and coherent recovery; verified validation is recorded in
+  [the activation report](../../docs/validation/certified-quarry-extraction.md). Automatic
+  task progress during extraction/delivery remains T7.
 - [x] T9. Permit all four raw materials to be placed with their unchanged actual-material
   support behavior and mining yield (R22, AC30–AC31).
 
@@ -673,7 +698,8 @@ and revisions. An exhaustive cross-layer test compares every `BlockType`'s carri
 capability with player-save encoding and decoding eligibility.
 Known forbidden materials show the ordinary
 rejection immediately without starting a hold; the rejected press must be released before
-another attempt can begin. No automatic quarry task or strict-admission result is claimed here.
+another attempt can begin. Automatic quarry tasks remain T7. Strict admission and certified
+manual extraction are covered by the activation report above.
 
 Raw-resource verification on 2026-12-01:
 
@@ -686,9 +712,9 @@ Raw-resource verification on 2026-12-01:
   7/7 tests passed after review follow-ups.
 - Initial implementation: `zig build --summary all -j2`: 25/25 steps succeeded.
 
-A separate codec regression checks all 256 legacy resource-mask bytes through validation
-and decoding: masks 1–127 load and re-encode as 0x7f; zero and every value with bit 7 set
-are rejected. The existing allocation-failure sweep remains separate.
+The current zone codec rejects the old schema and sources without a supported cargo outcome.
+Its allocation-failure sweep also checks sparse ownership, frontier reconstruction, roads,
+and soil deadlines. The obsolete resource-mask byte is absent from format 10.
 
 The game tests exercise the G sequence from a surface hit through the confirmation dialog,
 including a buried 5×5×8 preview, release of held controls, and confirmation through the
@@ -718,7 +744,7 @@ wall time across all 20 batches for building and copying the surfaces. To repeat
 ### Follow-up improvements
 
 - Evaluate saving only the extraction-zone chunks changed since the last durable capture.
-  Format 9 already saves changed terrain chunks individually. A change to any zone currently
+  The current format already saves changed terrain chunks individually. A change to any zone currently
   replaces the complete zone image. After mining one block from a full 128×128×64 zone,
   preparing the capture took 81.8 ms on the service executor and produced 3,146,222 bytes
   of zone data (ReleaseFast, median of three runs). Compare executor time, WAL bytes and

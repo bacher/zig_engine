@@ -4097,9 +4097,7 @@ pub const WorldDataService = struct {
                 while (cells.next()) |cell| {
                     const raw: rules.BlockType = @enumFromInt(try terrain.get(cell));
                     const immutable = self.worker_state.generator.isCanonicalDeeprock(cell);
-                    if (immutable) {
-                        if (raw != .deeprock or zones.cellAt(cell) != null) return error.InvalidExtractionZoneTerrain;
-                    } else if (raw != .none) return error.InvalidExtractionZoneTerrain;
+                    if (immutable or raw != .none) return error.InvalidExtractionZoneTerrain;
                 }
             }
         }
@@ -4126,7 +4124,7 @@ pub const WorldDataService = struct {
                 var x = geometry.bounds.xmin;
                 while (x <= geometry.bounds.xmax) : (x += 1) {
                     const cell = geometry.worldCell(self.layout.size_in_blocks, .{ x, y, -1 }) orelse return error.InvalidWarehouseTerrain;
-                    if (!(try self.restoredWarehouseMaterial(&terrain, cell)).canSupportPallet()) return error.InvalidWarehouseTerrain;
+                    if (self.worker_state.zones.recordAt(cell) != null or !(try self.restoredWarehouseMaterial(&terrain, cell)).canSupportPallet()) return error.InvalidWarehouseTerrain;
                 }
             }
             var z: i8 = 0;
@@ -4287,7 +4285,6 @@ pub const WorldDataService = struct {
         const blocks = try source_window.allocator().create(@import("world_chunk_data.zig").WorldChunkData);
         errdefer self.allocator.destroy(blocks);
         blocks.* = chunk.content.toData();
-        self.maskBlueprintQuarryFloor(coords, blocks, immutable.items);
         for (self.worker_state.blueprints.chunkInstances(id)) |instance_id| {
             const instance = self.worker_state.blueprints.instances.get(instance_id) orelse return error.UnknownConstruction;
             if (!instance.active) continue;
@@ -4316,35 +4313,6 @@ pub const WorldDataService = struct {
         if (self.constructionOwnedBytes() +| mask.len *| @sizeOf(transformations.BlockIndex) +| index.estimatedOwnedBytes() > self.limits.construction_state_bytes) return error.Capacity;
         task.snapshot.chunks.putAssumeCapacity(id, .{ .revision = chunk.chunk_revision, .blocks = blocks, .immutable = mask, .index = index, .grow_grass = grow_grass });
         task.snapshot_bytes += estimate;
-    }
-
-    /// Legacy claims can retain canonical deeprock in raw terrain. Clear only
-    /// the floor strata of locally indexed claim intersections in the detached
-    /// copy. Disjoint claims permit bounded row clears, without per-cell zone
-    /// lookups, another block array, or a global claim/dependency revision.
-    fn maskBlueprintQuarryFloor(self: *const WorldDataService, coords: ChunkCoords, blocks: *@import("world_chunk_data.zig").WorldChunkData, immutable: []const transformations.BlockIndex) void {
-        if (coords[2] != 0 or immutable.len == 0) return;
-        const zone = self.worker_state.zoneChunk(coords) orelse return;
-        const floor_end = @as(u32, transformations.coordinates(immutable[immutable.len - 1])[2]) + 1;
-        const width: u64 = self.layout.size_in_blocks[0];
-        const origin_x = @as(u64, @intCast(coords[0])) * CHUNK_SIZE;
-        const origin_y = @as(u32, @intCast(coords[1])) * CHUNK_SIZE;
-        for (zone.claims.items) |id| {
-            const bounds = self.worker_state.zones.get(id).?.bounds;
-            const z_end = @min(bounds.min[2] + bounds.size[2], floor_end);
-            if (bounds.min[2] >= z_end) continue;
-            const y_start = @max(origin_y, bounds.min[1]);
-            const y_end = @min(origin_y + CHUNK_SIZE, bounds.min[1] + bounds.size[1]);
-            const x_end = @as(u64, bounds.min[0]) + bounds.size[0];
-            const ranges = [_][2]u64{ .{ bounds.min[0], @min(x_end, width) }, .{ 0, x_end -| width } };
-            for (ranges) |range| {
-                const x_start = @max(origin_x, range[0]);
-                const end = @min(origin_x + CHUNK_SIZE, range[1]);
-                if (x_start >= end) continue;
-                for (bounds.min[2]..z_end) |z| for (y_start..y_end) |y|
-                    @memset(blocks.blocks[z][y - origin_y][@intCast(x_start - origin_x)..@intCast(end - origin_x)], .none);
-            }
-        }
     }
 
     fn finishBlueprintApplication(self: *WorldDataService, task: *BlueprintAdmissionTask) void {
@@ -5796,21 +5764,32 @@ pub const WorldDataService = struct {
         const roads = @import("roads.zig");
         const context: roads.Context = .{ .allocator = self.allocator, .reader = reader.reader(), .chunks = &self.worker_state.modified_chunks, .changed = &self.worker_state.road_changes, .max_plan_changes = self.limits.manifest_entries };
         const target: rules.Cell = .{ operation.block[0], operation.block[1], operation.block[2] };
-        var sites: [9]rules.Cell = undefined;
-        sites[0] = target;
-        var count: usize = 1;
-        for (std.enums.values(@import("engine").voxel_chunk.custom_block.Direction)) |direction| {
-            for (0..2) |level| {
-                sites[count] = target + direction.offset() + rules.Cell{ 0, 0, @intCast(level) };
+        var sites: [10]rules.Cell = undefined;
+        var count: usize = 0;
+        for (0..2) |level| {
+            const center = target + rules.Cell{ 0, 0, @intCast(level) };
+            sites[count] = center;
+            count += 1;
+            for (std.enums.values(@import("engine").voxel_chunk.custom_block.Direction)) |direction| {
+                sites[count] = center + direction.offset();
                 count += 1;
             }
         }
+        var ready = true;
         for (sites) |site| {
             const block = @import("block_coordinates.zig").fromWorld(self.layout, site - @as(rules.Cell, self.layout.origin_chunk) * @as(rules.Cell, @splat(CHUNK_SIZE))) orelse continue;
+            // A cold terrain header is not evidence that this seed has no
+            // formed road. Resolve only these physical seed cells before
+            // consulting their metadata and gating the actual run's members.
+            const material = ReadContext.read(&reader, block) orelse {
+                ready = false;
+                continue;
+            };
+            if (material != .custom) continue;
             const road = reader.roadAt(block) orelse continue;
             if (road.slope) |slope| try context.appendRunChunkIds(slope, &self.run_write_ids);
         }
-        var ready = true;
+        if (reader.failure) |err| return err;
         for (self.run_write_ids.items) |id| ready = self.requireBase(id) and ready;
         return ready;
     }
@@ -5845,6 +5824,18 @@ pub const WorldDataService = struct {
                     const small = self.blueprintDependencies(edit.operation);
                     for (small.ids[0..small.count]) |id| ready = self.requireBase(id) and ready;
                     return ready;
+                }
+                self.run_gate_failure = null;
+                self.run_write_ids.clearRetainingCapacity();
+                if (edit.operation.action == .remove and self.worker_state.zones.isTopLayerSource(edit.operation.block)) {
+                    // Registration plus every later writer preserves the v10
+                    // extraction guarantee. Do not fetch a structural envelope.
+                    // The unchanged commit path discovers actual terrain/soil/
+                    // road dependencies and capture holds before any mutation.
+                    return self.discoverRoadRunDependencies(edit.operation) catch |err| failed: {
+                        self.run_gate_failure = err;
+                        break :failed true;
+                    };
                 }
                 const center, _ = world_module.splitBlockCoords(edit.operation.block);
                 // Validator rechecks constructed cells within28 and their support within28.
@@ -6098,6 +6089,10 @@ const ReadContext = struct {
             const existing = self.readForMutation(block) orelse return .{ .reason = .missing_data, .subject = cell };
             return if (existing == replacement) null else .{ .reason = .would_invalidate_structure, .subject = cell };
         }
+        // A certified top-layer source cannot support a surviving pallet above
+        // it: admission and subsequent writers already proved that obligation.
+        // Keep immutable and owner guards, without an outside structural read.
+        if (replacement == .none and self.state.zones.isTopLayerSource(block)) return null;
         // An eligible replacement preserves any pallet support without needing
         // to read the cell above. This is the common construction fill path.
         if (!replacement.canSupportPallet() and block[2] + 1 < self.state.layout.size_in_blocks[2]) {
@@ -6214,6 +6209,9 @@ const WorkerState = struct {
     blueprint_support_reads: u64 = 0,
     blueprint_fulfillment_attempts: u64 = 0,
     ordinary_validation_calls: u64 = 0,
+    certified_extraction_calls: u64 = 0,
+    certified_extraction_source_reads: u64 = 0,
+    certified_extraction_guard_reads: u64 = 0,
     fn liveAllocator(self: *const WorkerState, fallback: std.mem.Allocator) std.mem.Allocator {
         return self.live_allocator orelse fallback;
     }
@@ -6464,18 +6462,29 @@ const WorkerState = struct {
     }
 
     fn tryApplyOperationWithReply(self: *WorkerState, allocator: std.mem.Allocator, operation: BlockOperation, include_reply: bool) !ApplyResult {
-        self.ordinary_validation_calls +%= 1;
         const live = self.liveAllocator(allocator);
         self.road_changes.clearRetainingCapacity();
         if (operation.action == .remove) if (self.persistence_service) |service| if (service.run_gate_failure) |err| return err;
-        const cells: []const rules.Cell = if (operation.action == .remove)
+        // Recheck against the complete current state on every retry, rather
+        // than trusting a queued decision or a client-supplied layer/certificate.
+        const certified_source = operation.blueprint == null and operation.action == .remove and self.zones.isTopLayerSource(operation.block);
+        if (certified_source) self.certified_extraction_calls +%= 1 else self.ordinary_validation_calls +%= 1;
+        const collect = operation.action == .remove and !certified_source;
+        const cells: []const rules.Cell = if (collect)
             try world_module.tryCollectConstructedWithZones(allocator, self.layout, &self.modified_chunks, operation.block, &self.zones)
         else
             &.{};
-        defer if (operation.action == .remove) allocator.free(cells);
+        defer if (collect) allocator.free(cells);
         var context: ReadContext = .{ .state = self, .allocator = allocator };
         defer context.deinit();
-        var diagnostics = world_module.validateCompletedEdit(allocator, context.reader(), &self.blueprints, cells, operation);
+        var diagnostics = if (certified_source)
+            world_module.validateExtractionSource(context.reader(), &self.blueprints, operation)
+        else
+            world_module.validateCompletedEdit(allocator, context.reader(), &self.blueprints, cells, operation);
+        if (certified_source) {
+            self.certified_extraction_source_reads +%= context.read_count;
+            self.certified_extraction_guard_reads +%= context.mutation_reads;
+        }
         if (context.failure) |err| return err;
         if (self.persistence_service) |service| if (service.read_discovered) return error.DependencyPending;
         const coords, const local = world_module.splitBlockCoords(operation.block);
@@ -9577,8 +9586,7 @@ test "raw resource foundation extraction preserves actual dependents inventory a
     for ([_]rules.BlockType{ .metal_ore, .limestone, .clay, .coal }) |material| {
         for ([_]bool{ false, true }) |zoned| {
             const f = try PersistenceFixture.init(.{});
-            var service_live = true;
-            defer if (service_live) f.deinit() else f.deinitStopped();
+            defer f.deinit();
             var client = try f.service.createClient();
             client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
             if (material == .clay) {
@@ -9591,39 +9599,15 @@ test "raw resource foundation extraction preserves actual dependents inventory a
             } else {
                 try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = foundation, .action = .{ .put = material } }));
             }
+            try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = dependent, .action = .{ .put = .planks } }));
+            // Include the real dependent in the certified box. Extracting its
+            // foundation is a below-layer edit and must retain ordinary safety.
             if (zoned) try PersistenceFixture.registerZone(client, .{
-                .bounds = .{ .min = .{ 11, 11, 63 }, .size = .{ 3, 3, 3 } },
+                .bounds = .{ .min = .{ 11, 11, 63 }, .size = .{ 3, 3, 4 } },
             });
-            if (!zoned) try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = dependent, .action = .{ .put = .planks } }));
             try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-            if (zoned) {
-                // A permissive old save could already contain this dependent.
-                // New ordinary placement now refuses it, and reversing the
-                // public registration order would fail the admission proof.
-                f.service.destroy();
-                service_live = false;
-                const saved = (try f.store.readChunk(a, f.layout.encodeChunkCoords(coords))).?;
-                defer a.free(saved);
-                var legacy = try format.decodeChunk(a, f.store.world_uuid, saved, f.store.dimensions);
-                defer legacy.deinit(a);
-                const dependent_index = transformations.index(world_module.splitBlockCoords(dependent)[1]);
-                legacy.blocks[dependent_index] = @intFromEnum(rules.BlockType.planks);
-                // All edits in this raw chunk were transferred to the zone.
-                var previous = try format.decodeMetadata(a, legacy.blocks, legacy.metadata, f.store.dimensions);
-                defer previous.deinit(a);
-                try std.testing.expectEqual(@as(usize, 0), previous.construction.len);
-                const metadata = try format.encodeMetadata(a, .{ .roads = previous.roads, .construction = &.{dependent_index}, .timers = previous.timers });
-                defer a.free(metadata);
-                const encoded = try format.encodeChunk(a, f.store.world_uuid, .{ .id = legacy.id, .revision = legacy.revision + 1, .is_unreachable = false, .blocks = legacy.blocks, .metadata = metadata });
-                defer a.free(encoded);
-                try f.store.beginSnapshot(f.store.sequence + 1, f.store.global, f.store.players, f.store.player_count, 1);
-                try f.store.appendChunk(encoded);
-                _ = try f.store.commitSnapshot();
-                try f.store.compact();
-                f.service = try WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, .{});
-                service_live = true;
-                client = try f.service.createClient();
-            }
+            try f.reopen();
+            client = try f.service.createClient();
 
             const viewer = try f.service.createClient();
             _ = viewer.requestChunks(.{ 0, 0 }, 2, 3);
@@ -11460,7 +11444,7 @@ test "extraction claims conflict in both registration orders with blueprint cavi
     try std.testing.expectEqual(@as(u32, 1), state.blueprints.instances.count());
 }
 
-test "legacy extraction keeps real and planned supports and rejects an old simulation edit" {
+test "extraction admission protects real and planned supports and rejects a legacy producer edit" {
     const a = std.testing.allocator;
     var fixture: BlueprintSaveFixture = undefined;
     try fixture.init();
@@ -11481,17 +11465,13 @@ test "legacy extraction keeps real and planned supports and rejects an old simul
         try std.testing.expectEqual(OperationStatus.success, chunk.apply(a, local, .{ .put = .stone }));
     }
     try std.testing.expectEqual(OperationStatus.success, chunk.apply(a, .{ 10, 10, 7 }, .{ .put = .pallet }));
+    try chunk.metadata.tryMarkConstructed(a, transformations.index(.{ 10, 10, 7 }));
+    chunk.chunk_revision = 1;
     try state.modified_chunks.put(a, id, chunk);
     try installFulfillmentTestSite(state, a, .{ 12, 10, 71 }, .{ 1, 1, 1 }, &.{.pallet});
-    // Model an already saved permissive zone. New admission refuses these
-    // dependencies; restored zones retain their ordinary manual-removal rules.
-    var sources: [3]extraction_zone_state.SourceCell = undefined;
-    for ([_][3]u32{ stone, planned, independent }, &sources) |cell, *source| source.* = .{ .cell = cell, .value = .{ .material = .stone } };
-    _ = try state.zones.register(a, .{ .min = stone, .size = .{ 5, 1, 1 } }, .{}, &sources);
-    for (sources) |source| {
-        const local = world_module.splitBlockCoords(source.cell)[1];
-        try std.testing.expectEqual(OperationStatus.success, state.modified_chunks.getPtr(id).?.apply(a, local, .remove));
-    }
+    for ([_][3]u32{ stone, planned }) |cell| try std.testing.expectError(error.QuarryWouldRemoveSupport, service.tryRegisterExtractionZone(.{ .bounds = .{ .min = cell, .size = .{ 1, 1, 1 } } }));
+    try std.testing.expectEqual(@as(usize, 0), state.zones.records.items.len);
+    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = independent, .size = .{ 1, 1, 1 } } });
     const observed_sequence = state.modified_chunks.get(id).?.cell_changes.sequence;
     for ([_][3]u32{ stone, planned }, 1..) |cell, request_id| {
         service.processAdmitted(.{ .operation = .{ .client = &fixture.client, .request_id = request_id, .operation = .{ .block = cell, .action = .remove, .player = .{ .id = 1, .expected_sequence = observed_sequence } } } });
@@ -11499,7 +11479,7 @@ test "legacy extraction keeps real and planned supports and rejects an old simul
         try std.testing.expectEqual(OperationStatus.constraint_violation, result.status);
         try std.testing.expectEqual(rules.Reason.would_remove_support, result.failure.?.reason);
         try std.testing.expectEqual(null, result.player_inventory.?.material);
-        try std.testing.expectEqual(rules.BlockType.stone, state.zones.cellAt(cell).?.material);
+        try std.testing.expectEqual(rules.BlockType.stone, state.modified_chunks.get(id).?.content.getBlock(world_module.splitBlockCoords(cell)[1]));
     }
 
     const remove: BlockOperation = .{ .block = independent, .action = .remove };
@@ -11808,6 +11788,167 @@ test "quarry removal orders public lower holes and independent external support 
     try std.testing.expectEqual(rules.BlockType.metal_ore, service.worker_state.zones.cellAt(upper).?.material);
     try std.testing.expectEqual(rules.BlockType.planks, service.worker_state.zones.cellAt(.{ 41, 40, 49 }).?.material);
     try std.testing.expectEqual(null, service.worker_state.zones.cellAt(.{ 42, 40, 48 }));
+}
+
+test "certified quarry public top removal skips cold outside structural data and preserves inventory replay" {
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    const builder = try f.service.createClient();
+    builder.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    const source: [3]u32 = .{ 10, 10, 48 };
+    const outside: [3]u32 = .{ 35, 10, 48 };
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = source, .action = .{ .put = .planks } }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = outside, .action = .{ .put = .pallet } }));
+    try PersistenceFixture.registerZone(builder, .{ .bounds = .{ .min = .{ 10, 10, 45 }, .size = .{ 2, 1, 5 } } });
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    const state = &f.service.worker_state;
+    try std.testing.expectEqual(@as(u32, 0), state.modified_chunks.count());
+    try std.testing.expectEqual(@as(?u32, 48), state.zones.highestOccupiedLayer(1));
+    const outside_id = f.layout.encodeChunkCoords(world_module.splitBlockCoords(outside)[0]);
+    const outside_before = (try f.store.readChunk(a, outside_id)).?;
+    defer a.free(outside_before);
+    // This saved constructed root is inside the ordinary discovery window but
+    // unavailable. A support fetch would block the command or fail its save fence.
+    try f.service.read_failed.put(a, outside_id, error.ChecksumMismatch);
+    const miner = try f.service.createClient();
+    const removal: BlockOperation = .{ .block = source, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } };
+    const command = miner.nextExternalCommand();
+    const collections = world_module.Testing.constructed_collection_calls.load(.monotonic);
+    _ = try miner.trySubmitOperationCommand(command, removal, null);
+    _ = try miner.trySubmitOperationCommand(command, removal, null);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    const replay = try miner.trySubmitOperationCommand(command, removal, null);
+    try std.testing.expectEqual(.replayed, replay.disposition);
+    try std.testing.expectEqual(OperationStatus.success, replay.outcome.?.operation.status);
+    try std.testing.expectEqual(@as(?rules.BlockType, .planks), replay.outcome.?.operation.mined_type);
+    try std.testing.expect(state.certified_extraction_calls != 0);
+    // Immutable-material protection and source preflight each read the target.
+    try std.testing.expectEqual(2 * state.certified_extraction_calls, state.certified_extraction_source_reads);
+    try std.testing.expectEqual(@as(u64, 0), state.certified_extraction_guard_reads);
+    try std.testing.expectEqual(@as(u64, 0), state.ordinary_validation_calls);
+    try std.testing.expectEqual(collections, world_module.Testing.constructed_collection_calls.load(.monotonic));
+    try std.testing.expect(!state.modified_chunks.contains(outside_id));
+    try std.testing.expect(!f.service.read_pending.contains(outside_id));
+    try std.testing.expectEqual(error.ChecksumMismatch, f.service.read_failed.get(outside_id).?);
+    try std.testing.expectEqual(@as(?u32, 47), state.zones.highestOccupiedLayer(1));
+    try std.testing.expectEqual(null, state.zones.cellAt(source));
+    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.planks)), f.service.players.get(1).?.inventory);
+    const outside_after = (try f.store.readChunk(a, outside_id)).?;
+    defer a.free(outside_after);
+    try std.testing.expectEqualSlices(u8, outside_before, outside_after);
+    const rejected = try PersistenceFixture.operationResult(miner, .{ .block = .{ 10, 10, 47 }, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } });
+    try std.testing.expectEqual(OperationStatus.inventory_mismatch, rejected.status);
+    try std.testing.expectEqual(@as(?u32, 47), state.zones.highestOccupiedLayer(1));
+    try std.testing.expect(miner.acknowledgeExternalCommand(command));
+    try std.testing.expectError(error.StaleCommand, miner.trySubmitOperationCommand(command, removal, null));
+    _ = f.service.read_failed.remove(outside_id);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.planks)), f.service.restoredPlayer(1).?.inventory);
+    try std.testing.expectEqual(@as(?u32, 47), f.service.worker_state.zones.highestOccupiedLayer(1));
+    try std.testing.expectEqual(null, f.service.worker_state.zones.cellAt(source));
+}
+
+test "certified quarry public frontier advances at physical removal and survives sparse exhaustion and competing commands" {
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    var miner = try f.service.createClient();
+    const bounds: extraction_zone.Bounds = .{ .min = .{ 10, 10, 45 }, .size = .{ 2, 1, 5 } };
+    try PersistenceFixture.registerZone(miner, .{ .bounds = bounds });
+    // An admitted harmless lower hole does not move the current frontier.
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(miner, .{ .block = .{ 11, 10, 45 }, .action = .remove }));
+    try std.testing.expectEqual(@as(?u32, 47), f.service.worker_state.zones.highestOccupiedLayer(1));
+    for ([_]u32{ 47, 46 }) |layer| {
+        for ([_]u32{ 11, 10 }, 0..) |x, index| {
+            const state = &f.service.worker_state;
+            const ordinary = state.ordinary_validation_calls;
+            const certified = state.certified_extraction_calls;
+            const reads = state.certified_extraction_source_reads;
+            const collections = world_module.Testing.constructed_collection_calls.load(.monotonic);
+            const result = try PersistenceFixture.operationResult(miner, .{ .block = .{ x, 10, layer }, .action = .remove });
+            try std.testing.expectEqual(OperationStatus.success, result.status);
+            try std.testing.expectEqual(@as(?rules.BlockType, .crushed_stone), result.mined_type);
+            try std.testing.expect(state.certified_extraction_calls > certified);
+            try std.testing.expectEqual(2 * (state.certified_extraction_calls - certified), state.certified_extraction_source_reads - reads);
+            try std.testing.expectEqual(ordinary, state.ordinary_validation_calls);
+            try std.testing.expectEqual(collections, world_module.Testing.constructed_collection_calls.load(.monotonic));
+            try std.testing.expectEqual(@as(?u32, if (index == 0) layer else layer - 1), state.zones.highestOccupiedLayer(1));
+        }
+        try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+        try f.reopen();
+        try std.testing.expectEqual(@as(?u32, layer - 1), f.service.worker_state.zones.highestOccupiedLayer(1));
+        miner = try f.service.createClient();
+    }
+    const competitor = try f.service.createClient();
+    const final: BlockOperation = .{ .block = .{ 10, 10, 45 }, .action = .remove };
+    const first = miner.nextExternalCommand();
+    const second = competitor.nextExternalCommand();
+    _ = try miner.trySubmitOperationCommand(first, final, null);
+    _ = try competitor.trySubmitOperationCommand(second, final, null);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    const won = (try miner.trySubmitOperationCommand(first, final, null)).outcome.?.operation;
+    const lost = (try competitor.trySubmitOperationCommand(second, final, null)).outcome.?.operation;
+    try std.testing.expectEqual(OperationStatus.success, won.status);
+    try std.testing.expectEqual(OperationStatus.already_removed, lost.status);
+    try std.testing.expectEqual(null, lost.mined_type);
+    try std.testing.expectEqual(null, f.service.worker_state.zones.highestOccupiedLayer(1));
+    try f.reopen();
+    try std.testing.expectEqual(null, f.service.worker_state.zones.highestOccupiedLayer(1));
+    try std.testing.expectEqualDeep(bounds, f.service.worker_state.zones.recordAt(final.block).?.bounds);
+    try std.testing.expectEqual(@as(usize, 0), f.service.worker_state.zones.material_counts.occupied);
+}
+
+test "certified quarry public cold endpoint removal reverts a maximum road across the wrapped seam" {
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    const builder = try f.service.createClient();
+    const width = f.layout.size_in_blocks[0];
+    const z: u32 = f.layout.size_in_blocks[2] / 2;
+    const high: [3]u32 = .{ width - 1, 65, z };
+    const length = @import("roads.zig").maximum_length;
+    const low: [3]u32 = .{ length, 65, z - 1 };
+    for (0..length + 1) |offset| try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = .{ @intCast((width - 1 + offset) % width), 65, z - 1 }, .action = .{ .put = .snow } }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = .{ low[0], low[1], z - 2 }, .action = .{ .put = .snow } }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = high, .action = .{ .put = .country_road_solid } }));
+    for (0..length) |x| try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = .{ @intCast(x), 65, z }, .action = .{ .put = .country_road_adaptive } }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = low, .action = .{ .put = .country_road_solid } }));
+    try PersistenceFixture.registerZone(builder, .{ .bounds = .{ .min = high, .size = .{ 1, 1, 1 } } });
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    try std.testing.expectEqual(@as(u32, 0), f.service.worker_state.modified_chunks.count());
+    const run_id = f.layout.encodeChunkId(0, 2, z / CHUNK_SIZE);
+    const before = (try f.store.readChunk(a, run_id)).?;
+    defer a.free(before);
+    var decoded_before = try format.decodeChunk(a, f.store.world_uuid, before, f.store.dimensions);
+    defer decoded_before.deinit(a);
+    var metadata_before = try format.decodeMetadata(a, decoded_before.blocks, decoded_before.metadata, f.store.dimensions);
+    defer metadata_before.deinit(a);
+    try std.testing.expectEqual(@as(usize, length), metadata_before.roads.len);
+    for (metadata_before.roads) |road| try std.testing.expectEqual(@as(u32, length), road.formation.?.length);
+    const miner = try f.service.createClient();
+    const removed = try PersistenceFixture.operationResult(miner, .{ .block = high, .action = .remove });
+    try std.testing.expectEqual(OperationStatus.success, removed.status);
+    try std.testing.expectEqual(@as(?rules.BlockType, .country_road_solid), removed.mined_type);
+    try std.testing.expectEqual(@as(u64, 0), f.service.worker_state.ordinary_validation_calls);
+    try std.testing.expect(f.service.worker_state.certified_extraction_calls != 0);
+    const run = f.service.worker_state.modified_chunks.get(run_id).?;
+    try std.testing.expectEqual(@as(usize, length), run.metadata.roads.items.len);
+    for (run.metadata.roads.items) |road| try std.testing.expectEqual(null, road.slope);
+    try std.testing.expectEqual(null, f.service.worker_state.zones.highestOccupiedLayer(1));
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    const after = (try f.store.readChunk(a, run_id)).?;
+    defer a.free(after);
+    var decoded_after = try format.decodeChunk(a, f.store.world_uuid, after, f.store.dimensions);
+    defer decoded_after.deinit(a);
+    var metadata_after = try format.decodeMetadata(a, decoded_after.blocks, decoded_after.metadata, f.store.dimensions);
+    defer metadata_after.deinit(a);
+    try std.testing.expect(decoded_after.revision > decoded_before.revision);
+    for (metadata_after.roads) |road| try std.testing.expectEqual(null, road.formation);
+    try std.testing.expectEqual(null, f.service.worker_state.zones.highestOccupiedLayer(1));
 }
 
 test "extraction near publication shares one exact-base delta with miner and observer" {
@@ -18702,7 +18843,7 @@ fn waitWarehouseCommand(client: *Client, submission: commands.Submission, payloa
     return error.TestWarehouseTimeout;
 }
 
-test "warehouse quarry support restores legacy registrations while refusing new ones" {
+test "warehouse quarry support rejects fabricated restored registrations on quarry floors" {
     const a = std.testing.allocator;
     var fixture: WarehousePersistenceTest = undefined;
     try fixture.init();
@@ -18710,12 +18851,11 @@ test "warehouse quarry support restores legacy registrations while refusing new 
     const authority = &fixture.authority;
     const service = &authority.service;
     const state = &service.worker_state;
-    const original = try state.warehouses.register(a, try authority.base(.{ 10, 10, 70 }, .{ 1, 1 }), .dirt);
+    _ = try state.warehouses.register(a, try authority.base(.{ 10, 10, 70 }, .{ 1, 1 }), .dirt);
     const candidate: [3]u32 = .{ 14, 10, 70 };
     _ = try authority.base(candidate, .{ 1, 1 });
     state.zones = .init(test_layout.size_in_blocks);
-    // Seed the permissive saved state directly: both an existing registration
-    // and an ordinary pallet have occupied quarry floors outside their bodies.
+    // Bypass admission to test rejection of a semantically invalid stored floor.
     _ = try state.zones.register(a, .{ .min = .{ 10, 10, 69 }, .size = .{ 5, 1, 1 } }, .{}, &.{
         .{ .cell = .{ 10, 10, 69 }, .value = .{ .material = .stone } },
         .{ .cell = .{ 14, 10, 69 }, .value = .{ .material = .stone } },
@@ -18727,24 +18867,17 @@ test "warehouse quarry support restores legacy registrations while refusing new 
     try service.beginCapture(1, false);
     try BlueprintJournalBudgetTest.waitJob(service);
     try fixture.store.compact();
-    const restored = try WorldDataService.createPersistent(std.testing.io, a, &test_layout, .flat, &fixture.store, .{});
-    defer restored.destroy();
-    try std.testing.expectEqualDeep(original.geometry, restored.worker_state.warehouses.records.get(original.identity.id).?.geometry);
-    const zone_revision = restored.worker_state.zones.revision;
-    const warehouse_revision = restored.worker_state.warehouses.revision;
-    const client = try restored.createClient();
-    const payload: warehouse_commands.Payload = .{ .actor = .{ .viewpoint = WarehouseAuthorityFixture.view(candidate) }, .action = .{ .register = .{ .aim_cell = candidate, .material = .dirt } } };
-    const result = try waitWarehouseCommand(client, try client.trySubmitWarehouse(payload), payload);
-    try std.testing.expectEqual(.rejected, result.status);
-    try std.testing.expectEqual(warehouse_commands.Rejection.invalid_support, result.rejection.?);
-    try std.testing.expectEqual(@as(u32, 1), restored.worker_state.warehouses.records.count());
-    try std.testing.expectEqual(warehouse_revision, restored.worker_state.warehouses.revision);
-    try std.testing.expectEqual(zone_revision, restored.worker_state.zones.revision);
+    const saved_zones = try a.dupe(u8, fixture.store.zones);
+    defer a.free(saved_zones);
+    const saved_warehouses = try a.dupe(u8, fixture.store.warehouses);
+    defer a.free(saved_warehouses);
+    try std.testing.expectError(error.InvalidWarehouseTerrain, WorldDataService.createPersistent(std.testing.io, a, &test_layout, .flat, &fixture.store, .{}));
+    try std.testing.expectEqualSlices(u8, saved_zones, fixture.store.zones);
+    try std.testing.expectEqualSlices(u8, saved_warehouses, fixture.store.warehouses);
     try std.testing.expectEqual(@as(u64, 1), fixture.store.sequence);
-    try std.testing.expect(!restored.lifecycle.unsaved_work);
 }
 
-test "blueprint quarry support restores legacy progress and resumes with independent real support" {
+test "blueprint quarry support restores paid progress with an independent real support route" {
     const a = std.testing.allocator;
     var fixture: WarehousePersistenceTest = undefined;
     try fixture.init();
@@ -18757,8 +18890,9 @@ test "blueprint quarry support restores legacy progress and resumes with indepen
     const below: [3]u32 = .{ 10, 10, z - 1 };
     try seedQuarrySupportCell(service, below, .grass, false);
     _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = below, .size = .{ 1, 1, 1 } } });
-    // This stored site predates the new support guard. Its paid progress and
-    // target obligation remain valid save data even without independent support.
+    // The paid progress already has its real independent route before save.
+    const independent: [3]u32 = .{ 11, 10, z };
+    try seedQuarrySupportCell(service, independent, .limestone, false);
     try installFulfillmentTestSite(state, a, cell, .{ 1, 1, 2 }, &.{ .crushed_stone, .crushed_stone });
     try std.testing.expect(state.blueprints.fulfill(&test_layout, .{ .instance_id = 1, .cell_index = 1 }));
     const definition = state.blueprints.definitions.get(1).?;
@@ -18787,14 +18921,14 @@ test "blueprint quarry support restores legacy progress and resumes with indepen
     try std.testing.expectEqual(rules.BlockType.crushed_stone, restored.worker_state.blueprints.physicalAt(.{ 10, 10, z + 1 }).material);
     const client = try restored.createClient();
     const operation: BlockOperation = .{ .block = cell, .action = .{ .put = .crushed_stone }, .blueprint = .{ .instance_id = 1, .cell_index = 0 }, .player = .{ .id = 1, .expected_sequence = 0 } };
-    const refused = try PersistenceFixture.operationResult(client, operation);
-    try std.testing.expectEqual(OperationStatus.constraint_violation, refused.status);
-    try std.testing.expectEqual(@as(?rules.BlockType, .crushed_stone), refused.player_inventory.?.material);
+    var mismatched = operation;
+    mismatched.action = .{ .put = .planks };
+    const refused = try PersistenceFixture.operationResult(client, mismatched);
+    try std.testing.expectEqual(OperationStatus.inventory_mismatch, refused.status);
+    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.crushed_stone)), restored.players.get(1).?.inventory);
     try std.testing.expectEqual(saved_revision, restored.worker_state.blueprints.instances.get(1).?.revision);
     try std.testing.expectEqual(@as(u64, 1), fixture.store.sequence);
-    // A normal outside rock placement supplies an eligible cheap XY route;
-    // the existing target can progress without reapplication or cancellation.
-    try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = .{ 11, 10, z }, .action = .{ .put = .limestone } }));
+    // The existing target progresses without reapplication or cancellation.
     const filled = try PersistenceFixture.operationResult(client, operation);
     try std.testing.expectEqual(OperationStatus.success, filled.status);
     try std.testing.expectEqual(null, filled.player_inventory.?.material);
@@ -18803,7 +18937,7 @@ test "blueprint quarry support restores legacy progress and resumes with indepen
     try std.testing.expectEqual(@as(u64, 1), fixture.store.sequence);
 }
 
-test "blueprint quarry support excludes restored wrapped immutable floor claims without changing physical terrain" {
+test "extraction restore rejects fabricated exhausted wrapped immutable floor claims" {
     const a = std.testing.allocator;
     var fixture: WarehousePersistenceTest = undefined;
     try fixture.init();
@@ -18819,46 +18953,13 @@ test "blueprint quarry support excludes restored wrapped immutable floor claims 
         try state.ensureResident(a, @bitCast(coords));
         state.modified_chunks.getPtr(test_layout.encodeChunkCoords(@bitCast(coords))).?.chunk_revision += 1;
     }
-    // Old saves claim this physical immutable floor without transferring it.
+    // An exhausted claim still cannot cover canonical immutable terrain.
     _ = try state.zones.register(a, bounds, .{}, &.{});
-    // Each platform touches exactly one claimed floor cell, so both wrapped
-    // mask intervals must independently reject an application.
-    const probes = [_][3]u32{ .{ 1, 10, 3 }, .{ width - 2, 10, 3 } };
-    const alternative: [3]u32 = .{ 4, 10, 3 };
-    for (probes ++ .{alternative}) |cell| {
-        const coords, const local = world_module.splitBlockCoords(cell);
-        const chunk = state.modified_chunks.getPtr(test_layout.encodeChunkCoords(coords)).?;
-        try std.testing.expectEqual(OperationStatus.success, try chunk.tryApply(a, local, .remove));
-        chunk.chunk_revision += 1;
-    }
-    const saved: blueprint_runtime.SavedDefinition = .{ .id = 1, .owner = 1, .name = try a.dupe(u8, "Legacy floor"), .definition = .{ .size = .{ 1, 1, 1 }, .cells = try a.dupe(rules.BlockType, &.{.planks}), .target_count = 1 } };
-    try state.blueprints.insertDefinition(a, saved);
-    const op: blueprint_wire.Op = .{ .definition = .{ .id = 1, .owner = 1, .name = saved.name, .size = saved.definition.size, .cells = std.mem.sliceAsBytes(saved.definition.cells), .target_count = 1 } };
-    try service.reserveBlueprintJournal(op);
-    service.appendBlueprintJournal(op);
-    service.blueprint_library_bytes = saved.name.len + saved.definition.cells.len + 128;
     try service.beginCapture(1, false);
     try BlueprintJournalBudgetTest.waitJob(service);
     try fixture.store.compact();
-    const restored = try WorldDataService.createPersistent(std.testing.io, a, &test_layout, .flat, &fixture.store, .{});
-    defer restored.destroy();
-    const client = try restored.createClient();
-    for (probes) |origin| {
-        const refused = try waitQuarryTestBlueprint(client, try client.tryApplyBlueprint(1, 1, origin, 1));
-        try std.testing.expectEqual(.invalid, refused.status);
-        try std.testing.expectEqual(.foundation, refused.rejection.?.code);
-        const claimed: [3]u32 = .{ if (origin[0] == 1) 0 else width - 1, 10, 0 };
-        try std.testing.expectEqualDeep(claimed, refused.rejection.?.cell.?);
-        try std.testing.expectEqual(@as(u32, 0), restored.worker_state.blueprints.instances.count());
-        try std.testing.expectEqual(@as(u64, 1), fixture.store.sequence);
-    }
-    var physical: ReadContext = .{ .state = &restored.worker_state, .allocator = a };
-    defer physical.deinit();
-    try std.testing.expectEqual(rules.BlockType.deeprock, physical.reader().get(.{ width - 1, 10, 0 }).?);
-    try std.testing.expectEqual(rules.BlockType.deeprock, physical.reader().get(.{ 0, 10, 0 }).?);
-    try std.testing.expect(physical.reader().isImmutable(.{ 0, 10, 0 }));
-    const accepted = try waitQuarryTestBlueprint(client, try client.tryApplyBlueprint(1, 1, alternative, 3));
-    try std.testing.expectEqual(.success, accepted.status);
+    try std.testing.expectError(error.InvalidExtractionZoneTerrain, WorldDataService.createPersistent(std.testing.io, a, &test_layout, .flat, &fixture.store, .{}));
+    try std.testing.expectEqual(@as(u64, 1), fixture.store.sequence);
 }
 
 test "warehouse authority public dispatcher saves retried stock and player transfers at one fence" {
@@ -19622,26 +19723,16 @@ fn waitForExtractionClientView(client: *Client, view: *world_module.World, coord
     return error.TestZoneViewTimeout;
 }
 
-test "extraction legacy permissive zones restore without material readmission or save mutation" {
+test "extraction restore rejects fabricated immutable floor claims without changing saved data" {
     const a = std.testing.allocator;
     const f = try PersistenceFixture.init(.{});
-    var service_live = true;
-    defer if (service_live) f.deinit() else f.deinitStopped();
     f.service.destroy();
-    service_live = false;
+    defer f.deinitStopped();
     const bounds: extraction_zone.Bounds = .{ .min = .{ 10, 10, 0 }, .size = .{ 3, 1, 5 } };
     const stone: [3]u32 = .{ 10, 10, 4 };
-    const leaf: [3]u32 = .{ 11, 10, 4 };
-    const water: [3]u32 = .{ 12, 10, 4 };
     var zones = extraction_zone_state.State.init(f.layout.size_in_blocks);
     defer zones.deinit(a);
-    // The old format legitimately claims the immutable floor while keeping its
-    // cells in world data, and owns water/no-item foliage above it.
-    _ = try zones.register(a, bounds, .{}, &.{
-        .{ .cell = stone, .value = .{ .material = .stone } },
-        .{ .cell = leaf, .value = .{ .material = .leaves } },
-        .{ .cell = water, .value = .{ .material = .water, .constructed = true } },
-    });
+    _ = try zones.register(a, bounds, .{}, &.{.{ .cell = stone, .value = .{ .material = .stone } }});
     const encoded_zones = try zone_wire.encodeState(a, &zones, .{});
     defer a.free(encoded_zones);
     var generator = try WorldGenerator.prepare(.flat, a, &f.layout);
@@ -19655,11 +19746,6 @@ test "extraction legacy permissive zones restore without material readmission or
         const local = world_module.splitBlockCoords(cell)[1];
         raw.content.blocks.blocks[local[2]][local[1]][local[0]] = .none;
     }
-    // An ordinary empty destination immediately above the old quarry remains
-    // subject to the new support rule, without rewriting its legacy contents.
-    const new_pallet: [3]u32 = .{ 10, 10, 5 };
-    const new_local = world_module.splitBlockCoords(new_pallet)[1];
-    raw.content.blocks.blocks[new_local[2]][new_local[1]][new_local[0]] = .none;
     const metadata = try format.encodeMetadata(a, .{});
     defer a.free(metadata);
     const id = f.layout.encodeChunkId(0, 0, 0);
@@ -19670,50 +19756,13 @@ test "extraction legacy permissive zones restore without material readmission or
     try f.store.appendChunk(record);
     _ = try f.store.commitSnapshot();
     try f.store.compact();
-    f.service = try WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, .{});
-    service_live = true;
-
+    // A checksum-valid v10 image does not make an immutable overlap extractable.
+    try std.testing.expectError(error.InvalidExtractionZoneTerrain, WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, .{}));
     try std.testing.expectEqual(@as(u64, 1), f.store.sequence);
     try std.testing.expectEqualSlices(u8, encoded_zones, f.store.zones);
-    const restored_raw = (try f.store.readChunk(a, id)).?;
-    defer a.free(restored_raw);
-    try std.testing.expectEqualSlices(u8, record, restored_raw);
-    try std.testing.expectEqual(rules.BlockType.leaves, f.service.worker_state.zones.cellAt(leaf).?.material);
-    try std.testing.expectEqual(rules.BlockType.water, f.service.worker_state.zones.cellAt(water).?.material);
-    try std.testing.expect(f.service.worker_state.zones.cellAt(water).?.constructed);
-    try std.testing.expect(f.service.worker_state.zones.recordAt(bounds.min) != null);
-    try std.testing.expectEqual(null, f.service.worker_state.zones.cellAt(bounds.min));
-
-    const client = try f.service.createClient();
-    client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
-    const unsupported = try PersistenceFixture.operationResult(client, .{ .block = new_pallet, .action = .{ .put = .pallet } });
-    try std.testing.expectEqual(OperationStatus.constraint_violation, unsupported.status);
-    try std.testing.expectEqual(rules.Reason.incompatible_support, unsupported.failure.?.reason);
-    const cleared = try PersistenceFixture.operationResult(client, .{ .block = leaf, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } });
-    try std.testing.expectEqual(OperationStatus.success, cleared.status);
-    try std.testing.expectEqual(null, cleared.mined_type);
-    try std.testing.expectEqual(null, cleared.player_inventory.?.material);
-    const collected = try PersistenceFixture.operationResult(client, .{ .block = water, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } });
-    try std.testing.expectEqual(OperationStatus.success, collected.status);
-    try std.testing.expectEqual(rules.BlockType.water, collected.player_inventory.?.material.?);
-    const floor = try PersistenceFixture.operationResult(client, .{ .block = bounds.min, .action = .remove });
-    try std.testing.expectEqual(OperationStatus.constraint_violation, floor.status);
-    try std.testing.expectEqual(rules.Reason.immutable_cell, floor.failure.?.reason);
-    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-    try f.reopen();
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.water)), f.service.restoredPlayer(1).?.inventory);
-    try std.testing.expectEqualDeep(bounds, f.service.worker_state.zones.records.items[0].bounds);
-    try std.testing.expectEqual(rules.BlockType.stone, f.service.worker_state.zones.cellAt(stone).?.material);
-    try std.testing.expectEqual(null, f.service.worker_state.zones.cellAt(leaf));
-    try std.testing.expectEqual(null, f.service.worker_state.zones.cellAt(water));
-    const after_load = try f.service.createClient();
-    const still_unsupported = try PersistenceFixture.operationResult(after_load, .{ .block = new_pallet, .action = .{ .put = .pallet } });
-    try std.testing.expectEqual(OperationStatus.constraint_violation, still_unsupported.status);
-    try std.testing.expectEqual(rules.Reason.incompatible_support, still_unsupported.failure.?.reason);
-    // Legacy manual mining still uses the physical world and ordinary yields.
-    const mined_stone = try PersistenceFixture.operationResult(after_load, .{ .block = stone, .action = .remove });
-    try std.testing.expectEqual(OperationStatus.success, mined_stone.status);
-    try std.testing.expectEqual(rules.BlockType.crushed_stone, mined_stone.mined_type.?);
+    const after = (try f.store.readChunk(a, id)).?;
+    defer a.free(after);
+    try std.testing.expectEqualSlices(u8, record, after);
 }
 
 test "extraction zone public mining retry saves protected air and exactly one inventory item" {

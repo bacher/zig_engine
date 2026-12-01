@@ -7536,6 +7536,67 @@ test "ordinary quarry placement real service refusal rolls prediction back and r
     try std.testing.expect(game.block_action_error.message(0) != null);
 }
 
+test "certified quarry player hold submits a valid top removal with distant zone and structural snapshots absent" {
+    const a = std.testing.allocator;
+    for ([_]player_interaction.Source{ .key, .mouse }) |input_source| {
+        const service = try WorldDataService.create(std.testing.io, a, &test_layout, .flat);
+        defer service.destroy();
+        var fixture: StreamingTest = .{};
+        fixture.init();
+        defer fixture.deinit();
+        const game = &fixture.game;
+        game.control_mode = .player;
+        game.world_client = try service.createClient();
+        const builder = try service.createClient();
+        const original = StreamingTest.toolTarget();
+        const target: [3]u32 = .{ original[0] + 30, original[1], original[2] - consts.CHUNK_SIZE / 2 };
+        const external: [3]u32 = .{ target[0] + 1, target[1], target[2] };
+        try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(builder, .{ .block = .{ external[0], external[1], external[2] - 1 }, .action = .remove })).status);
+        const bridge_floor: [3]u32 = .{ external[0] + 1, external[1], external[2] - 1 };
+        try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(builder, .{ .block = bridge_floor, .action = .remove })).status);
+        try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(builder, .{ .block = bridge_floor, .action = .{ .put = .limestone } })).status);
+        const source_floor: [3]u32 = .{ target[0], target[1], target[2] - 1 };
+        try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(builder, .{ .block = source_floor, .action = .remove })).status);
+        try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(builder, .{ .block = source_floor, .action = .{ .put = .limestone } })).status);
+        for ([_][3]u32{ target, .{ external[0] + 1, external[1], external[2] }, external }) |cell| try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(builder, .{ .block = cell, .action = .{ .put = .planks } })).status);
+        try StreamingTest.registerZone(builder, .{ .bounds = .{ .min = .{ target[0] - 64, target[1], target[2] }, .size = .{ 65, 1, 33 } } });
+        game.world_client.?.publishCheckpoint(.{ .id = game.player_id, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+        const coords, _ = world_module.splitBlockCoords(target);
+        const token = game.world_client.?.requestChunks(.{ coords[0], coords[1] }, coords[2], coords[2] + 1);
+        try fixture.subscribe(coords, token, .blocks);
+        try fixture.waitAndApplyPackages();
+        const world = &game.world.?;
+        try std.testing.expectEqual(@as(u32, 1), world.chunks.count());
+        const removal: world_module.BlockOperation = .{ .block = target, .action = .remove };
+        const roots = try world_module.tryCollectConstructed(a, &test_layout, &world.chunks, target);
+        defer a.free(roots);
+        // The visible external plank needs an unavailable neighboring chunk.
+        // Current local quarry discovery cannot establish its global top either.
+        try std.testing.expectEqual(world_module.OperationStatus.missing_data, world_module.validateCompletedEdit(a, world.reader(), &world.blueprints, roots, removal).status);
+        try std.testing.expectEqual(world_module.OperationStatus.success, world.previewOperation(removal).status);
+        fixture.camera.updatePosition(.{ 30.5, 0.5, 0.5 - consts.CHUNK_SIZE / 2 });
+        game.block_interaction.press(input_source);
+        game.updateBlockTool();
+        try std.testing.expect(game.block_interaction.holding != null);
+        const duration = game.block_interaction.holding.?.duration();
+        fixture.engine.frame_delta = duration - 0.01;
+        game.updateBlockTool();
+        try std.testing.expectEqual(@as(usize, 0), world.pending_operations.items.len);
+        fixture.engine.frame_delta = 0.01;
+        game.updateBlockTool();
+        try std.testing.expectEqual(@as(usize, 1), world.pending_operations.items.len);
+        try std.testing.expectEqual(voxel_chunk_module.BlockType.none, world.physicalBlock(target).?);
+        try std.testing.expectEqual(@as(?voxel_chunk_module.BlockType, .planks), game.heldMaterial());
+        game.flushBlockOperations();
+        try fixture.waitForBlockReconciliation();
+        try std.testing.expectEqual(@as(usize, 0), world.pending_operations.items.len);
+        try std.testing.expectEqual(@as(?voxel_chunk_module.BlockType, .planks), game.heldMaterial());
+        try std.testing.expectEqual(voxel_chunk_module.BlockType.none, world.physicalBlock(target).?);
+        try std.testing.expectEqual(voxel_chunk_module.BlockType.planks, world.physicalBlock(external).?);
+        try std.testing.expectEqual(null, game.block_action_error.message(0));
+    }
+}
+
 test "quarry outside removal and quarry removal orders real service roll stale player and observer predictions back" {
     const a = std.testing.allocator;
     for ([_]bool{ false, true }) |internal| for ([_]bool{ false, true }) |player| {

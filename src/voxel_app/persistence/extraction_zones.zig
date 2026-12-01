@@ -10,11 +10,9 @@ pub const Limits = struct {
     max_bytes: usize = 32 * 1024 * 1024,
     zone_budgets: geometry.Budgets = .{},
 };
-const magic = "ZGEXTR01";
+const magic = "ZGEXTR02";
 const header_size = 24;
-const zone_size = 25;
-// Format 9 readers expect a nonempty seven-bit resource mask. Quarries include all materials.
-const legacy_all_resources: u8 = 0x7f;
+const zone_size = 24;
 const chunk_header_size = 14;
 const custom_wire_material = 24;
 
@@ -106,7 +104,6 @@ pub fn encodeState(allocator: std.mem.Allocator, state: *const model.State, limi
         try record.bounds.validate(state.world_size, limits.zone_budgets);
         for (record.bounds.min) |coordinate| format.put(u32, bytes, &pos, coordinate);
         for (record.bounds.size) |count| format.put(u32, bytes, &pos, count);
-        format.put(u8, bytes, &pos, legacy_all_resources);
     }
     var ordered: [format.cell_count]model.BlockIndex = undefined;
     for (chunks[0..chunk_count]) |coords| {
@@ -181,8 +178,6 @@ fn read(allocator: std.mem.Allocator, bytes: []const u8, world_size: model.Cell,
         var bounds: model.Bounds = undefined;
         for (&bounds.min) |*coordinate| coordinate.* = try reader.int(u32);
         for (&bounds.size) |*count| count.* = try reader.int(u32);
-        const legacy_mask = try reader.int(u8);
-        if (legacy_mask == 0 or legacy_mask > legacy_all_resources) return error.InvalidExtractionZone;
         if (state) |owned| {
             _ = try owned.register(allocator, bounds, limits.zone_budgets, &.{});
         } else try bounds.validate(world_size, limits.zone_budgets);
@@ -244,10 +239,6 @@ fn sparseStateRoundtrip(a: std.mem.Allocator) !void {
     try std.testing.expect(state.removeCell(mined));
     const wire = try encodeState(a, &state, .{});
     defer a.free(wire);
-    const mask_index = header_size + zone_size - 1;
-    try std.testing.expectEqual(legacy_all_resources, wire[mask_index]);
-    // Older format 9 saves could select individual resources.
-    wire[mask_index] = 0b1001;
     try validate(wire, world_size, .{});
     var decoded = try decodeState(a, wire, world_size, .{});
     defer decoded.deinit(a);
@@ -261,7 +252,6 @@ fn sparseStateRoundtrip(a: std.mem.Allocator) !void {
     try std.testing.expectEqual(4242, decoded.chunk(soil_chunk).?.timed.events.items[0].due_tick);
     const roundtrip = try encodeState(a, &decoded, .{});
     defer a.free(roundtrip);
-    wire[mask_index] = legacy_all_resources;
     try std.testing.expectEqualSlices(u8, wire, roundtrip);
 }
 
@@ -269,35 +259,27 @@ test "extraction zones preserve seam claims protected air road shapes and deadli
     try std.testing.checkAllAllocationFailures(std.testing.allocator, sparseStateRoundtrip, .{});
 }
 
-test "extraction zone legacy masks validate decode and canonicalize all byte values" {
+test "extraction zone current schema rejects unsupported sources and older records" {
     const a = std.testing.allocator;
     const world_size: model.Cell = .{ 128, 128, 128 };
     var state = model.State.init(world_size);
     defer state.deinit(a);
-    const record = try state.register(a, .{ .min = .{ 10, 10, 10 }, .size = .{ 1, 1, 1 } }, .{}, &.{});
+    const cell: model.Cell = .{ 10, 10, 10 };
+    _ = try state.register(a, .{ .min = cell, .size = .{ 1, 1, 1 } }, .{}, &.{.{ .cell = cell, .value = .{ .material = .stone } }});
     const canonical = try encodeState(a, &state, .{});
     defer a.free(canonical);
-    const mask_index = header_size + zone_size - 1;
-    try std.testing.expectEqual(@as(u8, 0x7f), canonical[mask_index]);
     const wire = try a.dupe(u8, canonical);
     defer a.free(wire);
-
-    for (0..256) |mask| {
-        wire[mask_index] = @intCast(mask);
-        if (mask >= 1 and mask <= 127) {
-            try validate(wire, world_size, .{});
-            var decoded = try decodeState(a, wire, world_size, .{});
-            defer decoded.deinit(a);
-            try std.testing.expectEqualDeep(record, decoded.get(record.id).?);
-            const roundtrip = try encodeState(a, &decoded, .{});
-            defer a.free(roundtrip);
-            try std.testing.expectEqual(@as(u8, 0x7f), roundtrip[mask_index]);
-            try std.testing.expectEqualSlices(u8, canonical, roundtrip);
-        } else {
-            try std.testing.expectError(error.InvalidExtractionZone, validate(wire, world_size, .{}));
-            try std.testing.expectError(error.InvalidExtractionZone, decodeState(a, wire, world_size, .{}));
-        }
+    const flags_index = header_size + zone_size + chunk_header_size + 2;
+    for ([_]u8{ @intFromEnum(engine.voxel_chunk.BlockType.water), @intFromEnum(engine.voxel_chunk.BlockType.leaves), @intFromEnum(engine.voxel_chunk.BlockType.deeprock), @intFromEnum(engine.voxel_chunk.BlockType.packed_dirt) }) |material| {
+        wire[flags_index] = material;
+        try std.testing.expectError(error.InvalidExtractionZone, validate(wire, world_size, .{}));
+        try std.testing.expectError(error.InvalidExtractionZone, decodeState(a, wire, world_size, .{}));
     }
+    @memcpy(wire, canonical);
+    wire[7] = '1';
+    try std.testing.expectError(error.InvalidExtractionZone, validate(wire, world_size, .{}));
+    try std.testing.expectError(error.InvalidExtractionZone, decodeState(a, wire, world_size, .{}));
 }
 
 test "extraction zone save admission budgets future grass deadlines and formed roads" {

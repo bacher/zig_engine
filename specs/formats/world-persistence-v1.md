@@ -3,7 +3,9 @@
 This is the normative format reference for the
 [world-persistence feature spec](../features/world-persistence.md). It contains the existing
 binary layouts, encoding rules, compatibility policy, checksums, and metadata bounds
-for current format 9. Formats 1–8 are rejected as incompatible development worlds.
+for current format 10. Formats 1–9 are rejected as incompatible development worlds.
+Version 10 requires fully admitted quarries and preserves their extraction guarantee across
+all writers. Their zone image uses `ZGEXTR02` and omits the obsolete resource-mask byte.
 Version 9 adds extraction zone claims and owned cells to the shared snapshot. Version 8 added
 warehouse registrations, stock, accepted delivery cargo and capacity promises, and pallet
 material 23. Construction ownership transfers, retained
@@ -60,7 +62,7 @@ range, with actual decoding support for every accepted version. These are distin
 snapshot sequences, world ticks, and generator versions. The minimum is an engine support
 policy; a second per-file version field is not required for this initial design.
 
-The current writer and minimum reader both use version 9. Development formats 1–8
+The current writer and minimum reader both use version 10. Development formats 1–9
 are rejected before their gameplay records are interpreted. A version bump alone does
 not implement compatibility: incompatible changes must also raise the minimum unless
 the engine supplies every required older decoding path. Pre-release development saves
@@ -72,10 +74,9 @@ gameplay change also advances the write version and raises the minimum to exclud
 even when record layouts are unchanged. This world-level gate covers saved blueprint definitions
 and unfinished instances without independent rule-version fields or migration.
 
-The raw-resource item extension retains format 9 and inventory schema 1: IDs 16–19 now
-qualify as carried items and warehouse cargo, using the existing material bytes. No record
-layout changes. Current readers accept earlier format-9 saves under the current gameplay
-rules; earlier builds can reject saves containing the newly accepted item values.
+Raw-resource IDs 16–19 qualify as carried items and warehouse cargo using the existing
+material bytes and inventory schema 1. The extension originally landed in format 9;
+format 10 retains those values while excluding earlier worlds at the whole-world gate.
 
 Validate material membership before publishing a typed chunk, including chunks with no
 metadata. Accepted raw IDs are 0–6, 8–20, 23 (pallet), and 255. Legacy packed dirt ID 7 is reserved
@@ -237,7 +238,7 @@ Player records
 Blueprint-state byte length (u64), followed by blueprint checkpoint bytes
 Pending-work byte length (u64), followed by canonical pending-work keys
 Warehouse-state byte length (u64), followed by canonical warehouse/delivery snapshot bytes
-Extraction-zone byte length (u64), followed by canonical zone snapshot bytes (version 9)
+Extraction-zone byte length (u64), followed by canonical zone snapshot bytes (format 10)
 Chunk records
 Base physical checksum (32 bytes)
 ```
@@ -266,7 +267,7 @@ unaccounted bytes. The index and base chunk records are sorted by chunk ID with 
 each index identity and absolute offset must select the matching complete chunk record.
 Player records are sorted by player ID with no duplicates.
 The blueprint, pending-work, warehouse-state and extraction-zone length prefixes are present
-even when zero in version 9. Their bytes are outside the player-record and chunk-record
+even when zero. Their bytes are outside the player-record and chunk-record
 section lengths. Chunk-index absolute offsets account for all four sections.
 Their declared lengths are bounded before allocation
 and must fit the base's exact total extent.
@@ -393,7 +394,7 @@ header and directory entry under the existing creation/rotation durability contr
 Each transaction consists of header, complete global state, complete player array,
 blueprint-operation byte length (u64), blueprint operations, pending-work byte length
 (u64), canonical pending-work keys, warehouse-state prefix (u64), optional warehouse snapshot,
-extraction-zone prefix (u64, version 9), optional extraction-zone snapshot, changed chunk
+extraction-zone prefix (u64, format 10), optional extraction-zone snapshot, changed chunk
 records, and commit footer. For the warehouse and extraction-zone prefixes,
 `0xffffffffffffffff` retains the prior image and has no payload. Any other value gives the
 replacement image's byte length, including zero to clear it. The transaction header is
@@ -537,13 +538,13 @@ accepted cargo custody and completion state, not a full logistics scheduler.
 ### Extraction zones
 
 `persistence/extraction_zones.zig` defines the complete zone image. A zero-byte image is
-empty. A nonempty image starts with `ZGEXTR01` (8 bytes), zone revision (u64), zone count
+empty. A nonempty image starts with `ZGEXTR02` (8 bytes), zone revision (u64), zone count
 (u32), and occupied-chunk count (u32).
 
-Each zone record stores its minimum canonical X/Y/Z ([3]u32), inclusive extents ([3]u32),
-and a legacy resource mask (u8). Writers emit 0x7f. Readers accept historical masks from
-1 through 127 and load every record as a quarry covering all mineable materials. Zero and
-values with bit 7 set remain invalid. Records appear in creation order with one-based IDs.
+Each 24-byte zone record stores its minimum canonical X/Y/Z ([3]u32) and inclusive extents
+([3]u32). Records appear in creation order with one-based IDs. There is no resource mask
+or per-zone certification field. Supported-format quarries are certified by the checked
+registration/mutation history; the whole-world version gate excludes permissive records.
 
 Only chunks with occupied zone cells follow. Chunks are sorted by Z, Y, then X. Each chunk
 starts with canonical X/Y/Z chunk coordinates ([3]u32) and occupied cell count (u16). Each
@@ -554,10 +555,18 @@ with high endpoint ([3]u32), downhill direction (u8), formation length (u32), an
 index (u32). Flag bit 7 appends a pending grass deadline (u64) for bare soil. The enclosing
 base checksum, initial anchor, or WAL digest covers the entire image.
 
-Recovery rebuilds chunk claim references, support indexes and grass deadline queues.
-The zone bounds reserve original and excavated air. Each occupied cell must belong to one
-zone and have a corresponding hole in world-data. Immutable canonical deeprock remains
-with world-data. Zone state, terrain holes, and player inventory share one snapshot.
+Recovery rebuilds chunk claim references, support indexes, layer occupancy/frontiers, and
+grass deadline queues. The zone bounds reserve original and excavated air. Each occupied
+cell must have a supported quarry cargo outcome, belong to exactly one zone, and have a
+corresponding hole in world-data. A claim cannot intersect canonical immutable deeprock,
+even when exhausted. Warehouse floors cannot belong to a quarry. Zone state, terrain holes,
+and player inventory share one snapshot. Derived frontier counts are not serialized.
+
+The decoder validates schema and ownership/integrity fields; restore does not rerun every
+structural admission proof or certify arbitrary handcrafted geometry. The format-10 invariant
+comes from the sole checked authoritative registration and mutation paths. Base and WAL
+version mismatches both return the ordinary `UnsupportedFormat` error before world effects;
+opening an old save does not rewrite, truncate, or delete its data.
 
 ### Blueprint definitions and active instances
 
@@ -714,7 +723,7 @@ Player-section length (u64), followed by player records sorted by player ID
 Blueprint-state length (u64), followed by canonical blueprint checkpoint bytes
 Pending-work length (u64), followed by canonical pending-work keys
 Warehouse-state length (u64), followed by canonical warehouse/delivery snapshot bytes
-Extraction-zone length (u64), followed by canonical zone snapshot bytes (version 9)
+Extraction-zone length (u64), followed by canonical zone snapshot bytes (format 10)
 Initial override count (u64), followed by chunk records sorted by chunk ID
 ```
 

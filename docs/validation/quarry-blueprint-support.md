@@ -1,5 +1,10 @@
 # Quarry support for blueprint applications and fills
 
+This report records the implementation before the format-10 cutover on 2026-12-01.
+Current certification, client prediction, persistence rules, and replacements for permissive-save fixtures are in
+[certified quarry extraction](certified-quarry-extraction.md). Historical validation totals
+and behavior below describe that earlier stage.
+
 Implemented 2026-12-01 from `c08b8ac` (merged #81) for R19/AC28.
 
 Application snapshots copy raw terrain, which omits quarry-owned contents, and retain

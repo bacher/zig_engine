@@ -1,5 +1,10 @@
 # Quarry support for new ordinary placements
 
+This report records the implementation before the format-10 cutover on 2026-12-01.
+Current certification, client prediction, persistence rules, and replacements for permissive-save fixtures are in
+[certified quarry extraction](certified-quarry-extraction.md). Historical validation totals
+and behavior below describe that earlier stage.
+
 Implemented 2026-12-01 for new ordinary placements and warehouse registration under R19/AC28.
 
 The shared ordinary validator has an explicit support view per instance. New puts use

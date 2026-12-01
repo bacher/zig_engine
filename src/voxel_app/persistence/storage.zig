@@ -727,7 +727,8 @@ pub const Store = struct {
             var header: [120]u8 = undefined;
             try file.read(&header, 0);
             const version = get(u32, &header, 8);
-            if (!std.mem.eql(u8, header[0..8], "ZGWAL\x00\x00\x00") or version < format.minimum_readable_version or version > format.current_write_version or get(u32, &header, 12) != 120 or !std.mem.eql(u8, header[16..32], &self.world_uuid)) return error.Corruption;
+            if (version < format.minimum_readable_version or version > format.current_write_version) return error.UnsupportedFormat;
+            if (!std.mem.eql(u8, header[0..8], "ZGWAL\x00\x00\x00") or get(u32, &header, 12) != 120 or !std.mem.eql(u8, header[16..32], &self.world_uuid)) return error.Corruption;
             var h = hasher("ZGW-WALHDR-1\x00");
             h.update(header[0..88]);
             var digest: Digest = undefined;
@@ -2191,7 +2192,7 @@ test "nested creation propagates mkdir namespace and fullflush failures without 
     }
 }
 
-test "version eight development worlds are rejected by both base and WAL gates" {
+test "version nine development worlds are rejected read only by both base and WAL gates" {
     const a = std.testing.allocator;
     var model = io.Model.init(a);
     defer model.deinit();
@@ -2202,13 +2203,28 @@ test "version eight development worlds are rejected by both base and WAL gates" 
     const original_base = try readAlloc(a, f.store.base, 0, try f.store.base.size());
     defer a.free(original_base);
     var old_header: [120]u8 = original_base[0..120].*;
-    put(u32, &old_header, 8, 8);
+    put(u32, &old_header, 8, 9);
     try f.store.base.write(&old_header, 0);
     const wal_name = try a.dupeZ(u8, f.store.segments.items[0].name);
     defer a.free(wal_name);
     const original_wal = f.store.segments.items[0].header;
     f.store.deinit();
     try std.testing.expectError(error.UnsupportedFormat, Store.open(a, f.path, .{}));
+    {
+        const dir = try io.Directory.open(f.path);
+        defer dir.close();
+        const base = try dir.file("world.base", false);
+        defer base.close();
+        const rejected = try readAlloc(a, base, 0, try base.size());
+        defer a.free(rejected);
+        try std.testing.expectEqualSlices(u8, &old_header, rejected[0..120]);
+        try std.testing.expectEqualSlices(u8, original_base[120..], rejected[120..]);
+        const wal = try dir.file(wal_name, false);
+        defer wal.close();
+        var header: [120]u8 = undefined;
+        try wal.read(&header, 0);
+        try std.testing.expectEqualSlices(u8, &original_wal, &header);
+    }
     {
         const dir = try io.Directory.open(f.path);
         defer dir.close();
@@ -2227,18 +2243,27 @@ test "version eight development worlds are rejected by both base and WAL gates" 
         const wal = try dir.file(wal_name, false);
         defer wal.close();
         var header = original_wal;
-        put(u32, &header, 8, 8);
+        put(u32, &header, 8, 9);
         var h = hasher("ZGW-WALHDR-1\x00");
         h.update(header[0..88]);
         h.final(header[88..120]);
         try wal.write(&header, 0);
     }
-    try std.testing.expectError(error.Corruption, Store.open(a, f.path, .{}));
+    try std.testing.expectError(error.UnsupportedFormat, Store.open(a, f.path, .{}));
     {
         const dir = try io.Directory.open(f.path);
         defer dir.close();
         const wal = try dir.file(wal_name, false);
         defer wal.close();
+        var rejected: [120]u8 = undefined;
+        try wal.read(&rejected, 0);
+        try std.testing.expectEqual(@as(u32, 9), get(u32, &rejected, 8));
+        try std.testing.expectEqual(@as(u64, 120), try wal.size());
+        const base = try dir.file("world.base", false);
+        defer base.close();
+        const rejected_base = try readAlloc(a, base, 0, try base.size());
+        defer a.free(rejected_base);
+        try std.testing.expectEqualSlices(u8, original_base, rejected_base);
         try wal.write(&original_wal, 0);
     }
     f.store = try Store.open(a, f.path, .{});

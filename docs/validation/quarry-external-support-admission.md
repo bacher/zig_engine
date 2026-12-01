@@ -1,5 +1,10 @@
 # Quarry external support admission
 
+This report records the implementation before the format-10 cutover on 2026-12-01.
+Current certification, client prediction, persistence rules, and replacements for permissive-save fixtures are in
+[certified quarry extraction](certified-quarry-extraction.md). Historical validation totals
+and behavior below describe that earlier stage.
+
 The new-registration check implements AC26's external final-empty condition. It reuses
 the ordinary structural validator through a read-only completed-world view that masks
 the candidate and existing quarry volumes as air. Terrain transfer and the material screen

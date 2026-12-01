@@ -1,5 +1,10 @@
 # Quarry support for outside destructive edits
 
+This report records the implementation before the format-10 cutover on 2026-12-01.
+Current certification, client prediction, persistence rules, and replacements for permissive-save fixtures are in
+[certified quarry extraction](certified-quarry-extraction.md). Historical validation totals
+and behavior below describe that earlier stage.
+
 Implemented 2026-12-01 for the outside-removal portion of R19/AC28.
 
 Ordinary removals keep their current physical proof. An additional pass checks affected

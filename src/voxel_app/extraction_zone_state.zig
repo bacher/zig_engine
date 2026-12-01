@@ -4,6 +4,7 @@ const engine = @import("engine");
 const geometry = @import("extraction_zone.zig");
 const transformations = @import("block_transformations.zig");
 const boundary_mask = @import("boundary_mask.zig");
+const quarry_outcome = @import("quarry_outcome.zig");
 const chunk_size = engine.chunk_utils.CHUNK_SIZE;
 
 pub const Cell = geometry.Cell;
@@ -23,10 +24,7 @@ pub const OwnedCell = struct {
     grass_due: ?transformations.Tick = null,
 
     pub fn valid(self: OwnedCell, world_size: Cell) bool {
-        switch (self.material) {
-            .none, .deeprock, .packed_dirt => return false,
-            else => {},
-        }
+        if (quarry_outcome.forSource(self.material) == null) return false;
         if (self.grass_due != null and self.material != .dirt) return false;
         if (self.slope) |slope| {
             if (self.material != .custom or slope.length == 0 or slope.section >= slope.length) return false;
@@ -146,8 +144,36 @@ pub fn worldCell(coords: Cell, index: BlockIndex) Cell {
 }
 
 pub const State = struct {
+    /// Derived from occupied cells, never serialized or published as a certificate.
+    /// A layer is advanced at physical removal, independently of future task phases.
+    const Frontier = struct {
+        counts: []usize,
+        highest: ?u32 = null,
+
+        fn add(self: *Frontier, layer: u32) void {
+            self.counts[layer] += 1;
+            self.highest = if (self.highest) |highest| @max(highest, layer) else layer;
+        }
+
+        fn remove(self: *Frontier, layer: u32) void {
+            std.debug.assert(self.counts[layer] != 0);
+            self.counts[layer] -= 1;
+            if (self.highest != layer or self.counts[layer] != 0) return;
+            var next = layer;
+            while (next != 0) {
+                next -= 1;
+                if (self.counts[next] != 0) {
+                    self.highest = next;
+                    return;
+                }
+            }
+            self.highest = null;
+        }
+    };
+
     world_size: Cell = .{ 0, 0, 0 },
     records: std.ArrayList(Record) = .empty,
+    frontiers: std.ArrayList(Frontier) = .empty,
     by_chunk: std.AutoHashMapUnmanaged(Cell, Chunk) = .empty,
     grass_chunks: std.AutoHashMapUnmanaged(Cell, void) = .empty,
     material_counts: MaterialCounts = .{},
@@ -161,6 +187,8 @@ pub const State = struct {
         var values = self.by_chunk.valueIterator();
         while (values.next()) |value| value.deinit(allocator);
         self.by_chunk.deinit(allocator);
+        for (self.frontiers.items) |frontier| allocator.free(frontier.counts);
+        self.frontiers.deinit(allocator);
         self.records.deinit(allocator);
         self.grass_chunks.deinit(allocator);
         self.* = .{};
@@ -204,6 +232,22 @@ pub const State = struct {
         return entry.cells.get(cellIndex(cell));
     }
 
+    /// Constant-time query over the complete authoritative zone, including
+    /// distant chunks. Empty zones have no layer but retain their permanent claim.
+    pub fn highestOccupiedLayer(self: *const State, id: Id) ?u32 {
+        const record = self.get(id) orelse return null;
+        return if (self.frontiers.items[@intCast(id - 1)].highest) |layer| record.bounds.min[2] + layer else null;
+    }
+
+    /// The caller must own a fully admitted/restored current-format State. This
+    /// checks current physical ownership as well as the frontier; claims alone
+    /// (including exhausted boxes) never authorize simplified removal.
+    pub fn isTopLayerSource(self: *const State, cell: Cell) bool {
+        if (self.cellAt(cell) == null) return false;
+        const record = self.recordAt(cell) orelse return false;
+        return self.highestOccupiedLayer(record.id) == cell[2];
+    }
+
     /// Only the prepared road plan mutates through this pointer. Its caller must
     /// record each slope change with markCellChanged in the same worker turn.
     pub fn cellPtr(self: *State, cell: Cell) ?*OwnedCell {
@@ -239,6 +283,8 @@ pub const State = struct {
         const entry = self.by_chunk.getPtr(coords) orelse return false;
         const index = cellIndex(cell);
         const removed = entry.cells.fetchRemove(index) orelse return false;
+        const record = self.recordAt(cell).?;
+        self.frontiers.items[@intCast(record.id - 1)].remove(cell[2] - record.bounds.min[2]);
         if (removed.value.constructed) {
             _ = entry.constructed.swapRemove(std.mem.indexOfScalar(BlockIndex, entry.constructed.items, index).?);
         }
@@ -338,6 +384,11 @@ pub const State = struct {
 
         const id = try std.math.add(u64, self.records.items.len, 1);
         try self.records.ensureUnusedCapacity(allocator, 1);
+        try self.frontiers.ensureUnusedCapacity(allocator, 1);
+        var frontier: Frontier = .{ .counts = try allocator.alloc(usize, bounds.size[2]) };
+        errdefer allocator.free(frontier.counts);
+        @memset(frontier.counts, 0);
+        for (source) |item| frontier.add(item.cell[2] - bounds.min[2]);
         var chunks = bounds.chunks(self.world_size);
         var new_count: u32 = 0;
         while (chunks.next()) |coords| {
@@ -376,6 +427,7 @@ pub const State = struct {
 
         const record: Record = .{ .id = id, .bounds = bounds };
         self.records.appendAssumeCapacity(record);
+        self.frontiers.appendAssumeCapacity(frontier);
         chunks = bounds.chunks(self.world_size);
         while (chunks.next()) |coords| {
             const entry = self.by_chunk.getPtr(coords).?;
@@ -399,7 +451,8 @@ pub const State = struct {
     /// Recovery populates the sparse occupied state once all claims are rebuilt.
     /// Call finishRestore before publishing it to timer readers.
     pub fn restoreCell(self: *State, allocator: std.mem.Allocator, cell: Cell, value: OwnedCell) !void {
-        if (self.recordAt(cell) == null or !value.valid(self.world_size)) return error.InvalidCell;
+        const record = self.recordAt(cell) orelse return error.InvalidCell;
+        if (!value.valid(self.world_size)) return error.InvalidCell;
         const coords = cellChunk(cell);
         const entry = self.by_chunk.getPtr(coords).?;
         const index = cellIndex(cell);
@@ -413,6 +466,7 @@ pub const State = struct {
             if (entry.timed.events.items.len == 0) try self.grass_chunks.put(allocator, coords, {});
         }
         entry.addAssumeCapacity(index, value);
+        self.frontiers.items[@intCast(record.id - 1)].add(cell[2] - record.bounds.min[2]);
         self.material_counts.add(value);
     }
 
@@ -447,4 +501,47 @@ fn claimWithCells(a: std.mem.Allocator) !void {
 
 test "sparse extraction ownership preserves provenance and protected air across the seam" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, claimWithCells, .{});
+}
+
+test "extraction frontier tracks sparse layers physical removals and restoration without query allocations" {
+    const a = std.testing.allocator;
+    var state = State.init(.{ 128, 128, 128 });
+    defer state.deinit(a);
+    const bounds: Bounds = .{ .min = .{ 127, 10, 8 }, .size = .{ 2, 1, 112 } };
+    const low: Cell = .{ 127, 10, 9 };
+    const middle: Cell = .{ 0, 10, 37 };
+    const top: Cell = .{ 127, 10, 102 };
+    const peer: Cell = .{ 0, 10, 102 };
+    const record = try state.register(a, bounds, .{}, &.{
+        .{ .cell = low, .value = .{ .material = .stone } },
+        .{ .cell = middle, .value = .{ .material = .coal } },
+        .{ .cell = top, .value = .{ .material = .planks, .constructed = true } },
+        .{ .cell = peer, .value = .{ .material = .limestone } },
+    });
+    const empty = try state.register(a, .{ .min = .{ 1, 10, 8 }, .size = .{ 1, 1, 112 } }, .{}, &.{});
+    try std.testing.expectEqual(@as(?u32, 102), state.highestOccupiedLayer(record.id));
+    try std.testing.expectEqual(null, state.highestOccupiedLayer(empty.id));
+    try std.testing.expect(state.isTopLayerSource(top) and state.isTopLayerSource(peer));
+    try std.testing.expect(!state.isTopLayerSource(low) and !state.isTopLayerSource(.{ 127, 10, 119 }));
+    try std.testing.expect(state.removeCell(low));
+    try std.testing.expectEqual(@as(?u32, 102), state.highestOccupiedLayer(record.id));
+    try std.testing.expect(state.removeCell(top));
+    try std.testing.expect(!state.removeCell(top));
+    try std.testing.expect(state.isTopLayerSource(peer));
+    try std.testing.expect(state.removeCell(peer));
+    try std.testing.expectEqual(@as(?u32, 37), state.highestOccupiedLayer(record.id));
+    try std.testing.expect(state.isTopLayerSource(middle));
+    try std.testing.expect(state.removeCell(middle));
+    try std.testing.expectEqual(null, state.highestOccupiedLayer(record.id));
+    try std.testing.expectEqual(record.id, state.recordAt(top).?.id);
+    // Recovery arrives in chunk/index order, which need not be layer order.
+    try state.restoreCell(a, top, .{ .material = .limestone });
+    try state.restoreCell(a, low, .{ .material = .stone });
+    try std.testing.expectError(error.InvalidCell, state.restoreCell(a, top, .{ .material = .limestone }));
+    state.finishRestore(100);
+    try std.testing.expectEqual(@as(?u32, 102), state.highestOccupiedLayer(record.id));
+    try std.testing.expect(state.removeCell(top));
+    try std.testing.expectEqual(@as(?u32, 9), state.highestOccupiedLayer(record.id));
+    try std.testing.expect(state.removeCell(low));
+    try std.testing.expectEqual(null, state.highestOccupiedLayer(record.id));
 }
