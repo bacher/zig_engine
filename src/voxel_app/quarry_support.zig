@@ -12,8 +12,10 @@ pub const Dependencies = std.AutoHashMapUnmanaged(consts.ChunkId, void);
 pub const Limits = struct {
     /// Includes discovery, selected sources, and on-demand support reads.
     max_dependency_chunks: usize = 4 * (geometry.Budgets{}).max_source_chunks,
+    /// Total for one command, including both worlds and dependency retries.
     max_reads: usize = 16 * (geometry.Budgets{}).max_cells,
 };
+/// Roots counts validator passes, including a baseline or a repeated cold prefix.
 pub const Stats = struct { roots: usize = 0, reads: usize = 0, dependency_chunks: usize = 0 };
 
 /// A root's reads never go above it or farther than the ordinary support radius.
@@ -53,6 +55,8 @@ pub const View = struct {
     dependencies: *Dependencies,
     limits: Limits,
     reads: usize = 0,
+    checks: usize = 0,
+    candidate_empty: bool = true,
     changed_read: bool = false,
     failure: ?anyerror = null,
 
@@ -63,7 +67,7 @@ pub const View = struct {
     fn read(raw: *anyopaque, cell: geometry.Cell) ?rules.BlockType {
         const self: *View = @ptrCast(@alignCast(raw));
         if (self.failure != null) return null;
-        if (self.reads == self.limits.max_reads) {
+        if (self.reads >= self.limits.max_reads) {
             self.failure = error.QuarrySupportUnproven;
             return null;
         }
@@ -71,7 +75,7 @@ pub const View = struct {
         if (self.candidate.contains(self.physical.layout.size_in_blocks[0], cell)) {
             const actual = self.physical.block_at(self.physical.context, cell) orelse return null;
             self.changed_read = self.changed_read or actual != .none;
-            return .none;
+            return if (self.candidate_empty) .none else actual;
         }
         if (self.zones.recordAt(cell) != null) return .none;
         const id = self.physical.layout.encodeChunkCoords(.{ @intCast(cell[0] / consts.CHUNK_SIZE), @intCast(cell[1] / consts.CHUNK_SIZE), @intCast(cell[2] / consts.CHUNK_SIZE) });
@@ -88,20 +92,32 @@ pub const View = struct {
         return self.physical.isImmutable(.{ cell[0], cell[1], cell[2] });
     }
 
-    /// Root-local caches keep relevance evidence complete: a cached route from
-    /// another root must not hide a read changed by this candidate. Unchanged
-    /// pre-existing failures do not make an unrelated registration illegal.
-    pub fn check(self: *View, cell: geometry.Cell) !?rules.Failure {
+    fn checkWorld(self: *View, cell: geometry.Cell, candidate_empty: bool) !?rules.Failure {
+        self.checks += 1;
+        self.candidate_empty = candidate_empty;
         self.changed_read = false;
         var validator: rules.Validator = .{ .allocator = self.allocator, .reader = self.reader(), .cache_limit = 8192 };
         defer validator.deinit();
         const failed = validator.checkExisting(.{ cell[0], cell[1], cell[2] });
         if (self.failure) |err| return err;
         if (validator.allocation_failed) return error.OutOfMemory;
-        if (failed) |failure| {
-            // Unknown data is resolved before deciding that a root is unrelated.
-            if (failure.reason == .missing_data or self.changed_read) return failure;
-        }
+        return failed;
+    }
+
+    /// Each pass has a fresh cache for its world and root. A touched nonair cell
+    /// establishes relevance, but can have been an ineligible support already.
+    /// Compare the same completed world with only the candidate restored; both
+    /// passes and every retry share the command's total read allowance.
+    pub fn check(self: *View, cell: geometry.Cell) !?rules.Failure {
+        const removed = (try self.checkWorld(cell, true)) orelse return null;
+        // Resolve unknown reads before deciding that this root is unrelated.
+        if (removed.reason == .missing_data) return removed;
+        if (!self.changed_read) return null;
+        const baseline = (try self.checkWorld(cell, false)) orelse return removed;
+        if (baseline.reason == .missing_data or baseline.reason == .support_search_limit) return baseline;
+        if (removed.reason == .support_search_limit) return removed;
+        // Both views establish an ordinary unsupported outcome. Registration
+        // cannot be blamed for an existing invalid pallet or soil footprint.
         return null;
     }
 };

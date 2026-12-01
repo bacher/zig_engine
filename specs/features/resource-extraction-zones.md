@@ -219,8 +219,12 @@ reads are fetched on demand. The request has at most 1,024 distinct dependency c
 (1,048,576 by default), and each root retains at most 8,192 validator cache entries.
 These limits do not enlarge the independent selection-volume or source-chunk budgets.
 
-A known all-air selection skips external proof. A pre-existing failure whose check reads
-no changed nonair candidate cell does not invalidate an unrelated registration. Unknown
+A known all-air selection skips external proof. A failure whose check reads no changed
+nonair candidate cell does not invalidate an unrelated registration. For a relevant failure,
+compare the same completed view with existing quarries still air and the candidate present;
+an already unsupported outcome does not become a new support-loss refusal. Missing or clipped
+baseline evidence remains unknown or inconclusive. The support-read ceiling is one command's
+total across both views and cold-data retries, with cumulative work counters. Unknown
 data still defers or returns a retryable data diagnostic. Actual support loss, an inconclusive
 or budget-limited check, and resource exhaustion have distinct results. Refusals precede
 queued soil initialization, claims, cell transfer, inventory, and durable revisions. A

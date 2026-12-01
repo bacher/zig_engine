@@ -2700,7 +2700,9 @@ pub const WorldDataService = struct {
     }
 
     fn tryRegisterExtractionZoneReported(self: *WorldDataService, registration: extraction_zone_commands.Registration, failure: *?rules.Failure) !extraction_zone_state.Record {
-        self.extraction_support_stats = .{};
+        // The dependency set belongs to the one ordered intent currently at
+        // the FIFO head. Its counters survive cold-data and capture waits.
+        if (self.extraction_dependencies.count() == 0) self.extraction_support_stats = .{};
         var retain_dependencies = false;
         defer {
             self.extraction_support_stats.dependency_chunks = self.extraction_dependencies.count();
@@ -2819,8 +2821,11 @@ pub const WorldDataService = struct {
         const state = &self.worker_state;
         var physical: ReadContext = .{ .state = state, .allocator = self.allocator };
         defer physical.deinit();
-        var view: quarry_support.View = .{ .allocator = self.allocator, .physical = physical.reader(), .blueprints = &state.blueprints, .zones = &state.zones, .candidate = bounds, .dependencies = &self.extraction_dependencies, .limits = limits };
-        defer self.extraction_support_stats.reads = view.reads;
+        var view: quarry_support.View = .{ .allocator = self.allocator, .physical = physical.reader(), .blueprints = &state.blueprints, .zones = &state.zones, .candidate = bounds, .dependencies = &self.extraction_dependencies, .limits = limits, .reads = self.extraction_support_stats.reads, .checks = self.extraction_support_stats.roots };
+        defer {
+            self.extraction_support_stats.reads = view.reads;
+            self.extraction_support_stats.roots = view.checks;
+        }
         var roots_checked: usize = 0;
         chunks = region.chunks(self.layout.size_in_blocks);
         while (chunks.next()) |coords| {
@@ -2832,7 +2837,6 @@ pub const WorldDataService = struct {
                 if (!region.contains(self.layout.size_in_blocks[0], cell) or bounds.contains(self.layout.size_in_blocks[0], cell) or state.zones.recordAt(cell) != null) continue;
                 if (roots_checked == self.limits.extraction_zone_budgets.max_cells) return error.QuarrySupportUnproven;
                 roots_checked += 1;
-                self.extraction_support_stats.roots = roots_checked;
                 const rejected = view.check(cell) catch |err| {
                     if (physical.failure) |read_error| return read_error;
                     return err;
@@ -10091,6 +10095,52 @@ test "extraction external support accepts alternate routes and ignores unrelated
     try std.testing.expectEqual(@as(u32, 0), service.extraction_dependencies.count());
 }
 
+test "extraction external support compares existing invalid supports within one read budget" {
+    const a = std.testing.allocator;
+    for ([_]usize{ 3, 4 }) |max_reads| {
+        var fixture: BlueprintSaveFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const service = &fixture.service;
+        defer service.dirty_surfaces.deinit(a);
+        service.worker_state.zones = .init(test_layout.size_in_blocks);
+        service.limits.extraction_zone_support.max_reads = max_reads;
+        const source: [3]u32 = .{ 10, 10, 160 };
+        try seedQuarrySupportCell(service, source, .sand, false);
+        try seedQuarrySupportCell(service, .{ 10, 10, 161 }, .pallet, true);
+        service.processExtractionZone(.{ .client = &fixture.client, .request_id = 1, .registration = .{ .bounds = .{ .min = source, .size = .{ 1, 1, 1 } } } });
+        // Sand was never eligible pallet support. Both completed views reject
+        // it, but that comparison must fit the same total read allowance.
+        try std.testing.expectEqual(if (max_reads == 4) extraction_zone_commands.Status.success else .support_unproven, fixture.client.extraction_zone_results.items.items[0].status);
+        try std.testing.expectEqual(max_reads, service.extraction_support_stats.reads);
+        try std.testing.expectEqual(@as(usize, 2), service.extraction_support_stats.roots);
+        try std.testing.expectEqual(@as(usize, @intFromBool(max_reads == 4)), service.worker_state.zones.records.items.len);
+    }
+}
+
+test "extraction external support ignores a footprint already invalidated by an earlier quarry" {
+    const a = std.testing.allocator;
+    var fixture: BlueprintSaveFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    defer service.dirty_surfaces.deinit(a);
+    const state = &service.worker_state;
+    state.zones = .init(test_layout.size_in_blocks);
+    const legacy: [3]u32 = .{ 10, 10, 160 };
+    _ = try state.zones.register(a, .{ .min = legacy, .size = .{ 1, 1, 1 } }, .{}, &.{.{ .cell = legacy, .value = .{ .material = .limestone } }});
+    for (9..12) |y| for (9..12) |x| {
+        const cell: [3]u32 = .{ @intCast(x), @intCast(y), 160 };
+        if (std.mem.eql(u32, &cell, &legacy)) continue;
+        try seedQuarrySupportCell(service, cell, .limestone, false);
+    };
+    try seedQuarrySupportCell(service, .{ 10, 10, 161 }, .dirt, true);
+    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = .{ 9, 10, 160 }, .size = .{ 1, 1, 1 } } });
+    try std.testing.expectEqual(@as(usize, 2), state.zones.records.items.len);
+    try std.testing.expectEqual(@as(usize, 2), service.extraction_support_stats.roots);
+    try std.testing.expectEqual(@as(usize, 20), service.extraction_support_stats.reads);
+}
+
 test "extraction external support rejects before queued soil work claims inventory or revisions" {
     const a = std.testing.allocator;
     var fixture: BlueprintSaveFixture = undefined;
@@ -10367,6 +10417,67 @@ test "extraction external support public cold read failure leaves no claim and a
     try std.testing.expectEqual(.would_remove_support, resolved.status);
     try std.testing.expectEqual(rules.Cell{ 0, 31, 32 }, resolved.failure.?.subject);
     try std.testing.expectEqual(@as(usize, 0), fixture.store.zones.len);
+}
+
+test "extraction external support retains the command read budget across an outside cold baseline dependency" {
+    const a = std.testing.allocator;
+    const fixture = try PersistenceFixture.init(.{});
+    defer fixture.deinit();
+    var client = try fixture.service.createClient();
+    const source: [3]u32 = .{ 10, 10, 64 };
+    const root: [3]u32 = .{ 10, 10, 65 };
+    const floor: [3]u32 = .{ 10, 10, 63 };
+    for ([_][3]u32{ floor, source, root }, [_]rules.BlockType{ .limestone, .tree_trunk, .tree_trunk }) |cell, material| try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = material } }));
+    try std.testing.expectEqual(.complete, (try fixture.waitSave(fixture.service.requestSave(true))).phase);
+    fixture.service.destroy();
+    fixture.service = try WorldDataService.createPersistent(std.testing.io, a, &fixture.layout, .flat, &fixture.store, .{ .extraction_zone_support = .{ .max_reads = 8 } });
+    client = try fixture.service.createClient();
+    const region = try quarry_support.rootRegion(&fixture.layout, .{ .min = source, .size = .{ 1, 1, 1 } }, 1024);
+    try std.testing.expect(!region.contains(fixture.layout.size_in_blocks[0], floor));
+    const registration: extraction_zone_commands.Registration = .{ .bounds = .{ .min = source, .size = .{ 1, 1, 1 } } };
+    const command = try client.tryRegisterExtractionZone(registration);
+    const result = try PersistenceFixture.waitZoneResult(client, command.command, registration);
+    // The virtual failure needs two reads. Its baseline reaches the saved
+    // floor below the discovery envelope and defers. Repeating that prefix
+    // consumes the remaining allowance instead of resetting it to eight.
+    try std.testing.expectEqual(.support_unproven, result.status);
+    try std.testing.expectEqual(@as(usize, 8), fixture.service.extraction_support_stats.reads);
+    try std.testing.expectEqual(@as(usize, 4), fixture.service.extraction_support_stats.roots);
+    try std.testing.expectEqual(@as(u32, 0), fixture.service.extraction_dependencies.count());
+    try std.testing.expectEqual(@as(usize, 0), fixture.service.worker_state.zones.records.items.len);
+    try std.testing.expect(client.acknowledgeExternalCommand(command.command));
+    // A different command gets a fresh allowance. Ordinary edits make these
+    // inputs resident, so the complete before/after comparison now fits.
+    for ([_][3]u32{ .{ 40, 10, 63 }, .{ 40, 10, 64 }, .{ 40, 10, 65 } }, [_]rules.BlockType{ .limestone, .tree_trunk, .tree_trunk }) |cell, material| try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = material } }));
+    const next_registration: extraction_zone_commands.Registration = .{ .bounds = .{ .min = .{ 40, 10, 64 }, .size = .{ 1, 1, 1 } } };
+    const next = try client.tryRegisterExtractionZone(next_registration);
+    const refused = try PersistenceFixture.waitZoneResult(client, next.command, next_registration);
+    try std.testing.expectEqual(.would_remove_support, refused.status);
+    try std.testing.expectEqual(@as(usize, 5), fixture.service.extraction_support_stats.reads);
+    try std.testing.expectEqual(@as(usize, 2), fixture.service.extraction_support_stats.roots);
+}
+
+test "extraction external support capture waits do not consume the command proof allowance" {
+    const a = std.testing.allocator;
+    var fixture: BlueprintSaveFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    service.worker_state.zones = .init(test_layout.size_in_blocks);
+    service.limits.extraction_zone_support.max_reads = 5;
+    const source: [3]u32 = .{ 10, 10, 160 };
+    for ([_][3]u32{ .{ 10, 10, 159 }, source, .{ 10, 10, 161 } }, [_]rules.BlockType{ .limestone, .tree_trunk, .tree_trunk }) |cell, material| try seedQuarrySupportCell(service, cell, material, true);
+    const id = test_layout.encodeChunkCoords(world_module.splitBlockCoords(source)[0]);
+    try service.source_holds.put(a, id, 1);
+    const registration: extraction_zone_commands.Registration = .{ .bounds = .{ .min = source, .size = .{ 1, 1, 1 } } };
+    try std.testing.expectError(error.CapturePending, service.tryRegisterExtractionZone(registration));
+    try std.testing.expectEqual(@as(usize, 0), service.extraction_support_stats.reads);
+    try std.testing.expectEqual(@as(usize, 0), service.extraction_support_stats.roots);
+    try std.testing.expect(service.source_holds.remove(id));
+    try std.testing.expectError(error.QuarryWouldRemoveSupport, service.tryRegisterExtractionZone(registration));
+    try std.testing.expectEqual(@as(usize, 5), service.extraction_support_stats.reads);
+    try std.testing.expectEqual(@as(usize, 2), service.extraction_support_stats.roots);
+    try std.testing.expectEqual(@as(u32, 0), service.extraction_dependencies.count());
 }
 
 test "extraction external support registration work stays bounded for natural and nearby supported sources" {

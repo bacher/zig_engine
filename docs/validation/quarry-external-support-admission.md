@@ -8,15 +8,17 @@ use physical data. There is no stored certificate or change to per-cell manual m
 Discovery is limited to the reverse 28-cell support envelope and uses chunk construction,
 blueprint target-group, and warehouse claim indexes. Persisted discovery metadata is resolved
 before root enumeration. Root-local validation keeps ordinary support windows and alternative
-routes; each root's changed-read evidence distinguishes actual candidate influence from an
-unchanged pre-existing failure. Generated terrain is exempt. Known all-air candidates skip
+routes. A relevant virtual failure is compared with the same completed view and prior-quarry
+air but the candidate physically present. Ordinary unsupported outcomes in both views are
+already invalid; missing or clipped evidence stays unknown or inconclusive. Generated terrain is exempt. Known all-air candidates skip
 external discovery and support checks.
 
 Default ceilings are 1,024 distinct dependency chunks, 16,777,216 support reads, the shared
 1,048,576 selection-cell ceiling for roots, and 8,192 validator cache entries per root.
 Source selection retains its independent 256-chunk and 1,048,576-cell limits. Discovery
 checks its chunk count before acquisition; additional support reads must fit the same
-request-wide dependency set. That set survives dependency waits and is released on success
+request-wide dependency set. Read and root-check counters cover both views and all retries
+of that exact ordered command. That set and allowance survive dependency and capture waits and are released on success
 or terminal refusal under the existing clean/subscribed/dirty/borrowed eviction rules.
 
 Regressions use public threaded service commands and authoritative worker entry points:
@@ -28,6 +30,9 @@ Regressions use public threaded service commands and authoritative worker entry 
 - Legal independent support, combined loss of alternatives across two quarry volumes,
   unrelated invalid legacy roots, and an all-air candidate with no support-read allowance.
 - Clipped support routes, discovery/read/root ceilings, and retryable cold-read failure.
+- An already unsupported pallet over sand, an already invalid legacy footprint, and a
+  cold baseline dependency outside discovery that exhausts the cumulative read allowance.
+- A fresh allowance for the following command and no proof work during a capture wait.
 - Refusal before queued soil initialization, claims, inventory, or durable revisions.
 
 The actual-registration work-counter fixture admits 2,048 generated stone cells in one
