@@ -27,8 +27,8 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
 
 R1–R14 describe the implemented designation foundation. New registrations also enforce
 R18's material/outcome screen and AC26's admission-time external support check. New ordinary
-outside placements, warehouse registrations, and blueprint applications/fills enforce R19's
-virtual-air support rule. Intermediate states, later destructive edits, and R20–R21 remain
+outside placements, warehouse registrations, blueprint applications/fills, and destructive
+edits enforce R19's virtual-air support rule. Internal extraction-order proof and R20–R21 remain
 planned; current mining still uses R8's ordinary per-cell support checks and designation
 starts no automatic work.
 
@@ -161,7 +161,7 @@ starts no automatic work.
 ## Planned quarry support rules
 
 **Agreed 2026-11-30; material screen, external admission check, ordinary placement, new
-warehouse registration, and blueprint support rules implemented 2026-12-01.**
+warehouse registration, blueprint support, and outside destructive-edit rules implemented 2026-12-01.**
 The full structural proof, its maintenance, and simplified mining remain planned. Automated v1 accepts only fully extractable
 quarries, and every accepted quarry uses simplified mining. This replaces the earlier
 safe-upper-prefix and ordinary-check fallback proposal.
@@ -198,6 +198,17 @@ safe-upper-prefix and ordinary-check fallback proposal.
 Admission may be conservative: reject cases outside the supported validation strategy
 instead of searching all possible removal schedules. The guarantee covers the orders
 actually allowed by the simplified scheme.
+
+**Planned internal proof and maintenance:** a quarry may contain a construction whose
+support is outside the box, such as a pallet resting on stone just beneath its floor.
+Admit it when the whole extraction proof passes. Preserve that external support or a
+valid alternative while the internal dependent remains; after the dependent is removed,
+the support no longer has that obligation. This admission proof remains unimplemented.
+
+**Planned manual mining of certified zones:** a player may mine below the current
+automatic layer only through a separate pre-commit proof that the immediate removal and
+all remaining permitted extraction orders stay safe. Automatic work remains top-down.
+This is distinct from current uncertified zones' ordinary per-cell mining checks.
 
 Physical blocks still govern movement, targeting, and rendering until removed. New and
 previously saved zones retain R8's ordinary per-cell checks until the full proof and its
@@ -265,8 +276,6 @@ cannot accept missing floor or discovery data. Pallet recognition and clearance 
 physical reads, and previously registered warehouses keep their restoration rules. A refusal
 creates no warehouse or claim and changes no terrain, quarry contents, or inventory.
 
-Outside destructive edits, internal/interleaved proof, and certificate maintenance remain
-separate work. Existing external removal behavior is unchanged.
 [Validation](../../docs/validation/quarry-ordinary-placement-support.md)
 
 ### Implemented blueprint support
@@ -292,6 +301,32 @@ progress restore without readmission or cancellation. An unfinished legacy site 
 on quarry contents keeps its obligation and waits until eligible independent support exists.
 Physical capture, collision, targeting, rendering, and ordinary manual mining retain their
 existing views. [Validation](../../docs/validation/quarry-blueprint-support.md)
+
+### Implemented support for outside destructive edits
+
+Outside ordinary removals retain their existing physical destruction proof. They also
+check affected outside constructed cells and accepted blueprint targets in the completed
+logical view with every quarry claim treated as air. Removing the final independent
+support route is refused while a real alternative permits it. Fulfilled simulation-owned
+roots use the same rule before their provenance transfers to terrain. Generated terrain
+retains its exemption. Ordinary physical checks still protect surviving internal
+constructed roots, and manual mining inside current uncertified zones retains R8.
+
+For a failing virtual root, compare the same world with only the edited cell restored.
+A definite unsupported outcome in both views remains an existing legacy defect. Missing,
+clipped, or otherwise incomplete evidence cannot establish that exception, even when the
+ordinary diagnostic selects a material failure. Both views retain the edit's and each
+root's intersected 28-cell support windows, with at most 8,192 cache entries per added
+validator. Local chunk claim indexes skip the extra structural pass when no claim can
+intersect the window; support reads inspect claims only in their own chunk.
+
+Authority, client prediction, observer, and legacy producer submissions share the guard.
+Cold persisted dependent metadata resolves through the existing bounded edit dependencies;
+unknown data defers validation before commit. Refusals retain physical blocks, claims,
+provenance, inventory, and revisions, and stale predictions reconcile through the existing
+command result. Save/load adds no certification or format change. The full internal and
+interleaved extraction proof and its maintenance remain planned.
+[Validation](../../docs/validation/quarry-outside-removal-support.md)
 
 ## Planned automated prototype
 
@@ -447,8 +482,8 @@ AC1–AC22 cover the implemented designation foundation, including AC4's materia
 AC23, the manual portion of AC25, and AC30–AC31 cover the raw-resource item/placement extension.
 AC26's final-empty external support check and AC27's unsupported-content rejection are
 implemented, as is AC28 for new ordinary placements, warehouse registrations, and blueprint
-applications/fills. AC27's intermediate-state proof, AC24, AC28's destructive-edit and internal-construction
-portions, and AC29 remain planned. Current admission and legacy restoration do not establish
+applications/fills and outside destructive edits. AC27's intermediate-state proof, AC24,
+AC28's internal extraction-order portion, and AC29 remain planned. Current admission and legacy restoration do not establish
 full certification or simplified mining.
 
 - AC23. GIVEN an otherwise legal manual extraction of any of the four raw resources, inside
@@ -542,8 +577,8 @@ confirmed zone remain outside this specification.
 - [ ] T8. Implement strict full-volume quarry admission, the external virtual-air support
   view, and preservation of the simplified-mining guarantee across all writers and reload
   (R18–R21, AC26–AC29). The material screen, admission-time final-empty external check,
-  new ordinary placement, warehouse registration, and blueprint support are implemented;
-  intermediate proof, destructive-edit guards, certification and simplified removal remain.
+  new ordinary placement, warehouse registration, blueprint support, and outside destructive
+  guards are implemented; internal/intermediate proof, certification and simplified removal remain.
 - [x] T9. Permit all four raw materials to be placed with their unchanged actual-material
   support behavior and mining yield (R22, AC30–AC31).
 

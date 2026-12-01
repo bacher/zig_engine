@@ -99,13 +99,14 @@ pub const Reader = struct {
     /// Owner-specific guards are consulted for every prepared runtime write,
     /// including indirect road/soil mutations. Reads still expose real material.
     mutation_allowed: ?*const fn (*anyopaque, [3]u32, BlockType) ?Failure = null,
-    /// New ordinary placements, warehouse registrations, and blueprint fills use
-    /// this virtual-air mask for support. Keep its context independent: completed-world
-    /// readers wrap the physical context.
+    /// Outside support checks use this virtual-air mask. Keep its context
+    /// independent: completed-world readers wrap the physical context.
     /// Unknown claim discovery is missing support data, never permission.
     support_air: ?struct {
         context: *const anyopaque,
         contains: *const fn (*const anyopaque, [3]u32) ?bool,
+        /// Optional conservative index lookup. Unknown discovery returns true.
+        chunk_may_contain: ?*const fn (*const anyopaque, u32) bool = null,
     } = null,
     /// Reserved polar rows, measured in storage blocks at each finite Y edge.
     playable_y_inset: u32 = 0,
@@ -222,7 +223,7 @@ pub const Validator = struct {
     allocator: std.mem.Allocator,
     reader: Reader,
     /// Select once per validator; caches certify exactly this support view.
-    /// Ordinary new placements select virtual_air at their shared entry point.
+    /// Outside placements and the extra outside-removal pass select virtual_air.
     support_view: enum { physical, virtual_air } = .physical,
     /// Hypothetical edited contents; validation never mutates the world.
     edit: ?struct { cell: Cell, material: BlockType } = null,
@@ -242,6 +243,8 @@ pub const Validator = struct {
     cache_center: ?Cell = null,
     scope: u64 = 0,
     evidence: ?Evidence = null,
+    /// Includes unsuccessful alternative routes hidden by a material diagnostic.
+    check_complete: bool = true,
 
     pub fn deinit(self: *Validator) void {
         self.cache.deinit(self.allocator);
@@ -288,10 +291,12 @@ pub const Validator = struct {
     }
 
     fn markIncomplete(self: *Validator) void {
+        self.check_complete = false;
         if (self.evidence) |*evidence| evidence.complete = false;
     }
 
     fn mergeEvidence(self: *Validator, evidence: Evidence) void {
+        self.check_complete = self.check_complete and evidence.complete;
         if (self.evidence) |*current| current.merge(evidence);
     }
 
@@ -303,6 +308,7 @@ pub const Validator = struct {
         self.failures.clearRetainingCapacity();
         self.outside = null;
         self.missing = null;
+        self.check_complete = true;
     }
 
     fn readFailure(self: *Validator, err: ReadError, cell: Cell) Evaluation {
@@ -807,13 +813,43 @@ pub const Validator = struct {
     /// Revalidate potentially affected constructions; unrelated missing support data
     /// must not veto an edit. Generated cells are not subjected to construction rules.
     pub fn checkDependents(self: *Validator, cells: []const Cell, removal: bool) ?Failure {
+        return self.checkDependentsCompared(cells, removal, null);
+    }
+
+    /// An additional hypothetical support view may already contain legacy
+    /// defects. Reject new support loss, while leaving known-invalid baselines
+    /// alone. Both validators retain the same edit and root window bounds.
+    pub fn checkDependentsPreservingBaseline(self: *Validator, cells: []const Cell, baseline: *Validator) ?Failure {
+        return self.checkDependentsCompared(cells, true, baseline);
+    }
+
+    fn incompleteFailure(self: *Validator, cell: Cell) Failure {
+        // An in-window unknown may resolve to a legal route even when another
+        // branch clips. Keep that retryable diagnostic in either comparison.
+        return self.readFailure(if (self.missing != null) error.MissingData else error.SupportWindowExceeded, cell).rejected;
+    }
+
+    fn checkDependentsCompared(self: *Validator, cells: []const Cell, removal: bool, baseline: ?*Validator) ?Failure {
         for (cells) |cell| {
             if (self.edit) |edit| if (@reduce(.And, edit.cell == cell)) continue;
             if (!(self.mayDependOnEdit(cell) catch |err| return self.readFailure(err, cell).rejected)) continue;
             if (self.checkExisting(cell)) |reason| {
                 var result = reason;
-                result.cause = reason.reason;
-                result.reason = if (reason.reason == .missing_data) .missing_data else if (removal) .would_remove_support else .would_invalidate_structure;
+                if (baseline) |before| {
+                    // Missing or clipped evidence cannot establish an existing
+                    // defect. A definite unsupported result in both views can.
+                    if (!self.check_complete) {
+                        result = self.incompleteFailure(cell);
+                    } else if (reason.reason != .missing_data) if (before.checkExisting(cell)) |previous| {
+                        if (!before.check_complete) {
+                            result = before.incompleteFailure(cell);
+                        } else if (previous.reason == .missing_data or previous.reason == .support_search_limit) {
+                            result = previous;
+                        } else if (reason.reason != .support_search_limit) continue;
+                    };
+                }
+                result.cause = result.reason;
+                result.reason = if (result.reason == .missing_data) .missing_data else if (removal) .would_remove_support else .would_invalidate_structure;
                 result.subject = cell;
                 result.add(reason.subject);
                 result.add(cell);

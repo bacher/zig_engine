@@ -7536,6 +7536,59 @@ test "ordinary quarry placement real service refusal rolls prediction back and r
     try std.testing.expect(game.block_action_error.message(0) != null);
 }
 
+test "quarry outside removal real service rolls stale player and observer predictions back" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |player| {
+        const service = try WorldDataService.create(std.testing.io, a, &test_layout, .flat);
+        defer service.destroy();
+        var fixture: StreamingTest = .{};
+        fixture.init();
+        defer fixture.deinit();
+        const game = &fixture.game;
+        game.control_mode = if (player) .player else .spectator;
+        game.block_mode = .removing;
+        game.world_client = try service.createClient();
+        const editor = try service.createClient();
+        const original = StreamingTest.toolTarget();
+        const target: [3]u32 = .{ original[0] + 8, original[1], original[2] - consts.CHUNK_SIZE / 2 };
+        const quarry: [3]u32 = .{ target[0] - 2, target[1], target[2] };
+        for ([_][3]u32{ target, quarry }) |cell| try std.testing.expectEqual(world_module.OperationStatus.success, (try StreamingTest.serviceOperation(editor, .{ .block = cell, .action = .{ .put = .limestone } })).status);
+        for (0..3) |dx| try std.testing.expectEqual(world_module.OperationStatus.success, (try StreamingTest.serviceOperation(editor, .{ .block = .{ quarry[0] + @as(u32, @intCast(dx)), quarry[1], quarry[2] + 1 }, .action = .{ .put = .planks } })).status);
+        if (player) game.world_client.?.publishCheckpoint(.{ .id = game.player_id, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+        const coords, _ = world_module.splitBlockCoords(target);
+        const token = game.world_client.?.requestChunks(.{ coords[0], coords[1] }, coords[2], coords[2] + 1);
+        try fixture.subscribe(coords, token, .blocks);
+        try fixture.waitAndApplyPackages();
+        fixture.camera.updatePosition(.{ 8.5, 0.5, 0.5 - consts.CHUNK_SIZE / 2 });
+        try std.testing.expectEqual(target, (try block_targeting.findTarget(&game.world.?, fixture.camera.position, fixture.camera.forwardDirection(), .removing)).?);
+        try std.testing.expectEqual(world_module.OperationStatus.success, game.world.?.previewOperation(.{ .block = target, .action = .remove }).status);
+        try StreamingTest.registerZone(editor, .{ .bounds = .{ .min = quarry, .size = .{ 1, 1, 1 } } });
+        // Keep the old baseline through the real tool's optimistic commit.
+        if (player) {
+            game.block_interaction.press(.key);
+            game.updateBlockTool();
+            fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
+        } else handleKeyPress(game, .{ .key = .x, .mods = .{} });
+        game.updateBlockTool();
+        try std.testing.expectEqual(voxel_chunk_module.BlockType.none, game.world.?.physicalBlock(target).?);
+        try std.testing.expectEqual(@as(usize, 1), game.world.?.pending_operations.items.len);
+        if (player) try std.testing.expectEqual(@as(?voxel_chunk_module.BlockType, .limestone), game.heldMaterial());
+        game.flushBlockOperations();
+        for (0..5000) |_| {
+            _ = game.receiveChunks();
+            if (game.world.?.pending_operations.items.len == 0 and game.block_interaction.pending == null) break;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        try std.testing.expectEqual(null, game.heldMaterial());
+        try std.testing.expectEqual(@as(usize, 0), game.world.?.pending_operations.items.len);
+        try std.testing.expectEqual(voxel_chunk_module.BlockType.limestone, game.world.?.physicalBlock(target).?);
+        try std.testing.expectEqual(voxel_chunk_module.BlockType.limestone, game.world.?.physicalBlock(quarry).?);
+        try std.testing.expect(game.block_action_error.message(0) != null);
+        // The installed claim also rejects a subsequent attempt locally.
+        try std.testing.expectEqual(world_module.OperationStatus.constraint_violation, game.world.?.previewOperation(.{ .block = target, .action = .remove }).status);
+    }
+}
+
 test "player work survives unrelated cell edits and cancels a same-material replacement" {
     for ([_]bool{ false, true }) |replace_target| {
         var fixture: StreamingTest = .{};
