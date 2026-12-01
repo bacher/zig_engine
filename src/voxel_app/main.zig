@@ -304,7 +304,9 @@ const Game = struct {
             .chunk_budget => "The authority rejected the box because it exceeds the source chunk limit.",
             .overlap => "The box overlaps an extraction zone, construction site, or warehouse.",
             .unsupported_material => "The box contains material that cannot be mined into warehouse cargo. Choose a different box.",
-            .missing_data => "The authority could not load the selected ground. Try again.",
+            .would_remove_support => "Emptying the quarry would leave an existing or planned construction unsupported. Choose a different box.",
+            .support_unproven => "Quarry support could not be proved within the validation limits. Choose a smaller or different box.",
+            .missing_data => "The authority could not load the ground or its support dependencies. Try again.",
             .resource_exhausted => "The authority ran out of resources while creating the zone. Try again.",
         });
         if (result.status == .success and game.extraction_draft.active() and game.extraction_draft.generation == pending.generation) game.leaveExtractionDraft();
@@ -8152,6 +8154,31 @@ test "extraction material rejection keeps the selected box and explains warehous
     try std.testing.expectEqual(.confirmation, game.extraction_draft.stage);
     try std.testing.expectEqualDeep(bounds, game.extraction_draft.bounds.?);
     try std.testing.expectEqualStrings("The box contains material that cannot be mined into warehouse cargo. Choose a different box.", game.extraction_status.?);
+}
+
+test "extraction support refusal and inconclusive data outcomes keep the box with distinct diagnostics" {
+    const Case = struct { status: @import("extraction_zone_commands.zig").Status, text: []const u8 };
+    for ([_]Case{
+        .{ .status = .would_remove_support, .text = "would leave an existing or planned construction unsupported" },
+        .{ .status = .support_unproven, .text = "could not be proved within the validation limits" },
+        .{ .status = .missing_data, .text = "support dependencies. Try again" },
+        .{ .status = .resource_exhausted, .text = "ran out of resources" },
+    }) |case| {
+        var fixture: StreamingTest = .{};
+        fixture.init();
+        defer fixture.deinit();
+        const game = &fixture.game;
+        const bounds: extraction_zone.Bounds = .{ .min = StreamingTest.toolTarget(), .size = .{ 2, 2, 2 } };
+        game.extraction_draft.enter();
+        game.extraction_draft.stage = .confirmation;
+        game.extraction_draft.bounds = bounds;
+        game.extraction_pending = .{ .request_id = 17, .generation = game.extraction_draft.generation };
+        game.acceptExtractionResult(.{ .request_id = 17, .status = case.status });
+        try std.testing.expectEqual(null, game.extraction_pending);
+        try std.testing.expectEqual(.confirmation, game.extraction_draft.stage);
+        try std.testing.expectEqualDeep(bounds, game.extraction_draft.bounds.?);
+        try std.testing.expect(std.mem.indexOf(u8, game.extraction_status.?, case.text) != null);
+    }
 }
 
 test "pending target placement preview uses the dedicated fulfillment identity" {

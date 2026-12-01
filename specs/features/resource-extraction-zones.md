@@ -26,8 +26,9 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
 ## Requirements
 
 R1–R14 describe the implemented designation foundation. New registrations also enforce
-R18's material/outcome screen. Its structural proof and R19–R21 remain planned; current
-mining still uses R8's ordinary per-cell support checks and designation starts no automatic work.
+R18's material/outcome screen and AC26's admission-time external support check. Intermediate
+states, R19's guards on later edits, and R20–R21 remain planned; current mining still uses
+R8's ordinary per-cell support checks and designation starts no automatic work.
 
 - R1. Pressing G during gameplay enters extraction selection. Use the blueprint-style frame
   and show the current step and its controls in the upper-right HUD. Entering cancels any unfinished ordinary mining or placement hold. The draft
@@ -61,6 +62,8 @@ mining still uses R8's ordinary per-cell support checks and designation starts n
   and makes no inventory change. Material rejection also leaves queued construction-soil
   initialization untouched. Previously saved permissive zones restore under their existing
   ownership and ordinary mining rules; restore does not reapply the new material screen.
+  New registrations also enforce the external-support check described below before soil
+  initialization or ownership transfer.
 - R6. Reserve the entire box against placement for the zone's lifetime, including original
   air, occupied cells, and excavated cells. Enforce this on ordinary placement, blueprint
   admission, and other writers at the authority. Reject a box that
@@ -154,8 +157,8 @@ mining still uses R8's ordinary per-cell support checks and designation starts n
 
 ## Planned quarry support rules
 
-**Agreed 2026-11-30; material screen implemented 2026-12-01.** The full structural proof,
-its maintenance, and simplified mining remain planned. Automated v1 accepts only fully extractable
+**Agreed 2026-11-30; material screen and external admission check implemented 2026-12-01.**
+The full structural proof, its maintenance, and simplified mining remain planned. Automated v1 accepts only fully extractable
 quarries, and every accepted quarry uses simplified mining. This replaces the earlier
 safe-upper-prefix and ordinary-check fallback proposal.
 
@@ -192,11 +195,44 @@ Admission may be conservative: reject cases outside the supported validation str
 instead of searching all possible removal schedules. The guarantee covers the orders
 actually allowed by the simplified scheme.
 
-Physical blocks still govern movement, targeting, and rendering until removed. The current
-material screen establishes supported extraction and delivery outcomes only; it grants no
-structural certification. New and previously saved zones retain R8's ordinary per-cell
-checks until that planned change is implemented. The [simulation notes](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage)
+Physical blocks still govern movement, targeting, and rendering until removed. New and
+previously saved zones retain R8's ordinary per-cell checks until the full proof and its
+maintenance are implemented. The [simulation notes](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage)
 record the full task, timing, and layer-transition contracts.
+
+### Implemented external support admission
+
+Before a new registration commits, validate affected external constructed cells, registered
+warehouse base pallets, and accepted blueprint targets in the completed logical world with
+the candidate and every existing quarry volume treated as air. A legal independent support
+route permits admission. Generated terrain is not enumerated as a constructed dependent.
+Physical material reads for the outcome screen, ownership, collision, and rendering remain
+separate from this hypothetical support view. Saved permissive zones keep their stored claims,
+contents, and manual behavior; including their volume as air grants them no certificate.
+
+Discovery uses chunk indexes in the reverse ordinary support envelope: XY expanded by 28
+cells, from the candidate bottom through 28 cells above its top. Normalize wrapped X and
+clip finite Y/Z. Load persisted metadata before enumerating roots, including fulfilled
+simulation-owned targets. Each root uses its own ordinary 28-cell support window. Support
+reads are fetched on demand. The request has at most 1,024 distinct dependency chunks and
+16,777,216 support reads; its root ceiling reuses the configured selection cell ceiling
+(1,048,576 by default), and each root retains at most 8,192 validator cache entries.
+These limits do not enlarge the independent selection-volume or source-chunk budgets.
+
+A known all-air selection skips external proof. A failure whose check reads no changed
+nonair candidate cell does not invalidate an unrelated registration. For a relevant failure,
+compare the same completed view with existing quarries still air and the candidate present;
+an already unsupported outcome does not become a new support-loss refusal. Missing or clipped
+baseline evidence remains unknown or inconclusive. The support-read ceiling is one command's
+total across both views and cold-data retries, with cumulative work counters. Unknown
+data still defers or returns a retryable data diagnostic. Actual support loss, an inconclusive
+or budget-limited check, and resource exhaustion have distinct results. Refusals precede
+queued soil initialization, claims, cell transfer, inventory, and durable revisions. A
+bounded dependency set survives data waits and releases evictable sources on termination.
+
+This check establishes the final-empty external condition in AC26. It does not establish
+safe same-layer or interleaved removals, protect internal constructions, guard future edits,
+persist a certificate, or enable simplified or automatic mining. [Validation](../../docs/validation/quarry-external-support-admission.md)
 
 ## Planned automated prototype
 
@@ -350,9 +386,9 @@ The shared values live in [extraction_timing.zig](../../src/voxel_app/extraction
 
 AC1–AC22 cover the implemented designation foundation, including AC4's material screen.
 AC23, the manual portion of AC25, and AC30–AC31 cover the raw-resource item/placement extension.
-AC27's unsupported-content rejection is implemented; its structural proof cases, AC24,
-AC26, and AC28–AC29 remain planned. Material admission and legacy restoration do not establish
-strict structural admission or simplified mining.
+AC26's final-empty external support check and AC27's unsupported-content rejection are
+implemented. AC27's intermediate-state proof, AC24, and AC28–AC29 remain planned. Current
+admission and legacy restoration do not establish full certification or simplified mining.
 
 - AC23. GIVEN an otherwise legal manual extraction of any of the four raw resources, inside
   or outside a quarry, WHEN it succeeds THEN the source becomes air and the initially empty
@@ -444,7 +480,9 @@ confirmed zone remain outside this specification.
   during both phases and client task-state publication, before adding NPC visualization.
 - [ ] T8. Implement strict full-volume quarry admission, the external virtual-air support
   view, and preservation of the simplified-mining guarantee across all writers and reload
-  (R18–R21, AC26–AC29). Replace the permissive runtime policy and its affected tests together.
+  (R18–R21, AC26–AC29). The material screen and admission-time final-empty external check
+  are implemented; intermediate proof, later mutation guards, certification and simplified
+  removal remain.
 - [x] T9. Permit all four raw materials to be placed with their unchanged actual-material
   support behavior and mining yield (R22, AC30–AC31).
 

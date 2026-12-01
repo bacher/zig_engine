@@ -19,6 +19,7 @@ pub const Limits = struct {
     /// independent from encoded blueprint-state and terrain snapshot limits.
     construction_state_bytes: usize = 256 * 1024 * 1024,
     extraction_zone_budgets: @import("../extraction_zone.zig").Budgets = .{},
+    extraction_zone_support: @import("../quarry_support.zig").Limits = .{},
     manifest_entries: usize = 65536,
     pending_commands: usize = 256,
     /// Per-client live warehouse interests, independent of queued control work.
