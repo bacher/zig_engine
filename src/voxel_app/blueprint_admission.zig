@@ -25,6 +25,9 @@ pub fn estimatedChunkBytes(immutable_len: usize, index: runtime.ChunkIndex) usiz
 }
 pub const ChunkSnapshot = struct {
     revision: u64,
+    /// Physical contents plus fulfilled construction, with all quarry claims
+    /// removed from support. The caller proves the whole instance box is outside
+    /// claims at acquisition/publication, so required target reads stay physical.
     blocks: *WorldChunkData,
     /// Sorted canonical floor indices captured from the source generator,
     /// independently of corrupted or hypothetical physical block contents.

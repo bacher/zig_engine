@@ -4263,7 +4263,11 @@ pub const WorldDataService = struct {
 
     fn copyBlueprintDependency(self: *WorldDataService, task: *BlueprintAdmissionTask, id: ChunkId) !void {
         const coords = self.layout.decodeChunkId(id);
-        const chunk = try self.worker_state.tryLoadAt(self.allocator, coords);
+        // Raw terrain omits quarry-owned cells. Whole rotated boxes cannot
+        // overlap a quarry, checked at begin and commit, so target occupancy
+        // remains physical. Any quarry-covered soil fails the bottom platform
+        // or lies inside that forbidden box, before soil preparation can run.
+        const chunk = try self.worker_state.tryLoadTerrainAt(self.allocator, coords);
         defer chunk.deinit(self.allocator);
         const source_index = self.worker_state.blueprints.chunks.get(id) orelse blueprint_runtime.ChunkIndex{};
         var native = try self.constructionWindow(0);
@@ -4282,6 +4286,7 @@ pub const WorldDataService = struct {
         const blocks = try source_window.allocator().create(@import("world_chunk_data.zig").WorldChunkData);
         errdefer self.allocator.destroy(blocks);
         blocks.* = chunk.content.toData();
+        self.maskBlueprintQuarryFloor(coords, blocks, immutable.items);
         for (self.worker_state.blueprints.chunkInstances(id)) |instance_id| {
             const instance = self.worker_state.blueprints.instances.get(instance_id) orelse return error.UnknownConstruction;
             if (!instance.active) continue;
@@ -4310,6 +4315,35 @@ pub const WorldDataService = struct {
         if (self.constructionOwnedBytes() +| mask.len *| @sizeOf(transformations.BlockIndex) +| index.estimatedOwnedBytes() > self.limits.construction_state_bytes) return error.Capacity;
         task.snapshot.chunks.putAssumeCapacity(id, .{ .revision = chunk.chunk_revision, .blocks = blocks, .immutable = mask, .index = index, .grow_grass = grow_grass });
         task.snapshot_bytes += estimate;
+    }
+
+    /// Legacy claims can retain canonical deeprock in raw terrain. Clear only
+    /// the floor strata of locally indexed claim intersections in the detached
+    /// copy. Disjoint claims permit bounded row clears, without per-cell zone
+    /// lookups, another block array, or a global claim/dependency revision.
+    fn maskBlueprintQuarryFloor(self: *const WorldDataService, coords: ChunkCoords, blocks: *@import("world_chunk_data.zig").WorldChunkData, immutable: []const transformations.BlockIndex) void {
+        if (coords[2] != 0 or immutable.len == 0) return;
+        const zone = self.worker_state.zoneChunk(coords) orelse return;
+        const floor_end = @as(u32, transformations.coordinates(immutable[immutable.len - 1])[2]) + 1;
+        const width: u64 = self.layout.size_in_blocks[0];
+        const origin_x = @as(u64, @intCast(coords[0])) * CHUNK_SIZE;
+        const origin_y = @as(u32, @intCast(coords[1])) * CHUNK_SIZE;
+        for (zone.claims.items) |id| {
+            const bounds = self.worker_state.zones.get(id).?.bounds;
+            const z_end = @min(bounds.min[2] + bounds.size[2], floor_end);
+            if (bounds.min[2] >= z_end) continue;
+            const y_start = @max(origin_y, bounds.min[1]);
+            const y_end = @min(origin_y + CHUNK_SIZE, bounds.min[1] + bounds.size[1]);
+            const x_end = @as(u64, bounds.min[0]) + bounds.size[0];
+            const ranges = [_][2]u64{ .{ bounds.min[0], @min(x_end, width) }, .{ 0, x_end -| width } };
+            for (ranges) |range| {
+                const x_start = @max(origin_x, range[0]);
+                const end = @min(origin_x + CHUNK_SIZE, range[1]);
+                if (x_start >= end) continue;
+                for (bounds.min[2]..z_end) |z| for (y_start..y_end) |y|
+                    @memset(blocks.blocks[z][y - origin_y][@intCast(x_start - origin_x)..@intCast(end - origin_x)], .none);
+            }
+        }
     }
 
     fn finishBlueprintApplication(self: *WorldDataService, task: *BlueprintAdmissionTask) void {
@@ -4366,6 +4400,9 @@ pub const WorldDataService = struct {
     fn commitBlueprintApplication(self: *WorldDataService, task: *BlueprintAdmissionTask) !void {
         const state = &self.worker_state.blueprints;
         if (state.revision != task.snapshot.overlay_revision) return error.StalePreparation;
+        // Registering a quarry increments every touched raw chunk revision,
+        // including air-only claims. This also invalidates captured platform
+        // corners without a global zone revision or per-cell claim scans.
         var dependencies = task.snapshot.chunks.iterator();
         while (dependencies.next()) |dependency| if (self.currentBlueprintDependency(dependency.key_ptr.*) != dependency.value_ptr.revision) return error.StalePreparation;
         const result = if (task.result.?) |*value| value else |err| return err;
@@ -12527,6 +12564,64 @@ test "authority blueprint fulfillment keeps raw targets air and composes cross-s
     try std.testing.expectEqual(OperationStatus.target_changed, replay.diagnostics.status);
 }
 
+test "blueprint quarry support authority refuses player and simulation fills until independent support exists" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |simulation| {
+        var fixture: BlueprintSaveFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const service = &fixture.service;
+        const state = &service.worker_state;
+        defer service.dirty_surfaces.deinit(a);
+        defer service.blueprint_road_queue.deinit(a);
+        state.persistence_service = service;
+        state.zones = .init(test_layout.size_in_blocks);
+        fixture.client.simulation = simulation;
+        const z = test_layout.size_in_blocks[2] / 2 - CHUNK_SIZE / 2;
+        const cell: [3]u32 = .{ 31, 10, z };
+        const below: [3]u32 = .{ 31, 10, z - 1 };
+        const right: [3]u32 = .{ 32, 10, z };
+        try seedQuarrySupportCell(service, below, .grass, false);
+        try seedQuarrySupportCell(service, right, .limestone, false);
+        _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = below, .size = .{ 1, 1, 1 } } });
+        _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = right, .size = .{ 1, 1, 1 } } });
+        // Model an unfinished permissive site with one already fulfilled cell.
+        try installFulfillmentTestSite(state, a, cell, .{ 1, 1, 2 }, &.{ .crushed_stone, .crushed_stone });
+        try std.testing.expect(state.blueprints.fulfill(&test_layout, .{ .instance_id = 1, .cell_index = 1 }));
+        service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.crushed_stone);
+        const operation: BlockOperation = .{ .block = cell, .action = .{ .put = .crushed_stone }, .blueprint = .{ .instance_id = 1, .cell_index = 0 }, .player = if (simulation) null else .{ .id = 1, .expected_sequence = 0 } };
+        const zone_revision = state.zones.revision;
+        const overlay_revision = state.blueprints.revision;
+        const chunk_id = test_layout.encodeChunkCoords(world_module.splitBlockCoords(cell)[0]);
+        const terrain_revision = state.modified_chunks.get(chunk_id).?.chunk_revision;
+        service.processBlueprintFulfillment(.{ .client = &fixture.client, .request_id = 1, .operation = operation });
+        try std.testing.expectEqual(OperationStatus.constraint_violation, fixture.client.pending.responses.items[0].operation.?.status);
+        try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.crushed_stone)), service.players.get(1).?.inventory);
+        try std.testing.expectEqual(overlay_revision, state.blueprints.revision);
+        try std.testing.expectEqual(@as(u32, 1), state.blueprints.instances.get(1).?.remaining);
+        try std.testing.expect(state.blueprints.instances.get(1).?.isFulfilled(1));
+        try std.testing.expectEqual(terrain_revision, state.modified_chunks.get(chunk_id).?.chunk_revision);
+        try std.testing.expectEqual(zone_revision, state.zones.revision);
+        try std.testing.expectEqual(rules.BlockType.grass, state.zones.cellAt(below).?.material);
+        try std.testing.expectEqual(rules.BlockType.limestone, state.zones.cellAt(right).?.material);
+        try std.testing.expect(state.blueprint_last_support_reads <= 5);
+        try std.testing.expectEqual(@as(u64, 0), state.ordinary_validation_calls);
+        try std.testing.expectEqual(@as(usize, 0), service.blueprint_road_queue.count);
+
+        try seedQuarrySupportCell(service, .{ 30, 10, z }, .limestone, false);
+        const independent_revision = state.modified_chunks.get(chunk_id).?.chunk_revision;
+        service.processBlueprintFulfillment(.{ .client = &fixture.client, .request_id = 2, .operation = operation });
+        try std.testing.expectEqual(OperationStatus.success, fixture.client.pending.responses.items[1].operation.?.status);
+        try std.testing.expectEqual(@as(u32, 0), state.blueprints.instances.get(1).?.remaining);
+        try std.testing.expectEqual(if (simulation) @as(?u8, @intFromEnum(rules.BlockType.crushed_stone)) else null, service.players.get(1).?.inventory);
+        try std.testing.expectEqual(independent_revision, state.modified_chunks.get(chunk_id).?.chunk_revision);
+        try std.testing.expectEqual(rules.BlockType.none, state.modified_chunks.get(chunk_id).?.content.getBlock(world_module.splitBlockCoords(cell)[1]));
+        try std.testing.expectEqual(zone_revision, state.zones.revision);
+        try std.testing.expect(state.blueprint_last_support_reads <= 5);
+        try std.testing.expectEqual(@as(u64, 0), state.ordinary_validation_calls);
+    }
+}
+
 test "authority blueprint batch streams progress without block payload and couples inventory" {
     const a = std.testing.allocator;
     var service: WorldDataService = .{ .layout = &test_layout, .io = std.testing.io, .allocator = a, .worker = undefined, .worker_state = .{ .layout = &test_layout, .generator = try WorldGenerator.prepare(.flat, a, &test_layout) } };
@@ -15538,7 +15633,9 @@ const BlueprintSoilApplyTest = struct {
         task.preparation_allowance = 0;
         task.preparation_allowance = task.service.limits.construction_state_bytes -| task.service.constructionOwnedBytes();
         task.result = try task.prepare();
-        try std.testing.expect((try task.result.?) == .prepared);
+        if (claim_foundation) {
+            try std.testing.expect((try task.result.?) == .rejected);
+        } else try std.testing.expect((try task.result.?) == .prepared);
         return task;
     }
 
@@ -15739,6 +15836,95 @@ test "Apply atomically clears only covered grass and growth timers before target
     try std.testing.expectEqualDeep(baseline.cell_changes, after.cell_changes);
     try std.testing.expectEqualSlices(u8, std.mem.asBytes(&baseline.content.blocks.blocks), std.mem.asBytes(&after.content.blocks.blocks));
     try std.testing.expectEqualSlices(transformations.Event, baseline.metadata.timed.events.items, after.metadata.timed.events.items);
+}
+
+test "blueprint quarry support registration invalidates a prepared platform halo before publication" {
+    const a = std.testing.allocator;
+    var fixture: BlueprintSoilApplyTest = undefined;
+    const task = try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.base.service;
+    const state = &service.worker_state;
+    state.zones = .init(test_layout.size_in_blocks);
+    // This is the lowest off-center corner, outside the entire instance box
+    // and not directly below any target or soil-covering write.
+    const corner: [3]u32 = .{ 41, 41, 125 };
+    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = corner, .size = .{ 1, 1, 1 } } });
+    const overlay_revision = state.blueprints.revision;
+    const source_revision = state.modified_chunks.get(BlueprintSoilApplyTest.lower_id).?.chunk_revision;
+    const zone_revision = state.zones.revision;
+    const journal_count = service.blueprint_journal.items.len;
+    try std.testing.expectEqual(rules.BlockType.stone, state.zones.cellAt(corner).?.material);
+    try std.testing.expectEqual(rules.BlockType.none, state.modified_chunks.get(BlueprintSoilApplyTest.lower_id).?.content.getBlock(.{ 9, 9, 29 }));
+    try std.testing.expectError(error.StalePreparation, service.commitBlueprintApplication(task));
+    try std.testing.expectEqual(overlay_revision, state.blueprints.revision);
+    try std.testing.expectEqual(@as(u32, 0), state.blueprints.instances.count());
+    try std.testing.expectEqual(journal_count, service.blueprint_journal.items.len);
+    try std.testing.expectEqual(rules.BlockType.grass, state.modified_chunks.get(BlueprintSoilApplyTest.lower_id).?.content.getBlock(.{ 10, 10, 31 }));
+
+    // A fresh coherent copy must now refuse this physically occupied platform.
+    if (task.result.?) |*result| result.prepared.deinit(a) else |err| return err;
+    task.result = null;
+    task.soil_plan.?.deinit(a);
+    task.soil_plan = null;
+    task.snapshot.deinit(a);
+    task.snapshot = .{ .layout = test_layout, .overlay_revision = overlay_revision };
+    task.snapshot_bytes = 0;
+    task.preparation_allowance = 0;
+    for (task.chunk_ids) |id| try service.copyBlueprintDependency(task, id);
+    task.preparation_allowance = service.limits.construction_state_bytes -| service.constructionOwnedBytes();
+    task.result = try task.prepare();
+    const rejected = (try task.result.?).rejected;
+    try std.testing.expectEqual(blueprint_admission.RejectCode.foundation, rejected.code);
+    try std.testing.expectEqualDeep(corner, rejected.cell.?);
+    try std.testing.expect(task.soil_plan == null);
+    try std.testing.expectEqual(source_revision, state.modified_chunks.get(BlueprintSoilApplyTest.lower_id).?.chunk_revision);
+    try std.testing.expectEqual(zone_revision, state.zones.revision);
+}
+
+test "blueprint quarry support unrelated registration preserves admission and physical soil effects" {
+    var fixture: BlueprintSoilApplyTest = undefined;
+    const task = try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.base.service;
+    const state = &service.worker_state;
+    state.zones = .init(test_layout.size_in_blocks);
+    const distant: [3]u32 = .{ 200, 200, 69 };
+    try seedQuarrySupportCell(service, distant, .stone, false);
+    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = distant, .size = .{ 1, 1, 1 } } });
+    const zone_revision = state.zones.revision;
+    try std.testing.expect(!task.snapshot.chunks.contains(test_layout.encodeChunkCoords(world_module.splitBlockCoords(distant)[0])));
+    try service.commitBlueprintApplication(task);
+    try std.testing.expectEqual(@as(u32, 1), state.blueprints.instances.count());
+    try std.testing.expectEqual(zone_revision, state.zones.revision);
+    try std.testing.expectEqual(rules.BlockType.stone, state.zones.cellAt(distant).?.material);
+    const lower = state.modified_chunks.get(BlueprintSoilApplyTest.lower_id).?;
+    const upper = state.modified_chunks.get(BlueprintSoilApplyTest.upper_id).?;
+    try std.testing.expectEqual(rules.BlockType.dirt, lower.content.getBlock(.{ 10, 10, 31 }));
+    try std.testing.expectEqual(@as(usize, 0), lower.metadata.timed.events.items.len);
+    try std.testing.expectEqual(rules.BlockType.dirt, upper.content.getBlock(.{ 12, 10, 0 }));
+    try std.testing.expectEqual(rules.BlockType.grass, upper.content.getBlock(.{ 13, 10, 0 }));
+    try std.testing.expectEqual(@as(usize, 1), upper.metadata.timed.events.items.len);
+    try std.testing.expectEqual(@as(u64, 400), upper.metadata.timed.events.items[0].due_tick);
+}
+
+test "blueprint quarry support air claim in a prepared cavity still invalidates and blocks the whole box" {
+    const a = std.testing.allocator;
+    var fixture: BlueprintSoilApplyTest = undefined;
+    const task = try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.base.service;
+    const state = &service.worker_state;
+    state.zones = .init(test_layout.size_in_blocks);
+    const cavity: [3]u32 = .{ 45, 42, 129 };
+    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = cavity, .size = .{ 1, 1, 1 } } });
+    try std.testing.expectEqual(null, state.zones.cellAt(cavity));
+    try std.testing.expectError(error.StalePreparation, service.commitBlueprintApplication(task));
+    try std.testing.expectEqual(@as(u32, 0), state.blueprints.instances.count());
+    service.blueprint_task = null;
+    task.release();
+    a.destroy(task);
+    try std.testing.expectError(error.Overlap, service.tryBeginBlueprintApplication(.{ .client = &fixture.base.client, .request_id = 3, .owner = 1, .definition_id = 1, .origin = BlueprintSoilApplyTest.origin, .rotation = 0 }));
 }
 
 test "Apply source capture and allocation denial leave soil and overlay unpublished" {
@@ -17805,6 +17991,117 @@ test "warehouse quarry support restores legacy registrations while refusing new 
     try std.testing.expect(!restored.lifecycle.unsaved_work);
 }
 
+test "blueprint quarry support restores legacy progress and resumes with independent real support" {
+    const a = std.testing.allocator;
+    var fixture: WarehousePersistenceTest = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.authority.service;
+    const state = &service.worker_state;
+    state.zones = .init(test_layout.size_in_blocks);
+    const z = test_layout.size_in_blocks[2] / 2 - CHUNK_SIZE / 2;
+    const cell: [3]u32 = .{ 10, 10, z };
+    const below: [3]u32 = .{ 10, 10, z - 1 };
+    try seedQuarrySupportCell(service, below, .grass, false);
+    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = below, .size = .{ 1, 1, 1 } } });
+    // This stored site predates the new support guard. Its paid progress and
+    // target obligation remain valid save data even without independent support.
+    try installFulfillmentTestSite(state, a, cell, .{ 1, 1, 2 }, &.{ .crushed_stone, .crushed_stone });
+    try std.testing.expect(state.blueprints.fulfill(&test_layout, .{ .instance_id = 1, .cell_index = 1 }));
+    const definition = state.blueprints.definitions.get(1).?;
+    for ([_]blueprint_wire.Op{
+        .{ .definition = .{ .id = 1, .owner = 1, .name = definition.name, .size = definition.definition.size, .cells = std.mem.sliceAsBytes(definition.definition.cells), .target_count = 2 } },
+        .{ .instance = .{ .id = 1, .definition_id = 1, .owner = 1, .origin = cell, .rotation = 0 } },
+        .{ .fulfill = .{ .instance_id = 1, .cell_index = 1 } },
+    }) |op| {
+        try service.reserveBlueprintJournal(op);
+        service.appendBlueprintJournal(op);
+    }
+    service.blueprint_library_bytes = definition.name.len + definition.definition.cells.len + 128;
+    service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.crushed_stone);
+    const saved_instance = state.blueprints.instances.get(1).?;
+    const saved_revision = saved_instance.revision;
+    try service.beginCapture(1, false);
+    try BlueprintJournalBudgetTest.waitJob(service);
+    try fixture.store.compact();
+    const restored = try WorldDataService.createPersistent(std.testing.io, a, &test_layout, .flat, &fixture.store, .{});
+    defer restored.destroy();
+    const instance = restored.worker_state.blueprints.instances.get(1).?;
+    try std.testing.expectEqual(saved_revision, instance.revision);
+    try std.testing.expectEqual(@as(u32, 1), instance.remaining);
+    try std.testing.expect(instance.isFulfilled(1));
+    try std.testing.expect(restored.worker_state.blueprints.targetAt(cell) != null);
+    try std.testing.expectEqual(rules.BlockType.crushed_stone, restored.worker_state.blueprints.physicalAt(.{ 10, 10, z + 1 }).material);
+    const client = try restored.createClient();
+    const operation: BlockOperation = .{ .block = cell, .action = .{ .put = .crushed_stone }, .blueprint = .{ .instance_id = 1, .cell_index = 0 }, .player = .{ .id = 1, .expected_sequence = 0 } };
+    const refused = try PersistenceFixture.operationResult(client, operation);
+    try std.testing.expectEqual(OperationStatus.constraint_violation, refused.status);
+    try std.testing.expectEqual(@as(?rules.BlockType, .crushed_stone), refused.player_inventory.?.material);
+    try std.testing.expectEqual(saved_revision, restored.worker_state.blueprints.instances.get(1).?.revision);
+    try std.testing.expectEqual(@as(u64, 1), fixture.store.sequence);
+    // A normal outside rock placement supplies an eligible cheap XY route;
+    // the existing target can progress without reapplication or cancellation.
+    try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = .{ 11, 10, z }, .action = .{ .put = .limestone } }));
+    const filled = try PersistenceFixture.operationResult(client, operation);
+    try std.testing.expectEqual(OperationStatus.success, filled.status);
+    try std.testing.expectEqual(null, filled.player_inventory.?.material);
+    try std.testing.expectEqual(rules.BlockType.grass, restored.worker_state.zones.cellAt(below).?.material);
+    try std.testing.expect(restored.worker_state.blueprint_last_support_reads <= 5);
+    try std.testing.expectEqual(@as(u64, 1), fixture.store.sequence);
+}
+
+test "blueprint quarry support excludes restored wrapped immutable floor claims without changing physical terrain" {
+    const a = std.testing.allocator;
+    var fixture: WarehousePersistenceTest = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.authority.service;
+    const state = &service.worker_state;
+    state.persistence_service = service;
+    state.zones = .init(test_layout.size_in_blocks);
+    const width = test_layout.size_in_blocks[0];
+    const bounds: extraction_zone.Bounds = .{ .min = .{ width - 1, 10, 0 }, .size = .{ 2, 1, 1 } };
+    var sources = bounds.chunks(test_layout.size_in_blocks);
+    while (sources.next()) |coords| {
+        try state.ensureResident(a, @bitCast(coords));
+        state.modified_chunks.getPtr(test_layout.encodeChunkCoords(@bitCast(coords))).?.chunk_revision += 1;
+    }
+    // Old saves claim this physical immutable floor without transferring it.
+    _ = try state.zones.register(a, bounds, .{}, &.{});
+    const origin: [3]u32 = .{ 0, 10, 3 };
+    const alternative: [3]u32 = .{ 4, 10, 3 };
+    const id = test_layout.encodeChunkCoords(.{ 0, 0, 0 });
+    const chunk = state.modified_chunks.getPtr(id).?;
+    for ([_][3]u32{ origin, alternative }) |cell|
+        try std.testing.expectEqual(OperationStatus.success, try chunk.tryApply(a, world_module.splitBlockCoords(cell)[1], .remove));
+    chunk.chunk_revision += 1;
+    const saved: blueprint_runtime.SavedDefinition = .{ .id = 1, .owner = 1, .name = try a.dupe(u8, "Legacy floor"), .definition = .{ .size = .{ 1, 1, 1 }, .cells = try a.dupe(rules.BlockType, &.{.planks}), .target_count = 1 } };
+    try state.blueprints.insertDefinition(a, saved);
+    const op: blueprint_wire.Op = .{ .definition = .{ .id = 1, .owner = 1, .name = saved.name, .size = saved.definition.size, .cells = std.mem.sliceAsBytes(saved.definition.cells), .target_count = 1 } };
+    try service.reserveBlueprintJournal(op);
+    service.appendBlueprintJournal(op);
+    service.blueprint_library_bytes = saved.name.len + saved.definition.cells.len + 128;
+    try service.beginCapture(1, false);
+    try BlueprintJournalBudgetTest.waitJob(service);
+    try fixture.store.compact();
+    const restored = try WorldDataService.createPersistent(std.testing.io, a, &test_layout, .flat, &fixture.store, .{});
+    defer restored.destroy();
+    const client = try restored.createClient();
+    const refused = try waitQuarryTestBlueprint(client, try client.tryApplyBlueprint(1, 1, origin, 1));
+    try std.testing.expectEqual(.invalid, refused.status);
+    try std.testing.expectEqual(.foundation, refused.rejection.?.code);
+    try std.testing.expect(bounds.contains(width, refused.rejection.?.cell.?));
+    try std.testing.expectEqual(@as(u32, 0), restored.worker_state.blueprints.instances.count());
+    try std.testing.expectEqual(@as(u64, 1), fixture.store.sequence);
+    var physical: ReadContext = .{ .state = &restored.worker_state, .allocator = a };
+    defer physical.deinit();
+    try std.testing.expectEqual(rules.BlockType.deeprock, physical.reader().get(.{ width - 1, 10, 0 }).?);
+    try std.testing.expectEqual(rules.BlockType.deeprock, physical.reader().get(.{ 0, 10, 0 }).?);
+    try std.testing.expect(physical.reader().isImmutable(.{ 0, 10, 0 }));
+    const accepted = try waitQuarryTestBlueprint(client, try client.tryApplyBlueprint(1, 1, alternative, 3));
+    try std.testing.expectEqual(.success, accepted.status);
+}
+
 test "warehouse authority public dispatcher saves retried stock and player transfers at one fence" {
     const a = std.testing.allocator;
     const fixture = try PersistenceFixture.init(.{});
@@ -18490,7 +18787,7 @@ test "extraction zone service and client compose the same mixed chunk" {
     for (chunk.metadata.constructed.items) |index| try std.testing.expect(std.mem.indexOfScalar(transformations.BlockIndex, view.metadata.constructed.items, index) != null);
 }
 
-test "extraction zone soil under a blueprint clears grass and cancels growth on its owner" {
+test "blueprint quarry support application refuses occupied soil foundations without side effects" {
     var fixture: BlueprintSoilApplyTest = undefined;
     const task = try fixture.prepareSources(false, true);
     defer fixture.deinit();
@@ -18500,9 +18797,29 @@ test "extraction zone soil under a blueprint clears grass and cancels growth on 
     const dirt: [3]u32 = .{ 46, 42, 127 };
     try std.testing.expectEqual(rules.BlockType.grass, state.zones.cellAt(grass).?.material);
     try std.testing.expectEqual(@as(?u64, 100), state.zones.cellAt(dirt).?.grass_due);
-    try service.commitBlueprintApplication(task);
-    try std.testing.expectEqual(rules.BlockType.dirt, state.zones.cellAt(grass).?.material);
-    try std.testing.expectEqual(null, state.zones.cellAt(dirt).?.grass_due);
+    const zone_revision = state.zones.revision;
+    const overlay_revision = state.blueprints.revision;
+    const lower = state.modified_chunks.get(BlueprintSoilApplyTest.lower_id).?;
+    const upper = state.modified_chunks.get(BlueprintSoilApplyTest.upper_id).?;
+    const lower_revision = lower.chunk_revision;
+    const upper_revision = upper.chunk_revision;
+    const upper_data = upper.content.toData();
+    const upper_timers = try std.testing.allocator.dupe(transformations.Event, upper.metadata.timed.events.items);
+    defer std.testing.allocator.free(upper_timers);
+    try std.testing.expectEqual(blueprint_admission.RejectCode.foundation, (try task.result.?).rejected.code);
+    try std.testing.expect(task.soil_plan == null);
+    service.finishBlueprintApplication(task);
+    try std.testing.expectEqual(.invalid, fixture.base.client.blueprint_results.items.items[1].status);
+    try std.testing.expectEqual(zone_revision, state.zones.revision);
+    try std.testing.expectEqual(overlay_revision, state.blueprints.revision);
+    try std.testing.expectEqual(@as(u32, 0), state.blueprints.instances.count());
+    try std.testing.expectEqual(rules.BlockType.grass, state.zones.cellAt(grass).?.material);
+    try std.testing.expectEqual(@as(?u64, 100), state.zones.cellAt(dirt).?.grass_due);
+    try std.testing.expectEqual(lower_revision, state.modified_chunks.get(BlueprintSoilApplyTest.lower_id).?.chunk_revision);
+    const unchanged_upper = state.modified_chunks.get(BlueprintSoilApplyTest.upper_id).?;
+    try std.testing.expectEqual(upper_revision, unchanged_upper.chunk_revision);
+    try std.testing.expectEqualDeep(upper_data, unchanged_upper.content.toData());
+    try std.testing.expectEqualSlices(transformations.Event, upper_timers, unchanged_upper.metadata.timed.events.items);
     try std.testing.expectEqual(rules.BlockType.none, state.modified_chunks.get(BlueprintSoilApplyTest.lower_id).?.content.getBlock(.{ 10, 10, 31 }));
 }
 

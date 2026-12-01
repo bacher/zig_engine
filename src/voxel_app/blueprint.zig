@@ -39,7 +39,8 @@ pub fn eligibleHorizontalSupport(required: BlockType, neighbor: BlockType) bool 
 }
 
 /// This structural path performs one below read and at most four XY reads.
-/// `physical` must expose actual terrain only; unknown data supplies no proof.
+/// `physical` exposes real support neighbors with quarry claims treated as air;
+/// miniatures and unknown data supply no proof. Occupancy is checked separately.
 pub fn checkFulfillment(physical: rules.Reader, cell: rules.Cell, required: BlockType) bool {
     const below = physical.get(cell - rules.Cell{ 0, 0, 1 }) orelse return false;
     if (below != .none and below != .pallet) return true;

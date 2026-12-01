@@ -9560,6 +9560,63 @@ fn waitBlueprintForTest(client: *world_data_service.Client, request_id: u64) !wo
     return error.TestBlueprintTimeout;
 }
 
+test "blueprint quarry support application preview submits to authority and retains foundation rejection" {
+    const a = std.testing.allocator;
+    const service = try WorldDataService.create(std.testing.io, a, &test_layout, .flat);
+    defer service.destroy();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const editor = try service.createClient();
+    game.world_client = try service.createClient();
+    editor.publishCheckpoint(.{ .id = game.player_id, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    const compiled = try blueprint.compile(a, .{ .size = .{ 1, 1, 1 }, .cells = &.{.planks} }, .{ .horizontal_limit = blueprint.horizontalLimit(&test_layout) });
+    try std.testing.expect(compiled == .valid);
+    var candidate = compiled.valid;
+    // Preview borrows a client library entry; floor validation is asynchronous
+    // and belongs to authority, rather than the render/retarget path.
+    try game.world.?.applyBlueprintChanges(&.{.{ .definition = .{ .id = 1, .owner = game.player_id, .name = "Quarry floor", .definition = candidate.definition } }});
+    const save_id = editor.trySaveBlueprint(game.player_id, "Quarry floor", &candidate) catch |err| {
+        candidate.deinit(a);
+        return err;
+    };
+    const saved = try waitBlueprintForTest(editor, save_id);
+    try std.testing.expectEqual(.success, saved.status);
+    const origin: [3]u32 = .{ 40, 40, test_layout.size_in_blocks[2] / 2 - consts.CHUNK_SIZE / 2 };
+    const corner: [3]u32 = .{ 39, 39, origin[2] - 3 };
+    const registration: extraction_commands.Registration = .{ .bounds = .{ .min = corner, .size = .{ 1, 1, 1 } } };
+    const registered = try editor.tryRegisterExtractionZone(registration);
+    var ready = false;
+    for (0..5000) |_| {
+        const retry = try editor.tryRegisterExtractionZoneCommand(registered.command, registration);
+        if (retry.outcome) |outcome| {
+            try std.testing.expectEqual(.success, outcome.extraction_zone.status);
+            ready = true;
+            break;
+        }
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(ready);
+    game.blueprint_tool.mode = .preview;
+    game.blueprint_tool.preview = .{ .definition_id = saved.definition_id.?, .generation = 1, .origin = origin };
+    game.confirmBlueprintTool();
+    const pending = game.blueprint_tool.apply.?;
+    const result = try waitBlueprintForTest(game.world_client.?, pending.request_id);
+    try std.testing.expectEqual(.invalid, result.status);
+    try std.testing.expectEqual(.foundation, result.rejection.?.code);
+    try std.testing.expectEqualDeep(corner, result.rejection.?.cell.?);
+    game.acceptBlueprintResult(result);
+    try std.testing.expectEqual(.preview, game.blueprint_tool.mode);
+    try std.testing.expectEqualDeep(result.rejection.?, game.blueprint_tool.preview.?.rejection.?);
+    try std.testing.expect(game.blueprint_tool.error_message != null);
+    try std.testing.expectEqual(@as(usize, 0), game.world.?.pending_operations.items.len);
+    game.blueprint_tool.updatePreviewOrigin(.{ origin[0] + 4, origin[1], origin[2] });
+    game.confirmBlueprintTool();
+    const independent = try waitBlueprintForTest(game.world_client.?, game.blueprint_tool.apply.?.request_id);
+    try std.testing.expectEqual(.success, independent.status);
+}
+
 test "construction progress stays local through actual service packages and resync refreshes the footprint" {
     const a = std.testing.allocator;
     const service = try WorldDataService.create(std.testing.io, a, &test_layout, .flat);
