@@ -47,7 +47,11 @@ pub fn retainDependency(allocator: std.mem.Allocator, dependencies: *Dependencie
 }
 
 pub const View = struct {
-    const Candidate = union(enum) { empty, present, surviving_root: geometry.Cell };
+    const Candidate = union(enum) {
+        empty,
+        present,
+        surviving_root: struct { cell: geometry.Cell, bounds: geometry.Bounds },
+    };
 
     allocator: std.mem.Allocator,
     physical: rules.Reader,
@@ -75,15 +79,17 @@ pub const View = struct {
             return null;
         }
         self.reads += 1;
-        if (self.candidate.contains(self.physical.layout.size_in_blocks[0], cell)) {
-            if (self.candidate_state == .surviving_root) {
-                const root = self.candidate_state.surviving_root;
-                if (cell[2] >= root[2] and !std.mem.eql(u32, &cell, &root)) return .none;
+        if (self.candidate_state == .surviving_root) {
+            const root = self.candidate_state.surviving_root;
+            if (root.bounds.contains(self.physical.layout.size_in_blocks[0], cell)) {
+                if (cell[2] >= root.cell[2] and !std.mem.eql(u32, &cell, &root.cell)) return .none;
                 return self.physical.block_at(self.physical.context, cell);
             }
+        }
+        if (self.candidate.contains(self.physical.layout.size_in_blocks[0], cell)) {
             const actual = self.physical.block_at(self.physical.context, cell) orelse return null;
             self.changed_read = self.changed_read or actual != .none;
-            return if (self.candidate_state == .empty) .none else actual;
+            return if (self.candidate_state == .present) actual else .none;
         }
         if (self.zones.recordAt(cell) != null) return .none;
         const id = self.physical.layout.encodeChunkCoords(.{ @intCast(cell[0] / consts.CHUNK_SIZE), @intCast(cell[1] / consts.CHUNK_SIZE), @intCast(cell[2] / consts.CHUNK_SIZE) });
@@ -132,17 +138,20 @@ pub const View = struct {
     }
 
     /// While this root survives, top-down removal cannot have touched lower
-    /// candidate cells. Upper cells are unread by ordinary support rules. Its
-    /// least-support state therefore retains the root and lower cells, masking
-    /// every peer in its layer. Adding same-layer peers only adds horizontal
-    /// routes or independent crushed bridges: direct sources/platforms below
-    /// the layer and the crushed run length stay fixed, and minimum-height
+    /// cells in its own quarry. Upper cells are unread by ordinary support
+    /// rules. Its least-support state retains the root and lower cells, masking
+    /// every peer in its layer. Every other claim is air, including the new
+    /// candidate when this root belongs to an earlier quarry.
+    /// Adding same-layer peers only adds horizontal routes or independent
+    /// crushed bridges: direct sources/platforms below the layer and the crushed
+    /// run length stay fixed, and minimum-height
     /// route selection preserves existing support. No insertion-legality or
     /// natural-terrain assumption is needed for those peers. Retained contents
     /// of other claims are air additions to a positive support witness, including
     /// crushed-column resets; see quarry-intermediate-support-admission.md.
     pub fn checkInternal(self: *View, cell: geometry.Cell) !?rules.Failure {
-        var rejected = (try self.checkWorld(cell, .{ .surviving_root = cell })) orelse return null;
+        const own_bounds = if (self.zones.recordAt(cell)) |record| record.bounds else self.candidate;
+        var rejected = (try self.checkWorld(cell, .{ .surviving_root = .{ .cell = cell, .bounds = own_bounds } })) orelse return null;
         rejected.subject = .{ cell[0], cell[1], cell[2] };
         return rejected;
     }
@@ -172,7 +181,8 @@ test "quarry support discovery clips finite edges and counts canonical wrapped c
 }
 
 /// Small full-validator oracle. Production checks one state per internal root;
-/// tests enumerate every physical top-down order, independently in each claim.
+/// tests enumerate every physical top-down order, independently in each claim,
+/// checking surviving constructed roots in both the candidate and older claims.
 /// Extraction-phase completion is deliberately absent: an empty layer permits
 /// the next layer even if upper phases have not finished.
 const OrderFixture = struct {
@@ -227,7 +237,7 @@ const OrderFixture = struct {
         defer self.removed = removed;
         result.prefixes += 1;
         for (self.sources.items, 0..) |source, index| {
-            if (source.owner != 0 or !source.constructed or removed & bit(index) != 0) continue;
+            if (!source.constructed or removed & bit(index) != 0) continue;
             var validator: rules.Validator = .{ .allocator = std.testing.allocator, .reader = self.reader() };
             defer validator.deinit();
             if (validator.checkExisting(.{ source.cell[0], source.cell[1], source.cell[2] }) != null) result.safe = false;
@@ -251,7 +261,7 @@ const OrderFixture = struct {
         var view: View = .{ .allocator = std.testing.allocator, .physical = self.reader(), .blueprints = &self.blueprints, .zones = &self.zones, .candidate = self.candidate, .dependencies = &dependencies, .limits = .{} };
         var admitted = true;
         for (self.sources.items) |source| {
-            if (source.owner == 0 and source.constructed and try view.checkInternal(source.cell) != null) admitted = false;
+            if (source.constructed and try view.checkInternal(source.cell) != null) admitted = false;
         }
         var orders: Orders = .{};
         try self.enumerate(0, &orders);
@@ -336,17 +346,77 @@ test "quarry intermediate support enumerates three quarry layers independently" 
     try std.testing.expectEqual(@as(usize, 30), orders.complete);
 }
 
-test "quarry support evidence preserves hidden missing and clipped routes in internal and external proofs" {
+test "quarry neighboring support preserves an older pallet until it is mined" {
+    for ([_]bool{ false, true }) |survives| {
+        var fixture: OrderFixture = .{ .candidate = .{ .min = .{ 40, 40, 69 }, .size = .{ 1, 1, 1 } } };
+        defer fixture.deinit();
+        try fixture.otherQuarry(.{ .min = .{ 40, 40, 70 }, .size = .{ 1, 1, 1 } });
+        try fixture.put(.{ 40, 40, 69 }, .stone, false);
+        if (survives) try fixture.put(.{ 40, 40, 70 }, .pallet, true);
+        const orders = try fixture.expectAgreement(!survives);
+        try std.testing.expectEqual(@as(usize, if (survives) 2 else 1), orders.complete);
+    }
+}
+
+test "quarry neighboring support masks older same-layer peers and permits an independent route" {
+    for ([_]bool{ false, true }) |alternative| {
+        var fixture: OrderFixture = .{ .candidate = .{ .min = .{ 40, 40, 69 }, .size = .{ 1, 1, 1 } } };
+        defer fixture.deinit();
+        try fixture.otherQuarry(.{ .min = .{ 40, 40, 70 }, .size = .{ 2, 1, 2 } });
+        for ([_]geometry.Cell{ .{ 40, 40, 69 }, .{ 41, 40, 69 } }) |cell| try fixture.put(cell, .limestone, false);
+        for ([_]geometry.Cell{ .{ 40, 40, 70 }, .{ 41, 40, 70 } }) |cell| try fixture.put(cell, .planks, true);
+        try fixture.put(.{ 40, 40, 71 }, .metal_ore, false);
+        if (alternative) {
+            try fixture.put(.{ 39, 40, 69 }, .limestone, false);
+            try fixture.put(.{ 39, 40, 70 }, .planks, true);
+        }
+        const orders = try fixture.expectAgreement(alternative);
+        try std.testing.expectEqual(@as(usize, 8), orders.complete);
+    }
+}
+
+test "quarry neighboring support retains an older root's lower quarry cells" {
+    var fixture: OrderFixture = .{ .candidate = .{ .min = .{ 41, 40, 69 }, .size = .{ 1, 1, 1 } } };
+    defer fixture.deinit();
+    try fixture.otherQuarry(.{ .min = .{ 40, 40, 69 }, .size = .{ 1, 1, 2 } });
+    try fixture.put(.{ 40, 40, 69 }, .limestone, true);
+    try fixture.put(.{ 40, 40, 70 }, .pallet, true);
+    try fixture.put(.{ 41, 40, 69 }, .limestone, false);
+    const orders = try fixture.expectAgreement(true);
+    try std.testing.expectEqual(@as(usize, 3), orders.complete);
+}
+
+test "quarry neighboring support handles independently emptied claims and an independent crushed bridge" {
+    for ([_]bool{ false, true }) |alternative| {
+        var fixture: OrderFixture = .{ .candidate = .{ .min = .{ 40, 40, 69 }, .size = .{ 1, 1, 1 } } };
+        defer fixture.deinit();
+        try fixture.otherQuarry(.{ .min = .{ 40, 40, 70 }, .size = .{ 1, 1, 1 } });
+        try fixture.otherQuarry(.{ .min = .{ 41, 40, 69 }, .size = .{ 1, 1, 2 } });
+        for ([_]geometry.Cell{ .{ 40, 40, 69 }, .{ 39, 40, 69 }, .{ 39, 40, 70 }, .{ 41, 40, 69 }, .{ 41, 40, 70 } }) |cell| try fixture.put(cell, .limestone, false);
+        try fixture.put(.{ 40, 40, 70 }, .crushed_stone, true);
+        if (alternative) for ([_]geometry.Cell{ .{ 40, 39, 69 }, .{ 40, 39, 70 }, .{ 40, 41, 69 }, .{ 40, 41, 70 } }) |cell| try fixture.put(cell, .limestone, false);
+        const orders = try fixture.expectAgreement(alternative);
+        try std.testing.expectEqual(@as(usize, 12), orders.complete);
+    }
+}
+
+test "quarry support evidence preserves hidden missing and clipped routes in candidate neighboring and external proofs" {
     const Case = enum { missing, clipped, both };
-    for (std.enums.values(Case)) |case| for ([_]bool{ false, true }) |internal| {
+    const Scope = enum { candidate, neighboring, external };
+    for (std.enums.values(Case)) |case| for (std.enums.values(Scope)) |scope| {
         const root: geometry.Cell = .{ 40, 40, if (case == .missing) 71 else 98 };
         const source: geometry.Cell = .{ 40, 40, 70 };
-        var fixture: OrderFixture = .{ .candidate = .{ .min = if (internal) root else source, .size = .{ 1, 1, 1 } }, .missing = switch (case) {
+        var fixture: OrderFixture = .{ .candidate = .{ .min = switch (scope) {
+            .candidate => root,
+            .neighboring => .{ 60, 60, 70 },
+            .external => source,
+        }, .size = .{ 1, 1, 1 } }, .missing = switch (case) {
             .missing => .{ 39, 39, 69 },
             .clipped => null,
             .both => .{ 39, 39, 70 },
         } };
         defer fixture.deinit();
+        if (scope == .neighboring) try fixture.otherQuarry(.{ .min = root, .size = .{ 1, 1, 1 } });
         try fixture.put(source, .dirt, false);
         for (71..root[2]) |z| try fixture.put(.{ 40, 40, @intCast(z) }, .tree_trunk, false);
         try fixture.put(root, .planks, true);
@@ -362,10 +432,10 @@ test "quarry support evidence preserves hidden missing and clipped routes in int
         var dependencies: Dependencies = .empty;
         defer dependencies.deinit(std.testing.allocator);
         var view: View = .{ .allocator = std.testing.allocator, .physical = fixture.reader(), .blueprints = &fixture.blueprints, .zones = &fixture.zones, .candidate = fixture.candidate, .dependencies = &dependencies, .limits = .{} };
-        const rejected = try if (internal) view.checkInternal(root) else view.check(root);
+        const rejected = try if (scope == .external) view.check(root) else view.checkInternal(root);
         try std.testing.expect(rejected != null);
         try std.testing.expectEqual(if (case == .clipped) rules.Reason.support_search_limit else .missing_data, rejected.?.reason);
-        try std.testing.expectEqual(@as(usize, if (internal) 1 else 2), view.checks);
+        try std.testing.expectEqual(@as(usize, if (scope == .external) 2 else 1), view.checks);
     };
 }
 
