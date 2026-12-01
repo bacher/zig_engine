@@ -11,6 +11,7 @@ pub const Status = enum {
     cell_budget,
     chunk_budget,
     overlap,
+    unsupported_material,
     missing_data,
     resource_exhausted,
 };
