@@ -412,7 +412,13 @@ confirmed zone remain outside this specification.
 Manual timing tests exercise keyboard and mouse extraction before and at each selected
 deadline, the shared HUD progress calculation, source-to-yield conversions, and cancellation.
 The timing table also checks the 3× NPC duration and preserves the current forbidden mining
-policy for the four pending raw resources. These tests do not validate their future item flow.
+policy for the four pending raw resources. Known forbidden materials show the ordinary
+rejection immediately without starting a hold; the rejected press must be released before
+another attempt can begin. These tests do not validate the raw resources' future item flow.
+
+A separate codec regression checks all 256 legacy resource-mask bytes through validation
+and decoding: masks 1–127 load and re-encode as 0x7f; zero and every value with bit 7 set
+are rejected. The existing allocation-failure sweep remains separate.
 
 The game tests exercise the G sequence from a surface hit through the confirmation dialog,
 including a buried 5×5×8 preview, release of held controls, and confirmation through the

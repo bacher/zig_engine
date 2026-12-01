@@ -269,6 +269,37 @@ test "extraction zones preserve seam claims protected air road shapes and deadli
     try std.testing.checkAllAllocationFailures(std.testing.allocator, sparseStateRoundtrip, .{});
 }
 
+test "extraction zone legacy masks validate decode and canonicalize all byte values" {
+    const a = std.testing.allocator;
+    const world_size: model.Cell = .{ 128, 128, 128 };
+    var state = model.State.init(world_size);
+    defer state.deinit(a);
+    const record = try state.register(a, .{ .min = .{ 10, 10, 10 }, .size = .{ 1, 1, 1 } }, .{}, &.{});
+    const canonical = try encodeState(a, &state, .{});
+    defer a.free(canonical);
+    const mask_index = header_size + zone_size - 1;
+    try std.testing.expectEqual(@as(u8, 0x7f), canonical[mask_index]);
+    const wire = try a.dupe(u8, canonical);
+    defer a.free(wire);
+
+    for (0..256) |mask| {
+        wire[mask_index] = @intCast(mask);
+        if (mask >= 1 and mask <= 127) {
+            try validate(wire, world_size, .{});
+            var decoded = try decodeState(a, wire, world_size, .{});
+            defer decoded.deinit(a);
+            try std.testing.expectEqualDeep(record, decoded.get(record.id).?);
+            const roundtrip = try encodeState(a, &decoded, .{});
+            defer a.free(roundtrip);
+            try std.testing.expectEqual(@as(u8, 0x7f), roundtrip[mask_index]);
+            try std.testing.expectEqualSlices(u8, canonical, roundtrip);
+        } else {
+            try std.testing.expectError(error.InvalidExtractionZone, validate(wire, world_size, .{}));
+            try std.testing.expectError(error.InvalidExtractionZone, decodeState(a, wire, world_size, .{}));
+        }
+    }
+}
+
 test "extraction zone save admission budgets future grass deadlines and formed roads" {
     const a = std.testing.allocator;
     var state = model.State.init(.{ 128, 128, 128 });

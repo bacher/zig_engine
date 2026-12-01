@@ -24,8 +24,8 @@ pub const Interaction = struct {
 
         pub fn duration(self: Hold) f64 {
             return switch (self.operation.action) {
-                // Unconfigured sources retain a positive hold before ordinary
-                // removal validation rejects them; timing grants no capability.
+                // Keep a positive fallback for unconfigured sources. Normal input
+                // rejects forbidden materials before creating a hold; timing grants no capability.
                 .remove => extraction_timing.playerSeconds(self.material) orelse extraction_timing.base_player_seconds,
                 .put => placement_seconds,
             };

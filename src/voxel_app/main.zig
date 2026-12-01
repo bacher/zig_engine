@@ -44,6 +44,7 @@ const world_engine = @import("./world_engine_glue.zig");
 const transformations = @import("block_transformations.zig");
 const block_targeting = @import("block_targeting.zig");
 const block_coordinates = @import("block_coordinates.zig");
+const block_rules = @import("block_rules.zig");
 const blueprint = @import("blueprint.zig");
 const blueprint_capture = @import("blueprint_capture.zig");
 const BlueprintTool = @import("blueprint_tool.zig").BlueprintTool;
@@ -2273,6 +2274,14 @@ const Game = struct {
             const chunk = world.getChunk(coords) orelse return;
             _ = local;
             const physical = world.reader().get(.{ block[0], block[1], block[2] }) orelse return;
+            if (interaction.inventory == null and physical.miningPolicy() == .forbidden) {
+                const cell: block_rules.Cell = .{ block[0], block[1], block[2] };
+                game.showBlockEditError(.{ .status = .constraint_violation, .failure = .{
+                    .reason = if (world.reader().isImmutable(cell)) .immutable_cell else .mining_forbidden,
+                    .subject = cell,
+                } });
+                return;
+            }
             interaction.holding = .{
                 .source = source,
                 .operation = .{
@@ -7062,6 +7071,55 @@ test "player extraction progress and edits use source material duration" {
             try std.testing.expectEqual(case.material.minedType(), game.heldMaterial());
             try std.testing.expectEqual(null, game.block_interaction.holding);
             try std.testing.expectEqual(1, game.world.?.pending_operations.items.len);
+        }
+    }
+}
+
+test "player extraction immediately rejects known forbidden materials and consumes the press" {
+    for ([_]voxel_chunk_module.BlockType{ .metal_ore, .limestone, .clay, .coal, .deeprock }) |material| {
+        for ([_]player_interaction.Source{ .key, .mouse }) |source| {
+            var fixture: StreamingTest = .{};
+            fixture.init();
+            defer fixture.deinit();
+            try fixture.preparePlayerToolTest();
+            const game = &fixture.game;
+            const target = StreamingTest.toolTarget();
+            const coords, const local = world_module.splitBlockCoords(target);
+            const data = game.world.?.getChunk(coords).?.content.blocks;
+            // Initialize the fixture directly: runtime edits cannot create or replace deeprock.
+            data.blocks[local[2]][local[1]][local[0]] = material;
+            game.block_interaction.press(source);
+            game.updateBlockTool();
+            try std.testing.expect(game.block_action_error.message(0) != null);
+            try std.testing.expectEqualStrings(
+                if (material == .deeprock) "Deeprock cannot be changed." else "This material cannot be mined yet.",
+                game.block_action_error.message(0).?,
+            );
+            try std.testing.expectEqual(null, game.block_interaction.holding);
+            try std.testing.expectEqual(null, game.block_interaction.requested);
+            try std.testing.expectEqual(null, game.block_interaction.pending);
+            try std.testing.expectEqual(null, game.heldMaterial());
+            try std.testing.expectEqual(material, game.world.?.physicalBlock(target).?);
+            try std.testing.expectEqual(0, game.world.?.pending_operations.items.len);
+
+            // Holding the rejected press cannot repeat the error or begin work
+            // when the target becomes mineable.
+            fixture.engine.time = 10;
+            fixture.engine.frame_delta = 10;
+            game.updateBlockTool();
+            try std.testing.expectEqual(null, game.block_action_error.message(10));
+            try std.testing.expectEqual(material, game.world.?.physicalBlock(target).?);
+            data.blocks[local[2]][local[1]][local[0]] = .sand;
+            game.block_interaction.press(source);
+            game.updateBlockTool();
+            try std.testing.expectEqual(null, game.block_interaction.holding);
+            try std.testing.expectEqual(voxel_chunk_module.BlockType.sand, game.world.?.physicalBlock(target).?);
+            try std.testing.expectEqual(0, game.world.?.pending_operations.items.len);
+
+            game.block_interaction.release(source);
+            game.block_interaction.press(source);
+            game.updateBlockTool();
+            try std.testing.expectEqual(@as(f64, 0), game.block_interaction.holding.?.elapsed);
         }
     }
 }
