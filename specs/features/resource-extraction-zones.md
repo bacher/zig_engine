@@ -283,9 +283,12 @@ claims add no global invalidation, second world copy, or per-target support sear
 
 Every new fulfillment, including player, simulation, and client prediction paths, masks
 quarry claims during its existing below/four-XY support probes. Target occupancy, identity,
-and write guards remain physical. An eligible independent real neighbor still permits the
-fill; unknown discovery supplies no proof. Previously applied sites and fulfilled progress
-restore without readmission or cancellation. An unfinished legacy site that relied solely
+and write guards remain physical. The below cell must be known before checking XY support:
+unknown below discovery defers the fill with missing data, even beside a known eligible
+neighbor. When below is known air (including quarry-masked air) or a pallet, an eligible
+independent real XY neighbor permits the fill. Unknown XY data supplies no support but
+does not veto another known eligible XY neighbor. Previously applied sites and fulfilled
+progress restore without readmission or cancellation. An unfinished legacy site that relied solely
 on quarry contents keeps its obligation and waits until eligible independent support exists.
 Physical capture, collision, targeting, rendering, and ordinary manual mining retain their
 existing views. [Validation](../../docs/validation/quarry-blueprint-support.md)

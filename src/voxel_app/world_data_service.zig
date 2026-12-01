@@ -18068,13 +18068,16 @@ test "blueprint quarry support excludes restored wrapped immutable floor claims 
     }
     // Old saves claim this physical immutable floor without transferring it.
     _ = try state.zones.register(a, bounds, .{}, &.{});
-    const origin: [3]u32 = .{ 0, 10, 3 };
+    // Each platform touches exactly one claimed floor cell, so both wrapped
+    // mask intervals must independently reject an application.
+    const probes = [_][3]u32{ .{ 1, 10, 3 }, .{ width - 2, 10, 3 } };
     const alternative: [3]u32 = .{ 4, 10, 3 };
-    const id = test_layout.encodeChunkCoords(.{ 0, 0, 0 });
-    const chunk = state.modified_chunks.getPtr(id).?;
-    for ([_][3]u32{ origin, alternative }) |cell|
-        try std.testing.expectEqual(OperationStatus.success, try chunk.tryApply(a, world_module.splitBlockCoords(cell)[1], .remove));
-    chunk.chunk_revision += 1;
+    for (probes ++ .{alternative}) |cell| {
+        const coords, const local = world_module.splitBlockCoords(cell);
+        const chunk = state.modified_chunks.getPtr(test_layout.encodeChunkCoords(coords)).?;
+        try std.testing.expectEqual(OperationStatus.success, try chunk.tryApply(a, local, .remove));
+        chunk.chunk_revision += 1;
+    }
     const saved: blueprint_runtime.SavedDefinition = .{ .id = 1, .owner = 1, .name = try a.dupe(u8, "Legacy floor"), .definition = .{ .size = .{ 1, 1, 1 }, .cells = try a.dupe(rules.BlockType, &.{.planks}), .target_count = 1 } };
     try state.blueprints.insertDefinition(a, saved);
     const op: blueprint_wire.Op = .{ .definition = .{ .id = 1, .owner = 1, .name = saved.name, .size = saved.definition.size, .cells = std.mem.sliceAsBytes(saved.definition.cells), .target_count = 1 } };
@@ -18087,12 +18090,15 @@ test "blueprint quarry support excludes restored wrapped immutable floor claims 
     const restored = try WorldDataService.createPersistent(std.testing.io, a, &test_layout, .flat, &fixture.store, .{});
     defer restored.destroy();
     const client = try restored.createClient();
-    const refused = try waitQuarryTestBlueprint(client, try client.tryApplyBlueprint(1, 1, origin, 1));
-    try std.testing.expectEqual(.invalid, refused.status);
-    try std.testing.expectEqual(.foundation, refused.rejection.?.code);
-    try std.testing.expect(bounds.contains(width, refused.rejection.?.cell.?));
-    try std.testing.expectEqual(@as(u32, 0), restored.worker_state.blueprints.instances.count());
-    try std.testing.expectEqual(@as(u64, 1), fixture.store.sequence);
+    for (probes) |origin| {
+        const refused = try waitQuarryTestBlueprint(client, try client.tryApplyBlueprint(1, 1, origin, 1));
+        try std.testing.expectEqual(.invalid, refused.status);
+        try std.testing.expectEqual(.foundation, refused.rejection.?.code);
+        const claimed: [3]u32 = .{ if (origin[0] == 1) 0 else width - 1, 10, 0 };
+        try std.testing.expectEqualDeep(claimed, refused.rejection.?.cell.?);
+        try std.testing.expectEqual(@as(u32, 0), restored.worker_state.blueprints.instances.count());
+        try std.testing.expectEqual(@as(u64, 1), fixture.store.sequence);
+    }
     var physical: ReadContext = .{ .state = &restored.worker_state, .allocator = a };
     defer physical.deinit();
     try std.testing.expectEqual(rules.BlockType.deeprock, physical.reader().get(.{ width - 1, 10, 0 }).?);

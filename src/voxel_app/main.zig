@@ -5809,6 +5809,19 @@ const StreamingTest = struct {
         return error.ServiceStopped;
     }
 
+    fn registerZone(client: *world_data_service.Client, registration: extraction_commands.Registration) !void {
+        const submitted = try client.tryRegisterExtractionZone(registration);
+        for (0..5000) |_| {
+            const retry = try client.tryRegisterExtractionZoneCommand(submitted.command, registration);
+            if (retry.outcome) |outcome| {
+                try std.testing.expectEqual(.success, outcome.extraction_zone.status);
+                return;
+            }
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.TestExtractionZoneTimeout;
+    }
+
     fn initWithLayout(self: *StreamingTest, layout: *const WorldLayout) void {
         self.scene.layout = layout;
         self.camera = @TypeOf(self.camera).init(self.scene.layout, 1);
@@ -7504,18 +7517,7 @@ test "ordinary quarry placement real service refusal rolls prediction back and r
 
     const source: [3]u32 = .{ target[0], target[1], target[2] - 1 };
     const registration: extraction_commands.Registration = .{ .bounds = .{ .min = source, .size = .{ 1, 1, 1 } } };
-    const submitted = try editor.tryRegisterExtractionZone(registration);
-    var registered = false;
-    for (0..5000) |_| {
-        const retry = try editor.tryRegisterExtractionZoneCommand(submitted.command, registration);
-        if (retry.outcome) |outcome| {
-            try std.testing.expectEqual(.success, outcome.extraction_zone.status);
-            registered = true;
-            break;
-        }
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(registered);
+    try StreamingTest.registerZone(editor, registration);
     // Withhold the new baseline until the old, physically supported prediction
     // has been submitted. Authority must independently reject its dependency.
     game.block_interaction.press(.mouse);
@@ -9586,18 +9588,7 @@ test "blueprint quarry support application preview submits to authority and reta
     const origin: [3]u32 = .{ 40, 40, test_layout.size_in_blocks[2] / 2 - consts.CHUNK_SIZE / 2 };
     const corner: [3]u32 = .{ 39, 39, origin[2] - 3 };
     const registration: extraction_commands.Registration = .{ .bounds = .{ .min = corner, .size = .{ 1, 1, 1 } } };
-    const registered = try editor.tryRegisterExtractionZone(registration);
-    var ready = false;
-    for (0..5000) |_| {
-        const retry = try editor.tryRegisterExtractionZoneCommand(registered.command, registration);
-        if (retry.outcome) |outcome| {
-            try std.testing.expectEqual(.success, outcome.extraction_zone.status);
-            ready = true;
-            break;
-        }
-        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-    }
-    try std.testing.expect(ready);
+    try StreamingTest.registerZone(editor, registration);
     game.blueprint_tool.mode = .preview;
     game.blueprint_tool.preview = .{ .definition_id = saved.definition_id.?, .generation = 1, .origin = origin };
     game.confirmBlueprintTool();
