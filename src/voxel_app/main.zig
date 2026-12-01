@@ -5885,6 +5885,15 @@ const StreamingTest = struct {
         self.game.chunk_packages.clearRetainingCapacity();
     }
 
+    fn waitForBlockReconciliation(self: *StreamingTest) !void {
+        for (0..5000) |_| {
+            _ = self.game.receiveChunks();
+            if (self.game.block_interaction.pending == null) return;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.TestBlockReconciliationTimeout;
+    }
+
     fn upload(self: *const StreamingTest, coords: ChunkCoords) *const voxel_chunk_module.VoxelChunkUpload {
         for (self.grid.chunks_to_upload.items) |*chunk| {
             if (@reduce(.And, chunk.chunk_coords == coords)) return chunk;
@@ -7479,7 +7488,7 @@ test "ordinary quarry placement real service refusal rolls prediction back and r
     fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
     game.updateBlockTool();
     game.flushBlockOperations();
-    while (game.block_interaction.pending != null) try fixture.waitAndApplyPackages();
+    try fixture.waitForBlockReconciliation();
     game.block_interaction.release(.key);
     try std.testing.expectEqual(@as(?voxel_chunk_module.BlockType, .sand), game.heldMaterial());
 
@@ -7506,7 +7515,7 @@ test "ordinary quarry placement real service refusal rolls prediction back and r
     try std.testing.expectEqual(null, game.heldMaterial());
     try std.testing.expectEqual(voxel_chunk_module.BlockType.sand, game.world.?.physicalBlock(target).?);
     game.flushBlockOperations();
-    while (game.block_interaction.pending != null) try fixture.waitAndApplyPackages();
+    try fixture.waitForBlockReconciliation();
     try std.testing.expectEqual(@as(?voxel_chunk_module.BlockType, .sand), game.heldMaterial());
     try std.testing.expectEqual(@as(usize, 0), game.world.?.pending_operations.items.len);
     try std.testing.expectEqual(voxel_chunk_module.BlockType.none, game.world.?.physicalBlock(target).?);
