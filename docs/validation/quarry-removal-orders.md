@@ -1,5 +1,10 @@
 # Quarry extraction orders after destructive block edits
 
+This report records the implementation before the format-10 cutover on 2026-12-01.
+Current certification, client prediction, persistence rules, and replacements for permissive-save fixtures are in
+[certified quarry extraction](certified-quarry-extraction.md). Historical validation totals
+and behavior below describe that earlier stage.
+
 Implemented for the destructive-edit portion of R20–R21 / AC28–AC29. Ordinary physical
 destruction remains active. Certification, the incompatible save cutoff, simplified
 extraction, and automatic work remain separate work.

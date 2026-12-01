@@ -727,12 +727,13 @@ pub const Store = struct {
             var header: [120]u8 = undefined;
             try file.read(&header, 0);
             const version = get(u32, &header, 8);
-            if (!std.mem.eql(u8, header[0..8], "ZGWAL\x00\x00\x00") or version < format.minimum_readable_version or version > format.current_write_version or get(u32, &header, 12) != 120 or !std.mem.eql(u8, header[16..32], &self.world_uuid)) return error.Corruption;
+            if (!std.mem.eql(u8, header[0..8], "ZGWAL\x00\x00\x00") or get(u32, &header, 12) != 120 or !std.mem.eql(u8, header[16..32], &self.world_uuid)) return error.Corruption;
             var h = hasher("ZGW-WALHDR-1\x00");
             h.update(header[0..88]);
             var digest: Digest = undefined;
             h.final(&digest);
             if (!std.mem.eql(u8, &digest, header[88..120])) return error.Corruption;
+            if (version < format.minimum_readable_version or version > format.current_write_version) return error.UnsupportedFormat;
             const pred: SnapshotIdentity = .{ .sequence = get(u64, &header, 48), .digest = header[56..88].* };
             for (self.segments.items) |s| if (std.mem.eql(u8, s.header[32..48], header[32..48])) return error.Corruption;
             var segment: Segment = .{ .name = z, .file = file, .header = header, .predecessor = pred, .end = 120, .final = pred };
@@ -2191,7 +2192,7 @@ test "nested creation propagates mkdir namespace and fullflush failures without 
     }
 }
 
-test "version eight development worlds are rejected by both base and WAL gates" {
+test "version nine development worlds are rejected read only by both base and WAL gates" {
     const a = std.testing.allocator;
     var model = io.Model.init(a);
     defer model.deinit();
@@ -2202,13 +2203,28 @@ test "version eight development worlds are rejected by both base and WAL gates" 
     const original_base = try readAlloc(a, f.store.base, 0, try f.store.base.size());
     defer a.free(original_base);
     var old_header: [120]u8 = original_base[0..120].*;
-    put(u32, &old_header, 8, 8);
+    put(u32, &old_header, 8, 9);
     try f.store.base.write(&old_header, 0);
     const wal_name = try a.dupeZ(u8, f.store.segments.items[0].name);
     defer a.free(wal_name);
     const original_wal = f.store.segments.items[0].header;
     f.store.deinit();
     try std.testing.expectError(error.UnsupportedFormat, Store.open(a, f.path, .{}));
+    {
+        const dir = try io.Directory.open(f.path);
+        defer dir.close();
+        const base = try dir.file("world.base", false);
+        defer base.close();
+        const rejected = try readAlloc(a, base, 0, try base.size());
+        defer a.free(rejected);
+        try std.testing.expectEqualSlices(u8, &old_header, rejected[0..120]);
+        try std.testing.expectEqualSlices(u8, original_base[120..], rejected[120..]);
+        const wal = try dir.file(wal_name, false);
+        defer wal.close();
+        var header: [120]u8 = undefined;
+        try wal.read(&header, 0);
+        try std.testing.expectEqualSlices(u8, &original_wal, &header);
+    }
     {
         const dir = try io.Directory.open(f.path);
         defer dir.close();
@@ -2227,22 +2243,70 @@ test "version eight development worlds are rejected by both base and WAL gates" 
         const wal = try dir.file(wal_name, false);
         defer wal.close();
         var header = original_wal;
-        put(u32, &header, 8, 8);
+        put(u32, &header, 8, 9);
         var h = hasher("ZGW-WALHDR-1\x00");
         h.update(header[0..88]);
         h.final(header[88..120]);
         try wal.write(&header, 0);
     }
-    try std.testing.expectError(error.Corruption, Store.open(a, f.path, .{}));
+    try std.testing.expectError(error.UnsupportedFormat, Store.open(a, f.path, .{}));
     {
         const dir = try io.Directory.open(f.path);
         defer dir.close();
         const wal = try dir.file(wal_name, false);
         defer wal.close();
+        var rejected: [120]u8 = undefined;
+        try wal.read(&rejected, 0);
+        try std.testing.expectEqual(@as(u32, 9), get(u32, &rejected, 8));
+        try std.testing.expectEqual(@as(u64, 120), try wal.size());
+        const base = try dir.file("world.base", false);
+        defer base.close();
+        const rejected_base = try readAlloc(a, base, 0, try base.size());
+        defer a.free(rejected_base);
+        try std.testing.expectEqualSlices(u8, original_base, rejected_base);
         try wal.write(&original_wal, 0);
     }
     f.store = try Store.open(a, f.path, .{});
     try std.testing.expectEqual(@as(u64, 0), f.store.sequence);
+}
+
+test "damaged WAL version bytes are corruption before compatibility classification" {
+    const a = std.testing.allocator;
+    var model = io.Model.init(a);
+    defer model.deinit();
+    io.test_model = &model;
+    defer io.test_model = null;
+    var f = try Fixture.init();
+    defer f.deinit();
+    const original_base = try readAlloc(a, f.store.base, 0, try f.store.base.size());
+    defer a.free(original_base);
+    const original_header = f.store.segments.items[0].header;
+    // Duplicated files do not retain the directory lock, so each assertion exercises
+    // public Store.open rather than failing at ownership acquisition.
+    const wal = try f.store.segments.items[0].file.duplicate();
+    defer wal.close();
+    const base = try f.store.base.duplicate();
+    defer base.close();
+    f.store.deinit();
+    defer {
+        wal.write(&original_header, 0) catch unreachable;
+        f.store = Store.open(a, f.path, .{}) catch unreachable;
+    }
+    for ([_]u32{ 9, format.current_write_version + 1 }) |version| {
+        var damaged = original_header;
+        put(u32, &damaged, 8, version);
+        try wal.write(&damaged, 0);
+        // A single damaged version byte keeps the old digest. It must not turn
+        // current-format corruption into an unsupported-save diagnosis.
+        try std.testing.expectError(error.Corruption, Store.open(a, f.path, .{}));
+        var after: [120]u8 = undefined;
+        try wal.read(&after, 0);
+        try std.testing.expectEqualSlices(u8, &damaged, &after);
+        try std.testing.expectEqual(@as(u64, 120), try wal.size());
+    }
+    const after_base = try readAlloc(a, base, 0, try base.size());
+    defer a.free(after_base);
+    try std.testing.expectEqualSlices(u8, original_base, after_base);
 }
 
 test "blueprint publication and fulfillment recover atomically with terrain and inventory after failed sync" {

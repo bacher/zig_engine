@@ -22,6 +22,7 @@ const construction_stream = @import("construction_stream.zig");
 const extraction_zone_stream = @import("extraction_zone_stream.zig");
 const extraction_zone_state = @import("extraction_zone_state.zig");
 const quarry_support = @import("quarry_support.zig");
+const quarry_outcome = @import("quarry_outcome.zig");
 pub const blueprint_runtime = @import("blueprint_runtime.zig");
 
 /// Synchronous notifications for committed changes only. Footprint slices are
@@ -638,6 +639,20 @@ pub fn validateEdit(allocator: std.mem.Allocator, reader: block_rules.Reader, co
     var edit: PhysicalEdit = undefined;
     if (preflightEdit(reader, operation, &edit)) |rejected| return rejected;
     return validatePhysicalEdit(allocator, reader, constructed, edit);
+}
+
+/// Physical/owner checks only; this function does not establish structural safety.
+/// Authority may call it only for a real source in its admitted quarry's current
+/// highest occupied layer. Below-layer authority edits use validateCompletedEdit.
+/// A client with a current local quarry source may use it optimistically: chunk
+/// snapshots do not establish the global frontier, and authority reconciles refusal.
+pub fn validateExtractionSource(physical: block_rules.Reader, state: *const blueprint_runtime.State, operation: BlockOperation) EditResult {
+    if (operation.action != .remove or operation.blueprint != null or state.memberAt(operation.block) != null) return .{ .status = .target_changed };
+    if (state.boxAt(physical.layout, operation.block) != null) return .{ .status = .constraint_violation, .failure = .{ .reason = .would_remove_support, .subject = .{ operation.block[0], operation.block[1], operation.block[2] } } };
+    var edit: PhysicalEdit = undefined;
+    if (preflightEdit(physical, operation, &edit)) |rejected| return rejected;
+    if (quarry_outcome.forSource(edit.original) == null) return .{ .status = .constraint_violation, .failure = .{ .reason = .mining_forbidden, .subject = edit.cell } };
+    return .{ .status = .success, .mined_type = edit.mined_type };
 }
 
 /// This path exits before dependent enumeration, ordinary validation, and roads.
@@ -1618,12 +1633,20 @@ pub const World = struct {
         if (comptime @import("builtin").is_test) if (self.ordinary_preview_counter) |counter| {
             counter.* += 1;
         };
-        const cells: []const block_rules.Cell = if (operation.action == .remove)
+        // A local snapshot cannot know whether distant zone cells still occupy
+        // a higher layer. Predict known quarry sources without a support search;
+        // the service alone selects top-layer admission or the lower-layer proof.
+        const quarry_prediction = self.predictQuarryRemoval(operation);
+        const collect = operation.action == .remove and !quarry_prediction;
+        const cells: []const block_rules.Cell = if (collect)
             tryCollectConstructed(self.allocator, self.layout, &self.chunks, operation.block) catch return .{ .status = .resource_exhausted }
         else
             &.{};
-        defer if (operation.action == .remove) self.allocator.free(cells);
-        const result = validateCompletedEdit(self.allocator, self.reader(), &self.blueprints, cells, operation);
+        defer if (collect) self.allocator.free(cells);
+        const result = if (quarry_prediction)
+            validateExtractionSource(self.reader(), &self.blueprints, operation)
+        else
+            validateCompletedEdit(self.allocator, self.reader(), &self.blueprints, cells, operation);
         if (result.status != .success) return result;
         const coords, const local = splitBlockCoords(operation.block);
         const chunk = self.chunks.get(self.layout.encodeChunkCoords(coords)) orelse return .{ .status = .missing_data };
@@ -1633,6 +1656,20 @@ pub const World = struct {
         var plan = context.planAfterEdit(operation, chunk.metadata.road(transformations.index(local))) catch return .{ .status = .resource_exhausted };
         defer plan.deinit(self.allocator);
         return result;
+    }
+
+    fn predictQuarryRemoval(self: *const World, operation: BlockOperation) bool {
+        if (operation.action != .remove) return false;
+        const bounds = (supportQuarryAt(self, operation.block) catch return false) orelse return false;
+        var above = operation.block;
+        above[2] += 1;
+        if (bounds.contains(self.layout.size_in_blocks[0], above)) {
+            // A known occupied cell above proves this is a lower-layer edit.
+            // An absent snapshot cannot establish that: defer the global layer
+            // decision to authority instead of refusing a valid top removal.
+            if (self.physicalBlock(above)) |material| if (material != .none) return false;
+        }
+        return true;
     }
 
     fn constructionReadRevision(self: *const World) u64 {
@@ -3972,13 +4009,18 @@ test "ordinary quarry placement masks support on every shared fast path while re
         try std.testing.expectEqual(OperationStatus.success, world.previewOperation(.{ .block = target, .action = .{ .put = .limestone } }).status);
         try std.testing.expectEqual(OperationStatus.already_exists, world.previewOperation(.{ .block = .{ 10, 10, 70 }, .action = .{ .put = .limestone } }).status);
 
-        // Model a pre-existing permissive dependent. Its manual removal proof
-        // still reads physical quarry cells rather than certifying the old save.
+        // A fabricated dependent outside the box is not admissible in v10.
+        // The ordinary validator still protects it, while the client can only
+        // predict from its trusted current-format claim and reconcile authority.
         try setTestPhysical(&world, target, .pallet);
         try world.chunks.getPtr(id).?.metadata.tryMarkConstructed(a, transformations.index(splitBlockCoords(target)[1]));
-        const removed = world.previewOperation(.{ .block = .{ 10, 10, 70 }, .action = .remove });
+        const removal: BlockOperation = .{ .block = .{ 10, 10, 70 }, .action = .remove };
+        const roots = try tryCollectConstructed(a, world.layout, &world.chunks, removal.block);
+        defer a.free(roots);
+        const removed = validateCompletedEdit(a, world.reader(), &world.blueprints, roots, removal);
         try std.testing.expectEqual(OperationStatus.constraint_violation, removed.status);
         try std.testing.expectEqual(block_rules.Reason.would_remove_support, removed.failure.?.reason);
+        try std.testing.expectEqual(OperationStatus.success, world.previewOperation(removal).status);
         try std.testing.expectEqual(OperationStatus.success, world.previewOperation(.{ .block = target, .action = .remove }).status);
         world.chunks.getPtr(id).?.changeType(splitBlockCoords(target)[1], .planks);
         for ([_][3]u32{ .{ 11, 10, 71 }, .{ 12, 10, 71 } }) |cell| {
@@ -4200,7 +4242,11 @@ test "quarry outside removal retains prior virtual defects and generated exempti
     const internal: extraction_zone_state.Record = .{ .id = 2, .bounds = .{ .min = .{ 14, 10, 71 }, .size = .{ 1, 1, 1 } } };
     try world.installExtractionClaims(id, &.{ claim, internal });
     try std.testing.expectEqual(OperationStatus.constraint_violation, world.previewOperation(.{ .block = .{ 14, 10, 70 }, .action = .remove }).status);
-    try std.testing.expectEqual(OperationStatus.constraint_violation, world.previewOperation(.{ .block = quarry, .action = .remove }).status);
+    const removal: BlockOperation = .{ .block = quarry, .action = .remove };
+    const roots = try tryCollectConstructed(a, world.layout, &world.chunks, quarry);
+    defer a.free(roots);
+    try std.testing.expectEqual(OperationStatus.constraint_violation, validateCompletedEdit(a, world.reader(), &world.blueprints, roots, removal).status);
+    try std.testing.expectEqual(OperationStatus.success, world.previewOperation(removal).status);
 }
 
 test "quarry outside removal skips distant claim indexes without extra structural reads" {

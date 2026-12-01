@@ -9,6 +9,22 @@ const custom = engine.voxel_chunk.custom_block;
 const Cell = rules.Cell;
 pub const minimum_length: u32 = 4;
 pub const maximum_length: u32 = 12;
+
+/// A removal can affect its own formed section or a run beside a high/low
+/// endpoint. Share the exact seed footprint with authoritative dependency reads.
+pub fn removalSeeds(target: Cell) [9]Cell {
+    var result: [9]Cell = undefined;
+    result[0] = target;
+    var count: usize = 1;
+    for (std.enums.values(custom.Direction)) |direction| {
+        for (0..2) |level| {
+            result[count] = target + direction.offset() + Cell{ 0, 0, @intCast(level) };
+            count += 1;
+        }
+    }
+    return result;
+}
+
 pub const Undo = struct { block: [3]u32, slope: ?data.Slope };
 const Change = struct { cell: Cell, slope: ?data.Slope };
 pub const Plan = struct {
@@ -61,6 +77,13 @@ pub const Context = struct {
                 try ids.append(self.allocator, id);
             }
         }
+    }
+
+    /// Neighboring formed roads change only when their high or low endpoint is
+    /// removed. Merely touching a seed does not make its other members relevant.
+    pub fn removalRevertsRun(self: Context, target: Cell, seed: Cell, slope: data.Slope) bool {
+        const high: Cell = .{ slope.high_endpoint[0], slope.high_endpoint[1], slope.high_endpoint[2] };
+        return @reduce(.And, target == seed) or @reduce(.And, target == high) or @reduce(.And, target == self.lowEndpoint(slope));
     }
 
     pub fn planAfterEdit(self: Context, operation: world.BlockOperation, previous: ?data.Road) !Plan {
@@ -297,15 +320,10 @@ pub const Context = struct {
     pub fn afterEdit(self: Context, operation: world.BlockOperation, previous: ?data.Road) void {
         const target: Cell = .{ operation.block[0], operation.block[1], operation.block[2] };
         if (operation.action == .remove) {
-            if (previous) |road| if (road.slope) |slope| self.revert(slope);
-            for (std.enums.values(custom.Direction)) |direction| {
-                for (0..2) |level| {
-                    const neighbor = target + direction.offset() + Cell{ 0, 0, @intCast(level) };
-                    const road = self.record(neighbor) orelse continue;
-                    const slope = road.slope orelse continue;
-                    const high: Cell = .{ slope.high_endpoint[0], slope.high_endpoint[1], slope.high_endpoint[2] };
-                    if (@reduce(.And, target == high) or @reduce(.And, target == self.lowEndpoint(slope))) self.revert(slope);
-                }
+            for (removalSeeds(target), 0..) |seed, index| {
+                const road = (if (index == 0) previous else self.record(seed)) orelse continue;
+                const slope = road.slope orelse continue;
+                if (self.removalRevertsRun(target, seed, slope)) self.revert(slope);
             }
             return;
         }

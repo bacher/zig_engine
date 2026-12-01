@@ -34,7 +34,7 @@ versions only, not intermediate development builds, including builds between rel
 
 The game runs one current gameplay/construction logic. It does not select historical rules
 from a world or blueprint. Compatibility with older file encodings is separate: the current
-implementation reads and writes format 9. Formats 1–8 are incompatible development
+implementation reads and writes format 10. Formats 1–9 are incompatible development
 saves and are rejected as whole worlds. The base and WAL readers enforce the supported inclusive
 range through `minimum_readable_version` and `current_write_version`.
 
@@ -48,13 +48,19 @@ current game logic.
 
 Metal ore, limestone, clay, and coal use their existing IDs 16–19 in the one-slot
 inventory, warehouse stock, and accepted delivery cargo. This extends the allowed material
-values in format 9 without changing record layouts or inventory schema 1. Current readers
-accept earlier format-9 saves using current gameplay rules; older builds can reject saves
-that contain these newly supported items. The four items support ordinary placement with
-their original material rules. Existing raw terrain and saved blueprint behavior retain
-their previous interpretation, so this extension requires no world-level version-gate change.
+values without changing inventory schema 1. The extension originally landed in format 9;
+format 10 keeps those IDs and their ordinary placement/support rules.
 
-Version 9 adds extraction zone bounds, occupied cells, road slopes, and
+Version 10 activates certified quarry extraction. All supported quarries were admitted and
+maintained under the full extraction guarantee; no per-zone certificate or legacy manual
+mode is saved. Its `ZGEXTR02` zone schema removes the obsolete resource mask. Restore validates
+supported outcomes, unique ownership, terrain holes, and exclusion of immutable floor cells,
+then rebuilds layer counts/frontiers from sparse occupied cells. It preserves certification
+through the coherent writer history without replaying structural admission. Base and journal
+version mismatches both return `UnsupportedFormat`, and rejected worlds remain unchanged.
+[Entry points and validation](validation/certified-quarry-extraction.md)
+
+Version 9 introduced extraction zone bounds, occupied cells, road slopes, and
 soil deadlines to the shared save transaction. When a zone changes, the WAL records the
 complete zone image alongside the changed terrain chunks and current player inventory.
 Zone bounds keep empty cells protected after reload. Saving only changed zone chunks is a
