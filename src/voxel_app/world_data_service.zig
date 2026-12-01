@@ -5764,19 +5764,8 @@ pub const WorldDataService = struct {
         const roads = @import("roads.zig");
         const context: roads.Context = .{ .allocator = self.allocator, .reader = reader.reader(), .chunks = &self.worker_state.modified_chunks, .changed = &self.worker_state.road_changes, .max_plan_changes = self.limits.manifest_entries };
         const target: rules.Cell = .{ operation.block[0], operation.block[1], operation.block[2] };
-        var sites: [10]rules.Cell = undefined;
-        var count: usize = 0;
-        for (0..2) |level| {
-            const center = target + rules.Cell{ 0, 0, @intCast(level) };
-            sites[count] = center;
-            count += 1;
-            for (std.enums.values(@import("engine").voxel_chunk.custom_block.Direction)) |direction| {
-                sites[count] = center + direction.offset();
-                count += 1;
-            }
-        }
         var ready = true;
-        for (sites) |site| {
+        for (roads.removalSeeds(target)) |site| {
             const block = @import("block_coordinates.zig").fromWorld(self.layout, site - @as(rules.Cell, self.layout.origin_chunk) * @as(rules.Cell, @splat(CHUNK_SIZE))) orelse continue;
             // A cold terrain header is not evidence that this seed has no
             // formed road. Resolve only these physical seed cells before
@@ -5787,7 +5776,9 @@ pub const WorldDataService = struct {
             };
             if (material != .custom) continue;
             const road = reader.roadAt(block) orelse continue;
-            if (road.slope) |slope| try context.appendRunChunkIds(slope, &self.run_write_ids);
+            if (road.slope) |slope| {
+                if (context.removalRevertsRun(target, site, slope)) try context.appendRunChunkIds(slope, &self.run_write_ids);
+            }
         }
         if (reader.failure) |err| return err;
         for (self.run_write_ids.items) |id| ready = self.requireBase(id) and ready;
@@ -11898,6 +11889,59 @@ test "certified quarry public frontier advances at physical removal and survives
     try std.testing.expectEqual(null, f.service.worker_state.zones.highestOccupiedLayer(1));
     try std.testing.expectEqualDeep(bounds, f.service.worker_state.zones.recordAt(final.block).?.bounds);
     try std.testing.expectEqual(@as(usize, 0), f.service.worker_state.zones.material_counts.occupied);
+}
+
+test "certified quarry public removal beside an unrelated formed road never fetches its unavailable member chunk" {
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    const builder = try f.service.createClient();
+    const source: [3]u32 = .{ 31, 63, 47 };
+    const high: [3]u32 = .{ 27, 64, 48 };
+    const low: [3]u32 = .{ 40, 64, 47 };
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = low, .action = .remove }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = high, .action = .{ .put = .country_road_solid } }));
+    for (28..40) |x| try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = .{ @intCast(x), 64, 48 }, .action = .{ .put = .country_road_adaptive } }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = low, .action = .{ .put = .country_road_solid } }));
+    try PersistenceFixture.registerZone(builder, .{ .bounds = .{ .min = source, .size = .{ 1, 1, 1 } } });
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    const near_id = f.layout.encodeChunkId(0, 2, 1);
+    const far_id = f.layout.encodeChunkId(1, 2, 1);
+    const near_before = (try f.store.readChunk(a, near_id)).?;
+    defer a.free(near_before);
+    const far_before = (try f.store.readChunk(a, far_id)).?;
+    defer a.free(far_before);
+    var decoded = try format.decodeChunk(a, f.store.world_uuid, far_before, f.store.dimensions);
+    defer decoded.deinit(a);
+    var metadata = try format.decodeMetadata(a, decoded.blocks, decoded.metadata, f.store.dimensions);
+    defer metadata.deinit(a);
+    try std.testing.expectEqual(@as(usize, 8), metadata.roads.len);
+    for (metadata.roads) |road| try std.testing.expectEqual(@as(u32, 12), road.formation.?.length);
+    try std.testing.expectEqual(@as(u32, 0), f.service.worker_state.modified_chunks.count());
+    // The adjacent seed is in (0,2,1), while this run's other member chunk is
+    // diagonal to the edit. It is unnecessary for both validation and commit.
+    try f.service.read_failed.put(a, far_id, error.ChecksumMismatch);
+    const miner = try f.service.createClient();
+    const removal: BlockOperation = .{ .block = source, .action = .remove };
+    const command = miner.nextExternalCommand();
+    _ = try miner.trySubmitOperationCommand(command, removal, null);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    const result = (try miner.trySubmitOperationCommand(command, removal, null)).outcome.?.operation;
+    try std.testing.expectEqual(OperationStatus.success, result.status);
+    try std.testing.expectEqual(@as(?rules.BlockType, .crushed_stone), result.mined_type);
+    try std.testing.expectEqual(@as(usize, 0), f.service.run_write_ids.items.len);
+    try std.testing.expectEqual(@as(u64, 0), f.service.worker_state.ordinary_validation_calls);
+    try std.testing.expect(!f.service.worker_state.modified_chunks.contains(far_id));
+    try std.testing.expect(!f.service.read_pending.contains(far_id));
+    try std.testing.expectEqual(error.ChecksumMismatch, f.service.read_failed.get(far_id).?);
+    try std.testing.expectEqual(null, f.service.worker_state.zones.cellAt(source));
+    const near_after = (try f.store.readChunk(a, near_id)).?;
+    defer a.free(near_after);
+    const far_after = (try f.store.readChunk(a, far_id)).?;
+    defer a.free(far_after);
+    try std.testing.expectEqualSlices(u8, near_before, near_after);
+    try std.testing.expectEqualSlices(u8, far_before, far_after);
 }
 
 test "certified quarry public cold endpoint removal reverts a maximum road across the wrapped seam" {

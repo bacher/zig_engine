@@ -567,6 +567,9 @@ structural admission proof or certify arbitrary handcrafted geometry. The format
 comes from the sole checked authoritative registration and mutation paths. Base and WAL
 version mismatches both return the ordinary `UnsupportedFormat` error before world effects;
 opening an old save does not rewrite, truncate, or delete its data.
+For a recognizable WAL header, verify the envelope, world identity, and header digest before
+classifying its version. A damaged version byte with a stale digest is `Corruption`, while a
+checksum-valid unsupported version is `UnsupportedFormat`.
 
 ### Blueprint definitions and active instances
 

@@ -25,10 +25,12 @@ checks, capture holds, fallible preparation, terrain revision checks, road geome
 deadlines, source tombstones, command replay, chunk/zone publication, and durable capture
 retain one atomic service turn. A refusal never advances the frontier or credits inventory.
 
-Zero outside structural searches does not mean zero physical I/O. Road discovery resolves
-ten bounded seed cells: the target and four XY neighbors on the edit layer and layer above.
-It resolves persisted metadata before treating a seed as unformed, then fetches/gates only
-actual run members. The common commit may also need raw target/below chunks and boundary
+Zero outside structural searches does not mean zero physical I/O. Road discovery shares
+nine bounded seeds with the road planner: the target, plus four XY neighbors on the edit
+layer and layer above. It resolves persisted metadata before treating a seed as unformed,
+then fetches/gates a run only for its removed section or matching high/low endpoint. An
+unrelated neighboring run contributes no distant member dependencies. The common commit may
+also need raw target/below chunks and boundary
 updates. These reads preserve physical side effects without loading the external structural
 validation envelope.
 
@@ -60,6 +62,8 @@ command reconciliation. No global frontier fanout or new client protocol is requ
 
 The writer and minimum reader both require version 10. The base and WAL readers report
 `UnsupportedFormat` for version 9 before world effects, preserving the rejected files.
+WAL classification follows recognizable-envelope, world-identity, and header-digest checks;
+a damaged version byte with a stale digest reports `Corruption` instead of incompatibility.
 The current zone image is `ZGEXTR02`; each zone stores just its 24-byte bounds, with creation
 order determining identity. The historical resource mask is removed. There is no per-zone
 certificate, migration, background recertification, or legacy manual mode.
@@ -97,7 +101,7 @@ supported quarries cannot cover those cells. Invalid old-style floor records now
   zone schema fail decode; checksum-valid immutable overlaps and invalid warehouse floors
   fail restore without changing saved data. Version-9 base/WAL rejection preserves file bytes.
 
-Verified on 2026-12-01 with Zig 0.16.0 in Debug:
+Initial cutover verified at `1e86389` on 2026-12-01 with Zig 0.16.0 in Debug:
 
 | Command | Result |
 | --- | --- |
