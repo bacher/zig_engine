@@ -9368,6 +9368,83 @@ test "raw resource public mining preserves same type through zones retries place
     }
 }
 
+test "raw resource foundation extraction preserves actual dependents inventory and revisions" {
+    const a = std.testing.allocator;
+    const foundation: [3]u32 = .{ 12, 12, 65 };
+    const dependent: [3]u32 = .{ 12, 12, 66 };
+    const coords: ChunkCoords = .{ 0, 0, 2 };
+    for ([_]rules.BlockType{ .metal_ore, .limestone, .clay, .coal }) |material| {
+        for ([_]bool{ false, true }) |zoned| {
+            const f = try PersistenceFixture.init(.{});
+            defer f.deinit();
+            var client = try f.service.createClient();
+            client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+            if (material == .clay) {
+                for (63..66) |z| for (11..14) |y| for (11..14) |x| {
+                    try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{
+                        .block = .{ @intCast(x), @intCast(y), @intCast(z) },
+                        .action = .{ .put = material },
+                    }));
+                };
+            } else {
+                try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = foundation, .action = .{ .put = material } }));
+            }
+            if (zoned) try PersistenceFixture.registerZone(client, .{
+                .bounds = .{ .min = .{ 11, 11, 63 }, .size = .{ 3, 3, 3 } },
+            });
+            try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = dependent, .action = .{ .put = .planks } }));
+            try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+            if (zoned) {
+                try f.reopen();
+                client = try f.service.createClient();
+            }
+
+            const viewer = try f.service.createClient();
+            _ = viewer.requestChunks(.{ 0, 0 }, 2, 3);
+            var view = try world_module.World.init(a, &f.layout);
+            defer view.deinit();
+            const observed = try waitForExtractionClientView(viewer, &view, coords, null);
+            const foundation_index = transformations.index(world_module.splitBlockCoords(foundation)[1]);
+            const dependent_index = transformations.index(world_module.splitBlockCoords(dependent)[1]);
+            try std.testing.expectEqual(material, observed.content.getBlock(transformations.coordinates(foundation_index)));
+            try std.testing.expectEqual(rules.BlockType.planks, observed.content.getBlock(transformations.coordinates(dependent_index)));
+            try std.testing.expect(std.mem.indexOfScalar(transformations.BlockIndex, observed.metadata.constructed.items, dependent_index) != null);
+            const chunk_id = f.layout.encodeChunkCoords(coords);
+            const before_encoded = (try f.store.readChunk(a, chunk_id)).?;
+            defer a.free(before_encoded);
+            var before = try format.decodeChunk(a, f.store.world_uuid, before_encoded, f.store.dimensions);
+            defer before.deinit(a);
+            const players_before = try a.dupe(u8, f.store.players);
+            defer a.free(players_before);
+            const zones_before = try a.dupe(u8, f.store.zones);
+            defer a.free(zones_before);
+            try std.testing.expectEqual(zoned, zones_before.len != 0);
+            try std.testing.expectEqual(observed.chunk_revision, before.revision);
+
+            const rejected = try PersistenceFixture.operationResult(client, .{
+                .block = foundation,
+                .action = .remove,
+                .player = .{ .id = 1, .expected_sequence = observed.cell_changes.sequence },
+            });
+            try std.testing.expectEqual(OperationStatus.constraint_violation, rejected.status);
+            try std.testing.expectEqual(rules.Reason.would_remove_support, rejected.failure.?.reason);
+            try std.testing.expectEqual(null, rejected.mined_type);
+            try std.testing.expectEqual(null, rejected.player_inventory.?.material);
+            try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+
+            const after_encoded = (try f.store.readChunk(a, chunk_id)).?;
+            defer a.free(after_encoded);
+            var after = try format.decodeChunk(a, f.store.world_uuid, after_encoded, f.store.dimensions);
+            defer after.deinit(a);
+            try std.testing.expectEqual(before.revision, after.revision);
+            try std.testing.expectEqualSlices(u8, before.blocks, after.blocks);
+            try std.testing.expectEqualSlices(u8, before.metadata, after.metadata);
+            try std.testing.expectEqualSlices(u8, players_before, f.store.players);
+            try std.testing.expectEqualSlices(u8, zones_before, f.store.zones);
+        }
+    }
+}
+
 test "no-item foliage clearing preserves inventory and saved edits" {
     const f = try PersistenceFixture.init(.{});
     defer f.deinit();

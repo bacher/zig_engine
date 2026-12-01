@@ -1941,6 +1941,45 @@ test "raw resource support is identical before extraction and after placement" {
     }
 }
 
+test "raw resource placement permits floating blocks under current material rules" {
+    for ([_]BlockType{ .metal_ore, .limestone, .clay, .coal }) |material| {
+        var world = try World.init(std.testing.allocator, &test_layout);
+        defer world.deinit();
+        const cell: [3]u32 = .{ 12, 12, 12 };
+        try world.insertChunk(.{ 0, 0, 0 }, WorldChunk.initEmpty());
+        try std.testing.expectEqual(BlockType.none, world.physicalBlock(.{ 12, 12, 11 }).?);
+        try std.testing.expectEqual(OperationStatus.success, world.tryOperation(.{ .block = cell, .action = .{ .put = material } }).status);
+        try std.testing.expectEqual(material, world.physicalBlock(cell).?);
+    }
+}
+
+test "raw resource rock foundations repeatedly restart wood and mineral height budgets" {
+    const Case = struct { material: BlockType, limit: u32, reason: block_rules.Reason };
+    for ([_]BlockType{ .metal_ore, .limestone, .coal }) |foundation| {
+        for ([_]Case{
+            .{ .material = .planks, .limit = block_rules.Limits.wood_height, .reason = .wood_height },
+            .{ .material = .reinforced_concrete, .limit = block_rules.Limits.mineral_height, .reason = .mineral_height },
+        }) |case| {
+            var world = try World.init(std.testing.allocator, &test_layout);
+            defer world.deinit();
+            for (0..3) |z| try world.insertChunk(.{ 0, 0, @intCast(z) }, WorldChunk.initEmpty());
+            var base_z: u32 = 8;
+            try std.testing.expectEqual(OperationStatus.success, world.tryOperation(.{ .block = .{ 12, 12, base_z }, .action = .{ .put = foundation } }).status);
+            for (0..3) |_| {
+                for (1..case.limit + 1) |height| {
+                    try std.testing.expectEqual(OperationStatus.success, world.tryOperation(.{ .block = .{ 12, 12, base_z + @as(u32, @intCast(height)) }, .action = .{ .put = case.material } }).status);
+                }
+                const next_base: [3]u32 = .{ 12, 12, base_z + case.limit + 1 };
+                const over_limit = world.tryOperation(.{ .block = next_base, .action = .{ .put = case.material } });
+                try std.testing.expectEqual(OperationStatus.constraint_violation, over_limit.status);
+                try std.testing.expectEqual(case.reason, over_limit.failure.?.reason);
+                try std.testing.expectEqual(OperationStatus.success, world.tryOperation(.{ .block = next_base, .action = .{ .put = foundation } }).status);
+                base_z = next_base[2];
+            }
+        }
+    }
+}
+
 test "foliage removal succeeds with no item and ordinary optimistic retirement" {
     const a = std.testing.allocator;
     var world = try World.init(a, &test_layout);

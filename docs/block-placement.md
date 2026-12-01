@@ -45,6 +45,14 @@ and coal retain their natural-rock foundation semantics; clay retains its soil-p
 support without grass timers. Mining and re-placement preserve these material rules.
 Ordinary constructed provenance continues to be recorded for placed blocks.
 
+These rules permit placing all four raw materials without support underneath, including
+in mid-air. Ore, limestone, and coal also start a fresh wood/mineral height budget for
+construction above them. Inserting another such raw-rock block can restart that budget
+again, so the 12-level wood and 20-level mineral limits do not cap the total height of
+an alternating raw-rock/construction column. This is permitted by the current R22 material
+rules. Clay retains its full-platform requirements for supporting wood/mineral construction
+and does not provide the same single-block height reset.
+
 Blueprint capture still rejects all four raw types.
 Extraction timing always uses the actual raw source: metal ore 6 seconds, limestone 4.5,
 clay 1.5, and coal 3, including after placement. The shared NPC duration is three times the

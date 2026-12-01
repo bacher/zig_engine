@@ -231,6 +231,12 @@ processing recipe is required for these yields.
   and save/reload. Ordinary placement still records constructed provenance. Blueprint
   capture continues to reject all four raw types.
 
+  Under the current material rules, all four may be placed in mid-air. Ore, limestone,
+  and coal provide single-block foundations that restart wood/mineral height budgets;
+  repeatedly inserting such foundations can extend a structure beyond a single budget.
+  These consequences are permitted by R22. Clay still needs its ordinary complete platform
+  to support wood/mineral construction; it does not supply the same single-block reset.
+
 | Source material | Speed modifier | Player extraction | NPC extraction |
 | --- | --- | --- | --- |
 | Leaves | 6× | 0.5 s | 1.5 s |
@@ -431,16 +437,25 @@ deadline, the shared HUD progress calculation, source-to-yield conversions, and 
 The timing table also checks the 3× NPC duration. Raw-resource integration tests cover
 manual mining and one-second placement with keyboard and mouse, unchanged support behavior,
 warehouse transfers, command retries, and coherent persistence inside and outside zones.
+Review regressions cover floating placement, repeated raw-rock height-budget resets,
+and failed extraction beneath actual construction, including complete clay platforms and
+zone-owned foundations after reload. Rejected extraction preserves terrain, inventory,
+and revisions. An exhaustive cross-layer test compares every `BlockType`'s carried-item
+capability with player-save encoding and decoding eligibility.
 Known forbidden materials show the ordinary
 rejection immediately without starting a hold; the rejected press must be released before
 another attempt can begin. No automatic quarry task or strict-admission result is claimed here.
 
 Raw-resource verification on 2026-12-01:
 
-- `zig build test --summary all -j3`: 58/58 steps succeeded; 3,486 passed and 8 skipped.
+- Initial implementation: `zig build test --summary all -j3`: 58/58 steps succeeded;
+  3,486 passed and 8 skipped.
 - `zig build test-world-service -Dtest-filter='raw resource' --summary all -j2`:
-  13/13 tests passed, including warehouse/placement save/reopen and repeated cargo handover.
-- `zig build --summary all -j2`: 25/25 steps succeeded.
+  16/16 tests passed after review follow-ups, including actual supported foundations,
+  warehouse/placement save/reopen, and repeated cargo handover.
+- `zig build test-persistence -Dtest-filter=inventory --summary all -j2`:
+  7/7 tests passed after review follow-ups.
+- Initial implementation: `zig build --summary all -j2`: 25/25 steps succeeded.
 
 A separate codec regression checks all 256 legacy resource-mask bytes through validation
 and decoding: masks 1–127 load and re-encode as 0x7f; zero and every value with bit 7 set
