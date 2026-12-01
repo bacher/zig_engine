@@ -264,9 +264,9 @@ fn validatePlayer(player: Player) Error!void {
         if (!std.math.isFinite(v)) return error.InvalidFormat;
     }
     if (!std.math.isFinite(player.yaw) or !std.math.isFinite(player.pitch)) return error.InvalidFormat;
-    // Persist only placeable inventory materials, including the adaptive-road item.
+    // Inventory membership is explicit and independent of terrain placeability.
     if (player.inventory) |material| switch (material) {
-        2, 4, 5, 6, 8...14, 23 => {},
+        2, 4, 5, 6, 8...14, 16...19, 23 => {},
         else => return error.InvalidFormat,
     };
 }
@@ -651,7 +651,7 @@ test "generator descriptors reject legacy unsupported and malformed profile payl
     }
 }
 
-test "new natural materials persist as blocks and stay outside the inventory schema" {
+test "natural materials persist as blocks while foliage and deeprock remain outside inventory" {
     const allocator = std.testing.allocator;
     const uuid = [_]u8{42} ** 16;
     var blocks = [_]u8{0} ** cell_count;
@@ -661,8 +661,8 @@ test "new natural materials persist as blocks and stay outside the inventory sch
     var restored = try decodeChunk(allocator, uuid, encoded, .{ 4, 4, 4 });
     defer restored.deinit(allocator);
     try std.testing.expectEqualSlices(u8, &blocks, restored.blocks);
-    for (15..21) |material| {
-        try std.testing.expectError(error.InvalidFormat, encodePlayer(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = @intCast(material) }));
+    for ([_]u8{ 15, 20 }) |material| {
+        try std.testing.expectError(error.InvalidFormat, encodePlayer(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = material }));
     }
     for ([_]u8{ 21, 22, 254 }) |material| {
         blocks[0] = material;
@@ -859,7 +859,7 @@ test "all metadata sections may reach independent bounds and full wire record ca
 pub const max_chunk_record_bytes = maximum_chunk_size;
 
 test "inventory schema roundtrips all carried materials and migrates legacy empty players" {
-    for ([_]?u8{ null, 2, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 23 }) |material| {
+    for ([_]?u8{ null, 2, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 23 }) |material| {
         const player: Player = .{ .id = 4, .feet = .{ 1, 2, 3 }, .yaw = 0.5, .pitch = 0.25, .inventory = material };
         const encoded = try encodePlayer(player);
         try std.testing.expectEqualDeep(player, try decodePlayer(&encoded));
@@ -877,10 +877,18 @@ test "inventory schema roundtrips all carried materials and migrates legacy empt
     var invalid = encoded;
     invalid[46] = 2;
     try std.testing.expectError(error.UnsupportedVersion, decodePlayer(&invalid));
-    for ([_]u8{ 1, 3, 7, 15, 16, 17, 18, 19, 20, 255 }) |material| {
+    for ([_]u8{ 0, 1, 3, 7, 15, 20, 21, 22, 24, 254, 255 }) |material| {
+        var player: Player = .{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = material };
+        try std.testing.expectError(error.InvalidFormat, encodePlayer(player));
+        if (material == 0) {
+            player.inventory = null;
+            try std.testing.expectEqualDeep(player, try decodePlayer(&encoded));
+            continue;
+        }
         invalid = encoded;
         invalid[52] = material;
         try std.testing.expectError(error.InvalidFormat, decodePlayer(&invalid));
+        try std.testing.expectError(error.InvalidFormat, validatePlayers(&invalid, 1));
     }
     invalid = encoded;
     invalid[48] = 2;

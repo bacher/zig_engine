@@ -4,3 +4,18 @@ test {
     _ = @import("persistence/warehouses.zig");
     _ = @import("persistence/extraction_zones.zig");
 }
+
+test "player inventory save eligibility matches every carried material capability" {
+    const std = @import("std");
+    const format = @import("persistence/format.zig");
+    const BlockType = @import("engine").voxel_chunk.BlockType;
+    for (std.enums.values(BlockType)) |material| {
+        const player: format.Player = .{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = @intFromEnum(material) };
+        if (material.canCarryInInventory()) {
+            const bytes = try format.encodePlayer(player);
+            try std.testing.expectEqual(player.inventory, (try format.decodePlayer(&bytes)).inventory);
+        } else {
+            try std.testing.expectError(error.InvalidFormat, format.encodePlayer(player));
+        }
+    }
+}

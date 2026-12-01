@@ -59,10 +59,10 @@ test "source extraction timing defines player durations and three times slower N
     }
 }
 
-test "extraction timing does not enable forbidden resources or configure invalid sources" {
+test "raw resource extraction uses configured timing and invalid sources stay forbidden" {
     for ([_]BlockType{ .metal_ore, .limestone, .clay, .coal }) |material| {
         try std.testing.expect(playerSeconds(material) != null);
-        try std.testing.expect(material.miningPolicy() == .forbidden);
+        try std.testing.expectEqual(material, material.minedType().?);
     }
     for ([_]BlockType{ .none, .packed_dirt, .deeprock }) |material| {
         try std.testing.expectEqual(null, speedModifier(material));

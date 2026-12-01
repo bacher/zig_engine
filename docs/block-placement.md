@@ -21,8 +21,8 @@ client data produces `missing_data`, never an assumption that the missing cells 
 | Pallet | Walk-through, approximately 0.2 blocks high; needs an eligible real block directly below, cannot support construction or another pallet. Recoverable, but excluded from blueprint capture. |
 | Sand | Placeable/minable; retains a filled 3×3 footprint, has no soil timers, and fills soil/sand footprints without providing construction support. |
 | Leaves | Opaque colliding foliage; removable without an item, with no structural support or decay. |
-| Ore, limestone, coal | Natural-rock support; mining disabled until usable resource results are configured. |
-| Clay | Soil-platform support, without grass timers; mining disabled pending resource mechanics. |
+| Ore, limestone, coal | Provide natural-rock support before mining and after placement. Mining yields one same-type item. |
+| Clay | Provides soil-platform support without grass timers before mining and after placement. Mining yields one clay item. |
 | Deeprock | Immutable seeded bottom formation; one exposed top supplies a direct stable foundation. |
 
 Water and standalone snow may be placed above sand, air, or other materials. They require
@@ -30,10 +30,33 @@ no structural support and cannot supply earth/sand footprints or stable platform
 formed roads follow their inclined surfaces. See [country roads](country-roads.md).
 
 `BlockType.miningPolicy()` is the shared explicit allowlist used by prediction and authority:
-forbidden, remove without an item, or yield a configured placeable item. New unconfigured
+forbidden, remove without an item, or yield a configured inventory item. New unconfigured
 resources default to forbidden mining. `mined_type` is optional even on success; clearing
 leaves keeps an empty player slot empty. An occupied slot still rejects all player mining.
 Deeprock has an independent mutation guard covering all direct and indirect writes.
+
+### Placed raw resources
+
+Metal ore, limestone, clay, and coal can be carried, placed, and transferred through a
+matching warehouse. Placement takes one second and consumes the carried item. The actual
+block type, appearance, stored identity, and subsequent mining yield remain the raw material.
+Structural behavior follows that actual material throughout the cycle. Ore, limestone,
+and coal retain their natural-rock foundation semantics; clay retains its soil-platform
+support without grass timers. Mining and re-placement preserve these material rules.
+Ordinary constructed provenance continues to be recorded for placed blocks.
+
+These rules permit placing all four raw materials without support underneath, including
+in mid-air. Ore, limestone, and coal also start a fresh wood/mineral height budget for
+construction above them. Inserting another such raw-rock block can restart that budget
+again, so the 12-level wood and 20-level mineral limits do not cap the total height of
+an alternating raw-rock/construction column. This is permitted by the current R22 material
+rules. Clay retains its full-platform requirements for supporting wood/mineral construction
+and does not provide the same single-block height reset.
+
+Blueprint capture still rejects all four raw types.
+Extraction timing always uses the actual raw source: metal ore 6 seconds, limestone 4.5,
+clay 1.5, and coal 3, including after placement. The shared NPC duration is three times the
+player duration; automatic extraction is separate planned work.
 
 ### Pallets and packed warehouse cargo
 

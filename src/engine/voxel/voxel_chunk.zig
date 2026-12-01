@@ -116,9 +116,14 @@ pub const BlockType = enum(u8) {
     /// Cargo eligibility is independent of terrain shape and floor support.
     pub fn canStoreInWarehouse(self: BlockType) bool {
         return switch (self) {
-            .dirt, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet => true,
+            .dirt, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet => true,
             else => false,
         };
+    }
+
+    /// Item eligibility used by extraction and the player's carried slot.
+    pub fn canCarryInInventory(self: BlockType) bool {
+        return self.isPlaceable();
     }
 
     /// Pallets use one real, eligible material directly below them (Q7).
@@ -128,7 +133,7 @@ pub const BlockType = enum(u8) {
 
     pub fn isPlaceable(self: BlockType) bool {
         return switch (self) {
-            .dirt, .water, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet => true,
+            .dirt, .water, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet => true,
             else => false,
         };
     }
@@ -139,7 +144,7 @@ pub const BlockType = enum(u8) {
             .stone => .{ .yields = .crushed_stone },
             .dirt, .grass => .{ .yields = .dirt },
             .custom => .{ .yields = .country_road_adaptive },
-            .water, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet => .{ .yields = self },
+            .water, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet => .{ .yields = self },
             .leaves => .remove_without_item,
             else => .forbidden,
         };

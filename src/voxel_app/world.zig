@@ -530,7 +530,7 @@ fn preflightEdit(reader: block_rules.Reader, operation: BlockOperation, ready: *
         .remove => blk: {
             if (existing == .none) return .{ .status = .already_removed };
             if (existing.miningPolicy() == .forbidden) return .{ .status = .constraint_violation, .failure = .{ .reason = .mining_forbidden, .subject = cell } };
-            if (existing.miningPolicy() == .yields and !existing.miningPolicy().yields.isPlaceable())
+            if (existing.miningPolicy() == .yields and !existing.miningPolicy().yields.canCarryInInventory())
                 return .{ .status = .constraint_violation, .failure = .{ .reason = .mining_forbidden, .subject = cell } };
             break :blk .none;
         },
@@ -1880,7 +1880,7 @@ test "unconfigured resources reject mining before blocks metadata or pending edi
     const data = try a.create(WorldChunkData);
     data.* = WorldChunkData.initEmpty();
     var source = WorldChunk.initBlocks(data);
-    for ([_]BlockType{ .metal_ore, .limestone, .clay, .coal }) |resource| {
+    for ([_]BlockType{.packed_dirt}) |resource| {
         data.blocks[3][2][1] = resource;
         try source.metadata.timed.trySchedule(a, .{ .block = transformations.index(.{ 1, 2, 3 }), .kind = .grow_grass, .due_tick = 99 });
         const result = validateEdit(a, .{ .layout = world.layout, .context = &source, .block_at = struct {
@@ -1899,6 +1899,85 @@ test "unconfigured resources reject mining before blocks metadata or pending edi
     }
     source.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), world.pending_operations.items.len);
+}
+
+test "raw resource mining yields its own carried item and removes the source only once" {
+    for ([_]BlockType{ .metal_ore, .limestone, .clay, .coal }) |material| {
+        var world = try World.init(std.testing.allocator, &test_layout);
+        defer world.deinit();
+        const cell: [3]u32 = .{ 12, 12, 12 };
+        try setTestPhysical(&world, cell, material);
+        const result = world.tryOperation(.{ .block = cell, .action = .remove });
+        try std.testing.expectEqual(OperationStatus.success, result.status);
+        try std.testing.expectEqual(material, result.mined_type.?);
+        try std.testing.expectEqual(BlockType.none, world.physicalBlock(cell).?);
+        try std.testing.expectEqual(@as(usize, 1), world.pending_operations.items.len);
+        try std.testing.expectEqual(OperationStatus.already_removed, world.tryOperation(.{ .block = cell, .action = .remove }).status);
+        try std.testing.expectEqual(@as(usize, 1), world.pending_operations.items.len);
+    }
+}
+
+test "raw resource support is identical before extraction and after placement" {
+    const supported_materials = [_]BlockType{ .planks, .reinforced_concrete, .crushed_stone, .pallet };
+    for ([_]BlockType{ .metal_ore, .limestone, .clay, .coal }) |material| {
+        var world = try World.init(std.testing.allocator, &test_layout);
+        defer world.deinit();
+        const source: [3]u32 = .{ 12, 12, 8 };
+        const above: [3]u32 = .{ 12, 12, 9 };
+        try setTestPhysical(&world, source, material);
+        var before: [supported_materials.len]EditResult = undefined;
+        for (supported_materials, &before) |supported, *result| {
+            result.* = world.previewOperation(.{ .block = above, .action = .{ .put = supported } });
+        }
+        try std.testing.expectEqual(material, world.tryOperation(.{ .block = source, .action = .remove }).mined_type.?);
+        try std.testing.expectEqual(OperationStatus.success, world.tryOperation(.{ .block = source, .action = .{ .put = material } }).status);
+        const coords, const local = splitBlockCoords(source);
+        try std.testing.expect(std.mem.indexOfScalar(transformations.BlockIndex, world.getChunk(coords).?.metadata.constructed.items, transformations.index(local)) != null);
+        for (supported_materials, before) |supported, expected| {
+            const after = world.previewOperation(.{ .block = above, .action = .{ .put = supported } });
+            try std.testing.expectEqualDeep(expected, after);
+        }
+        try std.testing.expectEqual(material, world.physicalBlock(source).?);
+    }
+}
+
+test "raw resource placement permits floating blocks under current material rules" {
+    for ([_]BlockType{ .metal_ore, .limestone, .clay, .coal }) |material| {
+        var world = try World.init(std.testing.allocator, &test_layout);
+        defer world.deinit();
+        const cell: [3]u32 = .{ 12, 12, 12 };
+        try world.insertChunk(.{ 0, 0, 0 }, WorldChunk.initEmpty());
+        try std.testing.expectEqual(BlockType.none, world.physicalBlock(.{ 12, 12, 11 }).?);
+        try std.testing.expectEqual(OperationStatus.success, world.tryOperation(.{ .block = cell, .action = .{ .put = material } }).status);
+        try std.testing.expectEqual(material, world.physicalBlock(cell).?);
+    }
+}
+
+test "raw resource rock foundations repeatedly restart wood and mineral height budgets" {
+    const Case = struct { material: BlockType, limit: u32, reason: block_rules.Reason };
+    for ([_]BlockType{ .metal_ore, .limestone, .coal }) |foundation| {
+        for ([_]Case{
+            .{ .material = .planks, .limit = block_rules.Limits.wood_height, .reason = .wood_height },
+            .{ .material = .reinforced_concrete, .limit = block_rules.Limits.mineral_height, .reason = .mineral_height },
+        }) |case| {
+            var world = try World.init(std.testing.allocator, &test_layout);
+            defer world.deinit();
+            for (0..3) |z| try world.insertChunk(.{ 0, 0, @intCast(z) }, WorldChunk.initEmpty());
+            var base_z: u32 = 8;
+            try std.testing.expectEqual(OperationStatus.success, world.tryOperation(.{ .block = .{ 12, 12, base_z }, .action = .{ .put = foundation } }).status);
+            for (0..3) |_| {
+                for (1..case.limit + 1) |height| {
+                    try std.testing.expectEqual(OperationStatus.success, world.tryOperation(.{ .block = .{ 12, 12, base_z + @as(u32, @intCast(height)) }, .action = .{ .put = case.material } }).status);
+                }
+                const next_base: [3]u32 = .{ 12, 12, base_z + case.limit + 1 };
+                const over_limit = world.tryOperation(.{ .block = next_base, .action = .{ .put = case.material } });
+                try std.testing.expectEqual(OperationStatus.constraint_violation, over_limit.status);
+                try std.testing.expectEqual(case.reason, over_limit.failure.?.reason);
+                try std.testing.expectEqual(OperationStatus.success, world.tryOperation(.{ .block = next_base, .action = .{ .put = foundation } }).status);
+                base_z = next_base[2];
+            }
+        }
+    }
 }
 
 test "foliage removal succeeds with no item and ordinary optimistic retirement" {
@@ -2979,7 +3058,7 @@ test "ordinary completed validation matches physical work with no local pending 
         for (6..9) |z| for (9..12) |y| for (9..12) |x| try setTestPhysical(&world, .{ @intCast(x), @intCast(y), @intCast(z) }, .stone);
         for (9..13) |z| try setTestPhysical(&world, .{ 10, 10, @intCast(z) }, .planks);
         try setTestPhysical(&world, .{ 11, 10, 11 }, .planks);
-        try setTestPhysical(&world, .{ 14, 10, 10 }, .limestone);
+        try setTestPhysical(&world, .{ 14, 10, 10 }, .packed_dirt);
         // The edited cell is resident, but the cell directly below it is not.
         try world.insertChunk(.{ 2, 2, 1 }, WorldChunk.initEmpty());
         world.immutable_floor = .{ .context = &test_layout, .immutable_at = struct {

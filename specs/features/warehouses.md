@@ -441,8 +441,9 @@ historical context, not a requirement to restore them for warehouses.
 
 ### Stored materials
 
-- R44: Initially allow only `dirt`, `sand`, `snow`, `crushed_stone`, `tree_trunk`, `planks`,
-  `rebar`, `reinforced_concrete`, `country_road_solid`, `country_road_adaptive`, and the new
+- R44: Allow fifteen cargo materials: `dirt`, `sand`, `snow`, `crushed_stone`, `tree_trunk`, `planks`,
+  `rebar`, `reinforced_concrete`, `country_road_solid`, `country_road_adaptive`,
+  `metal_ore`, `limestone`, `clay`, `coal`, and the
   `pallet` item as stored cargo. Exclude `water`: liquid storage/handling is deferred until those mechanics are
   designed. Apply the same eligibility contract to material selection, registration,
   material changes, manual transfers, and delivery admission; hiding water in the chooser
@@ -1302,23 +1303,22 @@ future packed-block owners or ordinary terrain placement.
 
 ### Q10 — Allowed materials and pallet selection
 
-**CONFIRMED 2026-11-11: eleven initial cargo materials, water exclusion, carried/stored
-pallets, and observer selection.** The author accepted the current usable item materials except
-water, then included the new pallet item. Liquid mechanics have not yet been designed.
-The initial list is:
+**CONFIRMED 2026-11-11; expanded 2026-12-01:** the original eleven cargo materials included
+pallets and excluded water. Metal ore, limestone, clay, and coal extend the current list
+to fifteen. Liquid mechanics have not yet been designed. The current list is:
 
 | Cargo group | Terrain/item IDs |
 | --- | --- |
 | Earth and loose materials | `dirt`, `sand`, `snow` |
 | Mineral construction | `crushed_stone`, `rebar`, `reinforced_concrete` |
+| Raw resources | `metal_ore`, `limestone`, `clay`, `coal` |
 | Wood | `tree_trunk`, `planks` |
 | Roads | `country_road_solid`, `country_road_adaptive` |
 | New pallet item | `pallet` |
 
-This consists of the ten existing placeable item types other than `water` at the reviewed
-baseline, plus the new pallet. The `pallet` name denotes the new logical type; its numeric
-encoding is an implementation choice. This is an explicit storage capability rather than
-a permanent alias for
+The 2026-11-11 baseline comprised ten placeable item types other than `water`, plus
+the pallet (ID 23). The four raw items were added on 2026-12-01. This is an explicit
+storage capability rather than a permanent alias for
 `isPlaceable()`. Future cargo-only resources may qualify when their item semantics are
 defined. New terrain types do not qualify automatically. The separate floor allowlist in
 Q7 does not restrict cargo: sand, snow, and adaptive-road items can be stored even though
@@ -1332,17 +1332,19 @@ Liquid storage is outside this warehouse iteration until its mechanics receive a
 design. No assumption that liquid can simply be represented as packed solid cargo is adopted.
 
 Natural stone remains a terrain source for crushed stone, and bare/grassy soil for the unified
-dirt item under construction Q6. Ores, coal, limestone, clay, and deeprock do not acquire new
-extraction/item-use rules from this feature. Taking warehouse cargo preserves its stored identity without invoking
+dirt item under construction Q6. Metal ore, coal, limestone, and clay yield same-type items;
+deeprock remains immutable and ineligible as cargo. Taking warehouse cargo preserves its stored identity without invoking
 terrain-mining conversions. The client chooser and all mutation paths share R44's contract.
 
-**Planned raw-resource extension, 2026-11-26:** the
+**Raw-resource item extension, selected 2026-11-26 and completed for manual use 2026-12-01:** the
 [extraction specification](resource-extraction-zones.md#material-yields-and-extraction-duration)
 adds metal ore, limestone, clay, and coal as same-type mining yields and matching warehouse
-cargo. Extend R44's material allowlist, the chooser, stock/delivery admission, carried-item
-transfers, and saved-value validation together when implementing that extension. One unit
-uses ordinary stock and reserved-capacity accounting. The current eleven-material warehouse
-implementation does not yet accept these four items. Deeprock remains ineligible.
+cargo. R44's material allowlist, the chooser, stock/delivery admission, carried-item transfers,
+and saved-value validation all accept these items. One unit uses ordinary stock and
+reserved-capacity accounting. They may also be placed while keeping their actual raw
+identity and the same geological support semantics as before mining. Blueprint capture
+is unchanged. Automatic quarry extraction and delivery-task
+scheduling remain planned. Deeprock remains ineligible.
 
 **CONFIRMED 2026-11-11 — pallets as carried items.** A player with empty hands can recover
 an unregistered pallet in three seconds, receiving one pallet in the existing one-slot
@@ -2342,7 +2344,7 @@ that runtime implementation or performance validation has been completed.
   put/take targeting evaluate a warehouse target THEN they agree on the first shape hit
   and its reach result; an intervening unknown cell prevents targeting through it.
 - AC82: GIVEN the initial warehouse material chooser WHEN listing allowed cargo THEN it
-  offers exactly Q10's eleven confirmed materials, including pallets, sand, snow, and adaptive-road
+  offers exactly Q10's fifteen confirmed materials, including the four raw resources, pallets, sand, snow, and adaptive-road
   items, and excludes water regardless of its existing terrain placeability.
 - AC83: GIVEN a request involving water as warehouse cargo WHEN registration, material
   change, manual put, or new delivery admission validates it THEN authority rejects it
@@ -2743,7 +2745,7 @@ Implementation sequence under the agreed contracts:
    Q7 direct pallet support and its material allowlist, and Q8 shared warehouse clearance.
    Q2 completes this with 4A target, 6A new admission, preserved promises within 6N,
    and active-before-disabled packing without persistent column heights.
-2. Review integration while preserving Q10's eleven-material cargo
+2. Review integration while preserving Q10's fifteen-material cargo
    list, the support allowlist, and shared-air rules. Q12 selects envelope-wide chunk references
    and unknown-data guards; Q24 selects independent object subscriptions with full snapshots.
    Finalize concrete subscription/retention mechanics during implementation.
@@ -2895,7 +2897,8 @@ late replies, floor changes, and restored claims require explicit ownership/avai
   reach. Observer edits are instant one-unit operations using the selected material and
   the same mismatch error as players; Q26 resolves the recovery destination, with detailed
   input/recovery integration left to implementation review.
-  Q10 confirms the eleven-material cargo allowlist including pallets, defers liquids, and
+  Q10 confirms the fifteen-material cargo allowlist, including the four raw resources added
+  on 2026-12-01 and pallets, defers liquids, and
   permits ordinary three-second pallet recovery/one-second reinstallation plus fast pallet
   cargo transfers. Key 9 selects pallets; the general observer selection menu is deferred.
   Q11 defers in-place resizing and requires lifecycle-complete unregister/rebuild/new registration

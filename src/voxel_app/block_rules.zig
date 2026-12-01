@@ -1987,13 +1987,18 @@ test "one deeprock top supports construction without platform or below-floor rea
 test "mining policies explicitly preserve usable results and distinguish no-item removal" {
     for (std.enums.values(BlockType)) |material| {
         switch (material.miningPolicy()) {
-            .yields => |item| try std.testing.expect(item.isPlaceable()),
+            .yields => |item| try std.testing.expect(item.canCarryInInventory()),
             .remove_without_item => try std.testing.expectEqual(BlockType.leaves, material),
             .forbidden => {},
         }
     }
-    for ([_]BlockType{ .metal_ore, .limestone, .clay, .coal, .deeprock, .none }) |material|
+    for ([_]BlockType{ .deeprock, .none }) |material|
         try std.testing.expect(material.miningPolicy() == .forbidden);
+    for ([_]BlockType{ .metal_ore, .limestone, .clay, .coal }) |material| {
+        try std.testing.expectEqual(material, material.minedType().?);
+        try std.testing.expect(material.canCarryInInventory());
+        try std.testing.expect(material.canStoreInWarehouse());
+    }
     try std.testing.expectEqual(BlockType.dirt, BlockType.grass.minedType().?);
     try std.testing.expect(BlockType.packed_dirt.miningPolicy() == .forbidden);
     try std.testing.expectEqual(BlockType.crushed_stone, BlockType.stone.minedType().?);

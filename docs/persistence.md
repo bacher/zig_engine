@@ -46,6 +46,14 @@ saved blueprint libraries, and unfinished construction sites together. Generator
 identity/version guards likewise reject unsupported algorithms. All accepted saves use the
 current game logic.
 
+Metal ore, limestone, clay, and coal use their existing IDs 16–19 in the one-slot
+inventory, warehouse stock, and accepted delivery cargo. This extends the allowed material
+values in format 9 without changing record layouts or inventory schema 1. Current readers
+accept earlier format-9 saves using current gameplay rules; older builds can reject saves
+that contain these newly supported items. The four items support ordinary placement with
+their original material rules. Existing raw terrain and saved blueprint behavior retain
+their previous interpretation, so this extension requires no world-level version-gate change.
+
 Version 9 adds extraction zone bounds, occupied cells, road slopes, and
 soil deadlines to the shared save transaction. When a zone changes, the WAL records the
 complete zone image alongside the changed terrain chunks and current player inventory.
