@@ -6071,7 +6071,7 @@ const ReadContext = struct {
     }
 
     fn reader(self: *ReadContext) rules.Reader {
-        return .{ .layout = self.state.layout, .context = self, .block_at = read, .custom_shape_at = readShape, .immutable_at = immutableAt, .mutation_allowed = mutationAllowed, .support_air = if (self.state.zones.records.items.len == 0) null else .{ .context = self.state, .contains = placementAirAt, .chunk_may_contain = supportAirInChunk }, .playable_y_inset = self.state.generator.playableYInset() };
+        return .{ .layout = self.state.layout, .context = self, .block_at = read, .custom_shape_at = readShape, .immutable_at = immutableAt, .mutation_allowed = mutationAllowed, .support_air = if (self.state.zones.records.items.len == 0) null else .{ .context = self.state, .contains = placementAirAt, .chunk_may_contain = supportAirInChunk, .quarry_at = supportQuarryAt }, .playable_y_inset = self.state.generator.playableYInset() };
     }
 
     fn supportAirInChunk(raw: *const anyopaque, id: ChunkId) bool {
@@ -6083,6 +6083,11 @@ const ReadContext = struct {
     fn placementAirAt(raw: *const anyopaque, block: [3]u32) ?bool {
         const state: *const WorkerState = @ptrCast(@alignCast(raw));
         return state.zones.recordAt(block) != null;
+    }
+
+    fn supportQuarryAt(raw: *const anyopaque, block: [3]u32) error{MissingData}!?extraction_zone.Bounds {
+        const state: *const WorkerState = @ptrCast(@alignCast(raw));
+        return if (state.zones.recordAt(block)) |record| record.bounds else null;
     }
 
     fn mutationAllowed(raw: *anyopaque, block: [3]u32, replacement: rules.BlockType) ?rules.Failure {
@@ -11694,6 +11699,115 @@ test "quarry outside removal public cold authority preserves saved claims invent
     try std.testing.expectEqual(OperationStatus.success, accepted.status);
     try std.testing.expectEqual(rules.BlockType.limestone, accepted.player_inventory.?.material.?);
     try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(editor, .{ .block = quarry, .action = .remove }));
+}
+
+test "quarry removal orders public cold authority refuses peer-masked loss atomically and replays the refusal" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |below_layer| {
+        const f = try PersistenceFixture.init(.{});
+        defer f.deinit();
+        const builder = try f.service.createClient();
+        builder.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+        const root: [3]u32 = .{ 31, 10, 49 };
+        const support: [3]u32 = .{ 31, 10, 48 };
+        for ([_]u32{ 31, 32 }) |x| {
+            try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = .{ x, 10, 48 }, .action = .{ .put = .limestone } }));
+            try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = .{ x, 10, 49 }, .action = .{ .put = .planks } }));
+        }
+        try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = .{ 31, 10, 50 }, .action = .{ .put = .metal_ore } }));
+        try PersistenceFixture.registerZone(builder, .{ .bounds = .{ .min = if (below_layer) support else root, .size = .{ 2, 1, if (below_layer) 3 else 2 } } });
+        try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+        const saved_zones = try a.dupe(u8, f.store.zones);
+        defer a.free(saved_zones);
+        const saved_players = try a.dupe(u8, f.store.players);
+        defer a.free(saved_players);
+        const left_id = f.layout.encodeChunkCoords(world_module.splitBlockCoords(root)[0]);
+        const right_id = f.layout.encodeChunkCoords(world_module.splitBlockCoords(.{ 32, 10, 49 })[0]);
+        const saved_left = (try f.store.readChunk(a, left_id)).?;
+        defer a.free(saved_left);
+        const saved_right = (try f.store.readChunk(a, right_id)).?;
+        defer a.free(saved_right);
+        try f.reopen();
+        try std.testing.expectEqual(@as(u32, 0), f.service.worker_state.modified_chunks.count());
+        const player = try f.service.createClient();
+        const removal: BlockOperation = .{ .block = support, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } };
+        const command = player.nextExternalCommand();
+        _ = try player.trySubmitOperationCommand(command, removal, null);
+        try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+        const replay = try player.trySubmitOperationCommand(command, removal, null);
+        try std.testing.expectEqual(.replayed, replay.disposition);
+        const refused = replay.outcome.?.operation;
+        try std.testing.expectEqual(OperationStatus.constraint_violation, refused.status);
+        try std.testing.expectEqual(rules.Reason.would_remove_support, refused.failure.?.reason);
+        try std.testing.expectEqual(rules.Cell{ 31, 10, 49 }, refused.failure.?.subject);
+        try std.testing.expectEqual(null, refused.mined_type);
+        try std.testing.expect(player.acknowledgeExternalCommand(command));
+        try std.testing.expectError(error.StaleCommand, player.trySubmitOperationCommand(command, removal, null));
+        const observer = try f.service.createClient();
+        try std.testing.expectEqual(OperationStatus.constraint_violation, try PersistenceFixture.operation(observer, .{ .block = support, .action = .remove }));
+        try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+        try std.testing.expectEqualSlices(u8, saved_zones, f.store.zones);
+        try std.testing.expectEqualSlices(u8, saved_players, f.store.players);
+        const after_left = (try f.store.readChunk(a, left_id)).?;
+        defer a.free(after_left);
+        const after_right = (try f.store.readChunk(a, right_id)).?;
+        defer a.free(after_right);
+        try std.testing.expectEqualSlices(u8, saved_left, after_left);
+        try std.testing.expectEqualSlices(u8, saved_right, after_right);
+
+        var view = try world_module.World.init(a, &f.layout);
+        defer view.deinit();
+        const viewer = try f.service.createClient();
+        for ([_]ChunkCoords{ f.layout.decodeChunkId(left_id), f.layout.decodeChunkId(right_id) }) |coords| {
+            _ = viewer.requestChunks(.{ coords[0], coords[1] }, coords[2], coords[2] + 1);
+            _ = try waitForExtractionClientView(viewer, &view, coords, null);
+        }
+        try std.testing.expectEqual(OperationStatus.constraint_violation, view.tryOperation(removal).status);
+        try std.testing.expectEqual(@as(usize, 0), view.pending_operations.items.len);
+        try std.testing.expectEqual(rules.BlockType.limestone, view.physicalBlock(support).?);
+        // Ordinary immediate destruction still passes through the peer. Only
+        // the extra proof rules out mining that peer before the dependent.
+        var physical = view.reader();
+        physical.support_air = null;
+        const roots = try world_module.tryCollectConstructed(a, &f.layout, &view.chunks, support);
+        defer a.free(roots);
+        try std.testing.expectEqual(OperationStatus.success, world_module.validateEdit(a, physical, roots, removal).status);
+        try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(observer, .{ .block = root, .action = .remove }));
+        const accepted = try PersistenceFixture.operationResult(player, removal);
+        try std.testing.expectEqual(OperationStatus.success, accepted.status);
+        try std.testing.expectEqual(@as(?rules.BlockType, .limestone), accepted.player_inventory.?.material);
+        try std.testing.expectEqual(null, f.service.worker_state.zones.cellAt(root));
+        try std.testing.expect(f.service.worker_state.zones.recordAt(root) != null);
+    }
+}
+
+test "quarry removal orders public lower holes and independent external support remain editable while safe" {
+    const a = std.testing.allocator;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const service = try WorldDataService.create(std.testing.io, a, &layout, .flat);
+    defer service.destroy();
+    const client = try service.createClient();
+    const root: [3]u32 = .{ 40, 40, 49 };
+    const support: [3]u32 = .{ 40, 40, 48 };
+    const upper: [3]u32 = .{ 40, 40, 50 };
+    for ([_]u32{ 40, 41, 42 }) |x| try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ x, 40, 48 }, .action = .{ .put = .limestone } }));
+    for ([_]u32{ 40, 41 }) |x| try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ x, 40, 49 }, .action = .{ .put = .planks } }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = upper, .action = .{ .put = .metal_ore } }));
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = support, .size = .{ 3, 1, 3 } } });
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ 42, 40, 48 }, .action = .remove }));
+    try std.testing.expectEqual(.constraint_violation, try PersistenceFixture.operation(client, .{ .block = support, .action = .remove }));
+    const alternative: [3]u32 = .{ 40, 39, 49 };
+    const floor: [3]u32 = .{ 40, 39, 48 };
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = floor, .action = .{ .put = .limestone } }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = alternative, .action = .{ .put = .planks } }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = support, .action = .remove }));
+    try std.testing.expectEqual(.constraint_violation, try PersistenceFixture.operation(client, .{ .block = alternative, .action = .remove }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = root, .action = .remove }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = alternative, .action = .remove }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = floor, .action = .remove }));
+    try std.testing.expectEqual(rules.BlockType.metal_ore, service.worker_state.zones.cellAt(upper).?.material);
+    try std.testing.expectEqual(rules.BlockType.planks, service.worker_state.zones.cellAt(.{ 41, 40, 49 }).?.material);
+    try std.testing.expectEqual(null, service.worker_state.zones.cellAt(.{ 42, 40, 48 }));
 }
 
 test "extraction near publication shares one exact-base delta with miner and observer" {

@@ -45,7 +45,8 @@ Focused command:
 zig build test-world test-world-service test-app -Dtest-filter='quarry outside removal' --summary all -j2
 ```
 
-No save-format change or extraction certificate is introduced. Internal extraction-order
-proof and its maintenance, certified below-layer manual mining, simplified extraction,
-and automatic simulation remain planned. Current uncertified zones retain ordinary
-manual mining, and existing registered warehouses keep their physical protections.
+No save-format change or extraction certificate is introduced. The later
+[internal-order guard](quarry-removal-orders.md) now maintains internal extraction-order
+proofs and checks below-layer manual removals. Simplified extraction and automatic
+simulation remain planned. Ordinary destruction checks remain active, and existing
+registered warehouses keep their physical protections.

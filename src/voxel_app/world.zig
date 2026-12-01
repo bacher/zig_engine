@@ -21,6 +21,7 @@ const blueprint = @import("blueprint.zig");
 const construction_stream = @import("construction_stream.zig");
 const extraction_zone_stream = @import("extraction_zone_stream.zig");
 const extraction_zone_state = @import("extraction_zone_state.zig");
+const quarry_support = @import("quarry_support.zig");
 pub const blueprint_runtime = @import("blueprint_runtime.zig");
 
 /// Synchronous notifications for committed changes only. Footprint slices are
@@ -549,25 +550,74 @@ fn quarryMayAffectEdit(reader: block_rules.Reader, block: [3]u32) bool {
     return false;
 }
 
-/// Ordinary destruction still protects the physical world, including internal
-/// constructed roots. Outside removals must also preserve support with every
-/// quarry absent. Compare like-for-like bounded worlds to retain legacy defects.
+fn quarryBoundsAt(air: block_rules.Reader.SupportAir, block: [3]u32) error{MissingData}!?extraction_zone_state.Bounds {
+    if (air.quarry_at) |lookup| return lookup(air.context, block);
+    // Custom readers without bounds can establish absence, but cannot prove an
+    // internal root safe by silently dropping the quarry's ordering assumptions.
+    if (air.contains(air.context, block) orelse return error.MissingData) return error.MissingData;
+    return null;
+}
+
+/// Preserve the remaining permitted orders as well as immediate physical
+/// support. Only surviving internal roots whose least-support world changes
+/// need another proof; ordinary top-down removals add no structural reads here.
+fn validateInternalQuarryRemoval(allocator: std.mem.Allocator, reader: block_rules.Reader, constructed: []const block_rules.Cell, edit: PhysicalEdit, edited_claim: bool) ?EditResult {
+    const air = reader.support_air.?;
+    const block: [3]u32 = .{ @intCast(edit.cell[0]), @intCast(edit.cell[1]), @intCast(edit.cell[2]) };
+    var edited_bounds: ?extraction_zone_state.Bounds = null;
+    for (constructed) |cell| {
+        if (cell[2] < edit.cell[2] or @reduce(.And, cell == edit.cell)) continue;
+        const normalized = reader.normalize(cell) orelse continue;
+        const root: [3]u32 = .{ @intCast(normalized[0]), @intCast(normalized[1]), @intCast(normalized[2]) };
+        const own_bounds = if (edited_claim) owned: {
+            // Another quarry already masks this edit. The same quarry already
+            // masks edits at/above this root. Only below-layer holes can change
+            // a retained own-quarry foundation, without scanning its volume.
+            if (cell[2] <= edit.cell[2]) continue;
+            if (edited_bounds == null) edited_bounds = quarryBoundsAt(air, block) catch return .{ .status = .missing_data, .failure = .{ .reason = .missing_data, .subject = edit.cell } };
+            const bounds = edited_bounds orelse return .{ .status = .missing_data, .failure = .{ .reason = .missing_data, .subject = edit.cell } };
+            if (!bounds.contains(reader.layout.size_in_blocks[0], root)) continue;
+            break :owned bounds;
+        } else (quarryBoundsAt(air, root) catch return .{ .status = .missing_data, .failure = .{ .reason = .missing_data, .subject = cell } }) orelse continue;
+        var view: quarry_support.InternalView = .{ .physical = reader, .outside = reader, .root = .{ .cell = root, .bounds = own_bounds } };
+        // A fresh cache belongs to one root's quarry mask and the intersection
+        // of its ordinary support window with the original edit window.
+        var validator: block_rules.Validator = .{ .allocator = allocator, .reader = view.reader(), .edit = .{ .cell = edit.cell, .material = .none }, .cache_limit = 8192 };
+        defer validator.deinit();
+        const rejected = validator.checkDependents(&.{cell}, true);
+        if (validator.allocation_failed) return .{ .status = .resource_exhausted };
+        if (rejected) |failure| {
+            var reason = failure;
+            if (!validator.check_complete) {
+                reason = validator.incompleteFailure(cell);
+                reason.cause = reason.reason;
+                reason.reason = if (reason.reason == .missing_data) .missing_data else .would_remove_support;
+            }
+            return .{ .status = if (reason.reason == .missing_data) .missing_data else .constraint_violation, .failure = reason };
+        }
+    }
+    return null;
+}
+
+/// Outside roots also preserve the completed world with every quarry absent.
+/// Compare like-for-like bounded worlds to retain known outside legacy defects;
+/// surviving internal roots instead require the positive per-order proof.
 fn validateQuarryRemoval(allocator: std.mem.Allocator, reader: block_rules.Reader, constructed: []const block_rules.Cell, edit: PhysicalEdit) ?EditResult {
     if (constructed.len == 0) return null;
     const block: [3]u32 = .{ @intCast(edit.cell[0]), @intCast(edit.cell[1]), @intCast(edit.cell[2]) };
     if (!quarryMayAffectEdit(reader, block)) return null;
     const air = reader.support_air.?;
-    // Current uncertified zones retain ordinary manual mining. This pass guards
-    // only edits outside claims; it grants no internal extraction certificate.
-    if (air.contains(air.context, block) orelse return .{ .status = .missing_data, .failure = .{ .reason = .missing_data, .subject = edit.cell } }) return null;
-    var after: block_rules.Validator = .{ .allocator = allocator, .reader = reader, .edit = .{ .cell = edit.cell, .material = .none }, .support_view = .virtual_air, .cache_limit = 8192 };
-    defer after.deinit();
-    var before: block_rules.Validator = .{ .allocator = allocator, .reader = reader, .edit = .{ .cell = edit.cell, .material = edit.original }, .support_view = .virtual_air, .cache_limit = 8192 };
-    defer before.deinit();
-    const failure = after.checkDependentsPreservingBaseline(constructed, &before);
-    if (after.allocation_failed or before.allocation_failed) return .{ .status = .resource_exhausted };
-    if (failure) |reason| return .{ .status = if (reason.reason == .missing_data) .missing_data else .constraint_violation, .failure = reason };
-    return null;
+    const edited_claim = air.contains(air.context, block) orelse return .{ .status = .missing_data, .failure = .{ .reason = .missing_data, .subject = edit.cell } };
+    if (!edited_claim) {
+        var after: block_rules.Validator = .{ .allocator = allocator, .reader = reader, .edit = .{ .cell = edit.cell, .material = .none }, .support_view = .virtual_air, .cache_limit = 8192 };
+        defer after.deinit();
+        var before: block_rules.Validator = .{ .allocator = allocator, .reader = reader, .edit = .{ .cell = edit.cell, .material = edit.original }, .support_view = .virtual_air, .cache_limit = 8192 };
+        defer before.deinit();
+        const failure = after.checkDependentsPreservingBaseline(constructed, &before);
+        if (after.allocation_failed or before.allocation_failed) return .{ .status = .resource_exhausted };
+        if (failure) |reason| return .{ .status = if (reason.reason == .missing_data) .missing_data else .constraint_violation, .failure = reason };
+    }
+    return validateInternalQuarryRemoval(allocator, reader, constructed, edit, edited_claim);
 }
 
 fn validatePhysicalEdit(allocator: std.mem.Allocator, reader: block_rules.Reader, constructed: []const block_rules.Cell, edit: PhysicalEdit) EditResult {
@@ -1136,7 +1186,7 @@ pub const World = struct {
     }
 
     pub fn reader(self: *const World) block_rules.Reader {
-        return .{ .layout = self.layout, .context = @constCast(self), .block_at = readBlock, .custom_shape_at = readShape, .immutable_at = immutableAt, .mutation_allowed = claimedMutationAllowed, .support_air = if (self.extraction_claims.count() == 0) null else .{ .context = self, .contains = placementAirAt, .chunk_may_contain = supportAirInChunk }, .playable_y_inset = self.playable_y_inset };
+        return .{ .layout = self.layout, .context = @constCast(self), .block_at = readBlock, .custom_shape_at = readShape, .immutable_at = immutableAt, .mutation_allowed = claimedMutationAllowed, .support_air = if (self.extraction_claims.count() == 0) null else .{ .context = self, .contains = placementAirAt, .chunk_may_contain = supportAirInChunk, .quarry_at = supportQuarryAt }, .playable_y_inset = self.playable_y_inset };
     }
 
     fn supportAirInChunk(context: *const anyopaque, id: ChunkId) bool {
@@ -1145,21 +1195,25 @@ pub const World = struct {
     }
 
     fn placementAirAt(context: *const anyopaque, block: [3]u32) ?bool {
+        return (supportQuarryAt(context, block) catch return null) != null;
+    }
+
+    fn supportQuarryAt(context: *const anyopaque, block: [3]u32) error{MissingData}!?extraction_zone_state.Bounds {
         const self: *const World = @ptrCast(@alignCast(context));
         const coords, _ = splitBlockCoords(block);
         const id = self.layout.encodeChunkCoords(coords);
-        const claims = self.extraction_claims.get(id) orelse return false;
+        const claims = self.extraction_claims.get(id) orelse return null;
         // Chunks without claims retain the physical reader's availability gate.
-        if (!self.chunks.contains(id) or !self.extractionSourceValid(id)) return null;
+        if (!self.chunks.contains(id) or !self.extractionSourceValid(id)) return error.MissingData;
         if (self.construction_availability) |availability|
-            if (!availability.chunk_available(availability.context, id)) return null;
+            if (!availability.chunk_available(availability.context, id)) return error.MissingData;
         for (claims) |zone| {
             if (comptime @import("builtin").is_test) if (self.support_claim_probe_counter) |counter| {
                 counter.* += 1;
             };
-            if (zone.bounds.contains(self.layout.size_in_blocks[0], block)) return true;
+            if (zone.bounds.contains(self.layout.size_in_blocks[0], block)) return zone.bounds;
         }
-        return false;
+        return null;
     }
 
     /// Captures the merged local logical view without treating missing blocks as
@@ -4259,6 +4313,310 @@ test "quarry outside removal defers unknown claim discovery and resumes after re
     try std.testing.expectEqual(OperationStatus.constraint_violation, validateEdit(a, reader, &roots, operation).status);
     try setTestPhysical(&world, .{ 11, 10, 70 }, .limestone);
     try std.testing.expectEqual(OperationStatus.success, validateEdit(a, reader, &roots, operation).status);
+}
+
+test "quarry removal orders protect an internal route hidden by same-layer peers until the dependent is mined" {
+    const a = std.testing.allocator;
+    var world = try World.init(a, &test_layout);
+    defer world.deinit();
+    const root: [3]u32 = .{ 40, 40, 70 };
+    const support: [3]u32 = .{ 40, 40, 69 };
+    for ([_]u32{ 40, 41 }) |x| {
+        try setTestPhysical(&world, .{ x, 40, 69 }, .limestone);
+        const cell: [3]u32 = .{ x, 40, 70 };
+        try setTestPhysical(&world, cell, .planks);
+        try world.chunks.getPtr(world.layout.encodeChunkCoords(splitBlockCoords(cell)[0])).?.metadata.tryMarkConstructed(a, transformations.index(splitBlockCoords(cell)[1]));
+    }
+    try setTestPhysical(&world, .{ 40, 40, 71 }, .metal_ore);
+    const id = world.layout.encodeChunkCoords(splitBlockCoords(root)[0]);
+    const claim: extraction_zone_state.Record = .{ .id = 1, .bounds = .{ .min = root, .size = .{ 2, 1, 2 } } };
+    try world.installExtractionClaims(id, &.{claim});
+    const operation: BlockOperation = .{ .block = support, .action = .remove };
+    const roots = try tryCollectConstructed(a, world.layout, &world.chunks, support);
+    defer a.free(roots);
+    var physical = world.reader();
+    physical.support_air = null;
+    try std.testing.expectEqual(OperationStatus.success, validateEdit(a, physical, roots, operation).status);
+    const refused = world.tryOperation(operation);
+    try std.testing.expectEqual(OperationStatus.constraint_violation, refused.status);
+    try std.testing.expectEqual(block_rules.Reason.would_remove_support, refused.failure.?.reason);
+    try std.testing.expectEqual(block_rules.Cell{ 40, 40, 70 }, refused.failure.?.subject);
+    try std.testing.expectEqual(BlockType.limestone, world.physicalBlock(support).?);
+    try std.testing.expectEqual(@as(usize, 0), world.pending_operations.items.len);
+    // Mining the dependent removes this obligation, despite its surviving peer
+    // and upper natural source. Claims continue to reserve the excavated cells.
+    try std.testing.expectEqual(OperationStatus.success, world.tryOperation(.{ .block = root, .action = .remove }).status);
+    try std.testing.expectEqual(OperationStatus.success, world.tryOperation(operation).status);
+    try std.testing.expectEqual(BlockType.none, world.physicalBlock(root).?);
+    try std.testing.expectEqual(BlockType.none, world.physicalBlock(support).?);
+    try std.testing.expectEqual(BlockType.planks, world.physicalBlock(.{ 41, 40, 70 }).?);
+    try std.testing.expectEqual(@as(usize, 2), world.pending_operations.items.len);
+}
+
+test "quarry removal orders accept a real alternative and mask another quarry's tempting route" {
+    const a = std.testing.allocator;
+    var world = try World.init(a, &test_layout);
+    defer world.deinit();
+    const root: [3]u32 = .{ 40, 40, 70 };
+    for ([_]u32{ 39, 40, 41 }) |x| {
+        try setTestPhysical(&world, .{ x, 40, 69 }, .limestone);
+        const cell: [3]u32 = .{ x, 40, 70 };
+        try setTestPhysical(&world, cell, .planks);
+        try world.chunks.getPtr(world.layout.encodeChunkCoords(splitBlockCoords(cell)[0])).?.metadata.tryMarkConstructed(a, transformations.index(splitBlockCoords(cell)[1]));
+    }
+    const id = world.layout.encodeChunkCoords(splitBlockCoords(root)[0]);
+    const own: extraction_zone_state.Record = .{ .id = 1, .bounds = .{ .min = root, .size = .{ 2, 1, 1 } } };
+    const other: extraction_zone_state.Record = .{ .id = 2, .bounds = .{ .min = .{ 39, 40, 69 }, .size = .{ 1, 1, 2 } } };
+    try world.installExtractionClaims(id, &.{own});
+    const operation: BlockOperation = .{ .block = .{ 40, 40, 69 }, .action = .remove };
+    try std.testing.expectEqual(OperationStatus.success, world.previewOperation(operation).status);
+    try world.installExtractionClaims(id, &.{ own, other });
+    const refused = world.previewOperation(operation);
+    try std.testing.expectEqual(OperationStatus.constraint_violation, refused.status);
+    try std.testing.expectEqual(block_rules.Cell{ 40, 40, 70 }, refused.failure.?.subject);
+    // The other claim can advance independently; its present, supported plank
+    // and floor cannot replace this root's final independent outside route.
+    var physical = world.reader();
+    physical.support_air = null;
+    const roots = try tryCollectConstructed(a, world.layout, &world.chunks, operation.block);
+    defer a.free(roots);
+    try std.testing.expectEqual(OperationStatus.success, validateEdit(a, physical, roots, operation).status);
+}
+
+test "quarry removal orders allow a completed outside blueprint alternative before and after fulfillment" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |fulfilled| {
+        var world = try World.init(a, &test_layout);
+        defer world.deinit();
+        for ([_]u32{ 40, 41 }) |x| {
+            try setTestPhysical(&world, .{ x, 40, 69 }, .limestone);
+            const cell: [3]u32 = .{ x, 40, 70 };
+            try setTestPhysical(&world, cell, .planks);
+            try world.chunks.getPtr(world.layout.encodeChunkCoords(splitBlockCoords(cell)[0])).?.metadata.tryMarkConstructed(a, transformations.index(splitBlockCoords(cell)[1]));
+        }
+        try setTestPhysical(&world, .{ 40, 39, 69 }, .limestone);
+        try insertTestBlueprint(&world, 1, .{ 40, 39, 70 }, .{ 1, 1, 1 }, &.{.planks});
+        if (fulfilled) try std.testing.expect(world.blueprints.fulfill(world.layout, .{ .instance_id = 1, .cell_index = 0 }));
+        const claim: extraction_zone_state.Record = .{ .id = 1, .bounds = .{ .min = .{ 40, 40, 70 }, .size = .{ 2, 1, 1 } } };
+        try world.installExtractionClaims(world.layout.encodeChunkCoords(splitBlockCoords(claim.bounds.min)[0]), &.{claim});
+        try std.testing.expectEqual(OperationStatus.success, world.previewOperation(.{ .block = .{ 40, 40, 69 }, .action = .remove }).status);
+    }
+}
+
+test "quarry removal orders allow harmless lower holes but reject loss hidden by an upper peer" {
+    const a = std.testing.allocator;
+    var world = try World.init(a, &test_layout);
+    defer world.deinit();
+    for ([_]u32{ 40, 41, 42 }) |x| {
+        try setTestPhysical(&world, .{ x, 40, 69 }, .limestone);
+        try setTestPhysical(&world, .{ x, 40, 71 }, .metal_ore);
+    }
+    for ([_]u32{ 40, 41 }) |x| {
+        const cell: [3]u32 = .{ x, 40, 70 };
+        try setTestPhysical(&world, cell, .planks);
+        try world.chunks.getPtr(world.layout.encodeChunkCoords(splitBlockCoords(cell)[0])).?.metadata.tryMarkConstructed(a, transformations.index(splitBlockCoords(cell)[1]));
+    }
+    const claim: extraction_zone_state.Record = .{ .id = 1, .bounds = .{ .min = .{ 40, 40, 69 }, .size = .{ 3, 1, 3 } } };
+    try world.installExtractionClaims(world.layout.encodeChunkCoords(splitBlockCoords(claim.bounds.min)[0]), &.{claim});
+    try std.testing.expectEqual(OperationStatus.success, world.tryOperation(.{ .block = .{ 42, 40, 69 }, .action = .remove }).status);
+    const damaging: BlockOperation = .{ .block = .{ 40, 40, 69 }, .action = .remove };
+    const roots = try tryCollectConstructed(a, world.layout, &world.chunks, damaging.block);
+    defer a.free(roots);
+    var physical = world.reader();
+    physical.support_air = null;
+    try std.testing.expectEqual(OperationStatus.success, validateEdit(a, physical, roots, damaging).status);
+    try std.testing.expectEqual(OperationStatus.constraint_violation, world.tryOperation(damaging).status);
+    try std.testing.expectEqual(@as(usize, 1), world.pending_operations.items.len);
+    try setTestPhysical(&world, .{ 40, 39, 69 }, .limestone);
+    try setTestPhysical(&world, .{ 40, 39, 70 }, .planks);
+    try std.testing.expectEqual(OperationStatus.success, world.tryOperation(damaging).status);
+    try std.testing.expectEqual(BlockType.metal_ore, world.physicalBlock(.{ 40, 40, 71 }).?);
+}
+
+test "quarry removal orders defer an unknown independent route despite a complete physical route" {
+    const Probe = struct {
+        world: *const World,
+        missing: bool = true,
+        fn read(raw: *anyopaque, cell: [3]u32) ?BlockType {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.missing and std.mem.eql(u32, &cell, &.{ 39, 40, 69 })) return null;
+            return self.world.physicalBlock(cell);
+        }
+    };
+    const a = std.testing.allocator;
+    var world = try World.init(a, &test_layout);
+    defer world.deinit();
+    for ([_]u32{ 39, 40, 41 }) |x| {
+        try setTestPhysical(&world, .{ x, 40, 69 }, .limestone);
+        try setTestPhysical(&world, .{ x, 40, 70 }, .planks);
+    }
+    const claim: extraction_zone_state.Record = .{ .id = 1, .bounds = .{ .min = .{ 40, 40, 70 }, .size = .{ 2, 1, 1 } } };
+    try world.installExtractionClaims(world.layout.encodeChunkCoords(splitBlockCoords(claim.bounds.min)[0]), &.{claim});
+    var probe: Probe = .{ .world = &world };
+    var reader = world.reader();
+    reader.context = &probe;
+    reader.block_at = Probe.read;
+    reader.immutable_at = null;
+    reader.mutation_allowed = null;
+    const roots = [_]block_rules.Cell{.{ 40, 40, 70 }};
+    const operation: BlockOperation = .{ .block = .{ 40, 40, 69 }, .action = .remove };
+    var physical = reader;
+    physical.support_air = null;
+    try std.testing.expectEqual(OperationStatus.success, validateEdit(a, physical, &roots, operation).status);
+    const refused = validateEdit(a, reader, &roots, operation);
+    try std.testing.expectEqual(OperationStatus.missing_data, refused.status);
+    try std.testing.expectEqual(block_rules.Reason.missing_data, refused.failure.?.cause.?);
+    try std.testing.expectEqual(BlockType.limestone, world.physicalBlock(operation.block).?);
+    probe.missing = false;
+    try std.testing.expectEqual(OperationStatus.success, validateEdit(a, reader, &roots, operation).status);
+}
+
+test "quarry removal orders add zero structural reads to top-down mining and natural-only claims" {
+    const a = std.testing.allocator;
+    var world = try World.init(a, &test_layout);
+    defer world.deinit();
+    for ([_]u32{ 40, 41 }) |x| {
+        try setTestPhysical(&world, .{ x, 40, 69 }, .limestone);
+        try setTestPhysical(&world, .{ x, 40, 70 }, .planks);
+    }
+    try setTestPhysical(&world, .{ 40, 40, 71 }, .metal_ore);
+    const claim: extraction_zone_state.Record = .{ .id = 1, .bounds = .{ .min = .{ 40, 40, 69 }, .size = .{ 8, 8, 3 } } };
+    try world.installExtractionClaims(world.layout.encodeChunkCoords(splitBlockCoords(claim.bounds.min)[0]), &.{claim});
+    const roots = [_]block_rules.Cell{ .{ 40, 40, 70 }, .{ 41, 40, 70 } };
+    var reads: usize = 0;
+    world.physical_read_counter = &reads;
+    for ([_][3]u32{ .{ 40, 40, 71 }, .{ 40, 40, 70 }, .{ 40, 40, 69 } }, 0..) |cell, index| {
+        const constructed: []const block_rules.Cell = if (index == 2) &.{} else &roots;
+        const operation: BlockOperation = .{ .block = cell, .action = .remove };
+        var physical = world.reader();
+        physical.support_air = null;
+        reads = 0;
+        try std.testing.expectEqual(OperationStatus.success, validateEdit(a, physical, constructed, operation).status);
+        const ordinary_reads = reads;
+        reads = 0;
+        try std.testing.expectEqual(OperationStatus.success, validateEdit(a, world.reader(), constructed, operation).status);
+        try std.testing.expectEqual(ordinary_reads, reads);
+    }
+}
+
+test "quarry removal orders defer unknown owner bounds before proving an internal root" {
+    const Discovery = struct {
+        base: block_rules.Reader.SupportAir,
+        known: bool = false,
+        fn contains(raw: *const anyopaque, cell: [3]u32) ?bool {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return self.base.contains(self.base.context, cell);
+        }
+        fn bounds(raw: *const anyopaque, cell: [3]u32) error{MissingData}!?extraction_zone_state.Bounds {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            if (!self.known and std.mem.eql(u32, &cell, &.{ 40, 40, 70 })) return error.MissingData;
+            return self.base.quarry_at.?(self.base.context, cell);
+        }
+    };
+    const a = std.testing.allocator;
+    var world = try World.init(a, &test_layout);
+    defer world.deinit();
+    for ([_]u32{ 40, 41 }) |x| {
+        try setTestPhysical(&world, .{ x, 40, 69 }, .limestone);
+        try setTestPhysical(&world, .{ x, 40, 70 }, .planks);
+    }
+    const claim: extraction_zone_state.Record = .{ .id = 1, .bounds = .{ .min = .{ 40, 40, 70 }, .size = .{ 2, 1, 1 } } };
+    try world.installExtractionClaims(world.layout.encodeChunkCoords(splitBlockCoords(claim.bounds.min)[0]), &.{claim});
+    var discovery: Discovery = .{ .base = world.reader().support_air.? };
+    var reader = world.reader();
+    reader.support_air = .{ .context = &discovery, .contains = Discovery.contains, .quarry_at = Discovery.bounds };
+    const roots = [_]block_rules.Cell{.{ 40, 40, 70 }};
+    const operation: BlockOperation = .{ .block = .{ 40, 40, 69 }, .action = .remove };
+    try std.testing.expectEqual(OperationStatus.missing_data, validateEdit(a, reader, &roots, operation).status);
+    try std.testing.expectEqual(BlockType.limestone, world.physicalBlock(operation.block).?);
+    discovery.known = true;
+    try std.testing.expectEqual(OperationStatus.constraint_violation, validateEdit(a, reader, &roots, operation).status);
+}
+
+test "quarry removal orders refuse clipped proofs and prioritize unknown alternatives without a legacy exception" {
+    const Probe = struct {
+        world: *const World,
+        missing: bool,
+        fn read(raw: *anyopaque, cell: [3]u32) ?BlockType {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.missing and std.mem.eql(u32, &cell, &.{ 37, 40, 73 })) return null;
+            return self.world.physicalBlock(cell);
+        }
+    };
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |missing| {
+        var world = try World.init(a, &test_layout);
+        defer world.deinit();
+        const root: [3]u32 = .{ 38, 40, 74 };
+        const operation: BlockOperation = .{ .block = .{ 10, 40, 70 }, .action = .remove };
+        try setTestPhysical(&world, operation.block, .limestone);
+        try setTestPhysical(&world, root, .planks);
+        try setTestPhysical(&world, .{ 38, 40, 73 }, .limestone);
+        if (missing) {
+            try setTestPhysical(&world, .{ 37, 40, 74 }, .planks);
+            try setTestPhysical(&world, .{ 37, 40, 73 }, .limestone);
+        }
+        const claims = [_]extraction_zone_state.Record{
+            .{ .id = 1, .bounds = .{ .min = root, .size = .{ 1, 1, 1 } } },
+            .{ .id = 2, .bounds = .{ .min = .{ 38, 40, 73 }, .size = .{ 1, 1, 1 } } },
+        };
+        try world.installExtractionClaims(world.layout.encodeChunkCoords(splitBlockCoords(root)[0]), &claims);
+        var probe: Probe = .{ .world = &world, .missing = missing };
+        var reader = world.reader();
+        reader.context = &probe;
+        reader.block_at = Probe.read;
+        reader.immutable_at = null;
+        reader.mutation_allowed = null;
+        const roots = [_]block_rules.Cell{.{ root[0], root[1], root[2] }};
+        var physical = reader;
+        physical.support_air = null;
+        try std.testing.expectEqual(OperationStatus.success, validateEdit(a, physical, &roots, operation).status);
+        const refused = validateEdit(a, reader, &roots, operation);
+        try std.testing.expectEqual(if (missing) OperationStatus.missing_data else .constraint_violation, refused.status);
+        try std.testing.expectEqual(if (missing) block_rules.Reason.missing_data else .support_search_limit, refused.failure.?.cause.?);
+        // This internal proof was already invalid or inconclusive before the
+        // edit. Unlike outside legacy comparisons it still needs a witness.
+        if (missing) {
+            probe.missing = false;
+            try std.testing.expectEqual(OperationStatus.success, validateEdit(a, reader, &roots, operation).status);
+        }
+    }
+}
+
+test "quarry removal orders work is independent of distant roots in the same large quarry" {
+    const a = std.testing.allocator;
+    var world = try World.init(a, &test_layout);
+    defer world.deinit();
+    for ([_]u32{ 39, 40, 41 }) |x| {
+        try setTestPhysical(&world, .{ x, 40, 69 }, .limestone);
+        const cell: [3]u32 = .{ x, 40, 70 };
+        try setTestPhysical(&world, cell, .planks);
+        try world.chunks.getPtr(world.layout.encodeChunkCoords(splitBlockCoords(cell)[0])).?.metadata.tryMarkConstructed(a, transformations.index(splitBlockCoords(cell)[1]));
+    }
+    const claim: extraction_zone_state.Record = .{ .id = 1, .bounds = .{ .min = .{ 40, 40, 70 }, .size = .{ 1024, 1, 1 } } };
+    try world.installExtractionClaims(world.layout.encodeChunkCoords(splitBlockCoords(claim.bounds.min)[0]), &.{claim});
+    const operation: BlockOperation = .{ .block = .{ 40, 40, 69 }, .action = .remove };
+    var reads: usize = 0;
+    world.physical_read_counter = &reads;
+    try std.testing.expectEqual(OperationStatus.success, world.previewOperation(operation).status);
+    const initial_reads = reads;
+    for (0..30) |index| {
+        // The first root shares a discovery chunk but lies just beyond the
+        // edit's exact 28-cell envelope. The remaining roots extend the quarry.
+        const x: u32 = 69 + @as(u32, @intCast(index)) * 32;
+        try setTestPhysical(&world, .{ x, 40, 69 }, .limestone);
+        const cell: [3]u32 = .{ x, 40, 70 };
+        try setTestPhysical(&world, cell, .pallet);
+        const id = world.layout.encodeChunkCoords(splitBlockCoords(cell)[0]);
+        try world.chunks.getPtr(id).?.metadata.tryMarkConstructed(a, transformations.index(splitBlockCoords(cell)[1]));
+        try world.installExtractionClaims(id, &.{claim});
+    }
+    reads = 0;
+    try std.testing.expectEqual(OperationStatus.success, world.previewOperation(operation).status);
+    try std.testing.expectEqual(initial_reads, reads);
+    const roots = try tryCollectConstructed(a, world.layout, &world.chunks, operation.block);
+    defer a.free(roots);
+    try std.testing.expectEqual(@as(usize, 3), roots.len);
 }
 
 test "quarry outside removal keeps missing data ahead of a clipped baseline branch" {

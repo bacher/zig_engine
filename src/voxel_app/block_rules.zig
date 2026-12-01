@@ -88,6 +88,16 @@ pub const Failure = struct {
 };
 
 pub const Reader = struct {
+    pub const SupportAir = struct {
+        context: *const anyopaque,
+        contains: *const fn (*const anyopaque, [3]u32) ?bool,
+        /// Optional conservative index lookup. Unknown discovery returns true.
+        chunk_may_contain: ?*const fn (*const anyopaque, u32) bool = null,
+        /// Value-owned bounds for an internal root's surviving-quarry view.
+        /// Missing discovery is distinct from a known unclaimed cell.
+        quarry_at: ?*const fn (*const anyopaque, [3]u32) error{MissingData}!?@import("extraction_zone.zig").Bounds = null,
+    };
+
     layout: *const engine.WorldLayout,
     /// Detached recipes are finite local geometry, even in a wrapped application.
     periodic_x: bool = engine.WorldLayout.wrap_x,
@@ -102,12 +112,7 @@ pub const Reader = struct {
     /// Outside support checks use this virtual-air mask. Keep its context
     /// independent: completed-world readers wrap the physical context.
     /// Unknown claim discovery is missing support data, never permission.
-    support_air: ?struct {
-        context: *const anyopaque,
-        contains: *const fn (*const anyopaque, [3]u32) ?bool,
-        /// Optional conservative index lookup. Unknown discovery returns true.
-        chunk_may_contain: ?*const fn (*const anyopaque, u32) bool = null,
-    } = null,
+    support_air: ?SupportAir = null,
     /// Reserved polar rows, measured in storage blocks at each finite Y edge.
     playable_y_inset: u32 = 0,
 

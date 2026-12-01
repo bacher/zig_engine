@@ -2,8 +2,9 @@
 
 New registration checks surviving constructed cells inside the candidate and affected earlier
 quarries, alongside the material screen and final-empty external check. This preserves their
-permitted top-down orders across another admission. Maintaining these proofs through later
-block edits remains separate work. There is no stored certificate, simplified extraction,
+permitted top-down orders across another admission. The later
+[destructive-edit guard](quarry-removal-orders.md) maintains these proofs through block
+removals using the same root mask. There is no stored certificate, simplified extraction,
 automatic task, or present save-format change.
 
 For each internal root at height Z, `quarry_support.View.checkInternal` preserves that
@@ -94,13 +95,13 @@ clipping. A known supported route still passes despite incomplete unused alterna
 an incomplete baseline cannot establish a pre-existing defect. The UI explains that an allowed removal can
 leave a construction unsupported, covering intermediate and final-empty failures.
 
-Existing internal roots require the same positive proof as candidate roots. Current uncertified
-builds still permit ordinary manual edits, so a prior edit may already have invalidated an
+Existing internal roots require the same positive proof as candidate roots. A prior edit
+in a build without destructive-edit maintenance may already have invalidated an
 intermediate state. A nearby selection may then be conservatively refused when the bounded
 proof fails or is inconclusive. Admission does not repair, migrate, or recertify existing data.
 
-Current-format restoration and manual extraction retain their existing behavior. When
-proof maintenance and certification activate, the required save version will increase
+Current-format restoration does not reapply admission. Manual extraction now uses the
+destructive-edit guard alongside ordinary checks. When certification activates, the required save version will increase
 and older worlds will receive the normal version error. No migration, old-zone
 recertification, or legacy manual mode is required. Save/reopen within the new format must
 preserve accepted extraction and delivery phases.
