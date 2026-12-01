@@ -78,6 +78,21 @@ is absent from support and blueprint-capture material views. Warehouse transfers
 and inventory, not terrain cells. See the [warehouse spec](../specs/features/warehouses.md)
 for material eligibility, fast interaction, capacity and lifecycle rules.
 
+### Quarry support for new ordinary placement
+
+New ordinary outside placements, including loose pallets, treat every designated quarry
+volume as air for structural support while its physical blocks remain. Player and observer
+tools, client prediction, and authoritative service submissions share this rule. A legal
+independent support route still permits placement. Occupancy, collision, targeting, visual
+chunk composition, and cargo accounting retain physical reads.
+
+Support probes use chunk claim indexes within the same 28-cell window. Unknown support or
+incomplete near discovery cannot confirm placement. Previously saved permissive zones retain
+their claims, contents, and ordinary manual mining; new ordinary placements after load use
+the same support view. Blueprint application/fulfillment, registration of existing pallet
+warehouses, and outside destructive-edit proof maintenance remain separate work. See the
+[quarry specification](../specs/features/resource-extraction-zones.md#implemented-support-for-new-ordinary-placements).
+
 ### Blueprint normalization
 
 The [blueprint specification](../specs/features/blueprints.md) describes capture and
@@ -448,7 +463,8 @@ and the contents/availability of chunks intersecting the 28-cell support window 
 nothing and runs no support searches. Missing chunks also participate, so their arrival
 invalidates a missing-data result. Accepted snapshots, eviction, and optimistic block
 changes within the window invalidate it; changes outside it preserve the cached result.
-Local stamps are independent of authoritative revisions, so same-revision snapshots and
+Quarry claim publication and extraction-source invalidation or replacement also invalidate
+the affected window. Local stamps are independent of authoritative revisions, so same-revision snapshots and
 eviction/reload between updates cannot retain stale previews. Rejected stale snapshots and
 no-op edits preserve the cache. Invalidation is conservative at chunk granularity.
 Changing the target or material still runs full synchronous validation; actual edits always
