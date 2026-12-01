@@ -164,8 +164,9 @@ starts no automatic work.
 **Agreed 2026-11-30; material screen, external admission check, ordinary placement, new
 warehouse registration, blueprint support, outside destructive edits, and candidate internal
 admission proof implemented 2026-12-01.**
-Maintenance across later mutations, certification activation, and simplified mining remain planned. Automated v1 accepts only fully extractable
-quarries, and every accepted quarry uses simplified mining. This replaces the earlier
+Maintenance across later mutations, certification activation, and simplified mining remain
+planned. Automated v1 accepts only fully extractable quarries, and every accepted quarry
+uses simplified mining. This replaces the earlier
 safe-upper-prefix and ordinary-check fallback proposal.
 
 - R18. Before registering the zone, establish that its entire selected volume can be
@@ -204,8 +205,8 @@ actually allowed by the simplified scheme.
 
 **Internal admission and planned maintenance:** a quarry may contain a construction whose
 support is outside the box, such as a pallet resting on stone just beneath its floor.
-The implemented candidate proof permits it when every internal root passes. Preserve that external support or a
-valid alternative while the internal dependent remains; after the dependent is removed,
+The implemented candidate proof permits it when every internal root passes. Preserve that
+external support or a valid alternative while the internal dependent remains; after the dependent is removed,
 the support no longer has that obligation. Maintenance of this proof, including during a
 second quarry's admission, remains unimplemented.
 
@@ -507,11 +508,10 @@ The shared values live in [extraction_timing.zig](../../src/voxel_app/extraction
 AC1–AC22 cover the implemented designation foundation, including AC4's material screen.
 AC23, the manual portion of AC25, and AC30–AC31 cover the raw-resource item/placement extension.
 AC26's final-empty external support check and AC27's unsupported-content and candidate
-internal intermediate-state checks are
-implemented, as is AC28 for new ordinary placements, warehouse registrations, and blueprint
-applications/fills and outside destructive edits. AC24,
-AC28's maintenance of existing internal roots, and AC29 remain planned. Current admission and restoration do not establish
-full certification or simplified mining.
+internal intermediate-state checks are implemented, as is AC28 for new ordinary placements,
+warehouse registrations, blueprint applications/fills and outside destructive edits. AC24,
+AC28's maintenance of existing internal roots, and AC29 remain planned. Current admission
+and restoration do not establish full certification or simplified mining.
 
 - AC23. GIVEN an otherwise legal manual extraction of any of the four raw resources, inside
   or outside a quarry, WHEN it succeeds THEN the source becomes air and the initially empty

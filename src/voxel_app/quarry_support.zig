@@ -110,6 +110,7 @@ pub const View = struct {
         const failed = validator.checkExisting(.{ cell[0], cell[1], cell[2] });
         if (self.failure) |err| return err;
         if (validator.allocation_failed) return error.OutOfMemory;
+        if (failed != null and !validator.check_complete) return validator.incompleteFailure(.{ cell[0], cell[1], cell[2] });
         return failed;
     }
 
@@ -175,7 +176,7 @@ test "quarry support discovery clips finite edges and counts canonical wrapped c
 /// Extraction-phase completion is deliberately absent: an empty layer permits
 /// the next layer even if upper phases have not finished.
 const OrderFixture = struct {
-    const Source = struct { cell: geometry.Cell, constructed: bool, owner: u8 };
+    const Source = struct { cell: geometry.Cell, constructed: bool, owner: zones_module.Id };
     const Orders = struct { safe: bool = true, prefixes: usize = 0, complete: usize = 0 };
     layout: engine.WorldLayout = engine.WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } }) catch unreachable,
     candidate: geometry.Bounds,
@@ -184,6 +185,7 @@ const OrderFixture = struct {
     zones: zones_module.State = .init(.{ 128, 128, 128 }),
     blueprints: runtime.State = .{},
     removed: u64 = 0,
+    missing: ?geometry.Cell = null,
 
     fn deinit(self: *OrderFixture) void {
         self.blocks.deinit(std.testing.allocator);
@@ -198,7 +200,7 @@ const OrderFixture = struct {
 
     fn put(self: *OrderFixture, cell: geometry.Cell, material: rules.BlockType, constructed: bool) !void {
         try self.blocks.put(std.testing.allocator, cell, material);
-        const owner: u8 = if (self.candidate.contains(self.layout.size_in_blocks[0], cell)) 0 else if (self.zones.recordAt(cell) != null) 1 else return;
+        const owner: zones_module.Id = if (self.candidate.contains(self.layout.size_in_blocks[0], cell)) 0 else if (self.zones.recordAt(cell)) |record| record.id else return;
         std.debug.assert(self.sources.items.len < 63);
         try self.sources.append(std.testing.allocator, .{ .cell = cell, .constructed = constructed, .owner = owner });
     }
@@ -212,6 +214,7 @@ const OrderFixture = struct {
         for (self.sources.items, 0..) |source, index| {
             if (self.removed & bit(index) != 0 and std.mem.eql(u32, &cell, &source.cell)) return .none;
         }
+        if (self.missing) |missing| if (std.mem.eql(u32, &cell, &missing)) return null;
         return self.blocks.get(cell) orelse .none;
     }
 
@@ -319,4 +322,87 @@ test "quarry intermediate support retains an independent bridge when another cla
     try fixture.put(.{ 40, 40, 71 }, .crushed_stone, true);
     const orders = try fixture.expectAgreement(true);
     try std.testing.expectEqual(@as(usize, 7), orders.complete);
+}
+
+test "quarry intermediate support enumerates three quarry layers independently" {
+    var fixture: OrderFixture = .{ .candidate = .{ .min = .{ 40, 40, 71 }, .size = .{ 1, 1, 1 } } };
+    defer fixture.deinit();
+    try fixture.otherQuarry(.{ .min = .{ 42, 40, 68 }, .size = .{ 1, 1, 2 } });
+    try fixture.otherQuarry(.{ .min = .{ 44, 40, 72 }, .size = .{ 1, 1, 2 } });
+    try fixture.put(.{ 40, 40, 70 }, .stone, false);
+    try fixture.put(.{ 40, 40, 71 }, .pallet, true);
+    for ([_]geometry.Cell{ .{ 42, 40, 68 }, .{ 42, 40, 69 }, .{ 44, 40, 72 }, .{ 44, 40, 73 } }) |cell| try fixture.put(cell, .limestone, false);
+    const orders = try fixture.expectAgreement(true);
+    try std.testing.expectEqual(@as(usize, 30), orders.complete);
+}
+
+test "quarry support evidence preserves hidden missing and clipped routes in internal and external proofs" {
+    const Case = enum { missing, clipped, both };
+    for (std.enums.values(Case)) |case| for ([_]bool{ false, true }) |internal| {
+        const root: geometry.Cell = .{ 40, 40, if (case == .missing) 71 else 98 };
+        const source: geometry.Cell = .{ 40, 40, 70 };
+        var fixture: OrderFixture = .{ .candidate = .{ .min = if (internal) root else source, .size = .{ 1, 1, 1 } }, .missing = switch (case) {
+            .missing => .{ 39, 39, 69 },
+            .clipped => null,
+            .both => .{ 39, 39, 70 },
+        } };
+        defer fixture.deinit();
+        try fixture.put(source, .dirt, false);
+        for (71..root[2]) |z| try fixture.put(.{ 40, 40, @intCast(z) }, .tree_trunk, false);
+        try fixture.put(root, .planks, true);
+        {
+            var raw: rules.Validator = .{ .allocator = std.testing.allocator, .reader = fixture.reader() };
+            defer raw.deinit();
+            const formatted = raw.checkExisting(.{ root[0], root[1], root[2] }).?;
+            // An ordinary material diagnostic can hide unresolved alternatives.
+            try std.testing.expectEqual(rules.Reason.earth_requires_stable_platform, formatted.reason);
+            try std.testing.expect(!raw.check_complete);
+            if (case == .both) try std.testing.expect(raw.missing != null and raw.outside != null);
+        }
+        var dependencies: Dependencies = .empty;
+        defer dependencies.deinit(std.testing.allocator);
+        var view: View = .{ .allocator = std.testing.allocator, .physical = fixture.reader(), .blueprints = &fixture.blueprints, .zones = &fixture.zones, .candidate = fixture.candidate, .dependencies = &dependencies, .limits = .{} };
+        const rejected = try if (internal) view.checkInternal(root) else view.check(root);
+        try std.testing.expect(rejected != null);
+        try std.testing.expectEqual(if (case == .clipped) rules.Reason.support_search_limit else .missing_data, rejected.?.reason);
+        try std.testing.expectEqual(@as(usize, if (internal) 1 else 2), view.checks);
+    };
+}
+
+test "quarry support evidence normalizes a clipped crushed bridge below an incompatible floor" {
+    const root: geometry.Cell = .{ 40, 40, 100 };
+    var fixture: OrderFixture = .{ .candidate = .{ .min = root, .size = .{ 1, 1, 1 } } };
+    defer fixture.deinit();
+    try fixture.put(.{ 40, 40, 99 }, .planks, false);
+    var cell = root;
+    for (0..32) |index| {
+        const axis = index % 2;
+        try fixture.put(cell, .crushed_stone, true);
+        var side = cell;
+        side[axis] -= 1;
+        try fixture.put(side, .limestone, false);
+        side[2] -= 1;
+        try fixture.put(side, .limestone, false);
+        cell[axis] += 1;
+        try fixture.put(cell, .crushed_stone, false);
+        cell[2] -= 1;
+    }
+    try fixture.put(cell, .limestone, false);
+    {
+        var raw: rules.Validator = .{ .allocator = std.testing.allocator, .reader = fixture.reader() };
+        defer raw.deinit();
+        try std.testing.expectEqual(rules.Reason.incompatible_support, raw.checkExisting(.{ root[0], root[1], root[2] }).?.reason);
+        try std.testing.expect(!raw.check_complete and raw.outside != null);
+    }
+    var dependencies: Dependencies = .empty;
+    defer dependencies.deinit(std.testing.allocator);
+    var view: View = .{ .allocator = std.testing.allocator, .physical = fixture.reader(), .blueprints = &fixture.blueprints, .zones = &fixture.zones, .candidate = fixture.candidate, .dependencies = &dependencies, .limits = .{} };
+    for ([_]rules.BlockType{ .planks, .none }) |floor| {
+        try fixture.put(.{ 40, 40, 99 }, floor, false);
+        try std.testing.expectEqual(rules.Reason.support_search_limit, (try view.checkInternal(root)).?.reason);
+    }
+    try fixture.put(.{ 40, 40, 99 }, .planks, false);
+    try fixture.put(.{ 42, 42, 96 }, .limestone, false);
+    // A complete independent route still passes when unused alternatives clip.
+    try std.testing.expectEqual(null, try view.checkInternal(root));
 }

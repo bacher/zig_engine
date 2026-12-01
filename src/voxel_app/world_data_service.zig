@@ -10673,6 +10673,28 @@ test "extraction external support reports a clipped remaining route as inconclus
     try std.testing.expectEqual(@as(usize, 0), state.zones.records.items.len);
 }
 
+test "extraction external support cannot treat a hidden clipped baseline as a proven existing defect" {
+    var fixture: BlueprintSaveFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const state = &service.worker_state;
+    state.zones = .init(test_layout.size_in_blocks);
+    const source: [3]u32 = .{ 40, 40, 70 };
+    try seedQuarrySupportCell(service, source, .dirt, false);
+    for (71..98) |z| try seedQuarrySupportCell(service, .{ 40, 40, @intCast(z) }, .tree_trunk, false);
+    try seedQuarrySupportCell(service, .{ 40, 40, 98 }, .planks, true);
+    const id = test_layout.encodeChunkCoords(world_module.splitBlockCoords(source)[0]);
+    const revision = state.modified_chunks.get(id).?.chunk_revision;
+    service.processExtractionZone(.{ .client = &fixture.client, .request_id = 1, .registration = .{ .bounds = .{ .min = source, .size = .{ 1, 1, 1 } } } });
+    const result = fixture.client.extraction_zone_results.items.items[0];
+    try std.testing.expectEqual(.support_unproven, result.status);
+    try std.testing.expectEqual(rules.Reason.support_search_limit, result.failure.?.reason);
+    try std.testing.expectEqual(@as(usize, 0), state.zones.records.items.len);
+    try std.testing.expectEqual(revision, state.modified_chunks.get(id).?.chunk_revision);
+    try std.testing.expect(!service.lifecycle.unsaved_work);
+}
+
 test "extraction external support public cold read failure leaves no claim and an explicit retry resolves it" {
     const a = std.testing.allocator;
     const fixture = try PersistenceFixture.init(.{});

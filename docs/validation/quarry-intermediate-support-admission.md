@@ -19,8 +19,9 @@ While the root survives, top-down removal cannot have removed a lower candidate 
 Any same-layer peer may already be gone, and every upper layer can be physically empty.
 Ordinary support never reads above the root. Extraction phase completion does not restrict
 this argument: physical removal permits the next layer while upper phases still occupy
-extraction places. Thus every allowed physical state differs from the checked state only
-by same-layer candidate peers and retained cells in other claims.
+extraction places. Within the root's support reads, every allowed physical state therefore
+differs from the checked state only by same-layer candidate peers and retained cells in
+other claims.
 
 Same-layer candidate peers can only add routes. Pallet/road floors, earth/sand footprints,
 stable platforms, and vertical foundations are below this layer and stay fixed. Plank and
@@ -73,7 +74,11 @@ internal validator work or second source-volume scan.
 Refusal precedes queued soil initialization, ownership transfer, claims, inventory and
 durable revisions. Actual unsupported roots return `would_remove_support`; clipped
 searches or exhausted proof ceilings return `support_unproven`; unresolved/failed reads
-retain the existing defer/data result. The UI now explains that an allowed removal can
+retain the existing defer/data result. At the shared proof boundary, a rejected validator
+outcome with incomplete evidence becomes a missing-data or clipped-search result even when
+ordinary material diagnostics hide that evidence. True missing reads take priority over
+clipping. A known supported route still passes despite incomplete unused alternatives;
+an incomplete baseline cannot establish a pre-existing defect. The UI explains that an allowed removal can
 leave a construction unsupported, covering intermediate and final-empty failures.
 
 Current-format restoration and manual extraction retain their existing behavior. When
@@ -84,17 +89,22 @@ preserve accepted extraction and delivery phases.
 
 ## Validation
 
-The small oracle enumerates every top-down physical removal order in one or two independent
+The small oracle enumerates every top-down physical removal order in up to three independent
 claims and rechecks every surviving candidate constructed root with a fresh ordinary
 validator. It compares that result with the one-state admission proof for 14 actual
 material families, lower candidate foundations, natural geology, an internal pallet on
 external stone, a same-layer plank bridge after upper physical removal, a tempting bridge
 side in another claim, and a neighboring claim that extends a crushed column beyond six
-cells while an independent bridge remains. Enumeration exists only in tests.
+cells while an independent bridge remains. The three-claim fixture requires 30 independent
+orders and uses each claim's actual ID. Enumeration exists only in tests.
 
 Authority coverage also checks completed outside blueprint support, refusal before queued
 soil work and revisions, cold persisted internal provenance, shared read/root/dependency
 ceilings over retries, and an inconclusive route beyond the ordinary support radius.
+Shared-boundary regressions cover hidden missing/clipped platform alternatives, including
+missing-data priority when both occur, and a 32-step alternating crushed bridge whose
+incompatible plank floor previously hid the clipped route. A nearby complete bridge route
+still succeeds. An authority regression refuses an incomplete baseline before transfer.
 The existing 2,048-cell natural-source work-counter fixture still performs zero root passes
 and zero support reads; its independently supported outside-pallet case still uses one
 root pass and two reads, with 18 dependency IDs and one generated source chunk in both.
@@ -103,5 +113,6 @@ Focused commands:
 
 ```sh
 zig build test-world-service -Dtest-filter='quarry intermediate' --summary all -j2
+zig build test-world-service -Dtest-filter='quarry' --summary all -j2
 zig build test-world-service -Dtest-filter='extraction' --summary all -j2
 ```

@@ -823,7 +823,9 @@ pub const Validator = struct {
         return self.checkDependentsCompared(cells, true, baseline);
     }
 
-    fn incompleteFailure(self: *Validator, cell: Cell) Failure {
+    /// Proof consumers must retain unresolved alternatives even when an ordinary
+    /// material diagnostic describes the failed route more precisely.
+    pub fn incompleteFailure(self: *Validator, cell: Cell) Failure {
         // An in-window unknown may resolve to a legal route even when another
         // branch clips. Keep that retryable diagnostic in either comparison.
         return self.readFailure(if (self.missing != null) error.MissingData else error.SupportWindowExceeded, cell).rejected;
