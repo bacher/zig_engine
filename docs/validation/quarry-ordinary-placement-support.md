@@ -33,6 +33,8 @@ Focused regressions cover:
   the air halo remains valid. Replaying a refusal retains warehouse IDs, claims, revisions,
   physical blocks, quarry contents, and player inventory. Client confirmation rechecks the
   farthest member's floor and reports missing floor residency or invalidated discovery.
+  The production confirmation action queues one registration for valid floors; stale or
+  unknown floors leave the command queue, command sequence, and pending dialog unchanged.
 - Save/reopen retains an already registered warehouse on a permissive quarry floor, while
   refusing a new warehouse on another occupied floor in the same saved zone.
 - A legacy permissive save with water, foliage, and immutable-floor claims. Restore keeps

@@ -708,6 +708,20 @@ const Game = struct {
         };
     }
 
+    fn confirmWarehouseCreation(game: *Game) void {
+        const dialog = game.warehouse_tool.dialog orelse return;
+        if (dialog != .creation or game.warehouse_tool.pending_dialog != null) return;
+        const world = if (game.world) |*world| world else return;
+        const candidate = dialog.creation;
+        const current = warehouse_recognition.recognize(world.layout.size_in_blocks, candidate.aim_cell, .{ .context = world, .pallet = warehousePallet }) catch {
+            game.warehouse_tool.error_message = warehouse_tool_module.message(.invalid_base);
+            return;
+        };
+        if (!game.warehouseWithinReach(current, null, 0, 0) or !game.warehousePreviewValid(current)) return;
+        const submission = game.submitWarehouseAction(.{ .register = .{ .aim_cell = candidate.aim_cell, .material = game.warehouse_tool.selected_material } }) orelse return;
+        game.warehouse_tool.pending_dialog = submission.request_id;
+    }
+
     fn beginWarehouseTransfer(game: *Game, record: @import("warehouse_state.zig").Record, cell: [3]u32, putting: bool, material: voxel_chunk_module.BlockType, player: bool) bool {
         const rejection: ?warehouse_commands.Rejection = if (putting and material != record.material) .wrong_material else if (putting and !record.canAdd(1)) .full else if (!putting and record.stock == 0) .empty else null;
         if (rejection) |reason| {
@@ -880,14 +894,7 @@ const Game = struct {
                 }
                 const nearby = game.warehouseWithinReach(candidate.geometry, null, 0, 0);
                 zgui.beginDisabled(.{ .disabled = !nearby });
-                if (zgui.button("Register warehouse", .{})) {
-                    const geometry = warehouse_recognition.recognize(game.layout().size_in_blocks, candidate.aim_cell, .{ .context = &game.world.?, .pallet = warehousePallet }) catch null;
-                    if (geometry) |current| {
-                        if (game.warehouseWithinReach(current, null, 0, 0) and game.warehousePreviewValid(current)) if (game.submitWarehouseAction(.{ .register = .{ .aim_cell = candidate.aim_cell, .material = game.warehouse_tool.selected_material } })) |submission| {
-                            game.warehouse_tool.pending_dialog = submission.request_id;
-                        };
-                    } else game.warehouse_tool.error_message = warehouse_tool_module.message(.invalid_base);
-                }
+                if (zgui.button("Register warehouse", .{})) game.confirmWarehouseCreation();
                 zgui.endDisabled();
                 if (!nearby) zgui.textUnformatted(warehouse_tool_module.message(.out_of_reach));
                 zgui.endDisabled();
@@ -9873,58 +9880,90 @@ test "warehouse creation preview allows shared unknown halos but rejects body co
     try std.testing.expect(!game.warehousePreviewValid(candidate));
 }
 
-test "warehouse quarry support preview rechecks every floor and waits for missing data" {
+test "warehouse quarry support confirmation submits only with current known floors" {
     const a = std.testing.allocator;
-    var fixture: StreamingTest = .{};
-    fixture.init();
-    defer fixture.deinit();
-    const game = &fixture.game;
-    const world = &game.world.?;
-    const minimum: [3]u32 = .{ 40, 40, 32 };
-    const candidate = try warehouse_layout.Geometry.fromMinimum(game.layout().size_in_blocks, minimum, .{ 2, 2 });
-    const floor_coords: ChunkCoords = .{ 1, 1, 0 };
-    try world.insertChunk(floor_coords, WorldChunk.initEmpty());
-    try world.insertChunk(.{ 1, 1, 1 }, WorldChunk.initEmpty());
-    for (40..42) |y| for (40..42) |x| {
-        world.setBlockUnchecked(.{ @intCast(x), @intCast(y), 31 }, .stone);
-        world.setBlockUnchecked(.{ @intCast(x), @intCast(y), 32 }, .pallet);
-    };
-    world.pending_operations.clearRetainingCapacity();
-    try std.testing.expect(game.warehousePreviewValid(candidate));
-    // Floor residency is independent of the pallet/clearance chunk. A stale
-    // creation dialog must wait for its floor instead of submitting.
-    var raw = world.getChunk(floor_coords).?.clone(a);
-    world.removeChunk(floor_coords);
-    try std.testing.expect(!game.warehousePreviewValid(candidate));
-    try std.testing.expectEqualStrings(warehouse_tool_module.message(.missing_data), game.block_action_error.message(0).?);
-    try world.insertChunk(floor_coords, raw);
-    try std.testing.expect(game.warehousePreviewValid(candidate));
+    const Floor = enum { valid, missing, quarry, invalidated };
+    for (std.enums.values(Floor)) |floor_state| {
+        var fixture: StreamingTest = .{};
+        fixture.init();
+        defer fixture.deinit();
+        const game = &fixture.game;
+        const world = &game.world.?;
+        const minimum: [3]u32 = .{ 40, 40, 32 };
+        const candidate = try warehouse_layout.Geometry.fromMinimum(game.layout().size_in_blocks, minimum, .{ 2, 2 });
+        const floor_coords: ChunkCoords = .{ 1, 1, 0 };
+        try world.insertChunk(floor_coords, WorldChunk.initEmpty());
+        try world.insertChunk(.{ 1, 1, 1 }, WorldChunk.initEmpty());
+        for (40..42) |y| for (40..42) |x| {
+            world.setBlockUnchecked(.{ @intCast(x), @intCast(y), 31 }, .stone);
+            world.setBlockUnchecked(.{ @intCast(x), @intCast(y), 32 }, .pallet);
+        };
+        world.pending_operations.clearRetainingCapacity();
+        var viewpoint: Position = undefined;
+        inline for (0..3) |axis| viewpoint[axis] = @as(f64, @floatFromInt(minimum[axis])) - @as(f64, @floatFromInt(game.layout().origin_chunk[axis] * consts.CHUNK_SIZE)) + 0.5;
+        fixture.camera.updatePosition(viewpoint);
+        try std.testing.expect(game.warehouseWithinReach(candidate, null, 0, 0));
+        try std.testing.expect(game.warehousePreviewValid(candidate));
+        game.warehouse_tool.dialog = .{ .creation = .{ .aim_cell = minimum, .geometry = candidate } };
+        game.warehouse_tool.selected_material = .limestone;
+        var service: WorldDataService = .{ .world_session = 91, .layout = &test_layout, .io = std.testing.io, .allocator = a, .worker = undefined, .worker_state = undefined };
+        defer service.requests.items.deinit(a);
+        var client: world_data_service.Client = .{ .service = &service, .client_session = 12 };
+        defer client.command_ledger.deinit(a, &service.command_budget);
+        game.world_client = &client;
 
-    // Keep a quarry under only the farthest pallet, with its stone still
-    // physically present after the ownership handoff.
-    const floor: [3]u32 = .{ 41, 41, 31 };
-    const local = world_module.splitBlockCoords(floor)[1];
-    const id = game.layout().encodeChunkCoords(floor_coords);
-    raw = world.getChunk(floor_coords).?.clone(a);
-    try std.testing.expectEqual(world_module.OperationStatus.success, raw.apply(a, local, .remove));
-    raw.chunk_revision = 5;
-    try fixture.subscribe(floor_coords, 7, .blocks);
-    try fixture.apply(&.{.{
-        .coords = floor_coords,
-        .subscription_id = 7,
-        .chunk_revision = 5,
-        .data = .{ .blocks = .{ .chunk = raw } },
-        .extraction_zone = .{ .snapshot = .{ .chunk_id = id, .subscription_id = 7, .terrain_revision = 5, .revision = 1, .claims = try a.dupe(extraction_stream.Record, &.{.{ .id = 1, .bounds = .{ .min = floor, .size = .{ 1, 1, 1 } } }}), .cells = try a.dupe(extraction_stream.Cell, &.{.{ .index = transformations.index(local), .value = .{ .material = .stone } }}) } },
-    }});
-    try std.testing.expectEqual(voxel_chunk_module.BlockType.stone, world.physicalBlock(floor).?);
-    try std.testing.expectEqual(voxel_chunk_module.BlockType.pallet, world.physicalBlock(minimum).?);
-    try std.testing.expect(!game.warehousePreviewValid(candidate));
-    try std.testing.expectEqualStrings(warehouse_tool_module.message(.invalid_support), game.block_action_error.message(0).?);
-    world.invalidateExtractionSource(id);
-    try std.testing.expect(!game.warehousePreviewValid(candidate));
-    try std.testing.expectEqualStrings(warehouse_tool_module.message(.missing_data), game.block_action_error.message(0).?);
-    try std.testing.expectEqual(@as(usize, 0), world.pending_operations.items.len);
-    try std.testing.expectEqual(@as(u32, 0), world.warehouses.objects.count());
+        const floor: [3]u32 = .{ 41, 41, 31 };
+        const local = world_module.splitBlockCoords(floor)[1];
+        const id = game.layout().encodeChunkCoords(floor_coords);
+        switch (floor_state) {
+            .valid => {},
+            // Floor residency is independent of the pallet/clearance chunk.
+            .missing => world.removeChunk(floor_coords),
+            .quarry, .invalidated => {
+                // Handoff only the farthest member's floor after the dialog
+                // opened. Its physical stone and the pallet base remain.
+                var raw = world.getChunk(floor_coords).?.clone(a);
+                try std.testing.expectEqual(world_module.OperationStatus.success, raw.apply(a, local, .remove));
+                raw.chunk_revision = 5;
+                try fixture.subscribe(floor_coords, 7, .blocks);
+                try fixture.apply(&.{.{
+                    .coords = floor_coords,
+                    .subscription_id = 7,
+                    .chunk_revision = 5,
+                    .data = .{ .blocks = .{ .chunk = raw } },
+                    .extraction_zone = .{ .snapshot = .{ .chunk_id = id, .subscription_id = 7, .terrain_revision = 5, .revision = 1, .claims = try a.dupe(extraction_stream.Record, &.{.{ .id = 1, .bounds = .{ .min = floor, .size = .{ 1, 1, 1 } } }}), .cells = try a.dupe(extraction_stream.Cell, &.{.{ .index = transformations.index(local), .value = .{ .material = .stone } }}) } },
+                }});
+                try std.testing.expectEqual(voxel_chunk_module.BlockType.stone, world.physicalBlock(floor).?);
+                if (floor_state == .invalidated) world.invalidateExtractionSource(id);
+            },
+        }
+        // Exercise the production Register button's action, including command
+        // admission and pending-dialog ownership, rather than its preview alone.
+        game.confirmWarehouseCreation();
+        if (floor_state == .valid) {
+            try std.testing.expectEqual(@as(usize, 1), service.requests.items.items.len);
+            const request = service.requests.items.items[0].warehouse;
+            try std.testing.expectEqualDeep(minimum, request.payload.action.register.aim_cell);
+            try std.testing.expectEqual(voxel_chunk_module.BlockType.limestone, request.payload.action.register.material);
+            try std.testing.expectEqual(request.request_id, game.warehouse_tool.pending_dialog.?);
+            try std.testing.expectEqual(@as(u64, 2), client.next_request_id);
+            try std.testing.expectEqual(@as(u64, 2), client.command_ledger.next_sequence);
+            game.confirmWarehouseCreation();
+            try std.testing.expectEqual(@as(usize, 1), service.requests.items.items.len);
+            try std.testing.expectEqual(request.request_id, game.warehouse_tool.pending_dialog.?);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), service.requests.items.items.len);
+            try std.testing.expect(game.warehouse_tool.pending_dialog == null);
+            try std.testing.expectEqual(@as(u64, 1), client.next_request_id);
+            try std.testing.expectEqual(@as(u64, 1), client.command_ledger.next_sequence);
+            try std.testing.expectEqual(@as(usize, 0), service.command_budget.records);
+            try std.testing.expectEqualStrings(warehouse_tool_module.message(if (floor_state == .quarry) .invalid_support else .missing_data), game.block_action_error.message(0).?);
+        }
+        try std.testing.expect(game.warehouse_tool.dialog.? == .creation);
+        try std.testing.expectEqual(voxel_chunk_module.BlockType.pallet, world.physicalBlock(minimum).?);
+        try std.testing.expectEqual(@as(usize, 0), world.pending_operations.items.len);
+        try std.testing.expectEqual(@as(u32, 0), world.warehouses.objects.count());
+    }
 }
 
 test "warehouse Mouse2 management keeps physics live and reads current lifecycle state" {
