@@ -8,7 +8,7 @@ status: implemented
 
 ## Intent
 
-A player marks a volume of ground as a quarry for all mineable materials.
+A player marks a volume of ground as a quarry for materials that can yield warehouse cargo.
 Confirmation creates a persistent simulation object. The ground stays in place until
 individual extractions succeed.
 
@@ -25,9 +25,9 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
 
 ## Requirements
 
-R1–R14 describe the implemented designation foundation. The planned strict quarry
-admission below supersedes the permissive registration and per-cell support policy in
-R5/R7/R8 when automated v1 is implemented. Current runtime registration is still permissive.
+R1–R14 describe the implemented designation foundation. New registrations also enforce
+R18's material/outcome screen. Its structural proof and R19–R21 remain planned; current
+mining still uses R8's ordinary per-cell support checks and designation starts no automatic work.
 
 - R1. Pressing G during gameplay enters extraction selection. Use the blueprint-style frame
   and show the current step and its controls in the upper-right HUD. Entering cancels any unfinished ordinary mining or placement hold. The draft
@@ -45,15 +45,22 @@ R5/R7/R8 when automated v1 is implemented. Current runtime registration is still
   whole blocks while XY and top Z stay fixed. The HUD shows width × length × depth.
   The bottom is top Z − depth + 1. Clamp at the world boundary. Depth selection works
   without a ray hit, a visible bottom face, or a camera move. Click to fix the depth.
-- R4. Enter opens the quarry confirmation dialog. The quarry includes every mineable material.
+- R4. Enter opens the quarry confirmation dialog. Every occupied cell must yield a material
+  a warehouse can store; the quarry has no material filter.
   Tell the player that placement stays blocked throughout the box after exhaustion and that v1
   has no action to remove the zone. Escape returns to the box. Canceling leaves the world untouched.
-- R5. On confirmation the authority validates the current bounds and claims, then commits
-  the zone identity, bounds, and transfer of all mutable occupied cells to simulation
-  together. This includes materials with no mining yield and previously placed blocks. Retain material,
-  generated/constructed provenance, support participation, and applicable soil timers.
-  Canonical deeprock stays under the world floor's immutable authority. A failed registration
-  leaves every cell and claim with its original owner.
+- R5. On confirmation the authority validates the current bounds, claims, and every
+  nonair physical block's ordinary mining outcome, warehouse cargo eligibility, and shared
+  NPC extraction duration. Reject the whole selection for unsupported contents, including
+  leaves (no item), water (no warehouse cargo), and canonical immutable deeprock. Apply the
+  same screen to generated and previously placed blocks, including stored adaptive roads.
+  Current warehouse availability, demand, capacity, and player inventory do not affect this screen.
+  Only then commit the zone identity, bounds, and occupied-cell transfer to simulation together.
+  Retain material, generated/constructed provenance, support participation, and applicable
+  soil timers. A failed registration leaves every cell and claim with its original owner
+  and makes no inventory change. Material rejection also leaves queued construction-soil
+  initialization untouched. Previously saved permissive zones restore under their existing
+  ownership and ordinary mining rules; restore does not reapply the new material screen.
 - R6. Reserve the entire box against placement for the zone's lifetime, including original
   air, occupied cells, and excavated cells. Enforce this on ordinary placement, blueprint
   admission, and other writers at the authority. Reject a box that
@@ -68,7 +75,8 @@ R5/R7/R8 when automated v1 is implemented. Current runtime registration is still
   removed. Protect affected real and planned constructions inside and outside the box.
   If a dependent would lose required support, leave the cell and inventory unchanged and
   return the ordinary diagnostic. Other cells remain eligible for independent checks.
-  Designation itself requires no proof that every selected block can eventually be mined.
+  The material screen does not prove that every selected block can eventually be mined
+  without violating structural rules.
 - R9. Preview and authority independently check the inclusive volume (including air) and
   number of distinct intersected source chunks, accounting for alignment and wrapped X.
   Use checked arithmetic and the shared blueprint capture budgets as initial limits
@@ -146,7 +154,8 @@ R5/R7/R8 when automated v1 is implemented. Current runtime registration is still
 
 ## Planned quarry support rules
 
-**Agreed 2026-11-30; not yet implemented.** Automated v1 accepts only fully extractable
+**Agreed 2026-11-30; material screen implemented 2026-12-01.** The full structural proof,
+its maintenance, and simplified mining remain planned. Automated v1 accepts only fully extractable
 quarries, and every accepted quarry uses simplified mining. This replaces the earlier
 safe-upper-prefix and ordinary-check fallback proposal.
 
@@ -184,8 +193,9 @@ instead of searching all possible removal schedules. The guarantee covers the or
 actually allowed by the simplified scheme.
 
 Physical blocks still govern movement, targeting, and rendering until removed. The current
-implementation and its tests retain R8's ordinary per-cell checks until this planned change
-is implemented. The [simulation notes](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage)
+material screen establishes supported extraction and delivery outcomes only; it grants no
+structural certification. New and previously saved zones retain R8's ordinary per-cell
+checks until that planned change is implemented. The [simulation notes](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage)
 record the full task, timing, and layer-transition contracts.
 
 ## Planned automated prototype
@@ -247,8 +257,10 @@ processing recipe is required for these yields.
 | Limestone | 2/3× | 4.5 s | 13.5 s |
 | Natural stone, reinforced concrete, metal ore | 0.5× | 6 s | 18 s |
 
-Formed adaptive roads use their road material's duration. Leaves still yield no item;
-the NPC column alone does not add automatic foliage clearing or water logistics.
+Formed adaptive roads use their stored `custom` source's ordinary adaptive-road yield and
+duration. Leaves still yield no item, and water cannot be stored in warehouses, so both
+prevent new quarry admission despite their configured durations. The NPC column alone
+does not add automatic foliage clearing or water logistics.
 Read the source material before any mining conversion, so natural stone takes six player
 seconds while previously stored or placed crushed stone takes 1.5 seconds.
 The shared values live in [extraction_timing.zig](../../src/voxel_app/extraction_timing.zig).
@@ -261,11 +273,16 @@ The shared values live in [extraction_timing.zig](../../src/voxel_app/extraction
 - AC2. GIVEN a 5×5 footprint WHEN the player moves the mouse to depth 8 with the bottom
   fully buried THEN the frame spans eight layers, the top stays fixed, and the HUD shows
   5×5×8. Reversing mouse movement can reduce it to one layer.
-- AC3. GIVEN a fixed box WHEN Enter opens confirmation THEN the player can create a quarry
-  covering all mineable materials or return to the box. Canceling leaves no claim.
-- AC4. GIVEN a box containing grass, sand, stone, ore, deeprock, and air WHEN confirmed
-  THEN simulation owns every mutable occupied cell. The physical view stays identical and
-  ordinary mining eligibility and yields still apply.
+- AC3. GIVEN a fixed box WHEN Enter opens confirmation THEN the player can submit a quarry
+  whose occupied blocks yield warehouse cargo or return to the box. Canceling leaves no claim.
+- AC4. GIVEN a box containing grass, sand, stone, ore, placed planks, and air WHEN confirmed
+  THEN simulation owns every occupied cell and the physical view stays identical. If any
+  selected block instead has an unsupported outcome, including leaves, water, or canonical
+  deeprock, reject the entire box with a material diagnostic before ownership, claim, inventory,
+  or queued soil-initialization effects. Cover generated/constructed cells and wrapped/chunk
+  boundaries. Replaying the rejected command repeats its result without effects. A supported
+  box requires no existing warehouse or demand. Previously saved permissive zones containing
+  unsupported materials or the immutable floor still restore and use ordinary mining rules.
 - AC5. GIVEN a zone WHEN placement targets original air or a mined cell, including via a
   blueprint, THEN authority rejects it. An otherwise legal placement just outside succeeds.
 - AC6. GIVEN intersecting zone and construction or warehouse claims, or two intersecting
@@ -331,10 +348,11 @@ The shared values live in [extraction_timing.zig](../../src/voxel_app/extraction
 
 ### Material integration and planned follow-ups
 
-AC1–AC22 cover the implemented permissive zone-designation scope. AC23, the manual portion
-of AC25, and AC30–AC31 cover the raw-resource item/placement extension. AC24 and AC26–AC29
-remain planned automatic-extraction and strict-admission checks. Existing support and
-deeprock handoff tests do not establish strict full-volume admission or simplified mining.
+AC1–AC22 cover the implemented designation foundation, including AC4's material screen.
+AC23, the manual portion of AC25, and AC30–AC31 cover the raw-resource item/placement extension.
+AC27's unsupported-content rejection is implemented; its structural proof cases, AC24,
+AC26, and AC28–AC29 remain planned. Material admission and legacy restoration do not establish
+strict structural admission or simplified mining.
 
 - AC23. GIVEN an otherwise legal manual extraction of any of the four raw resources, inside
   or outside a quarry, WHEN it succeeds THEN the source becomes air and the initially empty

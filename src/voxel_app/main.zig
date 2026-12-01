@@ -303,6 +303,7 @@ const Game = struct {
             .cell_budget => "The authority rejected the box because it exceeds the cell limit.",
             .chunk_budget => "The authority rejected the box because it exceeds the source chunk limit.",
             .overlap => "The box overlaps an extraction zone, construction site, or warehouse.",
+            .unsupported_material => "The box contains material that cannot be mined into warehouse cargo. Choose a different box.",
             .missing_data => "The authority could not load the selected ground. Try again.",
             .resource_exhausted => "The authority ran out of resources while creating the zone. Try again.",
         });
@@ -1027,7 +1028,7 @@ const Game = struct {
         zgui.setNextWindowPos(.{ .x = screen[0] / 2, .y = screen[1] / 2, .pivot_x = 0.5, .pivot_y = 0.5 });
         _ = zgui.begin("Confirm quarry", .{ .flags = .{ .always_auto_resize = true, .no_collapse = true, .no_saved_settings = true } });
         defer zgui.end();
-        zgui.textUnformatted("This quarry includes all mineable materials.");
+        zgui.textUnformatted("Every block must yield material a warehouse can store.");
         zgui.textUnformatted("Placement stays blocked throughout the box");
         zgui.textUnformatted("even after resources are exhausted.");
         zgui.textUnformatted("This version has no action to remove an extraction zone.");
@@ -8134,6 +8135,23 @@ test "extraction draft submits only a confirmed selection and handles authority 
         try std.testing.expectEqualStrings("Extraction zone created.", game.extraction_status.?);
         try std.testing.expectEqual(.inactive, game.extraction_draft.stage);
     }
+}
+
+test "extraction material rejection keeps the selected box and explains warehouse cargo" {
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const bounds: extraction_zone.Bounds = .{ .min = StreamingTest.toolTarget(), .size = .{ 2, 2, 2 } };
+    game.extraction_draft.enter();
+    game.extraction_draft.stage = .confirmation;
+    game.extraction_draft.bounds = bounds;
+    game.extraction_pending = .{ .request_id = 17, .generation = game.extraction_draft.generation };
+    game.acceptExtractionResult(.{ .request_id = 17, .status = .unsupported_material });
+    try std.testing.expectEqual(null, game.extraction_pending);
+    try std.testing.expectEqual(.confirmation, game.extraction_draft.stage);
+    try std.testing.expectEqualDeep(bounds, game.extraction_draft.bounds.?);
+    try std.testing.expectEqualStrings("The box contains material that cannot be mined into warehouse cargo. Choose a different box.", game.extraction_status.?);
 }
 
 test "pending target placement preview uses the dedicated fulfillment identity" {

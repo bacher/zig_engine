@@ -601,7 +601,7 @@ From successful designation onward, no construction outside the quarry may use a
 
 This strict decision supersedes the earlier safe-upper-prefix, first-excluded-level, and ordinary-check fallback rules. Every admitted quarry uses simplified mining throughout. Registration must carry the structural work so ordinary task starts do not repeat outside support searches. A missing destination, warehouse demand, capacity, or food may still pause work; admission guarantees extraction capability and structural safety, not immediate economic readiness.
 
-Later mutations, including manual mining, must preserve the admission guarantee and its extraction-order assumptions before they commit. If a proposed change cannot be shown safe, reject or defer it. Do not commit a change that breaks the guarantee and then fall back to ordinary checks. Proof representation/maintenance, bounded registration work, and restore/compatibility of previously permissive zones remain implementation questions. The current runtime still admits permissive zones and checks individual removals; it does not implement this strict contract yet.
+Later mutations, including manual mining, must preserve the admission guarantee and its extraction-order assumptions before they commit. If a proposed change cannot be shown safe, reject or defer it. Do not commit a change that breaks the guarantee and then fall back to ordinary checks. Proof representation/maintenance, bounded structural validation, and certification of previously permissive zones remain implementation questions. The current runtime implements only the material/outcome screen: every nonair physical block in a new zone must have an ordinary mining yield accepted as warehouse cargo and a shared NPC duration. Leaves, water, and immutable deeprock prevent admission of the whole box, independent of current warehouses or demand. Existing permissive saves restore without reapplying that screen. Both new and restored zones still check individual removals; material admission grants no structural certificate or automatic work.
 
 Starting a task removes the source block. Acceptance checks the current source identity and ownership, supported outcome, allowed layer, and admission guarantee alongside payment and the destination reservation. On success the source cell immediately becomes protected air in the zone, supplies no support, and cannot yield a second block.
 
@@ -624,7 +624,7 @@ mining yield, and extraction duration remain the raw material. Ore, limestone, a
 keep their natural-rock foundation semantics; clay keeps its soil-platform support without
 grass timers. Blueprint capture still excludes the four raw
 types. This supplies a way to empty the player's slot without a warehouse and does not
-implement automatic extraction or strict quarry admission.
+implement automatic extraction or quarry structural certification.
 
 For first-version quarry deliveries, let dx be the shortest signed displacement along wrapped X, dy the signed Y displacement, and dz the destination height minus the extraction height, all measured in block units. Travel duration in simulation seconds is:
 
