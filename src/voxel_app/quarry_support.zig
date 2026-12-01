@@ -83,22 +83,29 @@ pub const View = struct {
             const root = self.candidate_state.surviving_root;
             if (root.bounds.contains(self.physical.layout.size_in_blocks[0], cell)) {
                 if (cell[2] >= root.cell[2] and !std.mem.eql(u32, &cell, &root.cell)) return .none;
-                return self.physical.block_at(self.physical.context, cell);
+                return self.physicalAt(cell);
             }
         }
         if (self.candidate.contains(self.physical.layout.size_in_blocks[0], cell)) {
-            const actual = self.physical.block_at(self.physical.context, cell) orelse return null;
+            const actual = self.physicalAt(cell) orelse return null;
             self.changed_read = self.changed_read or actual != .none;
             return if (self.candidate_state == .present) actual else .none;
         }
         if (self.zones.recordAt(cell) != null) return .none;
+        const actual = self.physicalAt(cell) orelse return null;
+        return if (self.blueprints.targetAt(cell)) |target| target.material else actual;
+    }
+
+    fn physicalAt(self: *View, cell: geometry.Cell) ?rules.BlockType {
+        // Retained lower cells in an older quarry can lie beyond discovery.
+        // Charge their canonical chunk before even an empty owned cell can
+        // fall through to a cold terrain read. Retries reuse the same ID set.
         const id = self.physical.layout.encodeChunkCoords(.{ @intCast(cell[0] / consts.CHUNK_SIZE), @intCast(cell[1] / consts.CHUNK_SIZE), @intCast(cell[2] / consts.CHUNK_SIZE) });
         retainDependency(self.allocator, self.dependencies, id, self.limits.max_dependency_chunks) catch |err| {
             self.failure = err;
             return null;
         };
-        const actual = self.physical.block_at(self.physical.context, cell) orelse return null;
-        return if (self.blueprints.targetAt(cell)) |target| target.material else actual;
+        return self.physical.block_at(self.physical.context, cell);
     }
 
     fn immutable(raw: *anyopaque, cell: geometry.Cell) bool {
@@ -149,8 +156,7 @@ pub const View = struct {
     /// natural-terrain assumption is needed for those peers. Retained contents
     /// of other claims are air additions to a positive support witness, including
     /// crushed-column resets; see quarry-intermediate-support-admission.md.
-    pub fn checkInternal(self: *View, cell: geometry.Cell) !?rules.Failure {
-        const own_bounds = if (self.zones.recordAt(cell)) |record| record.bounds else self.candidate;
+    pub fn checkInternal(self: *View, cell: geometry.Cell, own_bounds: geometry.Bounds) !?rules.Failure {
         var rejected = (try self.checkWorld(cell, .{ .surviving_root = .{ .cell = cell, .bounds = own_bounds } })) orelse return null;
         rejected.subject = .{ cell[0], cell[1], cell[2] };
         return rejected;
@@ -261,7 +267,8 @@ const OrderFixture = struct {
         var view: View = .{ .allocator = std.testing.allocator, .physical = self.reader(), .blueprints = &self.blueprints, .zones = &self.zones, .candidate = self.candidate, .dependencies = &dependencies, .limits = .{} };
         var admitted = true;
         for (self.sources.items) |source| {
-            if (source.constructed and try view.checkInternal(source.cell) != null) admitted = false;
+            const own_bounds = if (source.owner == 0) self.candidate else self.zones.get(source.owner).?.bounds;
+            if (source.constructed and try view.checkInternal(source.cell, own_bounds) != null) admitted = false;
         }
         var orders: Orders = .{};
         try self.enumerate(0, &orders);
@@ -432,7 +439,7 @@ test "quarry support evidence preserves hidden missing and clipped routes in can
         var dependencies: Dependencies = .empty;
         defer dependencies.deinit(std.testing.allocator);
         var view: View = .{ .allocator = std.testing.allocator, .physical = fixture.reader(), .blueprints = &fixture.blueprints, .zones = &fixture.zones, .candidate = fixture.candidate, .dependencies = &dependencies, .limits = .{} };
-        const rejected = try if (scope == .external) view.check(root) else view.checkInternal(root);
+        const rejected = try if (scope == .external) view.check(root) else view.checkInternal(root, if (scope == .neighboring) fixture.zones.get(1).?.bounds else fixture.candidate);
         try std.testing.expect(rejected != null);
         try std.testing.expectEqual(if (case == .clipped) rules.Reason.support_search_limit else .missing_data, rejected.?.reason);
         try std.testing.expectEqual(@as(usize, if (scope == .external) 2 else 1), view.checks);
@@ -469,10 +476,10 @@ test "quarry support evidence normalizes a clipped crushed bridge below an incom
     var view: View = .{ .allocator = std.testing.allocator, .physical = fixture.reader(), .blueprints = &fixture.blueprints, .zones = &fixture.zones, .candidate = fixture.candidate, .dependencies = &dependencies, .limits = .{} };
     for ([_]rules.BlockType{ .planks, .none }) |floor| {
         try fixture.put(.{ 40, 40, 99 }, floor, false);
-        try std.testing.expectEqual(rules.Reason.support_search_limit, (try view.checkInternal(root)).?.reason);
+        try std.testing.expectEqual(rules.Reason.support_search_limit, (try view.checkInternal(root, fixture.candidate)).?.reason);
     }
     try fixture.put(.{ 40, 40, 99 }, .planks, false);
     try fixture.put(.{ 42, 42, 96 }, .limestone, false);
     // A complete independent route still passes when unused alternatives clip.
-    try std.testing.expectEqual(null, try view.checkInternal(root));
+    try std.testing.expectEqual(null, try view.checkInternal(root, fixture.candidate));
 }

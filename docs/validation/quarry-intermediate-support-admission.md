@@ -80,6 +80,10 @@ No production removal schedule is enumerated. Natural-only source collections ad
 candidate internal work or second source-volume scan. Without nearby constructed roots,
 natural terrain still adds zero validator passes.
 
+Every physical support read first retains its canonical chunk, including retained lower
+cells in an earlier quarry beyond discovery. An exhausted chunk allowance refuses before
+issuing a cold read; repeated reads and retries reuse the command's unique dependency set.
+
 Refusal precedes queued soil initialization, ownership transfer, claims, inventory and
 durable revisions. Actual unsupported roots return `would_remove_support`; clipped
 searches or exhausted proof ceilings return `support_unproven`; unresolved/failed reads
@@ -119,6 +123,9 @@ Public authority tests cover warm/cold pallet refusal, replay and unchanged dura
 claims and inventory, successful admission after mining, fourteen actual material families,
 wrapped plank/reinforced alternatives, a completed outside blueprint route, independent
 crushed bridges, and the shared read/root/dependency ceilings across an older root's cold retry.
+A cold authority regression puts claimed air at Z=63 below a surviving plank at Z=64.
+When discovery exhausts the chunk allowance, no lower read is queued. One spare chunk is
+retained once across two data waits and the successful completion.
 With thirty pallets in one existing quarry, a nearby one-cell natural candidate checks only
 one root with two reads and eighteen dependency chunks; moving the candidate one cell beyond
 that root's radius checks zero roots with zero reads and twelve dependency chunks, even

@@ -2836,8 +2836,8 @@ pub const WorldDataService = struct {
                 if (!region.contains(self.layout.size_in_blocks[0], cell)) continue;
                 // Chunk provenance includes candidate and surviving zone roots.
                 // Natural geology adds no roots or internal work.
-                const internal = bounds.contains(self.layout.size_in_blocks[0], cell) or state.zones.recordAt(cell) != null;
-                const rejected = (if (internal) view.checkInternal(cell) else view.check(cell)) catch |err| {
+                const own_bounds: ?extraction_zone.Bounds = if (bounds.contains(self.layout.size_in_blocks[0], cell)) bounds else if (state.zones.recordAt(cell)) |record| record.bounds else null;
+                const rejected = (if (own_bounds) |owned| view.checkInternal(cell, owned) else view.check(cell)) catch |err| {
                     if (physical.failure) |read_error| return read_error;
                     return err;
                 };
@@ -10551,6 +10551,91 @@ test "quarry neighboring support shares read root and dependency ceilings across
         }
         if (budget == 1) try std.testing.expectEqual(@as(usize, 7), f.service.extraction_support_stats.reads);
         if (budget == 2) try std.testing.expectEqual(@as(usize, 3), f.service.extraction_support_stats.roots);
+    }
+}
+
+test "quarry neighboring support charges empty retained cells before a cold read and across retries" {
+    const a = std.testing.allocator;
+    const saved = try PersistenceFixture.init(.{});
+    defer saved.deinit();
+    const client = try saved.service.createClient();
+    const root: [3]u32 = .{ 10, 10, 64 };
+    const empty: [3]u32 = .{ 10, 10, 63 };
+    for ([_][3]u32{ .{ 11, 10, 63 }, .{ 11, 10, 64 }, root, .{ 12, 10, 64 } }, [_]rules.BlockType{ .limestone, .planks, .planks, .limestone }) |cell, material| try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = material } }));
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = empty, .size = .{ 1, 1, 2 } } });
+    try std.testing.expectEqual(.complete, (try saved.waitSave(saved.service.requestSave(true))).phase);
+    const registration: extraction_zone_commands.Registration = .{ .bounds = .{ .min = .{ 12, 10, 64 }, .size = .{ 1, 1, 1 } } };
+    const lower = saved.layout.encodeChunkCoords(world_module.splitBlockCoords(empty)[0]);
+    const upper = saved.layout.encodeChunkCoords(world_module.splitBlockCoords(root)[0]);
+    const region = try quarry_support.rootRegion(&saved.layout, registration.bounds, 1024);
+    const counts = region.chunks(saved.layout.size_in_blocks).counts;
+    const discovery_count = @as(usize, counts[0]) * counts[1] * counts[2];
+    try std.testing.expect(!region.contains(saved.layout.size_in_blocks[0], empty));
+    for ([_]bool{ false, true }) |spare_chunk| {
+        var service: WorldDataService = .{
+            .layout = &saved.layout,
+            .io = std.testing.io,
+            .allocator = a,
+            .worker = undefined,
+            .worker_state = .{ .layout = &saved.layout, .generator = try WorldGenerator.prepare(.flat, a, &saved.layout) },
+            .catalog = try saved.store.snapshotCatalog(),
+        };
+        service.worker_state.persistence_service = &service;
+        defer service.worker_state.deinit(a);
+        defer service.catalog.?.deinit();
+        defer service.blueprint_road_queue.deinit(a);
+        defer service.dirty_surfaces.deinit(a);
+        defer service.base_revisions.deinit(a);
+        defer service.wal_revisions.deinit(a);
+        defer service.read_pending.deinit(a);
+        defer service.deferred_reads.deinit(a);
+        defer service.read_failed.deinit(a);
+        defer service.loaded_ring.deinit(a);
+        defer service.extraction_dependencies.deinit(a);
+        defer {
+            for (service.read_requests.items.items) |*read| read.deinit();
+            service.read_requests.deinit(a);
+        }
+        service.worker_state.zones = try zone_wire.decodeState(a, saved.store.zones, saved.layout.size_in_blocks, saved.store.limits.zones);
+        try std.testing.expect(service.worker_state.zones.recordAt(empty) != null);
+        try std.testing.expectEqual(null, service.worker_state.zones.cellAt(empty));
+        // Resolve only the persisted discovery/source chunk. The lower claimed
+        // air remains cold, and this authority's read queue is advanced by hand.
+        var source = (try service.catalog.?.prepareRead(upper)).?;
+        defer source.deinit();
+        try service.installLoaded(upper, source.revision, try service.readPersisted(&source));
+        service.limits.extraction_zone_support.max_dependency_chunks = discovery_count + @intFromBool(spare_chunk);
+        if (!spare_chunk) {
+            try std.testing.expectError(error.QuarrySupportUnproven, service.tryRegisterExtractionZone(registration));
+            try std.testing.expectEqual(@as(u32, 0), service.read_pending.count());
+            try std.testing.expectEqual(@as(usize, 0), service.read_requests.items.items.len);
+            try std.testing.expectEqual(discovery_count, service.extraction_support_stats.dependency_chunks);
+            try std.testing.expectEqual(@as(usize, 1), service.worker_state.zones.records.items.len);
+        } else {
+            for (0..2) |_| {
+                service.read_discovered = false;
+                try std.testing.expectError(error.DependencyPending, service.tryRegisterExtractionZone(registration));
+                try std.testing.expect(service.extraction_dependencies.contains(lower));
+                try std.testing.expectEqual(discovery_count + 1, service.extraction_dependencies.count());
+                try std.testing.expectEqual(@as(u32, 1), service.read_pending.count());
+                try std.testing.expectEqual(@as(usize, 1), service.read_requests.items.items.len);
+            }
+            var reads: std.ArrayList(storage.BaseRead) = .empty;
+            defer {
+                for (reads.items) |*read| read.deinit();
+                reads.deinit(a);
+            }
+            service.read_requests.takeAll(service.io, &reads);
+            const read = &reads.items[0];
+            try std.testing.expectEqual(lower, read.id);
+            service.processRequest(.{ .chunk_loaded = .{ .id = read.id, .revision = read.revision, .result = try service.readPersisted(read) } });
+            service.read_discovered = false;
+            _ = try service.tryRegisterExtractionZone(registration);
+            try std.testing.expectEqual(discovery_count + 1, service.extraction_support_stats.dependency_chunks);
+            try std.testing.expectEqual(@as(usize, 5), service.extraction_support_stats.roots);
+            try std.testing.expectEqual(@as(usize, 2), service.worker_state.zones.records.items.len);
+        }
+        try std.testing.expectEqual(@as(u32, 0), service.extraction_dependencies.count());
     }
 }
 
