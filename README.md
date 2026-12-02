@@ -22,6 +22,7 @@ zig build test-quarry-scheduler # Run bounded opportunity matching and fairness 
 zig build test-quarry-observation # Run regional job membership and client recovery tests
 zig build test -Dtest-filter='regional quarry' # Run real service and Game prototype observation acceptance
 zig build test-world-service test-quarry-scheduler -Dtest-filter='automatic quarry' # Run normal automatic quarry delivery headlessly
+zig build bench-quarry-workload -Doptimize=ReleaseFast -Dquarry-suite=true # Opt-in real automatic workload, capture and restore; docs/validation/quarry-workload.md
 zig build test-generation # Run geography/topology/regeneration regressions
 zig build generation-map -Doptimize=ReleaseFast -- /tmp/world.ppm 12345 3
 zig build benchmark-generation -Doptimize=ReleaseFast -- 12345 3

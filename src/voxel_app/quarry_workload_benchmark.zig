@@ -1,0 +1,695 @@
+//! Opt-in CPU workload. Nothing in this file is imported by normal test roots.
+//! Setup places supported pallets directly, then uses real recognition/certification.
+//! Every timed source removal, phase event and handover is automatic service work.
+const std = @import("std");
+const engine = @import("engine");
+const service_module = @import("world_data_service.zig");
+const Service = service_module.WorldDataService;
+const Client = service_module.Client;
+const Bridge = service_module.QuarryWorkloadBenchmark;
+const storage = @import("persistence/storage.zig");
+const format = @import("persistence/format.zig");
+const Budget = @import("persistence/budget.zig").Budget;
+const zones = @import("extraction_zone_state.zig");
+const Cache = @import("quarry_job_client.zig").Cache;
+const options = @import("quarry_workload_options");
+const io = std.testing.io;
+
+const Pattern = enum { dense, dispersed, long, pinned };
+const Observers = enum { none, active, slow };
+const Config = struct {
+    sites: u32 = options.sites,
+    pattern: Pattern = std.meta.stringToEnum(Pattern, options.pattern) orelse @compileError("quarry-pattern must be dense, dispersed, long, or pinned"),
+    observers: Observers = std.meta.stringToEnum(Observers, options.observers) orelse @compileError("quarry-observers must be none, active, or slow"),
+    clients: u32 = options.clients,
+    duration_ms: u64 = options.duration_ms,
+    step_ms: u32 = options.step_ms,
+    client_period_ms: u32 = options.client_period_ms,
+    client_burst: u32 = options.client_burst,
+    seed: u64 = options.seed,
+    realtime: bool = options.realtime,
+
+    fn validate(self: Config) !void {
+        if (self.sites == 0 or self.sites > 4096 or self.step_ms == 0 or self.duration_ms == 0 or
+            self.client_period_ms == 0 or self.clients == 0 or self.clients > 16 or
+            (self.pattern == .pinned and self.sites < 2)) return error.InvalidWorkloadOptions;
+    }
+};
+
+test "quarry simulation workload benchmark" {
+    if (@import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
+    const config: Config = .{};
+    try config.validate();
+    std.debug.print("\nquarry_workload version=1 zig={s} optimize={s} arch={s} os={s} allocator=tracked_smp retained_delivery_limit=4096 warehouse_limit=4096 pending_commands=256 scheduler_examinations=256 scheduler_starts=16 due_events_per_pass=128 autosave_wall_ms=60000\n", .{
+        @import("builtin").zig_version_string, @tagName(@import("builtin").mode), @tagName(@import("builtin").cpu.arch), @tagName(@import("builtin").os.tag),
+    });
+    if (options.suite) {
+        if (config.realtime) return error.SuiteUsesControlledTime;
+        var unobserved: ?Outcome = null;
+        for ([_]u32{ 1, 16, 64, 128 }) |sites| for ([_]Pattern{ .dense, .dispersed }) |pattern| {
+            var sample = config;
+            sample.sites = sites;
+            sample.pattern = pattern;
+            sample.observers = .none;
+            const outcome = try run(sample);
+            if (sites == 128 and pattern == .dense) unobserved = outcome;
+        };
+        for ([_]Pattern{ .long, .pinned }) |pattern| {
+            var sample = config;
+            sample.sites = 128;
+            sample.pattern = pattern;
+            sample.observers = .none;
+            _ = try run(sample);
+        }
+        for ([_]Observers{ .active, .slow }) |observers| {
+            var sample = config;
+            sample.sites = 128;
+            sample.pattern = .dense;
+            sample.observers = observers;
+            const observed = try run(sample);
+            if (!std.meta.eql(unobserved.?, observed)) return error.WorkloadObservationChangedOutcome;
+        }
+    } else _ = try run(config);
+}
+
+const Stamp = struct {
+    wall: i96,
+    cpu: i96,
+    fn now() Stamp {
+        return .{ .wall = std.Io.Clock.awake.now(io).nanoseconds, .cpu = std.Io.Clock.cpu_process.now(io).nanoseconds };
+    }
+    fn elapsed(self: Stamp) Stamp {
+        const end = now();
+        return .{ .wall = end.wall - self.wall, .cpu = end.cpu - self.cpu };
+    }
+};
+
+/// The bridge invokes this once between executor turns, so samples and fixture
+/// consumers never read/mutate authority concurrently with the service.
+fn onWorker(service: *Service, context: anytype, comptime action: anytype) !void {
+    const Context = struct {
+        value: @TypeOf(context),
+        failure: ?anyerror = null,
+        fn call(owner: *Service, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            action(owner, self.value) catch |err| {
+                self.failure = err;
+            };
+        }
+    };
+    var state: Context = .{ .value = context };
+    var call: Bridge.Call = .{ .context = &state, .run = Context.call };
+    Bridge.invoke(service, &call);
+    if (state.failure) |err| return err;
+}
+
+const Site = struct { bounds: zones.Bounds, warehouse: [3]u32 };
+
+const Fixture = struct {
+    a: std.mem.Allocator,
+    config: Config,
+    layout: engine.WorldLayout,
+    store: storage.Store,
+    store_open: bool = true,
+    service: ?*Service = null,
+    sites: []Site,
+    initial_cells: u64 = 0,
+    drained: u64 = 0,
+    metrics: Bridge.Metrics = .{},
+    monitoring_cpu_ns: i96 = 0,
+
+    fn init(self: *Fixture, a: std.mem.Allocator, config: Config, path: [:0]const u8) !void {
+        const layout = try engine.WorldLayout.init(.{ .size_in_chunks = .{ 512, 512, 4 } });
+        const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 512, 512, 4 }, .generator_id = format.generator_id, .seed = config.seed, .settings = &format.flat_settings });
+        defer a.free(descriptor);
+        var uuid: [16]u8 = undefined;
+        try io.randomSecure(&uuid);
+        const global = format.encodeGlobal(.{});
+        const sites = try a.alloc(Site, config.sites);
+        const store = storage.Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{}) catch |err| {
+            a.free(sites);
+            return err;
+        };
+        self.* = .{ .a = a, .config = config, .layout = layout, .store = store, .sites = sites };
+        errdefer self.deinit();
+        self.service = if (config.realtime)
+            try Service.createPersistentRealtime(io, a, &self.layout, .{ .flat_seeded = config.seed }, &self.store, .{})
+        else
+            try Service.createPersistent(io, a, &self.layout, .{ .flat_seeded = config.seed }, &self.store, .{});
+        self.service.?.setClockPaused(true);
+        var columns = std.math.sqrt(config.sites);
+        if (columns * columns < config.sites) columns += 1;
+        const spacing: u32 = if (config.pattern == .dense or config.pattern == .pinned) 32 else 256;
+        for (self.sites, 0..) |*site, i| {
+            const index: u32 = @intCast(i);
+            const x = 256 + (index % columns) * spacing;
+            const y = 256 + (index / columns) * spacing;
+            site.* = if (config.pattern == .pinned and i == 0)
+                .{ .bounds = .{ .min = .{ 130, 130, 20 }, .size = .{ 1, 1, 1 } }, .warehouse = .{ 218, 130, 48 } }
+            else
+                .{ .bounds = .{ .min = .{ x + 2, y + 2, 40 }, .size = .{ 16, 16, 4 } }, .warehouse = .{ x + @as(u32, if (config.pattern == .long) 98 else 22), y + 6, 48 } };
+            self.initial_cells += @as(u64, site.bounds.size[0]) * site.bounds.size[1] * site.bounds.size[2];
+        }
+        try onWorker(self.service.?, self, seed);
+    }
+
+    fn deinit(self: *Fixture) void {
+        if (self.service) |service| service.destroy();
+        if (self.store_open) self.store.deinit();
+        self.a.free(self.sites);
+    }
+
+    fn seed(service: *Service, self: *Fixture) !void {
+        for (self.sites) |site| {
+            for (0..5) |y| for (0..5) |x| try Bridge.pallet(service, .{ site.warehouse[0] + @as(u32, @intCast(x)), site.warehouse[1] + @as(u32, @intCast(y)), site.warehouse[2] });
+            _ = try Bridge.registerWarehouse(service, site.warehouse);
+        }
+        for (self.sites) |site| _ = try Bridge.registerQuarry(service, site.bounds);
+        if (self.config.pattern == .pinned) try Bridge.enableQuarries(service, false, true);
+        if (service.worker_state.zones.material_counts.occupied != self.initial_cells) return error.InvalidWorkloadSourceCount;
+        service.test_workload_metrics = &self.metrics;
+    }
+
+    fn enableOthers(service: *Service, _: *Fixture) !void {
+        try Bridge.enableQuarries(service, true, true);
+    }
+
+    fn consume(service: *Service, self: *Fixture) !void {
+        self.drained += try Bridge.drainStock(service);
+    }
+
+    fn sample(self: *Fixture) !Snapshot {
+        var snapshot: Snapshot = .{};
+        try onWorker(self.service.?, &snapshot, Snapshot.read);
+        self.monitoring_cpu_ns += snapshot.sample_cpu_ns;
+        try self.verify(snapshot);
+        return snapshot;
+    }
+
+    fn verify(self: *const Fixture, snapshot: Snapshot) !void {
+        if (snapshot.remaining + snapshot.starts != self.initial_cells or snapshot.incoming != snapshot.live or
+            snapshot.stock + self.drained != snapshot.handovers or snapshot.cargo != snapshot.live or
+            snapshot.promises != snapshot.live or snapshot.warehouse_obligations != snapshot.live or
+            snapshot.quarry_obligations != snapshot.live or snapshot.slots != snapshot.extracting)
+            return error.WorkloadResourceMismatch;
+    }
+};
+
+const Snapshot = struct {
+    time_ms: u64 = 0,
+    starts: u64 = 0,
+    extraction_finishes: u64 = 0,
+    handovers: u64 = 0,
+    live: u64 = 0,
+    extracting: u64 = 0,
+    retained: u64 = 0,
+    completed_retained: u64 = 0,
+    remaining: u64 = 0,
+    stock: u64 = 0,
+    incoming: u64 = 0,
+    cargo: u64 = 0,
+    promises: u64 = 0,
+    warehouse_obligations: u64 = 0,
+    quarry_obligations: u64 = 0,
+    slots: u64 = 0,
+    due_events: usize = 0,
+    oldest_overdue_ms: u64 = 0,
+    pending_commands: usize = 0,
+    ingress: usize = 0,
+    oldest_command_ms: u64 = 0,
+    capacity_quarries: usize = 0,
+    ready_quarries: usize = 0,
+    indexed_sources: usize = 0,
+    metrics: Bridge.Metrics = .{},
+    first_job_due_ms: u64 = 0,
+    examinations: u64 = 0,
+    sample_cpu_ns: i96 = 0,
+
+    fn read(service: *Service, self: *Snapshot) !void {
+        const cpu_start = std.Io.Clock.cpu_thread.now(io).nanoseconds;
+        defer self.sample_cpu_ns = std.Io.Clock.cpu_thread.now(io).nanoseconds - cpu_start;
+        const state = &service.worker_state;
+        const warehouses = &state.warehouses;
+        self.time_ms = state.time.milliseconds;
+        self.starts = warehouses.delivery_state.next_id - 1;
+        self.retained = warehouses.delivery_state.records.count();
+        self.remaining = state.zones.material_counts.occupied;
+        var records = warehouses.records.valueIterator();
+        while (records.next()) |record| {
+            self.stock += record.stock;
+            self.incoming += record.incoming;
+            self.warehouse_obligations += record.obligations;
+        }
+        var jobs = warehouses.delivery_state.records.valueIterator();
+        while (jobs.next()) |job| {
+            const schedule = job.quarry orelse return error.NonQuarryWorkloadCargo;
+            if (state.zones.recordAt(schedule.source_cell) == null or state.zones.cellAt(schedule.source_cell) != null) return error.WorkloadSourceNotRemoved;
+            self.cargo += job.cargo;
+            self.promises += job.remaining_promise;
+            if (!job.complete) {
+                self.live += 1;
+                if (schedule.phase == .extracting) self.extracting += 1;
+            }
+            if (job.id == 1) self.first_job_due_ms = schedule.arrival_due_ms;
+        }
+        self.handovers = self.starts - self.live;
+        self.extraction_finishes = self.starts - self.extracting;
+        self.completed_retained = self.retained - self.live;
+        var counts = warehouses.quarry_work.counts.valueIterator();
+        while (counts.next()) |count| {
+            self.quarry_obligations += count.obligations;
+            self.slots += count.extracting;
+        }
+        for (warehouses.quarry_work.deadlines.items) |event| if (event.at <= self.time_ms) {
+            self.due_events += 1;
+            self.oldest_overdue_ms = @max(self.oldest_overdue_ms, self.time_ms - event.at);
+        };
+        self.pending_commands = service.pending.len;
+        self.examinations = service.quarry_opportunities.stats.examinations;
+        var pending = service.pending.iterator();
+        const now_ns = std.Io.Clock.awake.now(io).nanoseconds;
+        while (pending.next()) |command| self.oldest_command_ms = @max(self.oldest_command_ms, @as(u64, @intCast(@max(0, @divTrunc(now_ns - command.since, std.time.ns_per_ms)))));
+        service.requests.mutex.lockUncancelable(io);
+        self.ingress = service.requests.items.items.len;
+        service.requests.mutex.unlock(io);
+        for (service.quarry_opportunities.quarries.items) |quarry| {
+            self.capacity_quarries += @intFromBool(quarry.queue == .capacity);
+            self.ready_quarries += @intFromBool(quarry.queue == .ready);
+            self.indexed_sources += quarry.sources.items.len;
+        }
+        if (service.test_workload_metrics) |metrics| {
+            self.metrics = metrics.*;
+            if (metrics.starts != self.starts or metrics.extraction_finishes != self.extraction_finishes or metrics.handovers != self.handovers) return error.WorkloadCounterMismatch;
+        }
+    }
+};
+
+const Observer = struct {
+    client: *Client,
+    cache: Cache = .{},
+    bytes: u64 = 0,
+    rows: u64 = 0,
+    packages: u64 = 0,
+    resyncs: u64 = 0,
+    cpu_ns: i96 = 0,
+
+    fn subscribe(self: *Observer, f: *Fixture) !void {
+        _ = self.cache.acceptSession(f.service.?.world_session);
+        for (f.sites) |site| for ([_][3]u32{ site.bounds.min, site.warehouse }) |cell| {
+            const coords: engine.ChunkCoords = .{ @intCast(cell[0] / 32), @intCast(cell[1] / 32), @intCast(cell[2] / 32) };
+            const id = f.layout.encodeChunkCoords(coords);
+            if (self.cache.regions.contains(id)) continue;
+            const token = while (true) {
+                const token = self.client.tryRequestChunksInMode(.{ coords[0], coords[1] }, coords[2], coords[2] + 1, .blocks) catch |err| {
+                    if (err != error.Busy) return err;
+                    try self.pump(f.a);
+                    try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+                    continue;
+                };
+                break token;
+            };
+            try self.cache.subscribe(f.a, id, token);
+        };
+    }
+
+    fn pump(self: *Observer, a: std.mem.Allocator) !void {
+        const cpu_start = std.Io.Clock.cpu_thread.now(io).nanoseconds;
+        defer self.cpu_ns += std.Io.Clock.cpu_thread.now(io).nanoseconds - cpu_start;
+        var packages: std.ArrayList(service_module.ResponsePackage) = .empty;
+        defer packages.deinit(a);
+        self.client.takePackages(&packages);
+        for (packages.items) |*package| {
+            defer package.deinit(a);
+            self.packages += 1;
+            if (!self.cache.acceptSession(package.world_session)) return error.WorkloadObserverSession;
+            if (package.quarry_time) |time| self.cache.acceptTime(time);
+            for (package.quarry_jobs.items) |update| {
+                self.bytes += update.ownedBytes();
+                self.rows += switch (update.data) {
+                    .baseline => |rows| rows.len,
+                    .changes => |changes| changes.values.len,
+                    .check, .unavailable => 0,
+                };
+                _ = try self.cache.apply(a, update);
+            }
+        }
+        var regions = self.cache.regions.iterator();
+        while (regions.next()) |entry| if (entry.value_ptr.resync) {
+            self.client.tryResyncQuarryJobs(entry.key_ptr.*, entry.value_ptr.token) catch |err| {
+                if (err == error.Busy) continue;
+                return err;
+            };
+            entry.value_ptr.resync = false;
+            self.resyncs += 1;
+        };
+        self.cache.clearDepartures();
+    }
+
+    fn ready(self: *const Observer) bool {
+        var regions = self.cache.regions.valueIterator();
+        while (regions.next()) |region| if (region.revision == null or region.resync) return false;
+        return true;
+    }
+};
+
+const Editor = struct {
+    const Trial = struct { first_ns: i96, id: ?u64 = null, admission_ns: i96 = 0, result_ns: i96 = 0, retries: u32 = 0 };
+    client: *Client,
+    trials: std.ArrayList(Trial) = .empty,
+    next_submit: usize = 0,
+    completed: usize = 0,
+    busy: u64 = 0,
+
+    fn offer(self: *Editor, a: std.mem.Allocator, count: usize) !void {
+        for (0..count) |_| try self.trials.append(a, .{ .first_ns = 0 });
+    }
+
+    fn pump(self: *Editor, a: std.mem.Allocator) !void {
+        var packages: std.ArrayList(service_module.ResponsePackage) = .empty;
+        defer packages.deinit(a);
+        self.client.takePackages(&packages);
+        const now = std.Io.Clock.awake.now(io).nanoseconds;
+        for (packages.items) |*package| {
+            defer package.deinit(a);
+            for (package.responses.items) |response| if (response.operation) |result| {
+                if (result.status != .success) return error.WorkloadClientEditRejected;
+                // This endpoint contains no setup requests; request IDs start at one.
+                const trial = &self.trials.items[@intCast(result.request_id - 1)];
+                if (trial.result_ns != 0 or trial.id != result.request_id) return error.WorkloadDuplicateClientResult;
+                trial.result_ns = now - trial.first_ns;
+                self.completed += 1;
+            };
+        }
+        var index = self.next_submit;
+        while (index < self.trials.items.len) : (index += 1) {
+            const trial = &self.trials.items[index];
+            if (trial.first_ns == 0) trial.first_ns = std.Io.Clock.awake.now(io).nanoseconds;
+            const pair = index / 2;
+            const block: [3]u32 = .{ 12_000 + @as(u32, @intCast(pair % 64)), 12_000 + @as(u32, @intCast(pair / 64 % 64)), 48 };
+            trial.id = self.client.trySubmitOperation(.{ .block = block, .action = if (index % 2 == 0) .{ .put = .snow } else .remove }) catch |err| {
+                if (err != error.Busy) return err;
+                trial.retries += 1;
+                self.busy += 1;
+                continue;
+            };
+            // Result slots are released only by takePackages above. Once full,
+            // all later probes fail too, retaining their actual first attempt.
+            if (index != self.next_submit) return error.WorkloadClientOrderChanged;
+            trial.admission_ns = std.Io.Clock.awake.now(io).nanoseconds - trial.first_ns;
+            self.next_submit += 1;
+        }
+    }
+};
+
+fn pump(f: *Fixture, observers: []Observer, editor: *Editor, allow_slow: bool) !void {
+    try editor.pump(f.a);
+    if (f.config.observers != .slow or allow_slow) for (observers) |*observer| try observer.pump(f.a);
+}
+
+fn settle(f: *Fixture, observers: []Observer, editor: *Editor, allow_slow: bool) !void {
+    const Quiet = struct {
+        ready: bool = false,
+        fn read(service: *Service, self: *@This()) !void {
+            self.ready = Bridge.quiescent(service);
+        }
+    };
+    const deadline = std.Io.Clock.awake.now(io).nanoseconds + 30 * std.time.ns_per_s;
+    while (true) {
+        try pump(f, observers, editor, allow_slow);
+        const stats = f.service.?.quarrySchedulingStats();
+        if (stats.idle or f.service.?.automaticStartsPaused()) {
+            // An idle scheduler can still have a coalesced clock update or
+            // thousands of due obligations. Fence that update on the worker;
+            // never advance controlled time from a stale published sample.
+            var quiet: Quiet = .{};
+            try onWorker(f.service.?, &quiet, Quiet.read);
+            if (quiet.ready) return;
+        }
+        if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.WorkloadDidNotSettle;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+}
+
+fn save(f: *Fixture, label: []const u8) !void {
+    const Context = struct {
+        result: Bridge.Capture = undefined,
+        fn run(service: *Service, self: *@This()) !void {
+            self.result = try Bridge.capture(service);
+        }
+    };
+    var context: Context = .{};
+    const start = Stamp.now();
+    try onWorker(f.service.?, &context, Context.run);
+    const capture = context.result;
+    const deadline = start.wall + 30 * std.time.ns_per_s;
+    const status = while (true) {
+        const status = f.service.?.persistenceStatus();
+        if (status.intent_id == capture.intent and !status.active and status.phase == .complete) break status;
+        if (status.phase == .failed) return error.WorkloadSaveFailed;
+        if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.WorkloadSaveTimeout;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    };
+    const elapsed = start.elapsed();
+    const snapshot = try f.sample();
+    std.debug.print("quarry_capture pattern={s} sites={d} label={s} live={d} retained={d} completed_retained={d} task_image_bytes={d} task_image_cpu_ms={d:.3} capture_cpu_ms={d:.3} capture_wall_ms={d:.3} durable_wall_ms={d:.3} total_process_cpu_ms={d:.3} terrain_sources={d} zone_bytes={d} source_release_ms={d:.3}\n", .{
+        @tagName(f.config.pattern),                                                                             f.config.sites, label, snapshot.live, snapshot.retained, snapshot.completed_retained, capture.task_image_bytes, ms(capture.task_image_cpu_ns), ms(capture.cpu_ns), ms(capture.wall_ns), ms(elapsed.wall), ms(elapsed.cpu), capture.sources, capture.zone_bytes,
+        ms(if (status.sources_released_ns == 0) 0 else status.sources_released_ns - status.capture_started_ns),
+    });
+}
+
+const Outcome = struct { time_ms: u64, starts: u64, handovers: u64, extracting: u64, live: u64, remaining: u64, stock: u64, drained: u64, retained: u64 };
+
+fn run(config: Config) !Outcome {
+    return runCase(config) catch |err| {
+        std.debug.print("quarry_failure pattern={s} sites={d} realtime={} observers={s} error={s}\n", .{ @tagName(config.pattern), config.sites, config.realtime, @tagName(config.observers), @errorName(err) });
+        return err;
+    };
+}
+
+fn runCase(config: Config) !Outcome {
+    try config.validate();
+    var memory: Budget = .init(std.heap.smp_allocator, std.math.maxInt(usize));
+    const a = memory.allocator();
+    defer if (memory.stats().used != 0) std.debug.panic("workload leaked {d} tracked bytes", .{memory.stats().used});
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const path = try temporary.parent_dir.realPathFileAlloc(io, &temporary.sub_path, a);
+    defer a.free(path);
+    const setup_start = Stamp.now();
+    var f: Fixture = undefined;
+    try f.init(a, config, path);
+    defer f.deinit();
+    const setup = setup_start.elapsed();
+    // Establish a durable seed before measuring automatic work. No task exists yet.
+    try save(&f, "seed");
+    var editor: Editor = .{ .client = try f.service.?.createClient() };
+    defer editor.trials.deinit(a);
+    const observers = try a.alloc(Observer, if (config.observers == .none) 0 else config.clients);
+    defer a.free(observers);
+    @memset(observers, .{ .client = undefined });
+    defer for (observers) |*observer| observer.cache.deinit(a);
+
+    const fill_start = Stamp.now();
+    f.service.?.setClockPaused(false);
+    if (config.pattern == .pinned) {
+        const deadline = fill_start.wall + 30 * std.time.ns_per_s;
+        while (f.service.?.quarrySchedulingStats().starts == 0) {
+            if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.WorkloadPinnedStartTimeout;
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        try onWorker(f.service.?, &f, Fixture.enableOthers);
+    }
+    try settle(&f, &.{}, &editor, false);
+    f.service.?.setClockPaused(true);
+    const filled = try f.sample();
+    const fill = fill_start.elapsed();
+    if (filled.starts == 0) return error.WorkloadDidNotStart;
+
+    const join_start = Stamp.now();
+    for (observers) |*observer| {
+        observer.client = try f.service.?.createClient();
+        try observer.subscribe(&f);
+    }
+    while (true) {
+        var ready = true;
+        for (observers) |*observer| {
+            try observer.pump(a);
+            ready = ready and observer.ready();
+        }
+        if (ready) break;
+        if (std.Io.Clock.awake.now(io).nanoseconds - join_start.wall > 30 * std.time.ns_per_s) return error.WorkloadObserverJoinTimeout;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    const join = join_start.elapsed();
+    try save(&f, "filled");
+    std.debug.print("quarry_fill pattern={s} sites={d} observers={s} clients={d} seed={d} initial_cells={d} setup_wall_ms={d:.3} setup_cpu_ms={d:.3} fill_wall_ms={d:.3} fill_cpu_ms={d:.3} starts={d} live={d} retained={d} first_arrival_ms={d} join_wall_ms={d:.3} join_process_cpu_ms={d:.3}\n", .{
+        @tagName(config.pattern), config.sites, @tagName(config.observers), observers.len, config.seed, f.initial_cells, ms(setup.wall), ms(setup.cpu), ms(fill.wall), ms(fill.cpu), filled.starts, filled.live, filled.retained, filled.first_job_due_ms, ms(join.wall), ms(join.cpu),
+    });
+
+    const before = try f.sample();
+    const scheduler_before = f.service.?.quarrySchedulingStats();
+    const start = Stamp.now();
+    const monitor_before = f.monitoring_cpu_ns;
+    var offered_until: u64 = 0;
+    var sampled_ms: u64 = 0;
+    var slow_until: u64 = 0;
+    var max_due: usize = 0;
+    var max_overdue_ms: u64 = 0;
+    var max_pending: usize = 0;
+    var max_ingress: usize = 0;
+    var max_client_backlog: usize = 0;
+    var max_capacity_quarries: usize = 0;
+    var max_oldest_command_ms: u64 = 0;
+    var quiet_steps: u64 = 0;
+    var quiet_examinations: u64 = 0;
+    var snapshot = before;
+    var next_autosave = start.wall + 60 * std.time.ns_per_s;
+    var next_compaction = start.wall + 600 * std.time.ns_per_s;
+    var autosaves_requested: u64 = 0;
+    try editor.offer(a, config.client_burst);
+    f.service.?.setClockPaused(false);
+    while (sampled_ms < config.duration_ms) {
+        if (!config.realtime) {
+            try settle(&f, observers, &editor, false);
+            const advance_ms = @min(config.duration_ms - sampled_ms, config.step_ms);
+            try f.service.?.advanceTo(.{ .milliseconds = before.time_ms + sampled_ms + advance_ms });
+        } else try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+        const elapsed_ms = f.service.?.worldTime().milliseconds - before.time_ms;
+        const offers = elapsed_ms / config.client_period_ms;
+        if (offers > offered_until) {
+            try editor.offer(a, @intCast(offers - offered_until));
+            offered_until = offers;
+        }
+        const release_slow = elapsed_ms >= slow_until + 10_000;
+        if (release_slow) slow_until = elapsed_ms;
+        try pump(&f, observers, &editor, release_slow);
+        max_client_backlog = @max(max_client_backlog, editor.trials.items.len - editor.completed);
+        const wall = std.Io.Clock.awake.now(io).nanoseconds;
+        if (wall >= next_autosave) {
+            _ = f.service.?.requestSave(false);
+            autosaves_requested += 1;
+            next_autosave = wall + 60 * std.time.ns_per_s;
+        }
+        if (wall >= next_compaction) {
+            f.service.?.requestCompaction();
+            next_compaction = wall + 600 * std.time.ns_per_s;
+        }
+        if (config.realtime and elapsed_ms < @min(config.duration_ms, sampled_ms + config.step_ms)) continue;
+        if (!config.realtime) try settle(&f, observers, &editor, release_slow);
+        const previous_snapshot = snapshot;
+        snapshot = try f.sample();
+        if (snapshot.starts == previous_snapshot.starts and snapshot.extraction_finishes == previous_snapshot.extraction_finishes and snapshot.handovers == previous_snapshot.handovers and previous_snapshot.stock == 0) {
+            quiet_steps += 1;
+            quiet_examinations += snapshot.examinations - previous_snapshot.examinations;
+        }
+        sampled_ms = snapshot.time_ms - before.time_ms;
+        max_due = @max(max_due, snapshot.due_events);
+        max_overdue_ms = @max(max_overdue_ms, snapshot.oldest_overdue_ms);
+        max_pending = @max(max_pending, snapshot.pending_commands);
+        max_ingress = @max(max_ingress, snapshot.ingress);
+        max_oldest_command_ms = @max(max_oldest_command_ms, snapshot.oldest_command_ms);
+        max_capacity_quarries = @max(max_capacity_quarries, snapshot.capacity_quarries);
+        try onWorker(f.service.?, &f, Fixture.consume);
+    }
+    if (!config.realtime) try settle(&f, observers, &editor, false);
+    f.service.?.setClockPaused(true);
+    try settle(&f, observers, &editor, false);
+    const final = try f.sample();
+    const elapsed = start.elapsed();
+    const scheduler_after = f.service.?.quarrySchedulingStats();
+    const status = f.service.?.persistenceStatus();
+    const memory_stats = memory.stats();
+    const monitor_cpu = f.monitoring_cpu_ns - monitor_before;
+    const sim_seconds = @as(f64, @floatFromInt(final.time_ms - before.time_ms)) / 1000.0;
+    const wall_seconds = seconds(elapsed.wall);
+    const cpu_seconds = seconds(elapsed.cpu);
+    const starts = final.starts - before.starts;
+    const finishes = final.extraction_finishes - before.extraction_finishes;
+    const handovers = final.handovers - before.handovers;
+    std.debug.print("quarry_turnover pattern={s} sites={d} clock={s} observers={s} clients={d} step_ms={d} sim_s={d:.3} wall_s={d:.3} process_cpu_s={d:.3} sim_per_wall={d:.3} starts={d} finishes={d} handovers={d} starts_per_wall_s={d:.2} finishes_per_wall_s={d:.2} handovers_per_wall_s={d:.2} starts_per_sim_s={d:.2} handovers_per_sim_s={d:.2} handovers_per_cpu_s={d:.2}\n", .{
+        @tagName(config.pattern), config.sites, if (config.realtime) "realtime" else "controlled", @tagName(config.observers),                     observers.len,                                    config.step_ms,                                    sim_seconds,                                   wall_seconds,                                     cpu_seconds,                                                      sim_seconds / wall_seconds,
+        starts,                   finishes,     handovers,                                         @as(f64, @floatFromInt(starts)) / wall_seconds, @as(f64, @floatFromInt(finishes)) / wall_seconds, @as(f64, @floatFromInt(handovers)) / wall_seconds, @as(f64, @floatFromInt(starts)) / sim_seconds, @as(f64, @floatFromInt(handovers)) / sim_seconds, @as(f64, @floatFromInt(handovers)) / @max(cpu_seconds, 0.000001),
+    });
+    std.debug.print("quarry_state pattern={s} sites={d} observers={s} total_distinct_cargo={d} drained={d} stock={d} incoming={d} live={d} extracting={d} retained={d} completed_retained={d} peak_live={d} peak_extracting={d} peak_retained={d} peak_completed_retained={d} remaining={d} candidates_per_start={d:.2} max_candidates={d} min_haul_ms={d} max_haul_ms={d} peak_completed_retained_at_ms={d}\n", .{
+        @tagName(config.pattern),                                                                        config.sites,                 @tagName(config.observers), final.starts,              f.drained,                                   final.stock, final.incoming, final.live, final.extracting, final.retained, final.completed_retained, final.metrics.peak_live, final.metrics.peak_extracting, final.metrics.peak_retained, final.metrics.peak_completed_retained, final.remaining,
+        @as(f64, @floatFromInt(final.metrics.candidate_visits)) / @as(f64, @floatFromInt(final.starts)), final.metrics.max_candidates, final.metrics.min_haul_ms,  final.metrics.max_haul_ms, final.metrics.peak_completed_retained_at_ms,
+    });
+    std.debug.print("quarry_pressure pattern={s} sites={d} observers={s} sampled_max_due={d} sampled_oldest_overdue_ms={d} max_event_overdue_ms={d} sampled_max_pending={d} sampled_max_ingress={d} sampled_oldest_command_ms={d} max_client_backlog={d} sampled_capacity_quarries={d} retention_blocks={d} examinations={d} graph_pairs={d} attempts={d} failures={d} indexed_sources={d} tracked_used_bytes={d} tracked_peak_bytes={d} terrain_live_peak_bytes={d} publication_peak_bytes={d} sample_cpu_ms={d:.3} quiet_steps={d} quiet_examinations={d} autosaves_requested={d} durable_sequence={d}\n", .{
+        @tagName(config.pattern),                                           config.sites,                                                 @tagName(config.observers),                                 max_due,                                              max_overdue_ms,                                       final.metrics.max_event_overdue_ms, max_pending,       max_ingress,       max_oldest_command_ms,  max_client_backlog,                         max_capacity_quarries,
+        scheduler_after.capacity_blocks - scheduler_before.capacity_blocks, scheduler_after.examinations - scheduler_before.examinations, scheduler_after.graph_pairs - scheduler_before.graph_pairs, scheduler_after.attempts - scheduler_before.attempts, scheduler_after.failures - scheduler_before.failures, final.indexed_sources,              memory_stats.used, memory_stats.peak, status.live_peak_bytes, status.construction_publication_peak_bytes, ms(monitor_cpu),
+        quiet_steps,                                                        quiet_examinations,                                           autosaves_requested,                                        status.durable_sequence,
+    });
+
+    const drain_deadline = std.Io.Clock.awake.now(io).nanoseconds + 30 * std.time.ns_per_s;
+    while (editor.completed != editor.trials.items.len) {
+        try pump(&f, observers, &editor, true);
+        if (std.Io.Clock.awake.now(io).nanoseconds >= drain_deadline) return error.WorkloadClientDrainTimeout;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    for (observers) |*observer| try observer.pump(a);
+    try reportClients(a, config, &editor, observers);
+    try save(&f, "turnover");
+    const saved = try f.sample();
+    f.service.?.destroy();
+    f.service = null;
+    f.store.deinit();
+    f.store_open = false;
+    const open_start = Stamp.now();
+    f.store = try storage.Store.open(a, path, .{});
+    f.store_open = true;
+    const open = open_start.elapsed();
+    const restore_start = Stamp.now();
+    // The ordinary game constructor restores paused, so validation observes the
+    // exact durable cut rather than racing a fresh automatic admission.
+    f.service = try Service.createPersistentRealtime(io, a, &f.layout, .{ .flat_seeded = config.seed }, &f.store, .{});
+    const restore = restore_start.elapsed();
+    const restored = try f.sample();
+    if (saved.time_ms != restored.time_ms or saved.starts != restored.starts or saved.live != restored.live or saved.extracting != restored.extracting or saved.stock != restored.stock or saved.incoming != restored.incoming or saved.remaining != restored.remaining or saved.retained != restored.retained) return error.WorkloadRestoreMismatch;
+    std.debug.print("quarry_restore pattern={s} sites={d} live={d} retained={d} remaining={d} store_open_wall_ms={d:.3} store_open_cpu_ms={d:.3} service_restore_wall_ms={d:.3} service_restore_cpu_ms={d:.3} tracked_peak_bytes={d} verified=true paused=true\n", .{
+        @tagName(config.pattern), config.sites, restored.live, restored.retained, restored.remaining, ms(open.wall), ms(open.cpu), ms(restore.wall), ms(restore.cpu), memory.stats().peak,
+    });
+    return .{ .time_ms = final.time_ms, .starts = final.starts, .handovers = final.handovers, .extracting = final.extracting, .live = final.live, .remaining = final.remaining, .stock = final.stock, .drained = f.drained, .retained = final.retained };
+}
+
+fn reportClients(a: std.mem.Allocator, config: Config, editor: *Editor, observers: []Observer) !void {
+    const admissions = try a.alloc(i96, editor.trials.items.len);
+    defer a.free(admissions);
+    const responses = try a.alloc(i96, editor.trials.items.len);
+    defer a.free(responses);
+    for (editor.trials.items, admissions, responses) |trial, *admission, *response| {
+        admission.* = trial.admission_ns;
+        response.* = trial.result_ns;
+    }
+    std.mem.sort(i96, admissions, {}, std.sort.asc(i96));
+    std.mem.sort(i96, responses, {}, std.sort.asc(i96));
+    var bytes: u64 = 0;
+    var rows: u64 = 0;
+    var packages: u64 = 0;
+    var resyncs: u64 = 0;
+    var observer_cpu: i96 = 0;
+    var replicas: usize = 0;
+    for (observers) |observer| {
+        bytes += observer.bytes;
+        rows += observer.rows;
+        packages += observer.packages;
+        resyncs += observer.resyncs;
+        observer_cpu += observer.cpu_ns;
+        replicas += observer.cache.jobs.count();
+    }
+    std.debug.print("quarry_clients pattern={s} sites={d} observers={s} clients={d} edit_period_sim_ms={d} initial_burst={d} completed={d} busy_retries={d} admission_p50_ms={d:.3} admission_p95_ms={d:.3} admission_p99_ms={d:.3} response_p50_ms={d:.3} response_p95_ms={d:.3} response_p99_ms={d:.3} task_owned_bytes={d} task_rows={d} packages={d} resyncs={d} replica_jobs={d} client_pump_cpu_ms={d:.3}\n", .{
+        @tagName(config.pattern),       config.sites,                   @tagName(config.observers),     observers.len,                 config.client_period_ms,       config.client_burst,           editor.completed, editor.busy,
+        ms(percentile(admissions, 50)), ms(percentile(admissions, 95)), ms(percentile(admissions, 99)), ms(percentile(responses, 50)), ms(percentile(responses, 95)), ms(percentile(responses, 99)), bytes,            rows,
+        packages,                       resyncs,                        replicas,                       ms(observer_cpu),
+    });
+}
+
+fn percentile(values: []const i96, p: usize) i96 {
+    if (values.len == 0) return 0;
+    return values[(values.len * p + 99) / 100 - 1];
+}
+fn ms(ns: i96) f64 {
+    return @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms;
+}
+fn seconds(ns: i96) f64 {
+    return @as(f64, @floatFromInt(ns)) / std.time.ns_per_s;
+}

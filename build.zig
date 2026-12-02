@@ -431,6 +431,33 @@ pub fn build(b: *std.Build) void {
     extraction_save_benchmark.root_module.addImport("zmath", zmath.module("root"));
     b.step("bench-extraction-save", "Measure single-edit saves and recovery at several extraction-zone sizes (use ReleaseFast)").dependOn(&b.addRunArtifact(extraction_save_benchmark).step);
 
+    const quarry_workload_options = b.addOptions();
+    quarry_workload_options.addOption(u32, "sites", b.option(u32, "quarry-sites", "Number of real quarry/warehouse pairs in the opt-in workload") orelse 16);
+    quarry_workload_options.addOption([]const u8, "pattern", b.option([]const u8, "quarry-pattern", "Workload geometry: dense, dispersed, long, or pinned") orelse "dense");
+    quarry_workload_options.addOption([]const u8, "observers", b.option([]const u8, "quarry-observers", "Regional workload consumers: none, active, or slow") orelse "none");
+    quarry_workload_options.addOption(u32, "clients", b.option(u32, "quarry-clients", "Number of regional consumers when enabled") orelse 1);
+    quarry_workload_options.addOption(u64, "duration_ms", b.option(u64, "quarry-duration-ms", "Turnover duration in common simulation milliseconds") orelse 120_000);
+    quarry_workload_options.addOption(u32, "step_ms", b.option(u32, "quarry-step-ms", "Controlled clock step / realtime sampling interval") orelse 1_000);
+    quarry_workload_options.addOption(u32, "client_period_ms", b.option(u32, "quarry-client-period-ms", "Common-time interval between offered ordinary client edits") orelse 1_000);
+    quarry_workload_options.addOption(u32, "client_burst", b.option(u32, "quarry-client-burst", "Additional initial client edits, including Busy retries") orelse 0);
+    quarry_workload_options.addOption(u64, "seed", b.option(u64, "quarry-seed", "Reproducible flat-world floor seed") orelse 0x51_4d_2026);
+    quarry_workload_options.addOption(bool, "realtime", b.option(bool, "quarry-realtime", "Use the ordinary independent live 1x clock driver") orelse false);
+    quarry_workload_options.addOption(bool, "suite", b.option(bool, "quarry-suite", "Sweep 1/16/64/128 sites, geometry, retention and observers") orelse false);
+    const quarry_workload_benchmark = b.addTest(.{
+        .filters = &.{"quarry simulation workload benchmark"},
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/voxel_app/quarry_workload_benchmark.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    quarry_workload_benchmark.root_module.addOptions("quarry_workload_options", quarry_workload_options);
+    quarry_workload_benchmark.root_module.linkLibrary(voxel_engine_lib);
+    quarry_workload_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    quarry_workload_benchmark.root_module.addImport("zmath", zmath.module("root"));
+    b.step("bench-quarry-workload", "Measure actual automatic quarry-to-stock work at shipping limits (ReleaseFast; see docs/validation/quarry-workload.md)").dependOn(&b.addRunArtifact(quarry_workload_benchmark).step);
+
     const generated_support_benchmark = b.addTest(.{
         .name = "generated-support-benchmark",
         .root_module = b.createModule(.{
