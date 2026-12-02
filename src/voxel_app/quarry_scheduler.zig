@@ -785,6 +785,7 @@ const TestWorld = struct {
         };
         const value = self.zones_state.cellAt(start.cell).?;
         const extraction = jobs.extractionMilliseconds(value.material).?;
+        if (self.warehouse_state.delivery_state.records.count() >= self.warehouse_state.delivery_state.record_limit) return .capacity;
         const delivery = self.warehouse_state.prepareQuarryDelivery(a, start.id, .{ .world_session = 1, .kind = .quarry, .id = start.quarry, .lifetime = start.quarry }, selected.destination, selected.material, .{
             .source_cell = start.cell,
             .source_material = value.material,
@@ -795,7 +796,7 @@ const TestWorld = struct {
             .arrival_due_ms = extraction + selected.haul.milliseconds,
             .haul_ms = selected.haul.milliseconds,
             .food_cost = selected.haul.food,
-        }) catch |err| return if (err == error.Busy) .capacity else .{ .retry = err };
+        }) catch |err| return if (err == error.OutOfMemory) .{ .retry = err } else .{ .failed = err };
         std.debug.assert(self.zones_state.removeCell(start.cell));
         self.warehouse_state.commitQuarryDelivery(delivery);
         self.scheduler.warehouseChanged(self.warehouse_state.get(selected.destination).?);

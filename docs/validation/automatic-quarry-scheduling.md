@@ -46,7 +46,10 @@ for relevant changes or reopening. Each unresolved source owns its diagnostic; s
 retry or source removal clears that failure while preserving other source failures and
 unrelated background-work diagnostics. Unfinished accepted jobs keep priority and their fixed
 common-clock deadlines, including after quarry/destination Stop or active capacity reduction.
-The existing 4,096 retained-delivery cap remains in force.
+Only retained-delivery and encoded warehouse-image headroom park a whole quarry;
+source-local road/manifest `Capacity`, or other source-preparation errors, retain that
+cell separately so healthy peers continue. The existing 4,096 retained-delivery cap
+remains in force.
 
 Pause, startup, exit and teardown fence new starts with the same synchronized gate used by
 the world clock. A start preempted before that gate must recheck it. Already committed jobs
@@ -71,12 +74,14 @@ constructors, registration and demand, covering:
 - New warehouses, material changes, Stop/Enable and reopening active capacity.
 - Sixty-five registered sites including a quiet region, bounded turns, and unchanged idle
   examination/attempt counters across common-clock ticks.
-- Retention refusal and wake at handover; allocator failures without lost sources or busy
+- Ledger and encoded-image retention refusal and wake at handover; allocator failures without lost sources or busy
   retry, including admitting retained cells while source-index growth waits; changes during incremental linking and continuously coalesced fanout.
 - A paused start preempted before admission, final save, and successful resume.
 - A stalled persisted read alongside resident ready cells in the same quarry and in a
   separate quarry, plus a player command; final
   draining with that unaccepted read outstanding, and joined teardown.
+- A formed cross-chunk road exceeding a tiny manifest limit, with an adjacent healthy
+  same-yield source starting, no hot loop, and an Enable wake after budget repair.
 - Permanent and repeatedly failing sources alongside healthy peers of the same/different
   material, explicit repair wakes, diagnostic ownership and released exhausted storage.
 - Transient disk failure followed by bounded retry, exactly one real acceptance and a
@@ -86,7 +91,7 @@ constructors, registration and demand, covering:
 
 Validation on 2026-12-02 uses the warm Zig cache. The normal game build passed. The
 automatic-only Debug run passed 24/24 tests; the broader ReleaseSafe quarry run
-passed 159/159 after review follow-ups, including the realtime game constructor, source-level
+passed 160/160 after review follow-ups, including the realtime game constructor, source-level
 failure isolation, player cargo conservation and diagnostic recovery. The repaired manual
 raw-resource mining fixture passed 9/9 filtered tests. The full build/test
 command below is the final regression check:
