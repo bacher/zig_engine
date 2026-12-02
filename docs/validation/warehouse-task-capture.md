@@ -214,13 +214,15 @@ capture takes 70.885 ms executor CPU / 158.999 ms to durability; store open take
 2,747.290 ms and full service restore 397.584 ms wall time. There is no lost cargo,
 offline progress or stock credited before handover.
 
-Regional baselines still copy every active row in a subscribed region. The
-shipping 4,096-task bound therefore still applies to the prior approximately
-1.6-MiB maximum client task package. A local observer at 100,000 global tasks
-does not test the worst dense publication or authorize raising that production
-cap. Bounded dense publication and its worker/aggregate observer costs remain
-separate prerequisites. This change adds no overload controller or HUD and makes
-no mixed-economy or reference-PC capacity claim.
+At the time of these historical capture probes, regional baselines still copied
+every active row in a subscribed region, retaining the shipping cap's roughly
+1.6-MiB maximum task package. The separate
+[bounded regional publication prerequisite](bounded-regional-publication.md)
+now replaces that path and measures both ordinary local interests and protocol
+stress. Neither change raises the production active-task cap. The design's 100,000
+simultaneous operations are collective activity across the entire world, with
+quarry work as this harness's proxy; no single-client receive/render minimum is
+implied. There is still no overload controller, HUD or reference-PC capacity claim.
 
 ## Reproduction
 

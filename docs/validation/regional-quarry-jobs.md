@@ -28,7 +28,7 @@ schedule. Future traversed chunks or scheduled movement can call that API withou
 changing saved tasks, the DTO, job lifetime, cargo custody, resource accounting or
 clock rules. This change does not choose an axis order or a graphical route.
 
-The disposable index maps job IDs to memberships and region keys to active jobs.
+The disposable index maps job IDs to memberships and region keys to stable pages of at most 64 actual jobs, allocated through a vacancy list without relying on job-ID distribution.
 Initial restore/recovery builds it once from accepted delivery records and current
 interests. Ordinary publication reads only an observed region's map/history; it
 never scans the world's jobs for each client. Starts and phase transitions update
@@ -51,99 +51,102 @@ superseded view immediately, rejects old-token payloads and deduplicates jobs sh
 by several subscribed regions. Leaving one region preserves other references;
 leaving the last removes the client replica without claiming completion.
 
-Each regional update has an index epoch, regional revision and monotonic observation
-cut sequence. The cut is independent of simulation time and survives index rebuilds
-within a world session. The client retains advertised epoch/revision/cut fences
-separately from installed rows, including after invalidation. A delayed baseline
-older than a mismatching check or missed delta cannot clear the resync request. The first publication or a
-history gap supplies a complete baseline. Otherwise it supplies accepted, phase,
-completed or leaving changes with an explicit base revision. Duplicate/stale
-revisions are ignored. Baselines identify ongoing work, while accepted changes
-identify newly accepted work; both retain the original schedule. The client records
-how a job was first seen and the observation time, so later visual policy can treat
-late baselines separately from a new compensated start.
+Each update has an index epoch, regional revision, independent page revision,
+subscription-local packet sequence and monotonic observation cut. The cut is
+independent of simulation time and survives index rebuilds within a world session.
+A 56-byte server cursor walks a region's shared page directory, remembering only
+its starting revision. It retains no observer-specific row snapshot. Pages install
+independently; a new or slow observer can see stable work while another page keeps
+changing. After the last page, bounded shared history replays changes since the
+starting revision. A history gap starts another sweep without clearing installed
+stable pages. A partially overlapping history skips the prefix already included
+in a page baseline. Each historical active identity is checked against the valid
+active index at envelope construction; retired payloads become no-op revision
+slots, never false membership departures or revived jobs. A proven-new page with
+base revision zero initializes empty only within a contiguous, established epoch
+stream, preserving accepted-change provenance. Once activity settles and packets are consumed, this converges
+to every current row and membership, including newly allocated and emptied pages.
 
-Each client owns at most one unconsumed task publication. It uses an independent
-lease, so a slow task consumer cannot exhaust the gameplay publication budget.
-The release wake is armed only after an owned packet is committed. Failed envelope
-or baseline allocation leaves no synchronous self-wake: a per-client 100 ms retry
-deadline overrides even an already-due heartbeat. Holding a packet or waiting for
-that retry returns before scanning subscriptions; `quarry_scan_passes` exposes those
-attempts for the regression.
+The shared directory reuses vacant slots and keeps versions for empty slots.
+There are at most as many slots as the region's peak simultaneous population
+requires, rounded to 64-job pages; lifetime job-ID growth does not allocate new
+slots while vacancies remain. Empty pages release their row allocations. The last
+unwatch releases history; a region with no jobs or observers is removed. A region
+that remains sparse after a dense burst retains its shared directory until that
+retirement. Every empty slot consumes a normal bounded publication slot, so a new
+watcher never scans all holes in one turn. See the measured memory and hole cost
+in [the bounded publication report](bounded-regional-publication.md).
 
-Further changes coalesce in the regional history, capped at 32 entries per observed
-region. Overflow falls back to a current baseline. A missing baseline row means
-forgotten state (`resync`), rather than successful completion. An explicit completion
-is the only completion claim; elapsed extraction/arrival deadlines never mutate
-client task status. Explicit completions also install terminal identity fences across regions. The
-client retains up to 128 tombstones plus the current bounded batch (at most 32
-changes). Before reclaiming them it advances a minimum observation cut and
-invalidates/fences lagging regional views. New subscriptions inherit that cut. No
-older active baseline or delta can revive a completed job after the last reference
-has gone, even after tombstone retirement; genuinely newer jobs continue to install.
-Retirement scans the subscribed region fences once per bounded tombstone batch;
-it does not scan authoritative world jobs. This needs no unbounded history or
-simulation-time assumption.
+A page baseline means already-running work; accepted and phase deltas retain
+first-seen provenance and original schedules. Absence means forgotten state
+(`resync`), never successful completion. Only an explicit terminal record claims
+completion. A missing sequence, page revision gap or quiet check mismatch requests
+a bounded sweep while retaining the other installed pages temporarily. Duplicate,
+stale-token, older-epoch, older-cut and older-sequence updates cannot clear that
+repair. An index epoch change replaces pages independently and retires at most
+one old page per envelope, including check envelopes, rather than clearing a dense
+replica in one update. Explicit interest replacement, leave and destruction still
+release that interest's complete visible set.
 
-Presentation departure notifications are capped at 64 with an
-explicit overflow flag; the current job set remains the reconstruction source.
+Completions fence identity across overlapping endpoints and pages. The client
+retains at most 128 tombstones plus one 32-change batch. Before retiring identities
+it raises a minimum accepted packet cut. Completions retain their original event
+cut, so a newly wrapped old terminal cannot regain a fresh deduplication lifetime.
+An already-visible active job still receives its first truthful completion even
+if an unrelated floor advanced first. Installed terminal identities keep their
+completed status; every older active packet is rejected, and freshly constructed
+history cannot reintroduce an identity absent from the active index. Raising this floor does
+not discard unrelated stable pages or restart a dense join. New interests inherit
+the floor. Neither deadlines nor a missing baseline row invent a completion.
+Presentation departure notifications remain capped at 64 with an overflow flag.
 
-Common time is refreshed separately from task rows, with a session-local serial
-that also rejects stale pause samples at the same simulation time. Revision checks
-rotate through quiet interests at a 250 ms cadence, triggered by simulation progress
-or a wall-time watchdog even when the world is paused. The watchdog never advances
-simulation time. A held task packet suppresses polling until consumption wakes the
-worker. Checks detect a dropped final completion even when that region never changes
-again; the client invalidates it and requests a current baseline. Checks have their
-own reserved envelope share, so hot regions cannot starve loss detection elsewhere.
-Changes also rotate: the 65-region regression keeps 32 regions continuously dirty
-while quiet baselines and renewed in-flight interests all converge.
+Each client owns at most one unconsumed task publication through an independent
+lease. Changes and checks rotate across interests. Up to eight slots remain
+available for due quiet checks before otherwise unused slots take more pages;
+successive pages of a single dense interest can fill the 16-envelope package.
+Checks run at a 250 ms simulation-time cadence or paused-world wall watchdog, and
+detect even a dropped final publication in a region that never changes again.
+Common time has a separate session-local serial and does not resend job rows.
+Holding a packet returns before scanning subscriptions. Failed envelope or page
+allocation uses the existing 100 ms retry deadline even with an overdue heartbeat;
+it cannot arm a synchronous release wake. Observation failures never hold cargo,
+extraction places or warehouse handovers.
 
-These are eventual convergence guarantees once packets are consumed and an
-interest remains stable. More subscribed regions require more batches; the check
-sweep is proportional to subscribed region count, not world job count. There is no
-claim of fixed join latency under continuous interest replacement or client stalls.
+## Independent publication bounds
 
-## Bounds and dense join measurement
+A baseline carries at most 64 records; a delta carries at most 32 changes from one
+page. A publication query examines one directory slot or at most 32 shared history
+entries plus 32 exact active-identity lookups. A task lease contains at most 16 envelopes, including empty page slots.
+On this native arm64 build, records are 184 bytes, changes 200 bytes and envelopes
+144 bytes. Including the 192-byte `ResponsePackage` header and all reserved
+envelope storage, the maximum task package is:
 
-The default active-delivery cap is 4,096; [completed records retire immediately](completed-delivery-retirement.md). At most 16 regional envelopes are
-prepared per client package, with eight change slots reserved when revision checks
-are due. A full dense baseline still copies all active rows in that region; its
-work and bytes scale with regional job count. Each update exposes `ownedBytes()`
-for payload accounting, and the targeted test prints native row sizes and timings.
-
-On this native build, a task record is 184 bytes, a change is 192 bytes and a regional
-envelope is 72 bytes. One dense 4,096-job baseline is 753,736 bytes including its
-envelope. A job can occur at both endpoints, so a fresh package can carry 8,192
-baseline rows: 1,508,480 bytes including all 16 reserved envelopes. The maximum
-mixed payload at this cap is 1,594,496 bytes: two full endpoint baselines, fourteen
-32-change histories and sixteen envelopes. The fixed `ResponsePackage` header is 192 bytes, making the maximum task package
-1,594,688 bytes; its 104-byte per-client gate is separate. These are native value
-and owned-array sizes; allocator headers, service indexes and
-client replica hash maps are not payload bytes. A raised delivery cap or a future
-mapper with more memberships increases these bounds and must be measured again.
-
-A single ReleaseFast sample on the development machine copied the 4,096-row baseline
-in 78 microseconds and installed it in the client cache in 389 microseconds. This is
-a synthetic maximum-size observation fixture, not 4,096 resource admissions into one
-warehouse, a full-economy throughput result or a target-PC budget. The test also
-proves history overflow convergence and no row resend for unchanged revision checks.
-
-Reproduce the sample and native size/bound output with:
-
-```sh
-zig build test-quarry-observation -Dtest-filter='regional quarry dense' -Doptimize=ReleaseFast
-zig build test-world-service -Dtest-filter='regional quarry rotating'
+```text
+192 + 16 * (144 + max(64 * 184, 32 * 200)) = 190,912 bytes
 ```
 
-Scaling follow-up under SIM-02/SIM-03: measure repeated dense joins and observer
-churn alongside actual starts, phase events, handovers, terrain publication and
-save capture. Record p50/p95/p99 copy/install time, duplicated endpoint rows, gate
-occupancy, resync/overflow frequency, index/cache memory and aggregate observer
-bytes. The 4,096-job cap and a per-client lease do not establish the 100,000-task
-workload target or an aggregate server-wide observer budget. A dense initial copy
-is finite but materially larger than a small incremental update; use those
-measurements before choosing pagination, a different transport or larger caps.
+The separate per-client gate is 104 bytes. These are native owned values/arrays,
+not an encoded network size or allocator/RSS accounting. `ownedBytes()` counts a
+used envelope and its rows; the benchmark separately counts reserved unused
+envelope capacity and the package header.
+
+The client clones and replaces at most one 64-row page, plus one old-epoch page
+cleanup, per envelope. Provenance, terminal retirement and the existing bounded
+notification queue also have explicit constant work limits. Ordinary hash-table
+and directory growth can still reallocate/rehash their existing containers;
+measured join tails include this amortized growth. The bound is on payload and
+intentional publication work, not a hard CPU-time deadline. Service scheduling
+also traverses subscribed interests, independently of authoritative world-job
+count. No ordinary publication scans world jobs or copies an entire regional
+replica. Initial restore/rebuild still constructs the shared derived index once.
+
+The shipping 4,096 active-delivery cap and save format 15 remain unchanged. The
+100,000-operation target describes all kinds of simultaneous work across the
+entire world. It establishes no per-client receive/render minimum. The synthetic
+100,000-job/two-membership probe is protocol stress; four observers watching every
+site are fan-out stress. Matched ordinary one-client/four-site measurements,
+exact convergence, memory, timing tails and reproduction commands are in
+[the bounded publication report](bounded-regional-publication.md).
 
 ## Automated evidence
 
@@ -174,11 +177,18 @@ The regional cases exercise:
   advances; an unrelated distant subscription receiving no task rows.
 - A failure in the exact post-acceptance observation path, successful authoritative
   handover while that projection is invalid, and a complete index rebuild.
-- Five-region membership extension, dense baseline/history overflow, 65-region
+- Five-region membership extension, bounded dense pages/history overflow, 65-region
   fairness under hot updates and interest renewal, and allocation failure sweeps.
 - Both endpoint completion/baseline arrival orders, more than 128 competing
   completions with bounded terminal retirement, old data after rejoin, and continued
   progress for fresh work in the lagging region.
+- Dense single-interest lease filling, bounded empty slots after a 4,096-job
+  burst, new pages and missing middle/final packets, shorter index epochs, stable
+  page progress through hot overflow and terminal-floor advancement, overlapping
+  history replay, separate-page terminal fencing and client page-allocation retries.
+  Review regressions cover freshly constructed historical active rows after terminal
+  retirement, split/dropped follow-ups, late first versus duplicate completions,
+  valid old running jobs, and accepted provenance on new and reused pages.
 - Envelope and baseline OOM while the heartbeat is already due, repeated retry
   attempts under the failing allocator, no self-wake or subscription scan during
   backoff, and authoritative handover while observation cannot allocate.

@@ -9,7 +9,13 @@ now remove completed records independently of ID order, while preserving the lim
 of **4,096 simultaneously active deliveries** and the same admission budgets.
 Offering more than 100,000 source blocks still does not establish 100,000 concurrent tasks.
 The next [capture-headroom experiment](warehouse-task-capture.md) uses explicit
-benchmark-only larger caps; shipping admission and regional bounds remain unchanged.
+benchmark-only larger caps. [Bounded regional publication](bounded-regional-publication.md) is a separate prerequisite; shipping admission remains unchanged.
+
+The 100,000-operation design target is collective world activity across extraction,
+hauling, production and building. This quarry-only harness is a proxy. It sets no
+minimum receive/render count for a client. Four all-site observers in the
+historical matrix are fan-out stress; the bounded publication report measures a
+normal single observer of the nearest four sites at the same global coverage.
 
 This is the first workload/baseline part of milestone 6. It measures the automatic
 quarry prototype and identifies the next experiments. Clock slowdown, overload UI

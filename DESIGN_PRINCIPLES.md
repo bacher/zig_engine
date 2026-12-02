@@ -131,7 +131,7 @@ Simulation must support activity throughout the world, including areas far from 
 
 ## Make scale measurable from the first simulation prototype
 
-The initial scale target is **100,000 simultaneously active work and delivery tasks**, expressed in gameplay as 100,000 active NPC workers, builders, and couriers. Under the local workforce model this measures simulated activity in production, extraction, construction, and logistics, not a persistent population, idle NPCs, or 100,000 models rendered simultaneously. It is a design and benchmarking target for the upcoming simulation, not a measured capability of the current game, and may be revised using prototype results.
+The initial scale target is **100,000 simultaneously active work and delivery tasks across the entire world**, counting extraction, hauling, production and building together. Under the local workforce model, each observed active job can have one visual worker, builder or courier; persistent population and idle NPCs do not contribute to this count, and no client must receive or draw a fixed share of the world's jobs. Quarry-to-warehouse work is today's workload proxy. This remains a design and benchmarking target for the reference hardware below, not a measured capability of the current game, and may be revised using prototype results.
 
 Target a mid-range gaming PC with **4–8 CPU cores and 32 GB of system RAM**, with operation on **16 GB of system RAM** as a desirable goal. These are whole-machine resources, not a budget reserved for simulation. Leave CPU time and memory for rendering, world data, streaming, persistence, and the operating system. Measure against the lower CPU end as well as the upper end; exact reference CPU models and subsystem budgets remain to be selected.
 

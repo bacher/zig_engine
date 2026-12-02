@@ -13,16 +13,29 @@ pub const Departure = struct {
     reason: enum { completed, left_interest, resync },
     record: stream.Record,
 };
+pub const Page = struct {
+    epoch: u64 = 0,
+    revision: ?u64 = null,
+    fence_revision: u64 = 0,
+    records: std.AutoHashMapUnmanaged(u64, stream.Record) = .empty,
+};
 pub const Region = struct {
     token: u64,
     epoch: u64 = 0,
     revision: ?u64 = null,
-    /// Greatest advertised revision survives invalidation separately from the
-    /// contiguous installed revision. Cut also fences other regions' terminals.
     fence_revision: u64 = 0,
     cut: u64 = 0,
+    sequence: u64 = 0,
+    pending_revision: ?u64 = null,
+    sweep_id: u64 = 0,
+    sweep_revision: u64 = 0,
+    sweep_next: u32 = 0,
+    sweep_end: u32 = 0,
+    high_water: u32 = 0,
+    cleanup_next: u32 = 0,
+    cleanup_end: u32 = 0,
     resync: bool = false,
-    records: std.AutoHashMapUnmanaged(u64, stream.Record) = .empty,
+    pages: std.AutoHashMapUnmanaged(u32, Page) = .empty,
 };
 
 pub const Cache = struct {
@@ -30,20 +43,27 @@ pub const Cache = struct {
     time_reference: ?stream.TimeReference = null,
     regions: std.AutoHashMapUnmanaged(stream.RegionId, Region) = .empty,
     jobs: std.AutoHashMapUnmanaged(stream.Identity, Entry) = .empty,
-    /// Tombstones are retired only after all older regional cuts are fenced.
     terminals: std.AutoHashMapUnmanaged(stream.Identity, u64) = .empty,
     minimum_cut: u64 = 0,
-    /// A bounded presentation notification queue; losing notifications never
-    /// changes the authoritative current set. Consumers may rebuild from jobs.
     departures: [64]Departure = undefined,
     departure_count: usize = 0,
     departures_overflowed: bool = false,
+    /// Intentional row work, including clone, provenance and notification copies.
+    /// Container probes and occasional aggregate-map growth are separate.
+    last_work: struct { pages: usize = 0, records: usize = 0, provenance: usize = 0, notification_copies: usize = 0, terminal_cuts: usize = 0 } = .{},
 
     pub const terminal_limit = 128;
+    pub const maximum_record_work = 5 * stream.page_size + stream.history_limit;
+    pub const maximum_provenance_work = stream.page_size * stream.history_limit;
+    pub const maximum_notification_work = (2 * stream.page_size + stream.history_limit) * 64;
 
     pub fn deinit(self: *Cache, a: std.mem.Allocator) void {
         var regions = self.regions.valueIterator();
-        while (regions.next()) |region| region.records.deinit(a);
+        while (regions.next()) |region| {
+            var pages = region.pages.valueIterator();
+            while (pages.next()) |page| page.records.deinit(a);
+            region.pages.deinit(a);
+        }
         self.regions.deinit(a);
         self.jobs.deinit(a);
         self.terminals.deinit(a);
@@ -62,15 +82,16 @@ pub const Cache = struct {
             if (@import("world_clock.zig").Time.order(value.time, previous.time) == .lt) return;
         }
         self.time_reference = value;
-        // Passing a deadline never completes or removes a task.
     }
 
     fn notify(self: *Cache, value: Departure) void {
         if (self.departure_count == self.departures.len) {
             self.departures_overflowed = true;
+            self.last_work.notification_copies += self.departures.len - 1;
             std.mem.copyForwards(Departure, self.departures[0 .. self.departures.len - 1], self.departures[1..]);
             self.departure_count -= 1;
         }
+        self.last_work.notification_copies += 1;
         self.departures[self.departure_count] = value;
         self.departure_count += 1;
     }
@@ -89,25 +110,26 @@ pub const Cache = struct {
         _ = self.jobs.remove(record.identity);
     }
 
+    /// Explicit interest replacement/leave and destruction release that entire
+    /// visible set. Ordinary publication and epoch cleanup are page bounded.
     pub fn leave(self: *Cache, a: std.mem.Allocator, key: stream.RegionId, token: u64) void {
         const region = self.regions.get(key) orelse return;
         if (region.token != token) return;
         var removed = self.regions.fetchRemove(key).?.value;
-        var records = removed.records.valueIterator();
-        while (records.next()) |record| self.release(record.*, .left_interest);
-        removed.records.deinit(a);
+        var pages = removed.pages.valueIterator();
+        while (pages.next()) |page| {
+            var records = page.records.valueIterator();
+            while (records.next()) |record| self.release(record.*, .left_interest);
+            page.records.deinit(a);
+        }
+        removed.pages.deinit(a);
     }
 
     pub fn subscribe(self: *Cache, a: std.mem.Allocator, key: stream.RegionId, token: u64) !void {
         if (self.regions.getPtr(key)) |region| {
             if (token <= region.token) return;
             self.invalidate(key);
-            region.token = token;
-            region.epoch = 0;
-            region.revision = null;
-            region.fence_revision = 0;
-            region.cut = @max(region.cut, self.minimum_cut);
-            region.resync = false;
+            region.* = .{ .token = token, .cut = @max(region.cut, self.minimum_cut), .pages = region.pages };
             return;
         }
         try self.regions.put(a, key, .{ .token = token, .cut = self.minimum_cut });
@@ -115,40 +137,59 @@ pub const Cache = struct {
 
     pub fn invalidate(self: *Cache, key: stream.RegionId) void {
         const region = self.regions.getPtr(key) orelse return;
-        var records = region.records.valueIterator();
-        while (records.next()) |record| self.release(record.*, .resync);
-        region.records.clearRetainingCapacity();
+        var pages = region.pages.valueIterator();
+        while (pages.next()) |page| {
+            var records = page.records.valueIterator();
+            while (records.next()) |record| self.release(record.*, .resync);
+            page.records.clearRetainingCapacity();
+            page.revision = null;
+        }
+        requestResync(region);
+    }
+
+    fn requestResync(region: *Region) void {
         region.revision = null;
+        region.pending_revision = null;
+        region.sweep_id = 0;
         region.resync = true;
     }
 
     fn completion(self: *Cache, record: stream.Record, cut: u64) void {
-        if (self.jobs.getPtr(record.identity)) |entry| entry.record = record;
-        if (self.terminals.contains(record.identity) or cut <= self.minimum_cut) return;
+        var already_completed = false;
+        var first_visible_completion = false;
+        if (self.jobs.getPtr(record.identity)) |entry| {
+            already_completed = entry.record.status == .completed;
+            first_visible_completion = !already_completed;
+            entry.record = record;
+        }
+        if (self.terminals.contains(record.identity)) return;
+        if (cut <= self.minimum_cut) {
+            // An unseen old terminal may be forgotten, but a currently visible
+            // active job still deserves its first truthful completion. Marking
+            // that entry above prevents a second notification while referenced;
+            // after release its original cut remains behind the packet floor.
+            if (first_visible_completion) self.notify(.{ .identity = record.identity, .reason = .completed, .record = record });
+            return;
+        }
         self.terminals.putAssumeCapacity(record.identity, cut);
-        self.notify(.{ .identity = record.identity, .reason = .completed, .record = record });
+        if (!already_completed) self.notify(.{ .identity = record.identity, .reason = .completed, .record = record });
     }
 
-    fn fence(self: *Cache, region: *Region, update: stream.Update) void {
-        _ = self;
-        if (update.epoch > region.epoch) region.fence_revision = 0;
-        region.epoch = update.epoch;
+    fn fence(region: *Region, update: stream.Update) void {
         region.fence_revision = @max(region.fence_revision, update.revision);
         region.cut = @max(region.cut, update.cut);
+        region.sequence = @max(region.sequence, update.cursor.sequence);
     }
 
-    /// Bound terminal memory even if a quiet region never supplies another
-    /// packet. Raise a cut fence before forgetting identities, then resync only
-    /// lagging views. New work at/after the fence continues to install normally.
+    /// Installed views already have their terminal identity marked. Raising the
+    /// packet floor blocks every older active row without discarding unrelated
+    /// stable pages or aborting an in-progress dense sweep.
     fn retireTerminals(self: *Cache) void {
         if (self.terminals.count() <= terminal_limit) return;
         var values = self.terminals.valueIterator();
-        while (values.next()) |cut| self.minimum_cut = @max(self.minimum_cut, cut.*);
-        var regions = self.regions.iterator();
-        while (regions.next()) |entry| {
-            if (entry.value_ptr.cut >= self.minimum_cut) continue;
-            entry.value_ptr.cut = self.minimum_cut;
-            self.invalidate(entry.key_ptr.*);
+        while (values.next()) |cut| {
+            self.last_work.terminal_cuts += 1;
+            self.minimum_cut = @max(self.minimum_cut, cut.*);
         }
         self.terminals.clearRetainingCapacity();
     }
@@ -158,92 +199,191 @@ pub const Cache = struct {
             record.quarry.world_session == self.world_session and record.destination.world_session == self.world_session;
     }
 
-    /// Apply a whole regional cut. Preallocate its replacement before touching
-    /// shared references, so retries cannot leave a partially installed view.
+    fn firstSeen(self: *Cache, update: stream.Update, identity: stream.Identity) FirstSeen {
+        if (update.data == .baseline) return .baseline;
+        for (update.data.changes.values) |change| {
+            self.last_work.provenance += 1;
+            if (change == .accepted and std.meta.eql(change.accepted.identity, identity)) return .accepted_change;
+        }
+        return .phase_change;
+    }
+
+    fn cleanup(self: *Cache, a: std.mem.Allocator, region: *Region) void {
+        if (region.cleanup_next < region.cleanup_end) {
+            self.last_work.pages += 1;
+            const slot = region.cleanup_next;
+            region.cleanup_next += 1;
+            if (region.pages.getPtr(slot)) |page| if (page.epoch != region.epoch) {
+                var removed = region.pages.fetchRemove(slot).?.value;
+                self.last_work.records += removed.records.count();
+                var records = removed.records.valueIterator();
+                while (records.next()) |record| self.release(record.*, .resync);
+                removed.records.deinit(a);
+            };
+        }
+        region.revision = if (region.cleanup_next == region.cleanup_end) region.pending_revision else null;
+    }
+
+    fn beginEpoch(region: *Region, epoch: u64) void {
+        region.epoch = epoch;
+        region.fence_revision = 0;
+        region.sequence = 0;
+        region.revision = null;
+        region.pending_revision = null;
+        region.sweep_id = 0;
+        region.cleanup_next = 0;
+        region.cleanup_end = @max(region.cleanup_end, region.high_water);
+        region.high_water = 0;
+    }
+
+    /// Preallocate one replacement page before changing shared references. No
+    /// delta clones a region; sweeps install independently even under overflow.
     pub fn apply(self: *Cache, a: std.mem.Allocator, update: stream.Update) !bool {
+        self.last_work = .{};
         const region = self.regions.getPtr(update.region) orelse return false;
-        if (region.token != update.subscription_id) return false;
-        if (update.epoch < region.epoch) return false;
-        if (update.cut < region.cut or (update.epoch == region.epoch and update.revision < region.fence_revision)) {
-            if (region.revision == null) region.resync = true;
+        if (region.token != update.subscription_id or update.epoch < region.epoch) return false;
+        const new_epoch = update.epoch > region.epoch;
+        if (new_epoch) beginEpoch(region, update.epoch);
+        if (!new_epoch and update.cursor.sequence < region.sequence) return false;
+        if (update.cut < @max(region.cut, self.minimum_cut)) {
+            if (update.cursor.sequence > region.sequence or region.revision == null) requestResync(region);
             return false;
         }
         if (update.data == .unavailable) {
-            self.fence(region, update);
-            self.invalidate(update.region);
+            fence(region, update);
+            requestResync(region);
+            self.cleanup(a, region);
             return true;
         }
         if (update.data == .check) {
-            const matches_cut = region.epoch == update.epoch and region.revision == update.revision;
-            self.fence(region, update);
-            if (!matches_cut) self.invalidate(update.region);
+            if (region.sequence != update.cursor.sequence or region.pending_revision != update.revision) requestResync(region);
+            fence(region, update);
+            self.cleanup(a, region);
             return true;
         }
-        if (region.epoch == update.epoch and region.revision != null and update.revision <= region.revision.?) {
-            self.fence(region, update);
-            return false;
+        if (!new_epoch and update.cursor.sequence <= region.sequence) return false;
+        const contiguous = update.cursor.sequence == region.sequence + 1;
+        const starts_sweep = update.data == .baseline and update.page == 0 and update.cursor.sweep_id == update.cursor.sequence;
+        const in_sweep = update.data == .baseline and (starts_sweep or
+            (contiguous and region.sweep_id == update.cursor.sweep_id and region.sweep_next == update.page and region.sweep_end == update.cursor.end_page));
+        const old_page = region.pages.getPtr(update.page);
+        const same_epoch = old_page != null and old_page.?.epoch == update.epoch;
+        const duplicate_page = same_epoch and old_page.?.revision != null and update.page_revision <= old_page.?.revision.?;
+        // A contiguous, established epoch stream proves this next directory
+        // slot has never contained an installed membership. Existing slots,
+        // gaps and a new epoch must retain the normal baseline repair path.
+        const new_page = update.data == .changes and old_page == null and !new_epoch and contiguous and
+            !region.resync and region.revision != null and update.page == region.high_water and update.data.changes.base_revision == 0;
+        var replayed: usize = 0;
+        if (update.data == .changes) {
+            const changes = update.data.changes;
+            if (changes.values.len > stream.history_limit or
+                (std.math.add(u64, changes.base_revision, changes.values.len) catch return error.InvalidJobRecord) != update.page_revision) return error.InvalidJobRecord;
+            // A sweep reads current pages, then replays from its starting cut.
+            // The prefix may already be present in a later page baseline.
+            if (same_epoch and old_page.?.revision != null and old_page.?.revision.? >= changes.base_revision) {
+                replayed = @intCast(@min(changes.values.len, old_page.?.revision.? - changes.base_revision));
+            }
         }
-        if (update.data == .changes and (region.epoch != update.epoch or region.revision != update.data.changes.base_revision)) {
-            self.fence(region, update);
-            self.invalidate(update.region);
+        if (!duplicate_page and ((same_epoch and update.page_revision < old_page.?.fence_revision) or
+            (update.data == .changes and !new_page and (!same_epoch or old_page.?.revision != update.data.changes.base_revision + replayed))))
+        {
+            if (same_epoch) {
+                old_page.?.fence_revision = @max(old_page.?.fence_revision, update.page_revision);
+                old_page.?.revision = null;
+            }
+            fence(region, update);
+            requestResync(region);
+            self.cleanup(a, region);
             return false;
         }
         var replacement: std.AutoHashMapUnmanaged(u64, stream.Record) = .empty;
         errdefer replacement.deinit(a);
         var completions: u32 = 0;
-        if (update.data == .baseline) {
-            try replacement.ensureTotalCapacity(a, @intCast(update.data.baseline.len));
-            for (update.data.baseline) |record| {
-                if (!self.matches(record) or record.status == .completed) return error.InvalidJobRecord;
-                if (self.terminals.contains(record.identity)) continue;
-                replacement.putAssumeCapacity(record.identity.id, record);
-            }
-        } else {
-            if (update.data.changes.values.len > stream.history_limit) return error.InvalidJobRecord;
-            replacement = try region.records.clone(a);
-            for (update.data.changes.values) |change| switch (change) {
-                .accepted, .phase => |record| {
-                    if (!self.matches(record) or record.status == .completed) return error.InvalidJobRecord;
+        if (!duplicate_page) {
+            self.last_work.pages += 1;
+            if (update.data == .baseline) {
+                if (update.data.baseline.len > stream.page_size) return error.InvalidJobRecord;
+                self.last_work.records += update.data.baseline.len;
+                try replacement.ensureTotalCapacity(a, @intCast(update.data.baseline.len));
+                for (update.data.baseline) |record| {
+                    if (!self.matches(record) or record.status == .completed or replacement.contains(record.identity.id)) return error.InvalidJobRecord;
                     if (self.terminals.contains(record.identity)) continue;
-                    try replacement.put(a, record.identity.id, record);
-                },
-                .completed => |record| {
-                    if (!self.matches(record) or record.status != .completed) return error.InvalidJobRecord;
-                    completions += 1;
-                    _ = replacement.remove(record.identity.id);
-                },
-                .left => |identity| {
-                    if (identity.world_session != self.world_session) return error.InvalidJobRecord;
-                    _ = replacement.remove(identity.id);
-                },
-            };
+                    replacement.putAssumeCapacity(record.identity.id, record);
+                }
+            } else {
+                if (update.data.changes.values.len > stream.history_limit) return error.InvalidJobRecord;
+                self.last_work.records += (if (new_page) @as(usize, 0) else old_page.?.records.count()) + update.data.changes.values.len;
+                if (!new_page) replacement = try old_page.?.records.clone(a);
+                for (update.data.changes.values[replayed..]) |change| switch (change) {
+                    .accepted, .phase => |record| {
+                        if (!self.matches(record) or record.status == .completed) return error.InvalidJobRecord;
+                        if (self.terminals.contains(record.identity)) {
+                            _ = replacement.remove(record.identity.id);
+                            continue;
+                        }
+                        try replacement.put(a, record.identity.id, record);
+                    },
+                    .completed => |event| {
+                        const record = event.record;
+                        if (!self.matches(record) or record.status != .completed or record.cargo != 0 or event.cut == 0 or event.cut > update.cut) return error.InvalidJobRecord;
+                        completions += 1;
+                        _ = replacement.remove(record.identity.id);
+                    },
+                    .left => |identity| {
+                        if (identity.world_session != self.world_session) return error.InvalidJobRecord;
+                        _ = replacement.remove(identity.id);
+                    },
+                    .superseded => {},
+                };
+                if (replacement.count() > stream.page_size) return error.InvalidJobRecord;
+            }
+            try region.pages.ensureUnusedCapacity(a, 1);
+            try self.jobs.ensureUnusedCapacity(a, replacement.count());
+            try self.terminals.ensureUnusedCapacity(a, completions);
+            // All fallible work is complete. Only this page changes references.
+            const result = region.pages.getOrPutAssumeCapacity(update.page);
+            if (!result.found_existing) result.value_ptr.* = .{};
+            const page = result.value_ptr;
+            if (update.data == .changes) for (update.data.changes.values[replayed..]) |change| if (change == .completed) self.completion(change.completed.record, change.completed.cut);
+            self.last_work.records += page.records.count() + replacement.count();
+            var old_records = page.records.valueIterator();
+            while (old_records.next()) |record| if (!replacement.contains(record.identity.id)) self.release(record.*, if (update.data == .baseline) .resync else .left_interest);
+            var new_records = replacement.valueIterator();
+            while (new_records.next()) |record| {
+                const found = self.jobs.getOrPutAssumeCapacity(record.identity);
+                if (!found.found_existing) found.value_ptr.* = .{
+                    .record = record.*,
+                    .first_seen = self.firstSeen(update, record.identity),
+                    .observed_at = self.time_reference,
+                };
+                if (!page.records.contains(record.identity.id)) found.value_ptr.references += 1;
+                if (@intFromEnum(record.status) >= @intFromEnum(found.value_ptr.record.status)) found.value_ptr.record = record.*;
+            }
+            page.records.deinit(a);
+            page.* = .{ .epoch = update.epoch, .revision = update.page_revision, .fence_revision = update.page_revision, .records = replacement };
         }
-        try self.jobs.ensureUnusedCapacity(a, replacement.count());
-        try self.terminals.ensureUnusedCapacity(a, completions);
-        // No fallible operation follows. Completion wins over a stale phase
-        // still referenced by another region until its own publication arrives.
-        if (update.data == .changes) for (update.data.changes.values) |change| if (change == .completed) self.completion(change.completed, update.cut);
-        var old_records = region.records.valueIterator();
-        while (old_records.next()) |record| if (!replacement.contains(record.identity.id)) self.release(record.*, if (update.data == .baseline) .resync else .left_interest);
-        var new_records = replacement.valueIterator();
-        while (new_records.next()) |record| {
-            const found = self.jobs.getOrPutAssumeCapacity(record.identity);
-            if (!found.found_existing) found.value_ptr.* = .{
-                .record = record.*,
-                .first_seen = if (update.data == .baseline) .baseline else for (update.data.changes.values) |change| {
-                    if (change == .accepted and std.meta.eql(change.accepted.identity, record.identity)) break .accepted_change;
-                } else .phase_change,
-                .observed_at = self.time_reference,
-            };
-            if (!region.records.contains(record.identity.id)) found.value_ptr.references += 1;
-            if (@intFromEnum(record.status) >= @intFromEnum(found.value_ptr.record.status)) found.value_ptr.record = record.*;
-        }
-        region.records.deinit(a);
-        region.records = replacement;
-        self.fence(region, update);
-        region.revision = update.revision;
-        region.resync = false;
+        if (starts_sweep) {
+            region.sweep_id = update.cursor.sweep_id;
+            region.sweep_revision = update.cursor.sweep_revision;
+            region.sweep_next = 0;
+            region.sweep_end = update.cursor.end_page;
+            region.pending_revision = null;
+            region.resync = false;
+        } else if (!contiguous) requestResync(region);
+        if (update.data == .baseline) {
+            if (in_sweep) {
+                region.sweep_next = update.page + 1;
+                if (region.sweep_next == region.sweep_end) region.pending_revision = update.cursor.revision;
+            } else requestResync(region);
+        } else if (!region.resync and region.pending_revision != null) region.pending_revision = update.cursor.revision;
+        region.high_water = @max(region.high_water, update.page + 1);
+        fence(region, update);
+        self.cleanup(a, region);
         self.retireTerminals();
+        std.debug.assert(self.last_work.pages <= 2 and self.last_work.records <= maximum_record_work);
+        std.debug.assert(self.last_work.provenance <= maximum_provenance_work and self.last_work.notification_copies <= maximum_notification_work);
+        std.debug.assert(self.last_work.terminal_cuts <= terminal_limit + stream.history_limit);
         return true;
     }
 };
@@ -269,11 +409,23 @@ fn testRecord(id: u64) stream.Record {
     };
 }
 
+fn testCursor(region: Region) stream.Cursor {
+    var cursor: stream.Cursor = .{ .epoch = region.epoch, .sequence = region.sequence, .revision = region.pending_revision, .sweep_id = region.sweep_id, .sweep_revision = region.sweep_revision, .next_page = region.sweep_next, .end_page = region.sweep_end };
+    if (region.resync) cursor.resync();
+    return cursor;
+}
+
 fn applyCurrent(cache: *Cache, index: *const stream.Index, key: stream.RegionId) !void {
-    const region = cache.regions.get(key).?;
-    const update = try index.publication(std.testing.allocator, key, region.token, region.epoch, region.revision);
-    defer update.deinit(std.testing.allocator);
-    _ = try cache.apply(std.testing.allocator, update);
+    var cursor = testCursor(cache.regions.get(key).?);
+    for (0..10000) |_| {
+        const region = cache.regions.get(key).?;
+        const update = try index.publication(std.testing.allocator, key, region.token, cursor);
+        defer update.deinit(std.testing.allocator);
+        _ = try cache.apply(std.testing.allocator, update);
+        cursor = update.cursor;
+        if (!index.dirty(key, cursor) and cache.regions.get(key).?.cleanup_next == cache.regions.get(key).?.cleanup_end) return;
+    }
+    return error.TestPublicationDidNotConverge;
 }
 
 test "regional quarry arbitrary memberships deduplicate, move locally and distinguish last interest from completion" {
@@ -345,15 +497,15 @@ test "regional quarry late observers, lost final packets, stale generations and 
     try applyCurrent(&cache, &index, 3);
     const before = cache.regions.get(3).?;
     try index.complete(a, 1);
-    const lost = try index.publication(a, 3, 4, before.epoch, before.revision);
+    const lost = try index.publication(a, 3, 4, testCursor(before));
     defer lost.deinit(a); // transport drops it; the server has already sent it.
     const revision = index.regions.get(3).?.revision;
-    const check: stream.Update = .{ .region = 3, .subscription_id = 4, .epoch = index.epoch, .revision = revision, .cut = index.cut, .data = .check };
+    const check: stream.Update = .{ .region = 3, .subscription_id = 4, .epoch = index.epoch, .revision = revision, .cut = index.cut, .cursor = lost.cursor, .data = .check };
     _ = try cache.apply(a, check);
     try std.testing.expect(cache.regions.get(3).?.resync);
-    try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
-    try std.testing.expectEqual(.resync, cache.departures[0].reason);
+    try std.testing.expectEqual(@as(u32, 1), cache.jobs.count());
     try applyCurrent(&cache, &index, 3);
+    try std.testing.expectEqual(.resync, cache.departures[0].reason);
     try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
     try std.testing.expect(!cache.regions.get(3).?.resync);
     // Renewing the same region rejects old-token packets and old unsubscriptions.
@@ -370,7 +522,7 @@ test "regional quarry late observers, lost final packets, stale generations and 
     try std.testing.expect(cache.time_reference.?.paused);
 }
 
-test "regional quarry dense baseline and bounded overflow recover without reemitting jobs on clock checks" {
+test "regional quarry dense pages and bounded overflow recover without reemitting jobs on clock checks" {
     const a = std.testing.allocator;
     var index: stream.Index = .{};
     defer index.deinit(a);
@@ -381,31 +533,27 @@ test "regional quarry dense baseline and bounded overflow recover without reemit
     defer cache.deinit(a);
     _ = cache.acceptSession(7);
     try cache.subscribe(a, 3, 1);
-    const started = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
-    const baseline = try index.publication(a, 3, 1, 0, null);
-    const copied = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
-    defer baseline.deinit(a);
-    try std.testing.expectEqual(@as(usize, 4096), baseline.data.baseline.len);
-    _ = try cache.apply(a, baseline);
-    const installed = std.Io.Clock.awake.now(std.testing.io).nanoseconds;
-    try std.testing.expect(!try cache.apply(a, baseline));
-    std.debug.print("regional-quarry dense_jobs=4096 record_bytes={d} change_bytes={d} envelope_bytes={d} baseline_bytes={d} initial_two_endpoint_bound={d} mixed_package_bound={d} copy_us={d} install_us={d}\n", .{
-        @sizeOf(stream.Record),                                                              @sizeOf(stream.Change),                                                                                                                   @sizeOf(stream.Update),            baseline.ownedBytes(),
-        8192 * @sizeOf(stream.Record) + stream.regions_per_package * @sizeOf(stream.Update), 8192 * @sizeOf(stream.Record) + 14 * stream.history_limit * @sizeOf(stream.Change) + stream.regions_per_package * @sizeOf(stream.Update), @divTrunc(copied - started, 1000), @divTrunc(installed - copied, 1000),
-    });
-    const before = cache.regions.get(3).?;
-    const check = try index.publication(a, 3, 1, before.epoch, before.revision);
+    var cursor: stream.Cursor = .{};
+    var pages: usize = 0;
+    while (index.dirty(3, cursor)) {
+        const update = try index.publication(a, 3, 1, cursor);
+        defer update.deinit(a);
+        try std.testing.expectEqual(@as(usize, stream.page_size), update.data.baseline.len);
+        try std.testing.expectEqual(@as(u16, 1), update.work.pages);
+        _ = try cache.apply(a, update);
+        try std.testing.expect(cache.last_work.records <= Cache.maximum_record_work);
+        cursor = update.cursor;
+        pages += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 64), pages);
+    try std.testing.expectEqual(@as(u32, 4096), cache.jobs.count());
+    const check = try index.publication(a, 3, 1, cursor);
     defer check.deinit(a);
     try std.testing.expect(check.data == .check);
     for (1..65) |id| try index.complete(a, @intCast(id));
     try std.testing.expectEqual(@as(usize, stream.history_limit), index.regions.get(3).?.history.items.len);
-    const recovered = try index.publication(a, 3, 1, before.epoch, before.revision);
-    defer recovered.deinit(a);
-    try std.testing.expect(recovered.data == .baseline);
-    _ = try cache.apply(a, recovered);
+    try applyCurrent(&cache, &index, 3);
     try std.testing.expectEqual(@as(u32, 4096 - 64), cache.jobs.count());
-    // A reset replaces the observed set; missing rows are forgotten, never
-    // reported as successful handovers without a completion event.
     for (cache.departures[0..cache.departure_count]) |departure| try std.testing.expect(departure.reason != .completed);
 }
 
@@ -441,15 +589,15 @@ test "regional quarry invalidation retains observed revision epoch and cut fence
     try cache.subscribe(a, 3, 1);
     var record = testRecord(1);
     try index.upsert(a, record, &.{3});
-    const old = try index.publication(a, 3, 1, 0, null);
+    const old = try index.publication(a, 3, 1, .{});
     defer old.deinit(a);
     _ = try cache.apply(a, old);
     record.status = .hauling;
     try index.upsert(a, record, &.{3});
-    const delayed = try index.publication(a, 3, 1, 0, null);
+    const delayed = try index.publication(a, 3, 1, .{});
     defer delayed.deinit(a);
     try index.complete(a, 1);
-    const check = try index.publication(a, 3, 1, index.epoch, index.regions.get(3).?.revision);
+    const check = index.check(3, 1, .{ .epoch = index.epoch, .sequence = delayed.cursor.sequence + 1, .revision = index.regions.get(3).?.revision });
     defer check.deinit(a);
     _ = try cache.apply(a, check);
     try std.testing.expectEqual(check.revision, cache.regions.get(3).?.fence_revision);
@@ -457,8 +605,9 @@ test "regional quarry invalidation retains observed revision epoch and cut fence
     try std.testing.expect(!try cache.apply(a, old));
     try std.testing.expect(!try cache.apply(a, delayed));
     try std.testing.expect(cache.regions.get(3).?.resync);
-    try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
+    try std.testing.expectEqual(@as(u32, 1), cache.jobs.count());
     try applyCurrent(&cache, &index, 3);
+    try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
     try std.testing.expect(!cache.regions.get(3).?.resync);
     index.invalidate(a);
     const newer: stream.Update = .{ .region = 3, .subscription_id = 1, .epoch = index.epoch, .revision = 0, .cut = index.cut, .data = .check };
@@ -467,7 +616,7 @@ test "regional quarry invalidation retains observed revision epoch and cut fence
     try std.testing.expect(!try cache.apply(a, delayed));
     try std.testing.expect(cache.regions.get(3).?.resync);
     // A missed delta also advances the baseline fence, without installing it.
-    const gap: stream.Update = .{ .region = 3, .subscription_id = 1, .epoch = newer.epoch, .revision = 8, .cut = newer.cut + 1, .data = .{ .changes = .{ .base_revision = 7, .values = &.{} } } };
+    const gap: stream.Update = .{ .region = 3, .subscription_id = 1, .epoch = newer.epoch, .revision = 8, .cut = newer.cut + 1, .cursor = .{ .epoch = newer.epoch, .sequence = 1, .revision = 8 }, .page_revision = 7, .data = .{ .changes = .{ .base_revision = 7, .values = &.{} } } };
     try std.testing.expect(!try cache.apply(a, gap));
     try std.testing.expectEqual(@as(u64, 8), cache.regions.get(3).?.fence_revision);
     try std.testing.expectEqual(gap.cut, cache.regions.get(3).?.cut);
@@ -491,7 +640,7 @@ test "regional quarry completion is terminal across endpoint reordering and boun
         const original = testRecord(1);
         try index.upsert(a, original, &.{ 3, 5 });
         try applyCurrent(&cache, &index, 3);
-        const delayed = try index.publication(a, 5, 1, 0, null);
+        const delayed = try index.publication(a, 5, 1, .{});
         defer delayed.deinit(a);
         if (!completion_first) _ = try cache.apply(a, delayed);
         try index.complete(a, 1);
@@ -524,5 +673,479 @@ test "regional quarry completion is terminal across endpoint reordering and boun
         try applyCurrent(&cache, &index, 5);
         try std.testing.expectEqual(.extracting, cache.jobs.get(fresh.identity).?.record.status);
         try std.testing.expectEqual(@as(u32, 1), cache.jobs.count());
+    }
+}
+
+test "regional quarry dense sweep keeps stable pages through hot overflow and terminal floor advancement" {
+    const a = std.testing.allocator;
+    var index: stream.Index = .{};
+    defer index.deinit(a);
+    try index.watch(a, 3);
+    try index.watch(a, 5);
+    for (1..1025) |id| try index.upsert(a, testRecord(@intCast(id)), &.{3});
+    var cache: Cache = .{};
+    defer cache.deinit(a);
+    _ = cache.acceptSession(7);
+    try cache.subscribe(a, 3, 1);
+    try cache.subscribe(a, 5, 1);
+    try applyCurrent(&cache, &index, 5);
+    var dense: stream.Cursor = .{};
+    var hot = testCursor(cache.regions.get(5).?);
+    for (0..16) |round| {
+        // Every hot batch produces 32 explicit transitions in a separate region.
+        // All envelopes of one publication share the executor's current cut.
+        for (0..16) |offset| {
+            const id: u64 = @intCast(10000 + round * 16 + offset);
+            try index.upsert(a, testRecord(id), &.{5});
+            try index.complete(a, id);
+        }
+        const page = try index.publication(a, 3, 1, dense);
+        defer page.deinit(a);
+        const changes = try index.publication(a, 5, 1, hot);
+        defer changes.deinit(a);
+        // Apply completions first to exercise a floor advance before another
+        // page of the same owned packet, as well as between successive packets.
+        _ = try cache.apply(a, changes);
+        hot = changes.cursor;
+        _ = try cache.apply(a, page);
+        dense = page.cursor;
+        try std.testing.expectEqual(@as(u32, @intCast((round + 1) * stream.page_size)), cache.jobs.count());
+        try std.testing.expect(!cache.regions.get(3).?.resync);
+        try std.testing.expect(cache.last_work.records <= Cache.maximum_record_work);
+        try std.testing.expect(page.work.pages == 1 and page.work.records <= stream.page_size);
+    }
+    try std.testing.expect(cache.minimum_cut > 0);
+    try std.testing.expect(!index.dirty(3, dense));
+    try std.testing.expectEqual(@as(u32, 1024), cache.jobs.count());
+    try std.testing.expectEqual(.baseline, cache.jobs.get(testRecord(1).identity).?.first_seen);
+    // A continuously overflowing hot page cannot restart the dense sweep.
+    var cursor = dense;
+    for (0..16) |round| {
+        for (0..stream.history_limit + 1) |_| {
+            var value = testRecord(1);
+            value.arrival_due_ms += round;
+            try index.upsert(a, value, &.{3});
+        }
+        const update = try index.publication(a, 3, 1, cursor);
+        defer update.deinit(a);
+        _ = try cache.apply(a, update);
+        cursor = update.cursor;
+        try std.testing.expectEqual(@as(u32, @intCast(round)), update.page);
+        try std.testing.expect(cache.jobs.contains(testRecord(1024).identity));
+    }
+    try applyCurrent(&cache, &index, 3);
+    try std.testing.expectEqual(index.regions.get(3).?.revision, cache.regions.get(3).?.revision.?);
+    try std.testing.expectEqual(@as(u32, 1024), cache.jobs.count());
+}
+
+test "regional quarry sparse high water directory holes and shorter epoch cleanup stay page bounded" {
+    const a = std.testing.allocator;
+    var index: stream.Index = .{};
+    defer index.deinit(a);
+    for (1..4097) |id| try index.upsert(a, testRecord(@intCast(id)), &.{3});
+    for (1..4096) |id| try index.complete(a, @intCast(id));
+    try std.testing.expectEqual(@as(usize, 64), index.regions.get(3).?.pages.items.len);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try index.watch(failing.allocator(), 3); // No world/page walk or allocation.
+    try std.testing.expect(!failing.has_induced_failure);
+    var cache: Cache = .{};
+    defer cache.deinit(a);
+    _ = cache.acceptSession(7);
+    try cache.subscribe(a, 3, 1);
+    var cursor: stream.Cursor = .{};
+    for (0..64) |slot| {
+        const update = try index.publication(a, 3, 1, cursor);
+        defer update.deinit(a);
+        try std.testing.expectEqual(@as(u32, @intCast(slot)), update.page);
+        try std.testing.expectEqual(@as(u16, 1), update.work.pages);
+        try std.testing.expectEqual(@as(usize, if (slot == 63) 1 else 0), update.data.baseline.len);
+        _ = try cache.apply(a, update);
+        try std.testing.expect(cache.last_work.pages <= 2 and cache.last_work.records <= Cache.maximum_record_work);
+        cursor = update.cursor;
+    }
+    try std.testing.expect(!index.dirty(3, cursor));
+    try std.testing.expectEqual(@as(u32, 1), cache.jobs.count());
+    try index.upsert(a, testRecord(5000), &.{3});
+    try std.testing.expectEqual(@as(usize, 64), index.regions.get(3).?.pages.items.len);
+    try applyCurrent(&cache, &index, 3);
+    try std.testing.expectEqual(@as(u32, 2), cache.jobs.count());
+    try index.complete(a, 5000);
+    try applyCurrent(&cache, &index, 3);
+    try std.testing.expectEqual(@as(u32, 1), cache.jobs.count());
+    const delayed = try index.publication(a, 3, 1, .{});
+    defer delayed.deinit(a);
+    const epoch = index.epoch + 1;
+    const cut = index.cut + 1;
+    index.deinit(a);
+    index = .{ .epoch = epoch, .cut = cut };
+    try index.watch(a, 3);
+    try index.upsert(a, testRecord(9000), &.{3});
+    const replacement = try index.publication(a, 3, 1, cursor);
+    defer replacement.deinit(a);
+    _ = try cache.apply(a, replacement);
+    try std.testing.expectEqual(null, cache.regions.get(3).?.revision);
+    try std.testing.expect(!try cache.apply(a, delayed));
+    for (1..64) |_| {
+        _ = try cache.apply(a, index.check(3, 1, replacement.cursor));
+        try std.testing.expect(cache.last_work.pages <= 2 and cache.last_work.records <= Cache.maximum_record_work);
+    }
+    try std.testing.expectEqual(index.regions.get(3).?.revision, cache.regions.get(3).?.revision.?);
+    try std.testing.expectEqual(@as(u32, 1), cache.jobs.count());
+    try std.testing.expect(cache.jobs.contains(testRecord(9000).identity));
+    try index.complete(a, 9000);
+    index.unwatch(a, 3);
+    try std.testing.expectEqual(@as(u32, 0), index.regions.count());
+}
+
+test "regional quarry page delta OOM retries preserve other pages and first seen provenance" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |new_page| {
+        var reached_success = false;
+        for (0..20) |fail_at| {
+            var index: stream.Index = .{};
+            defer index.deinit(a);
+            try index.watch(a, 3);
+            for (1..129) |id| try index.upsert(a, testRecord(@intCast(id)), &.{3});
+            var cache: Cache = .{};
+            defer cache.deinit(a);
+            _ = cache.acceptSession(7);
+            cache.acceptTime(.{ .time = .{ .milliseconds = 200 }, .paused = false });
+            try cache.subscribe(a, 3, 1);
+            try applyCurrent(&cache, &index, 3);
+            var value = testRecord(if (new_page) 129 else 1);
+            value.status = if (new_page) .extracting else .hauling;
+            try index.upsert(a, value, &.{3});
+            const update = try index.publication(a, 3, 1, testCursor(cache.regions.get(3).?));
+            defer update.deinit(a);
+            var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_at });
+            _ = cache.apply(failing.allocator(), update) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                if (new_page) try std.testing.expect(!cache.jobs.contains(value.identity)) else try std.testing.expectEqual(.extracting, cache.jobs.get(value.identity).?.record.status);
+                try std.testing.expectEqual(@as(u32, 128), cache.jobs.count());
+                _ = try cache.apply(a, update);
+                try std.testing.expectEqual(value.status, cache.jobs.get(value.identity).?.record.status);
+                continue;
+            };
+            reached_success = true;
+            try std.testing.expectEqual(if (new_page) FirstSeen.accepted_change else .baseline, cache.jobs.get(value.identity).?.first_seen);
+            try std.testing.expectEqual(@as(u64, 200), cache.jobs.get(value.identity).?.observed_at.?.time.milliseconds);
+            try std.testing.expectEqual(.extracting, cache.jobs.get(testRecord(128).identity).?.record.status);
+            break;
+        }
+        try std.testing.expect(reached_success);
+    }
+}
+
+test "regional quarry sweep replays a partially newer page without losing accepted or completion suffixes" {
+    const a = std.testing.allocator;
+    var index: stream.Index = .{};
+    defer index.deinit(a);
+    try index.watch(a, 3);
+    for (1..193) |id| try index.upsert(a, testRecord(@intCast(id)), &.{3});
+    var cache: Cache = .{};
+    defer cache.deinit(a);
+    _ = cache.acceptSession(7);
+    try cache.subscribe(a, 3, 1);
+    var cursor: stream.Cursor = .{};
+    const first = try index.publication(a, 3, 1, cursor);
+    defer first.deinit(a);
+    _ = try cache.apply(a, first);
+    cursor = first.cursor;
+    // This change is included in page 1's baseline as well as the later log.
+    var changed = testRecord(65);
+    changed.status = .hauling;
+    try index.upsert(a, changed, &.{3});
+    const second = try index.publication(a, 3, 1, cursor);
+    defer second.deinit(a);
+    _ = try cache.apply(a, second);
+    cursor = second.cursor;
+    try index.complete(a, 65);
+    try index.upsert(a, testRecord(193), &.{3}); // Reuses the newly vacant slot.
+    const third = try index.publication(a, 3, 1, cursor);
+    defer third.deinit(a);
+    _ = try cache.apply(a, third);
+    cursor = third.cursor;
+    try std.testing.expectEqual(@as(u32, 192), cache.jobs.count());
+    const replay = try index.publication(a, 3, 1, cursor);
+    defer replay.deinit(a);
+    try std.testing.expect(replay.data == .changes);
+    try std.testing.expectEqual(@as(usize, 3), replay.data.changes.values.len);
+    _ = try cache.apply(a, replay);
+    try std.testing.expect(!cache.regions.get(3).?.resync);
+    try std.testing.expect(!cache.jobs.contains(testRecord(65).identity));
+    try std.testing.expectEqual(.accepted_change, cache.jobs.get(testRecord(193).identity).?.first_seen);
+    try std.testing.expectEqual(.completed, cache.departures[0].reason);
+    try std.testing.expectEqual(@as(u32, 192), cache.jobs.count());
+    try std.testing.expect(!index.dirty(3, replay.cursor));
+}
+
+test "regional quarry terminal fences reject delayed baselines and phases on another page after retirement" {
+    const a = std.testing.allocator;
+    var index: stream.Index = .{};
+    defer index.deinit(a);
+    var cache: Cache = .{};
+    defer cache.deinit(a);
+    _ = cache.acceptSession(7);
+    for ([_]stream.RegionId{ 3, 5 }) |key| {
+        try index.watch(a, key);
+        try cache.subscribe(a, key, 1);
+    }
+    for (1000..1000 + 3 * stream.page_size) |id| try index.upsert(a, testRecord(@intCast(id)), &.{5});
+    try index.upsert(a, testRecord(1), &.{ 3, 5 });
+    try applyCurrent(&cache, &index, 3);
+    var cursor: stream.Cursor = .{};
+    for (0..3) |_| {
+        const update = try index.publication(a, 5, 1, cursor);
+        defer update.deinit(a);
+        cursor = update.cursor;
+    }
+    const baseline = try index.publication(a, 5, 1, cursor);
+    defer baseline.deinit(a);
+    try std.testing.expectEqual(@as(u32, 3), baseline.page);
+    var value = testRecord(1);
+    value.status = .hauling;
+    try index.upsert(a, value, &.{ 3, 5 });
+    const phase = try index.publication(a, 5, 1, baseline.cursor);
+    defer phase.deinit(a);
+    try index.complete(a, 1);
+    try applyCurrent(&cache, &index, 3);
+    _ = try cache.apply(a, baseline);
+    try std.testing.expect(!cache.jobs.contains(value.identity));
+    for (2..Cache.terminal_limit + 40) |id| {
+        try index.upsert(a, testRecord(@intCast(id)), &.{3});
+        try applyCurrent(&cache, &index, 3);
+        try index.complete(a, @intCast(id));
+        try applyCurrent(&cache, &index, 3);
+    }
+    try std.testing.expect(cache.minimum_cut > phase.cut);
+    try std.testing.expect(!try cache.apply(a, phase));
+    cache.leave(a, 5, 1);
+    try cache.subscribe(a, 5, 2);
+    var stale = baseline;
+    stale.subscription_id = 2;
+    try std.testing.expect(!try cache.apply(a, stale));
+    stale = phase;
+    stale.subscription_id = 2;
+    try std.testing.expect(!try cache.apply(a, stale));
+    try applyCurrent(&cache, &index, 5);
+    try std.testing.expectEqual(@as(u32, 3 * stream.page_size), cache.jobs.count());
+    try std.testing.expect(!cache.jobs.contains(value.identity));
+}
+
+test "regional quarry lost middle page and appended directory recover through overflow then quiet final loss" {
+    const a = std.testing.allocator;
+    var index: stream.Index = .{};
+    defer index.deinit(a);
+    try index.watch(a, 3);
+    for (1..131) |id| try index.upsert(a, testRecord(@intCast(id)), &.{3});
+    var cache: Cache = .{};
+    defer cache.deinit(a);
+    _ = cache.acceptSession(7);
+    try cache.subscribe(a, 3, 1);
+    const first = try index.publication(a, 3, 1, .{});
+    defer first.deinit(a);
+    _ = try cache.apply(a, first);
+    const dropped = try index.publication(a, 3, 1, first.cursor);
+    defer dropped.deinit(a);
+    var cursor = dropped.cursor;
+    for (131..261) |id| try index.upsert(a, testRecord(@intCast(id)), &.{3});
+    for (1..33) |id| try index.complete(a, @intCast(id));
+    var detected_gap = false;
+    var packets: usize = 0;
+    while (index.dirty(3, cursor)) {
+        const update = try index.publication(a, 3, 1, cursor);
+        defer update.deinit(a);
+        _ = try cache.apply(a, update);
+        detected_gap = detected_gap or cache.regions.get(3).?.resync;
+        cursor = update.cursor;
+        packets += 1;
+        try std.testing.expect(update.work.pages <= 1 and update.work.records <= stream.page_size);
+        try std.testing.expect(cache.last_work.records <= Cache.maximum_record_work);
+        try std.testing.expect(packets < 20);
+    }
+    try std.testing.expect(detected_gap);
+    try std.testing.expect(!cache.regions.get(3).?.resync);
+    try std.testing.expectEqual(@as(u32, 228), cache.jobs.count());
+    try std.testing.expect(!try cache.apply(a, dropped));
+    for (1..261) |id| try std.testing.expectEqual(id > 32, cache.jobs.contains(testRecord(@intCast(id)).identity));
+    for (cache.departures[0..cache.departure_count]) |departure| try std.testing.expect(departure.reason != .completed);
+    var changed = testRecord(260);
+    changed.status = .hauling;
+    try index.upsert(a, changed, &.{3});
+    const final_lost = try index.publication(a, 3, 1, cursor);
+    defer final_lost.deinit(a);
+    cursor = final_lost.cursor;
+    _ = try cache.apply(a, index.check(3, 1, cursor));
+    try std.testing.expect(cache.regions.get(3).?.resync);
+    // A check requests bounded repair and preserves stable installed pages.
+    try std.testing.expectEqual(@as(u32, 228), cache.jobs.count());
+    cursor.resync();
+    while (index.dirty(3, cursor)) {
+        const update = try index.publication(a, 3, 1, cursor);
+        defer update.deinit(a);
+        _ = try cache.apply(a, update);
+        cursor = update.cursor;
+    }
+    try std.testing.expectEqual(.hauling, cache.jobs.get(changed.identity).?.record.status);
+    try std.testing.expectEqual(@as(u32, 228), cache.jobs.count());
+    try std.testing.expect(!cache.regions.get(3).?.resync);
+}
+
+fn countTargetCompletion(cache: *Cache, identity: stream.Identity) !usize {
+    var count: usize = 0;
+    for (cache.departures[0..cache.departure_count]) |departure| if (std.meta.eql(departure.identity, identity)) {
+        try std.testing.expectEqual(.completed, departure.reason);
+        try std.testing.expectEqual(@as(u16, 0), departure.record.cargo);
+        count += 1;
+    };
+    cache.clearDepartures();
+    return count;
+}
+
+test "regional quarry fresh history envelopes never revive retired terminals or invent departures across split pages" {
+    const a = std.testing.allocator;
+    const Seen = enum { absent_slow, known_phase, first_late_completion };
+    for ([_]Seen{ .absent_slow, .known_phase, .first_late_completion }) |seen| for ([_]bool{ false, true }) |drop_middle| {
+        var index: stream.Index = .{};
+        defer index.deinit(a);
+        var cache: Cache = .{};
+        defer cache.deinit(a);
+        _ = cache.acceptSession(7);
+        for ([_]stream.RegionId{ 3, 5, 7 }) |key| {
+            try index.watch(a, key);
+            try cache.subscribe(a, key, 1);
+        }
+        // Two caught-up endpoints; the slow one already has two actual pages.
+        for (1000..1065) |id| try index.upsert(a, testRecord(@intCast(id)), &.{5});
+        for ([_]stream.RegionId{ 3, 5, 7 }) |key| try applyCurrent(&cache, &index, key);
+        var slow = testCursor(cache.regions.get(5).?);
+        const target = testRecord(1);
+        try index.upsert(a, target, &.{ 3, 5 });
+        try applyCurrent(&cache, &index, 3);
+        if (seen != .absent_slow) {
+            try applyCurrent(&cache, &index, 5);
+            slow = testCursor(cache.regions.get(5).?);
+            var phase = target;
+            phase.status = .hauling;
+            try index.upsert(a, phase, &.{ 3, 5 });
+            try applyCurrent(&cache, &index, 3);
+        }
+        // Keep a genuinely old active acceptance in the same history batch.
+        // A cut-floor-only rejection must not discard this valid long job.
+        const long_running = testRecord(2);
+        try index.upsert(a, long_running, &.{5});
+        var other = testRecord(1000);
+        other.status = .hauling;
+        try index.upsert(a, other, &.{5}); // Splits target history by another page.
+        try index.complete(a, 1);
+        const completion_cut = index.cut;
+        var notifications: usize = 0;
+        if (seen != .first_late_completion) {
+            try applyCurrent(&cache, &index, 3);
+            notifications += try countTargetCompletion(&cache, target.identity);
+        }
+        for (3000..3000 + Cache.terminal_limit + 10) |id| {
+            try index.upsert(a, testRecord(@intCast(id)), &.{7});
+            try applyCurrent(&cache, &index, 7);
+            try index.complete(a, @intCast(id));
+            try applyCurrent(&cache, &index, 7);
+            notifications += try countTargetCompletion(&cache, target.identity);
+        }
+        try std.testing.expect(cache.minimum_cut > completion_cut);
+        try std.testing.expect(!cache.terminals.contains(target.identity));
+        const first = try index.publication(a, 5, 1, slow);
+        defer first.deinit(a);
+        try std.testing.expect(first.cut >= cache.minimum_cut);
+        try std.testing.expect(first.data == .changes);
+        try std.testing.expect(first.data.changes.values[0] == .superseded);
+        try std.testing.expectEqual(@as(u16, 2), first.work.active_checks);
+        _ = try cache.apply(a, first);
+        if (seen == .absent_slow) try std.testing.expect(!cache.jobs.contains(target.identity));
+        if (seen == .known_phase) try std.testing.expectEqual(.completed, cache.jobs.get(target.identity).?.record.status);
+        if (seen == .first_late_completion) try std.testing.expectEqual(.hauling, cache.jobs.get(target.identity).?.record.status);
+        try std.testing.expectEqual(.accepted_change, cache.jobs.get(long_running.identity).?.first_seen);
+        try std.testing.expectEqual(long_running, cache.jobs.get(long_running.identity).?.record);
+        notifications += try countTargetCompletion(&cache, target.identity);
+        const middle = try index.publication(a, 5, 1, first.cursor);
+        defer middle.deinit(a);
+        try std.testing.expect(middle.page != first.page);
+        if (!drop_middle) _ = try cache.apply(a, middle);
+        // Holding/dropping this follow-up cannot expose the retired active DTO.
+        if (seen == .absent_slow) try std.testing.expect(!cache.jobs.contains(target.identity));
+        if (seen == .known_phase) try std.testing.expectEqual(.completed, cache.jobs.get(target.identity).?.record.status);
+        notifications += try countTargetCompletion(&cache, target.identity);
+        const last = try index.publication(a, 5, 1, middle.cursor);
+        defer last.deinit(a);
+        try std.testing.expect(last.data.changes.values[0] == .completed);
+        try std.testing.expectEqual(completion_cut, last.data.changes.values[0].completed.cut);
+        _ = try cache.apply(a, last);
+        if (seen != .first_late_completion) try std.testing.expect(!cache.jobs.contains(target.identity)) else try std.testing.expectEqual(.completed, cache.jobs.get(target.identity).?.record.status);
+        notifications += try countTargetCompletion(&cache, target.identity);
+        try applyCurrent(&cache, &index, 3);
+        try std.testing.expect(!cache.jobs.contains(target.identity));
+        notifications += try countTargetCompletion(&cache, target.identity);
+        try applyCurrent(&cache, &index, 5);
+        try std.testing.expect(!cache.jobs.contains(target.identity));
+        notifications += try countTargetCompletion(&cache, target.identity);
+        try std.testing.expectEqual(@as(usize, 1), notifications);
+        try std.testing.expectEqual(@as(u32, 66), cache.jobs.count());
+    };
+}
+
+test "regional quarry new base zero page preserves accepted provenance while true gaps epochs and reused slots are fenced" {
+    const a = std.testing.allocator;
+    const Mode = enum { contiguous, sequence_gap, nonzero_missing_base, new_epoch };
+    for ([_]Mode{ .contiguous, .sequence_gap, .nonzero_missing_base, .new_epoch }) |mode| {
+        var index: stream.Index = .{};
+        defer index.deinit(a);
+        try index.watch(a, 3);
+        for (1..65) |id| try index.upsert(a, testRecord(@intCast(id)), &.{3});
+        var cache: Cache = .{};
+        defer cache.deinit(a);
+        _ = cache.acceptSession(7);
+        try cache.subscribe(a, 3, 1);
+        try applyCurrent(&cache, &index, 3);
+        try index.upsert(a, testRecord(65), &.{3});
+        var update = try index.publication(a, 3, 1, testCursor(cache.regions.get(3).?));
+        defer update.deinit(a);
+        try std.testing.expectEqual(@as(u32, 1), update.page);
+        try std.testing.expectEqual(@as(u64, 0), update.data.changes.base_revision);
+        switch (mode) {
+            .contiguous => {},
+            .sequence_gap => update.cursor.sequence += 1,
+            .nonzero_missing_base => {
+                update.data.changes.base_revision = 1;
+                update.page_revision += 1;
+            },
+            .new_epoch => {
+                index.epoch += 1;
+                index.cut += 1;
+                update.epoch = index.epoch;
+                update.cursor.epoch = index.epoch;
+                update.cut = index.cut;
+            },
+        }
+        if (mode != .contiguous) {
+            try std.testing.expect(!try cache.apply(a, update));
+            try std.testing.expect(cache.regions.get(3).?.resync);
+            try std.testing.expect(!cache.jobs.contains(testRecord(65).identity));
+            try applyCurrent(&cache, &index, 3);
+            try std.testing.expectEqual(.baseline, cache.jobs.get(testRecord(65).identity).?.first_seen);
+        } else {
+            try std.testing.expect(try cache.apply(a, update));
+            try std.testing.expect(!cache.regions.get(3).?.resync);
+            try std.testing.expectEqual(.accepted_change, cache.jobs.get(testRecord(65).identity).?.first_seen);
+            try std.testing.expectEqual(.baseline, cache.jobs.get(testRecord(1).identity).?.first_seen);
+            try index.complete(a, 65);
+            try applyCurrent(&cache, &index, 3);
+            try index.upsert(a, testRecord(66), &.{3});
+            const reused = try index.publication(a, 3, 1, testCursor(cache.regions.get(3).?));
+            defer reused.deinit(a);
+            try std.testing.expectEqual(@as(u64, 2), reused.data.changes.base_revision);
+            _ = try cache.apply(a, reused);
+            try std.testing.expect(!cache.regions.get(3).?.resync);
+            try std.testing.expectEqual(.accepted_change, cache.jobs.get(testRecord(66).identity).?.first_seen);
+            try std.testing.expectEqual(@as(usize, 2), index.regions.get(3).?.pages.items.len);
+        }
     }
 }
