@@ -796,6 +796,7 @@ pub const World = struct {
     road_plan_counter: if (@import("builtin").is_test) ?*usize else void = if (@import("builtin").is_test) null else {},
     physical_read_counter: if (@import("builtin").is_test) ?*usize else void = if (@import("builtin").is_test) null else {},
     support_claim_probe_counter: if (@import("builtin").is_test) ?*usize else void = if (@import("builtin").is_test) null else {},
+    quarry_record_scan_counter: if (@import("builtin").is_test) ?*usize else void = if (@import("builtin").is_test) null else {},
 
     pub fn init(allocator: std.mem.Allocator, layout: *const WorldLayout) !World {
         const owned_layout = try allocator.create(WorldLayout);
@@ -1523,6 +1524,9 @@ pub const World = struct {
     }
 
     pub fn quarryRecord(self: *const World, id: u64) ?extraction_zone_state.Record {
+        if (comptime @import("builtin").is_test) {
+            if (self.quarry_record_scan_counter) |counter| counter.* += 1;
+        }
         var result: ?extraction_zone_state.Record = null;
         var claims = self.extraction_claims.valueIterator();
         while (claims.next()) |records| for (records.*) |record| {

@@ -355,10 +355,13 @@ const Game = struct {
         var chunks = world.extraction_claims.valueIterator();
         while (chunks.next()) |claims| for (claims.*) |record| {
             if (!extraction_zone.withinManagementReach(game.layout(), record.bounds, scene.camera.position)) continue;
-            const duplicate = for (out.items) |known| {
-                if (known.id == record.id) break true;
+            const duplicate = for (out.items) |*known| {
+                if (known.id == record.id) {
+                    if (record.mode_revision > known.mode_revision) known.* = record;
+                    break true;
+                }
             } else false;
-            if (!duplicate) try out.append(game.allocator, world.quarryRecord(record.id).?);
+            if (!duplicate) try out.append(game.allocator, record);
         };
         std.mem.sort(extraction_stream.Record, out.items, {}, struct {
             fn less(_: void, a: extraction_stream.Record, b: extraction_stream.Record) bool {
@@ -10983,4 +10986,43 @@ test "quarry mode real UI button uses the client command path on an exhausted di
     try std.testing.expectEqual(@as(usize, 0), nearby.items.len);
     game.submitQuarryMode(1, false);
     try std.testing.expectEqual(null, game.quarry_mode_pending);
+}
+
+test "quarry mode nearby management deduplicates current records without a full claim rescan per quarry" {
+    const a = std.testing.allocator;
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const world = &game.world.?;
+    const cell = StreamingTest.toolTarget();
+    const origin = game.layout().origin_chunk;
+    const first = game.layout().encodeChunkCoords(origin);
+    const second = game.layout().encodeChunkCoords(origin + ChunkCoords{ 1, 0, 0 });
+    const distant = game.layout().encodeChunkCoords(origin + ChunkCoords{ 3, 0, 0 });
+    const across: extraction_stream.Record = .{ .id = 9, .bounds = .{ .min = .{ cell[0] + 31, cell[1], cell[2] }, .size = .{ 2, 1, 1 } } };
+    const left: extraction_stream.Record = .{ .id = 2, .bounds = .{ .min = .{ cell[0] + 5, cell[1], cell[2] }, .size = .{ 1, 1, 1 } } };
+    const middle: extraction_stream.Record = .{ .id = 7, .bounds = .{ .min = .{ cell[0] + 10, cell[1], cell[2] }, .size = .{ 1, 1, 1 } } };
+    const far: extraction_stream.Record = .{ .id = 20, .bounds = .{ .min = .{ cell[0] + 100, cell[1], cell[2] }, .size = .{ 1, 1, 1 } } };
+    try world.installExtractionClaims(first, &.{ across, left, middle });
+    try world.installExtractionClaims(second, &.{across});
+    try world.installExtractionClaims(distant, &.{far});
+    var stopped = across;
+    stopped.enabled = false;
+    stopped.mode_revision = 4;
+    world.acceptQuarryRecord(stopped);
+    fixture.camera.updatePosition(.{ 16, 3.5, 0.5 });
+    var scans: usize = 0;
+    world.quarry_record_scan_counter = &scans;
+    var records: std.ArrayList(extraction_stream.Record) = .empty;
+    defer records.deinit(a);
+    for (0..3) |_| {
+        records.clearRetainingCapacity();
+        try game.nearbyQuarries(&records);
+        try std.testing.expectEqual(@as(usize, 3), records.items.len);
+        try std.testing.expectEqual(@as(u64, 2), records.items[0].id);
+        try std.testing.expectEqual(@as(u64, 7), records.items[1].id);
+        try std.testing.expectEqualDeep(stopped, records.items[2]);
+    }
+    try std.testing.expectEqual(@as(usize, 0), scans);
 }

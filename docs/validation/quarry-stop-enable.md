@@ -50,7 +50,10 @@ accepted extraction/haul through Stop and reopen; stale candidates and retries;
 manual mining, structural support and permanent claims; exhausted quarries;
 near/surface updates and leave/rejoin; unchanged geometry caches and occupied
 buffers; overlapping saves, tombstones, allocation failures, malformed metadata,
-torn WAL writes, compaction and save-as. The validation commands are:
+torn WAL writes, compaction and save-as. Reach checks compare equivalent viewpoints
+through wrapped trips of magnitude 2^61 before applying storage offsets. Repeated
+nearby-list collection deduplicates current rows without a canonical full-claim
+scan for each quarry. The validation commands are:
 
 ```sh
 zig build test -Doptimize=ReleaseSafe -Dtest-filter='quarry mode' -j3 --summary all
