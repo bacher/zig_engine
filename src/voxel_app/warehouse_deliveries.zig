@@ -42,10 +42,6 @@ pub const Store = struct {
         return result;
     }
 
-    pub fn isRetired(self: *const Store, id: u64) bool {
-        return id != 0 and id < self.next_id and !self.records.contains(id);
-    }
-
     /// Retired IDs cannot be relabeled with a new intent. A live retry must
     /// match its complete original intent. Completion immediately retires it.
     pub fn existing(self: *const Store, id: u64, intent: Intent) Error!?Delivery {

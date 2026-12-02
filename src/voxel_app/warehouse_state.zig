@@ -347,7 +347,7 @@ pub const State = struct {
         if (now_ms < event.at) return error.NotDue;
         if (event.id == 0) return error.InvalidDeliveryId;
         const delivery = self.delivery_state.records.getPtr(event.id) orelse {
-            if (self.delivery_state.isRetired(event.id)) return .replayed;
+            if (event.id < self.delivery_state.next_id) return .replayed;
             return error.MissingDelivery;
         };
         const job = if (delivery.quarry) |*job| job else return error.InvalidDeliveryState;
@@ -367,7 +367,7 @@ pub const State = struct {
     fn handoverAccepted(self: *State, id: u64) Error!Transition {
         if (id == 0) return error.InvalidDeliveryId;
         const delivery = self.delivery_state.records.getPtr(id) orelse {
-            if (self.delivery_state.isRetired(id)) return .replayed;
+            if (id < self.delivery_state.next_id) return .replayed;
             return error.MissingDelivery;
         };
         try self.ensureRevision();
