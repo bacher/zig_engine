@@ -3775,7 +3775,7 @@ pub const WorldDataService = struct {
         }
         var deliveries = self.worker_state.warehouses.delivery_state.records.valueIterator();
         while (deliveries.next()) |delivery| {
-            if (delivery.complete or delivery.quarry == null) continue;
+            if (delivery.quarry == null) continue;
             const value = self.quarryObservationRecord(delivery.*);
             var keys: [2]ChunkId = undefined;
             try replacement.upsert(self.allocator, value, quarry_job_stream.endpointRegions(self.layout, value, &keys));
@@ -3906,12 +3906,12 @@ pub const WorldDataService = struct {
         const state = &self.worker_state;
         const deliveries = &state.warehouses.delivery_state;
         if (start.id == 0) return error.InvalidDeliveryId;
-        if (start.id <= deliveries.completed_through) return error.RetiredDelivery;
         if (deliveries.records.get(start.id)) |existing| {
             const job = existing.quarry orelse return error.ConflictingDelivery;
             if (existing.intent.source.id != start.quarry or !std.meta.eql(job.source_cell, start.cell)) return error.ConflictingDelivery;
             return .replayed;
         }
+        if (start.id < deliveries.next_id) return error.RetiredDelivery;
         if (start.id != deliveries.next_id) return error.InvalidDeliveryId;
         if (self.blueprint_task != null or self.source_holds.count() != 0) return error.CapturePending;
         const quarry = state.zones.get(start.quarry) orelse return error.MissingQuarry;
@@ -3923,7 +3923,7 @@ pub const WorldDataService = struct {
         const cache = try state.quarry_supply_caches.getOrPut(self.allocator, quarry.id);
         if (!cache.found_existing) cache.value_ptr.* = .{};
         const selected = (try cache.value_ptr.select(self.allocator, &state.zones, &state.warehouses, quarry.id, start.cell)) orelse return error.NoDestination;
-        // Only shared retained-delivery/image headroom parks the whole quarry.
+        // Only shared active-delivery/image headroom parks the whole quarry.
         // Road/source preparation can also return Capacity or Busy; those errors
         // must remain local to the offered cell so healthy peers still run.
         if (deliveries.records.count() >= deliveries.record_limit) return error.QuarryDeliveryCapacity;
@@ -4004,7 +4004,7 @@ pub const WorldDataService = struct {
         if (!self.quarrySchedulingReady()) return;
         if (self.quarry_opportunities.run(self.allocator, &self.worker_state.zones, &self.worker_state.warehouses, .{}, self, tryAutomaticQuarryJob)) {
             // Only failed preparation retries use wall time. Unmatched demand,
-            // full retention and healthy idle quarries never poll.
+            // full active capacity and healthy idle quarries never poll.
             if (self.quarry_retry_deadline == null) self.quarry_retry_deadline = persistence.now(self.io) + 100 * std.time.ns_per_ms;
             self.scheduleWatchdog();
         }
@@ -4074,7 +4074,7 @@ pub const WorldDataService = struct {
         };
         if (state.revision != before) {
             // These explicit fixture/internal transfers can open source demand
-            // or release retained delivery headroom as well as reserve a target.
+            // or release active delivery headroom as well as reserve a target.
             for (transitions) |transition| switch (transition) {
                 .start => |start| {
                     if (state.get(start.source)) |record| self.quarry_opportunities.warehouseChanged(record);
@@ -4824,18 +4824,15 @@ pub const WorldDataService = struct {
             if (quarry.id != delivery.intent.source.id or zones.cellAt(job.source_cell) != null or
                 (if (zones.highestOccupiedLayer(quarry.id)) |highest| highest > job.source_cell[2] else false) or
                 job.actual_start_ms > now or (job.phase == .hauling and job.extraction_due_ms > now) or
-                (delivery.complete and job.arrival_due_ms > now) or
                 state.quarry_work.get(quarry.id).extracting > quarry_jobs.slotLimit(quarry.bounds)) return error.InvalidQuarryJob;
             const previous = try sources.getOrPut(self.allocator, job.source_cell);
             if (previous.found_existing) return error.InvalidQuarryJob;
             const travel = try quarry_supply.haul(state.world_size, job.source_cell, job.endpoint);
             if (travel.milliseconds != job.haul_ms or travel.food != job.food_cost) return error.InvalidQuarryJob;
-            if (!delivery.complete) {
-                const destination = state.get(delivery.intent.destination) orelse return error.InvalidQuarryJob;
-                if (!quarry_supply.inSupplyRange(state.world_size, quarry.bounds, destination.geometry)) return error.InvalidQuarryJob;
-                const endpoint = try quarry_supply.bestEndpoint(state.world_size, job.source_cell, destination.geometry);
-                if (!std.meta.eql(endpoint.cell, job.endpoint)) return error.InvalidQuarryJob;
-            }
+            const destination = state.get(delivery.intent.destination) orelse return error.InvalidQuarryJob;
+            if (!quarry_supply.inSupplyRange(state.world_size, quarry.bounds, destination.geometry)) return error.InvalidQuarryJob;
+            const endpoint = try quarry_supply.bestEndpoint(state.world_size, job.source_cell, destination.geometry);
+            if (!std.meta.eql(endpoint.cell, job.endpoint)) return error.InvalidQuarryJob;
         }
     }
 
@@ -20111,7 +20108,7 @@ test "warehouse authority capture freezes cargo inventory and terrain while late
     const after = restored.worker_state.warehouses.records.get(destination.identity.id).?;
     try std.testing.expectEqual(@as(u16, 3), after.stock);
     try std.testing.expectEqual(@as(u16, 0), after.incoming);
-    try std.testing.expectEqual(@as(u64, 1), restored.worker_state.warehouses.delivery_state.completed_through);
+    try std.testing.expectEqual(@as(u64, 1), restored.worker_state.warehouses.delivery_state.retired_count);
     try std.testing.expectEqual(state.revision, restored.durable_warehouse_revision);
 }
 
@@ -20256,7 +20253,7 @@ test "warehouse authority recovery composes partial construction with one frozen
         try std.testing.expectEqual(@as(u16, 5), warehouses.records.get(source.identity.id).?.stock);
         try std.testing.expectEqual(@as(u16, 3), warehouses.records.get(destination.identity.id).?.stock);
         try std.testing.expectEqual(@as(u16, 0), warehouses.records.get(destination.identity.id).?.incoming);
-        try std.testing.expectEqual(@as(u64, 1), warehouses.delivery_state.completed_through);
+        try std.testing.expectEqual(@as(u64, 1), warehouses.delivery_state.retired_count);
         try std.testing.expectEqual(@as(?u8, null), resumed.players.get(1).?.inventory);
         var resumed_transfer = transfer;
         resumed_transfer.client = &restored.client;
@@ -20293,7 +20290,7 @@ test "warehouse authority recovery composes partial construction with one frozen
     try std.testing.expectEqual(@as(u16, 0), restored.service.worker_state.warehouses.records.get(destination.identity.id).?.incoming);
     try std.testing.expectEqual(@as(u32, 0), restored.service.worker_state.warehouses.records.get(source.identity.id).?.obligations);
     try std.testing.expectEqual(@as(u32, 0), restored.service.worker_state.warehouses.records.get(destination.identity.id).?.obligations);
-    try std.testing.expectEqual(@as(u64, 1), restored.service.worker_state.warehouses.delivery_state.completed_through);
+    try std.testing.expectEqual(@as(u64, 1), restored.service.worker_state.warehouses.delivery_state.retired_count);
     try std.testing.expectEqual(@as(u32, 0), restored.service.worker_state.warehouses.delivery_state.records.count());
     try std.testing.expectEqual(@as(?u8, null), restored.service.players.get(1).?.inventory);
     try restored.service.applyWarehouseSimulationBatch(&.{.{ .handover = 1 }}, &results);
@@ -21519,7 +21516,7 @@ test "durable quarry job real executor recovers each phase and hands over once t
     try T.save(f);
     try f.reopen();
     try T.cut(f, null, 1, 0, 0, true);
-    try std.testing.expectEqual(@as(u64, 1), f.service.worker_state.warehouses.delivery_state.completed_through);
+    try std.testing.expectEqual(@as(u64, 1), f.service.worker_state.warehouses.delivery_state.retired_count);
 }
 
 test "durable quarry job releases places at absolute extraction deadlines and opens lower layers during hauling" {
@@ -22370,7 +22367,70 @@ test "automatic quarry leaves undesired top material and serves another material
     try std.testing.expectEqual(first.extraction_due_ms, second.quarry.?.actual_start_ms);
 }
 
-test "automatic quarry retention pressure sleeps until handover opens headroom" {
+test "automatic quarry sparse retirement wakes capacity behind an older haul and restores its gap" {
+    const A = AutomaticQuarryTest;
+    const T = QuarryJobAuthorityTest;
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.initAutomatic(.{});
+    defer f.deinit();
+    f.service.setClockPaused(true);
+    f.service.worker_state.warehouses.delivery_state.record_limit = 2;
+    var client = try f.service.createClient();
+    const pallet: [3]u32 = .{ 73, 73, 49 };
+    _ = try A.warehouse(client, pallet, .crushed_stone);
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = T.cell, .size = .{ 1, 1, 1 } } });
+    f.service.setClockPaused(false);
+    try A.waitStarts(f.service, 1);
+    try T.save(f);
+    const first = f.service.worker_state.warehouses.delivery_state.records.get(1).?.quarry.?;
+    const near: [3]u32 = .{ 67, 73, 47 };
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = near, .size = .{ 3, 1, 1 } } });
+    try A.waitStarts(f.service, 2);
+    try T.save(f);
+    const second = f.service.worker_state.warehouses.delivery_state.records.get(2).?.quarry.?;
+    try std.testing.expect(second.arrival_due_ms < first.arrival_due_ms);
+    try f.service.advanceTo(.{ .milliseconds = second.extraction_due_ms });
+    const blocked = try A.settle(f.service);
+    try std.testing.expect(blocked.capacity_blocks != 0);
+    try std.testing.expectEqual(@as(u64, 2), blocked.starts);
+    try f.service.advanceTo(.{ .milliseconds = second.arrival_due_ms });
+    try A.waitStarts(f.service, 3);
+    _ = try QuarryModeTest.set(client, 2, false, near);
+    try T.save(f);
+    const warehouses = &f.service.worker_state.warehouses;
+    try std.testing.expectEqual(@as(u32, 2), warehouses.delivery_state.records.count());
+    try std.testing.expect(warehouses.delivery_state.records.contains(1));
+    try std.testing.expect(!warehouses.delivery_state.records.contains(2));
+    try std.testing.expect(warehouses.delivery_state.records.contains(3));
+    try std.testing.expectEqual(@as(u64, 1), warehouses.delivery_state.retired_count);
+    try std.testing.expectEqual(@as(u16, 1), warehouses.records.get(1).?.stock);
+    try std.testing.expectEqual(@as(u16, 2), warehouses.records.get(1).?.incoming);
+    const retry: quarry_jobs.Start = .{ .id = 2, .quarry = 2, .cell = second.source_cell };
+    try std.testing.expectError(error.RetiredDelivery, T.start(f.service, retry));
+    try std.testing.expectError(error.RetiredDelivery, T.start(f.service, .{ .id = 2, .quarry = 999, .cell = T.cell }));
+    try std.testing.expectEqual(.replayed, try T.start(f.service, .{ .id = 1, .quarry = 1, .cell = T.cell }));
+    try std.testing.expectError(error.ConflictingDelivery, T.start(f.service, .{ .id = 1, .quarry = 2, .cell = T.cell }));
+    try std.testing.expectError(error.InvalidDeliveryId, T.start(f.service, .{ .id = 0, .quarry = 1, .cell = T.cell }));
+    try std.testing.expectError(error.InvalidDeliveryId, T.start(f.service, .{ .id = 5, .quarry = 1, .cell = T.cell }));
+    try warehouses.validate(a);
+    try f.reopen();
+    client = try f.service.createClient();
+    try std.testing.expectError(error.RetiredDelivery, T.start(f.service, retry));
+    try std.testing.expectEqual(@as(u32, 2), f.service.worker_state.warehouses.delivery_state.records.count());
+    const destination = f.service.worker_state.warehouses.records.get(1).?;
+    _ = try A.command(client, pallet, .{ .stop = destination.identity });
+    _ = try A.command(client, pallet, .{ .configure = .{ .identity = destination.identity, .active_columns = 0 } });
+    try f.service.advanceTo(.{ .milliseconds = first.arrival_due_ms });
+    try T.save(f);
+    try f.reopen();
+    try std.testing.expectEqual(@as(u64, 3), f.service.worker_state.warehouses.delivery_state.retired_count);
+    try std.testing.expectEqual(@as(u32, 0), f.service.worker_state.warehouses.delivery_state.records.count());
+    try std.testing.expectEqual(@as(u16, 3), f.service.worker_state.warehouses.records.get(1).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), f.service.worker_state.warehouses.records.get(1).?.incoming);
+    for (1..4) |id| try std.testing.expectEqual(.replayed, try f.service.worker_state.warehouses.handover(id));
+}
+
+test "automatic quarry active capacity pressure sleeps until handover opens headroom" {
     const A = AutomaticQuarryTest;
     const T = QuarryJobAuthorityTest;
     for ([_]bool{ false, true }) |encoded_limit| {
@@ -22395,7 +22455,7 @@ test "automatic quarry retention pressure sleeps until handover opens headroom" 
         try A.waitStarts(f.service, 2);
         try T.save(f);
         try std.testing.expectEqual(@as(u32, 1), f.service.worker_state.warehouses.delivery_state.records.count());
-        try std.testing.expectEqual(@as(u64, 1), f.service.worker_state.warehouses.delivery_state.completed_through);
+        try std.testing.expectEqual(@as(u64, 1), f.service.worker_state.warehouses.delivery_state.retired_count);
         try std.testing.expectEqual(@as(u16, 1), f.service.worker_state.warehouses.records.get(1).?.stock);
         try std.testing.expectEqual(@as(u16, 1), f.service.worker_state.warehouses.records.get(1).?.incoming);
     }

@@ -34,7 +34,7 @@ versions only, not intermediate development builds, including builds between rel
 
 The game runs one current gameplay/construction logic. It does not select historical rules
 from a world or blueprint. Compatibility with older file encodings is separate: the current
-implementation reads and writes format 14. Formats 1–13 are incompatible development
+implementation reads and writes format 15. Formats 1–14 are incompatible development
 saves and are rejected as whole worlds. The base and WAL readers enforce the supported inclusive
 range through `minimum_readable_version` and `current_write_version`.
 
@@ -49,7 +49,13 @@ current game logic.
 Metal ore, limestone, clay, and coal use their existing IDs 16–19 in the one-slot
 inventory, warehouse stock, and accepted delivery cargo. This extends the allowed material
 values without changing inventory schema 1. The extension originally landed in format 9;
-format 14 keeps those IDs and their ordinary placement/support rules.
+format 15 keeps those IDs and their ordinary placement/support rules.
+
+Version 15 uses `ZGWARE03` for a sparse active-delivery ledger. Each handover
+retires its ID immediately; monotonic issuance and a cumulative retired count
+recognize old retries without terminal records or scans through historical IDs.
+Its shared snapshot still accounts for every live cargo, promise and obligation.
+[Retirement validation and workload replay](validation/completed-delivery-retirement.md).
 
 Version 14 adds each quarry's enabled/stopped mode and metadata revision. `ZGEXTR03`
 base records retain bounds and mode; `ZGEXDL02` updates carry appended records,
@@ -180,7 +186,7 @@ See [unfinished world work](../specs/features/deferred-world-work.md).
 Warehouse capture freezes one complete compact record set only when the warehouse domain
 has changed since its last durable capture. The set includes registration IDs/lifetimes,
 geometry, material, enabled/active configuration, stock, incoming capacity promises, obligations,
-accepted cargo and task completion highwaters. An unchanged domain writes an eight-byte
+active cargo, monotonic task issuance and the cumulative retired count. An unchanged domain writes an eight-byte
 retention marker. Its full snapshot shares the terrain, construction, player and global WAL
 footer; there is no disk synchronization per transfer or delivery item. Manual transfers commit
 stock and the authoritative player slot together. Automatic work uses bounded local batches
@@ -190,7 +196,7 @@ Each warehouse mutation preflights its generation before changing resources. Cap
 that generation; only its durable commit acknowledges it. Later mutations remain dirty when
 an older writer finishes, and preparation/write failure leaves the changed generation dirty.
 Capture admits the encoded snapshot and conservative validation/replacement memory before
-allocating it. Defaults bound records to 4,096 warehouses, 4,096 retained delivery tasks and
+allocating it. Defaults bound records to 4,096 warehouses, 4,096 simultaneously active delivery tasks and
 2 MiB encoded bytes; these limits are separate from terrain manifests and native state.
 
 Recovery renews the world session, validates linear warehouse/delivery accounting, rebuilds

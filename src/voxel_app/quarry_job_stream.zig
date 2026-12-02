@@ -41,7 +41,7 @@ pub const Record = struct {
             .material = delivery.intent.material,
             .quantity = delivery.intent.quantity,
             .cargo = delivery.cargo,
-            .status = if (delivery.complete) .completed else if (job.phase == .extracting) .extracting else .hauling,
+            .status = if (job.phase == .extracting) .extracting else .hauling,
             .actual_start_ms = job.actual_start_ms,
             .assigned_start_ms = job.assigned_start_ms,
             .extraction_due_ms = job.extraction_due_ms,

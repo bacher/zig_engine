@@ -3,7 +3,9 @@
 This is the normative format reference for the
 [world-persistence feature spec](../features/world-persistence.md). It contains the existing
 binary layouts, encoding rules, compatibility policy, checksums, and metadata bounds
-for current format 14. Formats 1–13 are rejected as incompatible development worlds.
+for current format 15. Formats 1–14 are rejected as incompatible development worlds.
+Version 15 replaces the contiguous completed-delivery frontier with a sparse active
+ledger, monotonic next ID and cumulative retired count, and removes the terminal flag.
 Version 14 adds persistent enabled/stopped quarry modes and separate incremental mode updates.
 Version 13 adds typed quarry cargo and extraction/haul schedules to the warehouse image.
 Version 12 stores the common millisecond clock and its sub-millisecond remainder.
@@ -67,7 +69,7 @@ range, with actual decoding support for every accepted version. These are distin
 snapshot sequences, world ticks, and generator versions. The minimum is an engine support
 policy; a second per-file version field is not required for this initial design.
 
-The current writer and minimum reader both use version 14. Development formats 1–13
+The current writer and minimum reader both use version 15. Development formats 1–14
 are rejected before their gameplay records are interpreted. A version bump alone does
 not implement compatibility: incompatible changes must also raise the minimum unless
 the engine supplies every required older decoding path. Pre-release development saves
@@ -81,7 +83,7 @@ and unfinished instances without independent rule-version fields or migration.
 
 Raw-resource IDs 16–19 qualify as carried items and warehouse cargo using the existing
 material bytes and inventory schema 1. The extension originally landed in format 9;
-format 14 retains those values and the certified-quarry guarantees introduced in format 10.
+format 15 retains those values and the certified-quarry guarantees introduced in format 10.
 
 Validate material membership before publishing a typed chunk, including chunks with no
 metadata. Accepted raw IDs are 0–6, 8–20, 23 (pallet), and 255. Legacy packed dirt ID 7 is reserved
@@ -228,6 +230,8 @@ the common world clock in global schema 2. Version 13 replaces `ZGWARE01` with
 `ZGWARE02`, including typed quarry sources and persistent phase schedules. Version 14
 replaces `ZGEXTR02` with `ZGEXTR03` and `ZGEXDL01` with `ZGEXDL02`, adding quarry
 modes and their metadata revisions to base records and incremental updates.
+Version 15 replaces `ZGWARE02` with `ZGWARE03`: only active delivery records remain,
+the completed frontier becomes a cumulative retired count, and the completion byte is removed.
 The base and every WAL segment must pass this
 whole-world version gate before their gameplay data is published. No migration or
 historical ruleset dispatch is provided. Fixed base/WAL header sizes remain unchanged.
@@ -495,13 +499,13 @@ empty initial state. A nonempty image starts with this exact 48-byte header:
 
 | Field, in order | Encoding |
 | --- | --- |
-| Magic `ZGWARE02` | 8 bytes |
+| Magic `ZGWARE03` | 8 bytes |
 | Next warehouse ID | u64 |
 | Warehouse domain generation | u64 |
 | Next delivery ID | u64 |
-| Contiguous completed-delivery frontier | u64 |
+| Cumulative retired-delivery count | u64 |
 | Warehouse record count | u32 |
-| Retained delivery record count | u32 |
+| Active delivery record count | u32 |
 
 Warehouse records follow in strictly increasing ID order, each exactly 51 bytes:
 
@@ -517,7 +521,7 @@ Warehouse records follow in strictly increasing ID order, each exactly 51 bytes:
 | Accepted task obligation count | u32 |
 | Record revision | u64 |
 
-Retained delivery records follow in strictly increasing ID order, each exactly 123 bytes:
+Active delivery records follow in strictly increasing ID order, each exactly 122 bytes:
 
 | Field, in order | Encoding |
 | --- | --- |
@@ -527,7 +531,6 @@ Retained delivery records follow in strictly increasing ID order, each exactly 1
 | Destination warehouse ID and lifetime | [2]u64 |
 | Cargo material | u8 |
 | Accepted quantity, owned cargo, remaining destination promise | [3]u16 |
-| Complete | u8 boolean, 0 or 1 |
 | Quarry schedule, or all zeroes for a warehouse source | 74 bytes |
 
 A quarry schedule stores source material (`u8`), source cell and destination endpoint
@@ -539,9 +542,9 @@ Current ordinary starts have equal assigned and actual timestamps. Durations mus
 match the source material, and arrival equals extraction deadline plus haul duration.
 The cost records the agreed travel tariff under unlimited food, with no mining tariff.
 
-Nonempty image length must equal `48 + 51*warehouse_count + 123*delivery_count` exactly.
-The current limits are 4,096 warehouses, 4,096 retained tasks and 2 MiB image bytes. A
-full record-cap image is 712,752 bytes. Counts, multiplication and bounds are checked before
+Nonempty image length must equal `48 + 51*warehouse_count + 122*delivery_count` exactly.
+The current limits are 4,096 warehouses, 4,096 simultaneously active tasks and 2 MiB image bytes. A
+full record-cap image is 708,656 bytes. Counts, multiplication and bounds are checked before
 allocation. Cargo materials are IDs 2, 5, 6, 8–14, 16–19, and 23. The image has no separate checksum:
 its enclosing base physical checksum, initial anchor or WAL digest covers all its bytes.
 
@@ -552,8 +555,11 @@ legal at-most-5-by-5 footprint with valid full six-level bounds.
 Stock plus incoming cannot exceed its physical capacity, and active columns cannot exceed its
 footprint. Disabled or reduced-capacity warehouses retain already accepted incoming promises.
 
-Retained task IDs must fill the interval after the completed frontier and before the next ID;
-an unfinished task can pin later completed records. Unfinished tasks retain their full accepted
+Task IDs are unique, nonzero and below the monotonic next delivery ID; gaps identify
+retired tasks. Require `next_id - 1 = active_record_count + retired_count`, with
+`retired_count < next_id`, using checked bounds before subtraction. This catches a
+missing active record or inconsistent issuance/retirement count without walking any ID gap.
+Active tasks retain their full accepted
 quantity as cargo and destination promise. Warehouse endpoint registrations and
 materials must match, and one linear aggregate validation must reproduce every
 warehouse's incoming and obligation counts. Quarry custody additionally validates
@@ -563,9 +569,16 @@ and fixed travel cost. Restore does not rerank the accepted warehouse against la
 demand or lifecycle changes.
 Rebuild per-quarry extracting/obligation counts and the deadline heap from unfinished
 jobs; never serialize those derived structures or discover active jobs by scanning terrain.
-Completed tasks retain zero cargo/promise and may reference an endpoint that has since
-unregistered. Retiring a contiguous completed prefix advances the persistent frontier. Repeated
-handover at or below it has no resource effect; an old start cannot relabel that task ID.
+Successful handover credits stock, consumes the matching promise and obligations, removes
+the active record and increments the retired count in one coherent transition. A completed
+endpoint may then unregister without retaining its terminal task. Repeated handover or due
+phase replay for any missing issued ID has no resource effect. Every old start returns
+`RetiredDelivery` immediately, including matching intents that format 14 replayed while
+an older active ID pinned their completed record. Live matching retries still replay;
+live mismatched intents conflict; future IDs cannot be skipped. ID zero is invalid.
+No tombstone collection grows with history, and restore allocation and work depend on
+active records rather than the highest issued ID. Enclosing checksums and the coherent
+snapshot transaction still protect all issuance, resource and terrain facts together.
 
 Claims, layout permutations, rendered goods, subscriptions and external command ledgers are
 not serialized. After decoding the canonical records, rebuild claims/layouts and validate the

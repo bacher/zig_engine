@@ -1,15 +1,18 @@
 # Automatic quarry workload baseline
 
-The first scaling limit is the existing **4,096 retained-delivery records**, before
-this quarry workload saturates the measured CPU. Completed records count against
-that limit while an earlier delivery remains unfinished. A long first delivery
-left **4,095 completed records behind one live cargo** at 35 simulation seconds;
-the first delivery was due at 89.5 seconds. Raising the offered source count above
-100,000 blocks did not produce 100,000 simultaneous tasks.
+The historical #95 baseline below exposed **4,096 retained-delivery records** as
+the first scaling limit, before this quarry workload saturated the measured CPU.
+A long first delivery left **4,095 completed records behind one live cargo** at
+35 simulation seconds; the first delivery was due at 89.5 seconds.
+[Immediate retirement and its measured replay](completed-delivery-retirement.md)
+now remove completed records independently of ID order, while preserving the limit
+of **4,096 simultaneously active deliveries** and the same admission budgets.
+Offering more than 100,000 source blocks still does not establish 100,000 concurrent tasks.
 
 This is the first workload/baseline part of milestone 6. It measures the automatic
-quarry prototype and identifies the next experiment. Clock slowdown, overload UI,
-retirement changes and larger production limits remain separate changes.
+quarry prototype and identifies the next experiments. Clock slowdown, overload UI
+and larger production limits remain separate changes. Historical output and tables
+below retain their original measurements; the retirement report replays the same workload.
 
 ## Reproduction
 
@@ -100,7 +103,7 @@ The output separates these phases:
   `remaining` show exactly how much finite work circulated.
 - `quarry_capture`: a separate warehouse/task codec sample and a real coherent
   service capture at the seed, filled and final cuts. Task-image bytes include
-  warehouses and retained completed IDs. Synchronous capture CPU/wall time,
+  warehouses and active delivery IDs (the historical baseline also retained completed IDs). Synchronous capture CPU/wall time,
   terrain/zone payloads and time through durable acknowledgement are distinct.
   The extra codec probe and its buffer free finish before the real capture's
   durable stopwatch begins. `durable_wall_ms` runs from immediately before
@@ -170,7 +173,7 @@ capture buffers; it excludes allocator metadata, cached heap pages, stacks, OS
 objects and graphics. The separately reported production live budget covers a
 narrower terrain/zone domain. Neither number is process RSS.
 
-## Initial result and next experiments
+## Historical #95 result and next experiments
 
 The measured host is **Mac16,5, Apple M4 Max, 16 physical cores, 64 GiB RAM**, native
 arm64 macOS, using the tracked SMP allocator. This exceeds the proposed **4–8-core,
@@ -297,13 +300,14 @@ dispersed layouts. Dense runs also produce many capacity-blocked attempts at
 obligation/demand wakes. Their CPU is measured; the quiet-step result distinguishes
 this bounded event work from continuous idle matching.
 
-The next independently reviewable experiment should address completed-ID retention
-while preserving duplicate recognition and coherent saves, then repeat this exact
-offered work, consumer interval and client interests. Raising just the record cap
-would conceal the pinned-completion problem. Other unchanged bounds will also
-matter: the warehouse/task image is limited to 2 MiB, with 123 encoded bytes per
-quarry job plus 51 bytes per warehouse and a 48-byte header. One hundred thousand
-jobs alone would require 12,300,048 encoded bytes before warehouse records.
+The completed-ID retention experiment is recorded in
+[the retirement report](completed-delivery-retirement.md), preserving duplicate
+recognition and coherent saves with this exact offered work, consumer interval and
+client interests. The active record cap remains 4,096. Other unchanged bounds will
+also matter: the warehouse/task image is limited to 2 MiB. Current format 15 uses
+122 encoded bytes per quarry job plus 51 bytes per warehouse and a 48-byte header;
+the historical format-14 baseline used 123 bytes per job. One hundred thousand
+current jobs alone would require 12,200,048 encoded bytes before warehouse records.
 
 After resolving that bound, sweep actual simultaneous jobs under the live driver
 on a 4–8-core/32-GiB reference with rendering/streaming headroom. Profile candidate

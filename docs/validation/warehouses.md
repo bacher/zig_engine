@@ -106,8 +106,12 @@ commit footer. Unchanged warehouse state costs an eight-byte WAL retention prefi
 ## Native memory and capture
 
 The measurements below describe the original warehouse-only format. Format 13 adds
-quarry schedules and uses 123-byte retained delivery records; its full-cap image is
-712,752 bytes. These historical native-memory figures have not been remeasured here.
+quarry schedules and used 123-byte retained delivery records in formats 13–14;
+that full-cap image was 712,752 bytes. Current format 15 stores 122-byte active
+records; its full-cap image is 708,656 bytes. See
+[delivery retirement validation](completed-delivery-retirement.md) for current
+capacity checks and workload measurements. Historical native-memory figures below
+retain their original workload and have not been reinterpreted as an active-job budget.
 See [durable quarry job validation](durable-quarry-jobs.md) for the authority checks.
 
 Measured with Zig 0.16.0 on macOS arm64, Apple M4 Max, 16 logical CPUs and 64 GiB RAM.

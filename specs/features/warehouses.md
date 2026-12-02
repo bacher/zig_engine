@@ -334,6 +334,12 @@ separate prototype stages.
   concrete task-record layout and retry/recovery encoding remain implementation choices.
   Batching remains allowed and no per-operation durable write is required. Cancellation/exceptional
   failure policies remain separate and cannot silently discard accepted cargo or promises.
+  The active ledger holds at most 4,096 simultaneous deliveries. A coherent handover
+  immediately retires its record, irrespective of lower unfinished IDs. Monotonic
+  issuance plus the retired count preserve duplicate recognition without terminal history:
+  matching live starts replay, mismatched live starts conflict, and any retired start
+  returns `RetiredDelivery`. Retired handover/phase retries remain idempotent. See
+  [retirement validation](../../docs/validation/completed-delivery-retirement.md).
 
 ### Stop, enable, and management
 
@@ -2866,9 +2872,9 @@ Q12 selects derived per-chunk WarehouseId/registration/bounds entries over the f
 with at most eight entries per warehouse. They hold no independent stock or active-count
 copy. Client snapshots and layout/collision/GPU caches remain derived. Spatial claims retain
 multiple owners of shared clearance and retire each independently; no per-air-cell record
-is prescribed. World format 8 introduced explicit warehouse records. Current format 14
-retains format 13's `ZGWARE02` warehouse/quarry-delivery schema and records quarry modes
-in the zone domain. [The persistence format](../formats/world-persistence-v1.md) defines
+is prescribed. World format 8 introduced explicit warehouse records. Current format 15
+uses `ZGWARE03` for sparse active warehouse/quarry deliveries and retains format 14's
+quarry modes in the zone domain. [The persistence format](../formats/world-persistence-v1.md) defines
 the current wire layout independently of native layout.
 
 ### API Changes
@@ -3032,7 +3038,7 @@ Integrated verification on 2026-11-15:
 Target totals overlap and must not be added. GPU fixtures inspect production color/depth/shadow
 paths; the images omit final postprocessing and do not substitute for a whole-frame workload.
 
-The initial policies cap authoritative warehouses and retained deliveries at 4,096 each;
+The current policies cap authoritative warehouses and simultaneously active deliveries at 4,096 each;
 client records, references and visual directories have separate bounds. These are explicit
 resource limits with rejection/retry, not a promise that 4,096 simultaneously busy visible
 warehouses fit every target PC. Accepted cargo is never discarded to satisfy a cap.

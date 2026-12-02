@@ -3,8 +3,10 @@
 Ordinary game chunk subscriptions now deliver automatic quarry tasks through
 `ResponsePackage` into `Game.quarry_jobs`. This completes T7's client data boundary:
 real designation and warehouse demand produce extraction, hauling and one stock
-handover, with recovery during either phase. Save format 14 and the automatic
-headless scheduling path are unchanged. NPC graphics, object task panels,
+handover, with recovery during either phase. Current save format 15 adds
+[immediate active-ledger retirement](completed-delivery-retirement.md); observation
+still receives the complete terminal payload from its own bounded derived index.
+NPC graphics, object task panels,
 pathfinding, axis order and finite food remain future work.
 
 ## Authority and membership
@@ -104,7 +106,7 @@ claim of fixed join latency under continuous interest replacement or client stal
 
 ## Bounds and dense join measurement
 
-The default retained-delivery cap is 4,096. At most 16 regional envelopes are
+The default active-delivery cap is 4,096; [completed records retire immediately](completed-delivery-retirement.md). At most 16 regional envelopes are
 prepared per client package, with eight change slots reserved when revision checks
 are due. A full dense baseline still copies all active rows in that region; its
 work and bytes scale with regional job count. Each update exposes `ownedBytes()`

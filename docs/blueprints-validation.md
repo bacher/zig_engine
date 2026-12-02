@@ -12,7 +12,7 @@ culled construction surface stays visible until its static replacement is instal
 Soil has one structural material with optional grass, no compaction, and identical bare/grassy
 support. Admission clears grass below miniatures atomically. Active target soil remains bare;
 ordinary grass scheduling begins after the site completes. Construction introduced world format 7.
-The current reader accepts only format 14; earlier development worlds are incompatible.
+The current reader accepts only format 15; earlier development worlds are incompatible.
 External Save/Apply and player/observer edits share a bounded live-session retry ledger;
 acknowledged commands require resynchronization rather than replaying older snapshots.
 
