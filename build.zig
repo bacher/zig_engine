@@ -273,6 +273,19 @@ pub fn build(b: *std.Build) void {
     const run_quarry_supply_tests = b.addRunArtifact(quarry_supply_tests);
     b.step("test-quarry-supply", "Run whole-quarry supply geometry and current destination selection tests").dependOn(&run_quarry_supply_tests.step);
 
+    const quarry_scheduler_tests = b.addTest(.{
+        .filters = test_filters,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/voxel_app/quarry_scheduler.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    quarry_scheduler_tests.root_module.linkLibrary(voxel_engine_lib);
+    quarry_scheduler_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    const run_quarry_scheduler_tests = b.addRunArtifact(quarry_scheduler_tests);
+    b.step("test-quarry-scheduler", "Run bounded event-driven quarry opportunity and fairness tests").dependOn(&run_quarry_scheduler_tests.step);
+
     const warehouse_client_tests = b.addTest(.{
         .filters = test_filters,
         .root_module = b.createModule(.{
@@ -566,6 +579,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_blueprint_service_tests.step);
     test_step.dependOn(&run_warehouse_tests.step);
     test_step.dependOn(&run_quarry_supply_tests.step);
+    test_step.dependOn(&run_quarry_scheduler_tests.step);
     test_step.dependOn(&run_warehouse_client_tests.step);
     test_step.dependOn(&run_packed_geometry_tests.step);
     const generation_tests = b.addTest(.{

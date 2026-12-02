@@ -1,6 +1,6 @@
 # The common world clock
 
-The world-data service admits one simulation timeline for terrain and future task
+The world-data service admits one simulation timeline for terrain and quarry task
 deadlines. `world_clock.Time` expresses time as `u64` milliseconds and retains a
 `u32` nanosecond remainder below one millisecond. Task timestamps can use its
 `milliseconds` value without rounding every input interval. The remainder survives
@@ -41,10 +41,11 @@ time or publishing an update, including while paused. It accepts remainders from
 `setClockPaused` shares the producer's mutex. A live pause admits the last running
 partial sample before closing the gate. A resume resets the real-time baseline, with
 no paused-time debt. Controlled advances while paused have no effect. Paused live
-iterations skip sampling and mailbox locking; unchanged samples and transitions also
-leave the mailbox alone. The existing
-game pause callback fences the common clock and the demonstration worker's command
-admission. A non-pausing menu or map leaves the clock running. Exit pauses before the
+iterations skip sampling and mailbox locking; unchanged samples and repeated calls with
+the same pause state leave the mailbox alone. A pause/resume transition also sends an
+allocation-free wake when time is unchanged. The game pause callback fences both the
+common clock and executor-local automatic quarry admission with the same mutex. A
+non-pausing menu or map leaves the clock running. Exit pauses before the
 final save; canceling exit resumes from that stopped time. Destruction cancels and
 joins the live clock task before shutting down the authority and freeing its mailbox.
 
@@ -71,7 +72,8 @@ stop and loses that interval. Discarding a gap also discards the adjacent runnin
 fractions inside that sample. A debugger configured to stop only selected threads may
 leave the clock task running. Ordinary slow frames have no duration cap, but an
 environment that cannot schedule the independent task has these stated limits.
-Coordinated overload slowdown and task scheduling remain later work.
+Quarry admission is now bounded and event-driven on the service executor. Coordinated
+overload slowdown and broader economy scheduling remain later work.
 
 ## Persistence and cadence
 
@@ -121,5 +123,7 @@ service/format/storage boundaries:
   nanosecond below the millisecond boundary advances, saves and reopens normally.
 
 Existing menu/map/exit tests exercise the game callback and preserve supported pause
-modes. The unit suspension cases inject timestamps; they are not hardware sleep or
-debugger integration measurements.
+modes. `zig build test-world-service test-quarry-scheduler -Dtest-filter='automatic quarry'`
+also checks the realtime game constructor, preempted admission at pause, both restored
+job phases, zero observers and stock-driven wakeup. The unit suspension cases inject
+timestamps; they are not hardware sleep or debugger integration measurements.

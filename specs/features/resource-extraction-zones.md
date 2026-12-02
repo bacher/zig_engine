@@ -32,8 +32,9 @@ outside placements, warehouse registrations, blueprint applications/fills, and d
 edits enforce R19's virtual-air support rule. Destructive block edits also preserve the
 remaining internal top-down orders, including manual mining below the upper layer.
 Format 10 introduced certified top-layer mining without per-block outside support searches.
-Manual below-layer edits retain the immediate and remaining-order proofs. Designation starts
-no automatic work; task scheduling and delivery remain T7.
+Manual below-layer edits retain the immediate and remaining-order proofs. Enabled quarries
+automatically seek current warehouse demand, commit a real extraction/haul task, and
+recover both phases. Client task publication remains T7.
 
 - R1. Pressing G during gameplay enters extraction selection. Use the blueprint-style frame
   and show the current step and its controls in the upper-right HUD. Entering cancels any unfinished ordinary mining or placement hold. The draft
@@ -178,7 +179,7 @@ no automatic work; task scheduling and delivery remain T7.
 warehouse registration, blueprint support, outside destructive edits, and internal
 admission proofs for candidate and affected earlier quarries implemented 2026-12-01.
 Destructive block edits maintain those internal proofs. Format 10 introduced certified
-manual extraction; automatic tasks remain T7.** Every accepted quarry is fully extractable
+manual extraction; automatic jobs now use the same certified path.** Every accepted quarry is fully extractable
 and uses simplified mining for its highest occupied layer. This replaces the earlier
 safe-upper-prefix and ordinary-check fallback proposal.
 
@@ -229,7 +230,7 @@ proof before commit, even when physical peers currently provide another route.
 **Manual mining in certified zones:** a player may mine below the current
 automatic layer only when a separate pre-commit proof establishes that the immediate
 removal and all remaining permitted extraction orders stay safe. This check is implemented
-alongside ordinary per-cell destruction. Future automatic work remains top-down.
+alongside ordinary per-cell destruction. Automatic work remains top-down.
 
 Physical blocks still govern movement, targeting, and rendering until removed. Supported
 quarries use R8's certified top-layer path and separately prove manual lower-layer edits.
@@ -303,7 +304,7 @@ bounded dependency set survives data waits and releases evictable sources on ter
 This external pass establishes the final-empty external condition in AC26. Candidate and earlier-quarry
 internal admission checks and later destructive-edit maintenance are described below.
 These checks establish admission; the format-10 authoritative path uses that guarantee
-for simplified manual extraction. Automatic work remains T7.
+for simplified manual extraction. Automatic jobs now use the same certified path; client task publication remains T7.
 [Validation](../../docs/validation/quarry-external-support-admission.md)
 
 ### Implemented internal support admission
@@ -399,7 +400,7 @@ Authority, client prediction, observer, and legacy producer submissions share th
 Cold persisted dependent metadata resolves through the existing bounded edit dependencies;
 unknown data defers validation before commit. Refusals retain physical blocks, claims,
 provenance, inventory, and revisions, and stale predictions reconcile through the existing
-command result. The supported format preserves this invariant across reload; automatic tasks remain T7.
+command result. The supported format preserves this invariant across reload; automatic jobs use the same proof and authority path.
 [Validation](../../docs/validation/quarry-outside-removal-support.md)
 
 ### Implemented maintenance across destructive block edits
@@ -436,18 +437,18 @@ ownership transfer preserve their existing completed-world and physical semantic
 additional material-removal writer bypass was found in these paths. Future material
 replacements with different support semantics will need the same pre-commit protection.
 Current saves retain this guard after restoration for outside and below-layer removals.
-The certified top-layer path introduced in format 10 remains active; automatic work remains T7.
+The certified top-layer path introduced in format 10 remains active; automatic jobs use the same certified path.
 [Validation](../../docs/validation/quarry-removal-orders.md)
 
-## Planned automated prototype
+## Automated prototype
 
 The [first simulation prototype](../../docs/simulation-notes.md#first-simulation-prototype)
 extends the existing zones with automatic extraction and warehouse delivery as one task,
 including coherent save/reopen during either phase. It uses unlimited food and
 terrain-independent transport with the agreed timing formula. NPC rendering and animation
 are deferred, while client access to task identities, source/yield/destination, authoritative
-phase/status, and timing is required in that prototype. This remains planned automation;
-zone designation alone still starts no work in the current implementation.
+phase/status, and timing is required in that prototype. Automatic gameplay scheduling
+and durable jobs are implemented; task publication through the client boundary remains.
 
 The isolated [quarry supply selector](../../src/voxel_app/quarry_supply.zig) now reads
 registered zone bounds and current source yields, reuses whole-object warehouse candidates,
@@ -455,15 +456,16 @@ and filters current warehouse demand, material, capacity and lifecycle before ra
 the actual source cell. It also supplies the chosen side-halo endpoint and integer haul
 milliseconds/food under the [resolved geometry and timing rules](../../docs/simulation-notes.md#supply-reach-and-actual-haul-distance).
 The selector itself creates no reservation or task. The internal durable job authority
-can explicitly accept one extraction/haul; automatic matching and client task publication
-remain T7. [Quarry Stop/Enable](../../docs/validation/quarry-stop-enable.md) now controls
+accepts extraction/haul for the [automatic scheduler](../../docs/validation/automatic-quarry-scheduling.md),
+which retains top-layer opportunities and wakes them on relevant changes. Client task
+publication remains T7. [Quarry Stop/Enable](../../docs/validation/quarry-stop-enable.md) now controls
 new admission and leaves accepted work intact.
 
 ## Material yields and extraction duration
 
 **Yield/timing agreed 2026-11-26; raw placement selected 2026-12-01.** Manual same-type
 mining, inventory/warehouse transfers, placement, and persistence are implemented alongside
-the shared timing definition. Automatic quarry tasks remain planned under T7. This replaces
+the shared timing definition. Automatic quarry jobs use those same outcomes and durations. This replaces
 the four resources' temporary mining prohibition in the world-generation delivery. No
 processing recipe is required for these yields.
 
@@ -607,8 +609,8 @@ warehouse registrations, blueprint applications/fills and outside destructive ed
 AC28 also preserves affected existing internal roots during another admission and later
 destructive block edits, including below-layer manual mining. Certification, simplified manual
 extraction, and coherent recovery have been implemented since format 10. Format 13 adds the
-durable extraction/haul authority transition and recovery. AC24 and AC29's automatic matching
-and client task publication remain T7.
+durable extraction/haul authority transition and recovery. Automatic matching now runs in
+normal gameplay and headless worlds. AC24 and AC29's client task publication remains T7.
 
 - AC23. GIVEN an otherwise legal manual extraction of any of the four raw resources, inside
   or outside a quarry, WHEN it succeeds THEN the source becomes air and the initially empty
@@ -695,7 +697,7 @@ confirmed zone remain outside this specification.
   integration; provide the NPC 3× duration for later simulation integration (R16, manual portion of AC25).
 - [x] T6. Enable the four same-type manual mining yields with inventory use/transfer, warehouse
   material eligibility, and coherent persistence (R15–R17, AC23). This landed in format 9/schema 1
-  with the explicit material-value extension; current saves require format 14. Automatic matching and client task publication remain T7/AC24.
+  with the explicit material-value extension; current saves require format 14. Automatic matching is implemented; client task publication remains T7/AC24.
 - [ ] T7. Implement the agreed automatic quarry-to-warehouse prototype with save/recovery
   during both phases and client task-state publication, before adding NPC visualization.
 - [x] T8. Implement strict full-volume quarry admission, the external virtual-air support
@@ -703,7 +705,7 @@ confirmed zone remain outside this specification.
   (R18–R21, AC26–AC29). Format 10 activates the certified manual top-layer path, implicit
   certification, derived frontier, and coherent recovery; verified validation is recorded in
   [the activation report](../../docs/validation/certified-quarry-extraction.md). Automatic
-  matching and client task publication remain T7.
+  matching is implemented; client task publication remains T7.
 - [x] T10. Implement a manually driven durable quarry extraction/haul job on the real
   authority: atomic source removal/reservation, one persistent cargo owner/identity,
   extraction-place release, timed handover and recovery through both phases.
@@ -711,6 +713,10 @@ confirmed zone remain outside this specification.
 - [x] T11. Add persistent player-accessible quarry Stop/Enable, lightweight mode publication,
   retry semantics and an authoritative new-start gate while accepted jobs finish (R23).
   [Implementation and validation](../../docs/validation/quarry-stop-enable.md).
+- [x] T12. Schedule quarry-to-warehouse jobs from ordinary registration and demand,
+  retaining bounded event-driven opportunities, fair turns, cold-read isolation,
+  pause/exit fencing and normal-mode headless recovery.
+  [Implementation and validation](../../docs/validation/automatic-quarry-scheduling.md).
 - [x] T9. Permit all four raw materials to be placed with their unchanged actual-material
   support behavior and mining yield (R22, AC30–AC31).
 
@@ -728,7 +734,8 @@ and revisions. An exhaustive cross-layer test compares every `BlockType`'s carri
 capability with player-save encoding and decoding eligibility.
 Known forbidden materials show the ordinary
 rejection immediately without starting a hold; the rejected press must be released before
-another attempt can begin. Automatic quarry tasks remain T7. Strict admission and certified
+another attempt can begin. Automatic quarry jobs use the shared outcome and timing rules;
+client task publication remains T7. Strict admission and certified
 manual extraction are covered by the activation report above.
 
 Raw-resource verification on 2026-12-01:
