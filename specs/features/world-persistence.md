@@ -773,14 +773,19 @@ mechanisms without overriding those contracts.
   passes before readiness, preserving saved ownership without whole-world scans/preloads.
   Runtime cursors/repeat flags remain volatile. See [unfinished world work](deferred-world-work.md)
   for canonical encoding, membership generations, bounds, and validation. Format 4 introduced
-  these keys. The current format-13 gates reject development formats 1–12 without migration. Version 10
+  these keys. The current format-14 gates reject development formats 1–13 without migration. Version 10
   introduced the certified-quarry invariant and derived occupied-layer frontiers on reopen.
   Version 11 captures appended permanent bounds and changed zone chunks in the same transaction;
   empty-chunk updates explicitly remove old occupied cells, and later/failed cuts remain dirty.
   Version 12 saves the common millisecond clock and its nanosecond remainder in global schema 2.
   Version 13 adds quarry sources, cargo and extraction/haul schedules to the warehouse image;
   source removal, promises, phases and time share one transaction. Derived quarry counts
-  and deadlines are rebuilt on restore. See [job validation](../../docs/validation/durable-quarry-jobs.md).
+  and deadlines are rebuilt on restore. Version 14 adds persistent quarry modes and mode revisions,
+  with separate changed-mode entries beside appended records and occupied-chunk replacements.
+  Capture acknowledgment preserves newer toggles, including toggles of newly appended quarries.
+  Stopped quarries retain accepted jobs and permanent claims after recovery. See
+  [job validation](../../docs/validation/durable-quarry-jobs.md) and
+  [mode validation](../../docs/validation/quarry-stop-enable.md).
 
 ## Clarifications
 

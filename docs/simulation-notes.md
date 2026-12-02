@@ -23,9 +23,10 @@ reservations, extraction concurrency, and material-dependent timing. This scope 
 
 The [durable authority slice](validation/durable-quarry-jobs.md) is implemented: an
 internal executor request can start one job, and the common clock completes its
-extraction and haul phases with no observers. Save format 13 recovers its source,
-cargo, promise, phase and schedule together. Automatic matching, quarry Stop/Enable,
-and client task publication remain the next prototype stages.
+extraction and haul phases with no observers. Save format 14 recovers its source,
+cargo, promise, phase and schedule together with the quarry mode. Player-accessible
+[quarry Stop/Enable](validation/quarry-stop-enable.md) is implemented. Automatic
+matching and client task publication remain the next prototype stages.
 
 Food is always available and never depleted, with no dispenser or coverage prerequisite.
 Transport ignores terrain and uses the agreed direct-displacement time calculation;
@@ -384,7 +385,14 @@ Once outstanding operations and deliveries finish, the object remains intact and
 
 The [warehouse lifecycle decision](../specs/features/warehouses.md#q4--empty-is-not-obligation-free-wh-04) applies this rule to both incoming and outgoing automatic deliveries, keeps manual extraction available while stopping/stopped, and requires stopped, empty, obligation-free storage for unregister or material change. Material change preserves registration and stopped status; only explicit Enable reopens automatic admission. Accepted warehouse deliveries finish normally, and save/load retains the stopped intent and outstanding work.
 
-These are gameplay rules, not a selected lifecycle implementation. The scope of general production follow-up obligations, including later output-delivery work, remains under SIM-15. The [game vision](game-vision.md#stopping-reactivating-and-dismantling-objects) records the same lifecycle.
+Quarries implement this lifecycle through Shift+G and the existing client command ledger.
+New registrations are enabled; a saved Stop prevents every new job acceptance, including
+a queued candidate retried after Stop. Accepted extraction and hauling keep their promises
+and finish through handover. Manual mining, permanent claims and structural guarantees
+continue in either mode. Mode changes publish small claim metadata updates and share the
+incremental zone save cut. [Implementation and validation](validation/quarry-stop-enable.md).
+
+The scope of general production follow-up obligations, including later output-delivery work, remains under SIM-15. The [game vision](game-vision.md#stopping-reactivating-and-dismantling-objects) records the same lifecycle.
 
 ## Future warehouse Retire mode
 
@@ -623,7 +631,7 @@ From successful designation onward, no construction outside the quarry may use a
 
 This strict decision supersedes the earlier safe-upper-prefix, first-excluded-level, and ordinary-check fallback rules. Every admitted quarry uses simplified mining throughout. Registration must carry the structural work so ordinary task starts do not repeat outside support searches. A missing destination, warehouse demand, capacity, or food may still pause work; admission guarantees extraction capability and structural safety, not immediate economic readiness.
 
-Later mutations, including manual mining, must preserve the admission guarantee and its extraction-order assumptions before they commit. If a proposed change cannot be shown safe, reject or defer it. Do not commit a change that breaks the guarantee and then fall back to ordinary checks. Destructive block-edit maintenance and certified manual top-layer extraction are implemented. The current format-13 gate retains format 10's guarantee and rejects older worlds through the normal version error; old-save migration, recertification, and a legacy manual mode are absent. Current-format save/reopen preserves the quarry frontier and coherent manual outcomes. The durable extraction/haul authority transition and recovery are implemented; automatic matching and client task publication remain T7.
+Later mutations, including manual mining, must preserve the admission guarantee and its extraction-order assumptions before they commit. If a proposed change cannot be shown safe, reject or defer it. Do not commit a change that breaks the guarantee and then fall back to ordinary checks. Destructive block-edit maintenance and certified manual top-layer extraction are implemented. The current format-14 gate retains format 10's guarantee and rejects older worlds through the normal version error; old-save migration, recertification, and a legacy manual mode are absent. Current-format save/reopen preserves the quarry frontier and coherent manual outcomes. The durable extraction/haul authority transition and recovery are implemented; automatic matching and client task publication remain T7.
 
 **Manual mining in certified quarries:** players may mine below the current automatic layer when a separate pre-commit check proves both the immediate edit and safety of the remaining permitted extraction orders. The authoritative below-layer path performs this check alongside ordinary destruction. A source in the highest occupied layer uses the admission guarantee without per-block outside searches. A harmless lower-layer hole is allowed; one that would strand a surviving internal root after a future peer removal is refused. Automatic extraction will stay top-down.
 

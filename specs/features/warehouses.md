@@ -1804,7 +1804,8 @@ Simulation still needs only immutable definition materials plus progress, not gr
 [PR #64](https://github.com/bacher/zig_engine/pull/64) already made direct blueprint fulfillment
 writes target-local. Application covering and world-data grass machinery can be reused, with
 composed exposure checks and the removal of compaction prerequisites. The construction implementation
-introduced these rules under world format 7; warehouses advance the shared format to 8, and current semantics are described in
+introduced these rules under world format 7; warehouses introduced their shared save section in
+format 8, and current semantics are described in
 [block placement](../../docs/block-placement.md#simulation-time-and-transformations).
 No measured performance gain over the previous architecture is claimed.
 
@@ -2865,8 +2866,10 @@ Q12 selects derived per-chunk WarehouseId/registration/bounds entries over the f
 with at most eight entries per warehouse. They hold no independent stock or active-count
 copy. Client snapshots and layout/collision/GPU caches remain derived. Spatial claims retain
 multiple owners of shared clearance and retire each independently; no per-air-cell record
-is prescribed. World format 8 stores explicit records described in
-[the persistence format](../formats/world-persistence-v1.md), independently of native layout.
+is prescribed. World format 8 introduced explicit warehouse records. Current format 14
+retains format 13's `ZGWARE02` warehouse/quarry-delivery schema and records quarry modes
+in the zone domain. [The persistence format](../formats/world-persistence-v1.md) defines
+the current wire layout independently of native layout.
 
 ### API Changes
 

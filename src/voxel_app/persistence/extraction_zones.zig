@@ -11,11 +11,12 @@ pub const Limits = struct {
     max_changes_bytes: usize = 32 * 1024 * 1024,
     zone_budgets: geometry.Budgets = .{},
 };
-const magic = "ZGEXTR02";
+const magic = "ZGEXTR03";
 const header_size = 24;
-const changes_magic = "ZGEXDL01";
-const changes_header_size = 36;
-const zone_size = 24;
+const changes_magic = "ZGEXDL02";
+const changes_header_size = 40;
+const zone_size = 33;
+const mode_size = 17;
 const chunk_header_size = 14;
 const custom_wire_material = 24;
 
@@ -66,9 +67,9 @@ pub fn admissionBound(state: *const model.State, bounds: model.Bounds, source: [
     size = try std.math.add(usize, size, try std.math.mul(usize, 21, state.material_counts.adaptive_road));
     for (source) |cell| size = try std.math.add(usize, size, maximumCellSize(cell.value));
     if (size > limits.max_bytes) return error.Capacity;
-    const changes_size = try std.math.add(usize, size, changes_header_size - header_size);
+    const changes_size = try std.math.add(usize, try std.math.add(usize, size, changes_header_size - header_size), try std.math.mul(usize, mode_size, records));
     if (changes_size > limits.max_changes_bytes) return error.Capacity;
-    return .{ .size = size, .changes_size = changes_size, .scratch = try changesMemoryBoundCounts(records, records - state.durable_record_count, chunks, chunks) };
+    return .{ .size = size, .changes_size = changes_size, .scratch = try changesMemoryBoundCounts(records, records - state.durable_record_count, chunks, chunks, records) };
 }
 
 fn maximumCellSize(cell: model.OwnedCell) usize {
@@ -106,13 +107,20 @@ pub fn encodeState(allocator: std.mem.Allocator, state: *const model.State, limi
     format.put(u32, bytes, &pos, @intCast(state.records.items.len));
     format.put(u32, bytes, &pos, @intCast(chunk_count));
     for (state.records.items) |record| {
-        try record.bounds.validate(state.world_size, limits.zone_budgets);
-        for (record.bounds.min) |coordinate| format.put(u32, bytes, &pos, coordinate);
-        for (record.bounds.size) |count| format.put(u32, bytes, &pos, count);
+        try writeRecord(bytes, &pos, record, state.world_size, limits);
     }
     for (chunks[0..chunk_count]) |coords| try writeChunk(bytes, &pos, state, coords);
     std.debug.assert(pos == bytes.len);
     return bytes;
+}
+
+fn writeRecord(bytes: []u8, pos: *usize, record: model.Record, world_size: model.Cell, limits: Limits) !void {
+    try record.bounds.validate(world_size, limits.zone_budgets);
+    if (record.mode_revision == 0) return error.InvalidExtractionZone;
+    for (record.bounds.min) |coordinate| format.put(u32, bytes, pos, coordinate);
+    for (record.bounds.size) |count| format.put(u32, bytes, pos, count);
+    format.put(u64, bytes, pos, record.mode_revision);
+    format.put(u8, bytes, pos, @intFromBool(record.enabled));
 }
 
 fn writeChunk(bytes: []u8, pos: *usize, state: *const model.State, coords: model.Cell) !void {
@@ -157,36 +165,49 @@ fn chunkEncodedSize(chunk: *const model.Chunk) !usize {
 /// removed. It visits only durable dirty chunks, never all permanent claims.
 pub fn encodedChangesSize(state: *const model.State, limits: Limits) !usize {
     var size = try std.math.add(usize, changes_header_size, try std.math.mul(usize, zone_size, state.records.items.len - state.durable_record_count));
+    size = try std.math.add(usize, size, try std.math.mul(usize, mode_size, changedModeCount(state)));
     for (state.dirty_chunks.items) |coords| size = try std.math.add(usize, size, try chunkEncodedSize(state.chunk(coords).?));
     if (size > limits.max_changes_bytes) return error.Capacity;
     return size;
 }
 
+fn changedModeCount(state: *const model.State) usize {
+    var count: usize = 0;
+    for (state.dirty_modes.items) |id| {
+        if (id > state.durable_record_count) break;
+        count += 1;
+    }
+    return count;
+}
+
 /// Additional peak beside the two encoded images: the capture's revision
 /// manifest, prepared update descriptors, and conservative old/new native
 /// table/record growth. Counts come from authority, without borrowing Store.
-pub fn changesMemoryBoundCounts(records: usize, appended_records: usize, claimed_chunks: usize, changed_chunks: usize) !usize {
+pub fn changesMemoryBoundCounts(records: usize, appended_records: usize, claimed_chunks: usize, changed_chunks: usize, changed_modes: usize) !usize {
     var bytes = try std.math.add(usize, 512, try std.math.mul(usize, changed_chunks, @sizeOf(model.State.ChunkVersion) + @sizeOf(ChunkUpdate)));
+    bytes = try std.math.add(usize, bytes, try std.math.mul(usize, appended_records + changed_modes, @sizeOf(model.ModeVersion) + @sizeOf(ModeChange)));
     if (appended_records != 0) {
-        bytes = try std.math.add(usize, bytes, try std.math.mul(usize, records, 3 * @sizeOf(model.Bounds)));
+        bytes = try std.math.add(usize, bytes, try std.math.mul(usize, records, 3 * @sizeOf(model.Record)));
         if (changed_chunks != 0) bytes = try std.math.add(usize, bytes, try std.math.mul(usize, claimed_chunks, 256));
     }
     return bytes;
 }
 
 pub fn changesMemoryBound(state: *const model.State) !usize {
-    return changesMemoryBoundCounts(state.records.items.len, state.records.items.len - state.durable_record_count, state.by_chunk.count(), state.dirty_chunks.items.len);
+    return changesMemoryBoundCounts(state.records.items.len, state.records.items.len - state.durable_record_count, state.by_chunk.count(), state.dirty_chunks.items.len, changedModeCount(state));
 }
 
 pub const Capture = struct {
     bytes: []u8,
     versions: []model.State.ChunkVersion,
+    modes: []model.ModeVersion,
     record_count: usize,
     overhead_bytes: usize,
 
     pub fn deinit(self: *Capture, allocator: std.mem.Allocator) void {
         allocator.free(self.bytes);
         allocator.free(self.versions);
+        allocator.free(self.modes);
         self.* = undefined;
     }
 };
@@ -198,6 +219,7 @@ pub const CapturePlan = struct {
     record_base: usize,
     record_count: usize,
     chunk_count: usize,
+    mode_count: usize,
 
     pub fn init(state: *const model.State, limits: Limits) !CapturePlan {
         return .{
@@ -207,6 +229,7 @@ pub const CapturePlan = struct {
             .record_base = state.durable_record_count,
             .record_count = state.records.items.len,
             .chunk_count = state.dirty_chunks.items.len,
+            .mode_count = changedModeCount(state),
         };
     }
 
@@ -215,12 +238,17 @@ pub const CapturePlan = struct {
     /// occupied cells again. The plan owns no borrowed cell storage.
     pub fn encode(self: CapturePlan, allocator: std.mem.Allocator, state: *const model.State, base_revision: u64, limits: Limits) !Capture {
         if (self.revision != state.revision or self.record_base != state.durable_record_count or
-            self.record_count != state.records.items.len or self.chunk_count != state.dirty_chunks.items.len) return error.StaleExtractionZoneCapture;
+            self.record_count != state.records.items.len or self.chunk_count != state.dirty_chunks.items.len or
+            self.mode_count != changedModeCount(state)) return error.StaleExtractionZoneCapture;
         if (self.encoded_size > limits.max_changes_bytes) return error.Capacity;
         const size = self.encoded_size;
         const overhead = self.overhead_bytes;
         const versions = try allocator.alloc(model.State.ChunkVersion, state.dirty_chunks.items.len);
         errdefer allocator.free(versions);
+        const modes = try allocator.alloc(model.ModeVersion, self.mode_count + self.record_count - self.record_base);
+        errdefer allocator.free(modes);
+        for (state.dirty_modes.items[0..self.mode_count], modes[0..self.mode_count]) |id, *mode| mode.* = .{ .id = id, .revision = state.get(id).?.mode_revision };
+        for (state.records.items[self.record_base..], modes[self.mode_count..]) |record, *mode| mode.* = .{ .id = record.id, .revision = record.mode_revision };
         for (state.dirty_chunks.items, versions) |coords, *version| version.* = .{ .coords = coords, .revision = state.chunk(coords).?.persistence_revision };
         std.mem.sort(model.State.ChunkVersion, versions, {}, struct {
             fn less(_: void, a: model.State.ChunkVersion, b: model.State.ChunkVersion) bool {
@@ -236,14 +264,18 @@ pub const CapturePlan = struct {
         format.put(u32, bytes, &pos, @intCast(state.durable_record_count));
         format.put(u32, bytes, &pos, @intCast(state.records.items.len - state.durable_record_count));
         format.put(u32, bytes, &pos, @intCast(versions.len));
+        format.put(u32, bytes, &pos, @intCast(self.mode_count));
         for (state.records.items[state.durable_record_count..]) |record| {
-            try record.bounds.validate(state.world_size, limits.zone_budgets);
-            for (record.bounds.min) |coordinate| format.put(u32, bytes, &pos, coordinate);
-            for (record.bounds.size) |count| format.put(u32, bytes, &pos, count);
+            try writeRecord(bytes, &pos, record, state.world_size, limits);
+        }
+        for (modes[0..self.mode_count]) |mode| {
+            format.put(u64, bytes, &pos, mode.id);
+            format.put(u64, bytes, &pos, mode.revision);
+            format.put(u8, bytes, &pos, @intFromBool(state.get(mode.id).?.enabled));
         }
         for (versions) |version| try writeChunk(bytes, &pos, state, version.coords);
         std.debug.assert(pos == bytes.len);
-        return .{ .bytes = bytes, .versions = versions, .record_count = state.records.items.len, .overhead_bytes = overhead };
+        return .{ .bytes = bytes, .versions = versions, .modes = modes, .record_count = state.records.items.len, .overhead_bytes = overhead };
     }
 };
 
@@ -287,13 +319,12 @@ fn read(allocator: std.mem.Allocator, bytes: []const u8, world_size: model.Cell,
     const chunk_count = try reader.int(u32);
     if (zone_count == 0 or revision == 0 or
         @as(u64, zone_count) * zone_size + @as(u64, chunk_count) * (chunk_header_size + 3) > bytes.len - header_size) return error.InvalidExtractionZone;
-    for (0..zone_count) |_| {
-        var bounds: model.Bounds = undefined;
-        for (&bounds.min) |*coordinate| coordinate.* = try reader.int(u32);
-        for (&bounds.size) |*count| count.* = try reader.int(u32);
+    for (0..zone_count) |i| {
+        const record = try readRecord(&reader, i + 1, world_size, limits);
         if (state) |owned| {
-            _ = try owned.register(allocator, bounds, limits.zone_budgets, &.{});
-        } else try bounds.validate(world_size, limits.zone_budgets);
+            _ = try owned.register(allocator, record.bounds, limits.zone_budgets, &.{});
+            owned.records.items[i] = record;
+        }
     }
     var previous_chunk: ?model.Cell = null;
     for (0..chunk_count) |_| {
@@ -332,7 +363,8 @@ pub fn decodeState(allocator: std.mem.Allocator, bytes: []const u8, world_size: 
 }
 
 const ChunkUpdate = struct { coords: model.Cell, bytes: []u8 };
-const ChangeHeader = struct { base_revision: u64, revision: u64, record_base: u32, records: u32, chunks: u32 };
+const ChangeHeader = struct { base_revision: u64, revision: u64, record_base: u32, records: u32, chunks: u32, modes: u32 };
+const ModeChange = struct { id: model.Id, revision: u64, enabled: bool };
 
 fn readBounds(reader: *format.Reader, world_size: model.Cell, limits: Limits) !model.Bounds {
     var bounds: model.Bounds = undefined;
@@ -340,6 +372,26 @@ fn readBounds(reader: *format.Reader, world_size: model.Cell, limits: Limits) !m
     for (&bounds.size) |*count| count.* = try reader.int(u32);
     try bounds.validate(world_size, limits.zone_budgets);
     return bounds;
+}
+
+fn readMode(reader: *format.Reader, id: model.Id) !ModeChange {
+    const revision = try reader.int(u64);
+    const enabled = try reader.int(u8);
+    if (revision == 0 or enabled > 1) return error.InvalidExtractionZone;
+    return .{ .id = id, .revision = revision, .enabled = enabled == 1 };
+}
+
+fn readRecord(reader: *format.Reader, id: model.Id, world_size: model.Cell, limits: Limits) !model.Record {
+    const bounds = try readBounds(reader, world_size, limits);
+    const mode = try readMode(reader, id);
+    return .{ .id = id, .bounds = bounds, .enabled = mode.enabled, .mode_revision = mode.revision };
+}
+
+fn readModeChange(reader: *format.Reader, previous: *model.Id, maximum: model.Id) !ModeChange {
+    const id = try reader.int(u64);
+    if (id <= previous.* or id > maximum) return error.InvalidExtractionZone;
+    previous.* = id;
+    return readMode(reader, id);
 }
 
 fn readChunk(reader: *format.Reader, previous: *?model.Cell, world_size: model.Cell, allow_empty: bool) !struct { coords: model.Cell, bytes: []const u8, count: u16 } {
@@ -373,11 +425,13 @@ fn readChangeHeader(reader: *format.Reader, limits: Limits) !ChangeHeader {
         .record_base = try reader.int(u32),
         .records = try reader.int(u32),
         .chunks = try reader.int(u32),
+        .modes = try reader.int(u32),
     };
     if (header.revision == 0 or header.revision == header.base_revision or
         @as(u64, header.record_base) + header.records == 0 or
         @as(u64, header.record_base) + header.records > std.math.maxInt(u32) or
-        @as(u64, header.records) * zone_size + @as(u64, header.chunks) * chunk_header_size > reader.bytes.len - changes_header_size) return error.InvalidExtractionZone;
+        header.modes > header.record_base or
+        @as(u64, header.records) * zone_size + @as(u64, header.modes) * mode_size + @as(u64, header.chunks) * chunk_header_size > reader.bytes.len - changes_header_size) return error.InvalidExtractionZone;
     return header;
 }
 
@@ -386,7 +440,9 @@ fn readChangeHeader(reader: *format.Reader, limits: Limits) !ChangeHeader {
 pub fn validateChanges(bytes: []const u8, world_size: model.Cell, limits: Limits) !void {
     var reader: format.Reader = .{ .bytes = bytes };
     const header = try readChangeHeader(&reader, limits);
-    for (0..header.records) |_| _ = try readBounds(&reader, world_size, limits);
+    for (0..header.records) |i| _ = try readRecord(&reader, @as(u64, header.record_base) + i + 1, world_size, limits);
+    var previous_mode: model.Id = 0;
+    for (0..header.modes) |_| _ = try readModeChange(&reader, &previous_mode, header.record_base);
     var previous: ?model.Cell = null;
     for (0..header.chunks) |_| _ = try readChunk(&reader, &previous, world_size, true);
     try reader.done();
@@ -396,13 +452,15 @@ pub const Prepared = struct {
     allocator: std.mem.Allocator,
     revision: u64,
     encoded_size: usize,
-    records: []model.Bounds,
+    records: []model.Record,
+    modes: []ModeChange,
     chunks: []ChunkUpdate,
 
     pub fn deinit(self: *Prepared) void {
         for (self.chunks) |chunk| self.allocator.free(chunk.bytes);
         self.allocator.free(self.chunks);
         self.allocator.free(self.records);
+        self.allocator.free(self.modes);
         self.* = undefined;
     }
 };
@@ -412,7 +470,7 @@ pub const Prepared = struct {
 pub const Snapshot = struct {
     allocator: std.mem.Allocator = std.heap.page_allocator,
     revision: u64 = 0,
-    records: std.ArrayList(model.Bounds) = .empty,
+    records: std.ArrayList(model.Record) = .empty,
     chunks: std.AutoHashMapUnmanaged(model.Cell, []u8) = .empty,
     encoded_size: usize = 0,
 
@@ -434,7 +492,7 @@ pub const Snapshot = struct {
         const records = try reader.int(u32);
         const chunks = try reader.int(u32);
         try self.records.ensureTotalCapacityPrecise(allocator, records);
-        for (0..records) |_| self.records.appendAssumeCapacity(try readBounds(&reader, world_size, limits));
+        for (0..records) |i| self.records.appendAssumeCapacity(try readRecord(&reader, i + 1, world_size, limits));
         try self.chunks.ensureTotalCapacity(allocator, chunks);
         var previous: ?model.Cell = null;
         for (0..chunks) |_| {
@@ -473,9 +531,11 @@ pub const Snapshot = struct {
         format.put(u64, bytes, &pos, self.revision);
         format.put(u32, bytes, &pos, @intCast(self.records.items.len));
         format.put(u32, bytes, &pos, @intCast(keys.len));
-        for (self.records.items) |bounds| {
-            for (bounds.min) |coordinate| format.put(u32, bytes, &pos, coordinate);
-            for (bounds.size) |length| format.put(u32, bytes, &pos, length);
+        for (self.records.items) |record| {
+            for (record.bounds.min) |coordinate| format.put(u32, bytes, &pos, coordinate);
+            for (record.bounds.size) |length| format.put(u32, bytes, &pos, length);
+            format.put(u64, bytes, &pos, record.mode_revision);
+            format.put(u8, bytes, &pos, @intFromBool(record.enabled));
         }
         for (keys) |coords| {
             const chunk = self.chunks.get(coords).?;
@@ -489,7 +549,10 @@ pub const Snapshot = struct {
     pub fn restore(self: *const Snapshot, allocator: std.mem.Allocator, world_size: model.Cell, limits: Limits) !model.State {
         var state = model.State.init(world_size);
         errdefer state.deinit(allocator);
-        for (self.records.items) |bounds| _ = try state.register(allocator, bounds, limits.zone_budgets, &.{});
+        for (self.records.items, 0..) |record, i| {
+            _ = try state.register(allocator, record.bounds, limits.zone_budgets, &.{});
+            state.records.items[i] = record;
+        }
         var chunks = self.chunks.iterator();
         while (chunks.next()) |chunk| {
             var reader: format.Reader = .{ .bytes = chunk.value_ptr.*, .pos = 12 };
@@ -514,9 +577,16 @@ pub const Snapshot = struct {
         if (size == 0) size = header_size;
         size = try std.math.add(usize, size, try std.math.mul(usize, header.records, zone_size));
         const a = self.allocator;
-        const records = try a.alloc(model.Bounds, header.records);
+        const records = try a.alloc(model.Record, header.records);
         errdefer a.free(records);
-        for (records) |*bounds| bounds.* = try readBounds(&reader, world_size, limits);
+        for (records, 0..) |*record, i| record.* = try readRecord(&reader, @as(u64, header.record_base) + i + 1, world_size, limits);
+        const modes = try a.alloc(ModeChange, header.modes);
+        errdefer a.free(modes);
+        var previous_mode: model.Id = 0;
+        for (modes) |*mode| {
+            mode.* = try readModeChange(&reader, &previous_mode, header.record_base);
+            if (mode.revision <= self.records.items[@intCast(mode.id - 1)].mode_revision) return error.InvalidExtractionZone;
+        }
         const chunks = try a.alloc(ChunkUpdate, header.chunks);
         var initialized: usize = 0;
         errdefer {
@@ -539,13 +609,18 @@ pub const Snapshot = struct {
         if (size > limits.max_bytes) return error.Capacity;
         try self.records.ensureUnusedCapacity(a, records.len);
         try self.chunks.ensureUnusedCapacity(a, added);
-        return .{ .allocator = a, .revision = header.revision, .encoded_size = size, .records = records, .chunks = chunks };
+        return .{ .allocator = a, .revision = header.revision, .encoded_size = size, .records = records, .modes = modes, .chunks = chunks };
     }
 
     /// All fallible preparation precedes the WAL footer. Each transferred byte
     /// buffer stays owned by this state until replacement or compaction teardown.
     pub fn apply(self: *Snapshot, prepared: *Prepared) void {
         self.records.appendSliceAssumeCapacity(prepared.records);
+        for (prepared.modes) |mode| {
+            const record = &self.records.items[@intCast(mode.id - 1)];
+            record.enabled = mode.enabled;
+            record.mode_revision = mode.revision;
+        }
         for (prepared.chunks) |*chunk| {
             if (self.chunks.fetchRemove(chunk.coords)) |old| self.allocator.free(old.value);
             if (chunk.bytes.len != 0) {
@@ -661,7 +736,7 @@ fn incrementalRoundtrip(a: std.mem.Allocator) !void {
     var initial = try saved.prepare(first.bytes, world_size, .{});
     defer initial.deinit();
     saved.apply(&initial);
-    state.acknowledgeCapture(first.record_count, first.versions);
+    state.acknowledgeCapture(first.record_count, first.versions, first.modes);
     try std.testing.expectEqual(@as(usize, 0), state.dirty_chunks.items.len);
     const initial_size = saved.encoded_size;
     const initial_revision = saved.revision;
@@ -697,7 +772,7 @@ fn incrementalRoundtrip(a: std.mem.Allocator) !void {
     _ = try state.register(a, .{ .min = .{ 31, 12, 20 }, .size = .{ 1, 1, 1 } }, .{}, &.{});
     try std.testing.expect(state.chunk(model.cellChunk(soil)).?.changesSince(1) == null);
     saved.apply(&update);
-    state.acknowledgeCapture(second.record_count, second.versions);
+    state.acknowledgeCapture(second.record_count, second.versions, second.modes);
     try std.testing.expectEqual(@as(usize, 1), state.dirty_chunks.items.len);
     try std.testing.expectEqual(@as(usize, 2), state.durable_record_count);
     try std.testing.expect(!saved.chunks.contains(model.cellChunk(stone)));
@@ -717,7 +792,7 @@ fn incrementalRoundtrip(a: std.mem.Allocator) !void {
     var tail = try saved.prepare(third.bytes, world_size, .{});
     defer tail.deinit();
     saved.apply(&tail);
-    state.acknowledgeCapture(third.record_count, third.versions);
+    state.acknowledgeCapture(third.record_count, third.versions, third.modes);
     try std.testing.expectEqual(@as(usize, 0), state.dirty_chunks.items.len);
     const canonical = try encodeState(a, &state, .{});
     defer a.free(canonical);
@@ -732,6 +807,126 @@ fn incrementalRoundtrip(a: std.mem.Allocator) !void {
 
 test "incremental extraction zones preserve empty claims tombstones deadlines slopes and later edits through allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, incrementalRoundtrip, .{});
+}
+
+fn incrementalModes(a: std.mem.Allocator) !void {
+    const world_size: model.Cell = .{ 128, 128, 128 };
+    const cell: model.Cell = .{ 10, 10, 20 };
+    var state = model.State.init(world_size);
+    defer state.deinit(a);
+    _ = try state.register(a, .{ .min = cell, .size = .{ 1, 1, 1 } }, .{}, &.{.{ .cell = cell, .value = .{ .material = .stone } }});
+    _ = try state.register(a, .{ .min = .{ 11, 10, 20 }, .size = .{ 1, 1, 1 } }, .{}, &.{});
+    var saved: Snapshot = .{ .allocator = a };
+    defer saved.deinit();
+    var first = try encodeChanges(a, &state, 0, .{});
+    defer first.deinit(a);
+    var initial = try saved.prepare(first.bytes, world_size, .{});
+    defer initial.deinit();
+    saved.apply(&initial);
+    state.acknowledgeCapture(first.record_count, first.versions, first.modes);
+    const buffer = saved.chunks.get(model.cellChunk(cell)).?.ptr;
+    _ = try state.setEnabled(2, false);
+    _ = try state.setEnabled(1, false);
+    // A mode capture must not even inspect unchanged occupied cells.
+    state.cellPtr(cell).?.material = .water;
+    var stopped = encodeChanges(a, &state, saved.revision, .{}) catch |err| {
+        state.cellPtr(cell).?.material = .stone;
+        return err;
+    };
+    state.cellPtr(cell).?.material = .stone;
+    defer stopped.deinit(a);
+    try std.testing.expectEqual(@as(usize, changes_header_size + 2 * mode_size), stopped.bytes.len);
+    try std.testing.expectEqual(@as(usize, 0), stopped.versions.len);
+    try validateChanges(stopped.bytes, world_size, .{});
+    var metadata = try saved.prepare(stopped.bytes, world_size, .{});
+    defer metadata.deinit();
+    _ = try state.setEnabled(1, true);
+    try std.testing.expect(state.removeCell(cell));
+    _ = try state.register(a, .{ .min = .{ 12, 10, 20 }, .size = .{ 1, 1, 1 } }, .{}, &.{});
+    _ = try state.setEnabled(3, false);
+    saved.apply(&metadata);
+    state.acknowledgeCapture(stopped.record_count, stopped.versions, stopped.modes);
+    try std.testing.expect(buffer == saved.chunks.get(model.cellChunk(cell)).?.ptr);
+    try std.testing.expectEqualSlices(model.Id, &.{ 1, 3 }, state.dirty_modes.items);
+    var older = try saved.restore(a, world_size, .{});
+    defer older.deinit(a);
+    try std.testing.expect(!older.get(1).?.enabled and !older.get(2).?.enabled);
+    try std.testing.expect(older.cellAt(cell) != null);
+    var tail = try encodeChanges(a, &state, saved.revision, .{});
+    defer tail.deinit(a);
+    try std.testing.expectEqual(@as(usize, changes_header_size + zone_size + mode_size + chunk_header_size), tail.bytes.len);
+    var prepared = try saved.prepare(tail.bytes, world_size, .{});
+    defer prepared.deinit();
+    // The older cut introduces quarry 3, but must not clear a later toggle of
+    // that newly appended identity when its record count is acknowledged.
+    _ = try state.setEnabled(3, true);
+    saved.apply(&prepared);
+    state.acknowledgeCapture(tail.record_count, tail.versions, tail.modes);
+    try std.testing.expectEqualSlices(model.Id, &.{3}, state.dirty_modes.items);
+    try std.testing.expectEqual(@as(usize, 0), state.dirty_chunks.items.len);
+    var restored = try saved.restore(a, world_size, .{});
+    defer restored.deinit(a);
+    try std.testing.expect(restored.get(1).?.enabled and !restored.get(2).?.enabled and !restored.get(3).?.enabled);
+    try std.testing.expectEqual(null, restored.cellAt(cell));
+    var enabled = try encodeChanges(a, &state, saved.revision, .{});
+    defer enabled.deinit(a);
+    var final_mode = try saved.prepare(enabled.bytes, world_size, .{});
+    defer final_mode.deinit();
+    saved.apply(&final_mode);
+    state.acknowledgeCapture(enabled.record_count, enabled.versions, enabled.modes);
+    try std.testing.expectEqual(@as(usize, 0), state.dirty_modes.items.len);
+    const canonical = try encodeState(a, &state, .{});
+    defer a.free(canonical);
+    const persisted = try saved.encode(a);
+    defer a.free(persisted);
+    try std.testing.expectEqualSlices(u8, canonical, persisted);
+    var decoded = try decodeState(a, persisted, world_size, .{});
+    defer decoded.deinit(a);
+    try std.testing.expectEqualDeep(state.records.items, decoded.records.items);
+}
+
+test "quarry mode incremental saves retain overlapping toggles bounds tombstones and occupied buffers through allocation failures" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, incrementalModes, .{});
+}
+
+test "quarry mode codec rejects invalid full and incremental flags revisions identities and truncated metadata atomically" {
+    const a = std.testing.allocator;
+    const world_size: model.Cell = .{ 128, 128, 128 };
+    var state = model.State.init(world_size);
+    defer state.deinit(a);
+    _ = try state.register(a, .{ .min = .{ 10, 10, 20 }, .size = .{ 1, 1, 1 } }, .{}, &.{});
+    const full = try encodeState(a, &state, .{});
+    defer a.free(full);
+    var saved = try Snapshot.decode(a, full, world_size, .{});
+    defer saved.deinit();
+    state.finishRestore(state.revision);
+    _ = try state.setEnabled(1, false);
+    var change = try encodeChanges(a, &state, saved.revision, .{});
+    defer change.deinit(a);
+    for (0..change.bytes.len) |length| {
+        if (saved.prepare(change.bytes[0..length], world_size, .{})) |value| {
+            var invalid = value;
+            invalid.deinit();
+            return error.AcceptedPartialMode;
+        } else |_| {}
+        try std.testing.expect(saved.records.items[0].enabled);
+    }
+    const flag_offset = changes_header_size + 16;
+    change.bytes[flag_offset] = 2;
+    try std.testing.expectError(error.InvalidExtractionZone, saved.prepare(change.bytes, world_size, .{}));
+    change.bytes[flag_offset] = 0;
+    std.mem.writeInt(u64, change.bytes[changes_header_size + 8 ..][0..8], 0, .little);
+    try std.testing.expectError(error.InvalidExtractionZone, saved.prepare(change.bytes, world_size, .{}));
+    std.mem.writeInt(u64, change.bytes[changes_header_size + 8 ..][0..8], 1, .little);
+    try std.testing.expectError(error.InvalidExtractionZone, saved.prepare(change.bytes, world_size, .{}));
+    std.mem.writeInt(u64, change.bytes[changes_header_size + 8 ..][0..8], 2, .little);
+    std.mem.writeInt(u64, change.bytes[changes_header_size..][0..8], 2, .little);
+    try std.testing.expectError(error.InvalidExtractionZone, saved.prepare(change.bytes, world_size, .{}));
+    full[header_size + 32] = 2;
+    try std.testing.expectError(error.InvalidExtractionZone, decodeState(a, full, world_size, .{}));
+    full[header_size + 32] = 1;
+    std.mem.writeInt(u64, full[header_size + 24 ..][0..8], 0, .little);
+    try std.testing.expectError(error.InvalidExtractionZone, decodeState(a, full, world_size, .{}));
 }
 
 test "incremental extraction zones reject replacement images malformed counts and partial updates" {
@@ -782,7 +977,7 @@ test "incremental extraction capture and writer leave an unchanged occupied chun
     var initial = try saved.prepare(first.bytes, world_size, .{});
     defer initial.deinit();
     saved.apply(&initial);
-    state.acknowledgeCapture(first.record_count, first.versions);
+    state.acknowledgeCapture(first.record_count, first.versions, first.modes);
     const previous_buffer = saved.chunks.get(model.cellChunk(untouched)).?.ptr;
     try state.setGrass(a, changed, 100);
     // Poison only the unmodified live image. A full traversal would reject it;
@@ -818,7 +1013,7 @@ test "incremental extraction capture plan rejects edits and durable acknowledgme
     defer capture.deinit(a);
     try std.testing.expectEqual(plan.encoded_size, capture.bytes.len);
     try std.testing.expectEqual(plan.overhead_bytes, capture.overhead_bytes);
-    state.acknowledgeCapture(capture.record_count, capture.versions);
+    state.acknowledgeCapture(capture.record_count, capture.versions, capture.modes);
     try std.testing.expectError(error.StaleExtractionZoneCapture, plan.encode(a, &state, 0, .{}));
 }
 

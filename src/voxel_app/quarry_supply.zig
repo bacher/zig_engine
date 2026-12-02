@@ -180,7 +180,7 @@ pub const Cache = struct {
     fn refresh(self: *Cache, allocator: std.mem.Allocator, state: *const warehouses.State, quarry: zones.Record) std.mem.Allocator.Error!void {
         if (self.warehouse_owner == state and self.world_session == state.world_session and
             std.meta.eql(self.world_size, state.world_size) and self.geometry_revision == state.geometry_revision and
-            self.quarry != null and std.meta.eql(self.quarry.?, quarry)) return;
+            self.quarry != null and self.quarry.?.id == quarry.id and std.meta.eql(self.quarry.?.bounds, quarry.bounds)) return;
 
         var replacement: std.ArrayList(Candidate) = .empty;
         errdefer replacement.deinit(allocator);
@@ -236,6 +236,7 @@ pub const Cache = struct {
         if (!std.meta.eql(source_state.world_size, destination_state.world_size)) return error.WorldMismatch;
         const quarry = source_state.get(quarry_id) orelse return error.MissingQuarry;
         if (!quarry.bounds.contains(source_state.world_size[0], source_cell)) return error.InvalidSource;
+        if (!quarry.enabled) return null;
         const source = source_state.cellAt(source_cell) orelse return null;
         const yielded = outcome.forSource(source.material) orelse return null;
         try self.refresh(allocator, destination_state, quarry);
@@ -431,6 +432,25 @@ test "quarry supply reads demand incoming material stop and active capacity with
     try std.testing.expectEqual(generation, f.destination.geometry_revision);
     try std.testing.expect(candidates == f.cache.candidates.items.ptr);
     try f.destination.validate(std.testing.allocator);
+}
+
+test "quarry mode stop and enable reuse supply geometry without allocating" {
+    var f = Fixture.init(.{ 512, 256, 128 });
+    defer f.deinit();
+    const cell: Cell = .{ 300, 100, 20 };
+    const quarry = try f.quarry(.{ .min = cell, .size = .{ 1, 1, 1 } }, &.{.{ .cell = cell, .value = .{ .material = .stone } }});
+    const destination = try f.warehouse(.{ 305, 100, 20 }, .{ 1, 1 }, .crushed_stone);
+    try std.testing.expect((try f.select(quarry.id, cell)).?.destination.eql(destination.identity));
+    const candidates = f.cache.candidates.items.ptr;
+    const discovery = f.cache.discovery;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    _ = try f.source.setEnabled(quarry.id, false);
+    try std.testing.expectEqual(null, try f.cache.select(failing.allocator(), &f.source, &f.destination, quarry.id, cell));
+    _ = try f.source.setEnabled(quarry.id, true);
+    try std.testing.expect((try f.cache.select(failing.allocator(), &f.source, &f.destination, quarry.id, cell)).?.destination.eql(destination.identity));
+    try std.testing.expect(candidates == f.cache.candidates.items.ptr);
+    try std.testing.expectEqualDeep(discovery, f.cache.discovery);
+    try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
 }
 
 test "quarry supply refreshes removed and new identities and preserves a cache on allocation failure" {

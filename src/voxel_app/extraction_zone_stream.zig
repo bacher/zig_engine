@@ -36,15 +36,19 @@ pub const Delta = struct {
     base_revision: u64,
     revision: u64,
     /// Sorted local indices. Each index occurs once with its final value, or
-    /// null when its terrain has been excavated. Claims stay in the baseline.
+    /// null when its terrain has been excavated. Claim membership stays in the baseline.
     changes: []const Change,
+    /// Complete claim metadata when its mode changed. Bounds/identities are
+    /// immutable here; new claims still require an ordinary paired baseline.
+    claims: []const Record = &.{},
 
     pub fn estimatedOwnedBytes(self: Delta) usize {
-        return self.changes.len * @sizeOf(Change);
+        return self.changes.len * @sizeOf(Change) + self.claims.len * @sizeOf(Record);
     }
 
     pub fn deinit(self: *Delta, allocator: std.mem.Allocator) void {
         allocator.free(self.changes);
+        allocator.free(self.claims);
         self.* = undefined;
     }
 };
@@ -101,10 +105,14 @@ pub fn snapshot(allocator: std.mem.Allocator, state: *const state_module.State, 
 }
 
 pub fn deltaBytes(state: *const state_module.State, coords: state_module.Cell, base_revision: u64) ?usize {
+    return if (deltaSummary(state, coords, base_revision)) |summary| summary.bytes else null;
+}
+
+pub fn deltaSummary(state: *const state_module.State, coords: state_module.Cell, base_revision: u64) ?struct { bytes: usize, cells: usize } {
     const chunk = state.chunk(coords) orelse return null;
     var indices: [state_module.Chunk.history_capacity]BlockIndex = undefined;
     const changed = changedIndices(chunk, base_revision, &indices) orelse return null;
-    return changed.len * @sizeOf(Change);
+    return .{ .bytes = changed.cells.len * @sizeOf(Change) + (if (changed.modes) chunk.claims.items.len * @sizeOf(Record) else 0), .cells = changed.cells.len };
 }
 
 /// Null means there is no forward delta from this revision. Check the current
@@ -113,9 +121,12 @@ pub fn delta(allocator: std.mem.Allocator, state: *const state_module.State, coo
     const chunk = state.chunk(coords) orelse return null;
     var indices: [state_module.Chunk.history_capacity]BlockIndex = undefined;
     const changed = changedIndices(chunk, base_revision, &indices) orelse return null;
-    std.mem.sort(BlockIndex, changed, {}, std.sort.asc(BlockIndex));
-    const changes = try allocator.alloc(Change, changed.len);
-    for (changes, changed) |*change, index| change.* = .{ .index = index, .value = chunk.cells.get(index) };
+    std.mem.sort(BlockIndex, changed.cells, {}, std.sort.asc(BlockIndex));
+    const changes = try allocator.alloc(Change, changed.cells.len);
+    errdefer allocator.free(changes);
+    for (changes, changed.cells) |*change, index| change.* = .{ .index = index, .value = chunk.cells.get(index) };
+    const claims = try allocator.alloc(Record, if (changed.modes) chunk.claims.items.len else 0);
+    for (claims, chunk.claims.items[0..claims.len]) |*record, id| record.* = state.get(id).?;
     return .{
         .chunk_id = chunk_id,
         .subscription_id = subscription_id,
@@ -123,18 +134,23 @@ pub fn delta(allocator: std.mem.Allocator, state: *const state_module.State, coo
         .base_revision = base_revision,
         .revision = chunk.revision,
         .changes = changes,
+        .claims = claims,
     };
 }
 
-fn changedIndices(chunk: *const state_module.Chunk, base_revision: u64, indices: *[state_module.Chunk.history_capacity]BlockIndex) ?[]BlockIndex {
+fn changedIndices(chunk: *const state_module.Chunk, base_revision: u64, indices: *[state_module.Chunk.history_capacity]BlockIndex) ?struct { cells: []BlockIndex, modes: bool } {
     var history = chunk.changesSince(base_revision) orelse return null;
     var count: usize = 0;
-    while (history.next()) |index| {
-        if (std.mem.indexOfScalar(BlockIndex, indices[0..count], index) != null) continue;
-        indices[count] = index;
-        count += 1;
-    }
-    return indices[0..count];
+    var modes = false;
+    while (history.next()) |change| switch (change) {
+        .modes => modes = true,
+        .cell => |index| {
+            if (std.mem.indexOfScalar(BlockIndex, indices[0..count], index) != null) continue;
+            indices[count] = index;
+            count += 1;
+        },
+    };
+    return .{ .cells = indices[0..count], .modes = modes };
 }
 
 fn publicationScenario(a: std.mem.Allocator) !void {
@@ -205,4 +221,30 @@ test "extraction zone stream bounds history and falls back for an expired base" 
     try std.testing.expectEqual(null, deltaBytes(&state, coords, base));
     try std.testing.expectEqual(@as(?usize, @sizeOf(Change)), deltaBytes(&state, coords, base + 1));
     try std.testing.expectEqual(null, deltaBytes(&state, coords, state.revisionAt(coords)));
+}
+
+test "quarry mode stream sends only claim metadata and coalesces it with later cell edits" {
+    const a = std.testing.allocator;
+    var state = state_module.State.init(.{ 128, 128, 128 });
+    defer state.deinit(a);
+    const cell: state_module.Cell = .{ 10, 10, 20 };
+    _ = try state.register(a, .{ .min = cell, .size = .{ 1, 1, 1 } }, .{}, &.{.{ .cell = cell, .value = .{ .material = .stone } }});
+    const coords = state_module.cellChunk(cell);
+    var baseline = try snapshot(a, &state, coords, 1, 2, 3);
+    defer baseline.deinit(a);
+    _ = try state.setEnabled(1, false);
+    var stopped = (try delta(a, &state, coords, 1, 2, 3, baseline.revision)).?;
+    defer stopped.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), stopped.changes.len);
+    try std.testing.expectEqual(@as(usize, @sizeOf(Record)), stopped.estimatedOwnedBytes());
+    try std.testing.expectEqual(false, stopped.claims[0].enabled);
+    try std.testing.expect(baseline.claims[0].enabled);
+    try std.testing.expect(state.removeCell(cell));
+    _ = try state.setEnabled(1, true);
+    var combined = (try delta(a, &state, coords, 1, 2, 4, baseline.revision)).?;
+    defer combined.deinit(a);
+    try std.testing.expectEqual(@as(usize, 1), combined.changes.len);
+    try std.testing.expectEqual(null, combined.changes[0].value);
+    try std.testing.expect(combined.claims[0].enabled);
+    try std.testing.expectEqual(@as(u64, 3), combined.claims[0].mode_revision);
 }

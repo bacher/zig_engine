@@ -34,7 +34,7 @@ versions only, not intermediate development builds, including builds between rel
 
 The game runs one current gameplay/construction logic. It does not select historical rules
 from a world or blueprint. Compatibility with older file encodings is separate: the current
-implementation reads and writes format 13. Formats 1–12 are incompatible development
+implementation reads and writes format 14. Formats 1–13 are incompatible development
 saves and are rejected as whole worlds. The base and WAL readers enforce the supported inclusive
 range through `minimum_readable_version` and `current_write_version`.
 
@@ -49,9 +49,16 @@ current game logic.
 Metal ore, limestone, clay, and coal use their existing IDs 16–19 in the one-slot
 inventory, warehouse stock, and accepted delivery cargo. This extends the allowed material
 values without changing inventory schema 1. The extension originally landed in format 9;
-format 13 keeps those IDs and their ordinary placement/support rules.
+format 14 keeps those IDs and their ordinary placement/support rules.
 
-Version 13 stores one quarry extraction/haul job in the accepted-delivery image,
+Version 14 adds each quarry's enabled/stopped mode and metadata revision. `ZGEXTR03`
+base records retain bounds and mode; `ZGEXDL02` updates carry appended records,
+changed modes and occupied-chunk replacements separately. Mode-only saves leave
+occupied buffers untouched. Capture acknowledgments compare mode revisions so an
+older save cannot clear a later toggle. The shared cut also preserves job phases,
+reservations and manual edits. [Quarry Stop/Enable validation](validation/quarry-stop-enable.md).
+
+Version 13 introduced one quarry extraction/haul job in the accepted-delivery image,
 including cargo, both start timestamps, deadlines, endpoint and fixed travel cost.
 The shared WAL captures the removed source, terrain/zone effects, reservation and
 job phase together. Recovery validates the source and destination relationships and
@@ -66,7 +73,7 @@ progress, and preserves fractional terrain boundaries through compaction and reo
 
 Version 10 introduced certified quarry extraction. All supported quarries were admitted and
 maintained under the full extraction guarantee; no per-zone certificate or legacy manual
-mode is saved. Its `ZGEXTR02` zone schema removes the obsolete resource mask. Restore validates
+mode is saved. Its initial `ZGEXTR02` zone schema removed the obsolete resource mask. Restore validates
 supported outcomes, unique ownership, terrain holes, and exclusion of immutable floor cells,
 then rebuilds layer counts/frontiers from sparse occupied cells. It preserves certification
 through the coherent writer history without replaying structural admission. Base and journal

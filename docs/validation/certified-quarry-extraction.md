@@ -66,8 +66,10 @@ readers report `UnsupportedFormat` for versions 9 and 10 before world effects, p
 rejected files.
 WAL classification follows recognizable-envelope, world-identity, and header-digest checks;
 a damaged version byte with a stale digest reports `Corruption` instead of incompatibility.
-The current full base/initial zone image remains `ZGEXTR02`; each zone stores just its
-24-byte bounds, with creation order determining identity. The historical resource mask is removed. There is no per-zone
+The format-10 full base/initial zone image used `ZGEXTR02`, storing 24-byte bounds
+with creation order determining identity. Current format 14 uses `ZGEXTR03` and adds
+the enabled/stopped mode and its metadata revision; [mode changes](quarry-stop-enable.md)
+retain the same certification guarantee. The historical resource mask is removed. There is no per-zone
 certificate, migration, background recertification, or legacy manual mode. Format-11 WAL
 updates append bounds and replace only changed chunks; this retains the same certified
 registration and mutation history guarantee.

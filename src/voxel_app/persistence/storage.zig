@@ -369,7 +369,7 @@ pub const Store = struct {
         return self.beginSnapshotWithZones(sequence, global, players, player_count, changed_count, blueprint_changes, pending_work, warehouses, null);
     }
 
-    /// A non-null zone value is an incremental ZGEXDL01 update. Empty bytes do
+    /// A non-null zone value is an incremental ZGEXDL02 update. Empty bytes do
     /// not clear permanent claims; null retains the preceding zone cut.
     pub fn beginSnapshotWithZones(self: *Store, sequence: u64, global: []const u8, players: []const u8, player_count: u64, changed_count: u64, blueprint_changes: []const u8, pending_work: []const u8, warehouses: ?[]const u8, zones: ?[]const u8) !void {
         if (self.phase != .ready or self.transaction != null) return error.WriterBusy;
@@ -2299,6 +2299,10 @@ test "durable quarry job rejects version twelve worlds read only at base and WAL
     try rejectDevelopmentVersion(12);
 }
 
+test "quarry mode rejects version thirteen worlds read only at base and WAL gates" {
+    try rejectDevelopmentVersion(13);
+}
+
 test "damaged WAL version bytes are corruption before compatibility classification" {
     const a = std.testing.allocator;
     var model = io.Model.init(a);
@@ -2321,7 +2325,7 @@ test "damaged WAL version bytes are corruption before compatibility classificati
         wal.write(&original_header, 0) catch unreachable;
         f.store = Store.open(a, f.path, .{}) catch unreachable;
     }
-    for ([_]u32{ 9, 10, 11, 12, format.current_write_version + 1 }) |version| {
+    for ([_]u32{ 9, 10, 11, 12, 13, format.current_write_version + 1 }) |version| {
         var damaged = original_header;
         put(u32, &damaged, 8, version);
         try wal.write(&damaged, 0);
@@ -2802,11 +2806,11 @@ const IncrementalZoneTest = struct {
         const global = format.encodeGlobal(.{ .milliseconds = tick });
         try store.beginSnapshotWithZones(store.sequence + 1, &global, player, @intFromBool(player.len != 0), 0, &.{}, &.{}, null, capture.bytes);
         _ = try store.commitSnapshot();
-        state.acknowledgeCapture(capture.record_count, capture.versions);
+        state.acknowledgeCapture(capture.record_count, capture.versions, capture.modes);
     }
 };
 
-test "incremental extraction WAL torn prefixes and footer preserve the previous terrain-independent player and zone cut for retry" {
+test "quarry mode incremental WAL torn prefixes and footer preserve the previous player and zone cut for retry" {
     const a = std.testing.allocator;
     const T = IncrementalZoneTest;
     const old_player = try format.encodePlayer(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
@@ -2819,6 +2823,7 @@ test "incremental extraction WAL torn prefixes and footer preserve the previous 
         defer state.deinit(a);
         try T.commit(&f.store, &state, 10, &old_player);
         try std.testing.expect(state.removeCell(T.first));
+        _ = try state.setEnabled(1, false);
         var capture = try zone_records.encodeChanges(a, &state, f.store.zones.revision, .{});
         defer capture.deinit(a);
         const global = format.encodeGlobal(.{ .milliseconds = 20 });
@@ -2840,9 +2845,13 @@ test "incremental extraction WAL torn prefixes and footer preserve the previous 
         var before = try f.store.zones.restore(a, T.world_size, .{});
         defer before.deinit(a);
         try std.testing.expect(before.cellAt(T.first) != null);
+        try std.testing.expect(before.get(1).?.enabled);
         try std.testing.expectEqual(@as(usize, 1), state.dirty_chunks.items.len);
+        try std.testing.expectEqual(@as(usize, 1), state.dirty_modes.items.len);
         try T.commit(&f.store, &state, 20, &new_player);
         try std.testing.expectEqual(@as(usize, 0), state.dirty_chunks.items.len);
+        try std.testing.expectEqual(@as(usize, 0), state.dirty_modes.items.len);
+        try std.testing.expect(!f.store.zones.records.items[0].enabled);
         try std.testing.expectEqualSlices(u8, &new_player, f.store.players);
         try std.testing.expect(!f.store.zones.chunks.contains(T.model.cellChunk(T.first)));
         try std.testing.expectEqual(@as(usize, 1), f.store.zones.records.items.len);
@@ -2851,7 +2860,7 @@ test "incremental extraction WAL torn prefixes and footer preserve the previous 
     }
 }
 
-test "incremental extraction WAL compaction freezes old buffers and save-as exports the complete latest image" {
+test "quarry mode incremental WAL compaction freezes old buffers and save-as exports the complete latest image" {
     const a = std.testing.allocator;
     const T = IncrementalZoneTest;
     var f = try Fixture.init();
@@ -2864,8 +2873,11 @@ test "incremental extraction WAL compaction freezes old buffers and save-as expo
     defer if (compact_alive) compact.deinit();
     try std.testing.expect(state.removeCell(T.first));
     try state.setGrass(a, T.second, 4242);
+    _ = try state.setEnabled(1, false);
     try T.commit(&f.store, &state, 20, &.{});
     try std.testing.expect(compact.store.zones.chunks.contains(T.model.cellChunk(T.first)));
+    try std.testing.expect(compact.store.zones.records.items[0].enabled);
+    try std.testing.expect(!f.store.zones.records.items[0].enabled);
     try compact.run();
     try f.store.installCompaction(&compact);
     try std.testing.expectEqual(@as(u64, 1), f.store.base_sequence);
