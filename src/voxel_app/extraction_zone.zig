@@ -8,6 +8,30 @@ pub const Cell = [3]u32;
 pub const Budgets = capture.Budgets;
 pub const BoundsError = error{ InvalidBounds, CellBudget, ChunkBudget, Overflow };
 
+/// Manage a permanent claim within the designation tool's 30 metre range,
+/// including an exhausted box. No physical block or line of sight is required.
+pub fn withinManagementReach(world: *const engine.WorldLayout, bounds: Bounds, viewpoint: engine.world_math.Position) bool {
+    inline for (0..3) |axis| if (!std.math.isFinite(viewpoint[axis]) or @abs(viewpoint[axis]) >= 0x1p62) return false;
+    const width: f64 = @floatFromInt(world.size_in_blocks[0]);
+    var wrapped = viewpoint;
+    // Reduce before adding small storage offsets, which can disappear in f64
+    // at a large but valid wrapped viewpoint.
+    wrapped[0] = @mod(wrapped[0], width);
+    const origin: engine.world_math.Position = @floatFromInt(world.origin_chunk);
+    const eye = wrapped + origin * @as(engine.world_math.Position, @splat(chunk_size));
+    const x = @mod(eye[0] - @as(f64, @floatFromInt(bounds.min[0])), width);
+    const size_x: f64 = @floatFromInt(bounds.size[0]);
+    const dx = @min(@max(0, x - size_x), width - x);
+    var distance_squared = dx * dx;
+    inline for (1..3) |axis| {
+        const minimum: f64 = @floatFromInt(bounds.min[axis]);
+        const maximum: f64 = minimum + @as(f64, @floatFromInt(bounds.size[axis]));
+        const d = eye[axis] - std.math.clamp(eye[axis], minimum, maximum);
+        distance_squared += d * d;
+    }
+    return distance_squared <= capture.range_squared;
+}
+
 pub const Bounds = struct {
     /// X starts in canonical storage coordinates and advances through the seam.
     /// Each size counts both selected endpoints. Y and Z are finite.
@@ -159,4 +183,35 @@ test "extraction budgets use inclusive volume and distinct aligned chunks indepe
     try std.testing.expectEqual(null, chunks.next());
     const huge: Bounds = .{ .min = .{ 0, 0, 0 }, .size = .{ 1 << 30, 1 << 30, 1 << 30 } };
     try std.testing.expectError(error.Overflow, huge.validate(.{ 1 << 31, 1 << 30, 1 << 30 }, .{}));
+}
+
+test "quarry mode management reach uses permanent wrapped bounds and a finite inclusive thirty metre range" {
+    const world = try engine.WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const origin: engine.world_math.Position = @floatFromInt(world.origin_chunk * @as(@Vector(3, i32), @splat(chunk_size)));
+    const bounds: Bounds = .{ .min = .{ 127, 10, 20 }, .size = .{ 2, 1, 1 } };
+    for ([_]f64{ -256, 0, 128, 1280000000000 }) |trip| {
+        try std.testing.expect(withinManagementReach(&world, bounds, engine.world_math.Position{ trip, 10.5, 20.5 } - origin));
+        try std.testing.expect(withinManagementReach(&world, bounds, engine.world_math.Position{ trip + 31, 10.5, 20.5 } - origin));
+        // Use a representable difference even at the largest wrapped trip.
+        try std.testing.expect(!withinManagementReach(&world, bounds, engine.world_math.Position{ trip + 31.5, 10.5, 20.5 } - origin));
+    }
+    try std.testing.expect(withinManagementReach(&world, bounds, engine.world_math.Position{ 0, 41, 20.5 } - origin));
+    try std.testing.expect(!withinManagementReach(&world, bounds, engine.world_math.Position{ 0, 41.00001, 20.5 } - origin));
+    for ([_]f64{ std.math.nan(f64), std.math.inf(f64), 0x1p62 }) |invalid| try std.testing.expect(!withinManagementReach(&world, bounds, .{ invalid, 10.5, 20.5 }));
+}
+
+test "quarry mode management reach agrees at equivalent positions after very large wrapped trips" {
+    const world = try engine.WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const origin: engine.world_math.Position = @floatFromInt(world.origin_chunk * @as(@Vector(3, i32), @splat(chunk_size)));
+    const baseline: engine.world_math.Position = .{ 0, 10.5 - origin[1], 20.5 - origin[2] };
+    for ([_]u32{ 0, 64 }) |minimum_x| {
+        const bounds: Bounds = .{ .min = .{ minimum_x, 10, 20 }, .size = .{ 1, 1, 1 } };
+        const expected = withinManagementReach(&world, bounds, baseline);
+        try std.testing.expectEqual(minimum_x == 64, expected);
+        for ([_]f64{ -0x1p61, -0x1p60, -0x1p59, 0x1p59, 0x1p60, 0x1p61 }) |trip| {
+            var viewpoint = baseline;
+            viewpoint[0] = trip;
+            try std.testing.expectEqual(expected, withinManagementReach(&world, bounds, viewpoint));
+        }
+    }
 }

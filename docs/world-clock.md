@@ -75,10 +75,11 @@ Coordinated overload slowdown and task scheduling remain later work.
 
 ## Persistence and cadence
 
-Save format 12 replaces global schema 1's terrain tick with schema 2: `u16` schema 2,
+Save format 12 introduced global schema 2 in place of schema 1's terrain tick: `u16` schema 2,
 `u64` milliseconds, and `u32` nanosecond remainder, exactly 14 little-endian bytes.
-Remainders of 1,000,000 or more are invalid. Formats 1–11 are rejected by both base
-and WAL version gates without migration or rewriting.
+Remainders of 1,000,000 or more are invalid. Current format 14 retains this clock schema
+and adds persistent quarry modes; formats 1–13 are rejected by both base and WAL
+version gates without migration or rewriting.
 
 The authority copies its current clock into the existing capture job alongside terrain,
 players, inventories, construction, warehouses and extraction zones. `worldTime()`

@@ -9,7 +9,10 @@ Format 11 captures appended permanent bounds and only changed zone chunks in the
 its complete occupied image; a zero-cell image removes its old cells. Bounds and one-based
 IDs remain permanent, including all-air/exhausted claims. The writer prepares/applies only
 changed encoded buffers inside the existing terrain/player/warehouse/global WAL transaction.
-Compaction and save-as still construct a canonical full `ZGEXTR02` base image.
+The benchmark below records format 11 and its `ZGEXTR02` base image. Current
+format 14 retains incremental occupied chunks and adds separate changed-mode
+entries in `ZGEXDL02`; compaction and save-as assemble `ZGEXTR03`. Ordinary
+Stop/Enable captures no occupied chunks. [Mode validation](quarry-stop-enable.md).
 
 The benchmark uses the default capture/store limits, the Zig test allocator, and the flat
 generator with seed zero in a 512×256×8-chunk world. Every case creates three disposable
@@ -39,8 +42,10 @@ Zone/WAL byte counts are actual encoded update and transaction file sizes, exclu
 same current state encoded canonically. “Full WAL model” substitutes that complete zone
 image for the incremental bytes under the same framing; it is a size comparison, not a
 second measured write. The historical full-image WAL measurements remain below. The old
-resource-mask byte was removed in format 10, making current full images one byte smaller
-per zone than that historical table.
+resource-mask byte was removed in format 10, making the format-11 full images below one
+byte smaller per zone than that earlier table. Format 14 adds nine bytes of mode metadata
+to each base record and four bytes to the incremental header; these recorded timings and
+byte counts remain the historical format-11 measurements.
 
 ## Final post-review format 11 measurements
 

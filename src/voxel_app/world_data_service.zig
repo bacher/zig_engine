@@ -180,6 +180,8 @@ pub const ChunkResponse = struct {
     surface_revision: u64 = 0,
     warehouse_refs: ?[]warehouse_stream.Reference = null,
     extraction_zone_refs: ?[]extraction_zone_state.Record = null,
+    zone_modes_revision: u64 = 0,
+    zone_modes_only: bool = false,
     extraction_zone: ?extraction_zone_stream.Update = null,
     zone_cell_changes: ?@import("cell_changes.zig").History = null,
     zone_budget: ?*PublicationBudget = null,
@@ -283,6 +285,7 @@ const Subscription = struct {
     composition_pending: bool = true,
     terrain_sent: ?u64 = null,
     zone_sent: u64 = 0,
+    zone_modes_sent: u64 = 0,
     zone_pallets_sent: usize = 0,
 };
 
@@ -296,6 +299,7 @@ const WarehouseSubscription = struct {
 const WarehouseControl = struct { client: *Client, identity: warehouse_stream.Identity, token: u64, counted: bool = false };
 const WarehouseRequest = struct { client: *Client, request_id: u64, payload: warehouse_commands.Payload, command: ?commands.Identity = null };
 const ExtractionZoneRequest = struct { client: *Client, request_id: u64, registration: extraction_zone_commands.Registration, command: ?commands.Identity = null, counted: bool = false };
+const QuarryModeRequest = struct { client: *Client, request_id: u64, payload: extraction_zone_commands.SetEnabled, command: ?commands.Identity = null, counted: bool = false };
 
 const ConstructionSubscription = struct {
     identity: construction_stream.Identity,
@@ -446,6 +450,7 @@ const Request = union(enum) {
     blueprint_definition: struct { client: *Client, id: u64, counted: bool = false },
     warehouse: WarehouseRequest,
     register_extraction_zone: ExtractionZoneRequest,
+    quarry_mode: QuarryModeRequest,
     quarry_start: QuarryStartRequest,
     warehouse_subscribe: WarehouseControl,
     warehouse_resync: WarehouseControl,
@@ -480,6 +485,7 @@ fn requestClient(request: Request) *Client {
     return switch (request) {
         .warehouse => |value| value.client,
         .register_extraction_zone => |value| value.client,
+        .quarry_mode => |value| value.client,
         .operation => |value| value.client,
         .blueprint_save => |value| value.client,
         .blueprint_apply => |value| value.client,
@@ -580,6 +586,9 @@ pub const Client = struct {
                 if (cell[axis] >= service.layout.size_in_blocks[axis]) return error.InvalidCommandSession;
             };
         }
+        if (intent == .quarry_mode) for (intent.quarry_mode.viewpoint) |coordinate| {
+            if (!std.math.isFinite(coordinate) or @abs(coordinate) >= 0x1p62) return error.InvalidCommandSession;
+        };
         const external = requested != null or (!self.simulation and service.world_session != 0);
         var owned = request;
         var submission: commands.Submission = undefined;
@@ -595,7 +604,7 @@ pub const Client = struct {
                 } else if (intent.operation.target != null) return error.InvalidCommandSession;
             }
             if (try self.command_ledger.existing(identity, intent)) |existing| return existing;
-            if ((request == .operation or request == .register_extraction_zone) and service.outstanding_operations.load(.monotonic) >= service.limits.pending_commands) return error.Busy;
+            if ((request == .operation or request == .register_extraction_zone or request == .quarry_mode) and service.outstanding_operations.load(.monotonic) >= service.limits.pending_commands) return error.Busy;
             try service.requests.items.ensureUnusedCapacity(service.allocator, 1);
             service.command_budget.record_limit = service.limits.pending_commands;
             service.command_budget.byte_limit = service.limits.command_intent_bytes;
@@ -609,19 +618,21 @@ pub const Client = struct {
                 .blueprint_apply => |*apply| apply.command = identity,
                 .warehouse => |*edit| edit.command = identity,
                 .register_extraction_zone => |*registration| registration.command = identity,
+                .quarry_mode => |*mode| mode.command = identity,
                 else => unreachable,
             }
         } else {
-            if ((request == .operation or request == .register_extraction_zone) and service.outstanding_operations.load(.monotonic) >= service.limits.pending_commands) return error.Busy;
+            if ((request == .operation or request == .register_extraction_zone or request == .quarry_mode) and service.outstanding_operations.load(.monotonic) >= service.limits.pending_commands) return error.Busy;
             try service.requests.items.ensureUnusedCapacity(service.allocator, 1);
             submission = .{ .request_id = self.next_request_id, .command = .{ .world_session = service.world_session, .client_session = self.client_session, .sequence = 0 }, .disposition = .queued };
         }
         switch (owned) {
             .operation => |*edit| edit.counted = true,
             .register_extraction_zone => |*registration| registration.counted = true,
+            .quarry_mode => |*mode| mode.counted = true,
             else => {},
         }
-        if (owned == .operation or owned == .register_extraction_zone) _ = service.outstanding_operations.fetchAdd(1, .acq_rel);
+        if (owned == .operation or owned == .register_extraction_zone or owned == .quarry_mode) _ = service.outstanding_operations.fetchAdd(1, .acq_rel);
         service.requests.items.appendAssumeCapacity(owned);
         self.next_request_id = std.math.add(u64, self.next_request_id, 1) catch @panic("request IDs exhausted");
         self.last_operation_id = submission.request_id;
@@ -648,6 +659,20 @@ pub const Client = struct {
         self.service.requests.mutex.lockUncancelable(self.service.io);
         defer self.service.requests.mutex.unlock(self.service.io);
         return self.submitExternalLocked(command, .{ .register_extraction_zone = registration }, .{ .register_extraction_zone = .{ .client = self, .request_id = self.next_request_id, .registration = registration } });
+    }
+
+    pub fn trySetQuarryEnabled(self: *Client, payload: extraction_zone_commands.SetEnabled) !commands.Submission {
+        return self.submitQuarryMode(null, payload);
+    }
+
+    pub fn trySetQuarryEnabledCommand(self: *Client, command: commands.Identity, payload: extraction_zone_commands.SetEnabled) !commands.Submission {
+        return self.submitQuarryMode(command, payload);
+    }
+
+    fn submitQuarryMode(self: *Client, command: ?commands.Identity, payload: extraction_zone_commands.SetEnabled) !commands.Submission {
+        self.service.requests.mutex.lockUncancelable(self.service.io);
+        defer self.service.requests.mutex.unlock(self.service.io);
+        return self.submitExternalLocked(command, .{ .quarry_mode = payload }, .{ .quarry_mode = .{ .client = self, .request_id = self.next_request_id, .payload = payload } });
     }
 
     pub fn takeExtractionZoneResults(self: *Client, out: *std.ArrayList(extraction_zone_commands.Result)) void {
@@ -1889,6 +1914,7 @@ pub const WorldDataService = struct {
                 sub.zone_pallets_sent = if (self.worker_state.zoneChunk(response.coords)) |zone| zone.pallet_indices.items.len else 0;
             }
             if (response.data == .blocks) sub.terrain_sent = response.data.blocks.chunk.chunk_revision;
+            if (response.zone_modes_revision != 0) sub.zone_modes_sent = response.zone_modes_revision;
             if (response.extraction_zone) |update| sub.zone_sent = switch (update) {
                 inline else => |payload| payload.revision,
             };
@@ -1949,7 +1975,7 @@ pub const WorldDataService = struct {
     fn clearStagedExtractionPublications(self: *WorldDataService, client: *Client) void {
         var retained: usize = 0;
         for (client.pending.responses.items) |*response| {
-            if (response.extraction_zone != null and response.data == .acknowledgement and response.operation == null) {
+            if ((response.extraction_zone != null or response.zone_modes_only) and response.data == .acknowledgement and response.operation == null) {
                 response.deinit(self.allocator);
                 continue;
             }
@@ -1975,12 +2001,40 @@ pub const WorldDataService = struct {
         var subscriptions = client.subscriptions.iterator();
         while (subscriptions.next()) |entry| {
             const sub = entry.value_ptr;
-            if (sub.mode != .blocks) continue;
             const id = entry.key_ptr.*;
             const coords = self.layout.decodeChunkId(id);
             const canonical: [3]u32 = @bitCast(coords);
+            if (sub.mode != .blocks) {
+                const mode_revision = state.zones.modeRevisionAt(canonical);
+                if (sub.composition_pending or mode_revision == sub.zone_modes_sent) continue;
+                const claims = self.zoneClaims(coords);
+                try client.pending.responses.append(self.allocator, .{ .coords = coords, .subscription_id = sub.id, .zone_modes_revision = mode_revision, .zone_modes_only = true, .data = .acknowledgement });
+                errdefer {
+                    const failed = client.pending.responses.pop().?;
+                    failed.deinit(self.allocator);
+                }
+                const response = &client.pending.responses.items[client.pending.responses.items.len - 1];
+                try self.reserveExtractionResponse(response, claims.len * @sizeOf(extraction_zone_state.Record), 0);
+                const records = try self.allocator.alloc(extraction_zone_state.Record, claims.len);
+                for (records, claims) |*record, claim| record.* = state.zones.get(claim).?;
+                response.extraction_zone_refs = records;
+                continue;
+            }
             const revision = state.zones.revisionAt(canonical);
             if (revision == sub.zone_sent) continue;
+            // A current subscriber needs no terrain read, cell copy, or mesh
+            // invalidation for a mode-only change. Reuse its paired terrain cut.
+            if (sub.terrain_sent) |terrain_revision| if (extraction_zone_stream.deltaSummary(&state.zones, canonical, sub.zone_sent)) |summary| if (summary.cells == 0 and self.latestTerrainResponse(client, id, sub.id) == null) {
+                try client.pending.responses.append(self.allocator, .{ .coords = coords, .subscription_id = sub.id, .chunk_revision = terrain_revision, .surface_revision = state.surfaceRevision(coords), .data = .acknowledgement });
+                errdefer {
+                    const failed = client.pending.responses.pop().?;
+                    failed.deinit(self.allocator);
+                }
+                const response = &client.pending.responses.items[client.pending.responses.items.len - 1];
+                try self.reserveExtractionResponse(response, summary.bytes, 0);
+                response.extraction_zone = .{ .delta = (try extraction_zone_stream.delta(self.allocator, &state.zones, canonical, id, sub.id, terrain_revision, sub.zone_sent)).? };
+                continue;
+            };
             if (!self.requireBase(id)) return error.DependencyPending;
             const raw = state.modified_chunks.getPtr(id) orelse return error.DependencyPending;
             const terrain_slot = self.latestTerrainResponse(client, id, sub.id);
@@ -2063,6 +2117,7 @@ pub const WorldDataService = struct {
         response.warehouse_refs = null;
         if (response.extraction_zone_refs) |refs| self.allocator.free(refs);
         response.extraction_zone_refs = null;
+        response.zone_modes_revision = 0;
         if (response.pallet_visuals) |cells| self.allocator.free(cells);
         response.pallet_visuals = null;
         if (response.composition) |*old| old.deinit(self.allocator);
@@ -2096,6 +2151,7 @@ pub const WorldDataService = struct {
     // cannot change terrain pallets; zone pallets can only be removed. Keep
     // the installed discovery while both sources and construction interest agree.
     fn zoneDeltaKeepsDiscovery(self: *const WorldDataService, client: *const Client, response: *const ChunkResponse) bool {
+        if (response.zone_modes_only) return true;
         const update = response.extraction_zone orelse return false;
         if (response.data != .acknowledgement or update != .delta) return false;
         const sub = client.subscriptions.get(update.delta.chunk_id) orelse return false;
@@ -2158,6 +2214,7 @@ pub const WorldDataService = struct {
         std.debug.assert(index == pallets.len);
         self.clearResponseComposition(response);
         response.extraction_zone_refs = zone_refs;
+        response.zone_modes_revision = self.worker_state.zones.modeRevisionAt(@bitCast(response.coords));
         response.warehouse_refs = refs;
         response.warehouse_revision = self.warehouse_discovery_revision;
         response.pallet_visuals = pallets;
@@ -2363,7 +2420,7 @@ pub const WorldDataService = struct {
 
     fn processRequest(self: *WorldDataService, request: Request) void {
         // Only mutations/checkpoints join the retained FIFO. Reads and completions always progress.
-        const ordered = request == .operation or request == .blueprint_save or request == .blueprint_apply or request == .warehouse or request == .register_extraction_zone or request == .quarry_start;
+        const ordered = request == .operation or request == .blueprint_save or request == .blueprint_apply or request == .warehouse or request == .register_extraction_zone or request == .quarry_mode or request == .quarry_start;
         if (request == .load_chunks and self.is_shutting_down.load(.acquire)) {
             if (request.load_chunks.counted) _ = self.outstanding_loads.fetchSub(1, .release);
             return;
@@ -2410,6 +2467,7 @@ pub const WorldDataService = struct {
             .quarry_start => |start| self.processQuarryStart(start),
             .warehouse => |edit| self.processWarehouse(edit),
             .register_extraction_zone => |registration| self.processExtractionZone(registration),
+            .quarry_mode => |mode| self.processQuarryMode(mode),
             .warehouse_subscribe, .warehouse_resync, .warehouse_unsubscribe => |control| self.processWarehouseControl(request, control),
             .blueprint_definition => |read| {
                 _ = read.client.construction_definitions.remove(read.id);
@@ -2718,6 +2776,7 @@ pub const WorldDataService = struct {
         var reply: extraction_zone_commands.Result = .{ .request_id = request.request_id, .command = request.command, .status = .success };
         if (self.tryRegisterExtractionZoneReported(request.registration, &reply.failure)) |record| {
             reply.zone_id = record.id;
+            reply.zone = record;
         } else |err| {
             if ((err == error.DependencyPending and !self.terminal_read_failure) or err == error.CapturePending or err == error.JournalBackpressure) {
                 self.deferExtractionZone(request, err == error.JournalBackpressure);
@@ -2747,6 +2806,52 @@ pub const WorldDataService = struct {
         request.client.resolved_request = request.request_id;
         if (request.counted) _ = self.outstanding_operations.fetchSub(1, .release);
         self.applyEligibleCheckpoint(request.client);
+    }
+
+    fn processQuarryMode(self: *WorldDataService, request: QuarryModeRequest) void {
+        self.operation_deferred = false;
+        const replies = &request.client.extraction_zone_results;
+        if (request.command == null) {
+            replies.mutex.lockUncancelable(self.io);
+            replies.items.ensureUnusedCapacity(self.allocator, 1) catch |err| {
+                replies.mutex.unlock(self.io);
+                self.pending.pushFront(self.allocator, .{ .request = .{ .quarry_mode = request }, .since = self.processing_since orelse persistence.now(self.io) }) catch @panic("OOM");
+                self.operation_deferred = true;
+                self.retryConstructionAfterFailure(err);
+                return;
+            };
+        }
+        defer if (request.command == null) replies.mutex.unlock(self.io);
+        var reply: extraction_zone_commands.Result = .{ .request_id = request.request_id, .command = request.command, .status = .success };
+        if (self.trySetQuarryEnabled(request.payload)) |record| {
+            reply.zone_id = record.id;
+            reply.zone = record;
+        } else |err| {
+            reply.status = switch (err) {
+                error.MissingQuarry => .invalid_quarry,
+                error.OutOfReach => .out_of_reach,
+                else => .resource_exhausted,
+            };
+        }
+        if (request.command != null) {
+            self.completeExternal(request.client, request.command, .{ .extraction_zone = reply });
+            self.extraction_zone_delivery_pending = true;
+        } else {
+            replies.items.appendAssumeCapacity(reply);
+            replies.not_empty.signal(self.io);
+        }
+        request.client.resolved_request = request.request_id;
+        if (request.counted) _ = self.outstanding_operations.fetchSub(1, .release);
+        self.applyEligibleCheckpoint(request.client);
+    }
+
+    fn trySetQuarryEnabled(self: *WorldDataService, payload: extraction_zone_commands.SetEnabled) !extraction_zone_state.Record {
+        const identity = payload.identity;
+        if (identity.world_session != self.world_session or identity.kind != .quarry or identity.id == 0 or identity.lifetime != identity.id) return error.MissingQuarry;
+        const record = self.worker_state.zones.get(identity.id) orelse return error.MissingQuarry;
+        if (!extraction_zone.withinManagementReach(self.layout, record.bounds, payload.viewpoint)) return error.OutOfReach;
+        if (try self.worker_state.zones.setEnabled(identity.id, payload.enabled)) self.lifecycle.unsaved_work = true;
+        return self.worker_state.zones.get(identity.id).?;
     }
 
     fn deferExtractionZone(self: *WorldDataService, request: ExtractionZoneRequest, journal: bool) void {
@@ -3524,6 +3629,7 @@ pub const WorldDataService = struct {
         if (start.id != deliveries.next_id) return error.InvalidDeliveryId;
         if (self.blueprint_task != null or self.source_holds.count() != 0) return error.CapturePending;
         const quarry = state.zones.get(start.quarry) orelse return error.MissingQuarry;
+        if (!quarry.enabled) return error.Stopped;
         if (!quarry.bounds.contains(state.zones.world_size[0], start.cell) or !state.zones.isTopLayerSource(start.cell)) return error.InvalidSource;
         if (state.warehouses.quarry_work.get(quarry.id).extracting >= quarry_jobs.slotLimit(quarry.bounds)) return error.NoExtractionPlace;
         const source = state.zones.cellAt(start.cell).?;
@@ -5762,7 +5868,7 @@ pub const WorldDataService = struct {
                 self.captured_warehouse_revision = null;
                 if (self.captured_zone_revision) |revision| {
                     const capture = job.zone_capture.?;
-                    self.worker_state.zones.acknowledgeCapture(capture.record_count, capture.versions);
+                    self.worker_state.zones.acknowledgeCapture(capture.record_count, capture.versions, capture.modes);
                     self.durable_zone_revision = revision;
                 }
                 self.captured_zone_revision = null;
@@ -21191,7 +21297,7 @@ test "durable quarry job cold wrapped road removal keeps formed-road publication
     try std.testing.expectEqual(@as(u32, 1), f.service.worker_state.warehouses.quarry_work.get(1).extracting);
 }
 
-test "incremental extraction public saves retain later same-chunk mining while background WAL IO is blocked" {
+test "quarry mode public saves retain later toggles and same-chunk mining while background WAL IO is blocked" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const f = try PersistenceFixture.init(.{ .capture_wait_ns = 10 * std.time.ns_per_s, .player_wait_ns = 10 * std.time.ns_per_s });
@@ -21206,6 +21312,7 @@ test "incremental extraction public saves retain later same-chunk mining while b
     try PersistenceFixture.registerZone(first, .{ .bounds = bounds });
     try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(false))).phase);
     try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(first, .{ .block = cell, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } }));
+    _ = try QuarryModeTest.set(first, 1, false, cell);
     var gate: ServiceWriteGate = .{};
     var faults: storage.io.Faults = .{ .enabled = false, .context = &gate, .hook = ServiceWriteGate.hook };
     f.store.setFaults(&faults);
@@ -21216,6 +21323,7 @@ test "incremental extraction public saves retain later same-chunk mining while b
     // This public mutation advances the same zone/terrain chunk after its old
     // snapshot was detached. It may complete while the writer holds Store.
     try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(second, .{ .block = peer, .action = .remove, .player = .{ .id = 2, .expected_sequence = 0 } }));
+    _ = try QuarryModeTest.set(second, 1, true, cell);
     gate.released.set(io);
     try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(intent)).phase);
     f.store.setFaults(null);
@@ -21224,6 +21332,7 @@ test "incremental extraction public saves retain later same-chunk mining while b
         defer cut.deinit(a);
         try std.testing.expectEqual(null, cut.cellAt(cell));
         try std.testing.expectEqual(rules.BlockType.stone, cut.cellAt(peer).?.material);
+        try std.testing.expect(!cut.get(1).?.enabled);
         var reader: format.Reader = .{ .bytes = f.store.players };
         try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.crushed_stone)), (try format.readPlayer(&reader)).inventory);
         try std.testing.expectEqual(@as(?u8, null), (try format.readPlayer(&reader)).inventory);
@@ -21236,6 +21345,7 @@ test "incremental extraction public saves retain later same-chunk mining while b
     try std.testing.expectEqual(null, recovered.cellAt(peer));
     try std.testing.expectEqualDeep(bounds, recovered.recordAt(peer).?.bounds);
     try std.testing.expectEqual(null, recovered.highestOccupiedLayer(1));
+    try std.testing.expect(recovered.get(1).?.enabled);
     var reader: format.Reader = .{ .bytes = f.store.players };
     for (0..2) |_| try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.crushed_stone)), (try format.readPlayer(&reader)).inventory);
     const raw = (try f.store.readChunk(a, f.layout.encodeChunkCoords(.{ 0, 0, 0 }))).?;
@@ -21275,4 +21385,253 @@ test "incremental extraction public save retries an explicit empty chunk after a
     try std.testing.expectEqual(@as(usize, 0), f.store.zones.chunks.count());
     var reader: format.Reader = .{ .bytes = f.store.players };
     try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.crushed_stone)), (try format.readPlayer(&reader)).inventory);
+}
+
+const QuarryModeTest = struct {
+    fn payload(service: *WorldDataService, id: u64, enabled: bool, at: [3]u32) extraction_zone_commands.SetEnabled {
+        return .{ .identity = .{ .world_session = service.world_session, .kind = .quarry, .id = id, .lifetime = id }, .viewpoint = QuarryJobAuthorityTest.view(service.layout, at), .enabled = enabled };
+    }
+
+    fn wait(client: *Client, submitted: commands.Submission, intent: extraction_zone_commands.SetEnabled) !extraction_zone_commands.Result {
+        for (0..5000) |_| {
+            const retry = try client.trySetQuarryEnabledCommand(submitted.command, intent);
+            if (retry.outcome) |outcome| return outcome.extraction_zone;
+            try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.TestQuarryModeTimeout;
+    }
+
+    fn set(client: *Client, id: u64, enabled: bool, at: [3]u32) !extraction_zone_state.Record {
+        const intent = payload(client.service, id, enabled, at);
+        const result = try wait(client, try client.trySetQuarryEnabled(intent), intent);
+        try std.testing.expectEqual(.success, result.status);
+        return result.zone.?;
+    }
+};
+
+test "quarry mode public Stop Enable and accepted jobs recover both phases while manual mining and permanent claims remain available" {
+    const T = QuarryJobAuthorityTest;
+    const M = QuarryModeTest;
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    const bounds: extraction_zone.Bounds = .{ .min = T.cell, .size = .{ 3, 1, 1 } };
+    const manual_cell: [3]u32 = .{ 12, 10, 20 };
+    const next_cell: [3]u32 = .{ 11, 10, 20 };
+    try T.seed(f, bounds);
+    try std.testing.expect(f.service.worker_state.zones.get(1).?.enabled);
+    const stale_candidate: quarry_jobs.Start = .{ .id = 1, .quarry = 1, .cell = T.cell };
+    var manager = try f.service.createClient();
+    // The candidate existed before Stop, but enters the worker queue after it.
+    const stop = M.payload(f.service, 1, false, T.cell);
+    const submitted = try manager.trySetQuarryEnabled(stop);
+    try std.testing.expectError(error.Stopped, T.start(f.service, stale_candidate));
+    try std.testing.expectEqual(.success, (try M.wait(manager, submitted, stop)).status);
+    try T.save(f);
+    try f.reopen();
+    try std.testing.expect(!f.service.worker_state.zones.get(1).?.enabled);
+    try std.testing.expectError(error.Stopped, T.start(f.service, stale_candidate));
+    manager = try f.service.createClient();
+    _ = try M.set(manager, 1, true, T.cell);
+    try T.save(f);
+    try f.reopen();
+    try std.testing.expect(f.service.worker_state.zones.get(1).?.enabled);
+    try std.testing.expectEqual(.applied, try T.start(f.service, stale_candidate));
+    const accepted = f.service.worker_state.warehouses.delivery_state.records.get(1).?.quarry.?;
+    manager = try f.service.createClient();
+    _ = try M.set(manager, 1, false, T.cell);
+    try std.testing.expectEqual(.replayed, try T.start(f.service, stale_candidate));
+    const next: quarry_jobs.Start = .{ .id = 2, .quarry = 1, .cell = next_cell };
+    try std.testing.expectError(error.Stopped, T.start(f.service, next));
+    manager.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    const mined = try PersistenceFixture.operationResult(manager, .{ .block = manual_cell, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } });
+    try std.testing.expectEqual(.success, mined.status);
+    try std.testing.expectEqual(rules.BlockType.crushed_stone, mined.player_inventory.?.material.?);
+    const replaced = try PersistenceFixture.operationResult(manager, .{ .block = manual_cell, .action = .{ .put = .water } });
+    try std.testing.expectEqual(rules.Reason.extraction_zone_claim, replaced.failure.?.reason);
+    try T.save(f);
+    try f.reopen();
+    try std.testing.expect(!f.service.worker_state.zones.get(1).?.enabled);
+    try std.testing.expectEqual(.extracting, f.service.worker_state.warehouses.delivery_state.records.get(1).?.quarry.?.phase);
+    try std.testing.expectEqual(@as(u32, 1), f.service.worker_state.warehouses.quarry_work.get(1).extracting);
+    try std.testing.expectEqual(@as(u8, @intFromEnum(rules.BlockType.crushed_stone)), f.service.restoredPlayer(1).?.inventory.?);
+    try f.service.advanceTo(.{ .milliseconds = accepted.extraction_due_ms });
+    try T.save(f);
+    try f.reopen();
+    try std.testing.expect(!f.service.worker_state.zones.get(1).?.enabled);
+    try std.testing.expectEqual(.hauling, f.service.worker_state.warehouses.delivery_state.records.get(1).?.quarry.?.phase);
+    try std.testing.expectEqual(@as(u32, 0), f.service.worker_state.warehouses.quarry_work.get(1).extracting);
+    try std.testing.expectEqual(@as(u16, 1), f.service.worker_state.warehouses.records.get(1).?.incoming);
+    try std.testing.expectEqual(@as(usize, 0), f.service.clients.items.len);
+    try f.service.advanceTo(.{ .milliseconds = accepted.arrival_due_ms });
+    try T.save(f);
+    try std.testing.expectEqual(@as(u16, 1), f.service.worker_state.warehouses.records.get(1).?.stock);
+    try std.testing.expectEqual(quarry_jobs.Counts{}, f.service.worker_state.warehouses.quarry_work.get(1));
+    manager = try f.service.createClient();
+    _ = try M.set(manager, 1, true, next_cell);
+    try std.testing.expectEqual(.applied, try T.start(f.service, next));
+    const second = f.service.worker_state.warehouses.delivery_state.records.get(2).?.quarry.?;
+    try std.testing.expectEqual(null, f.service.worker_state.zones.highestOccupiedLayer(1));
+    // An exhausted quarry can still be stopped and re-enabled by its bounds.
+    _ = try M.set(manager, 1, false, manual_cell);
+    try T.save(f);
+    try f.reopen();
+    try f.service.advanceTo(.{ .milliseconds = second.arrival_due_ms + 1 });
+    try T.save(f);
+    try std.testing.expectEqual(@as(u16, 2), f.service.worker_state.warehouses.records.get(1).?.stock);
+    try std.testing.expectEqual(quarry_jobs.Counts{}, f.service.worker_state.warehouses.quarry_work.get(1));
+    manager = try f.service.createClient();
+    _ = try M.set(manager, 1, true, manual_cell);
+    try T.save(f);
+    try f.reopen();
+    try std.testing.expect(f.service.worker_state.zones.get(1).?.enabled);
+    try std.testing.expectEqualDeep(bounds, f.service.worker_state.zones.get(1).?.bounds);
+    try std.testing.expectEqual(@as(u16, 2), f.service.worker_state.warehouses.records.get(1).?.stock);
+    manager = try f.service.createClient();
+    try std.testing.expectEqual(rules.Reason.extraction_zone_claim, (try PersistenceFixture.operationResult(manager, .{ .block = manual_cell, .action = .{ .put = .water } })).failure.?.reason);
+}
+
+test "quarry mode public retries retain the original result across opposite commands and reject stale identities reach and malformed viewpoints" {
+    const M = QuarryModeTest;
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    const client = try f.service.createClient();
+    const cell: [3]u32 = .{ 10, 10, 20 };
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = cell, .size = .{ 1, 1, 1 } } });
+    const stop = M.payload(f.service, 1, false, cell);
+    const submitted = try client.trySetQuarryEnabled(stop);
+    const stopped = try M.wait(client, submitted, stop);
+    try std.testing.expectEqual(.success, stopped.status);
+    _ = try M.set(client, 1, true, cell);
+    const replay = try client.trySetQuarryEnabledCommand(submitted.command, stop);
+    try std.testing.expectEqualDeep(stopped, replay.outcome.?.extraction_zone);
+    try std.testing.expect(f.service.worker_state.zones.get(1).?.enabled);
+    var changed = stop;
+    changed.enabled = true;
+    try std.testing.expectError(error.ConflictingCommand, client.trySetQuarryEnabledCommand(submitted.command, changed));
+    changed = stop;
+    changed.viewpoint[0] += 1;
+    try std.testing.expectError(error.ConflictingCommand, client.trySetQuarryEnabledCommand(submitted.command, changed));
+    _ = client.acknowledgeExternalCommand(submitted.command);
+    try std.testing.expectError(error.StaleCommand, client.trySetQuarryEnabledCommand(submitted.command, stop));
+    for (0..5) |invalid| {
+        changed = stop;
+        switch (invalid) {
+            0 => changed.identity.world_session += 1,
+            1 => changed.identity.kind = .warehouse,
+            2 => changed.identity.lifetime += 1,
+            3 => changed.identity.id = 999,
+            4 => changed.viewpoint[1] += 100,
+            else => unreachable,
+        }
+        const result = try M.wait(client, try client.trySetQuarryEnabled(changed), changed);
+        try std.testing.expectEqual(if (invalid == 4) extraction_zone_commands.Status.out_of_reach else .invalid_quarry, result.status);
+        try std.testing.expect(f.service.worker_state.zones.get(1).?.enabled);
+    }
+    const sequence = client.nextExternalCommand();
+    for ([_]f64{ std.math.nan(f64), std.math.inf(f64), 0x1p62 }) |invalid| {
+        changed = stop;
+        changed.viewpoint[0] = invalid;
+        try std.testing.expectError(error.InvalidCommandSession, client.trySetQuarryEnabled(changed));
+        try std.testing.expectEqualDeep(sequence, client.nextExternalCommand());
+    }
+}
+
+test "quarry mode stopping preserves virtual air for outside support and allows checked manual extraction" {
+    const M = QuarryModeTest;
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    const client = try f.service.createClient();
+    const source: [3]u32 = .{ 40, 40, 48 };
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = source, .action = .{ .put = .limestone } }));
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = source, .size = .{ 1, 1, 1 } } });
+    for ([_]bool{ false, true, false }) |enabled| {
+        _ = try M.set(client, 1, enabled, source);
+        try std.testing.expectEqual(.constraint_violation, try PersistenceFixture.operation(client, .{ .block = .{ 40, 40, 49 }, .action = .{ .put = .pallet } }));
+    }
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = source, .action = .remove }));
+    try std.testing.expect(!f.service.worker_state.zones.get(1).?.enabled);
+    try std.testing.expectEqual(.constraint_violation, try PersistenceFixture.operation(client, .{ .block = source, .action = .{ .put = .limestone } }));
+}
+
+test "quarry mode near deltas and surface metadata stay small and leaving rejoining and reopening publish the current mode" {
+    const M = QuarryModeTest;
+    const Observe = struct {
+        fn wait(client: *Client, coords: ChunkCoords, token: u64, enabled: bool, baseline: bool, mode: Representation) !void {
+            var responses: std.ArrayList(ChunkResponse) = .empty;
+            const a = std.testing.allocator;
+            defer responses.deinit(a);
+            var seen_claim = false;
+            var seen_geometry = !baseline;
+            for (0..5000) |_| {
+                client.takeResponses(&responses);
+                {
+                    defer {
+                        for (responses.items) |response| response.deinit(a);
+                        responses.clearRetainingCapacity();
+                    }
+                    for (responses.items) |response| {
+                        if (response.subscription_id != token or !std.meta.eql(response.coords, coords)) continue;
+                        var claims: []const extraction_zone_state.Record = response.extraction_zone_refs orelse &.{};
+                        if (response.extraction_zone) |update| switch (update) {
+                            .snapshot => |value| {
+                                try std.testing.expect(baseline);
+                                claims = value.claims;
+                            },
+                            .delta => |value| {
+                                try std.testing.expect(!baseline);
+                                try std.testing.expectEqual(@as(usize, 0), value.changes.len);
+                                try std.testing.expectEqual(@as(usize, @sizeOf(extraction_zone_state.Record)), value.estimatedOwnedBytes());
+                                claims = value.claims;
+                            },
+                        };
+                        if (response.data == .blocks or response.data == .surface or response.data == .unreachable_chunk) seen_geometry = true;
+                        if (claims.len != 0 and claims[0].enabled == enabled) {
+                            seen_claim = true;
+                            if (!baseline) {
+                                try std.testing.expectEqual(.acknowledgement, std.meta.activeTag(response.data));
+                                if (mode == .surface) {
+                                    try std.testing.expect(response.zone_modes_only);
+                                    try std.testing.expectEqual(@as(usize, 1), claims.len);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (seen_claim and seen_geometry) return;
+                try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+            return error.TestQuarryModePublicationTimeout;
+        }
+    };
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    var manager = try f.service.createClient();
+    const cell: [3]u32 = .{ 31, 10, 20 };
+    try PersistenceFixture.registerZone(manager, .{ .bounds = .{ .min = cell, .size = .{ 2, 1, 1 } } });
+    const near_coords: ChunkCoords = .{ 0, 0, 0 };
+    const far_coords: ChunkCoords = .{ 1, 0, 0 };
+    var near = try f.service.createClient();
+    const far = try f.service.createClient();
+    const near_token = near.requestChunks(.{ 0, 0 }, 0, 1);
+    const far_token = far.requestChunksInMode(.{ 1, 0 }, 0, 1, .surface);
+    try Observe.wait(near, near_coords, near_token, true, true, .blocks);
+    try Observe.wait(far, far_coords, far_token, true, true, .surface);
+    _ = try M.set(manager, 1, false, cell);
+    try Observe.wait(near, near_coords, near_token, false, false, .blocks);
+    try Observe.wait(far, far_coords, far_token, false, false, .surface);
+    near.evictChunk(f.layout.encodeChunkCoords(near_coords), near_token);
+    _ = try M.set(manager, 1, true, cell);
+    const renewed = near.requestChunks(.{ 0, 0 }, 0, 1);
+    try std.testing.expect(renewed != near_token);
+    try Observe.wait(near, near_coords, renewed, true, true, .blocks);
+    try Observe.wait(far, far_coords, far_token, true, false, .surface);
+    _ = try M.set(manager, 1, false, cell);
+    try QuarryJobAuthorityTest.save(f);
+    try f.reopen();
+    near = try f.service.createClient();
+    manager = try f.service.createClient();
+    const reopened_token = near.requestChunks(.{ 0, 0 }, 0, 1);
+    try Observe.wait(near, near_coords, reopened_token, false, true, .blocks);
+    _ = try M.set(manager, 1, true, cell);
+    try Observe.wait(near, near_coords, reopened_token, true, false, .blocks);
 }

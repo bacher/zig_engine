@@ -3,12 +3,14 @@
 This is the normative format reference for the
 [world-persistence feature spec](../features/world-persistence.md). It contains the existing
 binary layouts, encoding rules, compatibility policy, checksums, and metadata bounds
-for current format 13. Formats 1–12 are rejected as incompatible development worlds.
+for current format 14. Formats 1–13 are rejected as incompatible development worlds.
+Version 14 adds persistent enabled/stopped quarry modes and separate incremental mode updates.
 Version 13 adds typed quarry cargo and extraction/haul schedules to the warehouse image.
 Version 12 stores the common millisecond clock and its sub-millisecond remainder.
 Version 11 journals incremental zone chunks and append-only permanent bounds.
 Version 10 introduced fully admitted quarries and their extraction guarantee across
-all writers. Their zone image uses `ZGEXTR02` and omits the obsolete resource-mask byte.
+all writers. Its `ZGEXTR02` zone image omitted the obsolete resource-mask byte; format 14
+replaces it with `ZGEXTR03` while preserving the certification guarantee.
 Version 9 adds extraction zone claims and owned cells to the shared snapshot. Version 8 added
 warehouse registrations, stock, accepted delivery cargo and capacity promises, and pallet
 material 23. Construction ownership transfers, retained
@@ -65,7 +67,7 @@ range, with actual decoding support for every accepted version. These are distin
 snapshot sequences, world ticks, and generator versions. The minimum is an engine support
 policy; a second per-file version field is not required for this initial design.
 
-The current writer and minimum reader both use version 13. Development formats 1–12
+The current writer and minimum reader both use version 14. Development formats 1–13
 are rejected before their gameplay records are interpreted. A version bump alone does
 not implement compatibility: incompatible changes must also raise the minimum unless
 the engine supplies every required older decoding path. Pre-release development saves
@@ -79,7 +81,7 @@ and unfinished instances without independent rule-version fields or migration.
 
 Raw-resource IDs 16–19 qualify as carried items and warehouse cargo using the existing
 material bytes and inventory schema 1. The extension originally landed in format 9;
-format 13 retains those values and the certified-quarry guarantees introduced in format 10.
+format 14 retains those values and the certified-quarry guarantees introduced in format 10.
 
 Validate material membership before publishing a typed chunk, including chunks with no
 metadata. Accepted raw IDs are 0–6, 8–20, 23 (pallet), and 255. Legacy packed dirt ID 7 is reserved
@@ -221,9 +223,11 @@ Version 9 adds the extraction-zone section to the same containers and hash input
 the same fixed header sizes. Version 10 requires fully admitted quarries and removes their
 obsolete resource-mask byte. Version 11 replaces the complete zone image in each changed
 WAL transaction with appended permanent bounds and changed zone-chunk images. Canonical
-base zone snapshots keep the format-10 `ZGEXTR02` representation. Version 12 saves
+base zone snapshots kept the format-10 `ZGEXTR02` representation until format 14. Version 12 saves
 the common world clock in global schema 2. Version 13 replaces `ZGWARE01` with
-`ZGWARE02`, including typed quarry sources and persistent phase schedules.
+`ZGWARE02`, including typed quarry sources and persistent phase schedules. Version 14
+replaces `ZGEXTR02` with `ZGEXTR03` and `ZGEXDL01` with `ZGEXDL02`, adding quarry
+modes and their metadata revisions to base records and incremental updates.
 The base and every WAL segment must pass this
 whole-world version gate before their gameplay data is published. No migration or
 historical ruleset dispatch is provided. Fixed base/WAL header sizes remain unchanged.
@@ -246,7 +250,7 @@ Player records
 Blueprint-state byte length (u64), followed by blueprint checkpoint bytes
 Pending-work byte length (u64), followed by canonical pending-work keys
 Warehouse-state byte length (u64), followed by canonical warehouse/delivery snapshot bytes
-Extraction-zone byte length (u64), followed by canonical zone snapshot bytes (`ZGEXTR02`)
+Extraction-zone byte length (u64), followed by canonical zone snapshot bytes (`ZGEXTR03`)
 Chunk records
 Base physical checksum (32 bytes)
 ```
@@ -377,8 +381,8 @@ Persist all known players, including offline players, sorted by unique player ID
 simultaneous-player target does not limit historical records. Each WAL transaction
 contains complete global state, the complete player array, and the complete pending-work
 set, plus only changed chunks and ordered blueprint operations. Warehouse
-state is replaced when changed; zone bounds append and occupied chunks are replaced
-individually. A transaction retains each unchanged domain or zone chunk.
+state is replaced when changed; zone records append, existing quarry modes update,
+and occupied chunks are replaced individually. A transaction retains each unchanged domain or zone chunk.
 Player eligibility still follows R42; client/session command dependency watermarks are
 resolved before capture and are not serialized as persistent session counters. Validate
 record counts and exact section consumption before publishing recovered state.
@@ -412,7 +416,7 @@ blueprint-operation byte length (u64), blueprint operations, pending-work byte l
 extraction-zone prefix (u64), optional incremental extraction-zone changes, changed chunk
 records, and commit footer. For both optional domains, `0xffffffffffffffff` retains the prior
 state and has no payload. A warehouse length of zero clears its image. Other warehouse
-lengths delimit a replacement image. A zone length delimits a nonempty `ZGEXDL01` update;
+lengths delimit a replacement image. A zone length delimits a nonempty `ZGEXDL02` update;
 zero is invalid and cannot clear permanent claims. The transaction header is
 exactly 84 bytes:
 
@@ -573,78 +577,121 @@ accepted cargo custody and completion state, not a full logistics scheduler.
 ### Extraction zones
 
 `persistence/extraction_zones.zig` defines the complete base/initial zone image. A zero-byte
-image is empty. A nonempty image starts with `ZGEXTR02` (8 bytes), zone revision (u64), zone count
-(u32), and occupied-chunk count (u32).
-
-Each 24-byte zone record stores its minimum canonical X/Y/Z ([3]u32) and inclusive extents
-([3]u32). Records appear in creation order with one-based IDs. There is no resource mask
-or per-zone certification field. Supported-format quarries are certified by the checked
-registration/mutation history; the whole-world version gate excludes permissive records.
-
-Only chunks with occupied zone cells follow. Chunks are sorted by Z, Y, then X. Each chunk
-starts with canonical X/Y/Z chunk coordinates ([3]u32) and occupied cell count (u16). Each
-cell has its local x-fast index (u16) and flags (u8), and entries are sorted by local index.
-The low five flag bits store the material ID, with value 24 encoding custom material 255.
-Flag bit 5 records construction provenance. Flag bit 6 appends a formed-road descriptor
-with high endpoint ([3]u32), downhill direction (u8), formation length (u32), and section
-index (u32). Flag bit 7 appends a pending grass deadline (u64) for bare soil. The enclosing
-base checksum or initial anchor covers the entire image.
-
-Format-11 WAL transactions use a changed-zone section instead of the complete image:
+image is empty. A nonempty image has this exact 24-byte header:
 
 | Field, in order | Encoding |
 | --- | --- |
-| Magic: `ZGEXDL01` | 8 bytes |
+| Magic: `ZGEXTR03` | 8 bytes |
+| Zone revision | u64, nonzero |
+| Permanent zone count | u32, nonzero |
+| Occupied-chunk count | u32 |
+
+Permanent zone records follow in creation order; identity is the one-based position.
+Each record is exactly 33 bytes:
+
+| Field, in order | Encoding |
+| --- | --- |
+| Minimum canonical X/Y/Z | [3]u32 |
+| Inclusive extents | [3]u32 |
+| Mode revision | u64, nonzero |
+| Enabled | u8: 0 = stopped, 1 = enabled; other values invalid |
+
+New registrations start enabled at mode revision 1. Each actual mode change increments
+that quarry's mode revision without wrapping; same-value requests leave it unchanged.
+Bounds and identity are permanent. There is no resource mask or per-zone certification
+field. Supported-format quarries are certified by the checked registration/mutation
+history; the whole-world version gate excludes permissive records.
+
+Only chunks with occupied zone cells follow. Chunks are sorted by Z, Y, then X. Each chunk
+starts with canonical X/Y/Z chunk coordinates ([3]u32) and occupied cell count (u16), a
+14-byte chunk header. Each cell has its local x-fast index (u16) and flags (u8), and entries
+are sorted by local index. The low five flag bits store the material ID, with value 24
+encoding custom material 255. Flag bit 5 records construction provenance. Flag bit 6
+appends a formed-road descriptor with high endpoint ([3]u32), downhill direction (u8),
+formation length (u32), and section index (u32). Flag bit 7 appends a pending grass deadline
+(u64) for bare soil. The enclosing base checksum or initial anchor covers the entire image.
+
+Current WAL transactions use a changed-zone section instead of the complete image:
+
+| Field, in order | Encoding |
+| --- | --- |
+| Magic: `ZGEXDL02` | 8 bytes |
 | Previous durable zone revision | u64 |
 | Captured zone revision | u64 |
 | Previous permanent record count | u32 |
 | Appended permanent record count | u32 |
 | Changed zone-chunk count | u32 |
-| New permanent records, in creation order | 24 bytes each, as above |
+| Changed existing mode count | u32 |
+| New permanent records, in creation order | 33 bytes each, as above |
+| Changed existing modes, sorted by zone ID | 17 bytes each, as below |
 | Changed zone chunks, sorted by Z/Y/X | Complete chunk records, as above |
 
-The fixed update header is 36 bytes. The previous revision and record count must match the
-applied durable state; the captured revision is nonzero and differs from its predecessor.
-Record IDs continue at `previous_count + 1`. Existing bounds/IDs are never replaced or removed.
-Each changed chunk replaces its complete occupied image, with missing cells removed. A zero
-cell count explicitly removes the old occupied chunk while retaining every permanent claim.
-Unlisted chunks retain their previous image. Appending an all-air claim needs only its bounds,
-even when it shares a chunk with existing occupied cells. Duplicate or unsorted chunk/cell
-identities, malformed extents, unsupported cells, and unconsumed bytes are rejected.
+The fixed update header is 40 bytes. Each changed mode has the following exact layout:
 
-The current full-image and update limits are independently 32 MiB. The update header's counts
-and minimum wire extents are checked before count-sized allocation. Preparation validates fields
-while building owned records and requires exact consumption before publishing them. Capture
-reuses its size/memory preflight in the same authority turn; revision/count checks reject stale
-plans without rescanning occupied cells. It freezes only dirty chunks and appended bounds;
-its durable dirty set and captured persistence revisions are separate from the client delta
-history. A failed capture/transaction acknowledges nothing. Successful commit acknowledges only
-its captured metadata prefix and matching chunk revisions, so later cell, timer, slope, or
-registration changes remain dirty. Writer preparation owns changed encoded chunk buffers and
-reserves fallible table growth before the footer; commit publishes the complete transaction
-without allocation. Base creation, save-as, and compaction assemble the canonical full image.
+| Field, in order | Encoding |
+| --- | --- |
+| Permanent zone ID | u64, nonzero and no greater than previous permanent record count |
+| Captured mode revision | u64, nonzero and greater than that zone's applied mode revision |
+| Enabled | u8: 0 = stopped, 1 = enabled; other values invalid |
+
+The previous zone revision and record count must match the applied durable state; the
+captured zone revision is nonzero and differs from its predecessor. The total permanent
+record count must be nonzero and fit u32. New IDs continue at `previous_count + 1`.
+An appended record already includes its captured mode, so it has no separate mode entry
+in that update. Existing-mode entries must have strictly increasing IDs and their count
+cannot exceed the previous permanent record count. Several toggles may coalesce into a
+higher mode revision with the same final enabled value as the preceding durable cut.
+Existing bounds/IDs are never replaced or removed.
+
+Each changed chunk replaces its complete occupied image, with missing cells removed. A
+zero cell count explicitly removes the old occupied chunk while retaining every permanent
+claim. Unlisted chunks retain their previous image. An all-air registration can append its
+33-byte record without rewriting occupied cells already in the same chunk. A mode-only
+update costs `40 + 17 * changed_mode_count` bytes and neither reads nor replaces occupied
+chunks. Duplicate or unsorted mode/chunk/cell identities, invalid mode fields, malformed
+extents, unsupported cells, and unconsumed bytes are rejected.
+
+The current full-image and update limits are independently 32 MiB. Header counts and
+minimum wire extents are checked before count-sized allocation. Preparation validates
+fields while building owned records and requires exact consumption before publishing them.
+Capture reuses its size/memory preflight in the same authority turn; revision/count checks
+reject stale plans without rescanning occupied cells. It freezes only dirty occupied chunks,
+appended records and changed existing modes. Durable dirty sets and captured persistence
+revisions are separate from the bounded client delta history. A failed capture/transaction
+acknowledges nothing. Successful commit acknowledges its captured metadata prefix, matching
+chunk persistence revisions, and matching mode revisions for both appended and changed
+records. Later cell, timer, slope, registration or mode changes remain dirty, including a
+toggle of a newly appended quarry after capture. Writer preparation owns only changed
+encoded chunk buffers and small record/mode arrays, and reserves fallible table growth
+before the footer; commit publishes the complete transaction without allocation. Base
+creation, save-as, and compaction assemble the canonical full image.
+
 Applied replay checks the complete footer/digest before its one field-validation/build pass.
-Verification-only and already-applied history retain strict validation without native preparation;
-a complete zone payload in an incomplete transaction still receives its field/framing checks.
-The raw base zone image is freed after decode and snapshot-zero hashing, before replay or
-compaction. Startup still compacts a full base and service recovery validates the complete
-reserved terrain volume.
+Verification-only and already-applied history retain strict validation without native
+preparation; a complete zone payload in an incomplete transaction still receives its
+field/framing checks. The raw base zone image is freed after decode and snapshot-zero
+hashing, before replay or compaction. Startup still compacts a full base and service
+recovery validates the complete reserved terrain volume.
 
-Recovery rebuilds chunk claim references, support indexes, layer occupancy/frontiers, and
-grass deadline queues. The zone bounds reserve original and excavated air. Each occupied
-cell must have a supported quarry cargo outcome, belong to exactly one zone, and have a
-corresponding hole in world-data. A claim cannot intersect canonical immutable deeprock,
-even when exhausted. Warehouse floors cannot belong to a quarry. Zone state, terrain holes,
-and player inventory share one snapshot. Derived frontier counts are not serialized.
+Recovery preserves enabled/stopped modes and rebuilds chunk claim references, support
+indexes, layer occupancy/frontiers, and grass deadline queues. The zone bounds reserve
+original and excavated air. Each occupied cell must have a supported quarry cargo outcome,
+belong to exactly one zone, and have a corresponding hole in world-data. A claim cannot
+intersect canonical immutable deeprock, even when exhausted. Warehouse floors cannot belong
+to a quarry. Modes, occupied cells, terrain holes, player inventory, accepted job phases and
+warehouse promises share one snapshot. A stopped quarry remains closed to new job
+acceptance while its restored accepted jobs finish through handover. Derived frontier
+counts and client publication history are not serialized.
 
 The decoder validates schema and ownership/integrity fields; restore does not rerun every
 structural admission proof or certify arbitrary handcrafted geometry. The certified-quarry
-invariant introduced in format 10 comes from the sole checked authoritative registration and
-mutation paths. Base and WAL version mismatches both return the ordinary `UnsupportedFormat` error before world effects;
-opening an old save does not rewrite, truncate, or delete its data.
-For a recognizable WAL header, verify the envelope, world identity, and header digest before
-classifying its version. A damaged version byte with a stale digest is `Corruption`, while a
-checksum-valid unsupported version is `UnsupportedFormat`.
+invariant introduced in format 10 comes from the sole checked authoritative registration
+and mutation paths. Base and WAL version mismatches both return the ordinary
+`UnsupportedFormat` error before world effects; opening an old save does not rewrite,
+truncate, or delete its data. For a recognizable WAL header, verify the envelope, world
+identity, and header digest before classifying its version. A damaged version byte with a
+stale digest is `Corruption`, while a checksum-valid unsupported version is
+`UnsupportedFormat`.
 
 ### Blueprint definitions and active instances
 
@@ -801,7 +848,7 @@ Player-section length (u64), followed by player records sorted by player ID
 Blueprint-state length (u64), followed by canonical blueprint checkpoint bytes
 Pending-work length (u64), followed by canonical pending-work keys
 Warehouse-state length (u64), followed by canonical warehouse/delivery snapshot bytes
-Extraction-zone length (u64), followed by canonical zone snapshot bytes (`ZGEXTR02`)
+Extraction-zone length (u64), followed by canonical zone snapshot bytes (`ZGEXTR03`)
 Initial override count (u64), followed by chunk records sorted by chunk ID
 ```
 

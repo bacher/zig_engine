@@ -2,10 +2,10 @@
 const std = @import("std");
 const generation_settings = @import("../generation_settings.zig");
 pub const WorldTime = @import("../world_clock.zig").Time;
-// Version 13 records quarry cargo, both phase deadlines and typed endpoints in
-// the warehouse image, at the same durable cut as time, terrain and zones.
-pub const current_write_version: u32 = 13;
-pub const minimum_readable_version: u32 = 13;
+// Version 14 adds durable quarry modes and incremental metadata updates at the
+// same coherent cut as accepted work, terrain, inventory and occupied zone cells.
+pub const current_write_version: u32 = 14;
+pub const minimum_readable_version: u32 = 14;
 pub const Uuid = [16]u8;
 pub const Digest = [32]u8;
 pub const cell_count = 32768;

@@ -143,6 +143,8 @@ const Game = struct {
     extraction_results: std.ArrayList(extraction_commands.Result) = .empty,
     extraction_status: ?[]const u8 = null,
     extraction_status_until: f64 = 0,
+    quarry_management_open: bool = false,
+    quarry_mode_pending: ?struct { request_id: u64, id: u64 } = null,
     construction_cache: construction_client.Cache = .{},
     warehouse_tool: warehouse_tool_module.Tool = .{},
     warehouse_subscriptions_dirty: bool = false,
@@ -200,11 +202,11 @@ const Game = struct {
 
     fn updateBlueprintInputBlock(game: *Game) void {
         game.clearToolInputs();
-        game.engine.setGameplayInputBlocked(game.overlay != .none or game.blueprint_tool.controlsBlocked() or game.warehouse_tool.dialog != null or game.extraction_draft.stage == .confirmation);
+        game.engine.setGameplayInputBlocked(game.overlay != .none or game.blueprint_tool.controlsBlocked() or game.warehouse_tool.dialog != null or game.extraction_draft.stage == .confirmation or game.quarry_management_open);
     }
 
     fn enterExtractionDraft(game: *Game) void {
-        if (game.world == null or game.overlay != .none or game.blueprint_tool.mode != .none or game.blueprint_tool.chooser_open or game.warehouse_tool.dialog != null) return;
+        if (game.world == null or game.overlay != .none or game.blueprint_tool.mode != .none or game.blueprint_tool.chooser_open or game.warehouse_tool.dialog != null or game.quarry_management_open) return;
         if (game.control_mode != .player) {
             game.block_action_error.show("Extraction zones require player control.", game.engine.time);
             return;
@@ -294,6 +296,17 @@ const Game = struct {
 
     fn acceptExtractionResult(game: *Game, result: extraction_commands.Result) void {
         if (!game.commandResultCurrent(result.command)) return;
+        if (game.quarry_mode_pending) |pending| if (pending.request_id == result.request_id) {
+            game.quarry_mode_pending = null;
+            if (result.zone) |record| if (game.world) |*world| world.acceptQuarryRecord(record);
+            game.showExtractionStatus(switch (result.status) {
+                .success => if (result.zone != null and result.zone.?.enabled) "Quarry automatic work enabled." else "Quarry stopped. Accepted work will finish.",
+                .invalid_quarry => "This quarry is no longer available. Refresh nearby world data.",
+                .out_of_reach => "Move within 30 m of the quarry bounds to manage it.",
+                else => "Could not change the quarry mode. Try again.",
+            });
+            return;
+        };
         const pending = game.extraction_pending orelse return;
         if (pending.request_id != result.request_id) return;
         game.extraction_pending = null;
@@ -308,6 +321,7 @@ const Game = struct {
             .support_unproven => "Quarry support could not be proved within the validation limits. Choose a smaller or different box.",
             .missing_data => "The authority could not load the ground or its support dependencies. Try again.",
             .resource_exhausted => "The authority ran out of resources while creating the zone. Try again.",
+            .invalid_quarry, .out_of_reach => "The authority rejected the extraction zone.",
         });
         if (result.status == .success and game.extraction_draft.active() and game.extraction_draft.generation == pending.generation) game.leaveExtractionDraft();
     }
@@ -315,6 +329,60 @@ const Game = struct {
     fn showExtractionStatus(game: *Game, message: []const u8) void {
         game.extraction_status = message;
         game.extraction_status_until = game.engine.real_time + block_messages.action_error_duration;
+    }
+
+    fn openQuarryManagement(game: *Game) void {
+        if (game.world == null or game.overlay != .none or game.blueprint_tool.mode != .none or game.blueprint_tool.chooser_open or game.warehouse_tool.dialog != null or game.extraction_draft.active()) return;
+        if (game.control_mode != .player) {
+            game.block_action_error.show("Quarry management requires player control.", game.engine.time);
+            return;
+        }
+        game.extraction_key_needs_release = game.extraction_key_needs_release or game.block_interaction.key_down;
+        game.extraction_mouse_needs_release = game.extraction_mouse_needs_release or game.block_interaction.mouse_down;
+        game.quarry_management_open = true;
+        game.extraction_status = null;
+        game.updateBlueprintInputBlock();
+    }
+
+    fn closeQuarryManagement(game: *Game) void {
+        game.quarry_management_open = false;
+        game.updateBlueprintInputBlock();
+    }
+
+    fn nearbyQuarries(game: *Game, out: *std.ArrayList(extraction_stream.Record)) !void {
+        const world = if (game.world) |*world| world else return;
+        const scene = game.engine.active_scene orelse return;
+        var chunks = world.extraction_claims.valueIterator();
+        while (chunks.next()) |claims| for (claims.*) |record| {
+            if (!extraction_zone.withinManagementReach(game.layout(), record.bounds, scene.camera.position)) continue;
+            const duplicate = for (out.items) |*known| {
+                if (known.id == record.id) {
+                    if (record.mode_revision > known.mode_revision) known.* = record;
+                    break true;
+                }
+            } else false;
+            if (!duplicate) try out.append(game.allocator, record);
+        };
+        std.mem.sort(extraction_stream.Record, out.items, {}, struct {
+            fn less(_: void, a: extraction_stream.Record, b: extraction_stream.Record) bool {
+                return a.id < b.id;
+            }
+        }.less);
+    }
+
+    fn submitQuarryMode(game: *Game, id: u64, enabled: bool) void {
+        if (!game.quarry_management_open or game.quarry_mode_pending != null or game.control_mode != .player) return;
+        const world = if (game.world) |*world| world else return;
+        const record = world.quarryRecord(id) orelse return;
+        const scene = game.engine.active_scene orelse return;
+        if (!extraction_zone.withinManagementReach(game.layout(), record.bounds, scene.camera.position)) return;
+        const client = game.world_client orelse return;
+        const position = scene.camera.position;
+        const submitted = client.trySetQuarryEnabled(.{ .identity = .{ .world_session = client.service.world_session, .kind = .quarry, .id = id, .lifetime = id }, .viewpoint = .{ position[0], position[1], position[2] }, .enabled = enabled }) catch {
+            game.showExtractionStatus("Could not submit the quarry mode. Try again.");
+            return;
+        };
+        game.quarry_mode_pending = .{ .request_id = submitted.request_id, .id = id };
     }
 
     fn discardBlueprintDraft(game: *Game) void {
@@ -1013,7 +1081,8 @@ const Game = struct {
         const draft = &game.extraction_draft;
         const pending = game.extraction_pending != null;
         const status = if (game.engine.real_time < game.extraction_status_until) game.extraction_status else null;
-        if (!draft.active() and !pending and status == null) return;
+        const hint = !game.quarry_management_open and game.overlay == .none and game.blueprint_tool.mode == .none and !game.blueprint_tool.chooser_open and game.warehouse_tool.dialog == null and game.control_mode == .player and game.world != null and game.world.?.extraction_claims.count() != 0;
+        if (!draft.active() and !pending and status == null and !hint) return;
 
         const screen = zgui.io.getDisplaySize();
         zgui.setNextWindowPos(.{ .x = screen[0] - 16, .y = 16, .pivot_x = 1 });
@@ -1034,6 +1103,7 @@ const Game = struct {
         }
         if (pending) zgui.textUnformatted("Creating extraction zone…");
         if (status) |message| zgui.textUnformatted(message);
+        if (hint and !draft.active()) zgui.textUnformatted("G: designate quarry   Shift+G: manage nearby quarries");
         zgui.end();
 
         if (draft.stage != .confirmation) return;
@@ -1049,6 +1119,42 @@ const Game = struct {
         zgui.endDisabled();
         zgui.sameLine(.{});
         if (zgui.button("Back to box", .{})) game.backToExtractionBox();
+    }
+
+    fn drawQuarryManagement(game: *Game) void {
+        if (!game.quarry_management_open) return;
+        const screen = zgui.io.getDisplaySize();
+        zgui.setNextWindowPos(.{ .x = screen[0] / 2, .y = screen[1] / 2, .pivot_x = 0.5, .pivot_y = 0.5 });
+        zgui.setNextWindowSize(.{ .w = @min(520, screen[0] - 24), .h = @min(420, screen[1] - 24) });
+        _ = zgui.begin("Nearby quarries", .{ .flags = .{ .no_collapse = true, .no_saved_settings = true } });
+        defer zgui.end();
+        zgui.textWrapped("Discovered quarries within 30 m of their bounds.", .{});
+        zgui.textWrapped("Stop prevents new work. Accepted work finishes.", .{});
+        zgui.textWrapped("Claims stay reserved; manual mining remains available.", .{});
+        if (zgui.button("Close (Esc / Shift+G)", .{})) game.closeQuarryManagement();
+        if (game.engine.real_time < game.extraction_status_until) if (game.extraction_status) |status| zgui.textWrapped("{s}", .{status});
+        if (game.quarry_mode_pending != null) zgui.textUnformatted("Waiting for authority...");
+        var records: std.ArrayList(extraction_stream.Record) = .empty;
+        defer records.deinit(game.allocator);
+        game.nearbyQuarries(&records) catch {
+            zgui.textUnformatted("Could not read nearby quarry data. Try again.");
+            return;
+        };
+        if (records.items.len == 0) zgui.textWrapped("No nearby quarry data. Move nearer to a registered quarry, including an empty one, and wait for world data.", .{});
+        for (records.items) |record| {
+            zgui.separator();
+            zgui.text("Quarry #{d}: {s}", .{ record.id, if (record.enabled) @as([]const u8, "Enabled") else "Stopped" });
+            zgui.text("At {d}, {d}, {d}; size {d} x {d} x {d}", .{ record.bounds.min[0], record.bounds.min[1], record.bounds.min[2], record.bounds.size[0], record.bounds.size[1], record.bounds.size[2] });
+            game.drawQuarryModeButton(record);
+        }
+    }
+
+    fn drawQuarryModeButton(game: *Game, record: extraction_stream.Record) void {
+        var label_buffer: [80]u8 = undefined;
+        const label = std.fmt.bufPrintZ(&label_buffer, "{s} automatic work##quarry-{d}", .{ if (record.enabled) @as([]const u8, "Stop") else "Enable", record.id }) catch unreachable;
+        zgui.beginDisabled(.{ .disabled = game.quarry_mode_pending != null });
+        if (zgui.button(label, .{})) game.submitQuarryMode(record.id, !record.enabled);
+        zgui.endDisabled();
     }
 
     fn appendSiteFrames(game: *Game, camera: *const Camera, capacity: usize) !void {
@@ -1168,7 +1274,7 @@ const Game = struct {
 
     fn setOverlay(game: *Game, overlay: Overlay) void {
         if (game.exit_requested or overlay == game.overlay) return;
-        if ((game.blueprint_tool.chooser_open or game.blueprint_tool.mode != .none or game.extraction_draft.active()) and overlay != .none) return;
+        if ((game.blueprint_tool.chooser_open or game.blueprint_tool.mode != .none or game.extraction_draft.active() or game.quarry_management_open) and overlay != .none) return;
         if (game.overlay == .world_map and game.map_teleport != null) return;
         if (game.overlay == .world_map) game.cancelMapTeleport();
         game.overlay = overlay;
@@ -1485,6 +1591,7 @@ const Game = struct {
     fn beginExit(game: *Game) void {
         if (game.exit_requested) return;
         game.extraction_draft.leave();
+        game.quarry_management_open = false;
         game.leaveBlueprintTool();
         game.exit_requested = true;
         game.overlay = .none;
@@ -3327,6 +3434,11 @@ fn onUIKeyPress(engine: *Engine, key_params: KeyParams, game_opaque: *anyopaque)
 
 fn handleUIKeyPress(game: *Game, key_params: KeyParams) bool {
     if (game.exit_requested) return true;
+    if (game.quarry_management_open) {
+        if (key_params.key == .escape or (key_params.key == .g and key_params.mods.shift and !key_params.mods.control)) game.closeQuarryManagement();
+        if (key_params.key == .e) game.extraction_key_needs_release = true;
+        return true;
+    }
     if (game.extraction_draft.active()) {
         switch (key_params.key) {
             .escape => if (game.extraction_draft.stage == .confirmation) game.backToExtractionBox() else game.leaveExtractionDraft(),
@@ -3374,7 +3486,9 @@ fn handleUIKeyPress(game: *Game, key_params: KeyParams) bool {
     }
     switch (key_params.key) {
         .g => {
-            if (!key_params.mods.control) game.enterExtractionDraft();
+            if (!key_params.mods.control) {
+                if (key_params.mods.shift) game.openQuarryManagement() else game.enterExtractionDraft();
+            }
             return true;
         },
         .escape => {
@@ -3460,7 +3574,7 @@ fn onUIMouseButtonPress(engine: *Engine, params: MouseButtonParams, game_opaque:
 }
 
 fn handleExtractionMousePress(game: *Game, params: MouseButtonParams) bool {
-    const active = game.extraction_draft.active();
+    const active = game.extraction_draft.active() or game.quarry_management_open;
     if (params.button != .left) return active;
     if (active) {
         const stage = game.extraction_draft.stage;
@@ -3544,6 +3658,7 @@ fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque)
     };
     game.drawBlueprintUI();
     game.drawExtractionUI();
+    game.drawQuarryManagement();
     game.drawWarehouseUI();
     drawPersistence(game);
     if (game.overlay == .menu) if (menu.draw(engine.paused)) |action| game.handleMenuAction(action);
@@ -10720,4 +10835,194 @@ test "warehouse result after closing its dialog cannot reopen or replace another
     try std.testing.expectEqual(other, game.warehouse_tool.dialog.?.management);
     try std.testing.expect(game.warehouse_tool.pending_dialog == null);
     try std.testing.expect(fixture.engine.gameplay_input_blocked);
+}
+
+test "quarry mode Shift G modal owns input preserves designation and fences held controls and late results" {
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    try fixture.preparePlayerToolTest();
+    const game = &fixture.game;
+    const shift_g: KeyParams = .{ .key = .g, .mods = .{ .shift = true } };
+    const g: KeyParams = .{ .key = .g, .mods = .{} };
+    const e: KeyParams = .{ .key = .e, .mods = .{} };
+    const escape: KeyParams = .{ .key = .escape, .mods = .{} };
+    const left: MouseButtonParams = .{ .button = .left, .mods = .{} };
+    handleKeyPress(game, e);
+    game.updateBlockTool();
+    try std.testing.expect(game.block_interaction.holding != null);
+    try std.testing.expect(handleUIKeyPress(game, shift_g));
+    try std.testing.expect(game.quarry_management_open and game.engine.gameplay_input_blocked);
+    try std.testing.expect(!game.engine.paused and !game.extraction_draft.active());
+    try std.testing.expectEqual(null, game.block_interaction.holding);
+    for ([_]KeyParams{ g, e, .{ .key = .m, .mods = .{} }, .{ .key = .q, .mods = .{} } }) |key| try std.testing.expect(handleUIKeyPress(game, key));
+    try std.testing.expect(handleExtractionMousePress(game, left));
+    try std.testing.expect(game.quarry_management_open and !game.extraction_draft.active());
+    try std.testing.expectEqual(.player, game.control_mode);
+    try std.testing.expect(handleUIKeyPress(game, escape));
+    try std.testing.expect(!game.quarry_management_open and !game.engine.gameplay_input_blocked);
+    handleKeyPress(game, e);
+    handleMouseButtonPress(game, left);
+    game.updateBlockTool();
+    try std.testing.expectEqual(null, game.block_interaction.holding);
+    handleKeyRelease(game, e);
+    handleMouseButtonRelease(game, left);
+    handleKeyPress(game, e);
+    game.updateBlockTool();
+    try std.testing.expect(game.block_interaction.holding != null);
+    handleKeyRelease(game, e);
+    const record: extraction_stream.Record = .{ .id = 1, .bounds = .{ .min = StreamingTest.toolTarget(), .size = .{ 1, 1, 1 } } };
+    const id = game.layout().encodeChunkCoords(game.layout().origin_chunk);
+    try game.world.?.installExtractionClaims(id, &.{record});
+    game.quarry_mode_pending = .{ .request_id = 77, .id = 1 };
+    try std.testing.expect(handleUIKeyPress(game, g));
+    try std.testing.expect(game.extraction_draft.active());
+    var stopped = record;
+    stopped.enabled = false;
+    stopped.mode_revision = 2;
+    game.acceptExtractionResult(.{ .request_id = 78, .status = .success, .zone = stopped });
+    try std.testing.expect(game.quarry_mode_pending != null);
+    game.acceptExtractionResult(.{ .request_id = 77, .status = .success, .zone = stopped });
+    try std.testing.expectEqual(null, game.quarry_mode_pending);
+    try std.testing.expect(game.extraction_draft.active() and !game.quarry_management_open);
+    try std.testing.expect(!game.world.?.quarryRecord(1).?.enabled);
+    try std.testing.expect(handleUIKeyPress(game, escape));
+    game.control_mode = .spectator;
+    try std.testing.expect(handleUIKeyPress(game, shift_g));
+    try std.testing.expect(!game.quarry_management_open);
+    try std.testing.expectEqualStrings("Quarry management requires player control.", game.block_action_error.message(0).?);
+}
+
+test "quarry mode real UI button uses the client command path on an exhausted discovered quarry and does not dirty geometry" {
+    const a = std.testing.allocator;
+    zgui.init(a);
+    defer zgui.deinit();
+    zgui.io.setIniFilename(null);
+    zgui.io.setBackendFlags(.{ .renderer_has_textures = true });
+    zgui.io.setDisplaySize(560, 480);
+    _ = zgui.io.addFontFromFile("content/Roboto-Medium.ttf", 16);
+    const service = try WorldDataService.create(std.testing.io, a, &test_layout, .flat);
+    defer service.destroy();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    game.control_mode = .player;
+    game.world_client = try service.createClient();
+    const bounds: extraction_zone.Bounds = .{ .min = StreamingTest.toolTarget(), .size = .{ 1, 1, 1 } };
+    // This fixture's camera is above flat terrain; the permanent quarry is empty.
+    try StreamingTest.registerZone(try service.createClient(), .{ .bounds = bounds });
+    const coords = game.layout().origin_chunk;
+    const id = game.layout().encodeChunkCoords(coords);
+    const token = game.world_client.?.requestChunks(.{ coords[0], coords[1] }, coords[2], coords[2] + 1);
+    try fixture.subscribe(coords, token, .blocks);
+    for (0..5000) |_| {
+        _ = game.receiveChunks();
+        if (game.world.?.quarryRecord(1) != null) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(game.world.?.quarryRecord(1).?.enabled);
+    try std.testing.expectEqual(null, service.worker_state.zones.highestOccupiedLayer(1));
+    const physical_revision = game.world.?.getChunk(coords).?.validation_revision;
+    const zone_revision = game.world.?.extraction_sources.get(id).?.revision;
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .g, .mods = .{ .shift = true } }));
+    for (0..2) |_| {
+        zgui.newFrame();
+        game.drawQuarryManagement();
+        _ = zgui.begin("Nearby quarries", .{});
+        const position = zgui.getWindowPos();
+        const size = zgui.getWindowSize();
+        try std.testing.expect(position[0] >= 0 and position[1] >= 0);
+        try std.testing.expect(position[0] + size[0] <= 560 and position[1] + size[1] <= 480);
+        zgui.end();
+        zgui.render();
+    }
+    var center: [2]f32 = undefined;
+    for (0..5) |frame| {
+        if (frame == 2) zgui.io.addMousePositionEvent(center[0], center[1]);
+        if (frame == 3) zgui.io.addMouseButtonEvent(.left, true);
+        if (frame == 4) zgui.io.addMouseButtonEvent(.left, false);
+        zgui.newFrame();
+        zgui.setNextWindowPos(.{ .x = 20, .y = 20 });
+        zgui.setNextWindowSize(.{ .w = 500, .h = 240 });
+        _ = zgui.begin("Quarry control", .{ .flags = .{ .no_title_bar = true, .no_saved_settings = true } });
+        game.drawQuarryModeButton(game.world.?.quarryRecord(1).?);
+        const minimum = zgui.getItemRectMin();
+        const maximum = zgui.getItemRectMax();
+        center = .{ (minimum[0] + maximum[0]) / 2, (minimum[1] + maximum[1]) / 2 };
+        zgui.end();
+        zgui.render();
+    }
+    try std.testing.expect(game.quarry_mode_pending != null);
+    // Closing before receipt leaves the request owned and cannot reopen its modal.
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
+    game.dirty_chunk_ids.clearRetainingCapacity();
+    game.miniature_dirty_chunks.clearRetainingCapacity();
+    for (0..5000) |_| {
+        game.updateExtractionTool();
+        _ = game.receiveChunks();
+        if (game.quarry_mode_pending == null and game.world.?.extraction_sources.get(id).?.revision > zone_revision) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(null, game.quarry_mode_pending);
+    try std.testing.expect(!game.quarry_management_open and !game.world.?.quarryRecord(1).?.enabled);
+    try std.testing.expectEqual(physical_revision, game.world.?.getChunk(coords).?.validation_revision);
+    try std.testing.expectEqual(@as(u32, 0), game.dirty_chunk_ids.count());
+    try std.testing.expectEqual(@as(u32, 0), game.miniature_dirty_chunks.count());
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .g, .mods = .{ .shift = true } }));
+    game.submitQuarryMode(1, true);
+    try std.testing.expect(game.quarry_mode_pending != null);
+    for (0..5000) |_| {
+        game.updateExtractionTool();
+        _ = game.receiveChunks();
+        if (game.quarry_mode_pending == null) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(game.world.?.quarryRecord(1).?.enabled);
+    game.world.?.forgetExtractionClaims(id);
+    var nearby: std.ArrayList(extraction_stream.Record) = .empty;
+    defer nearby.deinit(a);
+    try game.nearbyQuarries(&nearby);
+    try std.testing.expectEqual(@as(usize, 0), nearby.items.len);
+    game.submitQuarryMode(1, false);
+    try std.testing.expectEqual(null, game.quarry_mode_pending);
+}
+
+test "quarry mode nearby management deduplicates current records without a full claim rescan per quarry" {
+    const a = std.testing.allocator;
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const world = &game.world.?;
+    const cell = StreamingTest.toolTarget();
+    const origin = game.layout().origin_chunk;
+    const first = game.layout().encodeChunkCoords(origin);
+    const second = game.layout().encodeChunkCoords(origin + ChunkCoords{ 1, 0, 0 });
+    const distant = game.layout().encodeChunkCoords(origin + ChunkCoords{ 3, 0, 0 });
+    const across: extraction_stream.Record = .{ .id = 9, .bounds = .{ .min = .{ cell[0] + 31, cell[1], cell[2] }, .size = .{ 2, 1, 1 } } };
+    const left: extraction_stream.Record = .{ .id = 2, .bounds = .{ .min = .{ cell[0] + 5, cell[1], cell[2] }, .size = .{ 1, 1, 1 } } };
+    const middle: extraction_stream.Record = .{ .id = 7, .bounds = .{ .min = .{ cell[0] + 10, cell[1], cell[2] }, .size = .{ 1, 1, 1 } } };
+    const far: extraction_stream.Record = .{ .id = 20, .bounds = .{ .min = .{ cell[0] + 100, cell[1], cell[2] }, .size = .{ 1, 1, 1 } } };
+    try world.installExtractionClaims(first, &.{ across, left, middle });
+    try world.installExtractionClaims(second, &.{across});
+    try world.installExtractionClaims(distant, &.{far});
+    var stopped = across;
+    stopped.enabled = false;
+    stopped.mode_revision = 4;
+    world.acceptQuarryRecord(stopped);
+    fixture.camera.updatePosition(.{ 16, 3.5, 0.5 });
+    var scans: usize = 0;
+    world.quarry_record_scan_counter = &scans;
+    var records: std.ArrayList(extraction_stream.Record) = .empty;
+    defer records.deinit(a);
+    for (0..3) |_| {
+        records.clearRetainingCapacity();
+        try game.nearbyQuarries(&records);
+        try std.testing.expectEqual(@as(usize, 3), records.items.len);
+        try std.testing.expectEqual(@as(u64, 2), records.items[0].id);
+        try std.testing.expectEqual(@as(u64, 7), records.items[1].id);
+        try std.testing.expectEqualDeep(stopped, records.items[2]);
+    }
+    try std.testing.expectEqual(@as(usize, 0), scans);
 }

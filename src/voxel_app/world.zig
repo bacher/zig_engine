@@ -767,7 +767,7 @@ pub const World = struct {
     chunks: ChunksHashMap = .empty,
     blueprints: blueprint_runtime.State = .{},
     warehouses: @import("warehouse_client.zig").Cache = .{},
-    /// Claims only grow during a subscription: v1 has no edit or retirement action.
+    /// Claim membership only grows during a subscription; mode metadata may change.
     extraction_claims: std.AutoHashMapUnmanaged(ChunkId, []const extraction_zone_state.Record) = .empty,
     extraction_sources: std.AutoHashMapUnmanaged(ChunkId, ZoneSource) = .empty,
     construction_availability: ?struct {
@@ -796,6 +796,7 @@ pub const World = struct {
     road_plan_counter: if (@import("builtin").is_test) ?*usize else void = if (@import("builtin").is_test) null else {},
     physical_read_counter: if (@import("builtin").is_test) ?*usize else void = if (@import("builtin").is_test) null else {},
     support_claim_probe_counter: if (@import("builtin").is_test) ?*usize else void = if (@import("builtin").is_test) null else {},
+    quarry_record_scan_counter: if (@import("builtin").is_test) ?*usize else void = if (@import("builtin").is_test) null else {},
 
     pub fn init(allocator: std.mem.Allocator, layout: *const WorldLayout) !World {
         const owned_layout = try allocator.create(WorldLayout);
@@ -882,8 +883,9 @@ pub const World = struct {
             if (delta) |value| try self.checkZoneDelta(id, subscription, raw_revision, old, value);
         } else if (delta != null) return error.ZoneResyncRequired;
 
-        const claims: []const extraction_zone_state.Record = if (snapshot) |value| try self.allocator.dupe(extraction_zone_state.Record, value.claims) else &.{};
+        const claims: []extraction_zone_state.Record = if (snapshot) |value| try self.allocator.dupe(extraction_zone_state.Record, value.claims) else &.{};
         errdefer self.allocator.free(claims);
+        for (claims) |*record| record.* = try self.canonicalExtractionRecord(record.*);
         if (snapshot != null) {
             try self.extraction_claims.ensureUnusedCapacity(self.allocator, 1);
             try self.extraction_sources.ensureUnusedCapacity(self.allocator, 1);
@@ -907,6 +909,7 @@ pub const World = struct {
             sortZoneTimers(terrain);
             if (self.extraction_claims.fetchRemove(id)) |entry| self.allocator.free(entry.value);
             self.extraction_claims.putAssumeCapacity(id, claims);
+            for (claims) |record| self.acceptQuarryRecord(record);
             self.extraction_sources.putAssumeCapacity(id, .{ .subscription_id = subscription, .terrain_revision = raw_revision, .revision = value.revision, .occupied = occupied });
         } else {
             const previous = self.chunks.getPtr(id) orelse return error.ZoneResyncRequired;
@@ -930,8 +933,15 @@ pub const World = struct {
         const chunk = self.chunks.getPtr(id) orelse return error.ZoneResyncRequired;
         if (!source.valid or source.subscription_id != subscription or delta.chunk_id != id or delta.subscription_id != subscription) return error.ZoneResyncRequired;
         if (delta.revision <= source.revision) return false;
-        if (revision < chunk.chunk_revision) return error.ZoneResyncRequired;
         try self.checkZoneDelta(id, subscription, source.terrain_revision, source, delta);
+        if (delta.changes.len == 0) {
+            // Metadata reuses the paired raw terrain cut. Prior zone-cell
+            // deltas may already have advanced the composed chunk revision.
+            for (delta.claims) |record| self.acceptQuarryRecord(record);
+            source.revision = delta.revision;
+            return false;
+        }
+        if (revision < chunk.chunk_revision) return error.ZoneResyncRequired;
         try self.rollbackPending();
         errdefer self.replayPending();
         try self.writeZoneDelta(chunk, source, delta);
@@ -964,6 +974,14 @@ pub const World = struct {
     fn checkZoneDelta(self: *const World, id: ChunkId, token: u64, terrain_revision: u64, source: *const ZoneSource, delta: extraction_zone_stream.Delta) !void {
         if (delta.chunk_id != id or delta.subscription_id != token or delta.terrain_revision != terrain_revision or
             delta.base_revision != source.revision or delta.revision <= source.revision) return error.ZoneResyncRequired;
+        if (delta.claims.len != 0) {
+            const previous = self.extraction_claims.get(id) orelse return error.ZoneResyncRequired;
+            if (previous.len != delta.claims.len) return error.ZoneResyncRequired;
+            for (previous, delta.claims) |old, record| {
+                if (old.id != record.id or !std.meta.eql(old.bounds, record.bounds)) return error.ZoneResyncRequired;
+                _ = try self.canonicalExtractionRecord(record);
+            }
+        }
         var previous: ?transformations.BlockIndex = null;
         for (delta.changes) |change| {
             if (previous) |index| if (change.index <= index) return error.ZoneResyncRequired;
@@ -982,6 +1000,7 @@ pub const World = struct {
             if (previous == .deeprock) return error.ZoneResyncRequired;
         }
         try capacity.reserve(chunk, self.allocator);
+        for (delta.claims) |record| self.acceptQuarryRecord(record);
         for (delta.changes) |change| {
             chunk.metadata.remove(change.index);
             if (change.value) |value| {
@@ -1487,15 +1506,52 @@ pub const World = struct {
 
     pub fn installExtractionClaims(self: *World, id: ChunkId, records: []const @import("extraction_zone_state.zig").Record) !void {
         const previous = self.extraction_claims.get(id) orelse &.{};
-        if (records.len <= previous.len) return;
+        for (records) |record| _ = try self.canonicalExtractionRecord(record);
+        if (records.len <= previous.len) {
+            for (records) |record| self.acceptQuarryRecord(record);
+            return;
+        }
         const copy = try self.allocator.dupe(@import("extraction_zone_state.zig").Record, records);
         errdefer self.allocator.free(copy);
+        for (copy) |*record| record.* = try self.canonicalExtractionRecord(record.*);
         try self.extraction_claims.put(self.allocator, id, copy);
         self.allocator.free(previous);
+        for (copy) |record| self.acceptQuarryRecord(record);
         if (self.chunks.getPtr(id)) |chunk| {
             self.validation_revision +%= 1;
             chunk.validation_revision = self.validation_revision;
         }
+    }
+
+    pub fn quarryRecord(self: *const World, id: u64) ?extraction_zone_state.Record {
+        if (comptime @import("builtin").is_test) {
+            if (self.quarry_record_scan_counter) |counter| counter.* += 1;
+        }
+        var result: ?extraction_zone_state.Record = null;
+        var claims = self.extraction_claims.valueIterator();
+        while (claims.next()) |records| for (records.*) |record| {
+            if (record.id == id and (result == null or record.mode_revision > result.?.mode_revision)) result = record;
+        };
+        return result;
+    }
+
+    fn canonicalExtractionRecord(self: *const World, record: extraction_zone_state.Record) !extraction_zone_state.Record {
+        if (record.id == 0 or record.mode_revision == 0) return error.ZoneResyncRequired;
+        const known = self.quarryRecord(record.id) orelse return record;
+        if (!std.meta.eql(record.bounds, known.bounds) or (record.mode_revision == known.mode_revision and record.enabled != known.enabled)) return error.ZoneResyncRequired;
+        return if (known.mode_revision > record.mode_revision) known else record;
+    }
+
+    /// Update only already referenced claims. A late result cannot revive an
+    /// evicted quarry or let an older chunk overwrite a newer observed mode.
+    pub fn acceptQuarryRecord(self: *World, record: extraction_zone_state.Record) void {
+        var claims = self.extraction_claims.valueIterator();
+        while (claims.next()) |records| for (@constCast(records.*)) |*known| {
+            if (known.id == record.id and std.meta.eql(known.bounds, record.bounds) and record.mode_revision > known.mode_revision) {
+                known.enabled = record.enabled;
+                known.mode_revision = record.mode_revision;
+            }
+        };
     }
 
     pub fn forgetExtractionClaims(self: *World, id: ChunkId) void {
@@ -4713,4 +4769,68 @@ test "quarry outside removal keeps missing data ahead of a clipped baseline bran
     const refused = validateEdit(a, reader, &.{root}, .{ .block = source, .action = .remove });
     try std.testing.expectEqual(OperationStatus.missing_data, refused.status);
     try std.testing.expectEqual(block_rules.Reason.missing_data, refused.failure.?.cause.?);
+}
+
+test "quarry mode client metadata remains monotonic across partial chunks eviction and late results without allocations" {
+    const a = std.testing.allocator;
+    var world = try World.init(a, &test_layout);
+    defer world.deinit();
+    const first = world.layout.encodeChunkCoords(.{ 0, 0, 0 });
+    const second = world.layout.encodeChunkCoords(.{ 1, 0, 0 });
+    const record: extraction_zone_state.Record = .{ .id = 1, .bounds = .{ .min = .{ 31, 10, 20 }, .size = .{ 2, 1, 1 } } };
+    try world.installExtractionClaims(first, &.{record});
+    try world.installExtractionClaims(second, &.{record});
+    var stopped = record;
+    stopped.enabled = false;
+    stopped.mode_revision = 2;
+    const revision = world.validation_revision;
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    world.allocator = failing.allocator();
+    defer world.allocator = a;
+    try world.installExtractionClaims(first, &.{stopped});
+    // Reordered old discovery for another portion cannot restore the old mode.
+    try world.installExtractionClaims(second, &.{record});
+    try std.testing.expect(!world.extraction_claims.get(first).?[0].enabled);
+    try std.testing.expect(!world.extraction_claims.get(second).?[0].enabled);
+    try std.testing.expectEqual(revision, world.validation_revision);
+    world.forgetExtractionClaims(first);
+    try std.testing.expect(!world.quarryRecord(1).?.enabled);
+    var contradictory = stopped;
+    contradictory.enabled = true;
+    try std.testing.expectError(error.ZoneResyncRequired, world.installExtractionClaims(second, &.{contradictory}));
+    world.forgetExtractionClaims(second);
+    world.acceptQuarryRecord(stopped);
+    try std.testing.expectEqual(null, world.quarryRecord(1));
+    try std.testing.expectEqual(@as(u32, 0), world.extraction_claims.count());
+    try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
+}
+
+test "quarry mode metadata after mining retains the newer composed chunk and needs no physical resync" {
+    const a = std.testing.allocator;
+    var world = try World.init(a, &test_layout);
+    defer world.deinit();
+    var state = extraction_zone_state.State.init(world.layout.size_in_blocks);
+    defer state.deinit(a);
+    const cell: [3]u32 = .{ 40, 40, 40 };
+    const coords: ChunkCoords = .{ 1, 1, 1 };
+    const id = world.layout.encodeChunkCoords(coords);
+    _ = try state.register(a, .{ .min = cell, .size = .{ 1, 1, 1 } }, .{}, &.{.{ .cell = cell, .value = .{ .material = .stone } }});
+    var baseline = try extraction_zone_stream.snapshot(a, &state, @bitCast(coords), id, 7, 5);
+    defer baseline.deinit(a);
+    var raw = WorldChunk.initEmpty();
+    raw.chunk_revision = 5;
+    try world.insertStreamedTerrain(coords, &raw, 7, 5, .{ .snapshot = baseline });
+    try std.testing.expect(state.removeCell(cell));
+    var mined = (try extraction_zone_stream.delta(a, &state, @bitCast(coords), id, 7, 5, baseline.revision)).?;
+    defer mined.deinit(a);
+    try std.testing.expect(try world.applyExtractionDelta(coords, 7, 6, mined, null));
+    const physical_revision = world.getChunk(coords).?.validation_revision;
+    _ = try state.setEnabled(1, false);
+    var stopped = (try extraction_zone_stream.delta(a, &state, @bitCast(coords), id, 7, 5, mined.revision)).?;
+    defer stopped.deinit(a);
+    try std.testing.expect(!try world.applyExtractionDelta(coords, 7, 5, stopped, null));
+    try std.testing.expectEqual(physical_revision, world.getChunk(coords).?.validation_revision);
+    try std.testing.expectEqual(@as(u64, 6), world.getChunk(coords).?.chunk_revision);
+    try std.testing.expect(!world.quarryRecord(1).?.enabled);
+    try std.testing.expectEqual(BlockType.none, world.physicalBlock(cell).?);
 }

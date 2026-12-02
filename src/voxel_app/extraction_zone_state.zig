@@ -15,7 +15,12 @@ pub const BlockIndex = transformations.BlockIndex;
 pub const Record = struct {
     id: Id,
     bounds: Bounds,
+    enabled: bool = true,
+    /// Monotonic metadata version, independent of occupied-cell revisions.
+    mode_revision: u64 = 1,
 };
+
+pub const ModeVersion = struct { id: Id, revision: u64 };
 
 pub const OwnedCell = struct {
     material: engine.voxel_chunk.BlockType,
@@ -56,6 +61,7 @@ pub const MaterialCounts = struct {
 
 pub const Chunk = struct {
     pub const history_capacity = 64;
+    pub const Change = union(enum) { cell: BlockIndex, modes };
 
     claims: std.ArrayList(Id) = .empty,
     cells: std.AutoHashMapUnmanaged(BlockIndex, OwnedCell) = .empty,
@@ -65,8 +71,9 @@ pub const Chunk = struct {
     boundaries: boundary_mask.BoundaryMasks = @splat(.{}),
     timed: transformations.Queue = .{},
     revision: u64 = 0,
+    mode_revision: u64 = 0,
     history_base: u64 = 0,
-    history: [history_capacity]BlockIndex = undefined,
+    history: [history_capacity]Change = undefined,
     /// Persistence tracks complete occupied images independently of the bounded
     /// client delta history. Claim-only changes do not dirty an occupied image.
     persistence_revision: u64 = 0,
@@ -76,7 +83,7 @@ pub const Chunk = struct {
         chunk: *const Chunk,
         current: u64,
 
-        pub fn next(self: *Changes) ?BlockIndex {
+        pub fn next(self: *Changes) ?Change {
             if (self.current == self.chunk.revision) return null;
             const index = self.chunk.history[self.current % history_capacity];
             self.current += 1;
@@ -95,16 +102,26 @@ pub const Chunk = struct {
         self.revision +%= 1;
         if (self.revision == 0) self.revision = 1;
         self.history_base = self.revision;
+        self.mode_revision +%= 1;
+        if (self.mode_revision == 0) self.mode_revision = 1;
     }
 
     fn recordCellChange(self: *Chunk, index: BlockIndex) void {
+        self.recordChange(.{ .cell = index });
+    }
+
+    fn recordChange(self: *Chunk, change: Change) void {
         if (self.revision == std.math.maxInt(u64)) {
             self.newBaseline();
             return;
         }
-        self.history[self.revision % history_capacity] = index;
+        self.history[self.revision % history_capacity] = change;
         self.revision += 1;
         self.history_base = @max(self.history_base, self.revision -| history_capacity);
+        if (change == .modes) {
+            self.mode_revision +%= 1;
+            if (self.mode_revision == 0) self.mode_revision = 1;
+        }
     }
 
     fn deinit(self: *Chunk, allocator: std.mem.Allocator) void {
@@ -187,6 +204,9 @@ pub const State = struct {
     /// At most one entry per claimed chunk, with all capacity reserved during
     /// registration so cell/timer/road commits remain allocation-free.
     dirty_chunks: std.ArrayList(Cell) = .empty,
+    /// Sorted IDs, with capacity reserved by registration. Mode changes never
+    /// dirty occupied images and never allocate on the authority executor.
+    dirty_modes: std.ArrayList(Id) = .empty,
 
     pub fn init(world_size: Cell) State {
         return .{ .world_size = world_size };
@@ -201,6 +221,7 @@ pub const State = struct {
         self.records.deinit(allocator);
         self.grass_chunks.deinit(allocator);
         self.dirty_chunks.deinit(allocator);
+        self.dirty_modes.deinit(allocator);
         self.* = .{};
     }
 
@@ -214,6 +235,22 @@ pub const State = struct {
         return self.records.items[@intCast(id - 1)];
     }
 
+    pub fn setEnabled(self: *State, id: Id, enabled: bool) error{ MissingQuarry, RevisionExhausted }!bool {
+        if (id == 0 or id > self.records.items.len) return error.MissingQuarry;
+        const record = &self.records.items[@intCast(id - 1)];
+        if (record.enabled == enabled) return false;
+        const revision = std.math.add(u64, record.mode_revision, 1) catch return error.RevisionExhausted;
+        var index: usize = 0;
+        while (index < self.dirty_modes.items.len and self.dirty_modes.items[index] < id) : (index += 1) {}
+        if (index == self.dirty_modes.items.len or self.dirty_modes.items[index] != id) self.dirty_modes.insertAssumeCapacity(index, id);
+        record.enabled = enabled;
+        record.mode_revision = revision;
+        var chunks = record.bounds.chunks(self.world_size);
+        while (chunks.next()) |coords| self.by_chunk.getPtr(coords).?.recordChange(.modes);
+        self.touch();
+        return true;
+    }
+
     pub fn chunk(self: *const State, coords: Cell) ?*const Chunk {
         return self.by_chunk.getPtr(coords);
     }
@@ -221,6 +258,10 @@ pub const State = struct {
     pub fn revisionAt(self: *const State, coords: Cell) u64 {
         const entry = self.chunk(coords) orelse return 0;
         return entry.revision;
+    }
+
+    pub fn modeRevisionAt(self: *const State, coords: Cell) u64 {
+        return if (self.chunk(coords)) |entry| entry.mode_revision else 0;
     }
 
     pub fn constructedInChunk(self: *const State, coords: Cell) []const BlockIndex {
@@ -299,7 +340,7 @@ pub const State = struct {
 
     /// Only a successfully committed cut retires dirty images. An edit after
     /// capture keeps its entry even when the older image finishes writing.
-    pub fn acknowledgeCapture(self: *State, record_count: usize, versions: []const ChunkVersion) void {
+    pub fn acknowledgeCapture(self: *State, record_count: usize, versions: []const ChunkVersion, modes: []const ModeVersion) void {
         std.debug.assert(record_count >= self.durable_record_count and record_count <= self.records.items.len);
         self.durable_record_count = record_count;
         for (versions) |version| {
@@ -313,6 +354,16 @@ pub const State = struct {
             retained += 1;
         }
         self.dirty_chunks.items.len = retained;
+        var mode_index: usize = 0;
+        retained = 0;
+        for (self.dirty_modes.items) |id| {
+            while (mode_index < modes.len and modes[mode_index].id < id) : (mode_index += 1) {}
+            if (mode_index < modes.len and modes[mode_index].id == id and
+                modes[mode_index].revision == self.get(id).?.mode_revision) continue;
+            self.dirty_modes.items[retained] = id;
+            retained += 1;
+        }
+        self.dirty_modes.items.len = retained;
     }
 
     pub fn removeCell(self: *State, cell: Cell) bool {
@@ -421,6 +472,7 @@ pub const State = struct {
 
         const id = try std.math.add(u64, self.records.items.len, 1);
         try self.records.ensureUnusedCapacity(allocator, 1);
+        try self.dirty_modes.ensureTotalCapacity(allocator, @intCast(id));
         try self.frontiers.ensureUnusedCapacity(allocator, 1);
         var frontier: Frontier = .{ .counts = try allocator.alloc(usize, bounds.size[2]) };
         errdefer allocator.free(frontier.counts);
@@ -516,6 +568,7 @@ pub const State = struct {
         self.durable_record_count = self.records.items.len;
         for (self.dirty_chunks.items) |coords| self.by_chunk.getPtr(coords).?.persistence_dirty = false;
         self.dirty_chunks.clearRetainingCapacity();
+        self.dirty_modes.clearRetainingCapacity();
     }
 };
 
@@ -586,4 +639,42 @@ test "extraction frontier tracks sparse layers physical removals and restoration
     try std.testing.expectEqual(@as(?u32, 9), state.highestOccupiedLayer(record.id));
     try std.testing.expect(state.removeCell(low));
     try std.testing.expectEqual(null, state.highestOccupiedLayer(record.id));
+}
+
+test "quarry mode changes allocate no cells preserve the frontier and retain newer toggles after capture" {
+    const a = std.testing.allocator;
+    var state = State.init(.{ 128, 128, 128 });
+    defer state.deinit(a);
+    const cell: Cell = .{ 127, 10, 20 };
+    const record = try state.register(a, .{ .min = cell, .size = .{ 2, 1, 1 } }, .{}, &.{.{ .cell = cell, .value = .{ .material = .stone } }});
+    try std.testing.expect(record.enabled);
+    state.finishRestore(state.revision);
+    const pointer = state.cellPtr(cell).?;
+    const base = state.revisionAt(cellChunk(cell));
+    try std.testing.expect(try state.setEnabled(record.id, false));
+    const captured = state.get(record.id).?;
+    try std.testing.expect(!try state.setEnabled(record.id, false));
+    try std.testing.expectEqual(@as(u64, 2), captured.mode_revision);
+    try std.testing.expectEqual(@as(?u32, 20), state.highestOccupiedLayer(record.id));
+    try std.testing.expect(state.isTopLayerSource(cell));
+    try std.testing.expectEqual(@as(usize, 0), state.dirty_chunks.items.len);
+    try std.testing.expectEqualSlices(Id, &.{record.id}, state.dirty_modes.items);
+    var changes = state.chunk(cellChunk(cell)).?.changesSince(base).?;
+    try std.testing.expectEqual(Chunk.Change.modes, changes.next().?);
+    try std.testing.expectEqual(null, changes.next());
+    try std.testing.expect(try state.setEnabled(record.id, true));
+    state.acknowledgeCapture(1, &.{}, &.{.{ .id = record.id, .revision = captured.mode_revision }});
+    try std.testing.expectEqualSlices(Id, &.{record.id}, state.dirty_modes.items);
+    state.acknowledgeCapture(1, &.{}, &.{.{ .id = record.id, .revision = state.get(record.id).?.mode_revision }});
+    try std.testing.expectEqual(@as(usize, 0), state.dirty_modes.items.len);
+    try std.testing.expect(pointer == state.cellPtr(cell).?);
+    try std.testing.expect(state.removeCell(cell));
+    try std.testing.expect(try state.setEnabled(record.id, false));
+    try std.testing.expect(try state.setEnabled(record.id, true));
+    try std.testing.expectEqual(record.id, state.recordAt(cell).?.id);
+    try std.testing.expectEqual(null, state.highestOccupiedLayer(record.id));
+    try std.testing.expectError(error.MissingQuarry, state.setEnabled(0, false));
+    state.records.items[0].mode_revision = std.math.maxInt(u64);
+    try std.testing.expectError(error.RevisionExhausted, state.setEnabled(record.id, false));
+    try std.testing.expect(state.get(record.id).?.enabled);
 }

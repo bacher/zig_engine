@@ -25,7 +25,7 @@ a block is removed. [Construction ownership](construction-state-ownership.md) ·
 
 ## Requirements
 
-R1–R14 describe the implemented designation foundation. New registrations also enforce
+R1–R14 describe the implemented designation foundation; R23 adds quarry Stop/Enable. New registrations also enforce
 R18's material/outcome screen, AC26's admission-time external support check, and internal
 top-down intermediate-state proofs for the candidate and affected earlier quarries. New ordinary
 outside placements, warehouse registrations, blueprint applications/fills, and destructive
@@ -129,6 +129,15 @@ no automatic work; task scheduling and delivery remain T7.
   multiple excavations in a worker batch and rebuild from the final physical state. A removal at
   a chunk face can expose a neighbor's face regardless of which side owns the removed cell.
   Surface visibility here means exposure to air, including enclosed cavities.
+
+- R23. New quarries are enabled. Shift+G opens nearby quarry management without changing G
+  designation. A discovered permanent box within 30 m remains manageable after exhaustion.
+  Stop prevents new automatic job commitments, including stale queued candidates; accepted
+  extraction and transport finish through handover with their reservations. Enable reopens
+  admission. Manual mining, permanent claims and structural guarantees apply in both modes.
+  Retain the mode through save/reopen and chunk leave/rejoin. Same-session retries use the
+  existing command ledger; replaying an older Stop cannot undo a subsequent Enable.
+  Publish current modes without recopying occupied cells for a current observer.
 
 ## Clarifications
 
@@ -249,8 +258,9 @@ outside structural data. Initial targeting and timed submission remain available
 refusal restores the cell and carried item through ordinary reconciliation. Missing or
 invalidated target/source data still defers. Client claims never authorize the service fast path.
 
-Version 11 is required for both base files and WAL headers; it retains format 10's
-certification semantics and adds incremental zone persistence. Old worlds are rejected before
+Current format 14 is required for both base files and WAL headers. It retains format 10's
+certification semantics, format 11's incremental occupied chunks, format 13's durable jobs,
+and adds persistent enabled/stopped modes with separate incremental mode updates. Old worlds are rejected before
 world effects and left unchanged. Recovery validates current schema fields, supported cargo
 outcomes, unique ownership, terrain holes, immutable-floor exclusion, checksums, and the
 coherent save cut, then rebuilds the frontier. It trusts the checked writer history for the
@@ -444,7 +454,10 @@ registered zone bounds and current source yields, reuses whole-object warehouse 
 and filters current warehouse demand, material, capacity and lifecycle before ranking from
 the actual source cell. It also supplies the chosen side-halo endpoint and integer haul
 milliseconds/food under the [resolved geometry and timing rules](../../docs/simulation-notes.md#supply-reach-and-actual-haul-distance).
-It creates no reservation, automatic start, task, or new saved state. T7 still owns those transitions.
+The selector itself creates no reservation or task. The internal durable job authority
+can explicitly accept one extraction/haul; automatic matching and client task publication
+remain T7. [Quarry Stop/Enable](../../docs/validation/quarry-stop-enable.md) now controls
+new admission and leaves accepted work intact.
 
 ## Material yields and extraction duration
 
@@ -682,7 +695,7 @@ confirmed zone remain outside this specification.
   integration; provide the NPC 3× duration for later simulation integration (R16, manual portion of AC25).
 - [x] T6. Enable the four same-type manual mining yields with inventory use/transfer, warehouse
   material eligibility, and coherent persistence (R15–R17, AC23). This landed in format 9/schema 1
-  with the explicit material-value extension; current saves require format 13. Automatic matching and client task publication remain T7/AC24.
+  with the explicit material-value extension; current saves require format 14. Automatic matching and client task publication remain T7/AC24.
 - [ ] T7. Implement the agreed automatic quarry-to-warehouse prototype with save/recovery
   during both phases and client task-state publication, before adding NPC visualization.
 - [x] T8. Implement strict full-volume quarry admission, the external virtual-air support
@@ -695,6 +708,9 @@ confirmed zone remain outside this specification.
   authority: atomic source removal/reservation, one persistent cargo owner/identity,
   extraction-place release, timed handover and recovery through both phases.
   [Implementation and validation](../../docs/validation/durable-quarry-jobs.md).
+- [x] T11. Add persistent player-accessible quarry Stop/Enable, lightweight mode publication,
+  retry semantics and an authoritative new-start gate while accepted jobs finish (R23).
+  [Implementation and validation](../../docs/validation/quarry-stop-enable.md).
 - [x] T9. Permit all four raw materials to be placed with their unchanged actual-material
   support behavior and mining yield (R22, AC30–AC31).
 
@@ -757,13 +773,16 @@ wall time across all 20 batches for building and copying the surfaces. To repeat
 
 ### Incremental persistence
 
-Format 11 captures appended permanent bounds and only changed zone chunks in the same WAL
+Format 11 introduced capture of appended permanent bounds and only changed zone chunks in the same WAL
 transaction as terrain, inventory, warehouses and globals. Empty chunks explicitly remove
 the previous occupied image; exhausted and all-air claims retain their bounds and stable IDs.
 An all-air registration can append metadata without rewriting occupied cells already in the
 same chunk. Durable dirty revisions remain separate from client history, including when that
 history overflows or another edit arrives during background I/O. Failed writes acknowledge
-nothing; retries and compaction preserve the newer dirty state.
+nothing; retries and compaction preserve the newer dirty state. Current format 14 adds each
+quarry's captured mode to appended records and journals existing-mode changes separately.
+Mode revisions preserve later toggles through older capture acknowledgments without reading
+or replacing unchanged occupied images.
 
 Base creation, save-as, compaction and reopening still assemble or validate complete state.
 The executor cost, actual WAL bytes, writer CPU/full-sync completion, sparse/dense/exhausted

@@ -13,6 +13,7 @@ pub const Intent = union(enum) {
     save: struct { owner: u64, name: []const u8, definition: blueprint.Definition },
     warehouse: @import("warehouse_commands.zig").Payload,
     register_extraction_zone: @import("extraction_zone_commands.zig").Registration,
+    quarry_mode: @import("extraction_zone_commands.zig").SetEnabled,
 
     pub fn eql(a: Intent, b: Intent) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
@@ -21,6 +22,7 @@ pub const Intent = union(enum) {
             .apply => |value| std.meta.eql(value, b.apply),
             .warehouse => |value| std.meta.eql(value, b.warehouse),
             .register_extraction_zone => |value| std.meta.eql(value, b.register_extraction_zone),
+            .quarry_mode => |value| std.meta.eql(value, b.quarry_mode),
             .save => |value| value.owner == b.save.owner and std.mem.eql(u8, value.name, b.save.name) and
                 std.meta.eql(value.definition.size, b.save.definition.size) and value.definition.target_count == b.save.definition.target_count and
                 std.mem.eql(rules.BlockType, value.definition.cells, b.save.definition.cells),

@@ -2,8 +2,9 @@
 
 This implements milestone 3 of the simulation prototype: a manually driven internal
 start on the real world-data-service executor, followed by common-clock extraction
-and handover with no observers. Automatic matching, quarry Stop/Enable UI, client
-task publication, NPC rendering, finite food, and scale tuning remain later stages.
+and handover with no observers. [Quarry Stop/Enable](quarry-stop-enable.md) now
+controls admission through the player command path. Automatic matching, client task
+publication, NPC rendering, finite food, and scale tuning remain later stages.
 
 `WorldDataService.tryStartQuarryJob` is the executor transition. The private
 `QuarryStartRequest` supplies a stable delivery ID, quarry ID, and source cell;
@@ -11,7 +12,7 @@ it is absent from `Client` and the external command protocol. The authority test
 submit this internal request through the actual worker queue. A future scheduler
 can call the same transition while it owns the executor.
 
-At every attempt the authority checks the permanent quarry identity, physical
+At every new acceptance the authority checks the permanent quarry identity, enabled mode, physical
 source, highest occupied layer, and `max(1, round(width * length / 5))` extraction
 limit. The maintained supply cache selects against current yield, destination
 lifecycle, demand and room. Geometry is reused until its generation changes.
@@ -47,8 +48,8 @@ same job ID. Shutdown releases retained internal waiters. Existing
 warehouse-to-warehouse start and handover APIs retain their accounting; they cannot
 prematurely hand over a timed quarry job.
 
-Save format 13 requires `ZGWARE02`; development formats 1–12 are refused without
-migration. The existing shared WAL transaction captures job/warehouse accounting,
+Format 13 introduced `ZGWARE02`; current format 14 retains it and adds quarry
+modes in the zone image. Development formats 1–13 are refused without migration. The existing shared WAL transaction captures job/warehouse accounting,
 source/terrain/zone changes, phase and world time together. Later phase changes
 keep a frozen older warehouse image dirty until another save captures them.
 Recovery validates the source claim and physical hole, unique retained sources,
