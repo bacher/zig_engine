@@ -1,0 +1,57 @@
+# 2026-12-02 bounded page implementation; native arm64 M4 Max / 64 GiB; same global coverage as local-before
+$ zig build bench-quarry-workload -Doptimize=ReleaseFast -Dquarry-sites=128 -Dquarry-active-limit=4096 -Dquarry-image-bytes=2097152 -Dquarry-observers=active -Dquarry-clients=1 -Dquarry-observer-sites=4 -j3 --summary all --global-cache-dir /private/tmp/zig-engine-bounded-publication-cache
+
+run test w
+
+quarry_workload version=3 zig=0.16.0 optimize=ReleaseFast arch=aarch64 os=macos allocator=tracked_smp active_delivery_limit=4096 warehouse_image_limit_bytes=2097152 warehouse_limit=4096 pending_commands=256 scheduler_examinations=256 scheduler_starts=16 due_events_per_pass=128 autosave_wall_ms=60000
+quarry_capture pattern=dense sites=128 label=seed live=0 retained=0 completed_retained=0 task_image_bytes=6576 task_preparation_bound_bytes=26624 task_image_cpu_ms=0.018 capture_cpu_ms=4.892 capture_wall_ms=4.903 durable_wall_ms=13.665 capture_process_cpu_ms=13.932 warehouse_bytes=6576 terrain_sources=128 zone_bytes=399272 working_reserved_bytes=34518161 output_capacity_bytes=33554432 source_release_ms=4.212 prior_intent=0 prior_save_wait_ms=0.000 durable_sequence=1
+quarry_observers pattern=dense sites=128 observers=active clients=1 window=initial_join wall_s=0.003 process_cpu_s=0.000648 task_owned_bytes=39584 task_rows=212 packages=3 resyncs=0 replica_jobs=160 client_pump_cpu_ms=0.044 task_packages=2 task_allocated_bytes=44000 lifetime_max_packet_bytes=31200 lifetime_max_packet_rows=156 lifetime_max_packet_page_slots=3 lifetime_max_packet_history_entries=0 lifetime_max_client_record_visits=112 subscribed_regions=4 baseline_queries=4 delta_queries=0 check_queries=0 unavailable_queries=0 lifetime_peak_replica_jobs=160
+quarry_fill pattern=dense sites=128 observers=active clients=1 observed_sites_per_client=4 seed=1364008998 initial_cells=131072 setup_wall_ms=63.902 setup_cpu_ms=33.741 fill_wall_ms=16.006 fill_cpu_ms=15.344 starts=4096 live=4096 retained=4096 first_arrival_ms=34500 join_wall_ms=2.592 join_process_cpu_ms=0.648 tracked_used_bytes=29138727 tracked_peak_bytes=29612201
+quarry_capture pattern=dense sites=128 label=filled live=4096 retained=4096 completed_retained=0 task_image_bytes=506288 task_preparation_bound_bytes=33792 task_image_cpu_ms=0.410 capture_cpu_ms=4.527 capture_wall_ms=4.526 durable_wall_ms=12.783 capture_process_cpu_ms=13.710 warehouse_bytes=506288 terrain_sources=128 zone_bytes=382760 working_reserved_bytes=35468305 output_capacity_bytes=33554432 source_release_ms=4.131 prior_intent=0 prior_save_wait_ms=0.000 durable_sequence=2
+quarry_turnover pattern=dense sites=128 clock=controlled observers=active clients=1 step_ms=1000 sim_s=120.000 wall_s=0.262 process_cpu_s=0.176 sim_per_wall=458.349 starts=16348 finishes=16384 handovers=16348 starts_per_wall_s=62442.40 finishes_per_wall_s=62579.90 handovers_per_wall_s=62442.40 starts_per_sim_s=136.23 handovers_per_sim_s=136.23 handovers_per_cpu_s=92653.68
+quarry_state pattern=dense sites=128 observers=active total_distinct_cargo=20444 drained=16348 stock=0 incoming=4096 live=4096 extracting=4060 retained=4096 completed_retained=0 peak_live=4096 peak_extracting=4096 peak_retained=4096 peak_completed_retained=0 remaining=110628 sampled_min_live=4096 sampled_median_live=4096 sampled_max_live=4096 samples=120 samples_at_active_limit=120 full_samples=120 full_sample_period_ms=0 candidates_per_start=28.92 max_candidates=39 min_haul_ms=7000 max_haul_ms=24500 peak_completed_retained_at_ms=0
+quarry_pressure pattern=dense sites=128 observers=active sampled_max_due=0 sampled_oldest_overdue_ms=0 max_event_overdue_ms=500 sampled_max_pending=0 sampled_max_ingress=0 sampled_oldest_command_ms=0 max_client_backlog=1 sampled_capacity_quarries=128 retention_blocks=132781 examinations=275758 graph_pairs=0 attempts=149129 failures=0 indexed_sources=32768 tracked_used_bytes=30046023 tracked_peak_bytes=30983469 terrain_live_peak_bytes=17994668 publication_peak_bytes=221896 sample_cpu_ms=24.578 quiet_steps=38 quiet_examinations=0 autosaves_requested=0 durable_sequence=2
+quarry_clients pattern=dense sites=128 observers=active clients=1 edit_period_sim_ms=1000 initial_burst=0 completed=120 busy_retries=0 admission_p50_ms=0.000 admission_p95_ms=0.001 admission_p99_ms=0.002 response_p50_ms=1.373 response_p95_ms=1.545 response_p99_ms=1.577
+quarry_observers pattern=dense sites=128 observers=active clients=1 window=turnover wall_s=0.262 process_cpu_s=0.176442 task_owned_bytes=831928 task_rows=3571 packages=353 resyncs=4 replica_jobs=230 client_pump_cpu_ms=3.111 task_packages=199 task_allocated_bytes=1180168 lifetime_max_packet_bytes=31200 lifetime_max_packet_rows=156 lifetime_max_packet_page_slots=3 lifetime_max_packet_history_entries=450 lifetime_max_client_record_visits=206 subscribed_regions=4 baseline_queries=8 delta_queries=804 check_queries=219 unavailable_queries=0 lifetime_peak_replica_jobs=254
+quarry_observers pattern=dense sites=128 observers=active clients=1 window=join_through_drain wall_s=0.279 process_cpu_s=0.191823 task_owned_bytes=871512 task_rows=3783 packages=357 resyncs=4 replica_jobs=230 client_pump_cpu_ms=3.157 task_packages=202 task_allocated_bytes=1226664 lifetime_max_packet_bytes=31200 lifetime_max_packet_rows=156 lifetime_max_packet_page_slots=3 lifetime_max_packet_history_entries=450 lifetime_max_client_record_visits=206 subscribed_regions=4 baseline_queries=12 delta_queries=804 check_queries=219 unavailable_queries=0 lifetime_peak_replica_jobs=254
+quarry_observers pattern=dense sites=128 observers=active clients=1 window=verified_convergence wall_s=0.000 process_cpu_s=0.000036 task_owned_bytes=0 task_rows=0 packages=0 resyncs=0 replica_jobs=230 client_pump_cpu_ms=0.000 task_packages=0 task_allocated_bytes=0 lifetime_max_packet_bytes=31200 lifetime_max_packet_rows=156 lifetime_max_packet_page_slots=3 lifetime_max_packet_history_entries=450 lifetime_max_client_record_visits=206 subscribed_regions=4 baseline_queries=0 delta_queries=0 check_queries=0 unavailable_queries=0 lifetime_peak_replica_jobs=254
+quarry_observer_exact pattern=dense sites=128 observers=active clients=1 verified=true paused=true aggregate_records_and_references=true
+quarry_capture pattern=dense sites=128 label=turnover live=4096 retained=4096 completed_retained=0 task_image_bytes=506288 task_preparation_bound_bytes=33792 task_image_cpu_ms=0.489 capture_cpu_ms=4.394 capture_wall_ms=4.409 durable_wall_ms=14.024 capture_process_cpu_ms=13.890 warehouse_bytes=506288 terrain_sources=130 zone_bytes=333716 working_reserved_bytes=35378317 output_capacity_bytes=33554432 source_release_ms=4.342 prior_intent=0 prior_save_wait_ms=0.000 durable_sequence=3
+quarry_restore pattern=dense sites=128 live=4096 retained=4096 remaining=110628 store_open_wall_ms=141.914 store_open_cpu_ms=101.875 service_restore_wall_ms=23.854 service_restore_cpu_ms=23.851 tracked_peak_bytes=31771309 verified=true paused=true
+
+Build Summary: 17/17 steps succeeded; 9/9 tests passed
+bench-quarry-workload success
++- run test 9 pass (9 total) 1s MaxRSS:55M
+   +- compile test ReleaseFast native success 28s MaxRSS:1G
+      +- WriteFile cached
+      +- compile lib engine_wrapped ReleaseFast native cached 85ms MaxRSS:35M
+      |  +- WriteFile  cached
+      |  +- compile lib glfw ReleaseFast native cached 125ms MaxRSS:34M
+      |  +- WriteFile cached
+      |  +- compile lib zdawn ReleaseFast native cached 95ms MaxRSS:34M
+      |  +- WriteFile cached
+      |  +- compile lib imgui ReleaseFast native cached 114ms MaxRSS:34M
+      |  +- compile lib glfw ReleaseFast native (reused)
+      |  +- compile lib zdawn ReleaseFast native (reused)
+      |  +- compile lib imgui ReleaseFast native (reused)
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      +- compile lib engine_wrapped ReleaseFast native (+14 more reused dependencies)
+      +- options success
+      +- WriteFile  (reused)
+      +- compile lib glfw ReleaseFast native (reused)
+      +- WriteFile (reused)
+      +- compile lib zdawn ReleaseFast native (reused)
+      +- WriteFile (reused)
+      +- compile lib imgui ReleaseFast native (reused)
+      +- compile lib glfw ReleaseFast native (reused)
+      +- compile lib zdawn ReleaseFast native (reused)
+      +- compile lib imgui ReleaseFast native (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)

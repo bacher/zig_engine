@@ -57,20 +57,42 @@ pub const Change = union(enum) {
     /// Membership changed; the authority has made no completion claim.
     left: Identity,
 };
+/// A constant-size observer cursor. A sweep reads current pages independently;
+/// its starting revision is replayed afterward, never a private row snapshot.
+pub const Cursor = struct {
+    epoch: u64 = 0,
+    sequence: u64 = 0,
+    revision: ?u64 = null,
+    sweep_revision: u64 = 0,
+    sweep_id: u64 = 0,
+    next_page: u32 = 0,
+    end_page: u32 = 0,
+
+    pub fn resync(self: *Cursor) void {
+        self.revision = null;
+        self.next_page = 0;
+        self.end_page = 0;
+    }
+};
+
 pub const Update = struct {
     region: RegionId,
     subscription_id: u64,
     epoch: u64,
+    /// Advertised regional fence; the cursor separately records the contiguous
+    /// sent revision, which may lag while a bounded sweep is in progress.
     revision: u64,
-    /// Monotonic observation cut, independent of simulation time and region
-    /// revisions. A pre-completion active row always has an earlier cut.
     cut: u64 = 0,
+    cursor: Cursor = .{},
+    page: u32 = 0,
+    page_revision: u64 = 0,
+    /// Actual bounded index work, including empty directory slots. Hash-table
+    /// lookups/allocator growth are separate from row/history examinations.
+    work: struct { pages: u16 = 0, history: u16 = 0, records: u16 = 0 } = .{},
     data: union(enum) {
         baseline: []Record,
         changes: struct { base_revision: u64, values: []Change },
-        /// Periodic revision checks detect a lost final update even in idle areas.
         check,
-        /// Index rebuild failed. Forget stale data and request a fresh baseline.
         unavailable,
     },
 
@@ -94,12 +116,13 @@ pub const Update = struct {
 pub const TimeReference = struct {
     time: @import("world_clock.zig").Time,
     paused: bool,
-    /// Session-local ordering also fences stale pause samples at equal time.
     serial: u64 = 0,
 };
 pub const history_limit = 32;
+pub const page_size = 64;
 pub const regions_per_package = 16;
 pub const refresh_ms = 250;
+pub const maximum_payload_bytes = regions_per_package * (@sizeOf(Update) + @max(page_size * @sizeOf(Record), history_limit * @sizeOf(Change)));
 
 /// All mapping policy lives here. The index accepts any number of region keys;
 /// later transit/movement mapping can use the same upsert/left protocol.
@@ -109,27 +132,90 @@ pub fn endpointRegions(layout: *const layout_module.WorldLayout, value: Record, 
     return keys[0..if (keys[0] == keys[1]) @as(usize, 1) else 2];
 }
 
-const Logged = struct { revision: u64, change: Change };
+const Logged = struct { revision: u64, page: u32, page_revision: u64, change: Change };
+pub const Page = struct {
+    revision: u64 = 0,
+    records: std.ArrayList(Record) = .empty,
+    next_free: ?u32 = null,
+};
 pub const Region = struct {
     watchers: usize = 0,
     revision: u64 = 0,
-    records: std.AutoHashMapUnmanaged(u64, Record) = .empty,
+    record_count: u32 = 0,
+    /// Slots are stable and reused, independent of job-ID distribution. Empty
+    /// slots retain only this shared directory metadata until region retirement.
+    pages: std.ArrayList(Page) = .empty,
+    free_page: ?u32 = null,
     history: std.ArrayList(Logged) = .empty,
 
     fn deinit(self: *Region, a: std.mem.Allocator) void {
-        self.records.deinit(a);
+        for (self.pages.items) |*page| page.records.deinit(a);
+        self.pages.deinit(a);
         self.history.deinit(a);
     }
 
-    fn change(self: *Region, a: std.mem.Allocator, value: Change) !void {
+    fn change(self: *Region, a: std.mem.Allocator, slot: u32, value: Change) !void {
         self.revision += 1;
+        const page = &self.pages.items[slot];
+        page.revision += 1;
         if (self.watchers == 0) return;
         try self.history.ensureTotalCapacityPrecise(a, history_limit);
         if (self.history.items.len == history_limit) _ = self.history.orderedRemove(0);
-        self.history.appendAssumeCapacity(.{ .revision = self.revision, .change = value });
+        self.history.appendAssumeCapacity(.{ .revision = self.revision, .page = slot, .page_revision = page.revision, .change = value });
+    }
+
+    fn add(self: *Region, a: std.mem.Allocator, value: Record, accepted: bool) !u32 {
+        if (self.free_page == null) {
+            const slot = std.math.cast(u32, self.pages.items.len) orelse return error.OutOfMemory;
+            try self.pages.append(a, .{});
+            self.free_page = slot;
+        }
+        const slot = self.free_page.?;
+        const page = &self.pages.items[slot];
+        std.debug.assert(page.records.items.len < page_size);
+        if (page.records.items.len == page.records.capacity) {
+            try page.records.ensureTotalCapacityPrecise(a, @min(page_size, @max(8, page.records.capacity * 2)));
+        }
+        page.records.appendAssumeCapacity(value);
+        self.record_count += 1;
+        if (page.records.items.len == page_size) {
+            self.free_page = page.next_free;
+            page.next_free = null;
+        }
+        try self.change(a, slot, if (accepted) .{ .accepted = value } else .{ .phase = value });
+        return slot;
+    }
+
+    fn replace(self: *Region, a: std.mem.Allocator, slot: u32, value: Record) !void {
+        for (self.pages.items[slot].records.items) |*record| if (record.identity.id == value.identity.id) {
+            record.* = value;
+            try self.change(a, slot, .{ .phase = value });
+            return;
+        };
+        unreachable;
+    }
+
+    fn remove(self: *Region, a: std.mem.Allocator, slot: u32, id: u64, value: Change) !void {
+        const page = &self.pages.items[slot];
+        for (page.records.items, 0..) |record, i| if (record.identity.id == id) {
+            if (page.records.items.len == page_size) {
+                page.next_free = self.free_page;
+                self.free_page = slot;
+            }
+            _ = page.records.swapRemove(i);
+            self.record_count -= 1;
+            if (page.records.items.len == 0) {
+                page.records.deinit(a);
+                page.records = .empty;
+            }
+            try self.change(a, slot, value);
+            return;
+        };
+        unreachable;
     }
 };
-const Entry = struct { record: Record, regions: []RegionId };
+const Membership = struct { region: RegionId, page: u32 };
+const Entry = struct { record: Record, regions: []Membership };
 
 pub const Index = struct {
     epoch: u64 = 1,
@@ -148,8 +234,6 @@ pub const Index = struct {
         self.* = .{};
     }
 
-    /// An allocation failure discards the whole projection, never a partial
-    /// authoritative transition. Its replacement gets a new observation epoch.
     pub fn invalidate(self: *Index, a: std.mem.Allocator) void {
         const epoch = self.epoch + 1;
         const cut = self.cut + 1;
@@ -185,7 +269,7 @@ pub const Index = struct {
 
     fn prune(self: *Index, a: std.mem.Allocator, key: RegionId) void {
         const region = self.regions.getPtr(key).?;
-        if (region.watchers != 0 or region.records.count() != 0) return;
+        if (region.watchers != 0 or region.record_count != 0) return;
         var removed = self.regions.fetchRemove(key).?.value;
         removed.deinit(a);
     }
@@ -194,27 +278,32 @@ pub const Index = struct {
         return std.mem.indexOfScalar(RegionId, keys, key) != null;
     }
 
+    fn membership(previous: ?Entry, key: RegionId) ?u32 {
+        if (previous) |entry| for (entry.regions) |item| if (item.region == key) return item.page;
+        return null;
+    }
+
     pub fn upsert(self: *Index, a: std.mem.Allocator, value: Record, keys: []const RegionId) !void {
         if (!self.valid) return;
         errdefer self.invalidate(a);
         for (keys, 0..) |key, i| if (contains(keys[0..i], key)) return error.DuplicateJobRegion;
-        const copied = try a.dupe(RegionId, keys);
+        const copied = try a.alloc(Membership, keys.len);
         errdefer a.free(copied);
         self.cut += 1;
         const old = self.jobs.get(value.identity.id);
-        // A failure anywhere below invalidates the entire disposable cut.
         try self.jobs.ensureUnusedCapacity(a, 1);
-        if (old) |previous| for (previous.regions) |key| {
-            if (contains(keys, key)) continue;
-            const region = self.regions.getPtr(key).?;
-            _ = region.records.remove(value.identity.id);
-            try region.change(a, .{ .left = value.identity });
-            self.prune(a, key);
+        if (old) |previous| for (previous.regions) |item| {
+            if (contains(keys, item.region)) continue;
+            try self.regions.getPtr(item.region).?.remove(a, item.page, value.identity.id, .{ .left = value.identity });
+            self.prune(a, item.region);
         };
-        for (keys) |key| {
+        for (keys, copied) |key, *item| {
             const region = try self.ensureRegion(a, key);
-            try region.records.put(a, value.identity.id, value);
-            try region.change(a, if (old == null) .{ .accepted = value } else .{ .phase = value });
+            const slot = if (membership(old, key)) |slot| blk: {
+                try region.replace(a, slot, value);
+                break :blk slot;
+            } else try region.add(a, value, old == null);
+            item.* = .{ .region = key, .page = slot };
         }
         self.jobs.putAssumeCapacity(value.identity.id, .{ .record = value, .regions = copied });
         if (old) |previous| a.free(previous.regions);
@@ -228,49 +317,74 @@ pub const Index = struct {
         var value = entry.record;
         value.status = .completed;
         value.cargo = 0;
-        for (entry.regions) |key| {
-            const region = self.regions.getPtr(key).?;
-            _ = region.records.remove(id);
-            try region.change(a, .{ .completed = value });
-            self.prune(a, key);
+        for (entry.regions) |item| {
+            try self.regions.getPtr(item.region).?.remove(a, item.page, id, .{ .completed = value });
+            self.prune(a, item.region);
         }
         _ = self.jobs.remove(id);
         a.free(entry.regions);
     }
 
-    /// Query only this region's active jobs or bounded history, never the world.
-    pub fn publication(self: *const Index, a: std.mem.Allocator, key: RegionId, token: u64, epoch: u64, sent: ?u64) !Update {
-        const region = self.regions.get(key);
+    pub fn dirty(self: *const Index, key: RegionId, cursor: Cursor) bool {
+        const region = self.regions.getPtr(key);
         const revision = if (region) |value| value.revision else 0;
-        var result: Update = .{ .region = key, .subscription_id = token, .epoch = self.epoch, .revision = revision, .cut = self.cut, .data = .check };
+        return cursor.epoch != self.epoch or cursor.revision != revision or cursor.next_page < cursor.end_page;
+    }
+
+    pub fn check(self: *const Index, key: RegionId, token: u64, cursor: Cursor) Update {
+        const region = self.regions.getPtr(key);
+        return .{ .region = key, .subscription_id = token, .epoch = self.epoch, .revision = if (region) |value| value.revision else 0, .cut = self.cut, .cursor = cursor, .data = if (self.valid) .check else .unavailable };
+    }
+
+    /// At most one directory slot/64 rows or 32 history entries. Empty slots
+    /// consume the same one-envelope work allowance; no seek scans a region.
+    pub fn publication(self: *const Index, a: std.mem.Allocator, key: RegionId, token: u64, previous: Cursor) !Update {
+        var result = self.check(key, token, previous);
+        var cursor = previous;
+        cursor.epoch = self.epoch;
         if (!self.valid) {
-            result.data = .unavailable;
-        } else if (epoch == self.epoch and sent != null and sent.? == revision) {
+            cursor.resync();
+            cursor.revision = 0;
+            cursor.sequence += 1;
+            result.cursor = cursor;
             return result;
-        } else if (epoch == self.epoch and sent != null and region != null and region.?.history.items.len != 0 and
-            sent.? < revision and sent.? + 1 >= region.?.history.items[0].revision)
-        {
-            const history = region.?.history.items;
-            var count: usize = 0;
-            for (history) |change| if (change.revision > sent.?) {
-                count += 1;
-            };
-            const values = try a.alloc(Change, count);
-            var i: usize = 0;
-            for (history) |change| if (change.revision > sent.?) {
-                values[i] = change.change;
-                i += 1;
-            };
-            result.data = .{ .changes = .{ .base_revision = sent.?, .values = values } };
-        } else {
-            const values = try a.alloc(Record, if (region) |value| value.records.count() else 0);
-            if (region) |value| {
-                var it = value.records.valueIterator();
-                var i: usize = 0;
-                while (it.next()) |record| : (i += 1) values[i] = record.*;
-            }
-            result.data = .{ .baseline = values };
         }
+        if (previous.epoch != self.epoch) cursor.resync();
+        if (cursor.next_page >= cursor.end_page and cursor.revision == result.revision) return result;
+        const region = self.regions.getPtr(key);
+        const history = if (region) |value| value.history.items else &.{};
+        if (cursor.next_page >= cursor.end_page and cursor.revision != null and history.len != 0 and
+            cursor.revision.? < result.revision and cursor.revision.? + 1 >= history[0].revision)
+        {
+            var first: usize = 0;
+            while (history[first].revision <= cursor.revision.?) : (first += 1) {}
+            var end = first + 1;
+            while (end < history.len and history[end].page == history[first].page) : (end += 1) {}
+            const values = try a.alloc(Change, end - first);
+            for (values, history[first..end]) |*value, logged| value.* = logged.change;
+            result.page = history[first].page;
+            result.page_revision = history[end - 1].page_revision;
+            result.data = .{ .changes = .{ .base_revision = history[first].page_revision - 1, .values = values } };
+            result.work = .{ .history = @intCast(@min(history.len, end + 1)), .records = @intCast(values.len) };
+            cursor.revision = history[end - 1].revision;
+        } else {
+            if (cursor.next_page >= cursor.end_page) {
+                cursor.sweep_id = cursor.sequence + 1;
+                cursor.sweep_revision = result.revision;
+                cursor.next_page = 0;
+                cursor.end_page = @intCast(@max(1, if (region) |value| value.pages.items.len else 0));
+                cursor.revision = null;
+            }
+            result.page = cursor.next_page;
+            const page: ?*const Page = if (region != null and result.page < region.?.pages.items.len) &region.?.pages.items[result.page] else null;
+            result.page_revision = if (page) |value| value.revision else 0;
+            result.data = .{ .baseline = try a.dupe(Record, if (page) |value| value.records.items else &.{}) };
+            result.work = .{ .pages = 1, .records = @intCast(result.data.baseline.len) };
+            cursor.next_page += 1;
+            if (cursor.next_page == cursor.end_page) cursor.revision = cursor.sweep_revision;
+        }
+        cursor.sequence += 1;
+        result.cursor = cursor;
         return result;
     }
 };

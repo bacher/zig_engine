@@ -20,6 +20,7 @@ zig build test-warehouse test-warehouse-client test-packed-geometry # Run wareho
 zig build test-quarry-supply # Run whole-quarry supply geometry and live destination selection tests
 zig build test-quarry-scheduler # Run bounded opportunity matching and fairness tests
 zig build test-quarry-observation # Run regional job membership and client recovery tests
+zig build bench-quarry-publication -Doptimize=ReleaseFast # Opt-in synthetic packet/page/delta limits; docs/validation/bounded-regional-publication.md
 zig build test -Dtest-filter='regional quarry' # Run real service and Game prototype observation acceptance
 zig build test-world-service test-quarry-scheduler -Dtest-filter='automatic quarry' # Run normal automatic quarry delivery headlessly
 zig build bench-quarry-workload -Doptimize=ReleaseFast -Dquarry-suite=true # Opt-in real automatic workload, capture and restore; docs/validation/quarry-workload.md

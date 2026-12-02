@@ -1,0 +1,42 @@
+# 2026-12-02 43f45e2 plus the append-only synthetic probe; native arm64 M4 Max / 64 GiB; compilation outside measurements
+$ zig build test-quarry-observation -Doptimize=ReleaseFast -Dtest-filter='regional quarry scale probe before' -j3 --summary all --global-cache-dir /private/tmp/zig-engine-bounded-publication-cache
+
+run test w
+regional_scale_before synthetic=true jobs=4096 memberships=2 record_bytes=184 envelope_bytes=72 join_rows=8192 join_envelopes=2 join_owned_bytes=1507472 join_copy_cpu_us=114 join_install_cpu_us=767 delta_rows=1 delta_owned_bytes=264 delta_copy_p50_p95_p99_us=0/2/2 delta_install_p50_p95_p99_us=176/194/253
+regional_scale_before synthetic=true jobs=100000 memberships=2 record_bytes=184 envelope_bytes=72 join_rows=200000 join_envelopes=2 join_owned_bytes=36800144 join_copy_cpu_us=2849 join_install_cpu_us=21904 delta_rows=1 delta_owned_bytes=264 delta_copy_p50_p95_p99_us=0/0/0 delta_install_p50_p95_p99_us=9131/9501/9740
+
+Build Summary: 16/16 steps succeeded; 1/1 tests passed
+test-quarry-observation success
++- run test 1 pass (1 total) 1s MaxRSS:258M
+   +- compile test ReleaseFast native success 14s MaxRSS:648M
+      +- WriteFile cached
+      +- compile lib engine_wrapped ReleaseFast native cached 111ms MaxRSS:35M
+      |  +- WriteFile  cached
+      |  +- compile lib glfw ReleaseFast native cached 175ms MaxRSS:34M
+      |  +- WriteFile cached
+      |  +- compile lib zdawn ReleaseFast native cached 136ms MaxRSS:34M
+      |  +- WriteFile cached
+      |  +- compile lib imgui ReleaseFast native cached 173ms MaxRSS:34M
+      |  +- compile lib glfw ReleaseFast native (reused)
+      |  +- compile lib zdawn ReleaseFast native (reused)
+      |  +- compile lib imgui ReleaseFast native (reused)
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      +- compile lib engine_wrapped ReleaseFast native (+14 more reused dependencies)
+      +- WriteFile  (reused)
+      +- compile lib glfw ReleaseFast native (reused)
+      +- WriteFile (reused)
+      +- compile lib zdawn ReleaseFast native (reused)
+      +- WriteFile (reused)
+      +- compile lib imgui ReleaseFast native (reused)
+      +- compile lib glfw ReleaseFast native (reused)
+      +- compile lib zdawn ReleaseFast native (reused)
+      +- compile lib imgui ReleaseFast native (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)

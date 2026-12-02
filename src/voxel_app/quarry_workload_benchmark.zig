@@ -15,6 +15,7 @@ const Budget = @import("persistence/budget.zig").Budget;
 const warehouse_wire = @import("persistence/warehouses.zig");
 const zones = @import("extraction_zone_state.zig");
 const Cache = @import("quarry_job_client.zig").Cache;
+const job_stream = @import("quarry_job_stream.zig");
 const options = @import("quarry_workload_options");
 const io = std.testing.io;
 
@@ -371,7 +372,19 @@ const Observer = struct {
     rows: u64 = 0,
     packages: u64 = 0,
     resyncs: u64 = 0,
+    baselines: u64 = 0,
+    deltas: u64 = 0,
+    checks: u64 = 0,
+    unavailable: u64 = 0,
+    peak_jobs: usize = 0,
     cpu_ns: i96 = 0,
+    task_packages: u64 = 0,
+    allocated_bytes: u64 = 0,
+    max_package_bytes: usize = 0,
+    max_package_rows: usize = 0,
+    max_package_pages: usize = 0,
+    max_package_history: usize = 0,
+    max_apply_records: usize = 0,
 
     fn subscribe(self: *Observer, f: *Fixture) !void {
         _ = self.cache.acceptSession(f.service.?.world_session);
@@ -403,15 +416,40 @@ const Observer = struct {
             self.packages += 1;
             if (!self.cache.acceptSession(package.world_session)) return error.WorkloadObserverSession;
             if (package.quarry_time) |time| self.cache.acceptTime(time);
+            var packet_bytes: usize = if (package.quarry_gate != null) @sizeOf(service_module.ResponsePackage) + package.quarry_jobs.capacity * @sizeOf(job_stream.Update) else 0;
+            var packet_rows: usize = 0;
+            var packet_pages: usize = 0;
+            var packet_history: usize = 0;
             for (package.quarry_jobs.items) |update| {
+                switch (update.data) {
+                    .baseline => self.baselines += 1,
+                    .changes => self.deltas += 1,
+                    .check => self.checks += 1,
+                    .unavailable => self.unavailable += 1,
+                }
                 self.bytes += update.ownedBytes();
                 self.rows += switch (update.data) {
                     .baseline => |rows| rows.len,
                     .changes => |changes| changes.values.len,
                     .check, .unavailable => 0,
                 };
+                packet_bytes += update.ownedBytes() - @sizeOf(job_stream.Update);
+                packet_rows += update.work.records;
+                packet_pages += update.work.pages;
+                packet_history += update.work.history;
                 _ = try self.cache.apply(a, update);
+                self.peak_jobs = @max(self.peak_jobs, self.cache.jobs.count());
+                self.max_apply_records = @max(self.max_apply_records, self.cache.last_work.records);
             }
+            self.task_packages += @intFromBool(package.quarry_gate != null);
+            self.allocated_bytes += packet_bytes;
+            self.max_package_bytes = @max(self.max_package_bytes, packet_bytes);
+            self.max_package_rows = @max(self.max_package_rows, packet_rows);
+            self.max_package_pages = @max(self.max_package_pages, packet_pages);
+            self.max_package_history = @max(self.max_package_history, packet_history);
+            if (packet_bytes > @sizeOf(service_module.ResponsePackage) + job_stream.maximum_payload_bytes or packet_rows > job_stream.regions_per_package * job_stream.page_size or
+                packet_pages > job_stream.regions_per_package or packet_history > job_stream.regions_per_package * job_stream.history_limit or
+                self.max_apply_records > Cache.maximum_record_work) return error.WorkloadPublicationBound;
         }
         var regions = self.cache.regions.iterator();
         while (regions.next()) |entry| if (entry.value_ptr.resync) {
@@ -437,8 +475,21 @@ const ObserverCounters = struct {
     rows: u64 = 0,
     packages: u64 = 0,
     resyncs: u64 = 0,
+    baselines: u64 = 0,
+    deltas: u64 = 0,
+    checks: u64 = 0,
+    unavailable: u64 = 0,
+    peak_jobs: usize = 0,
     cpu_ns: i96 = 0,
     replicas: usize = 0,
+    regions: usize = 0,
+    task_packages: u64 = 0,
+    allocated_bytes: u64 = 0,
+    max_package_bytes: usize = 0,
+    max_package_rows: usize = 0,
+    max_package_pages: usize = 0,
+    max_package_history: usize = 0,
+    max_apply_records: usize = 0,
 
     fn read(observers: []const Observer) ObserverCounters {
         var result: ObserverCounters = .{};
@@ -449,6 +500,19 @@ const ObserverCounters = struct {
             result.resyncs += observer.resyncs;
             result.cpu_ns += observer.cpu_ns;
             result.replicas += observer.cache.jobs.count();
+            result.regions += observer.cache.regions.count();
+            result.baselines += observer.baselines;
+            result.deltas += observer.deltas;
+            result.checks += observer.checks;
+            result.unavailable += observer.unavailable;
+            result.peak_jobs += observer.peak_jobs;
+            result.task_packages += observer.task_packages;
+            result.allocated_bytes += observer.allocated_bytes;
+            result.max_package_bytes = @max(result.max_package_bytes, observer.max_package_bytes);
+            result.max_package_rows = @max(result.max_package_rows, observer.max_package_rows);
+            result.max_package_pages = @max(result.max_package_pages, observer.max_package_pages);
+            result.max_package_history = @max(result.max_package_history, observer.max_package_history);
+            result.max_apply_records = @max(result.max_apply_records, observer.max_apply_records);
         }
         return result;
     }
@@ -461,6 +525,19 @@ const ObserverCounters = struct {
             .resyncs = self.resyncs - before.resyncs,
             .cpu_ns = self.cpu_ns - before.cpu_ns,
             .replicas = self.replicas,
+            .regions = self.regions,
+            .baselines = self.baselines - before.baselines,
+            .deltas = self.deltas - before.deltas,
+            .checks = self.checks - before.checks,
+            .unavailable = self.unavailable - before.unavailable,
+            .peak_jobs = self.peak_jobs,
+            .task_packages = self.task_packages - before.task_packages,
+            .allocated_bytes = self.allocated_bytes - before.allocated_bytes,
+            .max_package_bytes = self.max_package_bytes,
+            .max_package_rows = self.max_package_rows,
+            .max_package_pages = self.max_package_pages,
+            .max_package_history = self.max_package_history,
+            .max_apply_records = self.max_apply_records,
         };
     }
 };
@@ -709,6 +786,7 @@ fn runCase(config: Config) !Outcome {
         try std.Io.sleep(io, .fromMilliseconds(1), .awake);
     }
     const join = join_start.elapsed();
+    reportObservers(config, observers.len, "initial_join", join, ObserverCounters.read(observers));
     std.debug.print("quarry_fill pattern={s} sites={d} observers={s} clients={d} observed_sites_per_client={d} seed={d} initial_cells={d} setup_wall_ms={d:.3} setup_cpu_ms={d:.3} fill_wall_ms={d:.3} fill_cpu_ms={d:.3} starts={d} live={d} retained={d} first_arrival_ms={d} join_wall_ms={d:.3} join_process_cpu_ms={d:.3} tracked_used_bytes={d} tracked_peak_bytes={d}\n", .{
         @tagName(config.pattern), config.sites, @tagName(config.observers), observers.len, config.observedSites(), config.seed, f.initial_cells, ms(setup.wall), ms(setup.cpu), ms(fill.wall), ms(fill.cpu), filled.starts, filled.live, filled.retained, filled.first_job_due_ms, ms(join.wall), ms(join.cpu), memory.stats().used, memory.stats().peak,
     });
@@ -840,6 +918,7 @@ fn runCase(config: Config) !Outcome {
     try reportClients(a, config, &editor, observers.len);
     reportObservers(config, observers.len, "turnover", elapsed, observer_turnover);
     reportObservers(config, observers.len, "join_through_drain", through_drain, observer_whole);
+    try verifyObserverConvergence(&f, observers);
     try save(&f, "turnover");
     const saved = try f.sample();
     f.service.?.destroy();
@@ -863,6 +942,60 @@ fn runCase(config: Config) !Outcome {
     return .{ .time_ms = final.time_ms, .starts = final.starts, .handovers = final.handovers, .extracting = final.extracting, .live = final.live, .remaining = final.remaining, .stock = final.stock, .drained = f.drained, .retained = final.retained };
 }
 
+fn verifyObserverConvergence(f: *Fixture, observers: []Observer) !void {
+    if (observers.len == 0) return;
+    const Context = struct {
+        observers: []Observer,
+        exact: bool = false,
+        fn check(owner: *Service, context: *@This()) !void {
+            const index = &owner.worker_state.quarry_observation;
+            for (context.observers) |*observer| {
+                if (!observer.ready()) return;
+                var interests = observer.cache.regions.iterator();
+                while (interests.next()) |entry| {
+                    const sent = observer.client.subscriptions.get(entry.key_ptr.*) orelse return;
+                    if (index.dirty(entry.key_ptr.*, sent.job_cursor) or entry.value_ptr.epoch != index.epoch or entry.value_ptr.revision != sent.job_cursor.revision) return;
+                }
+                var expected: std.AutoHashMapUnmanaged(job_stream.Identity, usize) = .empty;
+                defer expected.deinit(owner.allocator);
+                interests = observer.cache.regions.iterator();
+                while (interests.next()) |entry| {
+                    const region = index.regions.getPtr(entry.key_ptr.*) orelse continue;
+                    for (region.pages.items, 0..) |page, slot| {
+                        const installed = entry.value_ptr.pages.get(@intCast(slot)) orelse return;
+                        if (installed.epoch != index.epoch or installed.revision != page.revision or installed.records.count() != page.records.items.len) return;
+                        for (page.records.items) |value| {
+                            const copy = installed.records.get(value.identity.id) orelse return;
+                            if (!std.meta.eql(copy, value)) return;
+                            const actual = observer.cache.jobs.get(value.identity) orelse return;
+                            if (!std.meta.eql(actual.record, value)) return;
+                            const count = try expected.getOrPut(owner.allocator, value.identity);
+                            if (!count.found_existing) count.value_ptr.* = 0;
+                            count.value_ptr.* += 1;
+                        }
+                    }
+                }
+                if (expected.count() != observer.cache.jobs.count()) return;
+                var counts = expected.iterator();
+                while (counts.next()) |entry| if (observer.cache.jobs.get(entry.key_ptr.*).?.references != entry.value_ptr.*) return;
+            }
+            context.exact = true;
+        }
+    };
+    const start = Stamp.now();
+    const before = ObserverCounters.read(observers);
+    var context: Context = .{ .observers = observers };
+    while (true) {
+        for (observers) |*observer| try observer.pump(f.a);
+        try onWorker(f.service.?, &context, Context.check);
+        if (context.exact) break;
+        if (std.Io.Clock.awake.now(io).nanoseconds - start.wall > 30 * std.time.ns_per_s) return error.WorkloadObserverConvergenceTimeout;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    reportObservers(f.config, observers.len, "verified_convergence", start.elapsed(), ObserverCounters.read(observers).since(before));
+    std.debug.print("quarry_observer_exact pattern={s} sites={d} observers={s} clients={d} verified=true paused=true aggregate_records_and_references=true\n", .{ @tagName(f.config.pattern), f.config.sites, @tagName(f.config.observers), observers.len });
+}
+
 fn reportClients(a: std.mem.Allocator, config: Config, editor: *Editor, observer_count: usize) !void {
     const admissions = try a.alloc(i96, editor.trials.items.len);
     defer a.free(admissions);
@@ -881,8 +1014,8 @@ fn reportClients(a: std.mem.Allocator, config: Config, editor: *Editor, observer
 }
 
 fn reportObservers(config: Config, count: usize, window: []const u8, elapsed: Stamp, value: ObserverCounters) void {
-    std.debug.print("quarry_observers pattern={s} sites={d} observers={s} clients={d} window={s} wall_s={d:.3} process_cpu_s={d:.6} task_owned_bytes={d} task_rows={d} packages={d} resyncs={d} replica_jobs={d} client_pump_cpu_ms={d:.3}\n", .{
-        @tagName(config.pattern), config.sites, @tagName(config.observers), count, window, seconds(elapsed.wall), seconds(elapsed.cpu), value.bytes, value.rows, value.packages, value.resyncs, value.replicas, ms(value.cpu_ns),
+    std.debug.print("quarry_observers pattern={s} sites={d} observers={s} clients={d} window={s} wall_s={d:.3} process_cpu_s={d:.6} task_owned_bytes={d} task_rows={d} packages={d} resyncs={d} replica_jobs={d} client_pump_cpu_ms={d:.3} task_packages={d} task_allocated_bytes={d} lifetime_max_packet_bytes={d} lifetime_max_packet_rows={d} lifetime_max_packet_page_slots={d} lifetime_max_packet_history_entries={d} lifetime_max_client_record_visits={d} subscribed_regions={d} baseline_queries={d} delta_queries={d} check_queries={d} unavailable_queries={d} lifetime_peak_replica_jobs={d}\n", .{
+        @tagName(config.pattern), config.sites, @tagName(config.observers), count, window, seconds(elapsed.wall), seconds(elapsed.cpu), value.bytes, value.rows, value.packages, value.resyncs, value.replicas, ms(value.cpu_ns), value.task_packages, value.allocated_bytes, value.max_package_bytes, value.max_package_rows, value.max_package_pages, value.max_package_history, value.max_apply_records, value.regions, value.baselines, value.deltas, value.checks, value.unavailable, value.peak_jobs,
     });
 }
 

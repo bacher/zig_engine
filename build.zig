@@ -312,6 +312,20 @@ pub fn build(b: *std.Build) void {
     const run_quarry_job_client_tests = b.addRunArtifact(quarry_job_client_tests);
     b.step("test-quarry-observation", "Run regional job membership, recovery and client replica tests").dependOn(&run_quarry_job_client_tests.step);
 
+    const quarry_publication_benchmark = b.addTest(.{
+        .filters = &.{"regional quarry publication scale benchmark"},
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/voxel_app/quarry_publication_benchmark.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    quarry_publication_benchmark.root_module.linkLibrary(voxel_engine_lib);
+    quarry_publication_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    quarry_publication_benchmark.root_module.addImport("zmath", zmath.module("root"));
+    b.step("bench-quarry-publication", "Measure bounded dense regional joins, holes and client deltas (ReleaseFast; synthetic)").dependOn(&b.addRunArtifact(quarry_publication_benchmark).step);
+
     const packed_geometry_tests = b.addTest(.{
         .filters = test_filters,
         .root_module = b.createModule(.{
