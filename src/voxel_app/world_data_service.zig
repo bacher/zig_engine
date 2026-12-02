@@ -1251,6 +1251,10 @@ pub const WorldDataService = struct {
     published_quarry_stats: quarry_scheduler.Stats = .{},
     quarry_retry_deadline: ?i96 = null,
     test_before_automatic_start: if (@import("builtin").is_test) ?struct { context: *anyopaque, call: *const fn (*anyopaque) void } else void = if (@import("builtin").is_test) null else {},
+    /// Opt-in benchmark calls run between complete executor turns. No live state
+    /// escapes to the measuring thread, and applications contain no probe.
+    test_workload_call: if (@import("builtin").is_test) std.atomic.Value(?*QuarryWorkloadBenchmark.Call) else void = if (@import("builtin").is_test) .init(null) else {},
+    test_workload_metrics: if (@import("builtin").is_test) ?*QuarryWorkloadBenchmark.Metrics else void = if (@import("builtin").is_test) null else {},
 
     waiting_reads: std.ArrayList(Request) = .empty,
     retry_reads: std.ArrayList(Request) = .empty,
@@ -1840,6 +1844,11 @@ pub const WorldDataService = struct {
                 }
                 self.flushPackages();
             }
+            if (@import("builtin").is_test) if (self.test_workload_call.swap(null, .acq_rel)) |call| {
+                call.run(self, call.context);
+                self.publishPersistenceStatus();
+                call.done.set(self.io);
+            };
         }
     }
 
@@ -3974,6 +3983,7 @@ pub const WorldDataService = struct {
             };
             state.quarry_work.pop();
             if (changed == .applied) {
+                if (@import("builtin").is_test) if (self.test_workload_metrics) |metrics| metrics.finished(event, self.worker_state.time.milliseconds, state.delivery_state.records.count());
                 if (event.kind == .arrival) {
                     self.worker_state.quarry_observation.complete(self.allocator, event.id) catch {};
                 } else if (state.delivery_state.records.get(event.id)) |delivery| self.observeQuarryDelivery(delivery);
@@ -4034,6 +4044,11 @@ pub const WorldDataService = struct {
                 },
             }
         };
+        if (@import("builtin").is_test) if (self.test_workload_metrics) |metrics| metrics.started(
+            self.worker_state.warehouses.delivery_state.records.count(),
+            self.worker_state.quarry_supply_caches.get(start.quarry).?.candidateCount(),
+            self.worker_state.warehouses.delivery_state.records.get(start.id).?.quarry.?.haul_ms,
+        );
         return .accepted;
     }
 
@@ -21087,6 +21102,163 @@ test "extraction zone baselines make progress after a lagging reader releases th
     try std.testing.expectEqual(@as(usize, 3), seen.count());
     try std.testing.expectEqual(@as(usize, 0), budget.used.load(.acquire));
 }
+
+/// Small test-only bridge for the opt-in workload driver. Automatic starts,
+/// deadlines, publication, capture and restore still use the ordinary service.
+pub const QuarryWorkloadBenchmark = if (@import("builtin").is_test) struct {
+    /// Worker-owned, fixed-size counters, installed only by the opt-in driver.
+    pub const Metrics = struct {
+        starts: u64 = 0,
+        extraction_finishes: u64 = 0,
+        handovers: u64 = 0,
+        peak_live: u64 = 0,
+        peak_extracting: u64 = 0,
+        peak_retained: u64 = 0,
+        peak_completed_retained: u64 = 0,
+        peak_completed_retained_at_ms: u64 = 0,
+        max_event_overdue_ms: u64 = 0,
+        candidate_visits: u64 = 0,
+        max_candidates: usize = 0,
+        min_haul_ms: u64 = std.math.maxInt(u64),
+        max_haul_ms: u64 = 0,
+
+        fn started(self: *Metrics, retained: usize, candidates: usize, haul_ms: u64) void {
+            self.starts += 1;
+            self.peak_live = @max(self.peak_live, self.starts - self.handovers);
+            self.peak_extracting = @max(self.peak_extracting, self.starts - self.extraction_finishes);
+            self.peak_retained = @max(self.peak_retained, retained);
+            self.candidate_visits += candidates;
+            self.max_candidates = @max(self.max_candidates, candidates);
+            self.min_haul_ms = @min(self.min_haul_ms, haul_ms);
+            self.max_haul_ms = @max(self.max_haul_ms, haul_ms);
+        }
+        fn finished(self: *Metrics, event: quarry_jobs.Event, now_ms: u64, retained: usize) void {
+            if (event.kind == .extraction) self.extraction_finishes += 1 else self.handovers += 1;
+            const completed = retained - (self.starts - self.handovers);
+            if (completed > self.peak_completed_retained) {
+                self.peak_completed_retained = completed;
+                self.peak_completed_retained_at_ms = now_ms;
+            }
+            self.max_event_overdue_ms = @max(self.max_event_overdue_ms, now_ms -| event.at);
+        }
+    };
+    pub const Call = struct {
+        context: *anyopaque,
+        run: *const fn (*WorldDataService, *anyopaque) void,
+        done: Io.Event = .unset,
+    };
+    pub const Capture = struct {
+        intent: u64,
+        started_wall_ns: i96,
+        started_process_cpu_ns: i96,
+        wall_ns: i96,
+        cpu_ns: i96,
+        warehouse_bytes: usize,
+        sources: usize,
+        zone_bytes: usize,
+    };
+    pub const TaskImage = struct { cpu_ns: i96, bytes: usize };
+
+    /// One measuring thread, with at most one outstanding call. This is a
+    /// sampling/setup boundary, never the automatic per-start path.
+    pub fn invoke(service: *WorldDataService, call: *Call) void {
+        const previous = service.test_workload_call.swap(call, .acq_rel);
+        std.debug.assert(previous == null);
+        service.requests.push(service.io, service.allocator, .watchdog);
+        call.done.waitUncancelable(service.io);
+    }
+
+    pub fn quiescent(service: *WorldDataService, admitted: world_clock.Time) bool {
+        return world_clock.Time.order(service.worker_state.time, admitted) != .lt and
+            !service.quarryDeadlinesReady() and !service.quarrySchedulingReady();
+    }
+
+    /// Fixture shortcut: place supported physical pallets without paying for
+    /// player setup commands. Recognition and registration below are real.
+    pub fn pallet(service: *WorldDataService, cell: [3]u32) !void {
+        const state = &service.worker_state;
+        for (cell, service.layout.size_in_blocks) |coordinate, limit| if (coordinate >= limit) return error.InvalidBenchmarkPallet;
+        const coords, const local = world_module.splitBlockCoords(cell);
+        try state.ensureResident(service.allocator, coords);
+        const chunk = state.modified_chunks.getPtr(service.layout.encodeChunkCoords(coords)).?;
+        const live = state.liveAllocator(service.allocator);
+        if (try chunk.tryApply(live, local, .{ .put = .pallet }) != .success) return error.InvalidBenchmarkPallet;
+        chunk.metadata.markConstructed(live, transformations.index(local));
+        chunk.chunk_revision += 1;
+    }
+
+    pub fn registerWarehouse(service: *WorldDataService, cell: [3]u32) !warehouse_state.Record {
+        var context: ReadContext = .{ .state = &service.worker_state, .allocator = service.allocator };
+        defer context.deinit();
+        const geometry = try service.currentWarehouseCandidate(&context, cell);
+        var client: Client = .{ .service = service };
+        return (try service.tryWarehouseAction(.{ .client = &client, .request_id = 0, .payload = .{
+            .actor = .{ .viewpoint = QuarryJobAuthorityTest.view(service.layout, cell) },
+            .action = .{ .register = .{ .aim_cell = cell, .material = .crushed_stone } },
+        } }, geometry)).warehouse.?;
+    }
+
+    pub fn registerQuarry(service: *WorldDataService, bounds: extraction_zone.Bounds) !u64 {
+        return (try service.tryRegisterExtractionZone(.{ .bounds = bounds })).id;
+    }
+
+    pub fn enableQuarries(service: *WorldDataService, enabled: bool, except_first: bool) !void {
+        for (service.worker_state.zones.records.items) |record| {
+            if (except_first and record.id == 1) continue;
+            if (try service.worker_state.zones.setEnabled(record.id, enabled)) {
+                service.quarry_opportunities.wakeQuarry(record.id, false);
+                service.lifecycle.unsaved_work = true;
+            }
+        }
+    }
+
+    /// Synthetic downstream consumer, separately counted by the driver. It
+    /// takes only real handed-over stock through the owner's aggregate API.
+    pub fn drainStock(service: *WorldDataService) !u64 {
+        var quantity: u64 = 0;
+        const state = &service.worker_state.warehouses;
+        var records = state.records.valueIterator();
+        while (records.next()) |record| {
+            if (record.stock == 0) continue;
+            try state.ensureRevision();
+            quantity += record.stock;
+            _ = try record.take(record.stock);
+            state.commitChanged();
+            service.quarry_opportunities.warehouseChanged(record.*);
+            service.lifecycle.unsaved_work = true;
+        }
+        return quantity;
+    }
+
+    pub fn taskImage(service: *WorldDataService) !TaskImage {
+        const state = &service.worker_state.warehouses;
+        const image_start = Io.Clock.cpu_thread.now(service.io).nanoseconds;
+        const image = try warehouse_wire.encodeState(service.allocator, state, service.store.?.limits.warehouses);
+        defer service.allocator.free(image);
+        const image_cpu = Io.Clock.cpu_thread.now(service.io).nanoseconds - image_start;
+        return .{ .cpu_ns = image_cpu, .bytes = image.len };
+    }
+
+    pub fn capture(service: *WorldDataService) !Capture {
+        if (service.job != null or service.source_holds.count() != 0 or service.lifecycle.queued != null) return error.WorkloadCaptureBusy;
+        if (service.status.phase == .failed) return error.WorkloadSaveFailed;
+        const intent = service.next_intent.fetchAdd(1, .monotonic);
+        const cpu_start = Io.Clock.cpu_thread.now(service.io).nanoseconds;
+        const process_cpu_start = Io.Clock.cpu_process.now(service.io).nanoseconds;
+        const wall_start = persistence.now(service.io);
+        try service.beginCapture(intent, false);
+        return .{
+            .intent = intent,
+            .started_wall_ns = wall_start,
+            .started_process_cpu_ns = process_cpu_start,
+            .wall_ns = persistence.now(service.io) - wall_start,
+            .cpu_ns = Io.Clock.cpu_thread.now(service.io).nanoseconds - cpu_start,
+            .warehouse_bytes = if (service.job.?.warehouse_snapshot) |bytes| bytes.len else 0,
+            .sources = service.job.?.sources.len,
+            .zone_bytes = if (service.job.?.zone_capture) |zone| zone.bytes.len else 0,
+        };
+    }
+} else void;
 
 // The opt-in benchmark uses the private capture boundary to time the executor
 // separately from the writer. Its separate test root owns the sample matrix.
