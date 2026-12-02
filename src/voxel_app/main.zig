@@ -6385,11 +6385,17 @@ test "simulation terrain edits queue one GPU chunk per put and remove" {
 
     for (0..4) |step| {
         _ = worker.submitOperation(.{ .block = block, .action = if (step % 2 == 0) .{ .put = .dirt } else .remove });
-        try fixture.waitAndApplyPackages();
+        const expected: voxel_chunk_module.BlockType = if (step % 2 == 0) .dirt else .none;
+        // A time/task-only package may arrive before the requested edit.
+        // Wait for this terrain result before asserting its GPU upload.
+        const deadline = std.Io.Clock.awake.now(std.testing.io).nanoseconds + 5 * std.time.ns_per_s;
+        while (fixture.game.world.?.getChunk(coords).?.content.getBlock(local) != expected) {
+            if (std.Io.Clock.awake.now(std.testing.io).nanoseconds >= deadline) return error.TestTerrainResultTimeout;
+            try fixture.waitAndApplyPackages();
+        }
         fixture.game.rebuildDirtyChunks();
         try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items.len);
         try std.testing.expectEqual(coords, fixture.grid.chunks_to_upload.items[0].chunk_coords);
-        const expected: voxel_chunk_module.BlockType = if (step % 2 == 0) .dirt else .none;
         try std.testing.expectEqual(expected, fixture.game.world.?.getChunk(coords).?.content.getBlock(local));
         fixture.grid.clearChunks();
     }

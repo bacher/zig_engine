@@ -62,6 +62,9 @@ pub const Update = struct {
     subscription_id: u64,
     epoch: u64,
     revision: u64,
+    /// Monotonic observation cut, independent of simulation time and region
+    /// revisions. A pre-completion active row always has an earlier cut.
+    cut: u64 = 0,
     data: union(enum) {
         baseline: []Record,
         changes: struct { base_revision: u64, values: []Change },
@@ -130,6 +133,7 @@ const Entry = struct { record: Record, regions: []RegionId };
 
 pub const Index = struct {
     epoch: u64 = 1,
+    cut: u64 = 0,
     valid: bool = true,
     jobs: std.AutoHashMapUnmanaged(u64, Entry) = .empty,
     regions: std.AutoHashMapUnmanaged(RegionId, Region) = .empty,
@@ -148,8 +152,10 @@ pub const Index = struct {
     /// authoritative transition. Its replacement gets a new observation epoch.
     pub fn invalidate(self: *Index, a: std.mem.Allocator) void {
         const epoch = self.epoch + 1;
+        const cut = self.cut + 1;
         self.deinit(a);
         self.epoch = epoch;
+        self.cut = cut;
         self.valid = false;
     }
 
@@ -194,6 +200,7 @@ pub const Index = struct {
         for (keys, 0..) |key, i| if (contains(keys[0..i], key)) return error.DuplicateJobRegion;
         const copied = try a.dupe(RegionId, keys);
         errdefer a.free(copied);
+        self.cut += 1;
         const old = self.jobs.get(value.identity.id);
         // A failure anywhere below invalidates the entire disposable cut.
         try self.jobs.ensureUnusedCapacity(a, 1);
@@ -217,6 +224,7 @@ pub const Index = struct {
         if (!self.valid) return;
         errdefer self.invalidate(a);
         const entry = self.jobs.get(id) orelse return;
+        self.cut += 1;
         var value = entry.record;
         value.status = .completed;
         value.cargo = 0;
@@ -234,7 +242,7 @@ pub const Index = struct {
     pub fn publication(self: *const Index, a: std.mem.Allocator, key: RegionId, token: u64, epoch: u64, sent: ?u64) !Update {
         const region = self.regions.get(key);
         const revision = if (region) |value| value.revision else 0;
-        var result: Update = .{ .region = key, .subscription_id = token, .epoch = self.epoch, .revision = revision, .data = .check };
+        var result: Update = .{ .region = key, .subscription_id = token, .epoch = self.epoch, .revision = revision, .cut = self.cut, .data = .check };
         if (!self.valid) {
             result.data = .unavailable;
         } else if (epoch == self.epoch and sent != null and sent.? == revision) {

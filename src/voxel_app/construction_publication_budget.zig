@@ -71,6 +71,17 @@ pub const Budget = struct {
         std.debug.assert(previous >= bytes);
         if (self.waiting.swap(false, .acq_rel)) self.notify();
     }
+
+    /// Single-packet leases disarm their notification before becoming free.
+    /// A concurrently prepared new packet must not inherit (or lose) the
+    /// previous packet's wake flag between its reservation and post-commit arm.
+    pub fn releaseLease(self: *Budget) void {
+        std.debug.assert(self.limit == 1);
+        const wake = self.waiting.swap(false, .acq_rel);
+        const previous = self.used.fetchSub(1, .acq_rel);
+        std.debug.assert(previous == 1);
+        if (wake) self.notify();
+    }
 };
 
 test "shared package cap wakes blocked publication and detaches before service retirement" {

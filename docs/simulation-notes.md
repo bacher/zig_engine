@@ -78,7 +78,10 @@ accepted task. Both carry the original assigned/actual starts and deadlines. A
 client receives common simulation-time refreshes without all job rows being resent.
 Missed history replaces the observed set from a current baseline; a missing row
 means forgotten state, while only an explicit completion reports a successful
-handover. Clients never complete a task from elapsed time.
+handover. Clients never complete a task from elapsed time. Observation cuts advance
+independently of that time; regional freshness fences survive resync. Bounded
+terminal identities and cut-fenced reclamation prevent delayed data from reviving a
+completed job across regions, while current work can continue to install.
 
 Prototype acceptance must demonstrate the full source-to-stock transition, save/reopen
 during each phase without duplicate effects, and client access to active task state and its

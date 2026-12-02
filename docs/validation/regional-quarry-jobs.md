@@ -49,7 +49,11 @@ superseded view immediately, rejects old-token payloads and deduplicates jobs sh
 by several subscribed regions. Leaving one region preserves other references;
 leaving the last removes the client replica without claiming completion.
 
-Each regional update has an index epoch and revision. The first publication or a
+Each regional update has an index epoch, regional revision and monotonic observation
+cut sequence. The cut is independent of simulation time and survives index rebuilds
+within a world session. The client retains advertised epoch/revision/cut fences
+separately from installed rows, including after invalidation. A delayed baseline
+older than a mismatching check or missed delta cannot clear the resync request. The first publication or a
 history gap supplies a complete baseline. Otherwise it supplies accepted, phase,
 completed or leaving changes with an explicit base revision. Duplicate/stale
 revisions are ignored. Baselines identify ongoing work, while accepted changes
@@ -59,11 +63,27 @@ late baselines separately from a new compensated start.
 
 Each client owns at most one unconsumed task publication. It uses an independent
 lease, so a slow task consumer cannot exhaust the gameplay publication budget.
+The release wake is armed only after an owned packet is committed. Failed envelope
+or baseline allocation leaves no synchronous self-wake: a per-client 100 ms retry
+deadline overrides even an already-due heartbeat. Holding a packet or waiting for
+that retry returns before scanning subscriptions; `quarry_scan_passes` exposes those
+attempts for the regression.
+
 Further changes coalesce in the regional history, capped at 32 entries per observed
 region. Overflow falls back to a current baseline. A missing baseline row means
 forgotten state (`resync`), rather than successful completion. An explicit completion
 is the only completion claim; elapsed extraction/arrival deadlines never mutate
-client task status. Presentation departure notifications are capped at 64 with an
+client task status. Explicit completions also install terminal identity fences across regions. The
+client retains up to 128 tombstones plus the current bounded batch (at most 32
+changes). Before reclaiming them it advances a minimum observation cut and
+invalidates/fences lagging regional views. New subscriptions inherit that cut. No
+older active baseline or delta can revive a completed job after the last reference
+has gone, even after tombstone retirement; genuinely newer jobs continue to install.
+Retirement scans the subscribed region fences once per bounded tombstone batch;
+it does not scan authoritative world jobs. This needs no unbounded history or
+simulation-time assumption.
+
+Presentation departure notifications are capped at 64 with an
 explicit overflow flag; the current job set remains the reconstruction source.
 
 Common time is refreshed separately from task rows, with a session-local serial
@@ -91,18 +111,18 @@ work and bytes scale with regional job count. Each update exposes `ownedBytes()`
 for payload accounting, and the targeted test prints native row sizes and timings.
 
 On this native build, a task record is 184 bytes, a change is 192 bytes and a regional
-envelope is 64 bytes. One dense 4,096-job baseline is 753,728 bytes including its
+envelope is 72 bytes. One dense 4,096-job baseline is 753,736 bytes including its
 envelope. A job can occur at both endpoints, so a fresh package can carry 8,192
-baseline rows: 1,508,352 bytes including all 16 reserved envelopes. The maximum
-mixed payload at this cap is 1,594,368 bytes: two full endpoint baselines, fourteen
+baseline rows: 1,508,480 bytes including all 16 reserved envelopes. The maximum
+mixed payload at this cap is 1,594,496 bytes: two full endpoint baselines, fourteen
 32-change histories and sixteen envelopes. The fixed `ResponsePackage` header is 192 bytes, making the maximum task package
-1,594,560 bytes; its 104-byte per-client gate is separate. These are native value
+1,594,688 bytes; its 104-byte per-client gate is separate. These are native value
 and owned-array sizes; allocator headers, service indexes and
 client replica hash maps are not payload bytes. A raised delivery cap or a future
 mapper with more memberships increases these bounds and must be measured again.
 
 A single ReleaseFast sample on the development machine copied the 4,096-row baseline
-in 94 microseconds and installed it in the client cache in 441 microseconds. This is
+in 78 microseconds and installed it in the client cache in 389 microseconds. This is
 a synthetic maximum-size observation fixture, not 4,096 resource admissions into one
 warehouse, a full-economy throughput result or a target-PC budget. The test also
 proves history overflow convergence and no row resend for unchanged revision checks.
@@ -143,7 +163,8 @@ The regional cases exercise:
   leaving one versus the last interest, current baselines on rejoin, and save/reopen
   with new world-session identity during extraction and hauling.
 - Common time refresh without all jobs being republished; stale/duplicate tokens,
-  old control intents and equal-time stale pause samples.
+  old control intents and equal-time stale pause samples; delayed baselines after
+  newer revision/epoch checks and missed deltas without losing the observed fence.
 - A dropped final publication followed by revision detection and resync in a quiet,
   paused world, with no invented completion and no simulation-time advancement.
 - The same source, cargo, incoming, obligations, slot and stock outcomes with zero
@@ -153,6 +174,14 @@ The regional cases exercise:
   handover while that projection is invalid, and a complete index rebuild.
 - Five-region membership extension, dense baseline/history overflow, 65-region
   fairness under hot updates and interest renewal, and allocation failure sweeps.
+- Both endpoint completion/baseline arrival orders, more than 128 competing
+  completions with bounded terminal retirement, old data after rejoin, and continued
+  progress for fresh work in the lagging region.
+- Envelope and baseline OOM while the heartbeat is already due, repeated retry
+  attempts under the failing allocator, no self-wake or subscription scan during
+  backoff, and authoritative handover while observation cannot allocate.
+- The existing terrain/GPU-upload harness now waits for its requested block state;
+  an unrelated task/time-only mailbox item is not treated as that terrain result.
 
 The Game acceptance case uses the existing CPU application/scene harness and its
 ordinary package application and warehouse caches. No native window, GPU image or

@@ -17,6 +17,10 @@ pub const Region = struct {
     token: u64,
     epoch: u64 = 0,
     revision: ?u64 = null,
+    /// Greatest advertised revision survives invalidation separately from the
+    /// contiguous installed revision. Cut also fences other regions' terminals.
+    fence_revision: u64 = 0,
+    cut: u64 = 0,
     resync: bool = false,
     records: std.AutoHashMapUnmanaged(u64, stream.Record) = .empty,
 };
@@ -26,20 +30,23 @@ pub const Cache = struct {
     time_reference: ?stream.TimeReference = null,
     regions: std.AutoHashMapUnmanaged(stream.RegionId, Region) = .empty,
     jobs: std.AutoHashMapUnmanaged(stream.Identity, Entry) = .empty,
+    /// Tombstones are retired only after all older regional cuts are fenced.
+    terminals: std.AutoHashMapUnmanaged(stream.Identity, u64) = .empty,
+    minimum_cut: u64 = 0,
     /// A bounded presentation notification queue; losing notifications never
     /// changes the authoritative current set. Consumers may rebuild from jobs.
     departures: [64]Departure = undefined,
     departure_count: usize = 0,
     departures_overflowed: bool = false,
-    completed: [64]stream.Identity = undefined,
-    completed_count: usize = 0,
-    completed_cursor: usize = 0,
+
+    pub const terminal_limit = 128;
 
     pub fn deinit(self: *Cache, a: std.mem.Allocator) void {
         var regions = self.regions.valueIterator();
         while (regions.next()) |region| region.records.deinit(a);
         self.regions.deinit(a);
         self.jobs.deinit(a);
+        self.terminals.deinit(a);
         self.* = .{};
     }
 
@@ -98,10 +105,12 @@ pub const Cache = struct {
             region.token = token;
             region.epoch = 0;
             region.revision = null;
+            region.fence_revision = 0;
+            region.cut = @max(region.cut, self.minimum_cut);
             region.resync = false;
             return;
         }
-        try self.regions.put(a, key, .{ .token = token });
+        try self.regions.put(a, key, .{ .token = token, .cut = self.minimum_cut });
     }
 
     pub fn invalidate(self: *Cache, key: stream.RegionId) void {
@@ -113,13 +122,35 @@ pub const Cache = struct {
         region.resync = true;
     }
 
-    fn completion(self: *Cache, record: stream.Record) void {
+    fn completion(self: *Cache, record: stream.Record, cut: u64) void {
         if (self.jobs.getPtr(record.identity)) |entry| entry.record = record;
-        for (self.completed[0..self.completed_count]) |known| if (std.meta.eql(known, record.identity)) return;
-        self.completed[self.completed_cursor] = record.identity;
-        self.completed_cursor = (self.completed_cursor + 1) % self.completed.len;
-        self.completed_count = @min(self.completed_count + 1, self.completed.len);
+        if (self.terminals.contains(record.identity) or cut <= self.minimum_cut) return;
+        self.terminals.putAssumeCapacity(record.identity, cut);
         self.notify(.{ .identity = record.identity, .reason = .completed, .record = record });
+    }
+
+    fn fence(self: *Cache, region: *Region, update: stream.Update) void {
+        _ = self;
+        if (update.epoch > region.epoch) region.fence_revision = 0;
+        region.epoch = update.epoch;
+        region.fence_revision = @max(region.fence_revision, update.revision);
+        region.cut = @max(region.cut, update.cut);
+    }
+
+    /// Bound terminal memory even if a quiet region never supplies another
+    /// packet. Raise a cut fence before forgetting identities, then resync only
+    /// lagging views. New work at/after the fence continues to install normally.
+    fn retireTerminals(self: *Cache) void {
+        if (self.terminals.count() <= terminal_limit) return;
+        var values = self.terminals.valueIterator();
+        while (values.next()) |cut| self.minimum_cut = @max(self.minimum_cut, cut.*);
+        var regions = self.regions.iterator();
+        while (regions.next()) |entry| {
+            if (entry.value_ptr.cut >= self.minimum_cut) continue;
+            entry.value_ptr.cut = self.minimum_cut;
+            self.invalidate(entry.key_ptr.*);
+        }
+        self.terminals.clearRetainingCapacity();
     }
 
     fn matches(self: *const Cache, record: stream.Record) bool {
@@ -133,38 +164,52 @@ pub const Cache = struct {
         const region = self.regions.getPtr(update.region) orelse return false;
         if (region.token != update.subscription_id) return false;
         if (update.epoch < region.epoch) return false;
+        if (update.cut < region.cut or (update.epoch == region.epoch and update.revision < region.fence_revision)) {
+            if (region.revision == null) region.resync = true;
+            return false;
+        }
         if (update.data == .unavailable) {
-            region.epoch = update.epoch;
+            self.fence(region, update);
             self.invalidate(update.region);
             return true;
         }
         if (update.data == .check) {
-            if (region.epoch == update.epoch and region.revision != null and update.revision < region.revision.?) return false;
-            if (region.epoch != update.epoch or region.revision != update.revision) self.invalidate(update.region);
+            const matches_cut = region.epoch == update.epoch and region.revision == update.revision;
+            self.fence(region, update);
+            if (!matches_cut) self.invalidate(update.region);
             return true;
         }
-        if (region.epoch == update.epoch and region.revision != null and update.revision <= region.revision.?) return false;
+        if (region.epoch == update.epoch and region.revision != null and update.revision <= region.revision.?) {
+            self.fence(region, update);
+            return false;
+        }
         if (update.data == .changes and (region.epoch != update.epoch or region.revision != update.data.changes.base_revision)) {
+            self.fence(region, update);
             self.invalidate(update.region);
             return false;
         }
         var replacement: std.AutoHashMapUnmanaged(u64, stream.Record) = .empty;
         errdefer replacement.deinit(a);
+        var completions: u32 = 0;
         if (update.data == .baseline) {
             try replacement.ensureTotalCapacity(a, @intCast(update.data.baseline.len));
             for (update.data.baseline) |record| {
                 if (!self.matches(record) or record.status == .completed) return error.InvalidJobRecord;
+                if (self.terminals.contains(record.identity)) continue;
                 replacement.putAssumeCapacity(record.identity.id, record);
             }
         } else {
+            if (update.data.changes.values.len > stream.history_limit) return error.InvalidJobRecord;
             replacement = try region.records.clone(a);
             for (update.data.changes.values) |change| switch (change) {
                 .accepted, .phase => |record| {
                     if (!self.matches(record) or record.status == .completed) return error.InvalidJobRecord;
+                    if (self.terminals.contains(record.identity)) continue;
                     try replacement.put(a, record.identity.id, record);
                 },
                 .completed => |record| {
                     if (!self.matches(record) or record.status != .completed) return error.InvalidJobRecord;
+                    completions += 1;
                     _ = replacement.remove(record.identity.id);
                 },
                 .left => |identity| {
@@ -174,9 +219,10 @@ pub const Cache = struct {
             };
         }
         try self.jobs.ensureUnusedCapacity(a, replacement.count());
+        try self.terminals.ensureUnusedCapacity(a, completions);
         // No fallible operation follows. Completion wins over a stale phase
         // still referenced by another region until its own publication arrives.
-        if (update.data == .changes) for (update.data.changes.values) |change| if (change == .completed) self.completion(change.completed);
+        if (update.data == .changes) for (update.data.changes.values) |change| if (change == .completed) self.completion(change.completed, update.cut);
         var old_records = region.records.valueIterator();
         while (old_records.next()) |record| if (!replacement.contains(record.identity.id)) self.release(record.*, if (update.data == .baseline) .resync else .left_interest);
         var new_records = replacement.valueIterator();
@@ -194,9 +240,10 @@ pub const Cache = struct {
         }
         region.records.deinit(a);
         region.records = replacement;
-        region.epoch = update.epoch;
+        self.fence(region, update);
         region.revision = update.revision;
         region.resync = false;
+        self.retireTerminals();
         return true;
     }
 };
@@ -301,7 +348,7 @@ test "regional quarry late observers, lost final packets, stale generations and 
     const lost = try index.publication(a, 3, 4, before.epoch, before.revision);
     defer lost.deinit(a); // transport drops it; the server has already sent it.
     const revision = index.regions.get(3).?.revision;
-    const check: stream.Update = .{ .region = 3, .subscription_id = 4, .epoch = index.epoch, .revision = revision, .data = .check };
+    const check: stream.Update = .{ .region = 3, .subscription_id = 4, .epoch = index.epoch, .revision = revision, .cut = index.cut, .data = .check };
     _ = try cache.apply(a, check);
     try std.testing.expect(cache.regions.get(3).?.resync);
     try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
@@ -381,4 +428,101 @@ test "regional quarry projection allocation failures invalidate the whole cut an
         break;
     }
     try std.testing.expect(successful);
+}
+
+test "regional quarry invalidation retains observed revision epoch and cut fences across reordered baselines" {
+    const a = std.testing.allocator;
+    var index: stream.Index = .{};
+    defer index.deinit(a);
+    var cache: Cache = .{};
+    defer cache.deinit(a);
+    _ = cache.acceptSession(7);
+    try index.watch(a, 3);
+    try cache.subscribe(a, 3, 1);
+    var record = testRecord(1);
+    try index.upsert(a, record, &.{3});
+    const old = try index.publication(a, 3, 1, 0, null);
+    defer old.deinit(a);
+    _ = try cache.apply(a, old);
+    record.status = .hauling;
+    try index.upsert(a, record, &.{3});
+    const delayed = try index.publication(a, 3, 1, 0, null);
+    defer delayed.deinit(a);
+    try index.complete(a, 1);
+    const check = try index.publication(a, 3, 1, index.epoch, index.regions.get(3).?.revision);
+    defer check.deinit(a);
+    _ = try cache.apply(a, check);
+    try std.testing.expectEqual(check.revision, cache.regions.get(3).?.fence_revision);
+    try std.testing.expect(cache.regions.get(3).?.revision == null);
+    try std.testing.expect(!try cache.apply(a, old));
+    try std.testing.expect(!try cache.apply(a, delayed));
+    try std.testing.expect(cache.regions.get(3).?.resync);
+    try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
+    try applyCurrent(&cache, &index, 3);
+    try std.testing.expect(!cache.regions.get(3).?.resync);
+    index.invalidate(a);
+    const newer: stream.Update = .{ .region = 3, .subscription_id = 1, .epoch = index.epoch, .revision = 0, .cut = index.cut, .data = .check };
+    _ = try cache.apply(a, newer);
+    try std.testing.expectEqual(newer.epoch, cache.regions.get(3).?.epoch);
+    try std.testing.expect(!try cache.apply(a, delayed));
+    try std.testing.expect(cache.regions.get(3).?.resync);
+    // A missed delta also advances the baseline fence, without installing it.
+    const gap: stream.Update = .{ .region = 3, .subscription_id = 1, .epoch = newer.epoch, .revision = 8, .cut = newer.cut + 1, .data = .{ .changes = .{ .base_revision = 7, .values = &.{} } } };
+    try std.testing.expect(!try cache.apply(a, gap));
+    try std.testing.expectEqual(@as(u64, 8), cache.regions.get(3).?.fence_revision);
+    try std.testing.expectEqual(gap.cut, cache.regions.get(3).?.cut);
+    try std.testing.expect(!try cache.apply(a, newer));
+    try std.testing.expect(cache.regions.get(3).?.revision == null);
+}
+
+test "regional quarry completion is terminal across endpoint reordering and bounded tombstone retirement" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |completion_first| {
+        var index: stream.Index = .{};
+        defer index.deinit(a);
+        var cache: Cache = .{};
+        defer cache.deinit(a);
+        _ = cache.acceptSession(7);
+        for ([_]stream.RegionId{ 3, 5 }) |key| {
+            try index.watch(a, key);
+            try cache.subscribe(a, key, 1);
+        }
+        try applyCurrent(&cache, &index, 3);
+        const original = testRecord(1);
+        try index.upsert(a, original, &.{ 3, 5 });
+        try applyCurrent(&cache, &index, 3);
+        const delayed = try index.publication(a, 5, 1, 0, null);
+        defer delayed.deinit(a);
+        if (!completion_first) _ = try cache.apply(a, delayed);
+        try index.complete(a, 1);
+        try applyCurrent(&cache, &index, 3);
+        if (completion_first) _ = try cache.apply(a, delayed);
+        if (cache.jobs.get(original.identity)) |entry| try std.testing.expectEqual(.completed, entry.record.status);
+        try applyCurrent(&cache, &index, 5);
+        try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
+        // More than both the old 64-entry ring and the current tombstone cap.
+        // A lagging endpoint cut cannot pin an unbounded completion collection.
+        for (2..Cache.terminal_limit + 40) |id| {
+            try index.upsert(a, testRecord(@intCast(id)), &.{3});
+            try applyCurrent(&cache, &index, 3);
+            try index.complete(a, @intCast(id));
+            try applyCurrent(&cache, &index, 3);
+            try std.testing.expect(cache.terminals.count() <= Cache.terminal_limit);
+        }
+        try std.testing.expect(cache.minimum_cut > delayed.cut);
+        try std.testing.expect(!try cache.apply(a, delayed));
+        try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
+        // Rejoining after tombstone reclamation inherits the cut fence too.
+        cache.leave(a, 5, 1);
+        try cache.subscribe(a, 5, 2);
+        var old_new_token = delayed;
+        old_new_token.subscription_id = 2;
+        try std.testing.expect(!try cache.apply(a, old_new_token));
+        // Fresh regional work still progresses after the other region's burst.
+        const fresh = testRecord(999);
+        try index.upsert(a, fresh, &.{5});
+        try applyCurrent(&cache, &index, 5);
+        try std.testing.expectEqual(.extracting, cache.jobs.get(fresh.identity).?.record.status);
+        try std.testing.expectEqual(@as(u32, 1), cache.jobs.count());
+    }
 }
