@@ -593,8 +593,9 @@ internal intermediate-state checks are implemented, as is AC28 for new ordinary 
 warehouse registrations, blueprint applications/fills and outside destructive edits.
 AC28 also preserves affected existing internal roots during another admission and later
 destructive block edits, including below-layer manual mining. Certification, simplified manual
-extraction, and coherent recovery have been implemented since format 10. AC24 and AC29's automatic
-task progress and recovery remain T7.
+extraction, and coherent recovery have been implemented since format 10. Format 13 adds the
+durable extraction/haul authority transition and recovery. AC24 and AC29's automatic matching
+and client task publication remain T7.
 
 - AC23. GIVEN an otherwise legal manual extraction of any of the four raw resources, inside
   or outside a quarry, WHEN it succeeds THEN the source becomes air and the initially empty
@@ -681,7 +682,7 @@ confirmed zone remain outside this specification.
   integration; provide the NPC 3× duration for later simulation integration (R16, manual portion of AC25).
 - [x] T6. Enable the four same-type manual mining yields with inventory use/transfer, warehouse
   material eligibility, and coherent persistence (R15–R17, AC23). This landed in format 9/schema 1
-  with the explicit material-value extension; current saves require format 12. Automated extraction remains T7/AC24.
+  with the explicit material-value extension; current saves require format 13. Automatic matching and client task publication remain T7/AC24.
 - [ ] T7. Implement the agreed automatic quarry-to-warehouse prototype with save/recovery
   during both phases and client task-state publication, before adding NPC visualization.
 - [x] T8. Implement strict full-volume quarry admission, the external virtual-air support
@@ -689,7 +690,11 @@ confirmed zone remain outside this specification.
   (R18–R21, AC26–AC29). Format 10 activates the certified manual top-layer path, implicit
   certification, derived frontier, and coherent recovery; verified validation is recorded in
   [the activation report](../../docs/validation/certified-quarry-extraction.md). Automatic
-  task progress during extraction/delivery remains T7.
+  matching and client task publication remain T7.
+- [x] T10. Implement a manually driven durable quarry extraction/haul job on the real
+  authority: atomic source removal/reservation, one persistent cargo owner/identity,
+  extraction-place release, timed handover and recovery through both phases.
+  [Implementation and validation](../../docs/validation/durable-quarry-jobs.md).
 - [x] T9. Permit all four raw materials to be placed with their unchanged actual-material
   support behavior and mining yield (R22, AC30–AC31).
 

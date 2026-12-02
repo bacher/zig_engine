@@ -294,6 +294,13 @@ historical context, not a requirement to restore them for warehouses.
 
 ### Accepted deliveries and capacity reservations
 
+The [durable quarry authority path](../../docs/validation/durable-quarry-jobs.md) now
+uses these reservations from extraction start. Accepted delivery records can name a
+permanent quarry source, retain one cargo owner through both phases, and hand over
+after Stop or active-capacity reduction. Existing warehouse-to-warehouse start and
+handover APIs retain their accounting. Matching and client task publication are
+separate prototype stages.
+
 - R31: Reserve an aggregate quantity of destination capacity at successful delivery
   acceptance/departure, without assigning individual cargo cells. For an N-pallet warehouse
   with A active columns, present stock C, outstanding incoming reserved quantity I,

@@ -4,12 +4,13 @@ const std = @import("std");
 pub const layout = @import("warehouse_layout.zig");
 pub const claims_module = @import("warehouse_claims.zig");
 pub const deliveries = @import("warehouse_deliveries.zig");
+pub const quarry_jobs = @import("quarry_jobs.zig");
 pub const Identity = @import("construction_state.zig").Identity;
 pub const BlockType = @import("engine").voxel_chunk.BlockType;
 pub const Cell = layout.Cell;
 pub const Geometry = layout.Geometry;
 pub const Transition = deliveries.Transition;
-pub const Error = error{ InvalidIdentity, InvalidMaterial, InvalidQuantity, InvalidStock, InvalidActiveCount, CapacityExceeded, EmptyStock, Stopped, Busy, NotStopped, MissingWarehouse, ConflictingClaim, IdentityExhausted, RevisionExhausted, SameWarehouse, InvalidObligations } || layout.Error || deliveries.Error || std.mem.Allocator.Error;
+pub const Error = error{ InvalidIdentity, InvalidMaterial, InvalidQuantity, InvalidStock, InvalidActiveCount, CapacityExceeded, EmptyStock, Stopped, Busy, NotStopped, MissingWarehouse, ConflictingClaim, IdentityExhausted, RevisionExhausted, SameWarehouse, InvalidObligations, InvalidJobSchedule, Overflow, QuarryTimingRequired, NotDue } || layout.Error || deliveries.Error || std.mem.Allocator.Error;
 
 pub const Record = struct {
     identity: Identity,
@@ -122,6 +123,8 @@ pub const State = struct {
     layouts: std.AutoHashMapUnmanaged(u64, layout.Layout) = .empty,
     claims: claims_module.Index = .{},
     delivery_state: deliveries.Store = .{},
+    /// Rebuilt from accepted jobs, never independently serialized.
+    quarry_work: quarry_jobs.Index = .{},
     world_session: u64 = 0,
     world_size: Cell = .{ 0, 0, 0 },
     next_id: u64 = 1,
@@ -140,6 +143,7 @@ pub const State = struct {
         self.layouts.deinit(allocator);
         self.claims.deinit(allocator);
         self.delivery_state.deinit(allocator);
+        self.quarry_work.deinit(allocator);
         self.* = .{};
     }
 
@@ -147,17 +151,24 @@ pub const State = struct {
         var result = self;
         result.claims = .{};
         result.layouts = .empty;
+        result.quarry_work = .{};
         result.records = try self.records.clone(allocator);
         errdefer result.records.deinit(allocator);
         result.delivery_state = try self.delivery_state.clone(allocator);
         errdefer result.delivery_state.deinit(allocator);
         try result.rebuildClaims(allocator);
+        errdefer {
+            result.claims.deinit(allocator);
+            result.layouts.deinit(allocator);
+        }
+        try result.quarry_work.rebuild(allocator, result.delivery_state.records);
         return result;
     }
 
     pub fn estimatedOwnedBytes(self: State) usize {
         return self.records.capacity() * (@sizeOf(u64) + @sizeOf(Record) + 1) +
             self.delivery_state.records.capacity() * (@sizeOf(u64) + @sizeOf(deliveries.Delivery) + 1) +
+            self.quarry_work.counts.capacity() * (@sizeOf(u64) + @sizeOf(quarry_jobs.Counts) + 1) + self.quarry_work.deadlines.capacity * @sizeOf(quarry_jobs.Event) +
             self.layouts.capacity() * (@sizeOf(u64) + @sizeOf(layout.Layout) + 1) + self.claims.estimatedOwnedBytes();
     }
 
@@ -295,26 +306,87 @@ pub const State = struct {
         return .applied;
     }
 
+    /// Prepare the destination half before removing a certified physical source.
+    /// The executor must commit this immediately after successful removal, with
+    /// no intervening mutation or fallible work. No player inventory is involved.
+    pub fn prepareQuarryDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source: Identity, destination_id: Identity, material: BlockType, schedule: quarry_jobs.Schedule) Error!deliveries.Delivery {
+        if (source.kind != .quarry or source.id == 0 or source.lifetime != source.id or source.world_session != self.world_session) return error.InvalidIdentity;
+        const intent: deliveries.Intent = .{ .source = source, .destination = destination_id, .material = material, .quantity = 1 };
+        if (try self.delivery_state.existing(id, intent)) |_| return error.ConflictingDelivery;
+        try schedule.validate(self.world_size, material);
+        try self.ensureRevision();
+        const destination = self.get(destination_id) orelse return error.MissingWarehouse;
+        if (!destination.enabled) return error.Stopped;
+        if (destination.material != material) return error.InvalidMaterial;
+        if (destination.demand() == 0 or !destination.canAdd(1)) return error.CapacityExceeded;
+        if (destination.obligations == std.math.maxInt(u32) or self.quarry_work.get(source.id).obligations == std.math.maxInt(u32)) return error.Busy;
+        try destination.ensureRevision();
+        try self.delivery_state.prepare(allocator);
+        try self.quarry_work.prepare(allocator, source.id);
+        return .{ .id = id, .intent = intent, .cargo = 1, .remaining_promise = 1, .quarry = schedule };
+    }
+
+    pub fn commitQuarryDelivery(self: *State, delivery: deliveries.Delivery) void {
+        const destination = self.getPtr(delivery.intent.destination).?;
+        destination.incoming += 1;
+        destination.obligations += 1;
+        destination.revision += 1;
+        self.delivery_state.install(delivery);
+        self.quarry_work.install(delivery.id, delivery.intent.source.id, delivery.quarry.?);
+        self.commitChanged();
+    }
+
     pub fn handover(self: *State, id: u64) Error!Transition {
+        if (self.delivery_state.records.get(id)) |delivery| if (delivery.quarry != null and !delivery.complete) return error.QuarryTimingRequired;
+        return self.handoverAccepted(id);
+    }
+
+    /// Event remains queued until this transition succeeds. Late processing
+    /// retains both absolute deadlines, including a zero-duration transport.
+    pub fn advanceQuarryEvent(self: *State, event: quarry_jobs.Event, now_ms: u64) Error!Transition {
+        if (now_ms < event.at) return error.NotDue;
+        const delivery = self.delivery_state.records.getPtr(event.id) orelse {
+            if (event.id <= self.delivery_state.completed_through) return .replayed;
+            return error.MissingDelivery;
+        };
+        const job = if (delivery.quarry) |*job| job else return error.InvalidDeliveryState;
+        if (delivery.complete) return .replayed;
+        if (event.kind == .arrival) {
+            if (event.at != job.arrival_due_ms or job.phase != .hauling) return error.InvalidDeliveryState;
+            return self.handoverAccepted(event.id);
+        }
+        if (event.at != job.extraction_due_ms) return error.InvalidDeliveryState;
+        if (job.phase == .hauling) return .replayed;
+        try self.ensureRevision();
+        self.quarry_work.finishExtraction(delivery.intent.source.id);
+        job.phase = .hauling;
+        self.commitChanged();
+        return .applied;
+    }
+
+    fn handoverAccepted(self: *State, id: u64) Error!Transition {
         if (id == 0) return error.InvalidDeliveryId;
         if (id <= self.delivery_state.completed_through) return .replayed;
         const delivery = self.delivery_state.records.getPtr(id) orelse return error.MissingDelivery;
         if (delivery.complete) return .replayed;
         try self.ensureRevision();
-        const source = self.getPtr(delivery.intent.source) orelse return error.MissingWarehouse;
+        const source = if (delivery.quarry == null) self.getPtr(delivery.intent.source) orelse return error.MissingWarehouse else null;
         const destination = self.getPtr(delivery.intent.destination) orelse return error.MissingWarehouse;
         const quantity = delivery.intent.quantity;
         if (quantity == 0 or delivery.cargo != quantity or delivery.remaining_promise != quantity or destination.incoming < quantity or
-            source.obligations == 0 or destination.obligations == 0 or destination.material != delivery.intent.material or source.material != delivery.intent.material or
+            (if (source) |from| from.obligations == 0 or from.material != delivery.intent.material else self.quarry_work.get(delivery.intent.source.id).obligations == 0) or
+            destination.obligations == 0 or destination.material != delivery.intent.material or
             @as(u32, destination.stock) + quantity > destination.physicalCapacity()) return error.InvalidDeliveryState;
-        try source.ensureRevision();
+        if (source) |from| try from.ensureRevision();
         try destination.ensureRevision();
         // The delivery consumes its own promise, including after Stop/A=0.
         destination.incoming -= quantity;
         destination.stock += quantity;
-        source.obligations -= 1;
+        if (source) |from| {
+            from.obligations -= 1;
+            from.revision += 1;
+        } else self.quarry_work.finishHandover(delivery.intent.source.id);
         destination.obligations -= 1;
-        source.revision += 1;
         destination.revision += 1;
         delivery.cargo = 0;
         delivery.remaining_promise = 0;
@@ -343,14 +415,21 @@ pub const State = struct {
         }
         var accepted = self.delivery_state.records.valueIterator();
         while (accepted.next()) |delivery| {
+            if (delivery.intent.source.id == 0 or delivery.intent.source.lifetime == 0 or
+                delivery.intent.destination.id == 0 or delivery.intent.destination.lifetime == 0 or
+                delivery.intent.source.world_session != self.world_session or delivery.intent.destination.world_session != self.world_session) return error.InvalidIdentity;
+            if (delivery.quarry) |job| try job.validate(self.world_size, delivery.intent.material);
             if (delivery.complete) continue;
             if (delivery.intent.source.eql(delivery.intent.destination)) return error.InvalidDeliveryState;
-            const source = self.get(delivery.intent.source) orelse return error.MissingWarehouse;
             const destination = self.get(delivery.intent.destination) orelse return error.MissingWarehouse;
-            if (source.material != delivery.intent.material or destination.material != delivery.intent.material) return error.InvalidMaterial;
-            const from = accounting.getPtr(source.identity.id).?;
+            if (destination.material != delivery.intent.material) return error.InvalidMaterial;
+            if (delivery.quarry == null) {
+                const source = self.get(delivery.intent.source) orelse return error.MissingWarehouse;
+                if (source.material != delivery.intent.material) return error.InvalidMaterial;
+                const from = accounting.getPtr(source.identity.id).?;
+                from.obligations = std.math.add(u32, from.obligations, 1) catch return error.InvalidObligations;
+            }
             const to = accounting.getPtr(destination.identity.id).?;
-            from.obligations = std.math.add(u32, from.obligations, 1) catch return error.InvalidObligations;
             to.obligations = std.math.add(u32, to.obligations, 1) catch return error.InvalidObligations;
             to.incoming = std.math.add(u32, to.incoming, delivery.remaining_promise) catch return error.InvalidObligations;
         }
@@ -383,6 +462,44 @@ test "warehouse aggregate APIs cover all supported footprint A C I states" {
             }
         };
     };
+}
+
+test "quarry job same timestamp extraction and zero haul handover are causal and repeatable" {
+    const a = std.testing.allocator;
+    var state = State.init(7, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    const destination = try state.register(a, try Geometry.fromMinimum(state.world_size, .{ 20, 10, 20 }, .{ 1, 1 }), .crushed_stone);
+    const schedule: quarry_jobs.Schedule = .{
+        .source_cell = .{ 19, 10, 20 },
+        .source_material = .stone,
+        .endpoint = .{ 19, 10, 20 },
+        .actual_start_ms = 100,
+        .assigned_start_ms = 100,
+        .extraction_due_ms = 18100,
+        .arrival_due_ms = 18100,
+        .haul_ms = 0,
+        .food_cost = 0,
+    };
+    const prepared = try state.prepareQuarryDelivery(a, 1, .{ .world_session = 7, .kind = .quarry, .id = 100, .lifetime = 100 }, destination.identity, .crushed_stone, schedule);
+    state.commitQuarryDelivery(prepared);
+    try std.testing.expectError(error.QuarryTimingRequired, state.handover(1));
+    const extraction = state.quarry_work.peek().?;
+    try std.testing.expectEqual(.extraction, extraction.kind);
+    try std.testing.expectError(error.NotDue, state.advanceQuarryEvent(extraction, 18099));
+    try std.testing.expectEqual(.applied, try state.advanceQuarryEvent(extraction, 18100));
+    try std.testing.expectEqual(.replayed, try state.advanceQuarryEvent(extraction, 18100));
+    state.quarry_work.pop();
+    const arrival = state.quarry_work.peek().?;
+    try std.testing.expectEqual(.arrival, arrival.kind);
+    try std.testing.expectEqual(.applied, try state.advanceQuarryEvent(arrival, 18100));
+    state.quarry_work.pop();
+    try std.testing.expectEqual(.replayed, try state.advanceQuarryEvent(arrival, 18100));
+    try std.testing.expectEqual(.replayed, try state.advanceQuarryEvent(extraction, 18100));
+    try std.testing.expectEqual(quarry_jobs.Counts{}, state.quarry_work.get(100));
+    try std.testing.expectEqual(@as(?quarry_jobs.Event, null), state.quarry_work.peek());
+    try std.testing.expectEqual(@as(u16, 1), state.get(destination.identity).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), state.get(destination.identity).?.incoming);
+    try state.validate(a);
 }
 
 fn testState() State {
