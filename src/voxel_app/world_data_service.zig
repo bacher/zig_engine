@@ -21149,13 +21149,15 @@ pub const QuarryWorkloadBenchmark = if (@import("builtin").is_test) struct {
     };
     pub const Capture = struct {
         intent: u64,
+        started_wall_ns: i96,
+        started_process_cpu_ns: i96,
         wall_ns: i96,
         cpu_ns: i96,
-        task_image_cpu_ns: i96,
-        task_image_bytes: usize,
+        warehouse_bytes: usize,
         sources: usize,
         zone_bytes: usize,
     };
+    pub const TaskImage = struct { cpu_ns: i96, bytes: usize };
 
     /// One measuring thread, with at most one outstanding call. This is a
     /// sampling/setup boundary, never the automatic per-start path.
@@ -21166,14 +21168,16 @@ pub const QuarryWorkloadBenchmark = if (@import("builtin").is_test) struct {
         call.done.waitUncancelable(service.io);
     }
 
-    pub fn quiescent(service: *WorldDataService) bool {
-        return !service.quarryDeadlinesReady() and !service.quarrySchedulingReady();
+    pub fn quiescent(service: *WorldDataService, admitted: world_clock.Time) bool {
+        return world_clock.Time.order(service.worker_state.time, admitted) != .lt and
+            !service.quarryDeadlinesReady() and !service.quarrySchedulingReady();
     }
 
     /// Fixture shortcut: place supported physical pallets without paying for
     /// player setup commands. Recognition and registration below are real.
     pub fn pallet(service: *WorldDataService, cell: [3]u32) !void {
         const state = &service.worker_state;
+        for (cell, service.layout.size_in_blocks) |coordinate, limit| if (coordinate >= limit) return error.InvalidBenchmarkPallet;
         const coords, const local = world_module.splitBlockCoords(cell);
         try state.ensureResident(service.allocator, coords);
         const chunk = state.modified_chunks.getPtr(service.layout.encodeChunkCoords(coords)).?;
@@ -21226,24 +21230,30 @@ pub const QuarryWorkloadBenchmark = if (@import("builtin").is_test) struct {
         return quantity;
     }
 
-    pub fn capture(service: *WorldDataService) !Capture {
-        if (service.job != null or service.source_holds.count() != 0) return error.WorkloadCaptureBusy;
+    pub fn taskImage(service: *WorldDataService) !TaskImage {
         const state = &service.worker_state.warehouses;
         const image_start = Io.Clock.cpu_thread.now(service.io).nanoseconds;
         const image = try warehouse_wire.encodeState(service.allocator, state, service.store.?.limits.warehouses);
+        defer service.allocator.free(image);
         const image_cpu = Io.Clock.cpu_thread.now(service.io).nanoseconds - image_start;
-        const image_bytes = image.len;
-        service.allocator.free(image);
+        return .{ .cpu_ns = image_cpu, .bytes = image.len };
+    }
+
+    pub fn capture(service: *WorldDataService) !Capture {
+        if (service.job != null or service.source_holds.count() != 0 or service.lifecycle.queued != null) return error.WorkloadCaptureBusy;
+        if (service.status.phase == .failed) return error.WorkloadSaveFailed;
         const intent = service.next_intent.fetchAdd(1, .monotonic);
         const cpu_start = Io.Clock.cpu_thread.now(service.io).nanoseconds;
+        const process_cpu_start = Io.Clock.cpu_process.now(service.io).nanoseconds;
         const wall_start = persistence.now(service.io);
         try service.beginCapture(intent, false);
         return .{
             .intent = intent,
+            .started_wall_ns = wall_start,
+            .started_process_cpu_ns = process_cpu_start,
             .wall_ns = persistence.now(service.io) - wall_start,
             .cpu_ns = Io.Clock.cpu_thread.now(service.io).nanoseconds - cpu_start,
-            .task_image_cpu_ns = image_cpu,
-            .task_image_bytes = image_bytes,
+            .warehouse_bytes = if (service.job.?.warehouse_snapshot) |bytes| bytes.len else 0,
             .sources = service.job.?.sources.len,
             .zone_bytes = if (service.job.?.zone_capture) |zone| zone.bytes.len else 0,
         };

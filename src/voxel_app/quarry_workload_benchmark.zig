@@ -7,6 +7,8 @@ const service_module = @import("world_data_service.zig");
 const Service = service_module.WorldDataService;
 const Client = service_module.Client;
 const Bridge = service_module.QuarryWorkloadBenchmark;
+const Time = service_module.world_clock.Time;
+const persistence = service_module.persistence;
 const storage = @import("persistence/storage.zig");
 const format = @import("persistence/format.zig");
 const Budget = @import("persistence/budget.zig").Budget;
@@ -40,7 +42,7 @@ test "quarry simulation workload benchmark" {
     if (@import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
     const config: Config = .{};
     try config.validate();
-    std.debug.print("\nquarry_workload version=1 zig={s} optimize={s} arch={s} os={s} allocator=tracked_smp retained_delivery_limit=4096 warehouse_limit=4096 pending_commands=256 scheduler_examinations=256 scheduler_starts=16 due_events_per_pass=128 autosave_wall_ms=60000\n", .{
+    std.debug.print("\nquarry_workload version=2 zig={s} optimize={s} arch={s} os={s} allocator=tracked_smp retained_delivery_limit=4096 warehouse_limit=4096 pending_commands=256 scheduler_examinations=256 scheduler_starts=16 due_events_per_pass=128 autosave_wall_ms=60000\n", .{
         @import("builtin").zig_version_string, @tagName(@import("builtin").mode), @tagName(@import("builtin").cpu.arch), @tagName(@import("builtin").os.tag),
     });
     if (options.suite) {
@@ -104,6 +106,52 @@ fn onWorker(service: *Service, context: anytype, comptime action: anytype) !void
 }
 
 const Site = struct { bounds: zones.Bounds, warehouse: [3]u32 };
+const world_chunks: [3]u32 = .{ 512, 512, 4 };
+const world_blocks: [3]u32 = .{ 16_384, 16_384, 128 };
+const editor_minimum: [3]u32 = .{ world_blocks[0] - 128, world_blocks[1] - 128, 48 };
+
+/// Pure fixture geometry. Validate every coordinate before a seed can reach a
+/// chunk-ID encoder, including the 64-column grid admitted by the CLI.
+const Grid = struct {
+    count: u32,
+    columns: u32,
+    spacing: u32,
+    origin: u32,
+    pattern: Pattern,
+
+    fn init(config: Config) !Grid {
+        if (config.sites == 0 or config.sites > 4096) return error.InvalidWorkloadOptions;
+        var columns = std.math.sqrt(config.sites);
+        if (columns * columns < config.sites) columns += 1;
+        const spacing: u32 = if (config.pattern == .dense or config.pattern == .pinned) 32 else 256;
+        const span = (columns - 1) * spacing;
+        // Full 5x5 pallet body, its clearance halo and all courier endpoints.
+        const extent: u32 = if (config.pattern == .long) 104 else 28;
+        const available = @min(world_blocks[0], world_blocks[1]);
+        if (span + extent >= available) return error.InvalidWorkloadGeometry;
+        const origin = @min(256, (available - span - extent) / 32 * 32);
+        if (origin < 32) return error.InvalidWorkloadGeometry;
+        return .{ .count = config.sites, .columns = columns, .spacing = spacing, .origin = origin, .pattern = config.pattern };
+    }
+
+    fn site(self: Grid, index: u32) !Site {
+        if (index >= self.count) return error.InvalidWorkloadGeometry;
+        const x = self.origin + (index % self.columns) * self.spacing;
+        const y = self.origin + (index / self.columns) * self.spacing;
+        const result: Site = if (self.pattern == .pinned and index == 0)
+            .{ .bounds = .{ .min = .{ 130, 130, 20 }, .size = .{ 1, 1, 1 } }, .warehouse = .{ 218, 130, 48 } }
+        else
+            .{ .bounds = .{ .min = .{ x + 2, y + 2, 40 }, .size = .{ 16, 16, 4 } }, .warehouse = .{ x + @as(u32, if (self.pattern == .long) 98 else 22), y + 6, 48 } };
+        try result.bounds.validate(world_blocks, .{});
+        // This fixture deliberately uses non-wrapping bodies and single-chunk
+        // quarry layers; the authority's broader wrapped geometry stays intact.
+        if (result.bounds.min[0] + result.bounds.size[0] > world_blocks[0] or
+            result.warehouse[0] + 5 > world_blocks[0] or result.warehouse[1] + 5 > world_blocks[1]) return error.InvalidWorkloadGeometry;
+        const geometry = try @import("warehouse_layout.zig").Geometry.fromMinimum(world_blocks, result.warehouse, .{ 5, 5 });
+        try geometry.validate(world_blocks);
+        return result;
+    }
+};
 
 const Fixture = struct {
     a: std.mem.Allocator,
@@ -117,39 +165,36 @@ const Fixture = struct {
     drained: u64 = 0,
     metrics: Bridge.Metrics = .{},
     monitoring_cpu_ns: i96 = 0,
+    periodic_save: ?u64 = null,
 
     fn init(self: *Fixture, a: std.mem.Allocator, config: Config, path: [:0]const u8) !void {
-        const layout = try engine.WorldLayout.init(.{ .size_in_chunks = .{ 512, 512, 4 } });
-        const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 512, 512, 4 }, .generator_id = format.generator_id, .seed = config.seed, .settings = &format.flat_settings });
+        const layout = try engine.WorldLayout.init(.{ .size_in_chunks = @bitCast(world_chunks) });
+        const grid = try Grid.init(config);
+        const descriptor = try format.encodeDescriptor(a, .{ .dimensions = world_chunks, .generator_id = format.generator_id, .seed = config.seed, .settings = &format.flat_settings });
         defer a.free(descriptor);
         var uuid: [16]u8 = undefined;
         try io.randomSecure(&uuid);
         const global = format.encodeGlobal(.{});
         const sites = try a.alloc(Site, config.sites);
+        var initial_cells: u64 = 0;
+        for (sites, 0..) |*site, index| {
+            site.* = grid.site(@intCast(index)) catch |err| {
+                a.free(sites);
+                return err;
+            };
+            initial_cells += try site.bounds.volume();
+        }
         const store = storage.Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{}) catch |err| {
             a.free(sites);
             return err;
         };
-        self.* = .{ .a = a, .config = config, .layout = layout, .store = store, .sites = sites };
+        self.* = .{ .a = a, .config = config, .layout = layout, .store = store, .sites = sites, .initial_cells = initial_cells };
         errdefer self.deinit();
         self.service = if (config.realtime)
             try Service.createPersistentRealtime(io, a, &self.layout, .{ .flat_seeded = config.seed }, &self.store, .{})
         else
             try Service.createPersistent(io, a, &self.layout, .{ .flat_seeded = config.seed }, &self.store, .{});
         self.service.?.setClockPaused(true);
-        var columns = std.math.sqrt(config.sites);
-        if (columns * columns < config.sites) columns += 1;
-        const spacing: u32 = if (config.pattern == .dense or config.pattern == .pinned) 32 else 256;
-        for (self.sites, 0..) |*site, i| {
-            const index: u32 = @intCast(i);
-            const x = 256 + (index % columns) * spacing;
-            const y = 256 + (index / columns) * spacing;
-            site.* = if (config.pattern == .pinned and i == 0)
-                .{ .bounds = .{ .min = .{ 130, 130, 20 }, .size = .{ 1, 1, 1 } }, .warehouse = .{ 218, 130, 48 } }
-            else
-                .{ .bounds = .{ .min = .{ x + 2, y + 2, 40 }, .size = .{ 16, 16, 4 } }, .warehouse = .{ x + @as(u32, if (config.pattern == .long) 98 else 22), y + 6, 48 } };
-            self.initial_cells += @as(u64, site.bounds.size[0]) * site.bounds.size[1] * site.bounds.size[2];
-        }
         try onWorker(self.service.?, self, seed);
     }
 
@@ -352,6 +397,39 @@ const Observer = struct {
     }
 };
 
+const ObserverCounters = struct {
+    bytes: u64 = 0,
+    rows: u64 = 0,
+    packages: u64 = 0,
+    resyncs: u64 = 0,
+    cpu_ns: i96 = 0,
+    replicas: usize = 0,
+
+    fn read(observers: []const Observer) ObserverCounters {
+        var result: ObserverCounters = .{};
+        for (observers) |observer| {
+            result.bytes += observer.bytes;
+            result.rows += observer.rows;
+            result.packages += observer.packages;
+            result.resyncs += observer.resyncs;
+            result.cpu_ns += observer.cpu_ns;
+            result.replicas += observer.cache.jobs.count();
+        }
+        return result;
+    }
+
+    fn since(self: ObserverCounters, before: ObserverCounters) ObserverCounters {
+        return .{
+            .bytes = self.bytes - before.bytes,
+            .rows = self.rows - before.rows,
+            .packages = self.packages - before.packages,
+            .resyncs = self.resyncs - before.resyncs,
+            .cpu_ns = self.cpu_ns - before.cpu_ns,
+            .replicas = self.replicas,
+        };
+    }
+};
+
 const Editor = struct {
     const Trial = struct { first_ns: i96, id: ?u64 = null, admission_ns: i96 = 0, result_ns: i96 = 0, retries: u32 = 0 };
     client: *Client,
@@ -385,7 +463,7 @@ const Editor = struct {
             const trial = &self.trials.items[index];
             if (trial.first_ns == 0) trial.first_ns = std.Io.Clock.awake.now(io).nanoseconds;
             const pair = index / 2;
-            const block: [3]u32 = .{ 12_000 + @as(u32, @intCast(pair % 64)), 12_000 + @as(u32, @intCast(pair / 64 % 64)), 48 };
+            const block: [3]u32 = .{ editor_minimum[0] + @as(u32, @intCast(pair % 64)), editor_minimum[1] + @as(u32, @intCast(pair / 64 % 64)), editor_minimum[2] };
             trial.id = self.client.trySubmitOperation(.{ .block = block, .action = if (index % 2 == 0) .{ .put = .snow } else .remove }) catch |err| {
                 if (err != error.Busy) return err;
                 trial.retries += 1;
@@ -408,11 +486,15 @@ fn pump(f: *Fixture, observers: []Observer, editor: *Editor, allow_slow: bool) !
 
 fn settle(f: *Fixture, observers: []Observer, editor: *Editor, allow_slow: bool) !void {
     const Quiet = struct {
+        admitted: Time,
         ready: bool = false,
         fn read(service: *Service, self: *@This()) !void {
-            self.ready = Bridge.quiescent(service);
+            self.ready = Bridge.quiescent(service, self.admitted);
         }
     };
+    // The atomic callback can run in a turn that drained clock input before
+    // this admission. Readiness at an older worker time cannot fence this cut.
+    const admitted = f.service.?.worldTime();
     const deadline = std.Io.Clock.awake.now(io).nanoseconds + 30 * std.time.ns_per_s;
     while (true) {
         try pump(f, observers, editor, allow_slow);
@@ -421,7 +503,7 @@ fn settle(f: *Fixture, observers: []Observer, editor: *Editor, allow_slow: bool)
             // An idle scheduler can still have a coalesced clock update or
             // thousands of due obligations. Fence that update on the worker;
             // never advance controlled time from a stale published sample.
-            var quiet: Quiet = .{};
+            var quiet: Quiet = .{ .admitted = admitted };
             try onWorker(f.service.?, &quiet, Quiet.read);
             if (quiet.ready) return;
         }
@@ -430,30 +512,60 @@ fn settle(f: *Fixture, observers: []Observer, editor: *Editor, allow_slow: bool)
     }
 }
 
+fn waitForSave(service: *Service, intent: u64, waiting: ?*std.Io.Event) !persistence.Status {
+    const deadline = std.Io.Clock.awake.now(io).nanoseconds + 30 * std.time.ns_per_s;
+    var notified = false;
+    while (true) {
+        const status = service.persistenceStatus();
+        if (status.phase == .failed) {
+            std.debug.print("quarry_save_failure expected_intent={d} observed_intent={d} error={s}\n", .{ intent, status.intent_id, status.error_name orelse "unknown" });
+            return error.WorkloadSaveFailed;
+        }
+        if (status.intent_id == intent and !status.active and status.phase == .complete) return status;
+        if (!notified) if (waiting) |event| {
+            event.set(io);
+            notified = true;
+        };
+        if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.WorkloadSaveTimeout;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+}
+
 fn save(f: *Fixture, label: []const u8) !void {
+    return saveMeasured(f, label, null);
+}
+
+fn saveMeasured(f: *Fixture, label: []const u8, waiting: ?*std.Io.Event) !void {
     const Context = struct {
+        image: Bridge.TaskImage = undefined,
         result: Bridge.Capture = undefined,
+        fn imageProbe(service: *Service, self: *@This()) !void {
+            self.image = try Bridge.taskImage(service);
+        }
         fn run(service: *Service, self: *@This()) !void {
             self.result = try Bridge.capture(service);
         }
     };
+    const prior_intent = f.periodic_save;
+    const wait_start = std.Io.Clock.awake.now(io).nanoseconds;
+    if (prior_intent) |intent| {
+        _ = try waitForSave(f.service.?, intent, waiting);
+        f.periodic_save = null;
+    }
+    const prior_wait = std.Io.Clock.awake.now(io).nanoseconds - wait_start;
     var context: Context = .{};
-    const start = Stamp.now();
+    // This extra encode/free is a separate codec probe. The durable stopwatch
+    // starts inside Bridge.capture, after this probe and worker dispatch.
+    try onWorker(f.service.?, &context, Context.imageProbe);
     try onWorker(f.service.?, &context, Context.run);
     const capture = context.result;
-    const deadline = start.wall + 30 * std.time.ns_per_s;
-    const status = while (true) {
-        const status = f.service.?.persistenceStatus();
-        if (status.intent_id == capture.intent and !status.active and status.phase == .complete) break status;
-        if (status.phase == .failed) return error.WorkloadSaveFailed;
-        if (std.Io.Clock.awake.now(io).nanoseconds >= deadline) return error.WorkloadSaveTimeout;
-        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
-    };
-    const elapsed = start.elapsed();
+    const status = try waitForSave(f.service.?, capture.intent, null);
+    const process_cpu = std.Io.Clock.cpu_process.now(io).nanoseconds - capture.started_process_cpu_ns;
+    const durable_wall = status.wal_committed_ns - capture.started_wall_ns;
     const snapshot = try f.sample();
-    std.debug.print("quarry_capture pattern={s} sites={d} label={s} live={d} retained={d} completed_retained={d} task_image_bytes={d} task_image_cpu_ms={d:.3} capture_cpu_ms={d:.3} capture_wall_ms={d:.3} durable_wall_ms={d:.3} total_process_cpu_ms={d:.3} terrain_sources={d} zone_bytes={d} source_release_ms={d:.3}\n", .{
-        @tagName(f.config.pattern),                                                                             f.config.sites, label, snapshot.live, snapshot.retained, snapshot.completed_retained, capture.task_image_bytes, ms(capture.task_image_cpu_ns), ms(capture.cpu_ns), ms(capture.wall_ns), ms(elapsed.wall), ms(elapsed.cpu), capture.sources, capture.zone_bytes,
-        ms(if (status.sources_released_ns == 0) 0 else status.sources_released_ns - status.capture_started_ns),
+    std.debug.print("quarry_capture pattern={s} sites={d} label={s} live={d} retained={d} completed_retained={d} task_image_bytes={d} task_image_cpu_ms={d:.3} capture_cpu_ms={d:.3} capture_wall_ms={d:.3} durable_wall_ms={d:.3} capture_process_cpu_ms={d:.3} warehouse_bytes={d} terrain_sources={d} zone_bytes={d} source_release_ms={d:.3} prior_intent={d} prior_save_wait_ms={d:.3} durable_sequence={d}\n", .{
+        @tagName(f.config.pattern),                                                                             f.config.sites,        label,          snapshot.live,           snapshot.retained, snapshot.completed_retained, context.image.bytes, ms(context.image.cpu_ns), ms(capture.cpu_ns), ms(capture.wall_ns), ms(durable_wall), ms(process_cpu), capture.warehouse_bytes, capture.sources, capture.zone_bytes,
+        ms(if (status.sources_released_ns == 0) 0 else status.sources_released_ns - status.capture_started_ns), prior_intent orelse 0, ms(prior_wait), status.durable_sequence,
     });
 }
 
@@ -528,6 +640,7 @@ fn runCase(config: Config) !Outcome {
 
     const before = try f.sample();
     const scheduler_before = f.service.?.quarrySchedulingStats();
+    const observer_before = ObserverCounters.read(observers);
     const start = Stamp.now();
     const monitor_before = f.monitoring_cpu_ns;
     var offered_until: u64 = 0;
@@ -566,7 +679,7 @@ fn runCase(config: Config) !Outcome {
         max_client_backlog = @max(max_client_backlog, editor.trials.items.len - editor.completed);
         const wall = std.Io.Clock.awake.now(io).nanoseconds;
         if (wall >= next_autosave) {
-            _ = f.service.?.requestSave(false);
+            f.periodic_save = f.service.?.requestSave(false);
             autosaves_requested += 1;
             next_autosave = wall + 60 * std.time.ns_per_s;
         }
@@ -596,6 +709,7 @@ fn runCase(config: Config) !Outcome {
     try settle(&f, observers, &editor, false);
     const final = try f.sample();
     const elapsed = start.elapsed();
+    const observer_turnover = ObserverCounters.read(observers).since(observer_before);
     const scheduler_after = f.service.?.quarrySchedulingStats();
     const status = f.service.?.persistenceStatus();
     const memory_stats = memory.stats();
@@ -627,7 +741,11 @@ fn runCase(config: Config) !Outcome {
         try std.Io.sleep(io, .fromMilliseconds(1), .awake);
     }
     for (observers) |*observer| try observer.pump(a);
-    try reportClients(a, config, &editor, observers);
+    const observer_whole = ObserverCounters.read(observers);
+    const through_drain = join_start.elapsed();
+    try reportClients(a, config, &editor, observers.len);
+    reportObservers(config, observers.len, "turnover", elapsed, observer_turnover);
+    reportObservers(config, observers.len, "join_through_drain", through_drain, observer_whole);
     try save(&f, "turnover");
     const saved = try f.sample();
     f.service.?.destroy();
@@ -651,7 +769,7 @@ fn runCase(config: Config) !Outcome {
     return .{ .time_ms = final.time_ms, .starts = final.starts, .handovers = final.handovers, .extracting = final.extracting, .live = final.live, .remaining = final.remaining, .stock = final.stock, .drained = f.drained, .retained = final.retained };
 }
 
-fn reportClients(a: std.mem.Allocator, config: Config, editor: *Editor, observers: []Observer) !void {
+fn reportClients(a: std.mem.Allocator, config: Config, editor: *Editor, observer_count: usize) !void {
     const admissions = try a.alloc(i96, editor.trials.items.len);
     defer a.free(admissions);
     const responses = try a.alloc(i96, editor.trials.items.len);
@@ -662,24 +780,15 @@ fn reportClients(a: std.mem.Allocator, config: Config, editor: *Editor, observer
     }
     std.mem.sort(i96, admissions, {}, std.sort.asc(i96));
     std.mem.sort(i96, responses, {}, std.sort.asc(i96));
-    var bytes: u64 = 0;
-    var rows: u64 = 0;
-    var packages: u64 = 0;
-    var resyncs: u64 = 0;
-    var observer_cpu: i96 = 0;
-    var replicas: usize = 0;
-    for (observers) |observer| {
-        bytes += observer.bytes;
-        rows += observer.rows;
-        packages += observer.packages;
-        resyncs += observer.resyncs;
-        observer_cpu += observer.cpu_ns;
-        replicas += observer.cache.jobs.count();
-    }
-    std.debug.print("quarry_clients pattern={s} sites={d} observers={s} clients={d} edit_period_sim_ms={d} initial_burst={d} completed={d} busy_retries={d} admission_p50_ms={d:.3} admission_p95_ms={d:.3} admission_p99_ms={d:.3} response_p50_ms={d:.3} response_p95_ms={d:.3} response_p99_ms={d:.3} task_owned_bytes={d} task_rows={d} packages={d} resyncs={d} replica_jobs={d} client_pump_cpu_ms={d:.3}\n", .{
-        @tagName(config.pattern),       config.sites,                   @tagName(config.observers),     observers.len,                 config.client_period_ms,       config.client_burst,           editor.completed, editor.busy,
-        ms(percentile(admissions, 50)), ms(percentile(admissions, 95)), ms(percentile(admissions, 99)), ms(percentile(responses, 50)), ms(percentile(responses, 95)), ms(percentile(responses, 99)), bytes,            rows,
-        packages,                       resyncs,                        replicas,                       ms(observer_cpu),
+    std.debug.print("quarry_clients pattern={s} sites={d} observers={s} clients={d} edit_period_sim_ms={d} initial_burst={d} completed={d} busy_retries={d} admission_p50_ms={d:.3} admission_p95_ms={d:.3} admission_p99_ms={d:.3} response_p50_ms={d:.3} response_p95_ms={d:.3} response_p99_ms={d:.3}\n", .{
+        @tagName(config.pattern),       config.sites,                   @tagName(config.observers),     observer_count,                config.client_period_ms,       config.client_burst,           editor.completed, editor.busy,
+        ms(percentile(admissions, 50)), ms(percentile(admissions, 95)), ms(percentile(admissions, 99)), ms(percentile(responses, 50)), ms(percentile(responses, 95)), ms(percentile(responses, 99)),
+    });
+}
+
+fn reportObservers(config: Config, count: usize, window: []const u8, elapsed: Stamp, value: ObserverCounters) void {
+    std.debug.print("quarry_observers pattern={s} sites={d} observers={s} clients={d} window={s} wall_s={d:.3} process_cpu_s={d:.6} task_owned_bytes={d} task_rows={d} packages={d} resyncs={d} replica_jobs={d} client_pump_cpu_ms={d:.3}\n", .{
+        @tagName(config.pattern), config.sites, @tagName(config.observers), count, window, seconds(elapsed.wall), seconds(elapsed.cpu), value.bytes, value.rows, value.packages, value.resyncs, value.replicas, ms(value.cpu_ns),
     });
 }
 
@@ -692,4 +801,137 @@ fn ms(ns: i96) f64 {
 }
 fn seconds(ns: i96) f64 {
     return @as(f64, @floatFromInt(ns)) / std.time.ns_per_s;
+}
+
+test "quarry workload regression fences the admitted time before declaring a quiet worker" {
+    const layout = try engine.WorldLayout.init(.{ .size_in_chunks = @bitCast(world_chunks) });
+    // No executor or terrain is needed to exercise the stale-turn predicate.
+    var service: Service = .{ .layout = &layout, .io = io, .allocator = std.testing.allocator, .worker = undefined, .worker_state = .{ .layout = &layout, .generator = undefined } };
+    const admitted: Time = .{ .milliseconds = 1000, .sub_ms_ns = 1 };
+    try std.testing.expect(!Bridge.quiescent(&service, admitted));
+    service.worker_state.time = .{ .milliseconds = 1000 };
+    try std.testing.expect(!Bridge.quiescent(&service, admitted));
+    service.worker_state.time = admitted;
+    try std.testing.expect(Bridge.quiescent(&service, admitted));
+    var deadlines = [_]@import("quarry_jobs.zig").Event{.{ .id = 1, .at = 1000, .kind = .extraction }};
+    service.worker_state.warehouses.quarry_work.deadlines = .{ .items = &deadlines, .capacity = deadlines.len };
+    try std.testing.expect(!Bridge.quiescent(&service, admitted));
+    deadlines[0].at = 1001;
+    try std.testing.expect(Bridge.quiescent(&service, admitted));
+}
+
+test "quarry workload regression largest grids keep sources pallets halos and edit probes in bounds" {
+    for ([_]u32{ 3969, 3970, 4096 }) |count| for (std.enums.values(Pattern)) |pattern| {
+        const grid = try Grid.init(.{ .sites = count, .pattern = pattern });
+        try std.testing.expectEqual(if (count == 3969) @as(u32, 63) else @as(u32, 64), grid.columns);
+        for (0..count) |index| {
+            const site = try grid.site(@intCast(index));
+            for (site.bounds.min, site.bounds.size, world_blocks) |minimum, size, limit| {
+                try std.testing.expect(minimum + size <= limit);
+                try std.testing.expectEqual(minimum / 32, (minimum + size - 1) / 32);
+            }
+            const geometry = try @import("warehouse_layout.zig").Geometry.fromMinimum(world_blocks, site.warehouse, .{ 5, 5 });
+            try geometry.validate(world_blocks);
+            for (0..5) |y| for (0..5) |x| {
+                try std.testing.expect(site.warehouse[0] + x < world_blocks[0]);
+                try std.testing.expect(site.warehouse[1] + y < world_blocks[1]);
+            };
+            const overlaps_edits = site.warehouse[0] - 1 < editor_minimum[0] + 64 and site.warehouse[0] + 6 > editor_minimum[0] and
+                site.warehouse[1] - 1 < editor_minimum[1] + 64 and site.warehouse[1] + 6 > editor_minimum[1];
+            try std.testing.expect(!overlaps_edits);
+        }
+        try std.testing.expectError(error.InvalidWorkloadGeometry, grid.site(count));
+        if (count == 4096 and pattern == .dispersed) try std.testing.expectEqual(@as(u32, 224), grid.origin);
+        if (count == 4096 and pattern == .long) try std.testing.expectEqual(@as(u32, 128), grid.origin);
+    };
+}
+
+const RegressionFixture = struct {
+    temporary: std.testing.TmpDir,
+    path: [:0]u8,
+    world: Fixture,
+
+    fn init(self: *RegressionFixture) !void {
+        self.temporary = std.testing.tmpDir(.{});
+        errdefer self.temporary.cleanup();
+        self.path = try self.temporary.parent_dir.realPathFileAlloc(io, &self.temporary.sub_path, std.testing.allocator);
+        errdefer std.testing.allocator.free(self.path);
+        try self.world.init(std.testing.allocator, .{ .sites = 1, .pattern = .dense, .observers = .none, .realtime = false }, self.path);
+    }
+    fn deinit(self: *RegressionFixture) void {
+        self.world.deinit();
+        std.testing.allocator.free(self.path);
+        self.temporary.cleanup();
+    }
+};
+
+test "quarry workload regression final capture waits for an in flight periodic save" {
+    const Gate = struct {
+        entered: std.Io.Event = .unset,
+        released: std.Io.Event = .unset,
+        armed: std.atomic.Value(bool) = .init(true),
+        fn hook(raw: ?*anyopaque, operation: @import("persistence/io.zig").Operation) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (operation == .write and self.armed.swap(false, .acq_rel)) {
+                self.entered.set(io);
+                self.released.waitUncancelable(io);
+            }
+        }
+    };
+    const Attempt = struct {
+        world: *Fixture,
+        waiting: std.Io.Event = .unset,
+        finished: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+        fn run(self: *@This()) void {
+            saveMeasured(self.world, "after_periodic", &self.waiting) catch |err| {
+                self.failure = err;
+            };
+            self.finished.store(true, .release);
+        }
+    };
+    var fixture: RegressionFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const world = &fixture.world;
+    var gate: Gate = .{};
+    var faults: @import("persistence/io.zig").Faults = .{ .enabled = false, .hook = Gate.hook, .context = &gate };
+    world.store.setFaults(&faults);
+    defer world.store.setFaults(null);
+    defer gate.released.set(io);
+    world.periodic_save = world.service.?.requestSave(false);
+    gate.entered.waitUncancelable(io);
+    var attempt: Attempt = .{ .world = world };
+    var future = try io.concurrent(Attempt.run, .{&attempt});
+    var joined = false;
+    defer {
+        gate.released.set(io);
+        if (!joined) future.await(io);
+    }
+    attempt.waiting.waitUncancelable(io);
+    try std.testing.expect(!attempt.finished.load(.acquire));
+    gate.released.set(io);
+    future.await(io);
+    joined = true;
+    if (attempt.failure) |err| return err;
+    try std.testing.expectEqual(@as(?u64, null), world.periodic_save);
+    try std.testing.expectEqual(@as(u64, 2), world.service.?.persistenceStatus().durable_sequence);
+}
+
+test "quarry workload regression periodic save failure is surfaced before a new capture" {
+    var fixture: RegressionFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const world = &fixture.world;
+    var faults: @import("persistence/io.zig").Faults = .{ .operation = .full_sync };
+    world.store.setFaults(&faults);
+    defer world.store.setFaults(null);
+    world.periodic_save = world.service.?.requestSave(false);
+    const next_intent = world.service.?.next_intent.load(.acquire);
+    try std.testing.expectError(error.WorkloadSaveFailed, save(world, "must_not_start"));
+    try std.testing.expectEqual(next_intent, world.service.?.next_intent.load(.acquire));
+    const status = world.service.?.persistenceStatus();
+    try std.testing.expectEqual(persistence.Phase.failed, status.phase);
+    try std.testing.expectEqualStrings("Io", status.error_name.?);
+    try std.testing.expectEqual(@as(u64, 0), status.durable_sequence);
 }

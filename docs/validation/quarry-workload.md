@@ -18,6 +18,9 @@ Use Zig 0.16.0 and an otherwise idle machine. The benchmark is opt-in and requir
 a disposable current-format world. It needs no window, GPU, assets or existing save.
 
 ```sh
+# Fast harness regressions; no large world or performance run.
+zig build test-quarry-workload -Doptimize=ReleaseSafe -j3 --summary all
+
 # One modest case, or the complete controlled-time matrix.
 zig build bench-quarry-workload -Doptimize=ReleaseFast
 zig build bench-quarry-workload -Doptimize=ReleaseFast -Dquarry-suite=true -Dquarry-clients=4 -j3 --summary all
@@ -35,6 +38,10 @@ zig build bench-quarry-workload -Doptimize=ReleaseFast \
   -Dquarry-duration-ms=65000 -Dquarry-step-ms=250 \
   -Dquarry-client-period-ms=100 -Dquarry-client-burst=512 -j3 --summary all
 ```
+
+For the autosave-boundary run, repeat the live command with
+`-Dquarry-duration-ms=60000`. Its final measured capture must wait for the just
+requested periodic intent, then create and verify a new durable cut.
 
 `-Dquarry-pattern` accepts `dense`, `dispersed`, `long`, or `pinned`.
 `-Dquarry-observers` accepts `none`, `active`, or `slow`; `-Dquarry-clients`
@@ -65,6 +72,10 @@ per accepted start. `long` uses dispersed sites with warehouses 98 cells from th
 origin. `pinned` first enables a legitimate 1×1×1 quarry and its distant warehouse,
 waits for **automatic** admission of ID 1, then enables the remaining dense sites.
 It injects no accepted task, reservation, phase or completion.
+The 64-column maximum grid uses a smaller, chunk-aligned origin so its quarry
+boxes, pallets, clearance halos and endpoints remain canonical. Pure geometry
+regressions cover 3,969, 3,970 and 4,096 sites without allocating their terrain.
+The client edit patch occupies a separate validated corner of the world.
 
 The only terrain setup shortcut places constructed pallets directly in generated
 air, supported by the generated stone floor. Real warehouse recognition, clearance
@@ -91,13 +102,24 @@ The output separates these phases:
   service capture at the seed, filled and final cuts. Task-image bytes include
   warehouses and retained completed IDs. Synchronous capture CPU/wall time,
   terrain/zone payloads and time through durable acknowledgement are distinct.
+  The extra codec probe and its buffer free finish before the real capture's
+  durable stopwatch begins. `durable_wall_ms` runs from immediately before
+  `beginCapture` to its authoritative WAL acknowledgement; it excludes dispatch,
+  the extra codec probe, and waiting for an earlier periodic save. Actual captured
+  `warehouse_bytes` is separate from the full codec probe's `task_image_bytes`.
+  `capture_process_cpu_ms` covers the capture through observed job completion.
+  The final capture first waits for the tracked periodic intent to complete and
+  surfaces its failure; `prior_intent` and `prior_save_wait_ms` record that wait.
 - `quarry_restore`: store open and complete service construction are timed
   separately. The ordinary game constructor restores paused. The durable time,
   source count, job phases, retained records, cargo/promises, slots, obligations
   and stock are checked against the saved cut, without offline progress.
 
-Controlled time runs as fast as completed work permits and waits for both
-scheduler quiescence and due obligations before advancing again. A 1,000 ms step
+Controlled time runs as fast as completed work permits. Each quiescence probe
+carries the admitted common-time target, including its fractional remainder, and
+requires the worker to reach it and finish due obligations and ready admissions
+before the next advance. Readiness at an older worker time is insufficient.
+A 1,000 ms step
 quantizes half-second haul deadlines by up to 500 ms. Those event ages are
 **virtual-time discretization**, not measured real-time overload. The independent
 live driver receives no such quiescence pacing; its `sim_per_wall` is the actual
@@ -111,6 +133,12 @@ ordinary bounded gate occupied and consume only every ten simulation seconds.
 Both apply the real regional protocol and request normal cache resyncs. The final
 reported replica count is a sampled presentation view and may still be converging;
 it is not used to authorize or validate resource handovers.
+`quarry_observers window=turnover` subtracts counters at the same boundaries as
+the turnover process CPU/wall timer. `window=join_through_drain` separately includes
+subscription/join and final response draining, with its own process CPU/wall
+denominator. Task bytes/rows, packages, resyncs and pump CPU use those respective
+windows; replica count is sampled at each window's end. Join-through-drain CPU is
+never attributed as a component of turnover CPU.
 
 Client edit probes use a separate ordinary endpoint and physically put/remove snow
 on an unrelated supported floor. They retain each operation's first actual attempt,
@@ -151,10 +179,11 @@ establish a target-PC budget, a mixed-economy result or 100,000 simultaneously
 active tasks at 1x. Its high controlled-time `sim_per_wall` values cannot establish
 that claim either.
 
-The recorded runs were made on 2026-12-02 in a worktree based on `1ee816f` (#94).
-Raw output: [controlled matrix](quarry-workload-release-fast.txt) and
-[live driver](quarry-workload-realtime.txt). Build compilation and its separate
-compiler RSS are outside all reported benchmark intervals.
+The version 2 recorded runs were made on 2026-12-02 in a worktree based on
+`1ee816f` (#94). Raw output: [controlled matrix](quarry-workload-release-fast.txt),
+[live driver](quarry-workload-realtime.txt) and
+[60-second autosave boundary](quarry-workload-autosave-edge.txt). Build compilation
+and its separate compiler RSS are outside all reported benchmark intervals.
 
 Each controlled row covers 120 simulation seconds after the separate fill. CPU is
 aggregate process time, not elapsed wall time. The allocation peak is the case's
@@ -163,24 +192,31 @@ and restore can increase it further. These runs never approach CPU saturation.
 
 | Sites | Geometry | Regional clients | Fill live | Peak live | New starts / sim s | Handovers / sim s | CPU ms | Tracked peak MiB |
 | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | dense | 0 | 51 | 100 | 2.55 | 2.28 | 18 | 2.51 |
-| 1 | dispersed | 0 | 51 | 100 | 2.55 | 2.28 | 8 | 2.51 |
-| 16 | dense | 0 | 816 | 1,600 | 40.23 | 33.69 | 52 | 8.26 |
-| 16 | dispersed | 0 | 816 | 1,600 | 40.80 | 36.40 | 33 | 6.18 |
-| 64 | dense | 0 | 3,264 | 4,096 | 103.07 | 102.34 | 97 | 18.28 |
-| 64 | dispersed | 0 | 3,264 | 4,096 | 109.33 | 102.40 | 77 | 18.12 |
-| 128 | dense | 0 | 4,096 | 4,096 | 102.43 | 102.50 | 113 | 30.01 |
-| 128 | dispersed | 0 | 4,096 | 4,096 | 102.40 | 102.40 | 72 | 29.73 |
-| 128 | long | 0 | 4,096 | 4,096 | 34.13 | 34.13 | 37 | 35.51 |
-| 128 | pinned | 0 | 4,096 | 4,096 | 34.39 | 66.11 | 66 | 29.88 |
-| 128 | dense | 4 active | 4,096 | 4,096 | 102.43 | 102.50 | 249 | 52.16 |
-| 128 | dense | 4 slow | 4,096 | 4,096 | 102.43 | 102.50 | 190 | 103.73 |
+| 1 | dense | 0 | 51 | 100 | 2.55 | 2.28 | 14 | 2.51 |
+| 1 | dispersed | 0 | 51 | 100 | 2.55 | 2.28 | 14 | 2.51 |
+| 16 | dense | 0 | 816 | 1,600 | 40.23 | 33.69 | 60 | 8.26 |
+| 16 | dispersed | 0 | 816 | 1,600 | 40.80 | 36.40 | 42 | 6.18 |
+| 64 | dense | 0 | 3,264 | 4,096 | 103.07 | 102.34 | 101 | 18.28 |
+| 64 | dispersed | 0 | 3,264 | 4,096 | 109.33 | 102.40 | 73 | 18.12 |
+| 128 | dense | 0 | 4,096 | 4,096 | 102.43 | 102.50 | 107 | 30.01 |
+| 128 | dispersed | 0 | 4,096 | 4,096 | 102.40 | 102.40 | 69 | 29.73 |
+| 128 | long | 0 | 4,096 | 4,096 | 34.13 | 34.13 | 39 | 35.51 |
+| 128 | pinned | 0 | 4,096 | 4,096 | 34.39 | 66.11 | 61 | 29.88 |
+| 128 | dense | 4 active | 4,096 | 4,096 | 102.43 | 102.50 | 253 | 56.08 |
+| 128 | dense | 4 slow | 4,096 | 4,096 | 102.43 | 102.50 | 181 | 103.72 |
 
 Zero/four-active/four-slow dense cases finish with the same 16,387 distinct cargo
 units, 12,300 handovers, 4,087 live jobs and 114,685 remaining source blocks. This
 equality is checked by the suite, independently of the observer cache's freshness.
-The four active clients generated 5,163 resyncs and 47,628,536 task-owned bytes;
-the four slow clients generated zero resync requests and 11,859,232 such bytes.
+Observer consumption is measured in both matching windows:
+
+| Clients | Window | Process CPU ms | Pump CPU ms | Task rows | Task-owned bytes | Resyncs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 4 active | turnover | 252.789 | 61.683 | 221,249 | 42,728,864 | 5,009 |
+| 4 active | join through drain | 297.219 | 65.811 | 247,100 | 47,528,848 | 5,009 |
+| 4 slow | turnover | 181.452 | 21.093 | 37,824 | 7,040,752 | 0 |
+| 4 slow | join through drain | 225.328 | 25.514 | 63,789 | 11,859,784 | 0 |
+
 Coalescing and fewer consumed intermediate changes can make a slow client cheaper
 in CPU while retaining more memory. These counts are observations of this matrix,
 not an attribution of which transport mechanism caused each difference.
@@ -189,40 +225,61 @@ Representative final-cut capture/restore samples, with no regional clients:
 
 | Case | Live / retained jobs | Task image bytes | Task codec CPU ms | Capture CPU ms | Durable wall ms | Store open wall ms | Service restore wall ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 dense site | 84 / 101 | 12,522 | 0.034 | 0.110 | 6.067 | 27.030 | 0.387 |
-| 128 dense sites | 4,087 / 4,096 | 510,384 | 0.447 | 3.764 | 13.052 | 170.701 | 35.887 |
-| 128 pinned sites | 290 / 4,096 | 510,384 | 0.377 | 3.875 | 13.067 | 152.709 | 23.125 |
+| 1 dense site | 84 / 101 | 12,522 | 0.022 | 0.121 | 4.658 | 25.276 | 0.790 |
+| 128 dense sites | 4,087 / 4,096 | 510,384 | 0.365 | 3.838 | 12.422 | 135.423 | 24.272 |
+| 128 pinned sites | 290 / 4,096 | 510,384 | 0.351 | 4.238 | 14.611 | 138.231 | 24.444 |
 
 The pinned case's small live count does not shrink its retained task image. The
-matrix runner reported `MaxRSS:195M` for its whole process; its separate compiler
+matrix runner reported `MaxRSS:187M` for its whole process; its separate compiler
 reported `MaxRSS:1G`. Neither is a simulation-only allocation measurement.
 
-The live sample advanced **65.019 simulation seconds in 65.020 wall seconds**,
-using **1.163 process CPU seconds**, including 0.298 seconds in sampling and 0.106
-seconds in client task-package pumping. Its measured clock ratio was 1.000x.
-After a separate 4,096-job fill, that window accepted **4,200 new jobs**, finished
+The live sample advanced **65.040 simulation seconds in 65.043 wall seconds**,
+using **1.045 process CPU seconds**, including 0.255 seconds in sampling and 0.100
+seconds in client task-package pumping during that same turnover window. Its
+measured clock ratio was 1.000x.
+After a separate 4,096-job fill, that window accepted **4,192 new jobs**, finished
 **8,192 extractions**, and performed **8,073 stock handovers**. Its window averages
-were 64.60 starts and 124.16 handovers per simulation second; handovers include
-the initially accepted cohort. There were 8,296 distinct accepted cargo units in
-total, 223 still live, 122,776 unmined blocks, and no undelivered cargo credited as
+were 64.45 starts and 124.12 handovers per simulation second; handovers include
+the initially accepted cohort. There were 8,288 distinct accepted cargo units in
+total, 215 still live, 122,784 unmined blocks, and no undelivered cargo credited as
 stock. The normal 60-second autosave completed: one request and durable sequence 3
-after the two setup/fill captures. Maximum processed-event age was 54 ms, and the
-sampled due-event backlog reached 256.
+after the two setup/fill captures. Maximum processed-event age was 55 ms; the
+sampled due-event backlog reached 118, with 21 ms as the oldest sampled age.
 
 All **1,162 client edits** completed. The 512-edit initial burst generated 256
-`Busy` retries. First-attempt-to-enqueue p95/p99 was **7.428/7.554 ms**; response
-p95/p99 was **14.626/14.627 ms**. These are this offer pattern's samples, including
+`Busy` retries. First-attempt-to-enqueue p95/p99 was **7.338/7.457 ms**; response
+p95/p99 was **13.779/13.780 ms**. These are this offer pattern's samples, including
 retry delay; they do not establish latency under a CPU-saturated economy.
 
-The normally pumped regional client requested **2,033 resyncs**, received 75,637
-task rows and 14,549,704 task-owned bytes, and still had a sampled 275 replicas
-against 223 authoritative live jobs at the final cut. Further convergence was not
-timed. This is a material scaling cost despite low CPU and correct resource
-outcomes. The small terminal cache advancing the global cut across many regions
+The normally pumped regional client requested **2,035 resyncs** during turnover.
+Both observer windows are reported without mixing their CPU or traffic counters:
+
+| Window | Wall s | Process CPU s | Pump CPU ms | Task rows | Task-owned bytes | Replica jobs at end |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| turnover | 65.043 | 1.045122 | 100.253 | 70,391 | 13,569,496 | 270 |
+| join through drain | 65.082 | 1.074631 | 101.681 | 76,195 | 14,648,160 | 266 |
+
+Both sampled replica counts still exceed the 215 authoritative live jobs. Further
+convergence was not timed. Resync is a material scaling cost despite low CPU and
+correct resource outcomes. The small terminal cache advancing the global cut across many regions
 is a possible cause; that attribution is a hypothesis, not an isolated measurement.
 Publication construction, cache application, baseline replacement and resync traffic
 are included in process CPU, but there is no publication-only CPU attribution.
 Fixes to the observation transport belong in a separate PR with this workload.
+
+The separate 60-second autosave-boundary run advanced 60.059 simulation seconds
+in 60.060 wall seconds and made one periodic request. The final measured capture
+accounted for prior intent 3, reached durable sequence 4, and restored the same
+4,007 live jobs, 4,096 retained records and 122,880 remaining blocks. That periodic
+acknowledgement had already arrived by the final wait (0.001 ms). The deterministic
+writer-gate regression separately keeps the prior save in flight, proves the final
+capture waits for it, then verifies both durable sequences. An injected full-sync
+failure proves the earlier save error is surfaced before any new capture intent.
+
+The four fast harness regressions passed with `ReleaseSafe` (12/12 tests including
+imported unnamed checks). They cover the admitted-time/fractional fence, held writer,
+failed periodic save and pure maximum-grid geometry. They run through
+`test-quarry-workload` and do not instantiate a 4,096-site world.
 
 At 64 sites the normal ledger already reaches 4,096 retained records. At 128 sites,
 4,096 initial live jobs are admitted despite 131,072 available physical source

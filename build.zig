@@ -458,6 +458,21 @@ pub fn build(b: *std.Build) void {
     quarry_workload_benchmark.root_module.addImport("zmath", zmath.module("root"));
     b.step("bench-quarry-workload", "Measure actual automatic quarry-to-stock work at shipping limits (ReleaseFast; see docs/validation/quarry-workload.md)").dependOn(&b.addRunArtifact(quarry_workload_benchmark).step);
 
+    const quarry_workload_tests = b.addTest(.{
+        .filters = &.{"quarry workload regression"},
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/voxel_app/quarry_workload_benchmark.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    quarry_workload_tests.root_module.addOptions("quarry_workload_options", quarry_workload_options);
+    quarry_workload_tests.root_module.linkLibrary(voxel_engine_lib);
+    quarry_workload_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    quarry_workload_tests.root_module.addImport("zmath", zmath.module("root"));
+    b.step("test-quarry-workload", "Run fast clock/capture/geometry regressions for the opt-in workload harness").dependOn(&b.addRunArtifact(quarry_workload_tests).step);
+
     const generated_support_benchmark = b.addTest(.{
         .name = "generated-support-benchmark",
         .root_module = b.createModule(.{
