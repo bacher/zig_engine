@@ -7,8 +7,10 @@ envelopes, so the native maximum task package is **190,912 bytes**, independentl
 of the global active-job limit and job-ID distribution. Small client deltas clone
 one page instead of the entire regional map.
 
-The production limit stays **4,096 active deliveries** and the save format stays
-**15**. Authority, cargo, admission, accepted schedules, endpoint mapping, clock
+This report records #98. Its production limit stayed **4,096 active deliveries**
+and its save format stayed **15**. The subsequent
+[production capacity report](worldwide-active-capacity.md) records the larger
+shipping defaults and local live workload. Authority, cargo, admission, accepted schedules, endpoint mapping, clock
 and overload behavior do not change. The design target is 100,000 simultaneous
 operations collectively across the whole economy and world. This quarry workload
 is today's proxy; there is no per-client receive/render minimum. The 100,000-job

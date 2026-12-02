@@ -5,7 +5,13 @@ const format = @import("format.zig");
 const model = @import("../warehouse_state.zig");
 const deliveries = @import("../warehouse_deliveries.zig");
 const quarry_jobs = @import("../quarry_jobs.zig");
-pub const Limits = struct { max_warehouses: usize = 4096, max_deliveries: usize = 4096, max_bytes: usize = 2 * 1024 * 1024 };
+pub const Limits = struct {
+    max_warehouses: usize = 4096,
+    max_deliveries: usize = deliveries.default_active_limit,
+    // Format 15 needs 16,199,728 bytes at both full count limits. This leaves
+    // 577,488 bytes of wire headroom without changing the 64 MiB save budget.
+    max_bytes: usize = 16 * 1024 * 1024,
+};
 const header_size = 48;
 const record_size = 51;
 const quarry_size = 74;
@@ -703,8 +709,10 @@ test "warehouse streamed validation releases both arrays on allocation failure a
     defer empty.deinit(a);
     const empty_bytes = try encodeState(a, &empty, .{});
     defer a.free(empty_bytes);
-    // A high configured cap does not allocate room for nonexistent tasks.
-    try validate(failing.allocator(), empty_bytes, validation_world_size, .{ .max_deliveries = 100_000, .max_bytes = 16 * 1024 * 1024 });
+    // The production cap does not allocate room for nonexistent tasks.
+    try validate(failing.allocator(), empty_bytes, validation_world_size, .{});
+    var decoded_empty = try decodeState(failing.allocator(), empty_bytes, validation_world_size, 8, .{});
+    defer decoded_empty.deinit(failing.allocator());
     try std.testing.expectEqual(@as(usize, 0), failing.allocations);
 }
 
@@ -730,12 +738,14 @@ pub fn preparationMemoryBoundCounts(warehouses: usize, tasks: usize, limits: Lim
     return @max(aggregate, sorted_ids, image_validation);
 }
 
-test "warehouse compact capture and validation stay within the full capacity transient bound" {
+test "warehouse historical 4096 capture and validation stay within their transient bound" {
     const Budget = @import("budget.zig").Budget;
     var meter = Budget.init(std.testing.allocator, 128 * 1024 * 1024);
     const a = meter.allocator();
     {
         var state = model.State.init(11, .{ 2048, 2048, 2048 });
+        const limits: Limits = .{ .max_deliveries = 4096, .max_bytes = 2 * 1024 * 1024 };
+        state.delivery_state.record_limit = limits.max_deliveries;
         defer state.deinit(a);
         var identities: [4096]model.Identity = undefined;
         for (&identities, 0..) |*identity, index| {
@@ -749,20 +759,102 @@ test "warehouse compact capture and validation stay within the full capacity tra
         }
         const retained = meter.stats().used;
         meter.peak.store(retained, .release);
-        const encoded = try encodeState(a, &state, .{});
+        const encoded = try encodeState(a, &state, limits);
         defer a.free(encoded);
         const encoding_peak = meter.stats().peak - retained;
         // Capture owns one frozen byte image while Store prepares its immutable
         // replacement and validates the image without rebuilding live jobs.
         const replacement = try a.dupe(u8, encoded);
         defer a.free(replacement);
-        try validate(a, encoded, state.world_size, .{});
+        try validate(a, encoded, state.world_size, limits);
         const transient = meter.stats().peak - retained;
-        const admitted = 2 * encoded.len + try preparationMemoryBound(encoded, .{});
+        const admitted = 2 * encoded.len + try preparationMemoryBound(encoded, limits);
         try std.testing.expect(transient <= admitted);
         try std.testing.expectEqual(@as(usize, 708656), encoded.len);
         std.debug.print("\nwarehouse capture capacity retained_bytes={d} encoded_bytes={d} encoding_peak_extra_bytes={d} validation_peak_extra_bytes={d} admitted_extra_bytes={d}\n", .{ retained, encoded.len, encoding_peak, transient, admitted });
     }
     try std.testing.expectEqual(@as(usize, 0), meter.stats().used);
+    try std.testing.expectEqual(@as(u64, 0), meter.stats().rejections);
+}
+
+test "warehouse production worldwide capacity admits exactly and restores within unchanged save bounds" {
+    const Budget = @import("budget.zig").Budget;
+    const limits: Limits = .{};
+    const world_size: [3]u32 = .{ 2048, 2048, 2048 };
+    try std.testing.expectEqual(@as(usize, 4096), limits.max_warehouses);
+    try std.testing.expectEqual(@as(usize, 131_072), limits.max_deliveries);
+    try std.testing.expectEqual(@as(usize, 16_199_728), try encodedSize(limits.max_warehouses, limits.max_deliveries));
+    try std.testing.expectEqual(@as(usize, 577_488), limits.max_bytes - try encodedSize(limits.max_warehouses, limits.max_deliveries));
+    // This is an allocation meter for the test, not a production budget change.
+    var meter = Budget.init(std.testing.allocator, 128 * 1024 * 1024);
+    const a = meter.allocator();
+    const encoded = block: {
+        var state = model.State.init(11, world_size);
+        defer state.deinit(a);
+        try std.testing.expectEqual(limits.max_deliveries, state.delivery_state.record_limit);
+        try std.testing.expectEqual(@as(usize, 0), state.estimatedOwnedBytes());
+        var identities: [4096]model.Identity = undefined;
+        for (&identities, 0..) |*identity, index| {
+            const minimum: model.Cell = .{ @intCast(31 + index % 16 * 64), @intCast(31 + index / 16 % 16 * 64), @intCast(31 + index / 256 * 64) };
+            const record = try state.register(a, try model.Geometry.fromMinimum(world_size, minimum, .{ 5, 5 }), .dirt);
+            identity.* = record.identity;
+            try state.getPtr(record.identity).?.put(.dirt, 33);
+        }
+        for (0..limits.max_deliveries) |index| {
+            const source = index % identities.len;
+            _ = try state.startDelivery(a, index + 1, identities[source], identities[(source + 1) % identities.len], .dirt, 1);
+        }
+        const source_before = state.get(identities[0]).?;
+        const destination_before = state.get(identities[1]).?;
+        const revision_before = state.revision;
+        const next_id = state.delivery_state.next_id;
+        try std.testing.expectError(error.Busy, state.startDelivery(a, next_id, identities[0], identities[1], .dirt, 1));
+        try std.testing.expectEqual(next_id, state.delivery_state.next_id);
+        try std.testing.expectEqual(revision_before, state.revision);
+        try std.testing.expectEqualDeep(source_before, state.get(identities[0]).?);
+        try std.testing.expectEqualDeep(destination_before, state.get(identities[1]).?);
+        // A completed younger ID releases one slot immediately at the ceiling.
+        _ = try state.handover(limits.max_deliveries);
+        _ = try state.startDelivery(a, next_id, identities[0], identities[1], .dirt, 1);
+        try std.testing.expectEqual(@as(u64, 1), state.delivery_state.retired_count);
+        try state.validate(a);
+
+        const retained = meter.stats().used;
+        meter.peak.store(retained, .release);
+        const bytes = try encodeState(a, &state, limits);
+        errdefer a.free(bytes);
+        const replacement = try a.dupe(u8, bytes);
+        defer a.free(replacement);
+        try validate(a, bytes, world_size, limits);
+        const transient = meter.stats().peak - retained;
+        const admitted = 2 * bytes.len + try preparationMemoryBound(bytes, limits);
+        try std.testing.expect(transient <= admitted);
+        try std.testing.expect(admitted < (@import("coordinator.zig").Limits{}).working_bytes);
+        try std.testing.expectError(error.Capacity, preparationMemoryBoundCounts(limits.max_warehouses, limits.max_deliveries + 1, limits));
+        try std.testing.expectError(error.Capacity, encodeState(a, &state, .{ .max_bytes = bytes.len - 1 }));
+        std.debug.print("\nwarehouse production capacity live={d} warehouses={d} native_retained_bytes={d} native_estimate_bytes={d} encoded_bytes={d} transient_peak_bytes={d} admitted_transient_bytes={d} save_working_limit_bytes={d}\n", .{
+            state.delivery_state.records.count(), state.records.count(), retained, state.estimatedOwnedBytes(), bytes.len, transient, admitted, (@import("coordinator.zig").Limits{}).working_bytes,
+        });
+        break :block bytes;
+    };
+    defer a.free(encoded);
+    var restored = try decodeState(a, encoded, world_size, 22, .{});
+    defer restored.deinit(a);
+    try std.testing.expectEqual(limits.max_deliveries, restored.delivery_state.record_limit);
+    try std.testing.expectEqual(@as(u32, limits.max_deliveries), restored.delivery_state.records.count());
+    try std.testing.expectEqual(@as(u64, limits.max_deliveries + 2), restored.delivery_state.next_id);
+    try std.testing.expectEqual(@as(u64, 1), restored.delivery_state.retired_count);
+    var stock: u64 = 0;
+    var incoming: u64 = 0;
+    var obligations: u64 = 0;
+    var records = restored.records.valueIterator();
+    while (records.next()) |record| {
+        stock += record.stock;
+        incoming += record.incoming;
+        obligations += record.obligations;
+    }
+    try std.testing.expectEqual(@as(u64, 4096 * 33), stock + incoming);
+    try std.testing.expectEqual(@as(u64, limits.max_deliveries), incoming);
+    try std.testing.expectEqual(@as(u64, 2 * limits.max_deliveries), obligations);
     try std.testing.expectEqual(@as(u64, 0), meter.stats().rejections);
 }

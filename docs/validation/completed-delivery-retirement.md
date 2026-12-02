@@ -2,7 +2,9 @@
 
 The active delivery ledger now holds only live cargo. Successful handover removes
 that record immediately, even when an older delivery is still extracting or
-hauling. The shipping limit remains **4,096 simultaneously active deliveries**.
+hauling. This #96 experiment kept the shipping limit at **4,096 simultaneously
+active deliveries**. The later [production capacity report](worldwide-active-capacity.md)
+records the current larger defaults; the measurements below retain #96's limits.
 Warehouse count, image-byte limit, scheduler examinations/starts, deadline budget,
 consumer interval and regional interests are unchanged.
 
@@ -81,7 +83,8 @@ build summary: [six matrices](completed-delivery-retirement-benchmark.txt).
 
 ```sh
 zig build bench-quarry-workload -Doptimize=ReleaseFast \
-  -Dquarry-suite=true -Dquarry-clients=4 -j3 --summary all
+  -Dquarry-suite=true -Dquarry-clients=4 \
+  -Dquarry-active-limit=4096 -Dquarry-image-bytes=2097152 -j3 --summary all
 ```
 
 The original harness offers and historical baseline files are preserved.

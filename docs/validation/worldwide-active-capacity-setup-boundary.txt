@@ -1,0 +1,46 @@
+# 2026-12-02; c3b0118 plus production capacity change; Mac16,5 M4 Max / 16 cores / 64 GB; macOS 26.7.3; Zig 0.16.0
+# Expected setup pressure refusal; exit 2; no jobs admitted; existing budgets unchanged.
+$ zig build bench-quarry-workload -Doptimize=ReleaseFast -Dquarry-sites=4096 -Dquarry-duration-ms=60000 -Dquarry-step-ms=1000 -Dquarry-report-ms=10000 -Dquarry-full-sample-ms=5000 --global-cache-dir /private/tmp/zig-engine-worldwide-capacity-cache -j3 --summary all
+
+run test 8 pass, 1 fail (9 total)
+error: 'quarry_workload_benchmark.test.quarry simulation workload benchmark' failed:
+       quarry_workload version=4 zig=0.16.0 optimize=ReleaseFast arch=aarch64 os=macos allocator=tracked_smp active_delivery_limit=131072 warehouse_image_limit_bytes=16777216 benchmark_active_override=0 benchmark_image_override=0 warehouse_limit=4096 pending_commands=256 scheduler_examinations=256 scheduler_starts=16 due_events_per_pass=128 autosave_wall_ms=60000
+       quarry_setup_refused pattern=dense sites=4096 warehouses=4096 quarries=3743 live_used_bytes=536771028 live_peak_bytes=536804412 live_limit_bytes=536870912 live_rejections=1 error=OutOfMemory
+       quarry_failure pattern=dense sites=4096 realtime=false observers=none error=OutOfMemory
+
+Build Summary: 15/17 steps succeeded (1 failed); 8/9 tests passed (1 failed)
+bench-quarry-workload transitive failure
++- run test 8 pass, 1 fail (9 total)
+   +- compile test ReleaseFast native success 29s MaxRSS:1G
+      +- WriteFile cached
+      +- compile lib engine_wrapped ReleaseFast native cached 95ms MaxRSS:35M
+      |  +- WriteFile  cached
+      |  +- compile lib glfw ReleaseFast native cached 114ms MaxRSS:34M
+      |  +- WriteFile cached
+      |  +- compile lib zdawn ReleaseFast native cached 82ms MaxRSS:34M
+      |  +- WriteFile cached
+      |  +- compile lib imgui ReleaseFast native cached 107ms MaxRSS:34M
+      |  +- compile lib glfw ReleaseFast native (reused)
+      |  +- compile lib zdawn ReleaseFast native (reused)
+      |  +- compile lib imgui ReleaseFast native (reused)
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      +- compile lib engine_wrapped ReleaseFast native (+14 more reused dependencies)
+      +- options cached
+      +- WriteFile  (reused)
+      +- compile lib glfw ReleaseFast native (reused)
+      +- WriteFile (reused)
+      +- compile lib zdawn ReleaseFast native (reused)
+      +- WriteFile (reused)
+      +- compile lib imgui ReleaseFast native (reused)
+      +- compile lib glfw ReleaseFast native (reused)
+      +- compile lib zdawn ReleaseFast native (reused)
+      +- compile lib imgui ReleaseFast native (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)

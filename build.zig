@@ -457,6 +457,8 @@ pub fn build(b: *std.Build) void {
     quarry_workload_options.addOption(u32, "observer_sites", b.option(u32, "quarry-observer-sites", "First adjacent sites observed per client; 0 observes all sites") orelse 0);
     quarry_workload_options.addOption(u64, "report_ms", b.option(u64, "quarry-report-ms", "Optional simulation-time interval for sampled progress output; 0 disables it") orelse 0);
     quarry_workload_options.addOption(u64, "full_sample_ms", b.option(u64, "quarry-full-sample-ms", "Full cargo/source validation period; 0 validates every sample") orelse 0);
+    quarry_workload_options.addOption(u64, "warmup_ms", b.option(u64, "quarry-warmup-ms", "Benchmark-only causal warmup in simulation time before turnover measurement") orelse 0);
+    quarry_workload_options.addOption(u64, "stagger_ms", b.option(u64, "quarry-stagger-ms", "Spread ordinary quarry enables across this warmup interval; 0 retains the synchronized fill") orelse 0);
     quarry_workload_options.addOption(u64, "duration_ms", b.option(u64, "quarry-duration-ms", "Turnover duration in common simulation milliseconds") orelse 120_000);
     quarry_workload_options.addOption(u32, "step_ms", b.option(u32, "quarry-step-ms", "Controlled clock step / realtime sampling interval") orelse 1_000);
     quarry_workload_options.addOption(u32, "client_period_ms", b.option(u32, "quarry-client-period-ms", "Common-time interval between offered ordinary client edits") orelse 1_000);

@@ -63,7 +63,9 @@ and the deadline heap from unfinished jobs, and lazily rebuilds supply caches.
 Existing full-volume zone validation still runs at reopen; this change makes no
 new claim about that cost.
 
-The limit remains 4,096 simultaneously active deliveries. Each successful handover
+At the #96 retirement revision the limit remained 4,096 simultaneously active
+deliveries; [production capacity](worldwide-active-capacity.md) subsequently raises
+that default. Each successful handover
 retires its record immediately, so older unfinished work cannot pin completed IDs.
 Retired starts return `RetiredDelivery`; retired handover/phase retries remain harmless.
 See [sparse retirement validation and measured replay](completed-delivery-retirement.md).

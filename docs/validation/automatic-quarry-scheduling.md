@@ -49,7 +49,7 @@ unrelated background-work diagnostics. Unfinished accepted jobs keep priority an
 common-clock deadlines, including after quarry/destination Stop or active capacity reduction.
 Only active-delivery and encoded warehouse-image headroom park a whole quarry;
 source-local road/manifest `Capacity`, or other source-preparation errors, retain that
-cell separately so healthy peers continue. The 4,096-delivery cap now bounds simultaneous
+cell separately so healthy peers continue. At #96 the 4,096-delivery cap bounded simultaneous
 active jobs; each handover immediately releases its slot, regardless of older IDs.
 
 Pause, startup, exit and teardown fence new starts with the same synchronized gate used by

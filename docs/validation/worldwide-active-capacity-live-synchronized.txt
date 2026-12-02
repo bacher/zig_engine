@@ -1,0 +1,62 @@
+# 2026-12-02; c3b0118 plus production capacity change; Mac16,5 M4 Max / 16 cores / 64 GB; macOS 26.7.3; Zig 0.16.0
+$ zig build bench-quarry-workload -Doptimize=ReleaseFast -Dquarry-sites=2304 -Dquarry-duration-ms=65000 -Dquarry-step-ms=250 -Dquarry-report-ms=10000 -Dquarry-full-sample-ms=5000 -Dquarry-observers=none -Dquarry-realtime=true -Dquarry-client-period-ms=100 -Dquarry-client-burst=512 --global-cache-dir /private/tmp/zig-engine-worldwide-capacity-cache -j3 --summary all
+
+run test w
+
+quarry_workload version=4 zig=0.16.0 optimize=ReleaseFast arch=aarch64 os=macos allocator=tracked_smp active_delivery_limit=131072 warehouse_image_limit_bytes=16777216 benchmark_active_override=0 benchmark_image_override=0 warehouse_limit=4096 pending_commands=256 scheduler_examinations=256 scheduler_starts=16 due_events_per_pass=128 autosave_wall_ms=60000
+quarry_capture pattern=dense sites=2304 label=seed live=0 retained=0 completed_retained=0 task_image_bytes=117552 task_preparation_bound_bytes=479232 task_image_cpu_ms=0.197 capture_cpu_ms=85.744 capture_wall_ms=85.748 durable_wall_ms=172.586 capture_process_cpu_ms=254.735 warehouse_bytes=117552 terrain_sources=2304 zone_bytes=7186216 working_reserved_bytes=50859921 output_capacity_bytes=33554432 source_release_ms=80.905 prior_intent=0 prior_save_wait_ms=0.000 durable_sequence=1
+quarry_observers pattern=dense sites=2304 observers=none clients=0 window=initial_join wall_s=0.000 process_cpu_s=0.000000 task_owned_bytes=0 task_rows=0 packages=0 resyncs=0 replica_jobs=0 client_pump_cpu_ms=0.000 task_packages=0 task_allocated_bytes=0 lifetime_max_packet_bytes=0 lifetime_max_packet_rows=0 lifetime_max_packet_page_slots=0 lifetime_max_packet_history_entries=0 lifetime_max_client_record_visits=0 subscribed_regions=0 baseline_queries=0 delta_queries=0 check_queries=0 unavailable_queries=0 lifetime_peak_replica_jobs=0 active_identity_checks=0
+quarry_fill pattern=dense sites=2304 observers=none clients=0 observed_sites_per_client=0 seed=1364008998 initial_cells=2359296 setup_wall_ms=636.252 setup_cpu_ms=609.738 fill_wall_ms=784.636 fill_cpu_ms=785.383 starts=117504 live=117504 retained=117504 first_arrival_ms=34500 join_wall_ms=0.001 join_process_cpu_ms=0.000 tracked_used_bytes=530240459 tracked_peak_bytes=553536035
+quarry_capture pattern=dense sites=2304 label=filled live=117504 retained=117504 completed_retained=0 task_image_bytes=14453040 task_preparation_bound_bytes=958464 task_image_cpu_ms=15.555 capture_cpu_ms=88.516 capture_wall_ms=88.609 durable_wall_ms=185.231 capture_process_cpu_ms=268.508 warehouse_bytes=14453040 terrain_sources=2304 zone_bytes=6757672 working_reserved_bytes=67108864 output_capacity_bytes=21962735 source_release_ms=80.465 prior_intent=0 prior_save_wait_ms=0.000 durable_sequence=2
+quarry_interval sim_ms=10151 wall_s=10.157 process_cpu_s=0.120 live=117504 extracting=117504 starts=0 finishes=0 handovers=0 due=0 oldest_overdue_ms=0 pending=0 ingress=0 durable_sequence=2
+quarry_interval sim_ms=20298 wall_s=20.302 process_cpu_s=0.515 live=131072 extracting=13568 starts=13568 finishes=117504 handovers=0 due=0 oldest_overdue_ms=0 pending=0 ingress=0 durable_sequence=2
+quarry_interval sim_ms=30480 wall_s=30.484 process_cpu_s=2.421 live=121968 extracting=117504 starts=117504 finishes=117504 handovers=113040 due=1152 oldest_overdue_ms=5 pending=0 ingress=1 durable_sequence=2
+quarry_interval sim_ms=40660 wall_s=40.665 process_cpu_s=2.651 live=131072 extracting=117504 starts=131072 finishes=131072 handovers=117504 due=0 oldest_overdue_ms=0 pending=0 ingress=0 durable_sequence=2
+quarry_interval sim_ms=50843 wall_s=50.846 process_cpu_s=3.671 live=131072 extracting=27136 starts=144640 finishes=235008 handovers=131072 due=0 oldest_overdue_ms=0 pending=0 ingress=0 durable_sequence=2
+quarry_interval sim_ms=61005 wall_s=61.011 process_cpu_s=6.741 live=131072 extracting=117001 starts=248073 finishes=248576 handovers=234505 due=0 oldest_overdue_ms=0 pending=0 ingress=0 durable_sequence=3
+quarry_occupancy window=turnover target_live=100000 exact_min_live=117504 exact_max_live=131072 exact_min_at_sim_ms=0 live_transitions=507833 exact_window_sim_ms=65057 sampled_min_live=117504 sampled_median_live=130980 sampled_max_live=131072 samples=244 samples_at_least_100k=244 nominal_sample_interval_ms=250 actual_sample_interval_min_ms=55 actual_sample_interval_mean_ms=266.607 actual_sample_interval_max_ms=278 sampled_span_ms=65052 actual_samples_per_sim_s=3.751
+quarry_turnover pattern=dense sites=2304 clock=realtime observers=none clients=0 step_ms=250 sim_s=65.057 wall_s=65.078 process_cpu_s=7.002 sim_per_wall=1.000 starts=259695 finishes=259695 handovers=248138 starts_per_wall_s=3990.49 finishes_per_wall_s=3990.49 handovers_per_wall_s=3812.91 starts_per_sim_s=3991.81 handovers_per_sim_s=3814.16 handovers_per_cpu_s=35439.23
+quarry_state pattern=dense sites=2304 observers=none total_distinct_cargo=377199 drained=248138 stock=0 incoming=129061 live=129061 extracting=117504 retained=129061 completed_retained=0 peak_live=131072 peak_extracting=117504 peak_retained=131072 peak_completed_retained=0 remaining=1982097 sampled_min_live=117504 sampled_median_live=130980 sampled_max_live=131072 samples=244 samples_at_active_limit=115 full_samples=13 full_sample_period_ms=5000 candidates_per_start=36.61 max_candidates=39 min_haul_ms=7000 max_haul_ms=43500 peak_completed_retained_at_ms=0
+quarry_pressure pattern=dense sites=2304 observers=none sampled_max_due=10800 sampled_oldest_overdue_ms=53 max_event_overdue_ms=78 sampled_max_pending=0 sampled_max_ingress=2 sampled_oldest_command_ms=0 max_client_backlog=512 sampled_capacity_quarries=2304 retention_blocks=2846180 examinations=9079965 graph_pairs=0 attempts=3105875 failures=0 indexed_sources=589824 tracked_used_bytes=554937004 tracked_peak_bytes=599293375 terrain_live_peak_bytes=322170240 publication_peak_bytes=0 sample_cpu_ms=329.153 quiet_steps=126 quiet_examinations=0 autosaves_requested=1 durable_sequence=3
+quarry_clients pattern=dense sites=2304 observers=none clients=0 edit_period_sim_ms=100 initial_burst=512 completed=1162 busy_retries=256 admission_p50_ms=0.007 admission_p95_ms=7.292 admission_p99_ms=7.425 response_p50_ms=6.625 response_p95_ms=14.401 response_p99_ms=14.402
+quarry_observers pattern=dense sites=2304 observers=none clients=0 window=turnover wall_s=65.078 process_cpu_s=7.001789 task_owned_bytes=0 task_rows=0 packages=0 resyncs=0 replica_jobs=0 client_pump_cpu_ms=0.000 task_packages=0 task_allocated_bytes=0 lifetime_max_packet_bytes=0 lifetime_max_packet_rows=0 lifetime_max_packet_page_slots=0 lifetime_max_packet_history_entries=0 lifetime_max_client_record_visits=0 subscribed_regions=0 baseline_queries=0 delta_queries=0 check_queries=0 unavailable_queries=0 lifetime_peak_replica_jobs=0 active_identity_checks=0
+quarry_observers pattern=dense sites=2304 observers=none clients=0 window=join_through_drain wall_s=65.298 process_cpu_s=7.303113 task_owned_bytes=0 task_rows=0 packages=0 resyncs=0 replica_jobs=0 client_pump_cpu_ms=0.000 task_packages=0 task_allocated_bytes=0 lifetime_max_packet_bytes=0 lifetime_max_packet_rows=0 lifetime_max_packet_page_slots=0 lifetime_max_packet_history_entries=0 lifetime_max_client_record_visits=0 subscribed_regions=0 baseline_queries=0 delta_queries=0 check_queries=0 unavailable_queries=0 lifetime_peak_replica_jobs=0 active_identity_checks=0
+quarry_capture pattern=dense sites=2304 label=turnover live=129061 retained=129061 completed_retained=0 task_image_bytes=15862994 task_preparation_bound_bytes=1050920 task_image_cpu_ms=23.525 capture_cpu_ms=94.742 capture_wall_ms=94.845 durable_wall_ms=188.167 capture_process_cpu_ms=268.487 warehouse_bytes=15862994 terrain_sources=2306 zone_bytes=5978587 working_reserved_bytes=67108864 output_capacity_bytes=20492633 source_release_ms=77.167 prior_intent=3 prior_save_wait_ms=0.000 durable_sequence=4
+quarry_restore pattern=dense sites=2304 live=129061 retained=129061 remaining=1982097 saved_time_ms=65832 saved_sub_ms_ns=597500 store_open_wall_ms=3893.627 store_open_cpu_ms=3534.043 service_restore_wall_ms=513.966 service_restore_cpu_ms=512.103 tracked_peak_bytes=599594680 verified=true paused=true canonical_task_bytes_equal=true
+
+Build Summary: 17/17 steps succeeded; 9/9 tests passed
+bench-quarry-workload success
++- run test 9 pass (9 total) 1m MaxRSS:786M
+   +- compile test ReleaseFast native success 29s MaxRSS:1G
+      +- WriteFile cached
+      +- compile lib engine_wrapped ReleaseFast native cached 85ms MaxRSS:35M
+      |  +- WriteFile  cached
+      |  +- compile lib glfw ReleaseFast native cached 127ms MaxRSS:34M
+      |  +- WriteFile cached
+      |  +- compile lib zdawn ReleaseFast native cached 94ms MaxRSS:34M
+      |  +- WriteFile cached
+      |  +- compile lib imgui ReleaseFast native cached 117ms MaxRSS:34M
+      |  +- compile lib glfw ReleaseFast native (reused)
+      |  +- compile lib zdawn ReleaseFast native (reused)
+      |  +- compile lib imgui ReleaseFast native (reused)
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      +- compile lib engine_wrapped ReleaseFast native (+14 more reused dependencies)
+      +- options success
+      +- WriteFile  (reused)
+      +- compile lib glfw ReleaseFast native (reused)
+      +- WriteFile (reused)
+      +- compile lib zdawn ReleaseFast native (reused)
+      +- WriteFile (reused)
+      +- compile lib imgui ReleaseFast native (reused)
+      +- compile lib glfw ReleaseFast native (reused)
+      +- compile lib zdawn ReleaseFast native (reused)
+      +- compile lib imgui ReleaseFast native (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)

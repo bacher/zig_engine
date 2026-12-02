@@ -4066,6 +4066,7 @@ pub const WorldDataService = struct {
             self.worker_state.warehouses.delivery_state.records.count(),
             self.worker_state.quarry_supply_caches.get(start.quarry).?.candidateCount(),
             self.worker_state.warehouses.delivery_state.records.get(start.id).?.quarry.?.haul_ms,
+            self.worker_state.time.milliseconds,
         );
         return .accepted;
     }
@@ -21123,6 +21124,13 @@ test "extraction zone baselines make progress after a lagging reader releases th
 pub const QuarryWorkloadBenchmark = if (@import("builtin").is_test) struct {
     /// Worker-owned, fixed-size counters, installed only by the opt-in driver.
     pub const Metrics = struct {
+        pub const Window = struct {
+            minimum_live: u64,
+            maximum_live: u64,
+            minimum_at_ms: u64,
+            live_transitions: u64 = 0,
+            max_event_overdue_ms: u64 = 0,
+        };
         starts: u64 = 0,
         extraction_finishes: u64 = 0,
         handovers: u64 = 0,
@@ -21136,9 +21144,28 @@ pub const QuarryWorkloadBenchmark = if (@import("builtin").is_test) struct {
         max_candidates: usize = 0,
         min_haul_ms: u64 = std.math.maxInt(u64),
         max_haul_ms: u64 = 0,
+        /// Exact extrema at every accepted start/handover during the measured
+        /// window. Coarse observer samples cannot establish continuous occupancy.
+        window: ?Window = null,
 
-        fn started(self: *Metrics, retained: usize, candidates: usize, haul_ms: u64) void {
+        pub fn beginWindow(self: *Metrics, now_ms: u64) void {
+            const live = self.starts - self.handovers;
+            self.window = .{ .minimum_live = live, .maximum_live = live, .minimum_at_ms = now_ms };
+        }
+        fn recordLive(self: *Metrics, now_ms: u64) void {
+            if (self.window) |*window| {
+                const live = self.starts - self.handovers;
+                if (live < window.minimum_live) {
+                    window.minimum_live = live;
+                    window.minimum_at_ms = now_ms;
+                }
+                window.maximum_live = @max(window.maximum_live, live);
+                window.live_transitions += 1;
+            }
+        }
+        fn started(self: *Metrics, retained: usize, candidates: usize, haul_ms: u64, now_ms: u64) void {
             self.starts += 1;
+            self.recordLive(now_ms);
             self.peak_live = @max(self.peak_live, self.starts - self.handovers);
             self.peak_extracting = @max(self.peak_extracting, self.starts - self.extraction_finishes);
             self.peak_retained = @max(self.peak_retained, retained);
@@ -21149,6 +21176,8 @@ pub const QuarryWorkloadBenchmark = if (@import("builtin").is_test) struct {
         }
         fn finished(self: *Metrics, event: quarry_jobs.Event, now_ms: u64, retained: usize) void {
             if (event.kind == .extraction) self.extraction_finishes += 1 else self.handovers += 1;
+            if (event.kind == .arrival) self.recordLive(now_ms);
+            if (self.window) |*window| window.max_event_overdue_ms = @max(window.max_event_overdue_ms, now_ms -| event.at);
             const completed = retained - (self.starts - self.handovers);
             if (completed > self.peak_completed_retained) {
                 self.peak_completed_retained = completed;
@@ -21278,6 +21307,23 @@ pub const QuarryWorkloadBenchmark = if (@import("builtin").is_test) struct {
         };
     }
 } else void;
+
+test "quarry workload regression exact occupancy catches a trough between coarse samples" {
+    var metrics: QuarryWorkloadBenchmark.Metrics = .{ .starts = 100_010, .extraction_finishes = 100_010 };
+    metrics.beginWindow(10);
+    for (0..11) |index| metrics.finished(.{ .id = index + 1, .at = 19, .kind = .arrival }, 20, 100_009 - index);
+    for (0..11) |index| metrics.started(100_000 + index, 1, 1000, 20);
+    try std.testing.expectEqual(@as(u64, 100_010), metrics.starts - metrics.handovers);
+    try std.testing.expectEqual(@as(u64, 99_999), metrics.window.?.minimum_live);
+    try std.testing.expectEqual(@as(u64, 100_010), metrics.window.?.maximum_live);
+    try std.testing.expectEqual(@as(u64, 20), metrics.window.?.minimum_at_ms);
+    try std.testing.expectEqual(@as(u64, 22), metrics.window.?.live_transitions);
+    try std.testing.expectEqual(@as(u64, 1), metrics.window.?.max_event_overdue_ms);
+    metrics.beginWindow(30);
+    try std.testing.expectEqual(@as(u64, 100_010), metrics.window.?.minimum_live);
+    try std.testing.expectEqual(@as(u64, 0), metrics.window.?.live_transitions);
+    try std.testing.expectEqual(@as(u64, 0), metrics.window.?.max_event_overdue_ms);
+}
 
 // The opt-in benchmark uses the private capture boundary to time the executor
 // separately from the writer. Its separate test root owns the sample matrix.
@@ -21623,9 +21669,10 @@ test "durable quarry job failed admission and every allocation failure leave its
     try destination.put(.crushed_stone, 16); // No replenishment demand remains.
     try std.testing.expectError(error.NoDestination, s.tryStartQuarryJob(request));
     _ = try destination.take(1);
+    const active_limit = s.worker_state.warehouses.delivery_state.record_limit;
     s.worker_state.warehouses.delivery_state.record_limit = 0;
     try std.testing.expectError(error.QuarryDeliveryCapacity, s.tryStartQuarryJob(request));
-    s.worker_state.warehouses.delivery_state.record_limit = 4096;
+    s.worker_state.warehouses.delivery_state.record_limit = active_limit;
     destination.revision = std.math.maxInt(u64);
     try std.testing.expectError(error.RevisionExhausted, s.tryStartQuarryJob(request));
     destination.revision = 0;

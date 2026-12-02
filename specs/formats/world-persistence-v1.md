@@ -543,8 +543,9 @@ match the source material, and arrival equals extraction deadline plus haul dura
 The cost records the agreed travel tariff under unlimited food, with no mining tariff.
 
 Nonempty image length must equal `48 + 51*warehouse_count + 122*delivery_count` exactly.
-The current limits are 4,096 warehouses, 4,096 simultaneously active tasks and 2 MiB image bytes. A
-full record-cap image is 708,656 bytes. Counts, multiplication and bounds are checked before
+The current limits are 4,096 warehouses, 131,072 simultaneously active tasks worldwide and
+16 MiB image bytes. A full record-cap image is 16,199,728 bytes, with 577,488 bytes of wire
+headroom. This is a capacity policy change within format 15. Counts, multiplication and bounds are checked before
 allocation. Cargo materials are IDs 2, 5, 6, 8–14, 16–19, and 23. The image has no separate checksum:
 its enclosing base physical checksum, initial anchor or WAL digest covers all its bytes.
 

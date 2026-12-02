@@ -5,11 +5,13 @@ the first scaling limit, before this quarry workload saturated the measured CPU.
 A long first delivery left **4,095 completed records behind one live cargo** at
 35 simulation seconds; the first delivery was due at 89.5 seconds.
 [Immediate retirement and its measured replay](completed-delivery-retirement.md)
-now remove completed records independently of ID order, while preserving the limit
-of **4,096 simultaneously active deliveries** and the same admission budgets.
+remove completed records independently of ID order; that #96 change preserved the
+limit of **4,096 simultaneously active deliveries** and the same admission budgets.
 Offering more than 100,000 source blocks still does not establish 100,000 concurrent tasks.
 The next [capture-headroom experiment](warehouse-task-capture.md) uses explicit
-benchmark-only larger caps. [Bounded regional publication](bounded-regional-publication.md) is a separate prerequisite; shipping admission remains unchanged.
+benchmark-only larger caps. [Bounded regional publication](bounded-regional-publication.md)
+is a separate prerequisite. The later [production capacity report](worldwide-active-capacity.md)
+records shipping activation at 131,072 active jobs / 16 MiB, causal warmup and live measurements.
 
 The 100,000-operation design target is collective world activity across extraction,
 hauling, production and building. This quarry-only harness is a proxy. It sets no
@@ -18,8 +20,8 @@ historical matrix are fan-out stress; the bounded publication report measures a
 normal single observer of the nearest four sites at the same global coverage.
 
 This is the first workload/baseline part of milestone 6. It measures the automatic
-quarry prototype and identifies the next experiments. Clock slowdown, overload UI
-and larger production limits remain separate changes. Historical output and tables
+quarry prototype and identifies the next experiments. Clock slowdown and overload UI
+remain separate changes. Historical output and tables
 below retain their original measurements; the retirement report replays the same workload.
 
 ## Reproduction
@@ -33,18 +35,23 @@ a disposable current-format world. It needs no window, GPU, assets or existing s
 zig build test-quarry-workload -Doptimize=ReleaseSafe -j3 --summary all
 
 # One modest case, or the complete controlled-time matrix.
-zig build bench-quarry-workload -Doptimize=ReleaseFast
-zig build bench-quarry-workload -Doptimize=ReleaseFast -Dquarry-suite=true -Dquarry-clients=4 -j3 --summary all
+zig build bench-quarry-workload -Doptimize=ReleaseFast \
+  -Dquarry-active-limit=4096 -Dquarry-image-bytes=2097152
+zig build bench-quarry-workload -Doptimize=ReleaseFast -Dquarry-suite=true \
+  -Dquarry-clients=4 -Dquarry-active-limit=4096 -Dquarry-image-bytes=2097152 -j3 --summary all
 
 # Select geometry, observation and offered work independently.
 zig build bench-quarry-workload -Doptimize=ReleaseFast \
+  -Dquarry-active-limit=4096 -Dquarry-image-bytes=2097152 \
   -Dquarry-sites=128 -Dquarry-pattern=pinned -Dquarry-duration-ms=120000
 zig build bench-quarry-workload -Doptimize=ReleaseFast \
+  -Dquarry-active-limit=4096 -Dquarry-image-bytes=2097152 \
   -Dquarry-sites=128 -Dquarry-observers=slow -Dquarry-clients=4
 
 # Ordinary independent live driver, 1x time, a real 60-second autosave,
 # ten offered client edits per simulation second, and an initial retry burst.
 zig build bench-quarry-workload -Doptimize=ReleaseFast \
+  -Dquarry-active-limit=4096 -Dquarry-image-bytes=2097152 \
   -Dquarry-sites=128 -Dquarry-observers=active -Dquarry-realtime=true \
   -Dquarry-duration-ms=65000 -Dquarry-step-ms=250 \
   -Dquarry-client-period-ms=100 -Dquarry-client-burst=512 -j3 --summary all
@@ -57,7 +64,9 @@ requested periodic intent, then create and verify a new durable cut.
 `-Dquarry-pattern` accepts `dense`, `dispersed`, `long`, or `pinned`.
 `-Dquarry-observers` accepts `none`, `active`, or `slow`; `-Dquarry-clients`
 selects 1–16 consumers when enabled. The default is 16 dense sites, no consumers,
-120,000 simulation milliseconds and a 1,000 ms controlled step. The default
+120,000 simulation milliseconds and a 1,000 ms controlled step. Production capacity
+defaults now come from [the capacity change](worldwide-active-capacity.md); the
+explicit limits in these commands preserve the historical workload. The default
 `-Dquarry-seed=1364008998` fixes the flat generator's floor. Geometry, source
 ordering, material and offers are deterministic; the disposable world/session IDs
 are random and do not select work. `-Dquarry-suite=true` runs 1/16/64/128 sites for
@@ -73,6 +82,10 @@ all-site interests. Optional `-Dquarry-report-ms` prints cumulative interval
 samples, and `-Dquarry-full-sample-ms` selects periodic full source/cargo scans
 with lighter aggregate samples between them. Its zero default preserves full
 checks at every sample. Each capture and restored cut is always fully checked.
+Benchmark-only `-Dquarry-warmup-ms` advances genuine work before the measured
+turnover. `-Dquarry-stagger-ms` spreads ordinary site enables through that warmup,
+giving sites different causal ages; both default to zero to retain the synchronized
+stress case. The capacity report describes their measurement boundaries.
 
 Repeat whole commands for timing comparisons. The checked-in runs are initial
 single-pass samples, not percentile CPU budgets or a regression threshold.
@@ -104,7 +117,8 @@ and support checks run afterward. All quarries pass real authority certification
 and transfer physical contents into simulation ownership. Setup is saved before
 measurement. The timed path uses the ordinary persistent service, automatic
 scheduler, physical source removal, extraction/arrival heap, cargo custody,
-warehouse incoming reservations and stock handovers, with all shipping limits.
+warehouse incoming reservations and stock handovers. The historical replay uses
+its explicit old capacity limits; omitted capacity options use today's shipping limits.
 
 The output separates these phases:
 
@@ -321,13 +335,14 @@ this bounded event work from continuous idle matching.
 The completed-ID retention experiment is recorded in
 [the retirement report](completed-delivery-retirement.md), preserving duplicate
 recognition and coherent saves with this exact offered work, consumer interval and
-client interests. The active record cap remains 4,096. Other unchanged bounds will
-also matter: the warehouse/task image is limited to 2 MiB. Current format 15 uses
+client interests. At this baseline the active record cap remained 4,096 and the
+warehouse/task image was limited to 2 MiB. Current format 15 uses
 122 encoded bytes per quarry job plus 51 bytes per warehouse and a 48-byte header;
 the historical format-14 baseline used 123 bytes per job. One hundred thousand
 current jobs alone would require 12,200,048 encoded bytes before warehouse records.
 
-After resolving that bound, sweep actual simultaneous jobs under the live driver
+The subsequent [production capacity report](worldwide-active-capacity.md) resolves
+those count/wire bounds and measures ordinary local-host 1× execution. Sweep actual simultaneous jobs under the live driver
 on a 4–8-core/32-GiB reference with rendering/streaming headroom. Profile candidate
 filtering, retention-wake fanout, regional publication/cache resyncs and full task
 capture under the same workload before selecting a different index or partitioned

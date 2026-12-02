@@ -140,7 +140,9 @@ also traverses subscribed interests, independently of authoritative world-job
 count. No ordinary publication scans world jobs or copies an entire regional
 replica. Initial restore/rebuild still constructs the shared derived index once.
 
-The shipping 4,096 active-delivery cap and save format 15 remain unchanged. The
+The #98 publication change kept the shipping 4,096 active-delivery cap and save
+format 15. The later [production capacity report](worldwide-active-capacity.md)
+records current defaults and local live measurements. The
 100,000-operation target describes all kinds of simultaneous work across the
 entire world. It establishes no per-client receive/render minimum. The synthetic
 100,000-job/two-membership probe is protocol stress; four observers watching every

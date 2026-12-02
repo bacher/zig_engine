@@ -88,8 +88,13 @@ during each phase without duplicate effects, and client access to active task st
 completion without rendering NPCs. The [headless workload baseline](validation/quarry-workload.md)
 measures real automatic work, capture and restore at shipping limits; its first ceiling
 was the 4,096 retained-delivery cap.
-[Immediate retirement](validation/completed-delivery-retirement.md) now bounds the ledger
-to 4,096 simultaneously active jobs; larger active limits remain a separate experiment.
+[Immediate retirement](validation/completed-delivery-retirement.md) bounds the ledger by
+simultaneously active jobs rather than completed history. The subsequent
+[production capacity change](validation/worldwide-active-capacity.md) raises its worldwide
+default to 131,072 combined quarry work/delivery jobs and the task image to 16 MiB, while
+retaining 4,096 warehouses and the existing save budgets. Local measurements use ordinary
+controlled/headless/live constructors and paused reopen. The design target still counts
+all eventual extraction, hauling, production and building together across the world.
 Sustainable mixed-economy workloads and numerical budgets remain under **SIM-02** and **SIM-03**.
 
 ## Local workforce and client-side NPCs
