@@ -250,12 +250,16 @@ const Fixture = struct {
         self.drained += try Bridge.drainStock(service);
     }
 
-    const Activation = struct { fixture: *Fixture, elapsed_ms: u64 };
+    const Activation = struct { fixture: *Fixture, origin_ms: u64 };
     fn enableDue(service: *Service, activation: Activation) !void {
         const self = activation.fixture;
         if (self.config.stagger_ms == 0 or self.warmup_enabled == self.config.sites) return;
+        // Admitted live time can be ahead of this between-turn callback. The
+        // executor's acceptance time must have reached the site's enable time.
+        if (service.worker_state.time.milliseconds < activation.origin_ms) return;
+        const elapsed_ms = service.worker_state.time.milliseconds - activation.origin_ms;
         for (service.worker_state.zones.records.items, 0..) |record, index| {
-            if (record.enabled or enableDelay(@intCast(index), self.config.stagger_ms) > activation.elapsed_ms) continue;
+            if (record.enabled or enableDelay(@intCast(index), self.config.stagger_ms) > elapsed_ms) continue;
             if (try service.worker_state.zones.setEnabled(record.id, true)) {
                 service.quarry_opportunities.wakeQuarry(record.id, false);
                 service.lifecycle.unsaved_work = true;
@@ -318,7 +322,7 @@ fn warmup(f: *Fixture, editor: *Editor, initial_time: u64) !void {
         } else try f.service.?.advanceTo(.{ .milliseconds = initial_time + elapsed_ms + @min(f.config.warmup_ms - elapsed_ms, f.config.step_ms) });
         const observed_ms = f.service.?.worldTime().milliseconds - initial_time;
         if (f.config.realtime and observed_ms < @min(f.config.warmup_ms, elapsed_ms + f.config.step_ms)) continue;
-        try onWorker(f.service.?, Fixture.Activation{ .fixture = f, .elapsed_ms = observed_ms }, Fixture.enableDue);
+        try onWorker(f.service.?, Fixture.Activation{ .fixture = f, .origin_ms = initial_time }, Fixture.enableDue);
         try onWorker(f.service.?, f, Fixture.consume);
         if (!f.config.realtime) try settle(f, &.{}, editor, false);
         const sample = if (f.config.full_sample_ms == 0 or observed_ms >= next_full_ms) full: {
@@ -852,7 +856,7 @@ fn runCase(config: Config) !Outcome {
 
     const fill_start = Stamp.now();
     const initial_time = f.service.?.worldTime().milliseconds;
-    try onWorker(f.service.?, Fixture.Activation{ .fixture = &f, .elapsed_ms = 0 }, Fixture.enableDue);
+    try onWorker(f.service.?, Fixture.Activation{ .fixture = &f, .origin_ms = initial_time }, Fixture.enableDue);
     f.service.?.setClockPaused(false);
     if (config.pattern == .pinned) {
         const deadline = fill_start.wall + 30 * std.time.ns_per_s;
@@ -1265,6 +1269,45 @@ const RegressionFixture = struct {
     }
 };
 
+test "quarry workload regression staggered enables wait for executor time when the admitted clock is ahead" {
+    var fixture: RegressionFixture = undefined;
+    try fixture.initConfig(.{ .sites = 2, .pattern = .dense, .observers = .none, .realtime = false, .warmup_ms = 6_000, .stagger_ms = 3_000 });
+    defer fixture.deinit();
+    const Check = struct {
+        fn run(service: *Service, f: *Fixture) !void {
+            const origin: u64 = 7_000;
+            const second_due = origin + enableDelay(1, f.config.stagger_ms);
+            try std.testing.expect(second_due > origin);
+            const previous_worker = service.worker_state.time;
+            service.clock_mutex.lockUncancelable(io);
+            const previous_admitted = service.clock_driver.time;
+            service.clock_driver.time = .{ .milliseconds = second_due + 1_000 };
+            service.clock_mutex.unlock(io);
+            defer {
+                service.worker_state.time = previous_worker;
+                service.clock_mutex.lockUncancelable(io);
+                service.clock_driver.time = previous_admitted;
+                service.clock_mutex.unlock(io);
+            }
+            // Reproduce the state observable by a between-turn callback: the
+            // measuring thread's worldTime() has crossed the second deadline.
+            const activation: Fixture.Activation = .{ .fixture = f, .origin_ms = origin };
+            service.worker_state.time = .{ .milliseconds = origin - 1 };
+            try Fixture.enableDue(service, activation);
+            try std.testing.expectEqual(@as(u32, 0), f.warmup_enabled);
+            service.worker_state.time = .{ .milliseconds = second_due - 1 };
+            try Fixture.enableDue(service, activation);
+            try std.testing.expect(service.worker_state.zones.get(1).?.enabled);
+            try std.testing.expect(!service.worker_state.zones.get(2).?.enabled);
+            service.worker_state.time = .{ .milliseconds = second_due };
+            try Fixture.enableDue(service, activation);
+            try std.testing.expect(service.worker_state.zones.get(2).?.enabled);
+            try std.testing.expectEqual(@as(u32, 2), f.warmup_enabled);
+        }
+    };
+    try onWorker(fixture.world.service.?, &fixture.world, Check.run);
+}
+
 test "quarry workload regression staggered warmup accepts real jobs at their causal enable times" {
     var fixture: RegressionFixture = undefined;
     try fixture.initConfig(.{ .sites = 2, .pattern = .dense, .observers = .none, .realtime = false, .warmup_ms = 6_000, .stagger_ms = 3_000, .step_ms = 250, .full_sample_ms = 1_000, .report_ms = 0 });
@@ -1273,7 +1316,7 @@ test "quarry workload regression staggered warmup accepts real jobs at their cau
     var editor: Editor = .{ .client = try f.service.?.createClient() };
     defer editor.trials.deinit(f.a);
     try std.testing.expectEqual(@as(u64, 0), (try f.sample()).starts);
-    try onWorker(f.service.?, Fixture.Activation{ .fixture = f, .elapsed_ms = 0 }, Fixture.enableDue);
+    try onWorker(f.service.?, Fixture.Activation{ .fixture = f, .origin_ms = 0 }, Fixture.enableDue);
     f.service.?.setClockPaused(false);
     try warmup(f, &editor, 0);
     f.service.?.setClockPaused(true);
