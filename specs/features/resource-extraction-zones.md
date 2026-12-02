@@ -439,6 +439,13 @@ are deferred, while client access to task identities, source/yield/destination, 
 phase/status, and timing is required in that prototype. This remains planned automation;
 zone designation alone still starts no work in the current implementation.
 
+The isolated [quarry supply selector](../../src/voxel_app/quarry_supply.zig) now reads
+registered zone bounds and current source yields, reuses whole-object warehouse candidates,
+and filters current warehouse demand, material, capacity and lifecycle before ranking from
+the actual source cell. It also supplies the chosen side-halo endpoint and integer haul
+milliseconds/food under the [resolved geometry and timing rules](../../docs/simulation-notes.md#supply-reach-and-actual-haul-distance).
+It creates no reservation, automatic start, task, or new saved state. T7 still owns those transitions.
+
 ## Material yields and extraction duration
 
 **Yield/timing agreed 2026-11-26; raw placement selected 2026-12-01.** Manual same-type

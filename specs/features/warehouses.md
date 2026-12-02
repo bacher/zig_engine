@@ -1549,6 +1549,14 @@ prerequisites. Terrain-aware routing will follow later; likely flying couriers r
 own traversal rules rather than an assumption that player movement defines courier access.
 The flight model is not yet selected.
 
+The isolated v1 [quarry selector](../../src/voxel_app/quarry_supply.zig) ranks currently
+eligible warehouses by shortest squared Euclidean distance from the source cell center
+to the registered w×h×6 envelope center, with registration ID/lifetime as the tie-break.
+After choosing a warehouse, it picks the base-level side-halo candidate with minimum
+agreed haul time; equal-time endpoints use canonical (X,Y,Z) lexicographic order. These
+centers and candidates are independent of stock and the hashed filling center. This
+terrain-independent endpoint policy does not select the later route-aware algorithm.
+
 **CONFIRMED 2026-11-12: courier access from any traversable side.** Use the cells directly
 beside the base in its reserved halo as potential loading/unloading endpoints. For inclusive
 base bounds xmin..xmax, ymin..ymax at z0, the candidate set is:

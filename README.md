@@ -17,6 +17,7 @@ zig build test-persistence # Run CPU persistence format/storage tests
 zig build test-world-service # Run world authority, construction and command protocol tests
 zig build test-construction-client test-construction-geometry # Run construction streaming and surface extraction tests
 zig build test-warehouse test-warehouse-client test-packed-geometry # Run warehouse state, client and geometry tests
+zig build test-quarry-supply # Run whole-quarry supply geometry and live destination selection tests
 zig build test-generation # Run geography/topology/regeneration regressions
 zig build generation-map -Doptimize=ReleaseFast -- /tmp/world.ppm 12345 3
 zig build benchmark-generation -Doptimize=ReleaseFast -- 12345 3

@@ -126,6 +126,9 @@ pub const State = struct {
     world_size: Cell = .{ 0, 0, 0 },
     next_id: u64 = 1,
     revision: u64 = 0,
+    /// Disposable supply-cache generation, independent of stock/configuration.
+    /// Rebuilt with claims on restore; never part of the saved warehouse image.
+    geometry_revision: u64 = 0,
     record_limit: usize = 4096,
 
     pub fn init(world_session: u64, world_size: Cell) State {
@@ -160,6 +163,10 @@ pub const State = struct {
 
     pub fn ensureRevision(self: *const State) Error!void {
         if (self.revision == std.math.maxInt(u64)) return error.RevisionExhausted;
+    }
+
+    fn ensureGeometryRevision(self: *const State) Error!void {
+        if (self.geometry_revision == std.math.maxInt(u64)) return error.RevisionExhausted;
     }
 
     /// Call only after ensureRevision succeeds and the complete resource/record
@@ -199,6 +206,7 @@ pub const State = struct {
     pub fn register(self: *State, allocator: std.mem.Allocator, geometry: Geometry, material: BlockType) Error!Record {
         try geometry.validate(self.world_size);
         try self.ensureRevision();
+        try self.ensureGeometryRevision();
         if (self.records.count() >= self.record_limit) return error.Busy;
         if (self.next_id == std.math.maxInt(u64)) return error.IdentityExhausted;
         if (!try self.claims.canInsert(self.world_size, geometry)) return error.ConflictingClaim;
@@ -213,6 +221,7 @@ pub const State = struct {
         self.records.putAssumeCapacityNoClobber(identity.id, record);
         self.layouts.putAssumeCapacityNoClobber(identity.id, layout.Layout.init(geometry));
         self.next_id += 1;
+        self.geometry_revision += 1;
         self.commitChanged();
         return record;
     }
@@ -221,14 +230,17 @@ pub const State = struct {
         const record = self.get(identity) orelse return error.MissingWarehouse;
         if (!record.canManage()) return if (record.enabled) error.NotStopped else error.Busy;
         try self.ensureRevision();
+        try self.ensureGeometryRevision();
         self.claims.remove(allocator, self.world_size, .{ .identity = identity, .geometry = record.geometry });
         _ = self.records.remove(identity.id);
         _ = self.layouts.remove(identity.id);
+        self.geometry_revision += 1;
         self.commitChanged();
         return record;
     }
 
     pub fn rebuildClaims(self: *State, allocator: std.mem.Allocator) Error!void {
+        try self.ensureGeometryRevision();
         var rebuilt: claims_module.Index = .{};
         errdefer rebuilt.deinit(allocator);
         var rebuilt_layouts: std.AutoHashMapUnmanaged(u64, layout.Layout) = .empty;
@@ -249,6 +261,7 @@ pub const State = struct {
         self.claims = rebuilt;
         self.layouts.deinit(allocator);
         self.layouts = rebuilt_layouts;
+        self.geometry_revision += 1;
     }
 
     /// No routing, cost, worker allocation, or clock is introduced here. The
@@ -496,6 +509,22 @@ test "warehouse revision exhaustion refuses changes before resource mutation" {
     try std.testing.expectEqual(@as(u16, 4), state.get(source.identity).?.stock);
     try std.testing.expectEqual(@as(u16, 0), state.get(destination.identity).?.incoming);
     try std.testing.expectEqual(@as(u64, 1), state.delivery_state.next_id);
+}
+
+test "warehouse geometry generation refuses exhaustion before claims change" {
+    const a = std.testing.allocator;
+    var state = testState();
+    defer state.deinit(a);
+    const first = try testRegister(&state, .{ 10, 10, 10 }, .{ 1, 1 });
+    _ = try state.getPtr(first.identity).?.setEnabled(false);
+    state.geometry_revision = std.math.maxInt(u64);
+    const revision = state.revision;
+    try std.testing.expectError(error.RevisionExhausted, state.unregister(a, first.identity));
+    try std.testing.expectError(error.RevisionExhausted, testRegister(&state, .{ 20, 10, 10 }, .{ 1, 1 }));
+    try std.testing.expectError(error.RevisionExhausted, state.rebuildClaims(a));
+    try std.testing.expectEqual(revision, state.revision);
+    try std.testing.expectEqual(@as(u32, 1), state.records.count());
+    try std.testing.expect(state.claims.memberAt(state.world_size[0], first.geometry.origin).?.identity.eql(first.identity));
 }
 
 test "warehouse native capacity accounting includes eight discovery refs and retained delivery records" {
