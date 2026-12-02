@@ -291,7 +291,7 @@ const Snapshot = struct {
             if (state.zones.recordAt(schedule.source_cell) == null or state.zones.cellAt(schedule.source_cell) != null) return error.WorkloadSourceNotRemoved;
             self.cargo += job.cargo;
             self.promises += job.remaining_promise;
-            if (!job.complete) {
+            if (job.cargo != 0) {
                 self.live += 1;
                 if (schedule.phase == .extracting) self.extracting += 1;
             }

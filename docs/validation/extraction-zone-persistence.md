@@ -10,7 +10,7 @@ its complete occupied image; a zero-cell image removes its old cells. Bounds and
 IDs remain permanent, including all-air/exhausted claims. The writer prepares/applies only
 changed encoded buffers inside the existing terrain/player/warehouse/global WAL transaction.
 The benchmark below records format 11 and its `ZGEXTR02` base image. Current
-format 14 retains incremental occupied chunks and adds separate changed-mode
+format 15 retains format 14’s incremental occupied chunks and separate changed-mode
 entries in `ZGEXDL02`; compaction and save-as assemble `ZGEXTR03`. Ordinary
 Stop/Enable captures no occupied chunks. [Mode validation](quarry-stop-enable.md).
 

@@ -5,7 +5,7 @@ jobs. Ordinary enabled quarry and warehouse registrations are sufficient; no cli
 command, simulation subscription or injected job is needed. The game no longer launches
 the dirt put/remove demo. The [regional observation milestone](regional-quarry-jobs.md)
 now supplies client job baselines/updates. Overload UI, finite food, pathfinding and NPC
-graphics remain later milestones. World format 14 is unchanged.
+graphics remain later milestones. Current format 15 adds [sparse delivery retirement](completed-delivery-retirement.md); the original scheduling slice left format 14 unchanged.
 
 The executor owns `quarry_scheduler.zig`. It retains the current top layer, a monotonic
 horizontal discovery cursor and source queues grouped by yielded material. Each visit
@@ -47,10 +47,10 @@ for relevant changes or reopening. Each unresolved source owns its diagnostic; s
 retry or source removal clears that failure while preserving other source failures and
 unrelated background-work diagnostics. Unfinished accepted jobs keep priority and their fixed
 common-clock deadlines, including after quarry/destination Stop or active capacity reduction.
-Only retained-delivery and encoded warehouse-image headroom park a whole quarry;
+Only active-delivery and encoded warehouse-image headroom park a whole quarry;
 source-local road/manifest `Capacity`, or other source-preparation errors, retain that
-cell separately so healthy peers continue. The existing 4,096 retained-delivery cap
-remains in force.
+cell separately so healthy peers continue. The 4,096-delivery cap now bounds simultaneous
+active jobs; each handover immediately releases its slot, regardless of older IDs.
 
 Pause, startup, exit and teardown fence new starts with the same synchronized gate used by
 the world clock. A start preempted before that gate must recheck it. Already committed jobs
@@ -106,4 +106,4 @@ zig build install test -Doptimize=ReleaseSafe -j3 --summary all
 
 The following [regional task observation milestone](regional-quarry-jobs.md) completes
 the first prototype through the normal game client data boundary, retaining this
-headless scheduling flow and save format 14.
+headless scheduling flow and the then-current save format 14.

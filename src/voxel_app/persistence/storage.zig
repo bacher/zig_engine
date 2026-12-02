@@ -2303,6 +2303,10 @@ test "quarry mode rejects version thirteen worlds read only at base and WAL gate
     try rejectDevelopmentVersion(13);
 }
 
+test "sparse delivery ledger rejects version fourteen worlds read only at base and WAL gates" {
+    try rejectDevelopmentVersion(14);
+}
+
 test "damaged WAL version bytes are corruption before compatibility classification" {
     const a = std.testing.allocator;
     var model = io.Model.init(a);

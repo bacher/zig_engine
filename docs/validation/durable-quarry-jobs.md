@@ -4,8 +4,8 @@ This implements milestone 3 of the simulation prototype: a manually driven inter
 start on the real world-data-service executor, followed by common-clock extraction
 and handover with no observers. [Quarry Stop/Enable](quarry-stop-enable.md) now
 controls admission through the player command path. [Automatic scheduling](automatic-quarry-scheduling.md)
-now calls the same transition in gameplay. Client task publication, NPC rendering, finite
-food, and scale tuning remain later stages.
+now calls the same transition in gameplay. [Regional task publication](regional-quarry-jobs.md)
+is implemented; NPC rendering, finite food, and scale tuning remain later stages.
 
 `WorldDataService.tryStartQuarryJob` is the executor transition. The private
 `QuarryStartRequest` supplies a stable delivery ID, quarry ID, and source cell;
@@ -49,8 +49,10 @@ same job ID. Shutdown releases retained internal waiters. Existing
 warehouse-to-warehouse start and handover APIs retain their accounting; they cannot
 prematurely hand over a timed quarry job.
 
-Format 13 introduced `ZGWARE02`; current format 14 retains it and adds quarry
-modes in the zone image. Development formats 1–13 are refused without migration. The existing shared WAL transaction captures job/warehouse accounting,
+Format 13 introduced `ZGWARE02`; format 14 added quarry modes in the zone image.
+Current format 15 uses `ZGWARE03` with only active deliveries, monotonic issuance
+and a cumulative retired count. Development formats 1–14 are refused without
+migration or rewriting them. The existing shared WAL transaction captures job/warehouse accounting,
 source/terrain/zone changes, phase and world time together. Later phase changes
 keep a frozen older warehouse image dirty until another save captures them.
 Recovery validates the source claim and physical hole, unique retained sources,
@@ -61,9 +63,12 @@ and the deadline heap from unfinished jobs, and lazily rebuilds supply caches.
 Existing full-volume zone validation still runs at reopen; this change makes no
 new claim about that cost.
 
-The inherited limit remains 4,096 retained delivery IDs, including completed IDs
-pinned behind older unfinished deliveries. Exhaustion refuses new starts while
-preserving accepted cargo. This slice does not establish the sustainable workload.
+The limit remains 4,096 simultaneously active deliveries. Each successful handover
+retires its record immediately, so older unfinished work cannot pin completed IDs.
+Retired starts return `RetiredDelivery`; retired handover/phase retries remain harmless.
+See [sparse retirement validation and measured replay](completed-delivery-retirement.md).
+Exhaustion refuses new starts while preserving accepted cargo. This slice does not
+establish the sustainable workload.
 
 Validation uses the warm Zig cache:
 
@@ -84,4 +89,4 @@ occupied/missing sources, invalid phase times and altered travel obligations.
 They also reject an otherwise coherent active job targeting a real out-of-range
 warehouse, while the terminal-read regression proves that a queued warehouse
 command behind the failed start proceeds and a repaired start still commits once.
-Storage checks reject format-12 base/WAL files without rewriting them.
+Storage checks reject older base/WAL formats, including format 14, without rewriting them.

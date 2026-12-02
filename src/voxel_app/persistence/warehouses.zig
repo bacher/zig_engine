@@ -9,7 +9,7 @@ pub const Limits = struct { max_warehouses: usize = 4096, max_deliveries: usize 
 const header_size = 48;
 const record_size = 51;
 const quarry_size = 74;
-const delivery_size = 49 + quarry_size;
+const delivery_size = 48 + quarry_size;
 
 pub fn encodedSize(warehouse_count: usize, delivery_count: usize) !usize {
     return std.math.add(usize, header_size, try std.math.add(usize, try std.math.mul(usize, record_size, warehouse_count), try std.math.mul(usize, delivery_size, delivery_count)));
@@ -44,12 +44,12 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
     defer a.free(tasks);
     const bytes = try a.alloc(u8, size);
     errdefer a.free(bytes);
-    @memcpy(bytes[0..8], "ZGWARE02");
+    @memcpy(bytes[0..8], "ZGWARE03");
     var pos: usize = 8;
     format.put(u64, bytes, &pos, state.next_id);
     format.put(u64, bytes, &pos, state.revision);
     format.put(u64, bytes, &pos, state.delivery_state.next_id);
-    format.put(u64, bytes, &pos, state.delivery_state.completed_through);
+    format.put(u64, bytes, &pos, state.delivery_state.retired_count);
     format.put(u32, bytes, &pos, @intCast(warehouses.len));
     format.put(u32, bytes, &pos, @intCast(tasks.len));
     for (warehouses) |id| {
@@ -75,7 +75,6 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
         format.put(u16, bytes, &pos, task.intent.quantity);
         format.put(u16, bytes, &pos, task.cargo);
         format.put(u16, bytes, &pos, task.remaining_promise);
-        format.put(u8, bytes, &pos, @intFromBool(task.complete));
         if (task.quarry) |job| {
             format.put(u8, bytes, &pos, @intFromEnum(job.source_material));
             for (job.source_cell) |coordinate| format.put(u32, bytes, &pos, coordinate);
@@ -116,11 +115,11 @@ pub fn decodeState(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32, 
     if (bytes.len == 0) return state;
     if (bytes.len > limits.max_bytes) return error.Capacity;
     var reader: format.Reader = .{ .bytes = bytes };
-    if (!std.mem.eql(u8, try reader.take(8), "ZGWARE02")) return error.InvalidWarehouse;
+    if (!std.mem.eql(u8, try reader.take(8), "ZGWARE03")) return error.InvalidWarehouse;
     state.next_id = try reader.int(u64);
     state.revision = try reader.int(u64);
     state.delivery_state.next_id = try reader.int(u64);
-    state.delivery_state.completed_through = try reader.int(u64);
+    state.delivery_state.retired_count = try reader.int(u64);
     const warehouse_count = try reader.int(u32);
     const delivery_count = try reader.int(u32);
     if (warehouse_count > limits.max_warehouses or delivery_count > limits.max_deliveries or bytes.len != try encodedSize(warehouse_count, delivery_count)) return error.InvalidWarehouse;
@@ -155,7 +154,7 @@ pub fn decodeState(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32, 
         if ((!quarry_source and source.id >= state.next_id) or destination.id >= state.next_id or source.eql(destination)) return error.InvalidWarehouse;
         const material = try readMaterial(&reader);
         const quantity = try reader.int(u16);
-        var task: deliveries.Delivery = .{ .id = id, .intent = .{ .source = source, .destination = destination, .material = material, .quantity = quantity }, .cargo = try reader.int(u16), .remaining_promise = try reader.int(u16), .complete = try readBool(&reader) };
+        var task: deliveries.Delivery = .{ .id = id, .intent = .{ .source = source, .destination = destination, .material = material, .quantity = quantity }, .cargo = try reader.int(u16), .remaining_promise = try reader.int(u16) };
         if (quarry_source) {
             const raw = try reader.int(u8);
             if (!format.validBlockMaterial(raw)) return error.InvalidWarehouse;
@@ -206,7 +205,7 @@ test "warehouse codec restores one cargo promise cut under a fresh session" {
     defer a.free(final_bytes);
     var final = try decodeState(a, final_bytes, state.world_size, 9, .{});
     defer final.deinit(a);
-    try std.testing.expectEqual(@as(u64, 1), final.delivery_state.completed_through);
+    try std.testing.expectEqual(@as(u64, 1), final.delivery_state.retired_count);
 }
 
 fn quarryRoundtrip(a: std.mem.Allocator, malformed_checks: bool) !void {
@@ -244,13 +243,13 @@ fn quarryRoundtrip(a: std.mem.Allocator, malformed_checks: bool) !void {
         malformed[start + 8] = 2; // Only warehouse and quarry source tags exist.
         try std.testing.expectError(error.InvalidWarehouse, decodeState(a, malformed, state.world_size, 9, .{}));
         @memcpy(malformed, bytes);
-        malformed[start + 49] = @intFromEnum(model.BlockType.water);
+        malformed[start + 48] = @intFromEnum(model.BlockType.water);
         try std.testing.expectError(error.InvalidJobSchedule, decodeState(a, malformed, state.world_size, 9, .{}));
         @memcpy(malformed, bytes);
-        malformed[start + 122] = 2;
+        malformed[start + 121] = 2;
         try std.testing.expectError(error.InvalidWarehouse, decodeState(a, malformed, state.world_size, 9, .{}));
         @memcpy(malformed, bytes);
-        malformed[start + 98] +%= 1; // Arrival must equal extraction plus paid travel.
+        malformed[start + 97] +%= 1; // Arrival must equal extraction plus paid travel.
         try std.testing.expectError(error.InvalidJobSchedule, decodeState(a, malformed, state.world_size, 9, .{}));
     }
     while (decoded.quarry_work.peek()) |event| {
@@ -309,7 +308,7 @@ test "warehouse codec raw resources preserve stock accepted cargo and destinatio
         defer final.deinit(a);
         try std.testing.expectEqual(material, final.records.get(second.identity.id).?.material);
         try std.testing.expectEqual(@as(u16, 3), final.records.get(second.identity.id).?.stock);
-        try std.testing.expectEqual(@as(u64, 1), final.delivery_state.completed_through);
+        try std.testing.expectEqual(@as(u64, 1), final.delivery_state.retired_count);
     }
 }
 
@@ -373,7 +372,7 @@ test "warehouse codec rejects malformed aggregates task highwaters duplicate ids
     try std.testing.expectError(error.Capacity, decodeState(a, bytes, state.world_size, 8, .{ .max_bytes = bytes.len - 1 }));
 }
 
-test "warehouse codec preserves pinned completed tasks whose endpoint has unregistered" {
+test "warehouse sparse codec retires completed tasks before their endpoint unregisters" {
     const a = std.testing.allocator;
     var state = model.State.init(7, .{ 128, 128, 128 });
     defer state.deinit(a);
@@ -391,13 +390,95 @@ test "warehouse codec preserves pinned completed tasks whose endpoint has unregi
     defer a.free(bytes);
     var decoded = try decodeState(a, bytes, state.world_size, 8, .{});
     defer decoded.deinit(a);
-    try std.testing.expect(decoded.delivery_state.records.get(2).?.complete);
+    try std.testing.expect(decoded.delivery_state.records.get(2) == null);
+    try std.testing.expectEqual(@as(u64, 1), decoded.delivery_state.retired_count);
+    try std.testing.expectEqual(@as(u32, 1), decoded.delivery_state.records.count());
+    try std.testing.expectEqual(model.Transition.replayed, try decoded.handover(2));
     try std.testing.expect(decoded.records.get(second.identity.id) == null);
     _ = try decoded.handover(1);
-    try std.testing.expectEqual(@as(u64, 2), decoded.delivery_state.completed_through);
+    try std.testing.expectEqual(@as(u64, 2), decoded.delivery_state.retired_count);
     const malformed = try a.dupe(u8, bytes);
     defer a.free(malformed);
-    @memset(malformed[header_size + 2 * record_size + delivery_size + 8 ..][0..8], 0);
+    @memset(malformed[header_size + 2 * record_size + 8 ..][0..8], 0);
+    try std.testing.expectError(error.InvalidWarehouse, decodeState(a, malformed, state.world_size, 8, .{}));
+}
+
+test "warehouse sparse codec restore work depends on live count rather than ID age and detects missing cargo" {
+    const a = std.testing.allocator;
+    var state = model.State.init(7, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    const source = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 10, 10, 20 }, .{ 1, 1 }), .crushed_stone);
+    const destination = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 20, 10, 20 }, .{ 1, 1 }), .crushed_stone);
+    try state.getPtr(source.identity).?.put(.crushed_stone, 3);
+    _ = try state.startDelivery(a, 1, source.identity, destination.identity, .crushed_stone, 1);
+    _ = try state.startDelivery(a, 2, source.identity, destination.identity, .crushed_stone, 1);
+    _ = try state.handover(2);
+    const schedule: quarry_jobs.Schedule = .{
+        .source_cell = .{ 30, 10, 20 },
+        .source_material = .stone,
+        .endpoint = .{ 21, 10, 20 },
+        .actual_start_ms = 100,
+        .assigned_start_ms = 100,
+        .extraction_due_ms = 18100,
+        .arrival_due_ms = 22600,
+        .haul_ms = 4500,
+        .food_cost = 90,
+    };
+    state.commitQuarryDelivery(try state.prepareQuarryDelivery(a, 3, .{ .world_session = 7, .kind = .quarry, .id = 9, .lifetime = 9 }, destination.identity, .crushed_stone, schedule));
+    const young = try encodeState(a, &state, .{});
+    defer a.free(young);
+
+    // Model the same two live jobs after almost u64-max lifetime admissions.
+    // Neither allocation nor rebuilding may walk the absent issued IDs.
+    var task = state.delivery_state.records.fetchRemove(3).?.value;
+    const old_id = std.math.maxInt(u64) - 1;
+    task.id = old_id;
+    try state.delivery_state.records.put(a, old_id, task);
+    state.delivery_state.next_id = std.math.maxInt(u64);
+    state.delivery_state.retired_count = std.math.maxInt(u64) - 3;
+    try state.quarry_work.rebuild(a, state.delivery_state.records);
+    const aged = try encodeState(a, &state, .{});
+    defer a.free(aged);
+    try std.testing.expectEqual(young.len, aged.len);
+    var young_allocations: usize = 0;
+    var young_bytes: usize = 0;
+    for ([_][]const u8{ young, aged }, 0..) |bytes, index| {
+        var counted = std.testing.FailingAllocator.init(a, .{});
+        var restored = try decodeState(counted.allocator(), bytes, state.world_size, 8, .{});
+        errdefer restored.deinit(counted.allocator());
+        const allocations = counted.allocations;
+        const allocated_bytes = counted.allocated_bytes;
+        if (index == 0) {
+            young_allocations = allocations;
+            young_bytes = allocated_bytes;
+        } else {
+            try std.testing.expectEqual(young_allocations, allocations);
+            try std.testing.expectEqual(young_bytes, allocated_bytes);
+            try std.testing.expectError(error.DeliveryIdExhausted, restored.startDelivery(a, std.math.maxInt(u64), restored.records.get(1).?.identity, restored.records.get(2).?.identity, .crushed_stone, 1));
+        }
+        try std.testing.expectEqual(@as(u32, 2), restored.delivery_state.records.count());
+        try std.testing.expectEqual(@as(usize, 2), restored.quarry_work.deadlines.items.len);
+        try std.testing.expectEqual(model.Transition.replayed, try restored.handover(2));
+        try std.testing.expectError(error.RetiredDelivery, restored.startDelivery(a, 2, restored.records.get(1).?.identity, restored.records.get(2).?.identity, .crushed_stone, 1));
+        restored.deinit(counted.allocator());
+        try std.testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
+    }
+
+    const malformed = try a.dupe(u8, aged);
+    defer a.free(malformed);
+    // Losing an active record cannot silently turn its cargo into retirement.
+    var pos: usize = 44;
+    format.put(u32, malformed, &pos, 1);
+    try std.testing.expectError(error.InvalidDeliveryState, decodeState(a, malformed[0 .. malformed.len - delivery_size], state.world_size, 8, .{}));
+    // Even a matching retired count cannot erase the destination's promise.
+    pos = 32;
+    format.put(u64, malformed, &pos, state.delivery_state.retired_count + 1);
+    try std.testing.expectError(error.InvalidObligations, decodeState(a, malformed[0 .. malformed.len - delivery_size], state.world_size, 8, .{}));
+    @memcpy(malformed, aged);
+    malformed[header_size + 2 * record_size + 44] = 0; // Live cargo cannot be zero.
+    try std.testing.expectError(error.InvalidDeliveryState, decodeState(a, malformed, state.world_size, 8, .{}));
+    @memcpy(malformed, aged);
+    @memcpy(malformed[0..8], "ZGWARE02");
     try std.testing.expectError(error.InvalidWarehouse, decodeState(a, malformed, state.world_size, 8, .{}));
 }
 
@@ -436,7 +517,6 @@ test "warehouse compact capture and validation stay within the full capacity tra
         }
         for (identities, 0..) |identity, index| {
             _ = try state.startDelivery(a, index + 1, identity, identities[(index + 1) % identities.len], .dirt, 1);
-            if (index != 0) _ = try state.handover(index + 1);
         }
         const retained = meter.stats().used;
         meter.peak.store(retained, .release);
@@ -452,7 +532,7 @@ test "warehouse compact capture and validation stay within the full capacity tra
         const transient = meter.stats().peak - retained;
         const admitted = 2 * encoded.len + try preparationMemoryBound(encoded, .{});
         try std.testing.expect(transient <= admitted);
-        try std.testing.expectEqual(@as(usize, 712752), encoded.len);
+        try std.testing.expectEqual(@as(usize, 708656), encoded.len);
         std.debug.print("\nwarehouse capture capacity retained_bytes={d} encoded_bytes={d} encoding_peak_extra_bytes={d} validation_peak_extra_bytes={d} admitted_extra_bytes={d}\n", .{ retained, encoded.len, encoding_peak, transient, admitted });
     }
     try std.testing.expectEqual(@as(usize, 0), meter.stats().used);

@@ -337,7 +337,7 @@ pub const State = struct {
     }
 
     pub fn handover(self: *State, id: u64) Error!Transition {
-        if (self.delivery_state.records.get(id)) |delivery| if (delivery.quarry != null and !delivery.complete) return error.QuarryTimingRequired;
+        if (self.delivery_state.records.get(id)) |delivery| if (delivery.quarry != null) return error.QuarryTimingRequired;
         return self.handoverAccepted(id);
     }
 
@@ -345,12 +345,12 @@ pub const State = struct {
     /// retains both absolute deadlines, including a zero-duration transport.
     pub fn advanceQuarryEvent(self: *State, event: quarry_jobs.Event, now_ms: u64) Error!Transition {
         if (now_ms < event.at) return error.NotDue;
+        if (event.id == 0) return error.InvalidDeliveryId;
         const delivery = self.delivery_state.records.getPtr(event.id) orelse {
-            if (event.id <= self.delivery_state.completed_through) return .replayed;
+            if (event.id < self.delivery_state.next_id) return .replayed;
             return error.MissingDelivery;
         };
         const job = if (delivery.quarry) |*job| job else return error.InvalidDeliveryState;
-        if (delivery.complete) return .replayed;
         if (event.kind == .arrival) {
             if (event.at != job.arrival_due_ms or job.phase != .hauling) return error.InvalidDeliveryState;
             return self.handoverAccepted(event.id);
@@ -366,9 +366,10 @@ pub const State = struct {
 
     fn handoverAccepted(self: *State, id: u64) Error!Transition {
         if (id == 0) return error.InvalidDeliveryId;
-        if (id <= self.delivery_state.completed_through) return .replayed;
-        const delivery = self.delivery_state.records.getPtr(id) orelse return error.MissingDelivery;
-        if (delivery.complete) return .replayed;
+        const delivery = self.delivery_state.records.getPtr(id) orelse {
+            if (id < self.delivery_state.next_id) return .replayed;
+            return error.MissingDelivery;
+        };
         try self.ensureRevision();
         const source = if (delivery.quarry == null) self.getPtr(delivery.intent.source) orelse return error.MissingWarehouse else null;
         const destination = self.getPtr(delivery.intent.destination) orelse return error.MissingWarehouse;
@@ -388,10 +389,7 @@ pub const State = struct {
         } else self.quarry_work.finishHandover(delivery.intent.source.id);
         destination.obligations -= 1;
         destination.revision += 1;
-        delivery.cargo = 0;
-        delivery.remaining_promise = 0;
-        delivery.complete = true;
-        self.delivery_state.retireCompletedPrefix();
+        self.delivery_state.retire(id);
         self.commitChanged();
         return .applied;
     }
@@ -419,7 +417,6 @@ pub const State = struct {
                 delivery.intent.destination.id == 0 or delivery.intent.destination.lifetime == 0 or
                 delivery.intent.source.world_session != self.world_session or delivery.intent.destination.world_session != self.world_session) return error.InvalidIdentity;
             if (delivery.quarry) |job| try job.validate(self.world_size, delivery.intent.material);
-            if (delivery.complete) continue;
             if (delivery.intent.source.eql(delivery.intent.destination)) return error.InvalidDeliveryState;
             const destination = self.get(delivery.intent.destination) orelse return error.MissingWarehouse;
             if (destination.material != delivery.intent.material) return error.InvalidMaterial;
@@ -495,6 +492,11 @@ test "quarry job same timestamp extraction and zero haul handover are causal and
     state.quarry_work.pop();
     try std.testing.expectEqual(.replayed, try state.advanceQuarryEvent(arrival, 18100));
     try std.testing.expectEqual(.replayed, try state.advanceQuarryEvent(extraction, 18100));
+    var invalid = arrival;
+    invalid.id = 0;
+    try std.testing.expectError(error.InvalidDeliveryId, state.advanceQuarryEvent(invalid, 18100));
+    invalid.id = 2;
+    try std.testing.expectError(error.MissingDelivery, state.advanceQuarryEvent(invalid, 18100));
     try std.testing.expectEqual(quarry_jobs.Counts{}, state.quarry_work.get(100));
     try std.testing.expectEqual(@as(?quarry_jobs.Event, null), state.quarry_work.peek());
     try std.testing.expectEqual(@as(u16, 1), state.get(destination.identity).?.stock);
@@ -563,7 +565,7 @@ test "warehouse accepted delivery retains coherent cargo promise and obligations
     try std.testing.expectEqual(@as(u32, 0), reopened.get(source.identity).?.obligations);
 }
 
-test "warehouse oldest incomplete delivery bounds admission without dropping later completions" {
+test "warehouse sparse deliveries retire out of order and bound only live cargo" {
     const allocator = std.testing.allocator;
     var state = testState();
     defer state.deinit(allocator);
@@ -573,15 +575,42 @@ test "warehouse oldest incomplete delivery bounds admission without dropping lat
     try state.getPtr(source.identity).?.put(.dirt, 12);
     _ = try state.startDelivery(allocator, 1, source.identity, destination.identity, .dirt, 2);
     _ = try state.startDelivery(allocator, 2, source.identity, destination.identity, .dirt, 3);
-    _ = try state.handover(2);
-    try std.testing.expectEqual(@as(u64, 0), state.delivery_state.completed_through);
+    const before = state.revision;
     try std.testing.expectError(error.Busy, state.startDelivery(allocator, 3, source.identity, destination.identity, .dirt, 1));
+    try std.testing.expectEqual(before, state.revision);
+    try std.testing.expectEqual(@as(u64, 3), state.delivery_state.next_id);
+    _ = try state.handover(2);
+    try std.testing.expectEqual(@as(u64, 1), state.delivery_state.retired_count);
+    try std.testing.expectEqual(@as(u32, 1), state.delivery_state.records.count());
     try std.testing.expectEqual(@as(u16, 7), state.get(source.identity).?.stock);
+    // An old live ID never pins a later completion, even after many reuses of
+    // the second active slot. Retired starts lose intent history immediately.
+    for (3..34) |id| {
+        try state.getPtr(source.identity).?.put(.dirt, 1);
+        _ = try state.startDelivery(allocator, id, source.identity, destination.identity, .dirt, 1);
+        try std.testing.expectEqual(Transition.replayed, try state.startDelivery(allocator, id, source.identity, destination.identity, .dirt, 1));
+        try std.testing.expectError(error.ConflictingDelivery, state.startDelivery(allocator, id, source.identity, destination.identity, .dirt, 2));
+        _ = try state.handover(id);
+        _ = try state.getPtr(destination.identity).?.take(1);
+        try std.testing.expectEqual(@as(u32, 1), state.delivery_state.records.count());
+    }
+    for (1..33) |offset| {
+        const id = 34 - offset;
+        try std.testing.expectEqual(Transition.replayed, try state.handover(id));
+        try std.testing.expectError(error.RetiredDelivery, state.startDelivery(allocator, id, source.identity, destination.identity, .dirt, 1));
+        try std.testing.expectError(error.RetiredDelivery, state.startDelivery(allocator, id, destination.identity, source.identity, .sand, 9));
+    }
+    try std.testing.expectError(error.InvalidDeliveryId, state.startDelivery(allocator, 0, source.identity, destination.identity, .dirt, 1));
+    try std.testing.expectError(error.InvalidDeliveryId, state.startDelivery(allocator, 35, source.identity, destination.identity, .dirt, 1));
+    try std.testing.expectError(error.InvalidDeliveryId, state.handover(0));
+    try std.testing.expectError(error.MissingDelivery, state.handover(34));
+    try std.testing.expectEqual(@as(u16, 3), state.get(destination.identity).?.stock);
+    try std.testing.expectEqual(@as(u16, 2), state.get(destination.identity).?.incoming);
     try state.validate(allocator);
     _ = try state.handover(1);
-    try std.testing.expectEqual(@as(u64, 2), state.delivery_state.completed_through);
+    try std.testing.expectEqual(@as(u64, 33), state.delivery_state.retired_count);
     try std.testing.expectEqual(@as(u32, 0), state.delivery_state.records.count());
-    _ = try state.startDelivery(allocator, 3, source.identity, destination.identity, .dirt, 1);
+    _ = try state.startDelivery(allocator, 34, source.identity, destination.identity, .dirt, 1);
     try state.validate(allocator);
 }
 
@@ -644,10 +673,11 @@ test "warehouse geometry generation refuses exhaustion before claims change" {
     try std.testing.expect(state.claims.memberAt(state.world_size[0], first.geometry.origin).?.identity.eql(first.identity));
 }
 
-test "warehouse native capacity accounting includes eight discovery refs and retained delivery records" {
+test "warehouse native capacity bounds 4096 simultaneous deliveries and eight discovery refs" {
     var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const allocator = counted.allocator();
     var state = State.init(11, .{ 2048, 2048, 2048 });
+    errdefer state.deinit(allocator);
     var identities: [4096]Identity = undefined;
     for (&identities, 0..) |*identity, index| {
         const minimum: Cell = .{ @intCast(31 + (index % 16) * 64), @intCast(31 + ((index / 16) % 16) * 64), @intCast(31 + (index / 256) * 64) };
@@ -657,8 +687,12 @@ test "warehouse native capacity accounting includes eight discovery refs and ret
     }
     for (identities, 0..) |identity, index| {
         _ = try state.startDelivery(allocator, index + 1, identity, identities[(index + 1) % identities.len], .dirt, 1);
-        if (index != 0) _ = try state.handover(index + 1);
     }
+    try std.testing.expectError(error.Busy, state.startDelivery(allocator, 4097, identities[0], identities[1], .dirt, 1));
+    try std.testing.expectEqual(@as(u64, 4097), state.delivery_state.next_id);
+    _ = try state.handover(4096);
+    try std.testing.expectError(error.RetiredDelivery, state.startDelivery(allocator, 4096, identities[0], identities[1], .dirt, 1));
+    _ = try state.startDelivery(allocator, 4097, identities[0], identities[1], .dirt, 1);
     try state.validate(allocator);
     const live_bytes = counted.allocated_bytes - counted.freed_bytes;
     var reference_count: usize = 0;
