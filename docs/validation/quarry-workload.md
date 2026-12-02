@@ -8,6 +8,8 @@ A long first delivery left **4,095 completed records behind one live cargo** at
 now remove completed records independently of ID order, while preserving the limit
 of **4,096 simultaneously active deliveries** and the same admission budgets.
 Offering more than 100,000 source blocks still does not establish 100,000 concurrent tasks.
+The next [capture-headroom experiment](warehouse-task-capture.md) uses explicit
+benchmark-only larger caps; shipping admission and regional bounds remain unchanged.
 
 This is the first workload/baseline part of milestone 6. It measures the automatic
 quarry prototype and identifies the next experiments. Clock slowdown, overload UI
@@ -55,6 +57,16 @@ ordering, material and offers are deterministic; the disposable world/session ID
 are random and do not select work. `-Dquarry-suite=true` runs 1/16/64/128 sites for
 both density patterns, 128 long-haul and pinned sites, then active/slow clients.
 The suite checks the observed cases against the unobserved resource outcome.
+
+For the separate [capture-headroom probes](warehouse-task-capture.md),
+`-Dquarry-active-limit` and `-Dquarry-image-bytes` override only the disposable
+benchmark world's delivery/image caps; zero or omission uses shipping defaults.
+An explicit `4096` / `2097152` preserves this historical workload. A positive
+`-Dquarry-observer-sites` limits clients to the first adjacent sites; zero retains
+all-site interests. Optional `-Dquarry-report-ms` prints cumulative interval
+samples, and `-Dquarry-full-sample-ms` selects periodic full source/cargo scans
+with lighter aggregate samples between them. Its zero default preserves full
+checks at every sample. Each capture and restored cut is always fully checked.
 
 Repeat whole commands for timing comparisons. The checked-in runs are initial
 single-pass samples, not percentile CPU budgets or a regression threshold.

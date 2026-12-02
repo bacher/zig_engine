@@ -1479,7 +1479,8 @@ test "warehouse persistence preparation failures preserve the preceding durable 
         try std.testing.expectEqual(@as(u64, 1), f.store.sequence);
         if (succeeded) break;
     }
-    try std.testing.expect(succeeded and failures > 5);
+    // Every actual allocation before the first successful preparation was exercised.
+    try std.testing.expect(succeeded and failures != 0);
     try f.store.beginSnapshotWithSimulation(2, &tick, &.{}, 0, 0, &.{}, &.{}, changed);
     _ = try f.store.commitSnapshot();
     try f.reopen();
@@ -2773,8 +2774,7 @@ test "construction transfer completion and grass activation recover atomically a
 
 fn validateWarehouses(a: std.mem.Allocator, bytes: []const u8, dimensions: [3]u32, limits: warehouse_records.Limits) !void {
     const size: [3]u32 = .{ try std.math.mul(u32, dimensions[0], 32), try std.math.mul(u32, dimensions[1], 32), try std.math.mul(u32, dimensions[2], 32) };
-    var decoded = try warehouse_records.decodeState(a, bytes, size, 0, limits);
-    defer decoded.deinit(a);
+    try warehouse_records.validate(a, bytes, size, limits);
 }
 
 fn validateZones(bytes: []const u8, dimensions: [3]u32, limits: zone_records.Limits) !void {

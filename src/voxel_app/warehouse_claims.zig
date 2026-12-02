@@ -6,6 +6,8 @@ pub const Identity = @import("construction_state.zig").Identity;
 pub const Cell = layout.Cell;
 pub const Geometry = layout.Geometry;
 pub const ChunkCoords = [3]u32;
+/// A maximum 7x7x6 warehouse envelope intersects at most two chunks per axis.
+pub const max_chunks_per_warehouse: usize = 8;
 
 pub const Reference = struct {
     identity: Identity,
@@ -25,7 +27,7 @@ pub const Reference = struct {
 };
 
 pub const Chunks = struct {
-    coords: [8]ChunkCoords = undefined,
+    coords: [max_chunks_per_warehouse]ChunkCoords = undefined,
     count: u8 = 0,
 };
 
@@ -137,7 +139,7 @@ pub const Index = struct {
     pub fn insert(self: *Index, allocator: std.mem.Allocator, world_size: Cell, reference: Reference) !void {
         const touched = try chunks(world_size, reference.geometry);
         try self.by_chunk.ensureUnusedCapacity(allocator, touched.count);
-        var created: [8]ChunkCoords = undefined;
+        var created: [max_chunks_per_warehouse]ChunkCoords = undefined;
         var created_count: usize = 0;
         errdefer {
             for (created[0..created_count]) |coord| {
@@ -207,7 +209,7 @@ test "warehouse full envelope has at most eight identity-only chunk references a
     for (0..32) |x| for (0..32) |y| for (0..32) |z| {
         const geometry = try Geometry.fromMinimum(size, .{ @intCast(96 + x), @intCast(32 + y), @intCast(32 + z) }, .{ 5, 5 });
         const touched = try chunks(size, geometry);
-        try std.testing.expect(touched.count <= 8);
+        try std.testing.expect(touched.count <= max_chunks_per_warehouse);
         const top = geometry.worldCell(size, .{ geometry.bounds.xmax + 1, geometry.bounds.ymax + 1, 5 }).?;
         var found = false;
         for (touched.coords[0..touched.count]) |coord| if (std.meta.eql(coord, cellChunk(top))) {
@@ -222,9 +224,9 @@ test "warehouse failed disjoint claim admissions retain no empty index entries" 
     const size: Cell = .{ 8192, 128, 128 };
     var index: Index = .{};
     defer index.deinit(allocator);
-    try index.by_chunk.ensureUnusedCapacity(allocator, 8);
+    try index.by_chunk.ensureUnusedCapacity(allocator, max_chunks_per_warehouse);
     const initial_capacity = index.by_chunk.capacity();
-    for (0..64) |attempt| for (0..8) |fail_at| {
+    for (0..64) |attempt| for (0..max_chunks_per_warehouse) |fail_at| {
         var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_at });
         const geometry = try Geometry.fromMinimum(size, .{ @intCast(31 + 64 * attempt), 31, 31 }, .{ 5, 5 });
         const reference: Reference = .{ .identity = .{ .world_session = 1, .kind = .warehouse, .id = attempt + 1, .lifetime = attempt + 1 }, .geometry = geometry };

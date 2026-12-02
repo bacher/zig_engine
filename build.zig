@@ -433,9 +433,14 @@ pub fn build(b: *std.Build) void {
 
     const quarry_workload_options = b.addOptions();
     quarry_workload_options.addOption(u32, "sites", b.option(u32, "quarry-sites", "Number of real quarry/warehouse pairs in the opt-in workload") orelse 16);
+    quarry_workload_options.addOption(usize, "active_limit", b.option(usize, "quarry-active-limit", "Benchmark-only active delivery cap; 0 uses the shipping limit") orelse 0);
+    quarry_workload_options.addOption(usize, "image_bytes", b.option(usize, "quarry-image-bytes", "Benchmark-only warehouse image cap; 0 uses the shipping limit") orelse 0);
     quarry_workload_options.addOption([]const u8, "pattern", b.option([]const u8, "quarry-pattern", "Workload geometry: dense, dispersed, long, or pinned") orelse "dense");
     quarry_workload_options.addOption([]const u8, "observers", b.option([]const u8, "quarry-observers", "Regional workload consumers: none, active, or slow") orelse "none");
     quarry_workload_options.addOption(u32, "clients", b.option(u32, "quarry-clients", "Number of regional consumers when enabled") orelse 1);
+    quarry_workload_options.addOption(u32, "observer_sites", b.option(u32, "quarry-observer-sites", "First adjacent sites observed per client; 0 observes all sites") orelse 0);
+    quarry_workload_options.addOption(u64, "report_ms", b.option(u64, "quarry-report-ms", "Optional simulation-time interval for sampled progress output; 0 disables it") orelse 0);
+    quarry_workload_options.addOption(u64, "full_sample_ms", b.option(u64, "quarry-full-sample-ms", "Full cargo/source validation period; 0 validates every sample") orelse 0);
     quarry_workload_options.addOption(u64, "duration_ms", b.option(u64, "quarry-duration-ms", "Turnover duration in common simulation milliseconds") orelse 120_000);
     quarry_workload_options.addOption(u32, "step_ms", b.option(u32, "quarry-step-ms", "Controlled clock step / realtime sampling interval") orelse 1_000);
     quarry_workload_options.addOption(u32, "client_period_ms", b.option(u32, "quarry-client-period-ms", "Common-time interval between offered ordinary client edits") orelse 1_000);
@@ -456,7 +461,7 @@ pub fn build(b: *std.Build) void {
     quarry_workload_benchmark.root_module.linkLibrary(voxel_engine_lib);
     quarry_workload_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
     quarry_workload_benchmark.root_module.addImport("zmath", zmath.module("root"));
-    b.step("bench-quarry-workload", "Measure actual automatic quarry-to-stock work at shipping limits (ReleaseFast; see docs/validation/quarry-workload.md)").dependOn(&b.addRunArtifact(quarry_workload_benchmark).step);
+    b.step("bench-quarry-workload", "Measure automatic quarry service work with explicit optional probe limits (ReleaseFast; see docs/validation/quarry-workload.md)").dependOn(&b.addRunArtifact(quarry_workload_benchmark).step);
 
     const quarry_workload_tests = b.addTest(.{
         .filters = &.{"quarry workload regression"},

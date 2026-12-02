@@ -112,6 +112,8 @@ records; its full-cap image is 708,656 bytes. See
 [delivery retirement validation](completed-delivery-retirement.md) for current
 capacity checks and workload measurements. Historical native-memory figures below
 retain their original workload and have not been reinterpreted as an active-job budget.
+The [current capture validator and scratch bound](warehouse-task-capture.md)
+avoid a second live delivery ledger/heap while preserving format 15 and shipping limits.
 See [durable quarry job validation](durable-quarry-jobs.md) for the authority checks.
 
 Measured with Zig 0.16.0 on macOS arm64, Apple M4 Max, 16 logical CPUs and 64 GiB RAM.
