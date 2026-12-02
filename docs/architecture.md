@@ -98,7 +98,10 @@ The application creates `WindowContext`, its own game state, and `Engine`, then 
 
 `Engine.init` enforces one live engine instance. It uses the graphics context supplied by `WindowContext`, creates pipelines and shared GPU resources, initializes image loading, and installs an input controller. Both example applications separately initialize and deinitialize the GUI backend.
 
-Before entering its render loop, the voxel application starts the world-data service and requests a supported standing space on its existing client. The service searches current blocks on its worker and returns only a position or error, without creating terrain subscriptions. The application sets the player's feet and camera there, then starts the simulation example and normal neighborhood streaming.
+Before entering its render loop, the voxel application starts the world-data service and requests a supported standing space on its existing client. The service searches current blocks on its worker and returns only a position or error, without creating terrain subscriptions. The application sets the player's feet and camera there, then resumes the common simulation clock and normal neighborhood streaming. Automatic
+quarry scheduling runs on the service executor. Regional job snapshots and changes reach
+the game through ordinary chunk subscriptions and `ResponsePackage`, alongside a common
+time reference; no NPC rendering is required. See [regional task observation](validation/regional-quarry-jobs.md).
 
 `Engine.runLoop` prepares the initial active scene's instance buffer, then repeats:
 

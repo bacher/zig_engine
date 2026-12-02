@@ -28,7 +28,9 @@ cargo, promise, phase and schedule together with the quarry mode. Player-accessi
 [quarry Stop/Enable](validation/quarry-stop-enable.md) is implemented. The
 [automatic scheduler](validation/automatic-quarry-scheduling.md) now starts real jobs
 from ordinary registrations and demand in gameplay and controlled headless worlds.
-Client task publication is the next prototype stage.
+[Regional task observation](validation/regional-quarry-jobs.md) now delivers both phases
+and authoritative completion through ordinary game chunk subscriptions. This completes
+the first prototype through the client data boundary; NPC presentation remains deferred.
 
 Food is always available and never depleted, with no dispenser or coverage prerequisite.
 Transport ignores terrain and uses the agreed direct-displacement time calculation;
@@ -58,7 +60,28 @@ after loading, and learn when work has authoritatively completed or left their o
 An elapsed deadline alone does not prove completion or warehouse handover. Task data must
 be available through the real client boundary even while no models are rendered. Use bounded
 discovery/publication for selected areas, preserving simulation progress without observers;
-exact task encoding, subscription/index design, and future presentation remain under **SIM-19**.
+the [implemented regional protocol](validation/regional-quarry-jobs.md) supplies these
+values. Future visual presentation remains under **SIM-19**.
+
+For v1, a task belongs to the chunks containing its original source cell and actual
+warehouse endpoint, deduplicated when those keys coincide. The 2026-12-02 decision
+defers discovery by a chunk crossed only during transport until NPC visualization.
+Membership is a disposable projection: `endpointRegions` is the isolated policy,
+and the index/protocol accepts an arbitrary set of region keys with explicit leaving
+changes. Tests replace five memberships with two without changing the job DTO or
+schedule. Adding traversed chunks or scheduled moving membership later leaves saved
+tasks, identity, cargo custody, accounting and clock rules unchanged. No axis order
+or graphical movement policy is selected.
+
+A baseline identifies already-running work; an accepted change identifies a newly
+accepted task. Both carry the original assigned/actual starts and deadlines. A
+client receives common simulation-time refreshes without all job rows being resent.
+Missed history replaces the observed set from a current baseline; a missing row
+means forgotten state, while only an explicit completion reports a successful
+handover. Clients never complete a task from elapsed time. Observation cuts advance
+independently of that time; regional freshness fences survive resync. Bounded
+terminal identities and cut-fenced reclamation prevent delayed data from reviving a
+completed job across regions, while current work can continue to install.
 
 Prototype acceptance must demonstrate the full source-to-stock transition, save/reopen
 during each phase without duplicate effects, and client access to active task state and its
@@ -633,7 +656,7 @@ From successful designation onward, no construction outside the quarry may use a
 
 This strict decision supersedes the earlier safe-upper-prefix, first-excluded-level, and ordinary-check fallback rules. Every admitted quarry uses simplified mining throughout. Registration must carry the structural work so ordinary task starts do not repeat outside support searches. A missing destination, warehouse demand, capacity, or food may still pause work; admission guarantees extraction capability and structural safety, not immediate economic readiness.
 
-Later mutations, including manual mining, must preserve the admission guarantee and its extraction-order assumptions before they commit. If a proposed change cannot be shown safe, reject or defer it. Do not commit a change that breaks the guarantee and then fall back to ordinary checks. Destructive block-edit maintenance and certified manual top-layer extraction are implemented. The current format-14 gate retains format 10's guarantee and rejects older worlds through the normal version error; old-save migration, recertification, and a legacy manual mode are absent. Current-format save/reopen preserves the quarry frontier and coherent manual outcomes. The durable extraction/haul authority transition, recovery and automatic matching are implemented; client task publication remains T7.
+Later mutations, including manual mining, must preserve the admission guarantee and its extraction-order assumptions before they commit. If a proposed change cannot be shown safe, reject or defer it. Do not commit a change that breaks the guarantee and then fall back to ordinary checks. Destructive block-edit maintenance and certified manual top-layer extraction are implemented. The current format-14 gate retains format 10's guarantee and rejects older worlds through the normal version error; old-save migration, recertification, and a legacy manual mode are absent. Current-format save/reopen preserves the quarry frontier and coherent manual outcomes. The durable extraction/haul authority transition, recovery and automatic matching are implemented; [regional task publication](validation/regional-quarry-jobs.md) completes T7.
 
 **Manual mining in certified quarries:** players may mine below the current automatic layer when a separate pre-commit check proves both the immediate edit and safety of the remaining permitted extraction orders. The authoritative below-layer path performs this check alongside ordinary destruction. A source in the highest occupied layer uses the admission guarantee without per-block outside searches. A harmless lower-layer hole is allowed; one that would strand a surviving internal root after a future peer removal is refused. Automatic extraction will stay top-down.
 

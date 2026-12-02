@@ -3,8 +3,9 @@
 Normal controlled and realtime world-data services now schedule real quarry-to-warehouse
 jobs. Ordinary enabled quarry and warehouse registrations are sufficient; no client start
 command, simulation subscription or injected job is needed. The game no longer launches
-the dirt put/remove demo. Client job baselines/updates, overload UI, finite food, pathfinding
-and NPC graphics remain later milestones. World format 14 is unchanged.
+the dirt put/remove demo. The [regional observation milestone](regional-quarry-jobs.md)
+now supplies client job baselines/updates. Overload UI, finite food, pathfinding and NPC
+graphics remain later milestones. World format 14 is unchanged.
 
 The executor owns `quarry_scheduler.zig`. It retains the current top layer, a monotonic
 horizontal discovery cursor and source queues grouped by yielded material. Each visit
@@ -102,3 +103,7 @@ zig build test-world-service test-quarry-scheduler -Dtest-filter='automatic quar
 zig build test-world-service test-quarry-scheduler -Doptimize=ReleaseSafe -Dtest-filter=quarry -j3 --summary all
 zig build install test -Doptimize=ReleaseSafe -j3 --summary all
 ```
+
+The following [regional task observation milestone](regional-quarry-jobs.md) completes
+the first prototype through the normal game client data boundary, retaining this
+headless scheduling flow and save format 14.
