@@ -867,3 +867,203 @@ test-persistence success
       +- options cached
       +- options cached
       +- options cached
+
+## Review follow-up: warehouse, persistence and benchmark edge checks
+$ zig build test-quarry-workload test-warehouse test-persistence -Doptimize=ReleaseSafe -Dtest-filter=warehouse --global-cache-dir /private/tmp/zig-engine-quarry-capacity-cache -j3 --summary all
+
+run test w
+
+warehouse cap native retained=6668384 estimate=6668288; record=72 layout=51 delivery=176 ref=48; capacities warehouse=8192 layout=8192 delivery=8192 chunk=65536 refs=32768
+
+warehouse capture capacity retained_bytes=6668384 encoded_bytes=708656 encoding_peak_extra_bytes=774192 validation_peak_extra_bytes=2269280 admitted_extra_bytes=2269280
+
+run test w
+
+warehouse capture capacity retained_bytes=6668384 encoded_bytes=708656 encoding_peak_extra_bytes=774192 validation_peak_extra_bytes=2269280 admitted_extra_bytes=2269280
+
+warehouse cap native retained=6668384 estimate=6668288; record=72 layout=51 delivery=176 ref=48; capacities warehouse=8192 layout=8192 delivery=8192 chunk=65536 refs=32768
+
+run test w
+quarry_image_refused pattern=dense sites=1 label=image_refusal_probe warehouses=1 active=0 required_bytes=99 image_limit_bytes=98 error=Capacity
+quarry_capture pattern=dense sites=1 label=after_image_refusal live=0 retained=0 completed_retained=0 task_image_bytes=99 task_preparation_bound_bytes=580 task_image_cpu_ms=0.062 capture_cpu_ms=0.481 capture_wall_ms=0.477 durable_wall_ms=4.606 capture_process_cpu_ms=1.239 warehouse_bytes=99 terrain_sources=1 zone_bytes=3159 working_reserved_bytes=33564779 output_capacity_bytes=33554432 source_release_ms=0.203 prior_intent=0 prior_save_wait_ms=0.000 durable_sequence=1
+quarry_capture pattern=dense sites=1 label=after_periodic live=0 retained=0 completed_retained=0 task_image_bytes=99 task_preparation_bound_bytes=580 task_image_cpu_ms=0.075 capture_cpu_ms=0.045 capture_wall_ms=0.036 durable_wall_ms=4.669 capture_process_cpu_ms=0.444 warehouse_bytes=0 terrain_sources=0 zone_bytes=0 working_reserved_bytes=33557188 output_capacity_bytes=33554432 source_release_ms=0.000 prior_intent=1 prior_save_wait_ms=5.066 durable_sequence=2
+quarry_save_failure expected_intent=1 observed_intent=1 error=Io
+
+Build Summary: 23/23 steps succeeded; 84/84 tests passed
+test-quarry-workload success
++- run test 15 pass (15 total) 608ms MaxRSS:16M
+   +- compile test ReleaseSafe native success 26s MaxRSS:1G
+      +- WriteFile cached
+      +- compile lib engine_wrapped ReleaseSafe native cached 92ms MaxRSS:35M
+      |  +- WriteFile  cached
+      |  +- compile lib glfw ReleaseSafe native cached 135ms MaxRSS:34M
+      |  +- WriteFile cached
+      |  +- compile lib zdawn ReleaseSafe native cached 99ms MaxRSS:34M
+      |  +- WriteFile cached
+      |  +- compile lib imgui ReleaseSafe native cached 157ms MaxRSS:34M
+      |  +- compile lib glfw ReleaseSafe native (reused)
+      |  +- compile lib zdawn ReleaseSafe native (reused)
+      |  +- compile lib imgui ReleaseSafe native (reused)
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      +- compile lib engine_wrapped ReleaseSafe native (+14 more reused dependencies)
+      +- options cached
+      +- WriteFile  (reused)
+      +- compile lib glfw ReleaseSafe native (reused)
+      +- WriteFile (reused)
+      +- compile lib zdawn ReleaseSafe native (reused)
+      +- WriteFile (reused)
+      +- compile lib imgui ReleaseSafe native (reused)
+      +- compile lib glfw ReleaseSafe native (reused)
+      +- compile lib zdawn ReleaseSafe native (reused)
+      +- compile lib imgui ReleaseSafe native (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+test-warehouse success
++- run test 32 pass (32 total) 1s MaxRSS:323M
+   +- compile test ReleaseSafe native success 7s MaxRSS:705M
+      +- WriteFile (reused)
+      +- compile lib engine_wrapped ReleaseSafe native (+14 more reused dependencies)
+      +- compile lib engine_wrapped ReleaseSafe native (+14 more reused dependencies)
+      +- WriteFile  (reused)
+      +- compile lib glfw ReleaseSafe native (reused)
+      +- WriteFile (reused)
+      +- compile lib zdawn ReleaseSafe native (reused)
+      +- WriteFile (reused)
+      +- compile lib imgui ReleaseSafe native (reused)
+      +- compile lib glfw ReleaseSafe native (reused)
+      +- compile lib zdawn ReleaseSafe native (reused)
+      +- compile lib imgui ReleaseSafe native (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+test-persistence success
++- run test 37 pass (37 total) 1s MaxRSS:314M
+   +- compile test ReleaseSafe native success 11s MaxRSS:763M
+      +- WriteFile  (reused)
+      +- compile lib glfw ReleaseSafe native (reused)
+      +- WriteFile (reused)
+      +- compile lib zdawn ReleaseSafe native (reused)
+      +- WriteFile (reused)
+      +- compile lib imgui ReleaseSafe native (reused)
+      +- compile lib glfw ReleaseSafe native (reused)
+      +- compile lib zdawn ReleaseSafe native (reused)
+      +- compile lib imgui ReleaseSafe native (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+
+
+
+## Review follow-up: final harness checks
+$ zig build test-quarry-workload -Doptimize=ReleaseSafe --global-cache-dir /private/tmp/zig-engine-quarry-capacity-cache -j3 --summary all
+
+run test w
+quarry_image_refused pattern=dense sites=1 label=image_refusal_probe warehouses=1 active=0 required_bytes=99 image_limit_bytes=98 error=Capacity
+quarry_capture pattern=dense sites=1 label=after_image_refusal live=0 retained=0 completed_retained=0 task_image_bytes=99 task_preparation_bound_bytes=580 task_image_cpu_ms=0.071 capture_cpu_ms=0.403 capture_wall_ms=0.400 durable_wall_ms=5.096 capture_process_cpu_ms=1.046 warehouse_bytes=99 terrain_sources=1 zone_bytes=3159 working_reserved_bytes=33564779 output_capacity_bytes=33554432 source_release_ms=0.121 prior_intent=0 prior_save_wait_ms=0.000 durable_sequence=1
+quarry_capture pattern=dense sites=1 label=after_periodic live=0 retained=0 completed_retained=0 task_image_bytes=99 task_preparation_bound_bytes=580 task_image_cpu_ms=0.074 capture_cpu_ms=0.038 capture_wall_ms=0.034 durable_wall_ms=4.700 capture_process_cpu_ms=0.432 warehouse_bytes=0 terrain_sources=0 zone_bytes=0 working_reserved_bytes=33557188 output_capacity_bytes=33554432 source_release_ms=0.000 prior_intent=1 prior_save_wait_ms=5.099 durable_sequence=2
+quarry_save_failure expected_intent=1 observed_intent=1 error=Io
+
+Build Summary: 17/17 steps succeeded; 15/15 tests passed
+test-quarry-workload success
++- run test 15 pass (15 total) 931ms MaxRSS:16M
+   +- compile test ReleaseSafe native success 24s MaxRSS:1G
+      +- WriteFile cached
+      +- compile lib engine_wrapped ReleaseSafe native cached 88ms MaxRSS:35M
+      |  +- WriteFile  cached
+      |  +- compile lib glfw ReleaseSafe native cached 131ms MaxRSS:34M
+      |  +- WriteFile cached
+      |  +- compile lib zdawn ReleaseSafe native cached 91ms MaxRSS:34M
+      |  +- WriteFile cached
+      |  +- compile lib imgui ReleaseSafe native cached 119ms MaxRSS:34M
+      |  +- compile lib glfw ReleaseSafe native (reused)
+      |  +- compile lib zdawn ReleaseSafe native (reused)
+      |  +- compile lib imgui ReleaseSafe native (reused)
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      +- compile lib engine_wrapped ReleaseSafe native (+14 more reused dependencies)
+      +- options cached
+      +- WriteFile  (reused)
+      +- compile lib glfw ReleaseSafe native (reused)
+      +- WriteFile (reused)
+      +- compile lib zdawn ReleaseSafe native (reused)
+      +- WriteFile (reused)
+      +- compile lib imgui ReleaseSafe native (reused)
+      +- compile lib glfw ReleaseSafe native (reused)
+      +- compile lib zdawn ReleaseSafe native (reused)
+      +- compile lib imgui ReleaseSafe native (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+
+
+
+## Review follow-up: small report and capture smoke workload
+$ zig build bench-quarry-workload -Doptimize=ReleaseFast -Dquarry-sites=1 -Dquarry-duration-ms=1000 -Dquarry-active-limit=4096 -Dquarry-image-bytes=2097152 --global-cache-dir /private/tmp/zig-engine-quarry-capacity-cache -j3 --summary all
+
+run test w
+
+quarry_workload version=3 zig=0.16.0 optimize=ReleaseFast arch=aarch64 os=macos allocator=tracked_smp active_delivery_limit=4096 warehouse_image_limit_bytes=2097152 warehouse_limit=4096 pending_commands=256 scheduler_examinations=256 scheduler_starts=16 due_events_per_pass=128 autosave_wall_ms=60000
+quarry_capture pattern=dense sites=1 label=seed live=0 retained=0 completed_retained=0 task_image_bytes=99 task_preparation_bound_bytes=580 task_image_cpu_ms=0.032 capture_cpu_ms=0.385 capture_wall_ms=0.451 durable_wall_ms=5.257 capture_process_cpu_ms=1.051 warehouse_bytes=99 terrain_sources=1 zone_bytes=3159 working_reserved_bytes=33564763 output_capacity_bytes=33554432 source_release_ms=0.136 prior_intent=0 prior_save_wait_ms=0.000 durable_sequence=1
+quarry_fill pattern=dense sites=1 observers=none clients=0 observed_sites_per_client=0 seed=1364008998 initial_cells=1024 setup_wall_ms=25.663 setup_cpu_ms=4.434 fill_wall_ms=1.316 fill_cpu_ms=0.692 starts=51 live=51 retained=51 first_arrival_ms=34500 join_wall_ms=0.001 join_process_cpu_ms=0.002 tracked_used_bytes=2364046 tracked_peak_bytes=2400383
+quarry_capture pattern=dense sites=1 label=filled live=51 retained=51 completed_retained=0 task_image_bytes=6321 task_preparation_bound_bytes=580 task_image_cpu_ms=0.012 capture_cpu_ms=0.183 capture_wall_ms=0.181 durable_wall_ms=4.203 capture_process_cpu_ms=0.798 warehouse_bytes=6321 terrain_sources=1 zone_bytes=2973 working_reserved_bytes=33577227 output_capacity_bytes=33554432 source_release_ms=0.096 prior_intent=0 prior_save_wait_ms=0.000 durable_sequence=2
+quarry_turnover pattern=dense sites=1 clock=controlled observers=none clients=0 step_ms=1000 sim_s=1.000 wall_s=0.000 process_cpu_s=0.000 sim_per_wall=4385.176 starts=0 finishes=0 handovers=0 starts_per_wall_s=0.00 finishes_per_wall_s=0.00 handovers_per_wall_s=0.00 starts_per_sim_s=0.00 handovers_per_sim_s=0.00 handovers_per_cpu_s=0.00
+quarry_state pattern=dense sites=1 observers=none total_distinct_cargo=51 drained=0 stock=0 incoming=51 live=51 extracting=51 retained=51 completed_retained=0 peak_live=51 peak_extracting=51 peak_retained=51 peak_completed_retained=0 remaining=973 sampled_min_live=51 sampled_median_live=51 sampled_max_live=51 samples=1 samples_at_active_limit=0 full_samples=1 full_sample_period_ms=0 candidates_per_start=1.00 max_candidates=1 min_haul_ms=8000 max_haul_ms=16500 peak_completed_retained_at_ms=0
+quarry_pressure pattern=dense sites=1 observers=none sampled_max_due=0 sampled_oldest_overdue_ms=0 max_event_overdue_ms=0 sampled_max_pending=0 sampled_max_ingress=0 sampled_oldest_command_ms=0 max_client_backlog=1 sampled_capacity_quarries=0 retention_blocks=0 examinations=0 graph_pairs=0 attempts=0 failures=0 indexed_sources=256 tracked_used_bytes=2405157 tracked_peak_bytes=2446535 terrain_live_peak_bytes=181038 publication_peak_bytes=0 sample_cpu_ms=0.008 quiet_steps=1 quiet_examinations=0 autosaves_requested=0 durable_sequence=2
+quarry_clients pattern=dense sites=1 observers=none clients=0 edit_period_sim_ms=1000 initial_burst=0 completed=1 busy_retries=0 admission_p50_ms=0.001 admission_p95_ms=0.001 admission_p99_ms=0.001 response_p50_ms=0.184 response_p95_ms=0.184 response_p99_ms=0.184
+quarry_observers pattern=dense sites=1 observers=none clients=0 window=turnover wall_s=0.000 process_cpu_s=0.000240 task_owned_bytes=0 task_rows=0 packages=0 resyncs=0 replica_jobs=0 client_pump_cpu_ms=0.000
+quarry_observers pattern=dense sites=1 observers=none clients=0 window=join_through_drain wall_s=0.006 process_cpu_s=0.001262 task_owned_bytes=0 task_rows=0 packages=0 resyncs=0 replica_jobs=0 client_pump_cpu_ms=0.000
+quarry_capture pattern=dense sites=1 label=turnover live=51 retained=51 completed_retained=0 task_image_bytes=6321 task_preparation_bound_bytes=580 task_image_cpu_ms=0.015 capture_cpu_ms=0.041 capture_wall_ms=0.039 durable_wall_ms=4.598 capture_process_cpu_ms=0.523 warehouse_bytes=0 terrain_sources=1 zone_bytes=0 working_reserved_bytes=33557395 output_capacity_bytes=33554432 source_release_ms=0.092 prior_intent=0 prior_save_wait_ms=0.000 durable_sequence=3
+quarry_restore pattern=dense sites=1 live=51 retained=51 remaining=973 store_open_wall_ms=26.756 store_open_cpu_ms=3.697 service_restore_wall_ms=1.235 service_restore_cpu_ms=1.245 tracked_peak_bytes=2446535 verified=true paused=true
+
+Build Summary: 17/17 steps succeeded; 9/9 tests passed
+bench-quarry-workload success
++- run test 9 pass (9 total) 718ms MaxRSS:13M
+   +- compile test ReleaseFast native success 28s MaxRSS:1G
+      +- WriteFile cached
+      +- compile lib engine_wrapped ReleaseFast native cached 97ms MaxRSS:35M
+      |  +- WriteFile  cached
+      |  +- compile lib glfw ReleaseFast native cached 135ms MaxRSS:34M
+      |  +- WriteFile cached
+      |  +- compile lib zdawn ReleaseFast native cached 101ms MaxRSS:34M
+      |  +- WriteFile cached
+      |  +- compile lib imgui ReleaseFast native cached 120ms MaxRSS:34M
+      |  +- compile lib glfw ReleaseFast native (reused)
+      |  +- compile lib zdawn ReleaseFast native (reused)
+      |  +- compile lib imgui ReleaseFast native (reused)
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      +- compile lib engine_wrapped ReleaseFast native (+14 more reused dependencies)
+      +- options success
+      +- WriteFile  (reused)
+      +- compile lib glfw ReleaseFast native (reused)
+      +- WriteFile (reused)
+      +- compile lib zdawn ReleaseFast native (reused)
+      +- WriteFile (reused)
+      +- compile lib imgui ReleaseFast native (reused)
+      +- compile lib glfw ReleaseFast native (reused)
+      +- compile lib zdawn ReleaseFast native (reused)
+      +- compile lib imgui ReleaseFast native (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)

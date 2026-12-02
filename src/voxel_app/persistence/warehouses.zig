@@ -237,7 +237,7 @@ fn claimLess(_: void, lhs: ValidationClaim, rhs: ValidationClaim) bool {
 /// Check the same warehouse-envelope compatibility as rebuildClaims without
 /// retaining layouts, per-chunk hash tables or growing reference arrays.
 fn validateClaims(a: std.mem.Allocator, records: []const ValidationWarehouse, world_size: model.Cell) !void {
-    const claims = try a.alloc(ValidationClaim, try std.math.mul(usize, records.len, 8));
+    const claims = try a.alloc(ValidationClaim, try std.math.mul(usize, records.len, model.claims_module.max_chunks_per_warehouse));
     defer a.free(claims);
     var count: usize = 0;
     for (records, 0..) |entry, index| {
@@ -682,7 +682,7 @@ test "warehouse streamed validation releases both arrays on allocation failure a
     defer a.free(bytes);
     try std.testing.checkAllAllocationFailures(a, validate, .{ bytes, validation_world_size, Limits{} });
     const Budget = @import("budget.zig").Budget;
-    const required = 3 * (@sizeOf(ValidationWarehouse) + 8 * @sizeOf(ValidationClaim));
+    const required = 3 * (@sizeOf(ValidationWarehouse) + model.claims_module.max_chunks_per_warehouse * @sizeOf(ValidationClaim));
     for ([_]usize{ required - 1, required }) |limit| {
         var meter = Budget.init(a, limit);
         if (limit == required) {
@@ -726,7 +726,7 @@ pub fn preparationMemoryBoundCounts(warehouses: usize, tasks: usize, limits: Lim
     if (warehouses > limits.max_warehouses or tasks > limits.max_deliveries or try encodedSize(warehouses, tasks) > limits.max_bytes) return error.Capacity;
     const aggregate = try model.validationMemoryBound(warehouses);
     const sorted_ids = try std.math.mul(usize, try std.math.add(usize, warehouses, tasks), @sizeOf(u64));
-    const image_validation = try std.math.mul(usize, warehouses, @sizeOf(ValidationWarehouse) + 8 * @sizeOf(ValidationClaim));
+    const image_validation = try std.math.mul(usize, warehouses, @sizeOf(ValidationWarehouse) + model.claims_module.max_chunks_per_warehouse * @sizeOf(ValidationClaim));
     return @max(aggregate, sorted_ids, image_validation);
 }
 

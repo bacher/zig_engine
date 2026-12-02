@@ -572,10 +572,22 @@ fn save(f: *Fixture, label: []const u8) !void {
 
 fn saveMeasured(f: *Fixture, label: []const u8, waiting: ?*std.Io.Event) !void {
     const Context = struct {
+        config: Config,
+        label: []const u8,
         image: Bridge.TaskImage = undefined,
         result: Bridge.Capture = undefined,
         fn imageProbe(service: *Service, self: *@This()) !void {
-            self.image = try Bridge.taskImage(service);
+            self.image = Bridge.taskImage(service) catch |err| {
+                if (err == error.Capacity) {
+                    const warehouses = service.worker_state.warehouses.records.count();
+                    const active = service.worker_state.warehouses.delivery_state.records.count();
+                    const required = try warehouse_wire.encodedSize(warehouses, active);
+                    std.debug.print("quarry_image_refused pattern={s} sites={d} label={s} warehouses={d} active={d} required_bytes={d} image_limit_bytes={d} error={s}\n", .{
+                        @tagName(self.config.pattern), self.config.sites, self.label, warehouses, active, required, service.store.?.limits.warehouses.max_bytes, @errorName(err),
+                    });
+                }
+                return err;
+            };
         }
         fn run(service: *Service, self: *@This()) !void {
             self.result = try Bridge.capture(service);
@@ -588,7 +600,7 @@ fn saveMeasured(f: *Fixture, label: []const u8, waiting: ?*std.Io.Event) !void {
         f.periodic_save = null;
     }
     const prior_wait = std.Io.Clock.awake.now(io).nanoseconds - wait_start;
-    var context: Context = .{};
+    var context: Context = .{ .config = f.config, .label = label };
     // This extra encode/free is a separate codec probe. The durable stopwatch
     // starts inside Bridge.capture, after this probe and worker dispatch.
     try onWorker(f.service.?, &context, Context.imageProbe);
@@ -611,6 +623,29 @@ fn saveMeasured(f: *Fixture, label: []const u8, waiting: ?*std.Io.Event) !void {
 }
 
 const Outcome = struct { time_ms: u64, starts: u64, handovers: u64, extracting: u64, live: u64, remaining: u64, stock: u64, drained: u64, retained: u64 };
+
+const Occupancy = struct {
+    minimum: ?u64 = null,
+    median: ?u64 = null,
+    maximum: ?u64 = null,
+    samples: usize = 0,
+    at_limit: usize = 0,
+
+    /// The filled cut is reported separately. Every statistic here describes
+    /// only the same turnover samples; no samples means no measured extrema.
+    fn summarize(values: []u64, active_limit: usize) Occupancy {
+        if (values.len == 0) return .{};
+        std.mem.sort(u64, values, {}, std.sort.asc(u64));
+        var result: Occupancy = .{
+            .minimum = values[0],
+            .median = values[(values.len - 1) / 2],
+            .maximum = values[values.len - 1],
+            .samples = values.len,
+        };
+        for (values) |value| result.at_limit += @intFromBool(value == active_limit);
+        return result;
+    }
+};
 
 fn run(config: Config) !Outcome {
     return runCase(config) catch |err| {
@@ -696,10 +731,6 @@ fn runCase(config: Config) !Outcome {
     var max_oldest_command_ms: u64 = 0;
     var quiet_steps: u64 = 0;
     var quiet_examinations: u64 = 0;
-    var minimum_live = before.live;
-    var maximum_live = before.live;
-    var samples: u64 = 0;
-    var samples_at_active_limit: u64 = 0;
     var full_samples: u64 = 0;
     var next_full_sample_ms: u64 = 0;
     var live_samples: std.ArrayList(u64) = .empty;
@@ -750,10 +781,6 @@ fn runCase(config: Config) !Outcome {
             quiet_examinations += snapshot.examinations - previous_snapshot.examinations;
         }
         sampled_ms = snapshot.time_ms - before.time_ms;
-        minimum_live = @min(minimum_live, snapshot.live);
-        maximum_live = @max(maximum_live, snapshot.live);
-        samples += 1;
-        samples_at_active_limit += @intFromBool(snapshot.live == config.active_limit);
         try live_samples.append(a, snapshot.live);
         max_due = @max(max_due, snapshot.due_events);
         max_overdue_ms = @max(max_overdue_ms, snapshot.oldest_overdue_ms);
@@ -786,14 +813,13 @@ fn runCase(config: Config) !Outcome {
     const starts = final.starts - before.starts;
     const finishes = final.extraction_finishes - before.extraction_finishes;
     const handovers = final.handovers - before.handovers;
-    std.mem.sort(u64, live_samples.items, {}, std.sort.asc(u64));
-    const median_live = if (live_samples.items.len == 0) before.live else live_samples.items[(live_samples.items.len - 1) / 2];
+    const occupancy = Occupancy.summarize(live_samples.items, config.active_limit);
     std.debug.print("quarry_turnover pattern={s} sites={d} clock={s} observers={s} clients={d} step_ms={d} sim_s={d:.3} wall_s={d:.3} process_cpu_s={d:.3} sim_per_wall={d:.3} starts={d} finishes={d} handovers={d} starts_per_wall_s={d:.2} finishes_per_wall_s={d:.2} handovers_per_wall_s={d:.2} starts_per_sim_s={d:.2} handovers_per_sim_s={d:.2} handovers_per_cpu_s={d:.2}\n", .{
         @tagName(config.pattern), config.sites, if (config.realtime) "realtime" else "controlled", @tagName(config.observers),                     observers.len,                                    config.step_ms,                                    sim_seconds,                                   wall_seconds,                                     cpu_seconds,                                                      sim_seconds / wall_seconds,
         starts,                   finishes,     handovers,                                         @as(f64, @floatFromInt(starts)) / wall_seconds, @as(f64, @floatFromInt(finishes)) / wall_seconds, @as(f64, @floatFromInt(handovers)) / wall_seconds, @as(f64, @floatFromInt(starts)) / sim_seconds, @as(f64, @floatFromInt(handovers)) / sim_seconds, @as(f64, @floatFromInt(handovers)) / @max(cpu_seconds, 0.000001),
     });
-    std.debug.print("quarry_state pattern={s} sites={d} observers={s} total_distinct_cargo={d} drained={d} stock={d} incoming={d} live={d} extracting={d} retained={d} completed_retained={d} peak_live={d} peak_extracting={d} peak_retained={d} peak_completed_retained={d} remaining={d} sampled_min_live={d} sampled_median_live={d} sampled_max_live={d} samples={d} samples_at_active_limit={d} full_samples={d} full_sample_period_ms={d} candidates_per_start={d:.2} max_candidates={d} min_haul_ms={d} max_haul_ms={d} peak_completed_retained_at_ms={d}\n", .{
-        @tagName(config.pattern),                                                                        config.sites,                 @tagName(config.observers), final.starts,              f.drained,                                   final.stock, final.incoming, final.live, final.extracting, final.retained, final.completed_retained, final.metrics.peak_live, final.metrics.peak_extracting, final.metrics.peak_retained, final.metrics.peak_completed_retained, final.remaining, minimum_live, median_live, maximum_live, samples, samples_at_active_limit, full_samples, config.full_sample_ms,
+    std.debug.print("quarry_state pattern={s} sites={d} observers={s} total_distinct_cargo={d} drained={d} stock={d} incoming={d} live={d} extracting={d} retained={d} completed_retained={d} peak_live={d} peak_extracting={d} peak_retained={d} peak_completed_retained={d} remaining={d} sampled_min_live={?d} sampled_median_live={?d} sampled_max_live={?d} samples={d} samples_at_active_limit={d} full_samples={d} full_sample_period_ms={d} candidates_per_start={d:.2} max_candidates={d} min_haul_ms={d} max_haul_ms={d} peak_completed_retained_at_ms={d}\n", .{
+        @tagName(config.pattern),                                                                        config.sites,                 @tagName(config.observers), final.starts,              f.drained,                                   final.stock, final.incoming, final.live, final.extracting, final.retained, final.completed_retained, final.metrics.peak_live, final.metrics.peak_extracting, final.metrics.peak_retained, final.metrics.peak_completed_retained, final.remaining, occupancy.minimum, occupancy.median, occupancy.maximum, occupancy.samples, occupancy.at_limit, full_samples, config.full_sample_ms,
         @as(f64, @floatFromInt(final.metrics.candidate_visits)) / @as(f64, @floatFromInt(final.starts)), final.metrics.max_candidates, final.metrics.min_haul_ms,  final.metrics.max_haul_ms, final.metrics.peak_completed_retained_at_ms,
     });
     std.debug.print("quarry_pressure pattern={s} sites={d} observers={s} sampled_max_due={d} sampled_oldest_overdue_ms={d} max_event_overdue_ms={d} sampled_max_pending={d} sampled_max_ingress={d} sampled_oldest_command_ms={d} max_client_backlog={d} sampled_capacity_quarries={d} retention_blocks={d} examinations={d} graph_pairs={d} attempts={d} failures={d} indexed_sources={d} tracked_used_bytes={d} tracked_peak_bytes={d} terrain_live_peak_bytes={d} publication_peak_bytes={d} sample_cpu_ms={d:.3} quiet_steps={d} quiet_examinations={d} autosaves_requested={d} durable_sequence={d}\n", .{
@@ -871,6 +897,30 @@ fn seconds(ns: i96) f64 {
     return @as(f64, @floatFromInt(ns)) / std.time.ns_per_s;
 }
 
+test "quarry workload regression occupancy statistics share only the turnover sample population" {
+    var below_fill = [_]u64{ 9, 7, 8 };
+    const below = Occupancy.summarize(&below_fill, 10);
+    try std.testing.expectEqual(@as(?u64, 7), below.minimum);
+    try std.testing.expectEqual(@as(?u64, 8), below.median);
+    try std.testing.expectEqual(@as(?u64, 9), below.maximum);
+    try std.testing.expectEqual(@as(usize, 3), below.samples);
+    try std.testing.expectEqual(@as(usize, 0), below.at_limit);
+    var capped = [_]u64{ 10, 8, 10, 9 };
+    const at_cap = Occupancy.summarize(&capped, 10);
+    try std.testing.expectEqual(@as(?u64, 8), at_cap.minimum);
+    try std.testing.expectEqual(@as(?u64, 9), at_cap.median);
+    try std.testing.expectEqual(@as(?u64, 10), at_cap.maximum);
+    try std.testing.expectEqual(@as(usize, 4), at_cap.samples);
+    try std.testing.expectEqual(@as(usize, 2), at_cap.at_limit);
+    var no_samples: [0]u64 = .{};
+    const empty = Occupancy.summarize(&no_samples, 10);
+    var buffer: [128]u8 = undefined;
+    const reported = try std.fmt.bufPrint(&buffer, "min={?d} median={?d} max={?d} samples={d} at_limit={d}", .{
+        empty.minimum, empty.median, empty.maximum, empty.samples, empty.at_limit,
+    });
+    try std.testing.expectEqualStrings("min=null median=null max=null samples=0 at_limit=0", reported);
+}
+
 test "quarry workload regression fences the admitted time before declaring a quiet worker" {
     const layout = try engine.WorldLayout.init(.{ .size_in_chunks = @bitCast(world_chunks) });
     // No executor or terrain is needed to exercise the stale-turn predicate.
@@ -932,6 +982,30 @@ const RegressionFixture = struct {
         self.temporary.cleanup();
     }
 };
+
+test "quarry workload regression image refusal reports the cut before capture and can retry" {
+    const ByteLimit = struct {
+        fn set(service: *Service, limit: usize) !void {
+            service.store.?.limits.warehouses.max_bytes = limit;
+        }
+    };
+    var fixture: RegressionFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const world = &fixture.world;
+    const old_limits = world.store.limits.warehouses;
+    defer world.store.limits.warehouses = old_limits;
+    const required = try warehouse_wire.encodedSize(1, 0);
+    try onWorker(world.service.?, required - 1, ByteLimit.set);
+    const next_intent = world.service.?.next_intent.load(.acquire);
+    try std.testing.expectError(error.Capacity, save(world, "image_refusal_probe"));
+    try std.testing.expectEqual(next_intent, world.service.?.next_intent.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 0), world.store.sequence);
+    try std.testing.expectEqual(null, world.service.?.job);
+    try onWorker(world.service.?, old_limits.max_bytes, ByteLimit.set);
+    try save(world, "after_image_refusal");
+    try std.testing.expectEqual(@as(u64, 1), world.store.sequence);
+}
 
 test "quarry workload regression light counters agree with full source and cargo scans across both phases" {
     var fixture: RegressionFixture = undefined;

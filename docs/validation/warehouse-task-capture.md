@@ -32,6 +32,8 @@ of at most eight chunk references per warehouse is sorted and checked. There are
 no growing scratch maps, historical-ID walks or per-task scratch allocations.
 Endpoint lookup is a binary search of sorted warehouse IDs. On this native build
 the warehouse/aggregate entry is 80 bytes and a claim reference is 16 bytes.
+The maximum comes from `warehouse_claims.max_chunks_per_warehouse`, shared by the
+geometry containers, validator allocation, scratch reservation and boundary tests.
 
 Service restore still builds the actual live ledger, extraction counts and
 deadline heap once. It still checks the saved tasks against the coherent world:
@@ -160,6 +162,11 @@ start/finish/handover counters and the warehouse/quarry aggregates between full
 checks every five seconds; filled, final and restored cuts always get full checks.
 Heap pressure counts skip the scan when the earliest event is in the future.
 All sampling CPU remains included in process CPU and is separately reported.
+Occupancy min/median/max, sample count and at-cap count all describe turnover
+samples only; the filled cut is separate. An empty turnover population reports
+`null` for all three occupancy values and zero counts. The retained runs below
+actually sampled their published extrema, so the review correction aligning
+these populations does not change their recorded values.
 
 | Measurement | Full validation each sample | Full validation every 5 s |
 | --- | ---: | ---: |
@@ -252,6 +259,18 @@ limits. An isolated writable global Zig cache can be supplied with
 Raw commands, all samples and build summaries are retained in
 [the benchmark record](warehouse-task-capture-benchmark.txt).
 
+An image-byte refusal is reported from the codec probe before capture, including
+its cut label, warehouse/active counts, required wire bytes and configured image
+limit. The fast retry regression emits, for example:
+
+```text
+quarry_image_refused pattern=dense sites=1 label=image_refusal_probe warehouses=1 active=0 required_bytes=99 image_limit_bytes=98 error=Capacity
+```
+
+This remains separate from `quarry_capture_refused`, which reports a working
+budget refusal after the image probe succeeds. The image refusal consumes no
+capture intent, and both failures preserve the preceding durable cut.
+
 ## Focused checks before the review freeze
 
 ```sh
@@ -279,6 +298,21 @@ an empty image under a 100,000-task configured cap needs no allocation. Native
 aggregate hash rounding is tested at capacity boundaries and at the full shipping
 capacity. Existing authority, torn-write, failed-writer, retry and coherent-reopen
 regressions remain in the focused runs.
+
+Review follow-up adds a focused occupancy regression in which every turnover
+sample is below the filled cap, an even-sized sample set with two at-cap values,
+and an empty sample set. Min/max, lower-median, count and at-cap count now share
+that exact population. A codec image-limit regression checks the cut-specific
+diagnostic, unchanged intent/durable sequence on refusal and successful retry.
+The shared claim-entry maximum leaves the measured native sizes and scratch
+reservation unchanged. The review-focused warehouse/persistence/harness run
+passes 84/84 checks, and the final harness-only rerun passes 15/15 checks:
+
+```sh
+zig build test-quarry-workload test-warehouse test-persistence \
+  -Doptimize=ReleaseSafe -Dtest-filter=warehouse -j3 --summary all
+zig build test-quarry-workload -Doptimize=ReleaseSafe -j3 --summary all
+```
 
 The normal build and full-suite results are reported with the change after the
 code/documentation freeze. The heavy benchmarks remain opt-in and outside normal

@@ -710,7 +710,7 @@ test "warehouse native capacity bounds 4096 simultaneous deliveries and eight di
         reference_count += list.items.len;
         reference_capacity += list.capacity;
     }
-    try std.testing.expectEqual(@as(usize, 4096 * 8), reference_count);
+    try std.testing.expectEqual(identities.len * claims_module.max_chunks_per_warehouse, reference_count);
     try std.testing.expectEqual(reference_count, reference_capacity);
     try std.testing.expectEqual(@as(u32, 4096), state.delivery_state.records.count());
     std.debug.print("\nwarehouse cap native retained={d} estimate={d}; record={d} layout={d} delivery={d} ref={d}; capacities warehouse={d} layout={d} delivery={d} chunk={d} refs={d}\n", .{ live_bytes, state.estimatedOwnedBytes(), @sizeOf(Record), @sizeOf(layout.Layout), @sizeOf(deliveries.Delivery), @sizeOf(claims_module.Reference), state.records.capacity(), state.layouts.capacity(), state.delivery_state.records.capacity(), state.claims.by_chunk.capacity(), reference_capacity });
