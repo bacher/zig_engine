@@ -378,6 +378,7 @@ const Observer = struct {
     unavailable: u64 = 0,
     peak_jobs: usize = 0,
     cpu_ns: i96 = 0,
+    active_identity_checks: u64 = 0,
     task_packages: u64 = 0,
     allocated_bytes: u64 = 0,
     max_package_bytes: usize = 0,
@@ -420,6 +421,7 @@ const Observer = struct {
             var packet_rows: usize = 0;
             var packet_pages: usize = 0;
             var packet_history: usize = 0;
+            var packet_active: usize = 0;
             for (package.quarry_jobs.items) |update| {
                 switch (update.data) {
                     .baseline => self.baselines += 1,
@@ -437,10 +439,12 @@ const Observer = struct {
                 packet_rows += update.work.records;
                 packet_pages += update.work.pages;
                 packet_history += update.work.history;
+                packet_active += update.work.active_checks;
                 _ = try self.cache.apply(a, update);
                 self.peak_jobs = @max(self.peak_jobs, self.cache.jobs.count());
                 self.max_apply_records = @max(self.max_apply_records, self.cache.last_work.records);
             }
+            self.active_identity_checks += packet_active;
             self.task_packages += @intFromBool(package.quarry_gate != null);
             self.allocated_bytes += packet_bytes;
             self.max_package_bytes = @max(self.max_package_bytes, packet_bytes);
@@ -448,7 +452,7 @@ const Observer = struct {
             self.max_package_pages = @max(self.max_package_pages, packet_pages);
             self.max_package_history = @max(self.max_package_history, packet_history);
             if (packet_bytes > @sizeOf(service_module.ResponsePackage) + job_stream.maximum_payload_bytes or packet_rows > job_stream.regions_per_package * job_stream.page_size or
-                packet_pages > job_stream.regions_per_package or packet_history > job_stream.regions_per_package * job_stream.history_limit or
+                packet_pages > job_stream.regions_per_package or packet_history > job_stream.regions_per_package * job_stream.history_limit or packet_active > job_stream.regions_per_package * job_stream.history_limit or
                 self.max_apply_records > Cache.maximum_record_work) return error.WorkloadPublicationBound;
         }
         var regions = self.cache.regions.iterator();
@@ -483,6 +487,7 @@ const ObserverCounters = struct {
     cpu_ns: i96 = 0,
     replicas: usize = 0,
     regions: usize = 0,
+    active_identity_checks: u64 = 0,
     task_packages: u64 = 0,
     allocated_bytes: u64 = 0,
     max_package_bytes: usize = 0,
@@ -506,6 +511,7 @@ const ObserverCounters = struct {
             result.checks += observer.checks;
             result.unavailable += observer.unavailable;
             result.peak_jobs += observer.peak_jobs;
+            result.active_identity_checks += observer.active_identity_checks;
             result.task_packages += observer.task_packages;
             result.allocated_bytes += observer.allocated_bytes;
             result.max_package_bytes = @max(result.max_package_bytes, observer.max_package_bytes);
@@ -531,6 +537,7 @@ const ObserverCounters = struct {
             .checks = self.checks - before.checks,
             .unavailable = self.unavailable - before.unavailable,
             .peak_jobs = self.peak_jobs,
+            .active_identity_checks = self.active_identity_checks - before.active_identity_checks,
             .task_packages = self.task_packages - before.task_packages,
             .allocated_bytes = self.allocated_bytes - before.allocated_bytes,
             .max_package_bytes = self.max_package_bytes,
@@ -1014,8 +1021,8 @@ fn reportClients(a: std.mem.Allocator, config: Config, editor: *Editor, observer
 }
 
 fn reportObservers(config: Config, count: usize, window: []const u8, elapsed: Stamp, value: ObserverCounters) void {
-    std.debug.print("quarry_observers pattern={s} sites={d} observers={s} clients={d} window={s} wall_s={d:.3} process_cpu_s={d:.6} task_owned_bytes={d} task_rows={d} packages={d} resyncs={d} replica_jobs={d} client_pump_cpu_ms={d:.3} task_packages={d} task_allocated_bytes={d} lifetime_max_packet_bytes={d} lifetime_max_packet_rows={d} lifetime_max_packet_page_slots={d} lifetime_max_packet_history_entries={d} lifetime_max_client_record_visits={d} subscribed_regions={d} baseline_queries={d} delta_queries={d} check_queries={d} unavailable_queries={d} lifetime_peak_replica_jobs={d}\n", .{
-        @tagName(config.pattern), config.sites, @tagName(config.observers), count, window, seconds(elapsed.wall), seconds(elapsed.cpu), value.bytes, value.rows, value.packages, value.resyncs, value.replicas, ms(value.cpu_ns), value.task_packages, value.allocated_bytes, value.max_package_bytes, value.max_package_rows, value.max_package_pages, value.max_package_history, value.max_apply_records, value.regions, value.baselines, value.deltas, value.checks, value.unavailable, value.peak_jobs,
+    std.debug.print("quarry_observers pattern={s} sites={d} observers={s} clients={d} window={s} wall_s={d:.3} process_cpu_s={d:.6} task_owned_bytes={d} task_rows={d} packages={d} resyncs={d} replica_jobs={d} client_pump_cpu_ms={d:.3} task_packages={d} task_allocated_bytes={d} lifetime_max_packet_bytes={d} lifetime_max_packet_rows={d} lifetime_max_packet_page_slots={d} lifetime_max_packet_history_entries={d} lifetime_max_client_record_visits={d} subscribed_regions={d} baseline_queries={d} delta_queries={d} check_queries={d} unavailable_queries={d} lifetime_peak_replica_jobs={d} active_identity_checks={d}\n", .{
+        @tagName(config.pattern), config.sites, @tagName(config.observers), count, window, seconds(elapsed.wall), seconds(elapsed.cpu), value.bytes, value.rows, value.packages, value.resyncs, value.replicas, ms(value.cpu_ns), value.task_packages, value.allocated_bytes, value.max_package_bytes, value.max_package_rows, value.max_package_pages, value.max_package_history, value.max_apply_records, value.regions, value.baselines, value.deltas, value.checks, value.unavailable, value.peak_jobs, value.active_identity_checks,
     });
 }
 

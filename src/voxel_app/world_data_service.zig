@@ -22893,17 +22893,20 @@ const RegionalQuarryTest = struct {
             var bytes = package.quarry_jobs.capacity * @sizeOf(quarry_job_stream.Update);
             var pages: usize = 0;
             var history: usize = 0;
+            var active_checks: usize = 0;
             var rows: usize = 0;
             for (package.quarry_jobs.items) |update| {
                 bytes += update.ownedBytes() - @sizeOf(quarry_job_stream.Update);
                 pages += update.work.pages;
                 history += update.work.history;
+                active_checks += update.work.active_checks;
                 rows += update.work.records;
             }
             try std.testing.expect(package.quarry_jobs.items.len <= quarry_job_stream.regions_per_package);
             try std.testing.expect(bytes <= quarry_job_stream.maximum_payload_bytes);
             try std.testing.expect(pages <= quarry_job_stream.regions_per_package);
             try std.testing.expect(history <= quarry_job_stream.regions_per_package * quarry_job_stream.history_limit);
+            try std.testing.expect(active_checks <= quarry_job_stream.regions_per_package * quarry_job_stream.history_limit);
             try std.testing.expect(rows <= quarry_job_stream.regions_per_package * quarry_job_stream.page_size);
             if (drop or !self.cache.acceptSession(package.world_session)) continue;
             if (package.quarry_time) |reference| self.cache.acceptTime(reference);

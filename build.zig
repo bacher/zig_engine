@@ -324,7 +324,9 @@ pub fn build(b: *std.Build) void {
     quarry_publication_benchmark.root_module.linkLibrary(voxel_engine_lib);
     quarry_publication_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
     quarry_publication_benchmark.root_module.addImport("zmath", zmath.module("root"));
-    b.step("bench-quarry-publication", "Measure bounded dense regional joins, holes and client deltas (ReleaseFast; synthetic)").dependOn(&b.addRunArtifact(quarry_publication_benchmark).step);
+    const run_quarry_publication_benchmark = b.addRunArtifact(quarry_publication_benchmark);
+    run_quarry_publication_benchmark.has_side_effects = true; // Timings must execute on every invocation.
+    b.step("bench-quarry-publication", "Measure bounded dense regional joins, holes and client deltas (ReleaseFast; synthetic)").dependOn(&run_quarry_publication_benchmark.step);
 
     const packed_geometry_tests = b.addTest(.{
         .filters = test_filters,
@@ -475,7 +477,9 @@ pub fn build(b: *std.Build) void {
     quarry_workload_benchmark.root_module.linkLibrary(voxel_engine_lib);
     quarry_workload_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
     quarry_workload_benchmark.root_module.addImport("zmath", zmath.module("root"));
-    b.step("bench-quarry-workload", "Measure automatic quarry service work with explicit optional probe limits (ReleaseFast; see docs/validation/quarry-workload.md)").dependOn(&b.addRunArtifact(quarry_workload_benchmark).step);
+    const run_quarry_workload_benchmark = b.addRunArtifact(quarry_workload_benchmark);
+    run_quarry_workload_benchmark.has_side_effects = true; // A benchmark must not replay cached test output.
+    b.step("bench-quarry-workload", "Measure automatic quarry service work with explicit optional probe limits (ReleaseFast; see docs/validation/quarry-workload.md)").dependOn(&run_quarry_workload_benchmark.step);
 
     const quarry_workload_tests = b.addTest(.{
         .filters = &.{"quarry workload regression"},

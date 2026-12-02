@@ -53,9 +53,13 @@ pub const Record = struct {
 pub const Change = union(enum) {
     accepted: Record,
     phase: Record,
-    completed: Record,
+    completed: struct { record: Record, cut: u64 },
     /// Membership changed; the authority has made no completion claim.
     left: Identity,
+    /// Preserve this historical revision slot without replaying an active DTO
+    /// whose identity is no longer active at the envelope construction cut.
+    /// This is neither a membership departure nor a completion claim.
+    superseded,
 };
 /// A constant-size observer cursor. A sweep reads current pages independently;
 /// its starting revision is replayed afterward, never a private row snapshot.
@@ -88,7 +92,7 @@ pub const Update = struct {
     page_revision: u64 = 0,
     /// Actual bounded index work, including empty directory slots. Hash-table
     /// lookups/allocator growth are separate from row/history examinations.
-    work: struct { pages: u16 = 0, history: u16 = 0, records: u16 = 0 } = .{},
+    work: struct { pages: u16 = 0, history: u16 = 0, records: u16 = 0, active_checks: u16 = 0 } = .{},
     data: union(enum) {
         baseline: []Record,
         changes: struct { base_revision: u64, values: []Change },
@@ -318,7 +322,7 @@ pub const Index = struct {
         value.status = .completed;
         value.cargo = 0;
         for (entry.regions) |item| {
-            try self.regions.getPtr(item.region).?.remove(a, item.page, id, .{ .completed = value });
+            try self.regions.getPtr(item.region).?.remove(a, item.page, id, .{ .completed = .{ .record = value, .cut = self.cut } });
             self.prune(a, item.region);
         }
         _ = self.jobs.remove(id);
@@ -361,11 +365,26 @@ pub const Index = struct {
             var end = first + 1;
             while (end < history.len and history[end].page == history[first].page) : (end += 1) {}
             const values = try a.alloc(Change, end - first);
-            for (values, history[first..end]) |*value, logged| value.* = logged.change;
+            var active_checks: u16 = 0;
+            for (values, history[first..end]) |*value, logged| {
+                value.* = logged.change;
+                switch (logged.change) {
+                    .accepted, .phase => |record| {
+                        active_checks += 1;
+                        const active = self.jobs.getPtr(record.identity.id);
+                        // Envelopes formed after terminal-floor advancement
+                        // must not launder an old active history payload through
+                        // their newer construction cut. IDs never reopen after
+                        // authoritative completion within a world session.
+                        if (active == null or !std.meta.eql(active.?.record.identity, record.identity)) value.* = .superseded;
+                    },
+                    else => {},
+                }
+            }
             result.page = history[first].page;
             result.page_revision = history[end - 1].page_revision;
             result.data = .{ .changes = .{ .base_revision = history[first].page_revision - 1, .values = values } };
-            result.work = .{ .history = @intCast(@min(history.len, end + 1)), .records = @intCast(values.len) };
+            result.work = .{ .history = @intCast(@min(history.len, end + 1)), .records = @intCast(values.len), .active_checks = active_checks };
             cursor.revision = history[end - 1].revision;
         } else {
             if (cursor.next_page >= cursor.end_page) {

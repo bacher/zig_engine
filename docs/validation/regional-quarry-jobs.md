@@ -60,7 +60,11 @@ independently; a new or slow observer can see stable work while another page kee
 changing. After the last page, bounded shared history replays changes since the
 starting revision. A history gap starts another sweep without clearing installed
 stable pages. A partially overlapping history skips the prefix already included
-in a page baseline. Once activity settles and packets are consumed, this converges
+in a page baseline. Each historical active identity is checked against the valid
+active index at envelope construction; retired payloads become no-op revision
+slots, never false membership departures or revived jobs. A proven-new page with
+base revision zero initializes empty only within a contiguous, established epoch
+stream, preserving accepted-change provenance. Once activity settles and packets are consumed, this converges
 to every current row and membership, including newly allocated and emptied pages.
 
 The shared directory reuses vacant slots and keeps versions for empty slots.
@@ -86,8 +90,12 @@ release that interest's complete visible set.
 
 Completions fence identity across overlapping endpoints and pages. The client
 retains at most 128 tombstones plus one 32-change batch. Before retiring identities
-it raises a minimum accepted packet cut. Installed terminal identities keep their
-completed status; every older active packet is rejected. Raising this floor does
+it raises a minimum accepted packet cut. Completions retain their original event
+cut, so a newly wrapped old terminal cannot regain a fresh deduplication lifetime.
+An already-visible active job still receives its first truthful completion even
+if an unrelated floor advanced first. Installed terminal identities keep their
+completed status; every older active packet is rejected, and freshly constructed
+history cannot reintroduce an identity absent from the active index. Raising this floor does
 not discard unrelated stable pages or restart a dense join. New interests inherit
 the floor. Neither deadlines nor a missing baseline row invent a completion.
 Presentation departure notifications remain capped at 64 with an overflow flag.
@@ -108,13 +116,13 @@ extraction places or warehouse handovers.
 
 A baseline carries at most 64 records; a delta carries at most 32 changes from one
 page. A publication query examines one directory slot or at most 32 shared history
-entries. A task lease contains at most 16 envelopes, including empty page slots.
-On this native arm64 build, records are 184 bytes, changes 192 bytes and envelopes
+entries plus 32 exact active-identity lookups. A task lease contains at most 16 envelopes, including empty page slots.
+On this native arm64 build, records are 184 bytes, changes 200 bytes and envelopes
 144 bytes. Including the 192-byte `ResponsePackage` header and all reserved
 envelope storage, the maximum task package is:
 
 ```text
-192 + 16 * (144 + max(64 * 184, 32 * 192)) = 190,912 bytes
+192 + 16 * (144 + max(64 * 184, 32 * 200)) = 190,912 bytes
 ```
 
 The separate per-client gate is 104 bytes. These are native owned values/arrays,
@@ -178,6 +186,9 @@ The regional cases exercise:
   burst, new pages and missing middle/final packets, shorter index epochs, stable
   page progress through hot overflow and terminal-floor advancement, overlapping
   history replay, separate-page terminal fencing and client page-allocation retries.
+  Review regressions cover freshly constructed historical active rows after terminal
+  retirement, split/dropped follow-ups, late first versus duplicate completions,
+  valid old running jobs, and accepted provenance on new and reused pages.
 - Envelope and baseline OOM while the heartbeat is already due, repeated retry
   attempts under the failing allocator, no self-wake or subscription scan during
   backoff, and authoritative handover while observation cannot allocate.

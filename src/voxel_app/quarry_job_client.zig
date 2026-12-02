@@ -156,12 +156,22 @@ pub const Cache = struct {
 
     fn completion(self: *Cache, record: stream.Record, cut: u64) void {
         var already_completed = false;
+        var first_visible_completion = false;
         if (self.jobs.getPtr(record.identity)) |entry| {
             already_completed = entry.record.status == .completed;
+            first_visible_completion = !already_completed;
             entry.record = record;
         }
-        if (self.terminals.contains(record.identity) or cut < self.minimum_cut) return;
-        if (cut > self.minimum_cut) self.terminals.putAssumeCapacity(record.identity, cut);
+        if (self.terminals.contains(record.identity)) return;
+        if (cut <= self.minimum_cut) {
+            // An unseen old terminal may be forgotten, but a currently visible
+            // active job still deserves its first truthful completion. Marking
+            // that entry above prevents a second notification while referenced;
+            // after release its original cut remains behind the packet floor.
+            if (first_visible_completion) self.notify(.{ .identity = record.identity, .reason = .completed, .record = record });
+            return;
+        }
+        self.terminals.putAssumeCapacity(record.identity, cut);
         if (!already_completed) self.notify(.{ .identity = record.identity, .reason = .completed, .record = record });
     }
 
@@ -259,6 +269,11 @@ pub const Cache = struct {
         const old_page = region.pages.getPtr(update.page);
         const same_epoch = old_page != null and old_page.?.epoch == update.epoch;
         const duplicate_page = same_epoch and old_page.?.revision != null and update.page_revision <= old_page.?.revision.?;
+        // A contiguous, established epoch stream proves this next directory
+        // slot has never contained an installed membership. Existing slots,
+        // gaps and a new epoch must retain the normal baseline repair path.
+        const new_page = update.data == .changes and old_page == null and !new_epoch and contiguous and
+            !region.resync and region.revision != null and update.page == region.high_water and update.data.changes.base_revision == 0;
         var replayed: usize = 0;
         if (update.data == .changes) {
             const changes = update.data.changes;
@@ -271,7 +286,7 @@ pub const Cache = struct {
             }
         }
         if (!duplicate_page and ((same_epoch and update.page_revision < old_page.?.fence_revision) or
-            (update.data == .changes and (!same_epoch or old_page.?.revision != update.data.changes.base_revision + replayed))))
+            (update.data == .changes and !new_page and (!same_epoch or old_page.?.revision != update.data.changes.base_revision + replayed))))
         {
             if (same_epoch) {
                 old_page.?.fence_revision = @max(old_page.?.fence_revision, update.page_revision);
@@ -298,8 +313,8 @@ pub const Cache = struct {
                 }
             } else {
                 if (update.data.changes.values.len > stream.history_limit) return error.InvalidJobRecord;
-                self.last_work.records += old_page.?.records.count() + update.data.changes.values.len;
-                replacement = try old_page.?.records.clone(a);
+                self.last_work.records += (if (new_page) @as(usize, 0) else old_page.?.records.count()) + update.data.changes.values.len;
+                if (!new_page) replacement = try old_page.?.records.clone(a);
                 for (update.data.changes.values[replayed..]) |change| switch (change) {
                     .accepted, .phase => |record| {
                         if (!self.matches(record) or record.status == .completed) return error.InvalidJobRecord;
@@ -309,8 +324,9 @@ pub const Cache = struct {
                         }
                         try replacement.put(a, record.identity.id, record);
                     },
-                    .completed => |record| {
-                        if (!self.matches(record) or record.status != .completed or record.cargo != 0) return error.InvalidJobRecord;
+                    .completed => |event| {
+                        const record = event.record;
+                        if (!self.matches(record) or record.status != .completed or record.cargo != 0 or event.cut == 0 or event.cut > update.cut) return error.InvalidJobRecord;
                         completions += 1;
                         _ = replacement.remove(record.identity.id);
                     },
@@ -318,6 +334,7 @@ pub const Cache = struct {
                         if (identity.world_session != self.world_session) return error.InvalidJobRecord;
                         _ = replacement.remove(identity.id);
                     },
+                    .superseded => {},
                 };
                 if (replacement.count() > stream.page_size) return error.InvalidJobRecord;
             }
@@ -328,7 +345,7 @@ pub const Cache = struct {
             const result = region.pages.getOrPutAssumeCapacity(update.page);
             if (!result.found_existing) result.value_ptr.* = .{};
             const page = result.value_ptr;
-            if (update.data == .changes) for (update.data.changes.values[replayed..]) |change| if (change == .completed) self.completion(change.completed, update.cut);
+            if (update.data == .changes) for (update.data.changes.values[replayed..]) |change| if (change == .completed) self.completion(change.completed.record, change.completed.cut);
             self.last_work.records += page.records.count() + replacement.count();
             var old_records = page.records.valueIterator();
             while (old_records.next()) |record| if (!replacement.contains(record.identity.id)) self.release(record.*, if (update.data == .baseline) .resync else .left_interest);
@@ -782,39 +799,41 @@ test "regional quarry sparse high water directory holes and shorter epoch cleanu
 
 test "regional quarry page delta OOM retries preserve other pages and first seen provenance" {
     const a = std.testing.allocator;
-    var reached_success = false;
-    for (0..20) |fail_at| {
-        var index: stream.Index = .{};
-        defer index.deinit(a);
-        try index.watch(a, 3);
-        for (1..129) |id| try index.upsert(a, testRecord(@intCast(id)), &.{3});
-        var cache: Cache = .{};
-        defer cache.deinit(a);
-        _ = cache.acceptSession(7);
-        cache.acceptTime(.{ .time = .{ .milliseconds = 200 }, .paused = false });
-        try cache.subscribe(a, 3, 1);
-        try applyCurrent(&cache, &index, 3);
-        var value = testRecord(1);
-        value.status = .hauling;
-        try index.upsert(a, value, &.{3});
-        const update = try index.publication(a, 3, 1, testCursor(cache.regions.get(3).?));
-        defer update.deinit(a);
-        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_at });
-        _ = cache.apply(failing.allocator(), update) catch |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            try std.testing.expectEqual(.extracting, cache.jobs.get(value.identity).?.record.status);
-            try std.testing.expectEqual(@as(u32, 128), cache.jobs.count());
-            _ = try cache.apply(a, update);
-            try std.testing.expectEqual(.hauling, cache.jobs.get(value.identity).?.record.status);
-            continue;
-        };
-        reached_success = true;
-        try std.testing.expectEqual(.baseline, cache.jobs.get(value.identity).?.first_seen);
-        try std.testing.expectEqual(@as(u64, 200), cache.jobs.get(value.identity).?.observed_at.?.time.milliseconds);
-        try std.testing.expectEqual(.extracting, cache.jobs.get(testRecord(128).identity).?.record.status);
-        break;
+    for ([_]bool{ false, true }) |new_page| {
+        var reached_success = false;
+        for (0..20) |fail_at| {
+            var index: stream.Index = .{};
+            defer index.deinit(a);
+            try index.watch(a, 3);
+            for (1..129) |id| try index.upsert(a, testRecord(@intCast(id)), &.{3});
+            var cache: Cache = .{};
+            defer cache.deinit(a);
+            _ = cache.acceptSession(7);
+            cache.acceptTime(.{ .time = .{ .milliseconds = 200 }, .paused = false });
+            try cache.subscribe(a, 3, 1);
+            try applyCurrent(&cache, &index, 3);
+            var value = testRecord(if (new_page) 129 else 1);
+            value.status = if (new_page) .extracting else .hauling;
+            try index.upsert(a, value, &.{3});
+            const update = try index.publication(a, 3, 1, testCursor(cache.regions.get(3).?));
+            defer update.deinit(a);
+            var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_at });
+            _ = cache.apply(failing.allocator(), update) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                if (new_page) try std.testing.expect(!cache.jobs.contains(value.identity)) else try std.testing.expectEqual(.extracting, cache.jobs.get(value.identity).?.record.status);
+                try std.testing.expectEqual(@as(u32, 128), cache.jobs.count());
+                _ = try cache.apply(a, update);
+                try std.testing.expectEqual(value.status, cache.jobs.get(value.identity).?.record.status);
+                continue;
+            };
+            reached_success = true;
+            try std.testing.expectEqual(if (new_page) FirstSeen.accepted_change else .baseline, cache.jobs.get(value.identity).?.first_seen);
+            try std.testing.expectEqual(@as(u64, 200), cache.jobs.get(value.identity).?.observed_at.?.time.milliseconds);
+            try std.testing.expectEqual(.extracting, cache.jobs.get(testRecord(128).identity).?.record.status);
+            break;
+        }
+        try std.testing.expect(reached_success);
     }
-    try std.testing.expect(reached_success);
 }
 
 test "regional quarry sweep replays a partially newer page without losing accepted or completion suffixes" {
@@ -970,4 +989,163 @@ test "regional quarry lost middle page and appended directory recover through ov
     try std.testing.expectEqual(.hauling, cache.jobs.get(changed.identity).?.record.status);
     try std.testing.expectEqual(@as(u32, 228), cache.jobs.count());
     try std.testing.expect(!cache.regions.get(3).?.resync);
+}
+
+fn countTargetCompletion(cache: *Cache, identity: stream.Identity) !usize {
+    var count: usize = 0;
+    for (cache.departures[0..cache.departure_count]) |departure| if (std.meta.eql(departure.identity, identity)) {
+        try std.testing.expectEqual(.completed, departure.reason);
+        try std.testing.expectEqual(@as(u16, 0), departure.record.cargo);
+        count += 1;
+    };
+    cache.clearDepartures();
+    return count;
+}
+
+test "regional quarry fresh history envelopes never revive retired terminals or invent departures across split pages" {
+    const a = std.testing.allocator;
+    const Seen = enum { absent_slow, known_phase, first_late_completion };
+    for ([_]Seen{ .absent_slow, .known_phase, .first_late_completion }) |seen| for ([_]bool{ false, true }) |drop_middle| {
+        var index: stream.Index = .{};
+        defer index.deinit(a);
+        var cache: Cache = .{};
+        defer cache.deinit(a);
+        _ = cache.acceptSession(7);
+        for ([_]stream.RegionId{ 3, 5, 7 }) |key| {
+            try index.watch(a, key);
+            try cache.subscribe(a, key, 1);
+        }
+        // Two caught-up endpoints; the slow one already has two actual pages.
+        for (1000..1065) |id| try index.upsert(a, testRecord(@intCast(id)), &.{5});
+        for ([_]stream.RegionId{ 3, 5, 7 }) |key| try applyCurrent(&cache, &index, key);
+        var slow = testCursor(cache.regions.get(5).?);
+        const target = testRecord(1);
+        try index.upsert(a, target, &.{ 3, 5 });
+        try applyCurrent(&cache, &index, 3);
+        if (seen != .absent_slow) {
+            try applyCurrent(&cache, &index, 5);
+            slow = testCursor(cache.regions.get(5).?);
+            var phase = target;
+            phase.status = .hauling;
+            try index.upsert(a, phase, &.{ 3, 5 });
+            try applyCurrent(&cache, &index, 3);
+        }
+        // Keep a genuinely old active acceptance in the same history batch.
+        // A cut-floor-only rejection must not discard this valid long job.
+        const long_running = testRecord(2);
+        try index.upsert(a, long_running, &.{5});
+        var other = testRecord(1000);
+        other.status = .hauling;
+        try index.upsert(a, other, &.{5}); // Splits target history by another page.
+        try index.complete(a, 1);
+        const completion_cut = index.cut;
+        var notifications: usize = 0;
+        if (seen != .first_late_completion) {
+            try applyCurrent(&cache, &index, 3);
+            notifications += try countTargetCompletion(&cache, target.identity);
+        }
+        for (3000..3000 + Cache.terminal_limit + 10) |id| {
+            try index.upsert(a, testRecord(@intCast(id)), &.{7});
+            try applyCurrent(&cache, &index, 7);
+            try index.complete(a, @intCast(id));
+            try applyCurrent(&cache, &index, 7);
+            notifications += try countTargetCompletion(&cache, target.identity);
+        }
+        try std.testing.expect(cache.minimum_cut > completion_cut);
+        try std.testing.expect(!cache.terminals.contains(target.identity));
+        const first = try index.publication(a, 5, 1, slow);
+        defer first.deinit(a);
+        try std.testing.expect(first.cut >= cache.minimum_cut);
+        try std.testing.expect(first.data == .changes);
+        try std.testing.expect(first.data.changes.values[0] == .superseded);
+        try std.testing.expectEqual(@as(u16, 2), first.work.active_checks);
+        _ = try cache.apply(a, first);
+        if (seen == .absent_slow) try std.testing.expect(!cache.jobs.contains(target.identity));
+        if (seen == .known_phase) try std.testing.expectEqual(.completed, cache.jobs.get(target.identity).?.record.status);
+        if (seen == .first_late_completion) try std.testing.expectEqual(.hauling, cache.jobs.get(target.identity).?.record.status);
+        try std.testing.expectEqual(.accepted_change, cache.jobs.get(long_running.identity).?.first_seen);
+        try std.testing.expectEqual(long_running, cache.jobs.get(long_running.identity).?.record);
+        notifications += try countTargetCompletion(&cache, target.identity);
+        const middle = try index.publication(a, 5, 1, first.cursor);
+        defer middle.deinit(a);
+        try std.testing.expect(middle.page != first.page);
+        if (!drop_middle) _ = try cache.apply(a, middle);
+        // Holding/dropping this follow-up cannot expose the retired active DTO.
+        if (seen == .absent_slow) try std.testing.expect(!cache.jobs.contains(target.identity));
+        if (seen == .known_phase) try std.testing.expectEqual(.completed, cache.jobs.get(target.identity).?.record.status);
+        notifications += try countTargetCompletion(&cache, target.identity);
+        const last = try index.publication(a, 5, 1, middle.cursor);
+        defer last.deinit(a);
+        try std.testing.expect(last.data.changes.values[0] == .completed);
+        try std.testing.expectEqual(completion_cut, last.data.changes.values[0].completed.cut);
+        _ = try cache.apply(a, last);
+        if (seen != .first_late_completion) try std.testing.expect(!cache.jobs.contains(target.identity)) else try std.testing.expectEqual(.completed, cache.jobs.get(target.identity).?.record.status);
+        notifications += try countTargetCompletion(&cache, target.identity);
+        try applyCurrent(&cache, &index, 3);
+        try std.testing.expect(!cache.jobs.contains(target.identity));
+        notifications += try countTargetCompletion(&cache, target.identity);
+        try applyCurrent(&cache, &index, 5);
+        try std.testing.expect(!cache.jobs.contains(target.identity));
+        notifications += try countTargetCompletion(&cache, target.identity);
+        try std.testing.expectEqual(@as(usize, 1), notifications);
+        try std.testing.expectEqual(@as(u32, 66), cache.jobs.count());
+    };
+}
+
+test "regional quarry new base zero page preserves accepted provenance while true gaps epochs and reused slots are fenced" {
+    const a = std.testing.allocator;
+    const Mode = enum { contiguous, sequence_gap, nonzero_missing_base, new_epoch };
+    for ([_]Mode{ .contiguous, .sequence_gap, .nonzero_missing_base, .new_epoch }) |mode| {
+        var index: stream.Index = .{};
+        defer index.deinit(a);
+        try index.watch(a, 3);
+        for (1..65) |id| try index.upsert(a, testRecord(@intCast(id)), &.{3});
+        var cache: Cache = .{};
+        defer cache.deinit(a);
+        _ = cache.acceptSession(7);
+        try cache.subscribe(a, 3, 1);
+        try applyCurrent(&cache, &index, 3);
+        try index.upsert(a, testRecord(65), &.{3});
+        var update = try index.publication(a, 3, 1, testCursor(cache.regions.get(3).?));
+        defer update.deinit(a);
+        try std.testing.expectEqual(@as(u32, 1), update.page);
+        try std.testing.expectEqual(@as(u64, 0), update.data.changes.base_revision);
+        switch (mode) {
+            .contiguous => {},
+            .sequence_gap => update.cursor.sequence += 1,
+            .nonzero_missing_base => {
+                update.data.changes.base_revision = 1;
+                update.page_revision += 1;
+            },
+            .new_epoch => {
+                index.epoch += 1;
+                index.cut += 1;
+                update.epoch = index.epoch;
+                update.cursor.epoch = index.epoch;
+                update.cut = index.cut;
+            },
+        }
+        if (mode != .contiguous) {
+            try std.testing.expect(!try cache.apply(a, update));
+            try std.testing.expect(cache.regions.get(3).?.resync);
+            try std.testing.expect(!cache.jobs.contains(testRecord(65).identity));
+            try applyCurrent(&cache, &index, 3);
+            try std.testing.expectEqual(.baseline, cache.jobs.get(testRecord(65).identity).?.first_seen);
+        } else {
+            try std.testing.expect(try cache.apply(a, update));
+            try std.testing.expect(!cache.regions.get(3).?.resync);
+            try std.testing.expectEqual(.accepted_change, cache.jobs.get(testRecord(65).identity).?.first_seen);
+            try std.testing.expectEqual(.baseline, cache.jobs.get(testRecord(1).identity).?.first_seen);
+            try index.complete(a, 65);
+            try applyCurrent(&cache, &index, 3);
+            try index.upsert(a, testRecord(66), &.{3});
+            const reused = try index.publication(a, 3, 1, testCursor(cache.regions.get(3).?));
+            defer reused.deinit(a);
+            try std.testing.expectEqual(@as(u64, 2), reused.data.changes.base_revision);
+            _ = try cache.apply(a, reused);
+            try std.testing.expect(!cache.regions.get(3).?.resync);
+            try std.testing.expectEqual(.accepted_change, cache.jobs.get(testRecord(66).identity).?.first_seen);
+            try std.testing.expectEqual(@as(usize, 2), index.regions.get(3).?.pages.items.len);
+        }
+    }
 }

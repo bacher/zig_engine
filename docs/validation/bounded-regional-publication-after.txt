@@ -1,32 +1,32 @@
-# 2026-12-02 bounded page implementation; native arm64 M4 Max / 64 GiB; compilation outside measurements
+# 2026-12-02 Post-review protocol fixes; native arm64 M4 Max / 64 GiB; compilation outside measurements
 $ zig build bench-quarry-publication -Doptimize=ReleaseFast -j3 --summary all --global-cache-dir /private/tmp/zig-engine-bounded-publication-cache
 
 run test w
-regional_scale_after synthetic=true zig=0.16.0 arch=aarch64 os=macos record_bytes=184 change_bytes=192 envelope_bytes=144 directory_slot_bytes=40 cursor_bytes=56 client_region_bytes=128 client_page_bytes=48 package_header_bytes=192 maximum_task_package_bytes=190912
-regional_join synthetic=true jobs=4096 holes=false directory_pages_per_region=64 memberships=2 packets=8 rows=8192 owned_bytes=1527296 max_packet_bytes=190912 max_packet_page_slots=16 max_packet_rows=1024 max_client_record_visits_per_envelope=128 wall_us=2005 cpu_us=2004 copy_cpu_us=115 install_cpu_us=1882 copy_packet_p50_p95_p99_max_us=10/43/43/43 install_packet_p50_p95_p99_max_us=167/430/430/430
-regional_delta synthetic=true jobs=4096 rows=1 owned_bytes=336 max_client_record_visits=193 copy_p50_p95_p99_us=0/0/3 install_p50_p95_p99_us=3/3/11
-regional_join synthetic=true jobs=4096 holes=true directory_pages_per_region=64 memberships=2 packets=8 rows=2 owned_bytes=20336 max_packet_bytes=2864 max_packet_page_slots=16 max_packet_rows=2 max_client_record_visits_per_envelope=2 wall_us=31 cpu_us=31 copy_cpu_us=10 install_cpu_us=17 copy_packet_p50_p95_p99_max_us=0/4/4/4 install_packet_p50_p95_p99_max_us=2/3/3/3
-regional_join synthetic=true jobs=100000 holes=false directory_pages_per_region=1563 memberships=2 packets=196 rows=200000 owned_bytes=37289216 max_packet_bytes=190912 max_packet_page_slots=16 max_packet_rows=1024 max_client_record_visits_per_envelope=128 wall_us=26101 cpu_us=26085 copy_cpu_us=1321 install_cpu_us=24703 copy_packet_p50_p95_p99_max_us=6/8/18/25 install_packet_p50_p95_p99_max_us=97/130/1580/2891
-regional_delta synthetic=true jobs=100000 rows=1 owned_bytes=336 max_client_record_visits=193 copy_p50_p95_p99_us=0/0/0 install_p50_p95_p99_us=1/1/9
-regional_join synthetic=true jobs=100000 holes=true directory_pages_per_region=1563 memberships=2 packets=196 rows=2 owned_bytes=489584 max_packet_bytes=2864 max_packet_page_slots=16 max_packet_rows=2 max_client_record_visits_per_envelope=2 wall_us=262 cpu_us=262 copy_cpu_us=68 install_cpu_us=169 copy_packet_p50_p95_p99_max_us=0/0/3/4 install_packet_p50_p95_p99_max_us=0/0/12/25
+regional_scale_after synthetic=true zig=0.16.0 arch=aarch64 os=macos record_bytes=184 change_bytes=200 envelope_bytes=144 directory_slot_bytes=40 cursor_bytes=56 client_region_bytes=128 client_page_bytes=48 package_header_bytes=192 maximum_task_package_bytes=190912
+regional_join synthetic=true jobs=4096 holes=false directory_pages_per_region=64 memberships=2 packets=8 rows=8192 owned_bytes=1527296 max_packet_bytes=190912 max_packet_page_slots=16 max_packet_rows=1024 max_client_record_visits_per_envelope=128 wall_us=2133 cpu_us=2128 copy_cpu_us=115 install_cpu_us=2005 copy_packet_p50_p95_p99_max_us=9/37/37/37 install_packet_p50_p95_p99_max_us=174/529/529/529
+regional_delta synthetic=true jobs=4096 rows=1 owned_bytes=344 max_client_record_visits=193 copy_p50_p95_p99_us=0/0/3 install_p50_p95_p99_us=3/3/16
+regional_join synthetic=true jobs=4096 holes=true directory_pages_per_region=64 memberships=2 packets=8 rows=2 owned_bytes=20336 max_packet_bytes=2864 max_packet_page_slots=16 max_packet_rows=2 max_client_record_visits_per_envelope=2 wall_us=33 cpu_us=32 copy_cpu_us=10 install_cpu_us=17 copy_packet_p50_p95_p99_max_us=0/4/4/4 install_packet_p50_p95_p99_max_us=2/3/3/3
+regional_join synthetic=true jobs=100000 holes=false directory_pages_per_region=1563 memberships=2 packets=196 rows=200000 owned_bytes=37289216 max_packet_bytes=190912 max_packet_page_slots=16 max_packet_rows=1024 max_client_record_visits_per_envelope=128 wall_us=29459 cpu_us=29408 copy_cpu_us=2117 install_cpu_us=27235 copy_packet_p50_p95_p99_max_us=7/24/34/34 install_packet_p50_p95_p99_max_us=98/193/1936/3337
+regional_delta synthetic=true jobs=100000 rows=1 owned_bytes=344 max_client_record_visits=193 copy_p50_p95_p99_us=0/0/0 install_p50_p95_p99_us=1/1/11
+regional_join synthetic=true jobs=100000 holes=true directory_pages_per_region=1563 memberships=2 packets=196 rows=2 owned_bytes=489584 max_packet_bytes=2864 max_packet_page_slots=16 max_packet_rows=2 max_client_record_visits_per_envelope=2 wall_us=263 cpu_us=262 copy_cpu_us=68 install_cpu_us=168 copy_packet_p50_p95_p99_max_us=0/0/2/3 install_packet_p50_p95_p99_max_us=0/0/12/25
 regional_memory synthetic=true peak_jobs=1 remaining_jobs=1 filled_index_bytes=4040 sparse_observed_index_bytes=4040 shared_directory_slots=1 shared_directory_capacity=4 shared_directory_bytes=160 remaining_row_capacity=8 shared_history_capacity=0 aggregate_jobs_hash_capacity=8
-regional_memory synthetic=true peak_jobs=4096 remaining_jobs=1 filled_index_bytes=2502688 sparse_observed_index_bytes=1734952 shared_directory_slots=64 shared_directory_capacity=85 shared_directory_bytes=3400 remaining_row_capacity=64 shared_history_capacity=32 aggregate_jobs_hash_capacity=8192
-regional_memory synthetic=true peak_jobs=100000 remaining_jobs=1 filled_index_bytes=46658376 sparse_observed_index_bytes=27471184 shared_directory_slots=1563 shared_directory_capacity=1590 shared_directory_bytes=63600 remaining_row_capacity=32 shared_history_capacity=32 aggregate_jobs_hash_capacity=131072
+regional_memory synthetic=true peak_jobs=4096 remaining_jobs=1 filled_index_bytes=2502688 sparse_observed_index_bytes=1735208 shared_directory_slots=64 shared_directory_capacity=85 shared_directory_bytes=3400 remaining_row_capacity=64 shared_history_capacity=32 aggregate_jobs_hash_capacity=8192
+regional_memory synthetic=true peak_jobs=100000 remaining_jobs=1 filled_index_bytes=46658376 sparse_observed_index_bytes=27471440 shared_directory_slots=1563 shared_directory_capacity=1590 shared_directory_bytes=63600 remaining_row_capacity=32 shared_history_capacity=32 aggregate_jobs_hash_capacity=131072
 regional_client_memory synthetic=true peak_jobs=1 memberships=2 remaining_jobs=1 filled_replica_bytes=7200 sparse_existing_replica_bytes=7200 sparse_fresh_replica_bytes=7200 existing_aggregate_hash_capacity=8 fresh_aggregate_hash_capacity=8 existing_page_map_capacity=8 fresh_page_map_capacity=8
 regional_client_memory synthetic=true peak_jobs=100000 memberships=2 remaining_jobs=1 filled_replica_bytes=111178776 sparse_existing_replica_bytes=33906888 sparse_fresh_replica_bytes=223440 existing_aggregate_hash_capacity=131072 fresh_aggregate_hash_capacity=8 existing_page_map_capacity=2048 fresh_page_map_capacity=2048
 
 Build Summary: 16/16 steps succeeded; 8/8 tests passed
 bench-quarry-publication success
 +- run test 8 pass (8 total) 1s MaxRSS:379M
-   +- compile test ReleaseFast native success 6s MaxRSS:634M
+   +- compile test ReleaseFast native success 6s MaxRSS:628M
       +- WriteFile cached
       +- compile lib engine_wrapped ReleaseFast native cached 87ms MaxRSS:35M
       |  +- WriteFile  cached
-      |  +- compile lib glfw ReleaseFast native cached 121ms MaxRSS:34M
+      |  +- compile lib glfw ReleaseFast native cached 124ms MaxRSS:34M
       |  +- WriteFile cached
-      |  +- compile lib zdawn ReleaseFast native cached 94ms MaxRSS:34M
+      |  +- compile lib zdawn ReleaseFast native cached 87ms MaxRSS:34M
       |  +- WriteFile cached
-      |  +- compile lib imgui ReleaseFast native cached 109ms MaxRSS:34M
+      |  +- compile lib imgui ReleaseFast native cached 112ms MaxRSS:34M
       |  +- compile lib glfw ReleaseFast native (reused)
       |  +- compile lib zdawn ReleaseFast native (reused)
       |  +- compile lib imgui ReleaseFast native (reused)
