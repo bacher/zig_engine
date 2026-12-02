@@ -31,6 +31,8 @@ const Config = struct {
     observer_sites: u32 = options.observer_sites,
     report_ms: u64 = options.report_ms,
     full_sample_ms: u64 = options.full_sample_ms,
+    warmup_ms: u64 = options.warmup_ms,
+    stagger_ms: u64 = options.stagger_ms,
     duration_ms: u64 = options.duration_ms,
     step_ms: u32 = options.step_ms,
     client_period_ms: u32 = options.client_period_ms,
@@ -41,7 +43,8 @@ const Config = struct {
     fn validate(self: Config) !void {
         if (self.sites == 0 or self.sites > 4096 or self.active_limit == 0 or self.image_bytes == 0 or self.step_ms == 0 or self.duration_ms == 0 or
             self.client_period_ms == 0 or self.clients == 0 or self.clients > 16 or
-            (self.pattern == .pinned and self.sites < 2)) return error.InvalidWorkloadOptions;
+            self.stagger_ms > self.warmup_ms or
+            (self.pattern == .pinned and (self.sites < 2 or self.stagger_ms != 0))) return error.InvalidWorkloadOptions;
     }
 
     fn storageLimits(self: Config) storage.Limits {
@@ -57,9 +60,9 @@ test "quarry simulation workload benchmark" {
     if (@import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
     const config: Config = .{};
     try config.validate();
-    std.debug.print("\nquarry_workload version=3 zig={s} optimize={s} arch={s} os={s} allocator=tracked_smp active_delivery_limit={d} warehouse_image_limit_bytes={d} warehouse_limit=4096 pending_commands=256 scheduler_examinations=256 scheduler_starts=16 due_events_per_pass=128 autosave_wall_ms=60000\n", .{
+    std.debug.print("\nquarry_workload version=4 zig={s} optimize={s} arch={s} os={s} allocator=tracked_smp active_delivery_limit={d} warehouse_image_limit_bytes={d} benchmark_active_override={d} benchmark_image_override={d} warehouse_limit=4096 pending_commands=256 scheduler_examinations=256 scheduler_starts=16 due_events_per_pass=128 autosave_wall_ms=60000\n", .{
         @import("builtin").zig_version_string, @tagName(@import("builtin").mode), @tagName(@import("builtin").cpu.arch), @tagName(@import("builtin").os.tag),
-        config.active_limit,                   config.image_bytes,
+        config.active_limit,                   config.image_bytes,                options.active_limit,                  options.image_bytes,
     });
     if (options.suite) {
         if (config.realtime) return error.SuiteUsesControlledTime;
@@ -182,6 +185,7 @@ const Fixture = struct {
     metrics: Bridge.Metrics = .{},
     monitoring_cpu_ns: i96 = 0,
     periodic_save: ?u64 = null,
+    warmup_enabled: u32 = 0,
 
     fn init(self: *Fixture, a: std.mem.Allocator, config: Config, path: [:0]const u8) !void {
         const layout = try engine.WorldLayout.init(.{ .size_in_chunks = @bitCast(world_chunks) });
@@ -221,12 +225,19 @@ const Fixture = struct {
     }
 
     fn seed(service: *Service, self: *Fixture) !void {
+        errdefer |err| {
+            const live = service.budget.?.stats();
+            std.debug.print("quarry_setup_refused pattern={s} sites={d} warehouses={d} quarries={d} live_used_bytes={d} live_peak_bytes={d} live_limit_bytes={d} live_rejections={d} error={s}\n", .{
+                @tagName(self.config.pattern), self.config.sites, service.worker_state.warehouses.records.count(), service.worker_state.zones.records.items.len, live.used, live.peak, service.limits.live_bytes, live.rejections, @errorName(err),
+            });
+        }
         for (self.sites) |site| {
             for (0..5) |y| for (0..5) |x| try Bridge.pallet(service, .{ site.warehouse[0] + @as(u32, @intCast(x)), site.warehouse[1] + @as(u32, @intCast(y)), site.warehouse[2] });
             _ = try Bridge.registerWarehouse(service, site.warehouse);
         }
         for (self.sites) |site| _ = try Bridge.registerQuarry(service, site.bounds);
         if (self.config.pattern == .pinned) try Bridge.enableQuarries(service, false, true);
+        if (self.config.stagger_ms != 0) try Bridge.enableQuarries(service, false, false);
         if (service.worker_state.zones.material_counts.occupied != self.initial_cells) return error.InvalidWorkloadSourceCount;
         service.test_workload_metrics = &self.metrics;
     }
@@ -237,6 +248,24 @@ const Fixture = struct {
 
     fn consume(service: *Service, self: *Fixture) !void {
         self.drained += try Bridge.drainStock(service);
+    }
+
+    const Activation = struct { fixture: *Fixture, elapsed_ms: u64 };
+    fn enableDue(service: *Service, activation: Activation) !void {
+        const self = activation.fixture;
+        if (self.config.stagger_ms == 0 or self.warmup_enabled == self.config.sites) return;
+        for (service.worker_state.zones.records.items, 0..) |record, index| {
+            if (record.enabled or enableDelay(@intCast(index), self.config.stagger_ms) > activation.elapsed_ms) continue;
+            if (try service.worker_state.zones.setEnabled(record.id, true)) {
+                service.quarry_opportunities.wakeQuarry(record.id, false);
+                service.lifecycle.unsaved_work = true;
+                self.warmup_enabled += 1;
+            }
+        }
+    }
+
+    fn beginWindow(service: *Service, self: *Fixture) !void {
+        self.metrics.beginWindow(service.worker_state.time.milliseconds);
     }
 
     fn sample(self: *Fixture) !Snapshot {
@@ -264,9 +293,64 @@ const Fixture = struct {
     }
 };
 
+/// Reproducible heterogeneous site ages, independent of spatial order. These
+/// are ordinary enable times, never injected jobs or backdated schedules.
+fn enableDelay(index: u32, spread_ms: u64) u64 {
+    if (spread_ms == 0 or index == 0) return 0;
+    var mixed = @as(u64, index) +% 0x9e3779b97f4a7c15;
+    mixed = (mixed ^ (mixed >> 30)) *% 0xbf58476d1ce4e5b9;
+    mixed = (mixed ^ (mixed >> 27)) *% 0x94d049bb133111eb;
+    return (mixed ^ (mixed >> 31)) % spread_ms;
+}
+
+fn warmup(f: *Fixture, editor: *Editor, initial_time: u64) !void {
+    if (f.config.warmup_ms == 0) return;
+    const start = Stamp.now();
+    var elapsed_ms: u64 = 0;
+    var next_full_ms: u64 = 0;
+    var next_report_ms = f.config.report_ms;
+    var samples: u64 = 0;
+    var next_autosave = start.wall + 60 * std.time.ns_per_s;
+    var autosaves: u64 = 0;
+    while (elapsed_ms < f.config.warmup_ms) {
+        if (f.config.realtime) {
+            try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+        } else try f.service.?.advanceTo(.{ .milliseconds = initial_time + elapsed_ms + @min(f.config.warmup_ms - elapsed_ms, f.config.step_ms) });
+        const observed_ms = f.service.?.worldTime().milliseconds - initial_time;
+        if (f.config.realtime and observed_ms < @min(f.config.warmup_ms, elapsed_ms + f.config.step_ms)) continue;
+        try onWorker(f.service.?, Fixture.Activation{ .fixture = f, .elapsed_ms = observed_ms }, Fixture.enableDue);
+        try onWorker(f.service.?, f, Fixture.consume);
+        if (!f.config.realtime) try settle(f, &.{}, editor, false);
+        const sample = if (f.config.full_sample_ms == 0 or observed_ms >= next_full_ms) full: {
+            next_full_ms = observed_ms +| f.config.full_sample_ms;
+            break :full try f.sample();
+        } else try f.sampleLight();
+        elapsed_ms = sample.time_ms - initial_time;
+        samples += 1;
+        const wall = std.Io.Clock.awake.now(io).nanoseconds;
+        if (wall >= next_autosave) {
+            f.periodic_save = f.service.?.requestSave(false);
+            autosaves += 1;
+            next_autosave = wall + 60 * std.time.ns_per_s;
+        }
+        if (f.config.report_ms != 0 and elapsed_ms >= next_report_ms) {
+            std.debug.print("quarry_warmup_interval sim_ms={d} enabled={d} live={d} starts={d} handovers={d} drained={d}\n", .{
+                elapsed_ms, if (f.config.stagger_ms == 0) f.config.sites else f.warmup_enabled, sample.live, sample.starts, sample.handovers, f.drained,
+            });
+            next_report_ms = elapsed_ms +| f.config.report_ms;
+        }
+    }
+    if (f.config.stagger_ms != 0 and f.warmup_enabled != f.config.sites) return error.WorkloadWarmupIncomplete;
+    const elapsed = start.elapsed();
+    std.debug.print("quarry_warmup clock={s} requested_sim_ms={d} actual_sim_ms={d} enable_spread_ms={d} enabled={d} wall_s={d:.3} process_cpu_s={d:.3} samples={d} drained={d} autosaves_requested={d} injected_jobs=0 backdated_starts=0\n", .{
+        if (f.config.realtime) "realtime" else "controlled", f.config.warmup_ms, elapsed_ms, f.config.stagger_ms, f.config.sites, seconds(elapsed.wall), seconds(elapsed.cpu), samples, f.drained, autosaves,
+    });
+}
+
 const Snapshot = struct {
     full: bool = true,
     time_ms: u64 = 0,
+    sub_ms_ns: u32 = 0,
     starts: u64 = 0,
     extraction_finishes: u64 = 0,
     handovers: u64 = 0,
@@ -301,6 +385,7 @@ const Snapshot = struct {
         const state = &service.worker_state;
         const warehouses = &state.warehouses;
         self.time_ms = state.time.milliseconds;
+        self.sub_ms_ns = state.time.sub_ms_ns;
         self.starts = warehouses.delivery_state.next_id - 1;
         self.retained = warehouses.delivery_state.records.count();
         self.remaining = state.zones.material_counts.occupied;
@@ -714,6 +799,7 @@ const Occupancy = struct {
     maximum: ?u64 = null,
     samples: usize = 0,
     at_limit: usize = 0,
+    at_least_100k: usize = 0,
 
     /// The filled cut is reported separately. Every statistic here describes
     /// only the same turnover samples; no samples means no measured extrema.
@@ -726,7 +812,10 @@ const Occupancy = struct {
             .maximum = values[values.len - 1],
             .samples = values.len,
         };
-        for (values) |value| result.at_limit += @intFromBool(value == active_limit);
+        for (values) |value| {
+            result.at_limit += @intFromBool(value == active_limit);
+            result.at_least_100k += @intFromBool(value >= 100_000);
+        }
         return result;
     }
 };
@@ -762,6 +851,8 @@ fn runCase(config: Config) !Outcome {
     defer for (observers) |*observer| observer.cache.deinit(a);
 
     const fill_start = Stamp.now();
+    const initial_time = f.service.?.worldTime().milliseconds;
+    try onWorker(f.service.?, Fixture.Activation{ .fixture = &f, .elapsed_ms = 0 }, Fixture.enableDue);
     f.service.?.setClockPaused(false);
     if (config.pattern == .pinned) {
         const deadline = fill_start.wall + 30 * std.time.ns_per_s;
@@ -771,6 +862,7 @@ fn runCase(config: Config) !Outcome {
         }
         try onWorker(f.service.?, &f, Fixture.enableOthers);
     }
+    try warmup(&f, &editor, initial_time);
     try settle(&f, &.{}, &editor, false);
     f.service.?.setClockPaused(true);
     const filled = try f.sample();
@@ -794,12 +886,14 @@ fn runCase(config: Config) !Outcome {
     }
     const join = join_start.elapsed();
     reportObservers(config, observers.len, "initial_join", join, ObserverCounters.read(observers));
+    try reportObserverScopes(&f, observers, "initial_join", false);
     std.debug.print("quarry_fill pattern={s} sites={d} observers={s} clients={d} observed_sites_per_client={d} seed={d} initial_cells={d} setup_wall_ms={d:.3} setup_cpu_ms={d:.3} fill_wall_ms={d:.3} fill_cpu_ms={d:.3} starts={d} live={d} retained={d} first_arrival_ms={d} join_wall_ms={d:.3} join_process_cpu_ms={d:.3} tracked_used_bytes={d} tracked_peak_bytes={d}\n", .{
         @tagName(config.pattern), config.sites, @tagName(config.observers), observers.len, config.observedSites(), config.seed, f.initial_cells, ms(setup.wall), ms(setup.cpu), ms(fill.wall), ms(fill.cpu), filled.starts, filled.live, filled.retained, filled.first_job_due_ms, ms(join.wall), ms(join.cpu), memory.stats().used, memory.stats().peak,
     });
     try save(&f, "filled");
 
     const before = try f.sample();
+    try onWorker(f.service.?, &f, Fixture.beginWindow);
     const scheduler_before = f.service.?.quarrySchedulingStats();
     const observer_before = ObserverCounters.read(observers);
     const start = Stamp.now();
@@ -820,6 +914,8 @@ fn runCase(config: Config) !Outcome {
     var next_full_sample_ms: u64 = 0;
     var live_samples: std.ArrayList(u64) = .empty;
     defer live_samples.deinit(a);
+    var minimum_sample_interval_ms: u64 = std.math.maxInt(u64);
+    var maximum_sample_interval_ms: u64 = 0;
     var next_report_ms = config.report_ms;
     var snapshot = before;
     var next_autosave = start.wall + 60 * std.time.ns_per_s;
@@ -867,6 +963,9 @@ fn runCase(config: Config) !Outcome {
         }
         sampled_ms = snapshot.time_ms - before.time_ms;
         try live_samples.append(a, snapshot.live);
+        const sample_interval_ms = snapshot.time_ms - previous_snapshot.time_ms;
+        minimum_sample_interval_ms = @min(minimum_sample_interval_ms, sample_interval_ms);
+        maximum_sample_interval_ms = @max(maximum_sample_interval_ms, sample_interval_ms);
         max_due = @max(max_due, snapshot.due_events);
         max_overdue_ms = @max(max_overdue_ms, snapshot.oldest_overdue_ms);
         max_pending = @max(max_pending, snapshot.pending_commands);
@@ -899,6 +998,11 @@ fn runCase(config: Config) !Outcome {
     const finishes = final.extraction_finishes - before.extraction_finishes;
     const handovers = final.handovers - before.handovers;
     const occupancy = Occupancy.summarize(live_samples.items, config.active_limit);
+    const live_window = final.metrics.window orelse return error.WorkloadMetricsUnavailable;
+    std.debug.print("quarry_occupancy window=turnover target_live=100000 exact_min_live={d} exact_max_live={d} exact_min_at_sim_ms={d} live_transitions={d} exact_window_sim_ms={d} sampled_min_live={?d} sampled_median_live={?d} sampled_max_live={?d} samples={d} samples_at_least_100k={d} nominal_sample_interval_ms={d} actual_sample_interval_min_ms={d} actual_sample_interval_mean_ms={d:.3} actual_sample_interval_max_ms={d} sampled_span_ms={d} actual_samples_per_sim_s={d:.3}\n", .{
+        live_window.minimum_live,                                                                  live_window.maximum_live,   live_window.minimum_at_ms - before.time_ms, live_window.live_transitions,                                                                     final.time_ms - before.time_ms, occupancy.minimum, occupancy.median, occupancy.maximum, occupancy.samples, occupancy.at_least_100k, config.step_ms, if (occupancy.samples == 0) 0 else minimum_sample_interval_ms,
+        @as(f64, @floatFromInt(sampled_ms)) / @as(f64, @floatFromInt(@max(1, occupancy.samples))), maximum_sample_interval_ms, sampled_ms,                                 @as(f64, @floatFromInt(occupancy.samples)) * 1000 / @as(f64, @floatFromInt(@max(1, sampled_ms))),
+    });
     std.debug.print("quarry_turnover pattern={s} sites={d} clock={s} observers={s} clients={d} step_ms={d} sim_s={d:.3} wall_s={d:.3} process_cpu_s={d:.3} sim_per_wall={d:.3} starts={d} finishes={d} handovers={d} starts_per_wall_s={d:.2} finishes_per_wall_s={d:.2} handovers_per_wall_s={d:.2} starts_per_sim_s={d:.2} handovers_per_sim_s={d:.2} handovers_per_cpu_s={d:.2}\n", .{
         @tagName(config.pattern), config.sites, if (config.realtime) "realtime" else "controlled", @tagName(config.observers),                     observers.len,                                    config.step_ms,                                    sim_seconds,                                   wall_seconds,                                     cpu_seconds,                                                      sim_seconds / wall_seconds,
         starts,                   finishes,     handovers,                                         @as(f64, @floatFromInt(starts)) / wall_seconds, @as(f64, @floatFromInt(finishes)) / wall_seconds, @as(f64, @floatFromInt(handovers)) / wall_seconds, @as(f64, @floatFromInt(starts)) / sim_seconds, @as(f64, @floatFromInt(handovers)) / sim_seconds, @as(f64, @floatFromInt(handovers)) / @max(cpu_seconds, 0.000001),
@@ -908,8 +1012,8 @@ fn runCase(config: Config) !Outcome {
         @as(f64, @floatFromInt(final.metrics.candidate_visits)) / @as(f64, @floatFromInt(final.starts)), final.metrics.max_candidates, final.metrics.min_haul_ms,  final.metrics.max_haul_ms, final.metrics.peak_completed_retained_at_ms,
     });
     std.debug.print("quarry_pressure pattern={s} sites={d} observers={s} sampled_max_due={d} sampled_oldest_overdue_ms={d} max_event_overdue_ms={d} sampled_max_pending={d} sampled_max_ingress={d} sampled_oldest_command_ms={d} max_client_backlog={d} sampled_capacity_quarries={d} retention_blocks={d} examinations={d} graph_pairs={d} attempts={d} failures={d} indexed_sources={d} tracked_used_bytes={d} tracked_peak_bytes={d} terrain_live_peak_bytes={d} publication_peak_bytes={d} sample_cpu_ms={d:.3} quiet_steps={d} quiet_examinations={d} autosaves_requested={d} durable_sequence={d}\n", .{
-        @tagName(config.pattern),                                           config.sites,                                                 @tagName(config.observers),                                 max_due,                                              max_overdue_ms,                                       final.metrics.max_event_overdue_ms, max_pending,       max_ingress,       max_oldest_command_ms,  max_client_backlog,                         max_capacity_quarries,
-        scheduler_after.capacity_blocks - scheduler_before.capacity_blocks, scheduler_after.examinations - scheduler_before.examinations, scheduler_after.graph_pairs - scheduler_before.graph_pairs, scheduler_after.attempts - scheduler_before.attempts, scheduler_after.failures - scheduler_before.failures, final.indexed_sources,              memory_stats.used, memory_stats.peak, status.live_peak_bytes, status.construction_publication_peak_bytes, ms(monitor_cpu),
+        @tagName(config.pattern),                                           config.sites,                                                 @tagName(config.observers),                                 max_due,                                              max_overdue_ms,                                       live_window.max_event_overdue_ms, max_pending,       max_ingress,       max_oldest_command_ms,  max_client_backlog,                         max_capacity_quarries,
+        scheduler_after.capacity_blocks - scheduler_before.capacity_blocks, scheduler_after.examinations - scheduler_before.examinations, scheduler_after.graph_pairs - scheduler_before.graph_pairs, scheduler_after.attempts - scheduler_before.attempts, scheduler_after.failures - scheduler_before.failures, final.indexed_sources,            memory_stats.used, memory_stats.peak, status.live_peak_bytes, status.construction_publication_peak_bytes, ms(monitor_cpu),
         quiet_steps,                                                        quiet_examinations,                                           autosaves_requested,                                        status.durable_sequence,
     });
 
@@ -926,6 +1030,7 @@ fn runCase(config: Config) !Outcome {
     reportObservers(config, observers.len, "turnover", elapsed, observer_turnover);
     reportObservers(config, observers.len, "join_through_drain", through_drain, observer_whole);
     try verifyObserverConvergence(&f, observers);
+    try reportObserverScopes(&f, observers, "verified_final", true);
     try save(&f, "turnover");
     const saved = try f.sample();
     f.service.?.destroy();
@@ -942,11 +1047,45 @@ fn runCase(config: Config) !Outcome {
     f.service = try Service.createPersistentRealtime(io, a, &f.layout, .{ .flat_seeded = config.seed }, &f.store, .{});
     const restore = restore_start.elapsed();
     const restored = try f.sample();
-    if (saved.time_ms != restored.time_ms or saved.starts != restored.starts or saved.live != restored.live or saved.extracting != restored.extracting or saved.stock != restored.stock or saved.incoming != restored.incoming or saved.remaining != restored.remaining or saved.retained != restored.retained) return error.WorkloadRestoreMismatch;
-    std.debug.print("quarry_restore pattern={s} sites={d} live={d} retained={d} remaining={d} store_open_wall_ms={d:.3} store_open_cpu_ms={d:.3} service_restore_wall_ms={d:.3} service_restore_cpu_ms={d:.3} tracked_peak_bytes={d} verified=true paused=true\n", .{
-        @tagName(config.pattern), config.sites, restored.live, restored.retained, restored.remaining, ms(open.wall), ms(open.cpu), ms(restore.wall), ms(restore.cpu), memory.stats().peak,
+    if (saved.time_ms != restored.time_ms or saved.sub_ms_ns != restored.sub_ms_ns or saved.starts != restored.starts or saved.live != restored.live or saved.extracting != restored.extracting or saved.stock != restored.stock or saved.incoming != restored.incoming or saved.remaining != restored.remaining or saved.retained != restored.retained) return error.WorkloadRestoreMismatch;
+    const Canonical = struct {
+        fn check(service: *Service, _: void) !void {
+            const saved_time = try format.decodeGlobal(service.store.?.global);
+            if (!std.meta.eql(saved_time, service.worker_state.time) or !std.meta.eql(saved_time, service.worldTime()) or !service.automaticStartsPaused()) return error.WorkloadRestoreMismatch;
+            const bytes = try warehouse_wire.encodeState(service.allocator, &service.worker_state.warehouses, service.store.?.limits.warehouses);
+            defer service.allocator.free(bytes);
+            if (!std.mem.eql(u8, bytes, service.store.?.warehouses)) return error.WorkloadRestoreMismatch;
+        }
+    };
+    try onWorker(f.service.?, {}, Canonical.check);
+    std.debug.print("quarry_restore pattern={s} sites={d} live={d} retained={d} remaining={d} saved_time_ms={d} saved_sub_ms_ns={d} store_open_wall_ms={d:.3} store_open_cpu_ms={d:.3} service_restore_wall_ms={d:.3} service_restore_cpu_ms={d:.3} tracked_peak_bytes={d} verified=true paused=true canonical_task_bytes_equal=true\n", .{
+        @tagName(config.pattern), config.sites, restored.live, restored.retained, restored.remaining, restored.time_ms, restored.sub_ms_ns, ms(open.wall), ms(open.cpu), ms(restore.wall), ms(restore.cpu), memory.stats().peak,
     });
     return .{ .time_ms = final.time_ms, .starts = final.starts, .handovers = final.handovers, .extracting = final.extracting, .live = final.live, .remaining = final.remaining, .stock = final.stock, .drained = f.drained, .retained = final.retained };
+}
+
+fn reportObserverScopes(f: *Fixture, observers: []Observer, label: []const u8, exact: bool) !void {
+    const Context = struct {
+        observers: []Observer,
+        label: []const u8,
+        exact: bool,
+        fn read(service: *Service, context: *@This()) !void {
+            for (context.observers, 0..) |*observer, client_index| {
+                var visible: std.AutoHashMapUnmanaged(job_stream.Identity, void) = .empty;
+                defer visible.deinit(service.allocator);
+                var interests = observer.cache.regions.keyIterator();
+                while (interests.next()) |chunk| {
+                    const region = service.worker_state.quarry_observation.regions.getPtr(chunk.*) orelse continue;
+                    for (region.pages.items) |page| for (page.records.items) |record| try visible.put(service.allocator, record.identity, {});
+                }
+                std.debug.print("quarry_observer_scope label={s} client_index={d} subscribed_chunks={d} authority_unique_jobs={d} installed_unique_jobs={d} lifetime_peak_installed_jobs={d} exact={} paused=true\n", .{
+                    context.label, client_index, observer.cache.regions.count(), visible.count(), observer.cache.jobs.count(), observer.peak_jobs, context.exact,
+                });
+            }
+        }
+    };
+    var context: Context = .{ .observers = observers, .label = label, .exact = exact };
+    try onWorker(f.service.?, &context, Context.read);
 }
 
 fn verifyObserverConvergence(f: *Fixture, observers: []Observer) !void {
@@ -1110,11 +1249,14 @@ const RegressionFixture = struct {
     world: Fixture,
 
     fn init(self: *RegressionFixture) !void {
+        return self.initConfig(.{ .sites = 1, .pattern = .dense, .observers = .none, .realtime = false, .warmup_ms = 0, .stagger_ms = 0 });
+    }
+    fn initConfig(self: *RegressionFixture, config: Config) !void {
         self.temporary = std.testing.tmpDir(.{});
         errdefer self.temporary.cleanup();
         self.path = try self.temporary.parent_dir.realPathFileAlloc(io, &self.temporary.sub_path, std.testing.allocator);
         errdefer std.testing.allocator.free(self.path);
-        try self.world.init(std.testing.allocator, .{ .sites = 1, .pattern = .dense, .observers = .none, .realtime = false }, self.path);
+        try self.world.init(std.testing.allocator, config, self.path);
     }
     fn deinit(self: *RegressionFixture) void {
         self.world.deinit();
@@ -1122,6 +1264,38 @@ const RegressionFixture = struct {
         self.temporary.cleanup();
     }
 };
+
+test "quarry workload regression staggered warmup accepts real jobs at their causal enable times" {
+    var fixture: RegressionFixture = undefined;
+    try fixture.initConfig(.{ .sites = 2, .pattern = .dense, .observers = .none, .realtime = false, .warmup_ms = 6_000, .stagger_ms = 3_000, .step_ms = 250, .full_sample_ms = 1_000, .report_ms = 0 });
+    defer fixture.deinit();
+    const f = &fixture.world;
+    var editor: Editor = .{ .client = try f.service.?.createClient() };
+    defer editor.trials.deinit(f.a);
+    try std.testing.expectEqual(@as(u64, 0), (try f.sample()).starts);
+    try onWorker(f.service.?, Fixture.Activation{ .fixture = f, .elapsed_ms = 0 }, Fixture.enableDue);
+    f.service.?.setClockPaused(false);
+    try warmup(f, &editor, 0);
+    f.service.?.setClockPaused(true);
+    try settle(f, &.{}, &editor, false);
+    const snapshot = try f.sample();
+    try std.testing.expectEqual(@as(u32, 2), f.warmup_enabled);
+    try std.testing.expect(snapshot.live > 51);
+    const Check = struct {
+        fn check(service: *Service, _: void) !void {
+            var earliest_second: u64 = std.math.maxInt(u64);
+            var jobs = service.worker_state.warehouses.delivery_state.records.valueIterator();
+            while (jobs.next()) |job| {
+                const schedule = job.quarry.?;
+                try std.testing.expectEqual(schedule.actual_start_ms, schedule.assigned_start_ms);
+                try std.testing.expect(schedule.actual_start_ms >= enableDelay(@intCast(job.intent.source.id - 1), 3_000));
+                if (job.intent.source.id == 2) earliest_second = @min(earliest_second, schedule.actual_start_ms);
+            }
+            try std.testing.expect(earliest_second > 0 and earliest_second < 6_000);
+        }
+    };
+    try onWorker(f.service.?, {}, Check.check);
+}
 
 test "quarry workload regression image refusal reports the cut before capture and can retry" {
     const ByteLimit = struct {
@@ -1161,7 +1335,7 @@ test "quarry workload regression light counters agree with full source and cargo
         world.service.?.setClockPaused(true);
         const full = try world.sample();
         const light = try world.sampleLight();
-        inline for (.{ "time_ms", "starts", "extraction_finishes", "handovers", "live", "extracting", "retained", "completed_retained", "remaining", "stock", "incoming", "warehouse_obligations", "quarry_obligations", "slots", "due_events", "oldest_overdue_ms", "first_job_due_ms" }) |field| {
+        inline for (.{ "time_ms", "sub_ms_ns", "starts", "extraction_finishes", "handovers", "live", "extracting", "retained", "completed_retained", "remaining", "stock", "incoming", "warehouse_obligations", "quarry_obligations", "slots", "due_events", "oldest_overdue_ms", "first_job_due_ms" }) |field| {
             try std.testing.expectEqual(@field(full, field), @field(light, field));
         }
         try std.testing.expect(full.full and !light.full);

@@ -5,6 +5,10 @@ pub const Identity = @import("construction_state.zig").Identity;
 pub const BlockType = @import("engine").voxel_chunk.BlockType;
 pub const quarry_jobs = @import("quarry_jobs.zig");
 
+/// Combined worldwide accepted cargo/work capacity. Storage and nonpersistent
+/// authority share this default; containers still grow only with actual work.
+pub const default_active_limit: usize = 131_072;
+
 pub const Intent = struct {
     source: Identity,
     destination: Identity,
@@ -40,7 +44,7 @@ pub const Store = struct {
     /// Sparse live records plus this count account for every issued ID. Missing
     /// IDs below next_id are retired; no terminal tombstones or gap walks exist.
     retired_count: u64 = 0,
-    record_limit: usize = 4096,
+    record_limit: usize = default_active_limit,
 
     pub fn deinit(self: *Store, allocator: std.mem.Allocator) void {
         self.records.deinit(allocator);

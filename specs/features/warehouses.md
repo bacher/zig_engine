@@ -334,7 +334,9 @@ separate prototype stages.
   concrete task-record layout and retry/recovery encoding remain implementation choices.
   Batching remains allowed and no per-operation durable write is required. Cancellation/exceptional
   failure policies remain separate and cannot silently discard accepted cargo or promises.
-  The active ledger holds at most 4,096 simultaneous deliveries. A coherent handover
+  The active ledger holds at most 131,072 simultaneous deliveries worldwide, separately from
+  the 4,096-warehouse limit. The [capacity report](../../docs/validation/worldwide-active-capacity.md)
+  records the production wire/native bounds and local quarry workload. A coherent handover
   immediately retires its record, irrespective of lower unfinished IDs. Monotonic
   issuance plus the retired count preserve duplicate recognition without terminal history:
   matching live starts replay, mismatched live starts conflict, and any retired start
@@ -3038,10 +3040,12 @@ Integrated verification on 2026-11-15:
 Target totals overlap and must not be added. GPU fixtures inspect production color/depth/shadow
 paths; the images omit final postprocessing and do not substitute for a whole-frame workload.
 
-The current policies cap authoritative warehouses and simultaneously active deliveries at 4,096 each;
+The current policies cap authoritative warehouses at 4,096 and simultaneously active deliveries
+worldwide at 131,072, with a 16 MiB warehouse/task image;
 client records, references and visual directories have separate bounds. These are explicit
-resource limits with rejection/retry, not a promise that 4,096 simultaneously busy visible
-warehouses fit every target PC. Accepted cargo is never discarded to satisfy a cap.
+resource limits with rejection/retry. The [local capacity measurements](../../docs/validation/worldwide-active-capacity.md)
+do not establish a target-PC or mixed-economy budget. A client's task view follows its local
+interests. Accepted cargo is never discarded to satisfy a cap.
 
 - [ ] T22: Validate sustained mixed construction/warehouse/terrain activity, many clients,
   subscription churn, completion bursts and save pressure on target PCs, including whole-frame

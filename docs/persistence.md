@@ -196,8 +196,11 @@ Each warehouse mutation preflights its generation before changing resources. Cap
 that generation; only its durable commit acknowledges it. Later mutations remain dirty when
 an older writer finishes, and preparation/write failure leaves the changed generation dirty.
 Capture admits the encoded snapshot and conservative validation/replacement memory before
-allocating it. Defaults bound records to 4,096 warehouses, 4,096 simultaneously active delivery tasks and
-2 MiB encoded bytes; these limits are separate from terrain manifests and native state.
+allocating it. Defaults bound records to 4,096 warehouses, 131,072 simultaneously active delivery tasks
+worldwide and 16 MiB encoded bytes; these limits are separate from terrain manifests and native state.
+The full-count format-15 image is 16,199,728 bytes. The save working/output maxima remain
+64/32 MiB; capture can reduce its output queue within those existing bounds. See
+[production capacity and measurement](validation/worldwide-active-capacity.md).
 
 Recovery renews the world session, validates linear warehouse/delivery accounting, rebuilds
 derived layouts and spatial claims, and checks actual member pallets, the whole reserved

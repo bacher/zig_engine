@@ -681,10 +681,11 @@ test "warehouse geometry generation refuses exhaustion before claims change" {
     try std.testing.expect(state.claims.memberAt(state.world_size[0], first.geometry.origin).?.identity.eql(first.identity));
 }
 
-test "warehouse native capacity bounds 4096 simultaneous deliveries and eight discovery refs" {
+test "warehouse historical native capacity bounds 4096 deliveries and eight discovery refs" {
     var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const allocator = counted.allocator();
     var state = State.init(11, .{ 2048, 2048, 2048 });
+    state.delivery_state.record_limit = 4096;
     errdefer state.deinit(allocator);
     var identities: [4096]Identity = undefined;
     for (&identities, 0..) |*identity, index| {

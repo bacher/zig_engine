@@ -11,11 +11,13 @@ warehouse records for endpoint lookup and aggregate accounting. It retains no
 second task ledger or deadline heap. The same 100,000-job filled cut captures and
 reopens under the unchanged working budget.
 
-This is a capture prerequisite, not an increase in shipping simulation capacity.
-The production defaults remain **4,096 active deliveries, 4,096 warehouses and
+This report records #97's capture prerequisite. At that revision the production
+defaults remained **4,096 active deliveries, 4,096 warehouses and
 2 MiB warehouse-image bytes**. Format **15**, the admission rules, scheduler and
 deadline budgets, regional publication, common clock and overload behavior stay
-the same. Larger populations below use explicit benchmark-only overrides.
+the same in that experiment. Larger populations below use explicit benchmark-only
+overrides. The later [production capacity report](worldwide-active-capacity.md)
+records the new defaults and normal-path live measurements.
 
 ## Validation and memory contract
 
@@ -59,7 +61,7 @@ replacement. Terrain, zones, construction, manifests, writer output and pending
 work retain their existing accounting; no global budget was raised or borrowed.
 Arrays follow actual counts, including zero counts, rather than configured caps.
 
-At the shipping full-count fixture (4,096 warehouses, 4,096 live tasks and eight
+At #97's shipping full-count fixture (4,096 warehouses, 4,096 live tasks and eight
 claim chunks per warehouse), the image remains **708,656 bytes**. The allocation
 meter measures **774,192 bytes** of extra encoding peak and **2,269,280 bytes**
 for two images plus validation, exactly within the new admitted bound. The prior
@@ -219,7 +221,7 @@ every active row in a subscribed region, retaining the shipping cap's roughly
 1.6-MiB maximum task package. The separate
 [bounded regional publication prerequisite](bounded-regional-publication.md)
 now replaces that path and measures both ordinary local interests and protocol
-stress. Neither change raises the production active-task cap. The design's 100,000
+stress. Neither prerequisite raised its production active-task cap. The design's 100,000
 simultaneous operations are collective activity across the entire world, with
 quarry work as this harness's proxy; no single-client receive/render minimum is
 implied. There is still no overload controller, HUD or reference-PC capacity claim.
