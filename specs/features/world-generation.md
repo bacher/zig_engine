@@ -299,7 +299,8 @@ inventory, warehouse, and persistence support. Placed blocks retain their raw id
 the same geological support semantics as before mining. The temporary prohibition in the original 2026-10-23
 generation delivery is superseded. Default-deny for other unconfigured materials and
 deeprock's permanent protection remain in force. Automatic quarry jobs now use the same
-material outcomes; client task publication remains a later prototype stage.
+material outcomes. [Regional client task publication](../../docs/validation/regional-quarry-jobs.md)
+now completes the prototype data boundary; NPC presentation remains deferred.
 
 - R36: Mining/removal eligibility is an explicit material capability, independent of
   placement, collision, face occlusion, and structural support. Default newly added or

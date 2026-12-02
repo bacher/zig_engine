@@ -57,6 +57,7 @@ const construction_client = @import("construction_client.zig");
 const construction_geometry = @import("construction_geometry.zig");
 const placement_preview = @import("placement_preview.zig");
 const warehouse_stream = @import("warehouse_stream.zig");
+const quarry_job_client = @import("quarry_job_client.zig");
 const warehouse_commands = @import("warehouse_commands.zig");
 const warehouse_tool_module = @import("warehouse_tool.zig");
 const warehouse_layout = @import("warehouse_layout.zig");
@@ -144,6 +145,9 @@ const Game = struct {
     quarry_management_open: bool = false,
     quarry_mode_pending: ?struct { request_id: u64, id: u64 } = null,
     construction_cache: construction_client.Cache = .{},
+    /// Regional task data for future presentation; terrain interest owns its
+    /// lifetime, while authoritative phase/time remain value-only replicas.
+    quarry_jobs: quarry_job_client.Cache = .{},
     warehouse_tool: warehouse_tool_module.Tool = .{},
     warehouse_subscriptions_dirty: bool = false,
     packed_cache: packed_geometry.Cache = .{},
@@ -1496,6 +1500,7 @@ const Game = struct {
         game.updateMapTeleport();
         game.updateChunksAroundCamera(false);
         const has_new_chunks = game.receiveChunks();
+        game.flushQuarryJobResyncs();
         game.flushConstructionRequests();
         game.receiveWarehouseResults();
         game.flushWarehouseSubscriptions();
@@ -1763,6 +1768,18 @@ const Game = struct {
         game.markConstructionChunkAndNeighborsDirty(world_module.splitBlockCoords(cell)[0]);
     }
 
+    fn flushQuarryJobResyncs(game: *Game) void {
+        const client = game.world_client orelse return;
+        var regions = game.quarry_jobs.regions.iterator();
+        while (regions.next()) |entry| {
+            if (!entry.value_ptr.resync) continue;
+            const current = game.chunk_subscriptions.get(entry.key_ptr.*) orelse continue;
+            if (current != entry.value_ptr.token) continue;
+            client.tryResyncQuarryJobs(entry.key_ptr.*, current) catch continue;
+            entry.value_ptr.resync = false;
+        }
+    }
+
     fn applyPackage(game: *Game, package: *world_data_service.ResponsePackage) bool {
         const world = &game.world.?;
         if (!game.construction_cache.acceptSession(package.world_session)) {
@@ -1771,6 +1788,7 @@ const Game = struct {
             return true;
         }
         _ = world.warehouses.acceptSession(package.world_session);
+        _ = game.quarry_jobs.acceptSession(package.world_session);
         world.construction_availability = .{ .context = game, .chunk_available = constructionChunkAvailable, .read_revision = constructionReadRevision };
         world.construction_terrain_owner = .{ .context = &game.construction_cache, .terrain_revision = construction_client.Cache.terrainRevision };
         // Reconciliation can roll back a later prediction in a chunk with no
@@ -1834,6 +1852,14 @@ const Game = struct {
         }
         package.warehouse_updates.deinit(game.allocator);
         package.warehouse_updates = .empty;
+        if (package.quarry_time) |reference| game.quarry_jobs.acceptTime(reference);
+        for (package.quarry_jobs.items) |update| {
+            const current = game.chunk_subscriptions.get(update.region) orelse continue;
+            if (current != update.subscription_id) continue;
+            game.quarry_jobs.subscribe(game.allocator, update.region, current) catch return false;
+            _ = game.quarry_jobs.apply(game.allocator, update) catch return false;
+        }
+        package.releaseQuarryJobs(game.allocator);
         for (package.construction_updates.items) |update| {
             game.applyConstructionUpdate(update) catch return false;
         }
@@ -2207,6 +2233,7 @@ const Game = struct {
         game.engine.active_scene.?.voxel_grid.cancelPendingChunkLayer(coords, .terrain);
         game.engine.active_scene.?.voxel_grid.cancelPendingChunkLayer(coords, .construction);
         game.chunk_subscriptions.put(game.allocator, id, token) catch @panic("OOM");
+        game.quarry_jobs.subscribe(game.allocator, id, token) catch @panic("OOM");
         game.chunk_modes.put(game.allocator, id, mode) catch @panic("OOM");
         game.construction_cache.invalidateReadView();
     }
@@ -2298,6 +2325,7 @@ const Game = struct {
         }
         for (evicted.items) |id| {
             const token = game.chunk_subscriptions.fetchRemove(id).?.value;
+            game.quarry_jobs.leave(game.allocator, id, token);
             game.world_client.?.evictChunk(id, token);
             _ = game.chunk_modes.remove(id);
             game.removeChunkByIdIfNeeded(id);
@@ -2934,6 +2962,7 @@ const Game = struct {
         game.packed_cache.deinit(game.allocator);
         game.packed_extra_pallets.deinit(game.allocator);
         game.construction_cache.deinit(game.allocator);
+        game.quarry_jobs.deinit(game.allocator);
         game.blueprint_visible_chunks.deinit(game.allocator);
         game.miniature_cells.deinit(game.allocator);
         game.miniature_dirty_chunks.deinit(game.allocator);
@@ -5998,6 +6027,7 @@ const StreamingTest = struct {
     fn subscribe(self: *StreamingTest, coords: ChunkCoords, token: u64, mode: world_data_service.Representation) !void {
         try self.game.chunk_subscriptions.put(self.game.allocator, self.game.layout().encodeChunkCoords(coords), token);
         try self.game.chunk_modes.put(self.game.allocator, self.game.layout().encodeChunkCoords(coords), mode);
+        try self.game.quarry_jobs.subscribe(self.game.allocator, self.game.layout().encodeChunkCoords(coords), token);
     }
 
     fn apply(self: *StreamingTest, responses: []const ChunkResponse) !void {
@@ -11010,4 +11040,124 @@ test "quarry mode nearby management deduplicates current records without a full 
         try std.testing.expectEqualDeep(stopped, records.items[2]);
     }
     try std.testing.expectEqual(@as(usize, 0), scans);
+}
+
+test "regional quarry ordinary Game designation and warehouse client observe automatic phases and real stock handover" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const service = try WorldDataService.create(io, a, &layout, .flat);
+    defer service.destroy();
+    service.setClockPaused(true);
+    const setup = try service.createClient();
+    const source: [3]u32 = .{ 10, 10, 47 };
+    const pallet: [3]u32 = .{ 25, 10, 49 };
+    // Only the physical base is fixture setup. Registration, designation,
+    // matching, streaming and stock changes use the ordinary game/client path.
+    for ([_]struct { cell: [3]u32, material: voxel_chunk_module.BlockType }{
+        .{ .cell = .{ 25, 10, 48 }, .material = .dirt },
+        .{ .cell = pallet, .material = .pallet },
+    }) |put| try std.testing.expectEqual(world_module.OperationStatus.success, (try StreamingTest.serviceOperation(setup, .{ .block = put.cell, .action = .{ .put = put.material } })).status);
+    var fixture: StreamingTest = .{};
+    fixture.initWithLayout(&layout);
+    defer fixture.deinit();
+    const game = &fixture.game;
+    game.control_mode = .player;
+    game.world_client = try service.createClient();
+    const camera_position: Position = .{ -38.5, -53.5, -13.5 };
+    fixture.camera.updatePosition(camera_position);
+    game.world_client.?.publishCheckpoint(.{ .id = game.player_id, .feet = .{ -38.5, -53.5, -15 }, .yaw = 0, .pitch = 0 });
+    const coords: ChunkCoords = .{ 0, 0, 1 };
+    const key = layout.encodeChunkCoords(coords);
+    var token = game.world_client.?.requestChunks(.{ 0, 0 }, 1, 2);
+    try fixture.subscribe(coords, token, .blocks);
+    const Wait = struct {
+        fn pump(game_: *Game) void {
+            _ = game_.receiveChunks();
+            game_.receiveWarehouseResults();
+            game_.flushWarehouseSubscriptions();
+            game_.flushQuarryJobResyncs();
+            game_.updateExtractionTool();
+        }
+        fn phase(game_: *Game, expected: world_data_service.quarry_job_stream.Status) !void {
+            for (0..5000) |_| {
+                pump(game_);
+                var jobs = game_.quarry_jobs.jobs.valueIterator();
+                if (jobs.next()) |job| if (job.record.status == expected) return;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+            return error.TestGameQuarryPhaseTimeout;
+        }
+    };
+    for (0..5000) |_| {
+        Wait.pump(game);
+        if (game.world.?.physicalBlock(pallet) == .pallet) break;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    const geometry = try warehouse_layout.Geometry.fromMinimum(layout.size_in_blocks, pallet, .{ 1, 1 });
+    game.warehouse_tool.dialog = .{ .creation = .{ .aim_cell = pallet, .geometry = geometry } };
+    game.warehouse_tool.selected_material = .crushed_stone;
+    game.confirmWarehouseCreation();
+    try std.testing.expect(game.warehouse_tool.pending_dialog != null);
+    for (0..5000) |_| {
+        Wait.pump(game);
+        if (game.warehouse_tool.pending_dialog == null) break;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(null, game.warehouse_tool.pending_dialog);
+    game.closeWarehouseDialog();
+    // The same draft transitions and submit action as G's confirmation button.
+    const draft = &game.extraction_draft;
+    draft.enter();
+    draft.updateAnchor(source);
+    draft.confirmClick(layout.size_in_blocks);
+    draft.confirmClick(layout.size_in_blocks);
+    draft.confirmClick(layout.size_in_blocks);
+    try std.testing.expect(draft.openConfirmation(layout.size_in_blocks));
+    game.submitExtractionZone();
+    try std.testing.expect(game.extraction_pending != null);
+    for (0..5000) |_| {
+        Wait.pump(game);
+        if (game.extraction_pending == null and game.world.?.quarryRecord(1) != null) break;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(null, game.extraction_pending);
+    try std.testing.expect(game.world.?.quarryRecord(1) != null);
+    service.setClockPaused(false);
+    try Wait.phase(game, .extracting);
+    var jobs = game.quarry_jobs.jobs.valueIterator();
+    const initial = jobs.next().?.*;
+    try std.testing.expectEqual(.accepted_change, initial.first_seen);
+    try std.testing.expectEqual(source, initial.record.source_cell);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.stone, initial.record.source_material);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.crushed_stone, initial.record.material);
+    try std.testing.expectEqual(@as(u16, 1), initial.record.cargo);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.none, game.world.?.physicalBlock(source).?);
+    // Superseding the view invalidates its old job membership immediately. An
+    // old-token package arriving later must not recreate it in Game.applyPackage.
+    token = game.world_client.?.requestChunksInMode(.{ 0, 0 }, 1, 2, .surface);
+    try fixture.subscribe(coords, token, .surface);
+    try std.testing.expectEqual(@as(u32, 0), game.quarry_jobs.jobs.count());
+    var stale: world_data_service.ResponsePackage = .{ .world_session = service.world_session };
+    defer stale.deinit(a);
+    try stale.quarry_jobs.append(a, .{ .region = key, .subscription_id = token - 1, .epoch = 99, .revision = 99, .data = .{ .baseline = try a.dupe(world_data_service.quarry_job_stream.Record, &.{initial.record}) } });
+    try std.testing.expect(game.applyPackage(&stale));
+    try std.testing.expectEqual(@as(u32, 0), game.quarry_jobs.jobs.count());
+    try Wait.phase(game, .extracting);
+    try std.testing.expectEqual(.baseline, game.quarry_jobs.jobs.get(initial.record.identity).?.first_seen);
+    try service.advanceTo(.{ .milliseconds = initial.record.extraction_due_ms });
+    try Wait.phase(game, .hauling);
+    try service.advanceTo(.{ .milliseconds = initial.record.arrival_due_ms });
+    for (0..5000) |_| {
+        Wait.pump(game);
+        const record = game.world.?.warehouses.record(initial.record.destination);
+        if (game.quarry_jobs.jobs.count() == 0 and record != null and record.?.stock == 1) break;
+        try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(@as(u32, 0), game.quarry_jobs.jobs.count());
+    const destination = game.world.?.warehouses.record(initial.record.destination).?;
+    try std.testing.expectEqual(@as(u16, 1), destination.stock);
+    try std.testing.expectEqual(@as(u16, 0), destination.incoming);
+    try std.testing.expectEqual(.completed, game.quarry_jobs.departures[game.quarry_jobs.departure_count - 1].reason);
+    try std.testing.expect(game.quarry_jobs.time_reference.?.time.milliseconds >= initial.record.arrival_due_ms);
 }

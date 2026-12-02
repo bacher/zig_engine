@@ -19,6 +19,8 @@ zig build test-construction-client test-construction-geometry # Run construction
 zig build test-warehouse test-warehouse-client test-packed-geometry # Run warehouse state, client and geometry tests
 zig build test-quarry-supply # Run whole-quarry supply geometry and live destination selection tests
 zig build test-quarry-scheduler # Run bounded opportunity matching and fairness tests
+zig build test-quarry-observation # Run regional job membership and client recovery tests
+zig build test -Dtest-filter='regional quarry' # Run real service and Game prototype observation acceptance
 zig build test-world-service test-quarry-scheduler -Dtest-filter='automatic quarry' # Run normal automatic quarry delivery headlessly
 zig build test-generation # Run geography/topology/regeneration regressions
 zig build generation-map -Doptimize=ReleaseFast -- /tmp/world.ppm 12345 3
@@ -105,7 +107,9 @@ quarry. Supply range is 100 m after whole-box compensation. The source disappear
 acceptance; warehouse stock appears after extraction and haul. Taking stock reopens demand.
 Shift+G manages Stop/Enable, and Escape pauses both new starts and time. Job animation and
 client task panels come later. The [automatic scheduling report](docs/validation/automatic-quarry-scheduling.md)
-links the same normal-mode headless flow.
+links the same normal-mode headless flow. [Regional task data](docs/validation/regional-quarry-jobs.md)
+already reaches the game client through ordinary chunk subscriptions, including ongoing
+work after reopen and authoritative completion.
 
 The player's carried block, or the observer's selected block in putting mode, is displayed at the bottom centre of the camera view, tilted as a held item and partially clipped by the viewport's bottom edge. Adaptive road items use the same uneven model as unformed placed blocks. It stays visible over nearby terrain even without a placement target. Empty player inventory shows two boxy arms at the lower left and right, textured with the arm regions of `content/default-skin.png`. Observer removing mode hides the held item. The block's resting position, rotation, and scale are shared by player and spectator modes; carrying a block hides the empty hands.
 

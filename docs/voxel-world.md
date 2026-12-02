@@ -419,7 +419,10 @@ admission turns and calls the same atomic source-removal/reservation transition 
 accounting tests. A failed cold preparation leaves the source untouched and lets unrelated
 ready work continue. Both extraction and haul use the common clock, and accepted jobs finish
 after Stop. Source edits and warehouse stock still arrive through ordinary subscriptions;
-client job-state publication remains later work. Startup, pause and exit fence new starts as
+[regional task data](validation/regional-quarry-jobs.md) now accompanies normal chunk
+subscriptions and reaches the game's task cache. Independent common-time references,
+bounded change history and revision checks let clients recover ongoing jobs and distinguish
+authoritative completion from leaving or resynchronizing their interest. Startup, pause and exit fence new starts as
 well as time. See [automatic scheduling](validation/automatic-quarry-scheduling.md) for the
 normal G/warehouse flow, wake indexes and headless regression command.
 
