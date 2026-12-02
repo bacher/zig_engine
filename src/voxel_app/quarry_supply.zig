@@ -146,7 +146,13 @@ pub const Selection = struct {
 const Candidate = struct { identity: Identity, center: Center };
 
 pub const Cache = struct {
-    pub const Discovery = struct { chunk_probes: usize = 0, records_scanned: usize = 0 };
+    pub const Discovery = struct {
+        chunk_probes: usize = 0,
+        /// The table iterator traverses every retained bucket, including holes.
+        record_buckets_scanned: usize = 0,
+        /// Live warehouse records examined by the table traversal.
+        records_scanned: usize = 0,
+    };
     candidates: std.ArrayList(Candidate) = .empty,
     quarry: ?zones.Record = null,
     warehouse_owner: ?*const warehouses.State = null,
@@ -176,26 +182,31 @@ pub const Cache = struct {
         var chunks = range.chunks(state.world_size);
         var discovery: Discovery = .{};
         const probes = @as(u128, chunks.counts[0]) * chunks.counts[1] * chunks.counts[2];
-        if (probes > state.records.count()) {
-            // A thin large quarry's sphere can cover millions of empty chunks.
-            // Bound cold discovery by the cheaper of chunk probes or records.
-            var records = state.records.valueIterator();
-            while (records.next()) |record| {
-                discovery.records_scanned += 1;
-                const center = warehouseCenter(state.world_size[0], record.geometry);
-                if (range.contains(center)) try replacement.append(allocator, .{ .identity = record.identity, .center = center });
-            }
-        } else {
-            while (chunks.next()) |coords| {
-                discovery.chunk_probes += 1;
-                for (state.claims.chunkReferences(coords)) |reference| {
-                    const center = warehouseCenter(state.world_size[0], reference.geometry);
-                    const center_cell: Cell = .{ @intCast(@divFloor(center[0], 2)), @intCast(@divFloor(center[1], 2)), @intCast(@divFloor(center[2], 2)) };
-                    if (!std.meta.eql(coords, warehouses.claims_module.cellChunk(center_cell)) or !range.contains(center)) continue;
-                    // Index references carry identity/geometry, never current stock.
-                    const record = state.get(reference.identity) orelse continue;
-                    if (!std.meta.eql(record.geometry, reference.geometry)) continue;
-                    try replacement.append(allocator, .{ .identity = record.identity, .center = center });
+        // Zero live registrations need neither empty chunks nor retained buckets.
+        if (state.records.count() != 0) {
+            // A thin large quarry can cover millions of empty chunks. Compare
+            // chunk probes with retained table capacity as a cold-cost heuristic;
+            // removals do not shrink the hash-map iterator's bucket traversal.
+            if (probes > state.records.capacity()) {
+                discovery.record_buckets_scanned = state.records.capacity();
+                var records = state.records.valueIterator();
+                while (records.next()) |record| {
+                    discovery.records_scanned += 1;
+                    const center = warehouseCenter(state.world_size[0], record.geometry);
+                    if (range.contains(center)) try replacement.append(allocator, .{ .identity = record.identity, .center = center });
+                }
+            } else {
+                while (chunks.next()) |coords| {
+                    discovery.chunk_probes += 1;
+                    for (state.claims.chunkReferences(coords)) |reference| {
+                        const center = warehouseCenter(state.world_size[0], reference.geometry);
+                        const center_cell: Cell = .{ @intCast(@divFloor(center[0], 2)), @intCast(@divFloor(center[1], 2)), @intCast(@divFloor(center[2], 2)) };
+                        if (!std.meta.eql(coords, warehouses.claims_module.cellChunk(center_cell)) or !range.contains(center)) continue;
+                        // Index references carry identity/geometry, never current stock.
+                        const record = state.get(reference.identity) orelse continue;
+                        if (!std.meta.eql(record.geometry, reference.geometry)) continue;
+                        try replacement.append(allocator, .{ .identity = record.identity, .center = center });
+                    }
                 }
             }
         }
@@ -223,19 +234,18 @@ pub const Cache = struct {
         const yielded = outcome.forSource(source.material) orelse return null;
         try self.refresh(allocator, destination_state, quarry);
         const from = cellCenter(source_cell);
-        var best: ?Candidate = null;
+        var best: ?warehouses.Record = null;
         var best_distance: u128 = 0;
         for (self.candidates.items) |candidate| {
             const record = destination_state.get(candidate.identity) orelse continue;
             if (!record.enabled or record.material != yielded.material or record.demand() == 0 or !record.canAdd(1)) continue;
             const distance = distanceSquared(destination_state.world_size[0], from, candidate.center);
             if (best == null or distance < best_distance or (distance == best_distance and identityLess(candidate.identity, best.?.identity))) {
-                best = candidate;
+                best = record;
                 best_distance = distance;
             }
         }
-        const selected = best orelse return null;
-        const record = destination_state.get(selected.identity).?;
+        const record = best orelse return null;
         const endpoint = bestEndpoint(destination_state.world_size, source_cell, record.geometry) catch unreachable;
         return .{ .destination = record.identity, .material = yielded.material, .endpoint = endpoint.cell, .haul = endpoint.haul, .distance_squared = best_distance };
     }
@@ -507,8 +517,22 @@ test "quarry supply bounds cold discovery for a valid thin large quarry and no w
     _ = try f.warehouse(.{ 16382, 10, 8192 }, .{ 1, 1 }, .sand);
     _ = try f.warehouse(.{ 100, 10, 8192 }, .{ 1, 1 }, .dirt);
     try std.testing.expect((try f.select(quarry.id, source_cell)).?.destination.eql(near.identity));
-    try std.testing.expectEqual(Cache.Discovery{ .records_scanned = 3 }, f.cache.discovery);
+    try std.testing.expectEqual(Cache.Discovery{ .records_scanned = 3, .record_buckets_scanned = f.destination.records.capacity() }, f.cache.discovery);
     try std.testing.expectEqual(@as(usize, 2), f.cache.candidateCount());
+    const initial_capacity = f.destination.records.capacity();
+    var removed: [512]Identity = undefined;
+    for (&removed, 0..) |*identity, index| {
+        const record = try f.warehouse(.{ @intCast(64 + (index % 32) * 64), @intCast(64 + (index / 32) * 64), 8192 }, .{ 1, 1 }, .dirt);
+        identity.* = record.identity;
+    }
+    for (removed) |identity| {
+        _ = try f.destination.getPtr(identity).?.setEnabled(false);
+        _ = try f.destination.unregister(std.testing.allocator, identity);
+    }
+    // The large sphere still favors a table scan, whose retained holes count.
+    try std.testing.expect(f.destination.records.capacity() > initial_capacity);
+    try std.testing.expect((try f.select(quarry.id, source_cell)).?.destination.eql(near.identity));
+    try std.testing.expectEqual(Cache.Discovery{ .records_scanned = 3, .record_buckets_scanned = f.destination.records.capacity() }, f.cache.discovery);
     const discovery = f.cache.discovery;
     try f.destination.getPtr(near.identity).?.put(.dirt, 4);
     try std.testing.expectEqual(null, try f.select(quarry.id, source_cell));
@@ -525,9 +549,29 @@ test "quarry supply scoped discovery deduplicates multi-chunk warehouses includi
     const touched = try warehouses.claims_module.chunks(f.destination.world_size, near.geometry);
     try std.testing.expectEqual(@as(u8, 8), touched.count);
     // Make probing this local box cheaper than scanning the registered world.
-    for (0..512) |index| _ = try f.warehouse(.{ @intCast(512 + (index % 64) * 32), @intCast(16 + (index / 64) * 32), 31 }, .{ 1, 1 }, .dirt);
+    var removed: [512]Identity = undefined;
+    for (&removed, 0..) |*identity, index| {
+        const record = try f.warehouse(.{ @intCast(512 + (index % 64) * 32), @intCast(16 + (index / 64) * 32), 31 }, .{ 1, 1 }, .dirt);
+        identity.* = record.identity;
+    }
     try std.testing.expect((try f.select(quarry.id, source_cell)).?.destination.eql(near.identity));
     try std.testing.expect(f.cache.discovery.chunk_probes > 0);
     try std.testing.expectEqual(@as(usize, 0), f.cache.discovery.records_scanned);
     try std.testing.expectEqual(@as(usize, 1), f.cache.candidateCount());
+    const capacity = f.destination.records.capacity();
+    const discovery = f.cache.discovery;
+    for (removed) |identity| {
+        _ = try f.destination.getPtr(identity).?.setEnabled(false);
+        _ = try f.destination.unregister(std.testing.allocator, identity);
+    }
+    // Churn leaves one live record in a large table. Keep the scoped traversal.
+    try std.testing.expectEqual(@as(u32, 1), f.destination.records.count());
+    try std.testing.expectEqual(capacity, f.destination.records.capacity());
+    try std.testing.expect((try f.select(quarry.id, source_cell)).?.destination.eql(near.identity));
+    try std.testing.expectEqual(discovery, f.cache.discovery);
+    _ = try f.destination.getPtr(near.identity).?.setEnabled(false);
+    _ = try f.destination.unregister(std.testing.allocator, near.identity);
+    try std.testing.expectEqual(capacity, f.destination.records.capacity());
+    try std.testing.expectEqual(null, try f.select(quarry.id, source_cell));
+    try std.testing.expectEqual(Cache.Discovery{}, f.cache.discovery);
 }

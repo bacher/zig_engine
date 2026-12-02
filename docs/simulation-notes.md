@@ -492,9 +492,11 @@ A baseline nearest search can filter current prerequisites and take the minimum 
 wrapped distance from the work cell in one pass, without sorting all candidates or taking
 a square root per comparison. The implemented quarry selector uses the cell center to
 warehouse center distance, breaking ties by warehouse registration ID, then lifetime.
-Its disposable per-quarry cache uses the cheaper cold traversal of nearby warehouse
-claim chunks or registered warehouse records, so a large enclosing sphere in a sparse
-world does not probe millions of empty chunks. Registration, removal, or a claims rebuild
+Its disposable per-quarry cache chooses a cold traversal of nearby warehouse claim chunks
+or warehouse records using chunk count and retained hash-table capacity as a cost heuristic.
+An empty registry skips both traversals; a large enclosing sphere in a sparse world avoids
+millions of empty chunk probes. Cold counters distinguish chunk probes, scanned table
+buckets (including holes left by removals), and live records. Registration, removal, or a claims rebuild
 invalidates geometry; stock, material, Stop/Enable, incoming promises, and active-capacity
 changes only filter the retained candidates. Reopen rebuilds this unsaved cache on demand.
 The expected working case is that the sphere of radius
