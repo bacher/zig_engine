@@ -78,7 +78,7 @@ fn scenario(mode: Mode) !void {
     defer std.Io.Dir.cwd().deleteTree(io, path) catch {};
     const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 8, 8, 8 }, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
     defer a.free(descriptor);
-    const global = format.encodeGlobal(0);
+    const global = format.encodeGlobal(.{});
     var store = try storage.Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
     defer store.deinit();
     // Establish the segment before gates so full_sync means the transaction commit barrier.
@@ -107,7 +107,7 @@ fn scenario(mode: Mode) !void {
         .output_bytes = if (mode == .tiny_output) 58 + format.cell_count - 1 else format.max_chunk_record_bytes,
         .working_bytes = if (mode == .tiny_working) format.max_chunk_record_bytes else 64 * 1024 * 1024,
         .manifest_entries = if (mode == .manifest_limit) 0 else 65536,
-    }, .notify = .{ .context = &gate, .send = Gate.notify }, .epoch = 1, .sequence = 1, .tick = 60, .final = false, .sources = sources, .players = players, .player_count = 0 };
+    }, .notify = .{ .context = &gate, .send = Gate.notify }, .epoch = 1, .sequence = 1, .time = .{ .milliseconds = 1000 }, .final = false, .sources = sources, .players = players, .player_count = 0 };
     // Sources remain borrowed at their exact original addresses: admission
     // checks must fail before allocation, sort, worker start, or release events.
     try std.testing.expect(job.sources[0].blocks.? == &first_blocks);

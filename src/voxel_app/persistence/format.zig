@@ -1,10 +1,11 @@
 //! Versioned wire codecs. All wire storage is bytes, never native struct layout.
 const std = @import("std");
 const generation_settings = @import("../generation_settings.zig");
-// Version 11 journals incremental zone chunks and append-only permanent bounds.
-// It retains version 10's fully admitted quarry extraction guarantee.
-pub const current_write_version: u32 = 11;
-pub const minimum_readable_version: u32 = 11;
+pub const WorldTime = @import("../world_clock.zig").Time;
+// Version 12 saves the millisecond world clock and its nanosecond remainder.
+// It retains incremental zone capture and the admitted quarry guarantee.
+pub const current_write_version: u32 = 12;
+pub const minimum_readable_version: u32 = 12;
 pub const Uuid = [16]u8;
 pub const Digest = [32]u8;
 pub const cell_count = 32768;
@@ -244,19 +245,35 @@ pub fn encodeChunk(allocator: std.mem.Allocator, uuid: Uuid, chunk: ChunkView) !
     return out;
 }
 
-pub fn encodeGlobal(tick: u64) [10]u8 {
-    var out: [10]u8 = undefined;
+pub const global_size = 14;
+pub fn encodeGlobal(time: WorldTime) [global_size]u8 {
+    std.debug.assert(time.isValid());
+    var out: [global_size]u8 = undefined;
     var p: usize = 0;
-    put(u16, &out, &p, 1);
-    put(u64, &out, &p, tick);
+    put(u16, &out, &p, 2);
+    put(u64, &out, &p, time.milliseconds);
+    put(u32, &out, &p, time.sub_ms_ns);
     return out;
 }
-pub fn decodeGlobal(bytes: []const u8) Error!u64 {
+pub fn decodeGlobal(bytes: []const u8) Error!WorldTime {
     var r: Reader = .{ .bytes = bytes };
-    if (try r.int(u16) != 1) return error.UnsupportedVersion;
-    const tick = try r.int(u64);
+    if (try r.int(u16) != 2) return error.UnsupportedVersion;
+    const time: WorldTime = .{ .milliseconds = try r.int(u64), .sub_ms_ns = try r.int(u32) };
+    if (!time.isValid()) return error.InvalidFormat;
     try r.done();
-    return tick;
+    return time;
+}
+
+test "world clock global schema rejects old ticks and invalid fractional remainders" {
+    var bytes = encodeGlobal(.{ .milliseconds = 16, .sub_ms_ns = 666_666 });
+    try std.testing.expectEqual(@as(u64, 0), (try decodeGlobal(&bytes)).terrainTick());
+    std.mem.writeInt(u32, bytes[10..14], 666_667, .little);
+    try std.testing.expectEqual(@as(u64, 1), (try decodeGlobal(&bytes)).terrainTick());
+    std.mem.writeInt(u32, bytes[10..14], std.time.ns_per_ms, .little);
+    try std.testing.expectError(error.InvalidFormat, decodeGlobal(&bytes));
+    std.mem.writeInt(u16, bytes[0..2], 1, .little);
+    try std.testing.expectError(error.UnsupportedVersion, decodeGlobal(&bytes));
+    try std.testing.expectError(error.InvalidFormat, decodeGlobal(bytes[0..1]));
 }
 pub const player_record_size = 53;
 pub const Player = struct { id: u64, feet: [3]f64, yaw: f32, pitch: f32, inventory: ?u8 = null };
@@ -553,8 +570,8 @@ test "descriptor global and player strict wire roundtrips" {
     defer a.free(bytes);
     const decoded = try decodeDescriptor(bytes);
     try std.testing.expectEqual(d.dimensions, decoded.dimensions);
-    const global = encodeGlobal(std.math.maxInt(u64));
-    try std.testing.expectEqual(std.math.maxInt(u64), try decodeGlobal(&global));
+    const global = encodeGlobal(.{ .milliseconds = std.math.maxInt(u64), .sub_ms_ns = 999_999 });
+    try std.testing.expectEqual(WorldTime{ .milliseconds = std.math.maxInt(u64), .sub_ms_ns = 999_999 }, try decodeGlobal(&global));
     const player: Player = .{ .id = 8, .feet = .{ -1, 2, 3 }, .yaw = 1, .pitch = 2 };
     const p = try encodePlayer(player);
     const actual = try decodePlayer(&p);

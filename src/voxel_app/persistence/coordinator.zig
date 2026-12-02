@@ -9,6 +9,7 @@ const zones = @import("extraction_zones.zig");
 const deferred_work = @import("../deferred_world_work.zig");
 const world = @import("../world.zig");
 const transformations = @import("../block_transformations.zig");
+const world_clock = @import("../world_clock.zig");
 const Road = @import("../road_data.zig").Road;
 
 pub const Limits = struct {
@@ -37,7 +38,7 @@ pub const Status = struct {
     sequence: u64 = 0,
     durable_sequence: u64 = 0,
     target_sequence: u64 = 0,
-    tick: u64 = 0,
+    time: world_clock.Time = .{},
     source_count: usize = 0,
     pending_commands: usize = 0,
     output_bytes: usize = 0,
@@ -114,7 +115,7 @@ pub const Job = struct {
     notify: Notify,
     epoch: u64,
     sequence: u64,
-    tick: u64,
+    time: world_clock.Time,
     final: bool,
     sources: []Source,
     players: []u8,
@@ -404,7 +405,7 @@ pub const Job = struct {
     fn writeAll(self: *Job) !void {
         self.store_mutex.lockUncancelable(self.io);
         defer self.store_mutex.unlock(self.io);
-        const global = format.encodeGlobal(self.tick);
+        const global = format.encodeGlobal(self.time);
         const preparation_cpu_start = Io.Clock.cpu_thread.now(self.io).toNanoseconds();
         try self.store.beginSnapshotWithZones(self.sequence, &global, self.players, self.player_count, self.sources.len, self.blueprint_changes, self.pending_work, self.warehouse_snapshot, if (self.zone_capture) |capture| capture.bytes else null);
         self.preparation_cpu_ns = @intCast(@max(0, Io.Clock.cpu_thread.now(self.io).toNanoseconds() - preparation_cpu_start));
@@ -523,7 +524,7 @@ test "job reserves blueprint preparation before allocating or starting workers" 
             }.send },
             .epoch = 1,
             .sequence = 1,
-            .tick = 0,
+            .time = .{},
             .final = false,
             .sources = &sources,
             .players = &.{},
@@ -576,7 +577,7 @@ test "capture pending-work memory includes captured and prepared copies before a
         }.send },
         .epoch = 1,
         .sequence = 1,
-        .tick = 0,
+        .time = .{},
         .final = false,
         .sources = &.{},
         .players = &.{},

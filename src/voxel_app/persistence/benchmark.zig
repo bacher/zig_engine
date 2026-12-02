@@ -203,7 +203,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, config: Config) !Report {
     defer a.free(descriptor);
     var uuid: [16]u8 = undefined;
     std.c.arc4random_buf(&uuid, 16);
-    const global = format.encodeGlobal(0);
+    const global = format.encodeGlobal(.{});
     var store = try storage.Store.create(a, config.path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
     var owns_store = true;
     defer if (owns_store) store.deinit();
@@ -235,7 +235,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, config: Config) !Report {
         const players = try a.alloc(u8, 0);
         var owns_players = true;
         errdefer if (owns_players) a.free(players);
-        job.* = .{ .allocator = a, .io = io, .store = &store, .store_mutex = &store_mutex, .limits = .{ .output_bytes = config.output_bytes, .working_bytes = captureWorkingBudget(config) }, .notify = .{ .context = &observation, .send = Observations.receive }, .epoch = cycle + 1, .sequence = cycle + 1, .tick = (cycle + 1) * 3600, .final = (cycle + 1) % config.compact_every == 0, .sources = sources, .players = players, .player_count = 0 };
+        job.* = .{ .allocator = a, .io = io, .store = &store, .store_mutex = &store_mutex, .limits = .{ .output_bytes = config.output_bytes, .working_bytes = captureWorkingBudget(config) }, .notify = .{ .context = &observation, .send = Observations.receive }, .epoch = cycle + 1, .sequence = cycle + 1, .time = .{ .milliseconds = (cycle + 1) * 60_000 }, .final = (cycle + 1) % config.compact_every == 0, .sources = sources, .players = players, .player_count = 0 };
         const setup_end = coordinator.now(io);
         var delays: Delays = .{ .io = io, .write_ns = config.write_stall_ns, .sync_ns = config.sync_stall_ns };
         var faults: storage.io.Faults = .{ .enabled = false, .hook = Delays.hook, .context = &delays };
@@ -269,7 +269,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, config: Config) !Report {
     store = try storage.Store.open(a, config.path, .{});
     owns_store = true;
     const recovery_ns = duration(recovery_start, coordinator.now(io));
-    if (store.sequence != config.cycles or try format.decodeGlobal(store.global) != config.cycles * 3600 or store.player_count != 0) return error.OracleMismatch;
+    if (store.sequence != config.cycles or (try format.decodeGlobal(store.global)).milliseconds != config.cycles * 60_000 or store.player_count != 0) return error.OracleMismatch;
     for (0..config.dirty) |i| {
         const encoded = (try store.readChunk(a, @intCast(i))) orelse return error.OracleMismatch;
         defer a.free(encoded);

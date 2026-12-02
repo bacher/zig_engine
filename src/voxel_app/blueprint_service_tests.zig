@@ -47,7 +47,7 @@ const Harness = struct {
         const layout = try engine.WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
         const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
         defer a.free(descriptor);
-        const tick = format.encodeGlobal(0);
+        const tick = format.encodeGlobal(.{});
         var store = try storage.Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &tick, .players = &.{}, .player_count = 0 }, .{});
         errdefer store.deinit();
         self.* = .{ .path = path, .layout = layout, .store = store, .store_open = true, .local = undefined };

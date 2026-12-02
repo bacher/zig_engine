@@ -73,7 +73,7 @@ test "background task publishes catalog and reports pre-start cancellation" {
     const format = @import("format.zig");
     const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
     defer a.free(descriptor);
-    const global = format.encodeGlobal(12);
+    const global = format.encodeGlobal(.{ .milliseconds = 12 });
     var store = try storage.Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
     defer store.deinit();
     try store.beginSnapshot(1, &global, &.{}, 0, 0);
