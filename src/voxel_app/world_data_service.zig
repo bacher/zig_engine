@@ -22,6 +22,7 @@ const CHUNK_SIZE = @import("./consts.zig").CHUNK_SIZE;
 const WORLD_SIZE = test_layout.size_in_chunks;
 const Side = @import("engine").voxel_chunk.Side;
 const transformations = @import("block_transformations.zig");
+pub const world_clock = @import("world_clock.zig");
 const rules = @import("block_rules.zig");
 const mutation_guard = @import("mutation_guard.zig");
 const standing_space = @import("standing_space.zig");
@@ -453,7 +454,6 @@ const Request = union(enum) {
     operation: struct { client: *Client, request_id: u64, operation: BlockOperation, counted: bool = false, command: ?commands.Identity = null, target: ?construction_stream.Identity = null },
     standing_space: struct { client: *Client, request_id: u64, query: StandingSpaceRequest },
     restore_position: struct { client: *Client, request_id: u64, feet: [3]f64, body: @import("terrain_collision.zig").Body },
-    advance_time: transformations.Tick,
     checkpoint: *Client,
     save: struct { id: u64, final: bool },
     cancel_save: u64,
@@ -1152,8 +1152,13 @@ pub const WorldDataService = struct {
     loaded_count: usize = 0,
     async_progress: bool = false,
     completed_compactor: ?*CompactionTask = null,
-    pending_tick: std.atomic.Value(u64) = .init(0),
-    tick_wakeup: bool = false,
+    pending_time: world_clock.Time = .{},
+    clock_wakeup: bool = false,
+    /// One producer per mode; never hold this mutex while waiting for authority work.
+    clock_mutex: Io.Mutex = .init,
+    clock_mode: enum { controlled, realtime } = .controlled,
+    clock_driver: world_clock.Driver = .{},
+    clock_worker: ?Io.Future(void) = null,
 
     waiting_reads: std.ArrayList(Request) = .empty,
     retry_reads: std.ArrayList(Request) = .empty,
@@ -1235,21 +1240,31 @@ pub const WorldDataService = struct {
     captured_warehouse_revision: ?u64 = null,
     durable_zone_revision: u64 = 0,
     captured_zone_revision: ?u64 = null,
-    initial_tick: u64 = 0,
+    initial_time: world_clock.Time = .{},
     const ConstructionWork = struct { instance_id: u64, next_group: usize = 0, attempts_left: usize = 0, stalled: bool = false };
     const Pending = struct { request: Request, since: i96, waiting_for_journal: bool = false };
 
     /// Validate/prepare generation before starting the worker. The allocator must
     /// be thread-safe; messages transfer ownership between tasks.
     pub fn create(io: Io, allocator: std.mem.Allocator, layout: *const WorldLayout, generator: WorldGenerator) !*WorldDataService {
-        return createConfigured(io, allocator, layout, generator, null, .{});
+        return createConfigured(io, allocator, layout, generator, null, .{}, .controlled);
     }
 
     pub fn createPersistent(io: Io, allocator: std.mem.Allocator, layout: *const WorldLayout, generator: WorldGenerator, store: *storage.Store, limits: persistence.Limits) !*WorldDataService {
-        return createConfigured(io, allocator, layout, generator, store, limits);
+        return createConfigured(io, allocator, layout, generator, store, limits, .controlled);
     }
 
-    fn createConfigured(io: Io, allocator: std.mem.Allocator, layout: *const WorldLayout, generator: WorldGenerator, store: ?*storage.Store, limits: persistence.Limits) !*WorldDataService {
+    /// Live worlds start paused so loading earns no progress. Resume once ready.
+    /// The same driver runs with zero clients and independently of rendering.
+    pub fn createRealtime(io: Io, allocator: std.mem.Allocator, layout: *const WorldLayout, generator: WorldGenerator) !*WorldDataService {
+        return createConfigured(io, allocator, layout, generator, null, .{}, .realtime);
+    }
+
+    pub fn createPersistentRealtime(io: Io, allocator: std.mem.Allocator, layout: *const WorldLayout, generator: WorldGenerator, store: *storage.Store, limits: persistence.Limits) !*WorldDataService {
+        return createConfigured(io, allocator, layout, generator, store, limits, .realtime);
+    }
+
+    fn createConfigured(io: Io, allocator: std.mem.Allocator, layout: *const WorldLayout, generator: WorldGenerator, store: ?*storage.Store, limits: persistence.Limits, clock_mode: @FieldType(WorldDataService, "clock_mode")) !*WorldDataService {
         // Reject mismatched descriptors before preparing terrain or launching work.
         if (store) |saved| {
             const descriptor = try format.decodeDescriptor(saved.descriptor);
@@ -1283,6 +1298,8 @@ pub const WorldDataService = struct {
             .worker = undefined,
             .worker_state = .{ .layout = owned_layout, .generator = prepared, .blueprints = .{ .layout = owned_layout }, .live_allocator = if (budget) |owned| owned.allocator() else null },
             .budget = budget,
+            .clock_mode = clock_mode,
+            .clock_driver = .{ .paused = clock_mode == .realtime },
         };
         try io.randomSecure(std.mem.asBytes(&self.world_session));
         if (self.world_session == 0) self.world_session = 1;
@@ -1315,8 +1332,10 @@ pub const WorldDataService = struct {
         self.lifecycle.last_success_ns = persistence.now(io);
         if (store) |saved| {
             self.catalog = try saved.snapshotCatalog();
-            self.initial_tick = try format.decodeGlobal(saved.global);
-            self.worker_state.tick = self.initial_tick;
+            self.initial_time = try format.decodeGlobal(saved.global);
+            self.worker_state.time = self.initial_time;
+            self.clock_driver.time = self.initial_time;
+            self.pending_time = self.initial_time;
             self.worker_state.persistence_service = self;
             self.status.sequence = saved.sequence;
             self.status.durable_sequence = saved.sequence;
@@ -1340,6 +1359,8 @@ pub const WorldDataService = struct {
         };
         self.watchdog_worker = try io.concurrent(runWatchdog, .{self});
         errdefer if (self.watchdog_worker) |*watchdog| watchdog.cancel(io);
+        if (clock_mode == .realtime) self.clock_worker = try io.concurrent(runClock, .{self});
+        errdefer if (self.clock_worker) |*clock_worker| clock_worker.cancel(io);
         self.published_status = self.status;
         self.worker = try io.concurrent(runWorker, .{self});
         return self;
@@ -1350,8 +1371,8 @@ pub const WorldDataService = struct {
         return &self.worker_state.generator;
     }
 
-    pub fn restoredTick(self: *const WorldDataService) u64 {
-        return self.initial_tick;
+    pub fn restoredTime(self: *const WorldDataService) world_clock.Time {
+        return self.initial_time;
     }
     pub fn restoredPlayer(self: *const WorldDataService, id: u64) ?format.Player {
         return self.restored_players.get(id);
@@ -1444,19 +1465,72 @@ pub const WorldDataService = struct {
         return client;
     }
 
-    /// The game owns simulation time. Pausing or stopping frames does not advance it;
-    /// subscriptions and surface/block eviction have no effect on transformation deadlines.
-    pub fn advanceTo(self: *WorldDataService, tick: transformations.Tick) void {
-        _ = self.pending_tick.fetchMax(tick, .release);
+    /// Latest admitted common time. The executor may still be processing its coalesced
+    /// update; a save freezes the executor's time with the corresponding world state.
+    pub fn worldTime(self: *WorldDataService) world_clock.Time {
+        self.clock_mutex.lockUncancelable(self.io);
+        defer self.clock_mutex.unlock(self.io);
+        return self.clock_driver.time;
+    }
+
+    /// Controlled mode has one explicit caller and no live time source. Wall time,
+    /// observers and frame deltas never advance this mode implicitly.
+    pub fn advanceBy(self: *WorldDataService, elapsed_ns: u64) error{LiveClockRunning}!void {
+        self.clock_mutex.lockUncancelable(self.io);
+        defer self.clock_mutex.unlock(self.io);
+        if (self.clock_mode != .controlled) return error.LiveClockRunning;
+        self.clock_driver.advance(elapsed_ns);
+        self.submitClock();
+    }
+
+    /// Absolute simulation time for controlled timer fixtures; this is never a wall
+    /// timestamp. Paused samples are ignored and older samples cannot rewind time.
+    pub fn advanceTo(self: *WorldDataService, time: world_clock.Time) error{LiveClockRunning}!void {
+        self.clock_mutex.lockUncancelable(self.io);
+        defer self.clock_mutex.unlock(self.io);
+        if (self.clock_mode != .controlled) return error.LiveClockRunning;
+        if (!self.clock_driver.paused) self.clock_driver.time = world_clock.Time.max(self.clock_driver.time, time);
+        self.submitClock();
+    }
+
+    /// Fence live sampling with pause/exit, including the partial running sample.
+    /// No caller waits for the executor, disk, or an observer while holding this gate.
+    pub fn setClockPaused(self: *WorldDataService, paused: bool) void {
+        self.clock_mutex.lockUncancelable(self.io);
+        defer self.clock_mutex.unlock(self.io);
+        if (paused == self.clock_driver.paused) return;
+        if (self.clock_mode == .realtime) {
+            self.clock_driver.setPaused(paused, Io.Clock.awake.now(self.io).nanoseconds);
+        } else self.clock_driver.paused = paused;
+        self.submitClock();
+    }
+
+    fn runClock(self: *WorldDataService) void {
+        while (true) {
+            Io.sleep(self.io, .fromMilliseconds(world_clock.sample_interval_ms), .awake) catch return;
+            self.clock_mutex.lockUncancelable(self.io);
+            self.clock_driver.sample(Io.Clock.awake.now(self.io).nanoseconds);
+            self.submitClock();
+            self.clock_mutex.unlock(self.io);
+        }
+    }
+
+    /// Called under clock_mutex. One allocation-free slot replaces per-tick commands.
+    fn submitClock(self: *WorldDataService) void {
         self.requests.mutex.lockUncancelable(self.io);
-        self.tick_wakeup = true;
-        self.requests.not_empty.signal(self.io);
-        self.requests.mutex.unlock(self.io);
+        defer self.requests.mutex.unlock(self.io);
+        if (world_clock.Time.order(self.pending_time, self.clock_driver.time) != .lt) return;
+        self.pending_time = self.clock_driver.time;
+        if (!self.clock_wakeup) {
+            self.clock_wakeup = true;
+            self.requests.not_empty.signal(self.io);
+        }
     }
 
     /// Call after all producers have stopped. Drains submitted edits, skips pending loads,
     /// and frees replies that nobody consumed.
     pub fn destroy(self: *WorldDataService) void {
+        if (self.clock_worker) |*clock_worker| clock_worker.cancel(self.io);
         if (self.watchdog_worker) |*watchdog| watchdog.cancel(self.io);
         // This signal needs no allocation and never touches worker-owned pointers.
         // The authority cancels/joins background jobs while continuing to receive
@@ -2413,7 +2487,6 @@ pub const WorldDataService = struct {
                 }
                 search.client.space_responses.push(self.io, self.allocator, .{ .request_id = search.request_id, .result = result });
             },
-            .advance_time => |tick| self.worker_state.tick = @max(self.worker_state.tick, tick),
             .register => |client| {
                 self.clients.append(self.allocator, client) catch @panic("OOM");
                 self.publishBlueprintBaseline(client) catch self.failPersistence(error.OutOfMemory);
@@ -4792,7 +4865,7 @@ pub const WorldDataService = struct {
         const next_persisted = try std.math.add(usize, persisted - reservation, try blueprint_wire.grassCheckpointPolicyBytes(soil_groups.items.len));
         if (next_persisted > limits.max_state_bytes) return error.Capacity;
         try self.construction_grass.ensureUnusedCapacity(self.allocator, soil_groups.items.len);
-        const completion: blueprint_wire.Complete = .{ .instance_id = instance_id, .completion_tick = self.worker_state.tick, .soil_group_count = @intCast(soil_groups.items.len) };
+        const completion: blueprint_wire.Complete = .{ .instance_id = instance_id, .completion_tick = self.worker_state.time.terrainTick(), .soil_group_count = @intCast(soil_groups.items.len) };
         try self.reserveBlueprintJournal(.{ .complete = completion });
         try self.tryReserveConstructionPublication(1);
         for (soil_groups.items) |id| self.construction_grass.appendAssumeCapacity(.{
@@ -5236,7 +5309,7 @@ pub const WorldDataService = struct {
     fn waitForWork(self: *WorldDataService, batch: *std.ArrayList(Request)) bool {
         self.requests.mutex.lockUncancelable(self.io);
         defer self.requests.mutex.unlock(self.io);
-        while (self.requests.items.items.len == 0 and self.completion_count == 0 and self.loaded_count == 0 and self.completed_compactor == null and !self.tick_wakeup and !self.construction_publication_wakeup and !self.watchdog_queued.load(.acquire)) {
+        while (self.requests.items.items.len == 0 and self.completion_count == 0 and self.loaded_count == 0 and self.completed_compactor == null and !self.clock_wakeup and !self.construction_publication_wakeup and !self.watchdog_queued.load(.acquire)) {
             if (self.destroy_requested.load(.acquire) and !self.shutdown_started) return true;
             if (self.requests.is_closed) return false;
             self.requests.not_empty.waitUncancelable(self.io, &self.requests.mutex);
@@ -5257,10 +5330,11 @@ pub const WorldDataService = struct {
                 self.construction_publication_wakeup = false;
                 self.async_progress = true;
             }
-            if (self.tick_wakeup) {
-                self.tick_wakeup = false;
+            if (self.clock_wakeup) {
+                self.clock_wakeup = false;
                 self.async_progress = true;
-                self.worker_state.tick = @max(self.worker_state.tick, self.pending_tick.load(.acquire));
+                self.worker_state.time = world_clock.Time.max(self.worker_state.time, self.pending_time);
+                self.lifecycle.unsaved_work = true;
             }
             if (self.completed_compactor) |task| {
                 self.completed_compactor = null;
@@ -5444,7 +5518,7 @@ pub const WorldDataService = struct {
         const bookkeeping = try std.math.add(usize, try std.math.mul(usize, self.completion_ring.capacity, @sizeOf(persistence.Event)), try std.math.add(usize, try std.math.mul(usize, self.source_holds.capacity(), @sizeOf(u32) + @sizeOf(u64) + 16), try std.math.add(usize, try std.math.mul(usize, sources.capacity, @sizeOf(persistence.Source)), try std.math.add(usize, player_ids.len * @sizeOf(u64), 256))));
         const frozen = try sources.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(frozen);
-        job.* = .{ .allocator = self.allocator, .io = self.io, .store = store, .store_mutex = &self.store_mutex, .limits = job_limits, .notify = .{ .context = self, .send = notifyPersistence }, .epoch = self.capture_epoch, .sequence = try std.math.add(u64, self.status.durable_sequence, 1), .tick = self.worker_state.tick, .final = final, .sources = frozen, .players = players, .player_count = self.players.count(), .blueprint_changes = blueprint_changes, .blueprint_summary = blueprint_summary, .blueprint_journal_reserved_bytes = journal_capacity_bytes, .pending_work = pending_work, .warehouse_snapshot = warehouse_snapshot, .zone_capture = zone_capture };
+        job.* = .{ .allocator = self.allocator, .io = self.io, .store = store, .store_mutex = &self.store_mutex, .limits = job_limits, .notify = .{ .context = self, .send = notifyPersistence }, .epoch = self.capture_epoch, .sequence = try std.math.add(u64, self.status.durable_sequence, 1), .time = self.worker_state.time, .final = final, .sources = frozen, .players = players, .player_count = self.players.count(), .blueprint_changes = blueprint_changes, .blueprint_summary = blueprint_summary, .blueprint_journal_reserved_bytes = journal_capacity_bytes, .pending_work = pending_work, .warehouse_snapshot = warehouse_snapshot, .zone_capture = zone_capture };
         const job_manifest = try std.math.mul(usize, source_count, @sizeOf(persistence.Source) + 2 + @sizeOf([]u8));
         const job_baseline = try std.math.add(usize, try std.math.add(usize, warehouse_capture_bytes, zone_capture_bytes), try std.math.add(usize, try std.math.add(usize, blueprint_prepare_bytes, try persistence.pendingWorkMemoryBound(pending_work.len)), try std.math.add(usize, job_limits.output_bytes, try std.math.add(usize, job_manifest, try std.math.add(usize, players.len + blueprint_changes.len, try std.math.add(usize, scratch_peak, @sizeOf(persistence.Job)))))));
         job.extra_working_bytes = @max(bookkeeping, preflight_bytes - job_baseline);
@@ -5464,7 +5538,7 @@ pub const WorldDataService = struct {
         self.reportAttemptPhase();
         self.status.active = true;
         self.status.target_sequence = job.sequence;
-        self.status.tick = job.tick;
+        self.status.time = job.time;
         self.status.error_name = null;
         self.status.capture_started_ns = started;
         self.status.sources_released_ns = 0;
@@ -5533,7 +5607,7 @@ pub const WorldDataService = struct {
                     self.blueprint_journal.deinit(self.allocator);
                     self.blueprint_journal = .empty;
                 }
-                self.lifecycle.unsaved_work = self.player_generation != self.captured_player_generation or remaining_ops != 0 or self.blueprint_road_queue.generation != self.captured_work_generation or self.worker_state.warehouses.revision != self.durable_warehouse_revision or self.worker_state.zones.revision != self.durable_zone_revision;
+                self.lifecycle.unsaved_work = world_clock.Time.order(self.worker_state.time, job.time) != .eq or self.player_generation != self.captured_player_generation or remaining_ops != 0 or self.blueprint_road_queue.generation != self.captured_work_generation or self.worker_state.warehouses.revision != self.durable_warehouse_revision or self.worker_state.zones.revision != self.durable_zone_revision;
                 var live = self.worker_state.modified_chunks.iterator();
                 while (live.next()) |entry| if (self.wal_revisions.get(entry.key_ptr.*) != entry.value_ptr.chunk_revision) {
                     self.lifecycle.unsaved_work = true;
@@ -5893,7 +5967,7 @@ pub const WorldDataService = struct {
 
     fn processTransformations(self: *WorldDataService) void {
         if (self.source_holds.count() != 0) return;
-        const cutoff = self.worker_state.tick;
+        const cutoff = self.worker_state.time.terrainTick();
         // Fixed-size fair selection; loads cannot join this pass after its boundary.
         var due: [16]u32 = undefined;
         var count: usize = 0;
@@ -5960,7 +6034,7 @@ pub const WorldDataService = struct {
         const state = &self.worker_state;
         const zone = state.zones.chunk(@bitCast(coords)) orelse return false;
         const events = zone.timed.events.items;
-        if (events.len == 0 or events[0].due_tick > state.tick) return false;
+        if (events.len == 0 or events[0].due_tick > state.time.terrainTick()) return false;
         self.processing_deferred_work = true;
         defer self.processing_deferred_work = false;
         const id = self.layout.encodeChunkCoords(coords);
@@ -5972,7 +6046,7 @@ pub const WorldDataService = struct {
         defer outcomes.deinit(self.allocator);
         var grown = false;
         for (events) |event| {
-            if (event.due_tick > state.tick) break;
+            if (event.due_tick > state.time.terrainTick()) break;
             const cell = absoluteCell(coords, event.block);
             const value = state.zones.cellAt(cell) orelse unreachable;
             var exposed = value.material == .dirt and !state.pendingAbove(cell);
@@ -6193,7 +6267,7 @@ const WorkerState = struct {
     /// Bounded cache for immutable generated planes. Modified chunks keep their own
     /// incrementally updated masks and always take precedence over this cache.
     boundary_cache: std.AutoHashMapUnmanaged(ChunkId, BoundaryMasks) = .empty,
-    tick: transformations.Tick = 0,
+    time: world_clock.Time = .{},
     /// Chunks without pending events are not visited by time processing.
     timed_chunks: std.AutoHashMapUnmanaged(ChunkId, void) = .empty,
     road_changes: std.ArrayList(ChunkId) = .empty,
@@ -6638,14 +6712,14 @@ const WorkerState = struct {
                 target.metadata.timed.scheduleAssumeCapacity(.{
                     .block = transformations.index(local),
                     .kind = .grow_grass,
-                    .due_tick = self.tick +| transformations.transformation_delay,
+                    .due_tick = self.time.terrainTick() +| transformations.transformation_delay,
                 });
             }
         }
         if (below_coords) |value| {
             const below = self.modified_chunks.getPtr(self.layout.encodeChunkCoords(value)).?;
             if (below_zone) |cell| {
-                self.zones.setGrassAssumeCapacity(cell, if (operation.action == .put) null else self.tick +| transformations.transformation_delay);
+                self.zones.setGrassAssumeCapacity(cell, if (operation.action == .put) null else self.time.terrainTick() +| transformations.transformation_delay);
                 if (below_changed) {
                     self.zones.setSoilMaterial(cell, .dirt);
                     below.cell_changes.record(transformations.index(below_local));
@@ -6656,7 +6730,7 @@ const WorkerState = struct {
             } else below.metadata.timed.scheduleAssumeCapacity(.{
                 .block = transformations.index(below_local),
                 .kind = .grow_grass,
-                .due_tick = self.tick +| transformations.transformation_delay,
+                .due_tick = self.time.terrainTick() +| transformations.transformation_delay,
             });
         }
         for (revealed) |neighbor| if (neighbor) |value| {
@@ -6809,7 +6883,7 @@ const WorkerState = struct {
             }
         };
         var exposure: GrassExposure = .{ .reads = &context, .coords = coords };
-        var plan = @import("timer_kernel.zig").prepareWithExposure(live, source, self.tick, .{ .context = &exposure, .exposed = GrassExposure.exposed, .grass_allowed = GrassExposure.allowed }) catch |err| {
+        var plan = @import("timer_kernel.zig").prepareWithExposure(live, source, self.time.terrainTick(), .{ .context = &exposure, .exposed = GrassExposure.exposed, .grass_allowed = GrassExposure.allowed }) catch |err| {
             if (self.persistence_service) |service| service.failPersistence(err);
             return false;
         };
@@ -6818,7 +6892,7 @@ const WorkerState = struct {
         // Consumption/rescheduling is itself a persistent write. Reject the
         // complete timer plan if any due event targets the immutable mask.
         for (source.metadata.timed.events.items) |event| {
-            if (event.due_tick > self.tick) continue;
+            if (event.due_tick > self.time.terrainTick()) continue;
             const local = transformations.coordinates(event.block);
             const block: [3]u32 = .{
                 @as(u32, @intCast(coords[0])) * CHUNK_SIZE + local[0],
@@ -7253,7 +7327,7 @@ test "generated soil has immediate grass cover but newly exposed soil waits thir
     const surface = [3]u32{ 10, 10, CHUNK_SIZE };
     const below = [3]u32{ 10, 10, CHUNK_SIZE - 1 };
     for ([_]transformations.Tick{ 0, transformations.transformation_delay * 2 }) |tick| {
-        state.tick = tick;
+        state.time = world_clock.Time.atTerrainTick(tick);
         try std.testing.expectEqual(.grass, readStateBlock(&state, surface));
         try std.testing.expectEqual(.dirt, readStateBlock(&state, below));
         try std.testing.expectEqual(.stone, readStateBlock(&state, .{ 10, 10, CHUNK_SIZE - 5 }));
@@ -7270,11 +7344,11 @@ test "generated soil has immediate grass cover but newly exposed soil waits thir
     const events = state.modified_chunks.get(test_layout.encodeChunkCoords(below_coords)).?.metadata.timed.events.items;
     try std.testing.expectEqual(1, events.len);
     try std.testing.expectEqual(transformations.Kind.grow_grass, events[0].kind);
-    try std.testing.expectEqual(state.tick + transformations.transformation_delay, events[0].due_tick);
-    state.tick += transformations.transformation_delay - 1;
+    try std.testing.expectEqual(state.time.terrainTick() + transformations.transformation_delay, events[0].due_tick);
+    state.time = world_clock.Time.atTerrainTick(state.time.terrainTick() + transformations.transformation_delay - 1);
     try std.testing.expect(!state.transformChunk(allocator, below_coords));
     try std.testing.expectEqual(.dirt, readStateBlock(&state, below));
-    state.tick += 1;
+    state.time = world_clock.Time.atTerrainTick(state.time.terrainTick() + 1);
     try std.testing.expect(state.transformChunk(allocator, below_coords));
     try std.testing.expectEqual(.grass, readStateBlock(&state, below));
     try std.testing.expectEqual(0, state.timed_chunks.count());
@@ -7290,10 +7364,10 @@ test "bare soil grows grass at thirty minutes and resets exposure after covering
     const placed = state.applyOperation(allocator, .{ .block = block, .action = .{ .put = .dirt } });
     defer placed.chunk.deinit(allocator);
     try std.testing.expectEqual(OperationStatus.success, placed.status);
-    state.tick = transformations.transformation_delay - 1;
+    state.time = world_clock.Time.atTerrainTick(transformations.transformation_delay - 1);
     try std.testing.expect(!state.transformChunk(allocator, coords));
     try std.testing.expectEqual(.dirt, readStateBlock(&state, block));
-    state.tick += 1;
+    state.time = world_clock.Time.atTerrainTick(state.time.terrainTick() + 1);
     try std.testing.expect(state.transformChunk(allocator, coords));
     try std.testing.expectEqual(.grass, readStateBlock(&state, block));
     var above = block;
@@ -7302,13 +7376,13 @@ test "bare soil grows grass at thirty minutes and resets exposure after covering
     defer cover.chunk.deinit(allocator);
     try std.testing.expectEqual(OperationStatus.success, cover.status);
     try std.testing.expectEqual(.dirt, readStateBlock(&state, block));
-    state.tick += transformations.transformation_delay;
+    state.time = world_clock.Time.atTerrainTick(state.time.terrainTick() + transformations.transformation_delay);
     try std.testing.expect(!state.transformChunk(allocator, coords));
     const uncover = state.applyOperation(allocator, .{ .block = above, .action = .remove });
     defer uncover.chunk.deinit(allocator);
-    state.tick += transformations.transformation_delay - 1;
+    state.time = world_clock.Time.atTerrainTick(state.time.terrainTick() + transformations.transformation_delay - 1);
     try std.testing.expect(!state.transformChunk(allocator, coords));
-    state.tick += 1;
+    state.time = world_clock.Time.atTerrainTick(state.time.terrainTick() + 1);
     try std.testing.expect(state.transformChunk(allocator, coords));
     try std.testing.expectEqual(.grass, readStateBlock(&state, block));
 }
@@ -7332,13 +7406,13 @@ test "covering soil across a chunk boundary cancels growth and uncovering starts
     const covered_chunk = state.modified_chunks.get(test_layout.encodeChunkCoords(lower_coords)).?;
     try std.testing.expectEqual(.dirt, covered_chunk.content.getBlock(.{ 10, 10, 31 }));
     try std.testing.expectEqual(0, covered_chunk.metadata.timed.events.items.len);
-    state.tick = 100;
+    state.time = world_clock.Time.atTerrainTick(100);
     const removed = state.applyOperation(allocator, .{ .block = block, .action = .remove });
     defer removed.chunk.deinit(allocator);
-    state.tick += transformations.transformation_delay - 1;
+    state.time = world_clock.Time.atTerrainTick(state.time.terrainTick() + transformations.transformation_delay - 1);
     try std.testing.expect(!state.transformChunk(allocator, lower_coords));
     try std.testing.expectEqual(.dirt, readStateBlock(&state, .{ 10, 10, 4 * CHUNK_SIZE - 1 }));
-    state.tick += 1;
+    state.time = world_clock.Time.atTerrainTick(state.time.terrainTick() + 1);
     try std.testing.expect(state.transformChunk(allocator, lower_coords));
     try std.testing.expectEqual(.grass, readStateBlock(&state, .{ 10, 10, 4 * CHUNK_SIZE - 1 }));
 }
@@ -7390,7 +7464,7 @@ test "canonical deeprock rejects direct indirect and timer writes without partia
     try std.testing.expectEqual(rules.Reason.immutable_cell, indirect.diagnostics.failure.?.reason);
     try std.testing.expectEqual(rules.BlockType.none, data.blocks[thickness][y][x]);
     try std.testing.expectEqual(rules.BlockType.grass, data.blocks[protected_local[2]][y][x]);
-    state.tick = transformations.transformation_delay * 2;
+    state.time = world_clock.Time.atTerrainTick(transformations.transformation_delay * 2);
     try std.testing.expect(!state.transformChunk(a, .{ 0, 0, 0 }));
     const unchanged = state.modified_chunks.get(id).?;
     try std.testing.expectEqual(rules.BlockType.dirt, unchanged.content.getBlock(.{ 5, 5, 8 }));
@@ -7444,7 +7518,7 @@ test "evicting a subscription preserves grass deadlines through a large time ste
     for (responses.items) |response| response.deinit(std.testing.allocator);
     responses.clearRetainingCapacity();
     client.evictChunk(test_layout.encodeChunkCoords(coords), token);
-    service.advanceTo(transformations.transformation_delay * 2);
+    try service.advanceTo(world_clock.Time.atTerrainTick(transformations.transformation_delay * 2));
     const reloaded = client.requestChunks(.{ 0, 0 }, coords[2], coords[2] + 1);
     var grown = false;
     while (!grown) {
@@ -8261,15 +8335,15 @@ test "soil placed beneath existing sand has no grass deadline until exposed" {
     try std.testing.expectEqual(rules.BlockType.dirt, placed.chunk.content.getBlock(world_module.splitBlockCoords(block)[1]));
     try std.testing.expectEqual(0, placed.chunk.metadata.timed.events.items.len);
     const coords, _ = world_module.splitBlockCoords(block);
-    state.tick = transformations.transformation_delay * 2;
+    state.time = world_clock.Time.atTerrainTick(transformations.transformation_delay * 2);
     try std.testing.expect(!state.transformChunk(allocator, coords));
     try std.testing.expectEqual(.dirt, readStateBlock(&state, block));
     const uncovered = state.applyOperation(allocator, .{ .block = .{ 10, 10, surface + 1 }, .action = .remove });
     defer uncovered.chunk.deinit(allocator);
     try std.testing.expectEqual(OperationStatus.success, uncovered.status);
-    state.tick += transformations.transformation_delay - 1;
+    state.time = world_clock.Time.atTerrainTick(state.time.terrainTick() + transformations.transformation_delay - 1);
     try std.testing.expect(!state.transformChunk(allocator, coords));
-    state.tick += 1;
+    state.time = world_clock.Time.atTerrainTick(state.time.terrainTick() + 1);
     try std.testing.expect(state.transformChunk(allocator, coords));
     try std.testing.expectEqual(.grass, readStateBlock(&state, block));
 }
@@ -8704,7 +8778,7 @@ const PersistenceFixture = struct {
         self.layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
         const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = format.generator_id, .seed = 0, .settings = &format.flat_settings });
         defer a.free(descriptor);
-        const global = format.encodeGlobal(0);
+        const global = format.encodeGlobal(.{});
         self.store = try storage.Store.create(a, self.path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
         errdefer self.store.deinit();
         self.service = try WorldDataService.createPersistent(std.testing.io, a, &self.layout, .flat, &self.store, limits);
@@ -8766,6 +8840,126 @@ const PersistenceFixture = struct {
     }
 };
 
+test "world clock controlled headless saves retain fractional boundaries and no offline progress" {
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    // No client or observer is needed, and elapsed real time cannot drive this mode.
+    try f.service.advanceBy(16_666_666);
+    const first = f.service.worldTime();
+    try std.testing.expectEqual(@as(u64, 16), first.milliseconds);
+    try std.testing.expectEqual(@as(u32, 666_666), first.sub_ms_ns);
+    try std.testing.expectEqual(@as(u64, 0), first.terrainTick());
+    try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    try std.testing.expectEqual(first, try format.decodeGlobal(f.store.global));
+    try f.reopen();
+    try Io.sleep(std.testing.io, .fromMilliseconds(100), .awake);
+    try std.testing.expectEqual(first, f.service.restoredTime());
+    try std.testing.expectEqual(first, f.service.worldTime());
+    try f.service.advanceBy(1);
+    const second = f.service.worldTime();
+    try std.testing.expectEqual(@as(u64, 1), second.terrainTick());
+    try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    try std.testing.expectEqual(second, f.service.worldTime());
+    try f.service.advanceBy(33_333_333);
+    try std.testing.expectEqual(world_clock.Time{ .milliseconds = 50 }, f.service.worldTime());
+    try std.testing.expectEqual(@as(u64, 3), f.service.worldTime().terrainTick());
+    f.service.setClockPaused(true);
+    try f.service.advanceBy(120 * std.time.ns_per_s);
+    f.service.setClockPaused(false);
+    try f.service.advanceBy(1);
+    try std.testing.expectEqual(world_clock.Time{ .milliseconds = 50, .sub_ms_ns = 1 }, f.service.worldTime());
+}
+
+test "world clock live heartbeat advances without observers across a long authority frame and fences pause and teardown" {
+    const io = std.testing.io;
+    const service = try WorldDataService.createRealtime(io, std.testing.allocator, &test_layout, .flat);
+    defer service.destroy();
+    try std.testing.expectError(error.LiveClockRunning, service.advanceBy(std.time.ns_per_s));
+    try std.testing.expectError(error.LiveClockRunning, service.advanceTo(.{ .milliseconds = 1_000 }));
+    try Io.sleep(io, .fromMilliseconds(100), .awake);
+    try std.testing.expectEqual(world_clock.Time{}, service.worldTime());
+    {
+        // Stall the authority in status publication, not its short mailbox lock.
+        // Neither it nor a renderer runs during this >1 s interval. The sole clock
+        // producer remains runnable and replaces one pending time value throughout.
+        service.status_mutex.lockUncancelable(io);
+        defer service.status_mutex.unlock(io);
+        service.setClockPaused(false);
+        try Io.sleep(io, .fromMilliseconds(1_200), .awake);
+        try std.testing.expect(service.worldTime().milliseconds >= 1_000);
+        service.setClockPaused(true);
+        const paused = service.worldTime();
+        try Io.sleep(io, .fromMilliseconds(100), .awake);
+        try std.testing.expectEqual(paused, service.worldTime());
+        service.requests.mutex.lockUncancelable(io);
+        defer service.requests.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 0), service.requests.items.items.len);
+        try std.testing.expectEqual(paused, service.pending_time);
+        try std.testing.expect(service.clock_wakeup);
+    }
+    // Exercise cancellation/join of an active live driver, as on world close.
+    service.setClockPaused(false);
+}
+
+test "world clock WAL capture freezes time terrain deadlines and inventory before later progress" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const f = try PersistenceFixture.init(.{ .capture_wait_ns = 10 * std.time.ns_per_s, .player_wait_ns = 10 * std.time.ns_per_s });
+    defer f.deinit();
+    const client = try f.service.createClient();
+    const block: [3]u32 = .{ 10, 10, 48 };
+    const id = f.layout.encodeChunkCoords(.{ 0, 0, 1 });
+    const cell = transformations.index(.{ 10, 10, 16 });
+    client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    try f.service.advanceBy(16_666_666);
+    const cut = f.service.worldTime();
+    try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = block, .action = .{ .put = .dirt } }));
+    var gate: ServiceWriteGate = .{};
+    var faults: storage.io.Faults = .{ .enabled = false, .context = &gate, .hook = ServiceWriteGate.hook };
+    f.store.setFaults(&faults);
+    defer gate.released.set(io);
+    const intent = f.service.requestSave(false);
+    try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    _ = try waitServiceSources(f.service, true);
+    try f.service.advanceBy(1);
+    try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = block, .action = .remove, .player = .{ .id = 1, .expected_sequence = 1 } }));
+    gate.released.set(io);
+    try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(intent)).phase);
+    f.store.setFaults(null);
+    try std.testing.expectEqual(cut, try format.decodeGlobal(f.store.global));
+    {
+        // This first cut is still WAL-only; gameplay readChunk intentionally reads
+        // only installed base generations. Inspect its committed record directly.
+        const location = f.store.index.get(id).?;
+        const bytes = try a.alloc(u8, location.length);
+        defer a.free(bytes);
+        try location.file.read(bytes, location.offset);
+        var chunk = try format.decodeChunk(a, f.store.world_uuid, bytes, f.store.dimensions);
+        defer chunk.deinit(a);
+        var metadata = try format.decodeMetadata(a, chunk.blocks, chunk.metadata, f.store.dimensions);
+        defer metadata.deinit(a);
+        try std.testing.expectEqual(@intFromEnum(rules.BlockType.dirt), chunk.blocks[cell]);
+        try std.testing.expectEqual(@as(usize, 1), metadata.timers.len);
+        try std.testing.expectEqual(transformations.transformation_delay, metadata.timers[0].deadline);
+        try std.testing.expectEqual(@as(?u8, null), (try format.decodePlayer(f.store.players)).inventory);
+    }
+    const later = f.service.worldTime();
+    try std.testing.expectEqual(@as(u64, 1), later.terrainTick());
+    try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    try std.testing.expectEqual(later, f.service.restoredTime());
+    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.dirt)), f.service.restoredPlayer(1).?.inventory);
+    const bytes = (try f.store.readChunk(a, id)).?;
+    defer a.free(bytes);
+    var chunk = try format.decodeChunk(a, f.store.world_uuid, bytes, f.store.dimensions);
+    defer chunk.deinit(a);
+    try std.testing.expectEqual(@intFromEnum(rules.BlockType.none), chunk.blocks[cell]);
+    var metadata = try format.decodeMetadata(a, chunk.blocks, chunk.metadata, f.store.dimensions);
+    defer metadata.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), metadata.timers.len);
+}
+
 test "public service commits ordered players and reloads exact base revisions with lazy timers" {
     const f = try PersistenceFixture.init(.{});
     defer f.deinit();
@@ -8802,7 +8996,7 @@ test "public service commits ordered players and reloads exact base revisions wi
     try std.testing.expectEqual(transformations.transformation_delay, deadline);
     for (replies.items) |reply| reply.deinit(std.testing.allocator);
     replies.clearRetainingCapacity();
-    f.service.advanceTo(deadline + transformations.transformation_delay);
+    try f.service.advanceTo(world_clock.Time.atTerrainTick(deadline + transformations.transformation_delay));
     try std.testing.expect(try client.waitResponses(&replies));
     var caught_up = false;
     for (replies.items) |reply| if (reply.data == .blocks) {
@@ -9284,7 +9478,7 @@ test "public service restores a dense timer chunk in deadline and cell order" {
     const blocks = [_]u8{@intFromEnum(rules.BlockType.dirt)} ** format.cell_count;
     const record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = f.layout.encodeChunkCoords(.{ 0, 0, 1 }), .revision = 7, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
     defer a.free(record);
-    const global = format.encodeGlobal(0);
+    const global = format.encodeGlobal(.{});
     try f.store.beginSnapshot(1, &global, &.{}, 0, 1);
     try f.store.appendChunk(record);
     _ = try f.store.commitSnapshot();
@@ -9472,7 +9666,7 @@ test "raw resource public mining preserves same type through zones retries place
             .metadata = metadata,
         });
         defer a.free(encoded);
-        const global = format.encodeGlobal(0);
+        const global = format.encodeGlobal(.{});
         try f.store.beginSnapshot(1, &global, &.{}, 0, 1);
         try f.store.appendChunk(encoded);
         _ = try f.store.commitSnapshot();
@@ -9665,7 +9859,7 @@ test "no-item foliage clearing preserves inventory and saved edits" {
     const id = f.layout.encodeChunkId(0, 0, 1);
     const record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = id, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
     defer a.free(record);
-    const global = format.encodeGlobal(0);
+    const global = format.encodeGlobal(.{});
     try f.store.beginSnapshot(1, &global, &.{}, 0, 1);
     try f.store.appendChunk(record);
     _ = try f.store.commitSnapshot();
@@ -9817,7 +10011,7 @@ fn exerciseLazyFloorRestore(source: FloorRestoreSource, corrupt_floor: bool) !vo
     try format.validateChunkRecord(uuid, encoded, dimensions);
     const descriptor = try format.encodeDescriptor(a, .{ .dimensions = dimensions, .generator_id = format.generator_id, .seed = seed, .settings = &format.flat_settings });
     defer a.free(descriptor);
-    const global = format.encodeGlobal(44);
+    const global = format.encodeGlobal(.{ .milliseconds = 44 });
     var store = try storage.Store.create(a, path, .{
         .world_uuid = uuid,
         .descriptor = descriptor,
@@ -9937,7 +10131,7 @@ test "natural profile service saves mined starter sand and bottom edits across a
     const settings = format.encodeNaturalSettings(.{});
     const descriptor = try format.encodeDescriptor(a, .{ .dimensions = dimensions, .generator_id = format.generator_id, .seed = 12345, .settings = &settings });
     defer a.free(descriptor);
-    const global = format.encodeGlobal(0);
+    const global = format.encodeGlobal(.{});
     var store = try storage.Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
     var store_open = true;
     defer if (store_open) store.deinit();
@@ -11169,7 +11363,7 @@ test "extraction handoff finishes construction soil initialization at the queued
     chunk.metadata.timed.schedule(a, .{ .block = index, .kind = .initialize_grass, .due_tick = 31 });
     try state.modified_chunks.put(a, id, chunk);
     try service.construction_grass.append(a, .{ .instance = .{ .id = 31, .definition_id = 8, .owner = 1, .origin = cell, .rotation = 0 }, .chunk_id = id, .completion_tick = 120 });
-    state.tick = 400;
+    state.time = world_clock.Time.atTerrainTick(400);
     _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = cell, .size = .{ 1, 1, 1 } } });
 
     const deadline = 120 + transformations.transformation_delay;
@@ -11178,10 +11372,10 @@ test "extraction handoff finishes construction soil initialization at the queued
     try std.testing.expectEqual(@as(usize, 0), service.construction_grass.items.len);
     try std.testing.expectEqual(@as(usize, 0), state.modified_chunks.get(id).?.metadata.timed.events.items.len);
     try std.testing.expectEqual(rules.BlockType.none, state.modified_chunks.get(id).?.content.getBlock(local));
-    state.tick = deadline - 1;
+    state.time = world_clock.Time.atTerrainTick(deadline - 1);
     service.processTransformations();
     try std.testing.expectEqual(rules.BlockType.dirt, state.zones.cellAt(cell).?.material);
-    state.tick = deadline;
+    state.time = world_clock.Time.atTerrainTick(deadline);
     service.processTransformations();
     try std.testing.expectEqual(rules.BlockType.grass, state.zones.cellAt(cell).?.material);
     try std.testing.expectEqual(null, state.zones.cellAt(cell).?.grass_due);
@@ -11221,7 +11415,7 @@ test "extraction material rejection leaves queued soil work and wrapped source o
         obstacle.metadata.markConstructed(a, transformations.index(blocked_local));
         obstacle.chunk_revision = 9;
         service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.coal);
-        state.tick = 400;
+        state.time = world_clock.Time.atTerrainTick(400);
 
         try std.testing.expectError(error.UnsupportedQuarryMaterial, service.tryRegisterExtractionZone(.{
             .bounds = .{ .min = dirt, .size = .{ 2, 2, 2 } },
@@ -11274,7 +11468,7 @@ test "extraction public material rejection replays without changing mixed terrai
             defer a.free(metadata);
             const record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = blocked_id, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
             defer a.free(record);
-            const global = format.encodeGlobal(0);
+            const global = format.encodeGlobal(.{});
             try f.store.beginSnapshot(1, &global, &.{}, 0, 1);
             try f.store.appendChunk(record);
             _ = try f.store.commitSnapshot();
@@ -12603,7 +12797,7 @@ test "blueprint journal backpressure drains accepted prefix before a queued fina
     defer std.Io.Dir.cwd().deleteTree(io, path) catch {};
     const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ @intCast(test_layout.size_in_chunks[0]), @intCast(test_layout.size_in_chunks[1]), @intCast(test_layout.size_in_chunks[2]) }, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
     defer a.free(descriptor);
-    const global = format.encodeGlobal(0);
+    const global = format.encodeGlobal(.{});
     var store = try storage.Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
     defer store.deinit();
     var fixture: BlueprintSaveFixture = undefined;
@@ -14393,7 +14587,7 @@ test "budgeted blueprint writer drains prefixes retries fills and restores an at
     const dimensions: [3]u32 = .{ @intCast(test_layout.size_in_chunks[0]), @intCast(test_layout.size_in_chunks[1]), @intCast(test_layout.size_in_chunks[2]) };
     const descriptor = try format.encodeDescriptor(a, .{ .dimensions = dimensions, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
     defer a.free(descriptor);
-    const global = format.encodeGlobal(0);
+    const global = format.encodeGlobal(.{});
     var store = try storage.Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
     var store_open = true;
     defer if (store_open) store.deinit();
@@ -14510,7 +14704,7 @@ const PreparedBlueprintDrainTest = struct {
         errdefer std.Io.Dir.cwd().deleteTree(std.testing.io, self.path) catch {};
         const descriptor = try format.encodeDescriptor(a, .{ .dimensions = dimensions, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
         defer a.free(descriptor);
-        const global = format.encodeGlobal(0);
+        const global = format.encodeGlobal(.{});
         self.store = try storage.Store.create(a, self.path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{ .blueprints = .{ .max_operations = 1 } });
         self.store_open = true;
         errdefer self.store.deinit();
@@ -16010,7 +16204,7 @@ test "pending roads allow player NPC and timer progress while source holds still
     try service.worker_state.modified_chunks.put(a, id, chunk);
     owns_chunk = false;
     try service.worker_state.timed_chunks.put(a, id, {});
-    service.worker_state.tick = event.due_tick + transformations.transformation_delay;
+    service.worker_state.time = world_clock.Time.atTerrainTick(event.due_tick + transformations.transformation_delay);
     try queueBlueprintSaveTestRoadGate(service);
     var simulation: Client = .{ .service = service, .simulation = true };
     defer simulation.pending.deinit(a);
@@ -16381,7 +16575,7 @@ test "pending miniature prevents grass growth without loading its chunk" {
         try state.modified_chunks.put(a, id, chunk);
         try state.timed_chunks.put(a, id, {});
         try installFulfillmentTestSite(&state, a, above, .{ 1, 1, 1 }, &.{.planks});
-        state.tick = transformations.transformation_delay;
+        state.time = world_clock.Time.atTerrainTick(transformations.transformation_delay);
         try std.testing.expect(state.transformChunk(a, coords));
 
         const after = state.modified_chunks.get(id).?;
@@ -16430,7 +16624,7 @@ test "ordinary and blueprint soil placement beneath a pending target have no gra
         defer reads.deinit();
         try std.testing.expectEqual(rules.BlockType.dirt, reads.reader().get(block).?);
         try std.testing.expectEqual(@as(usize, 0), placed.metadata.timed.events.items.len);
-        state.tick = transformations.transformation_delay * 2;
+        state.time = world_clock.Time.atTerrainTick(transformations.transformation_delay * 2);
         try std.testing.expect(!state.transformChunk(a, coords));
         const compacted = state.modified_chunks.get(id).?;
         try std.testing.expectEqual(if (directed) rules.BlockType.none else rules.BlockType.dirt, compacted.content.getBlock(local));
@@ -17219,7 +17413,7 @@ test "construction ownership transient retry wakes without a queued allocation o
     service.construction_waiting = true;
     service.retryConstructionAfterFailure(error.DependencyPending);
     try std.testing.expectEqual(null, service.construction_retry_deadline);
-    const tick = service.worker_state.tick;
+    const tick = service.worker_state.time.terrainTick();
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     service.allocator = failing.allocator();
     defer service.allocator = a;
@@ -17240,7 +17434,7 @@ test "construction ownership transient retry wakes without a queued allocation o
     service.drainPersistenceEvents();
     try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
     try std.testing.expectEqual(null, service.construction_retry_deadline);
-    try std.testing.expectEqual(tick, service.worker_state.tick);
+    try std.testing.expectEqual(tick, service.worker_state.time.terrainTick());
     try std.testing.expect(service.async_progress);
     try std.testing.expect(!service.construction_waiting);
     try std.testing.expectEqual(@as(usize, 0), service.construction_stalled);
@@ -17267,7 +17461,7 @@ test "construction ownership yields held portions and starts soil growth only af
     try std.testing.expectEqual(rules.BlockType.dirt, right.content.getBlock(.{ 0, 10, 6 }));
     try std.testing.expectEqual(transformations.Kind.initialize_grass, right.metadata.timed.events.items[0].kind);
     try std.testing.expect(service.worker_state.blueprints.instances.get(1).?.active);
-    service.worker_state.tick = transformations.transformation_delay * 2;
+    service.worker_state.time = world_clock.Time.atTerrainTick(transformations.transformation_delay * 2);
     try std.testing.expect(!service.worker_state.transformChunk(a, .{ 1, 0, 2 }));
     try std.testing.expectEqual(rules.BlockType.dirt, service.worker_state.modified_chunks.get(ConstructionOwnershipTest.right).?.content.getBlock(.{ 0, 10, 6 }));
     _ = service.source_holds.remove(ConstructionOwnershipTest.left);
@@ -17277,7 +17471,7 @@ test "construction ownership yields held portions and starts soil growth only af
         const chunk = service.worker_state.modified_chunks.get(id).?;
         try std.testing.expectEqual(rules.BlockType.planks, chunk.content.getBlock(.{ 4, 4, 7 }));
         try std.testing.expectEqual(transformations.Kind.grow_grass, chunk.metadata.timed.events.items[0].kind);
-        try std.testing.expectEqual(service.worker_state.tick + transformations.transformation_delay, chunk.metadata.timed.events.items[0].due_tick);
+        try std.testing.expectEqual(service.worker_state.time.terrainTick() + transformations.transformation_delay, chunk.metadata.timed.events.items[0].due_tick);
     }
 }
 
@@ -17290,7 +17484,7 @@ test "construction ownership stale grass initialization cannot overwrite a repla
     try ConstructionOwnershipTest.seed(&fixture);
     try service.materializeConstructionPortion(1, 0);
     try service.materializeConstructionPortion(1, 1);
-    service.worker_state.tick = 100;
+    service.worker_state.time = world_clock.Time.atTerrainTick(100);
     try service.completeConstruction(1);
     const work = service.construction_grass.items[0];
     const coords = test_layout.decodeChunkId(work.chunk_id);
@@ -17383,7 +17577,7 @@ fn restoreConstructionOwnershipFixture(fixture: *BlueprintSaveFixture, store: *s
     errdefer BlueprintJournalBudgetTest.cleanup(fixture);
     fixture.service.store = store;
     fixture.service.worker_state.persistence_service = &fixture.service;
-    fixture.service.worker_state.tick = try format.decodeGlobal(store.global);
+    fixture.service.worker_state.time = try format.decodeGlobal(store.global);
     fixture.service.status.sequence = store.sequence;
     fixture.service.status.durable_sequence = store.sequence;
     var catalog = try store.snapshotCatalog();
@@ -17410,7 +17604,7 @@ test "construction ownership coherent save resumes partial transfer and rejects 
     const dimensions: [3]u32 = .{ @intCast(test_layout.size_in_chunks[0]), @intCast(test_layout.size_in_chunks[1]), @intCast(test_layout.size_in_chunks[2]) };
     const descriptor = try format.encodeDescriptor(a, .{ .dimensions = dimensions, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
     defer a.free(descriptor);
-    const global = format.encodeGlobal(0);
+    const global = format.encodeGlobal(.{});
     var store = try storage.Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
     var store_open = true;
     defer if (store_open) store.deinit();
@@ -17456,7 +17650,7 @@ test "construction ownership coherent save resumes partial transfer and rejects 
         defer context.deinit();
         try std.testing.expectEqual(rules.BlockType.dirt, context.reader().get(.{ 31, 10, 70 }).?);
         try service.materializeConstructionPortion(1, 0);
-        service.worker_state.tick = 100;
+        service.worker_state.time = world_clock.Time.atTerrainTick(100);
         try service.completeConstruction(1);
         try std.testing.expectEqual(@as(usize, 2), service.construction_grass.items.len);
         // Simulate a later ordinary replacement before deferred initialization.
@@ -17526,11 +17720,11 @@ test "extraction zone soil deadlines survive construction handoff, exposure, and
         for (9..12) |y| for (30..34) |x| try seedQuarrySupportCell(service, .{ @intCast(x), @intCast(y), 69 }, .limestone, false);
         try service.materializeConstructionPortion(1, 0);
         try service.materializeConstructionPortion(1, 1);
-        state.tick = completed;
+        state.time = world_clock.Time.atTerrainTick(completed);
         try service.completeConstruction(1);
         try std.testing.expectEqual(@as(usize, 2), service.construction_grass.items.len);
 
-        state.tick = registered;
+        state.time = world_clock.Time.atTerrainTick(registered);
         _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = left, .size = .{ 2, 1, 1 } } });
         try std.testing.expectEqual(@as(usize, 0), service.construction_grass.items.len);
         try std.testing.expectEqual(@as(?u64, original_due), state.zones.cellAt(left).?.grass_due);
@@ -17538,7 +17732,7 @@ test "extraction zone soil deadlines survive construction handoff, exposure, and
         defer placed.chunk.deinit(a);
         try std.testing.expectEqual(OperationStatus.success, placed.status);
         try std.testing.expectEqual(null, state.zones.cellAt(right).?.grass_due);
-        state.tick = exposed;
+        state.time = world_clock.Time.atTerrainTick(exposed);
         const removed = try state.tryApplyOperation(a, .{ .block = cover, .action = .remove });
         defer removed.chunk.deinit(a);
         try std.testing.expectEqual(OperationStatus.success, removed.status);
@@ -17562,15 +17756,15 @@ test "extraction zone soil deadlines survive construction handoff, exposure, and
     try std.testing.expect(state.zones.cellAt(left).?.constructed and state.zones.cellAt(right).?.constructed);
     try std.testing.expectEqual(@as(?u64, original_due), state.zones.cellAt(left).?.grass_due);
     try std.testing.expectEqual(@as(?u64, exposed_due), state.zones.cellAt(right).?.grass_due);
-    state.tick = original_due - 1;
+    state.time = world_clock.Time.atTerrainTick(original_due - 1);
     service.processTransformations();
     try std.testing.expectEqual(rules.BlockType.dirt, state.zones.cellAt(left).?.material);
-    state.tick = original_due;
+    state.time = world_clock.Time.atTerrainTick(original_due);
     service.processTransformations();
     try std.testing.expectEqual(rules.BlockType.grass, state.zones.cellAt(left).?.material);
     try std.testing.expectEqual(null, state.zones.cellAt(left).?.grass_due);
     try std.testing.expectEqual(rules.BlockType.dirt, state.zones.cellAt(right).?.material);
-    state.tick = exposed_due;
+    state.time = world_clock.Time.atTerrainTick(exposed_due);
     service.processTransformations();
     try std.testing.expectEqual(rules.BlockType.grass, state.zones.cellAt(right).?.material);
     try std.testing.expectEqual(null, state.zones.cellAt(right).?.grass_due);
@@ -17719,7 +17913,7 @@ const ConstructionAuthorityMeasurement = struct {
         const service = &fixture.service;
         service.store = store;
         service.worker_state.persistence_service = service;
-        service.worker_state.tick = try format.decodeGlobal(store.global);
+        service.worker_state.time = try format.decodeGlobal(store.global);
         service.status.sequence = store.sequence;
         service.status.durable_sequence = store.sequence;
         var entries = store.index.iterator();
@@ -17748,7 +17942,7 @@ const ConstructionAuthorityMeasurement = struct {
             const dimensions: [3]u32 = .{ @intCast(test_layout.size_in_chunks[0]), @intCast(test_layout.size_in_chunks[1]), @intCast(test_layout.size_in_chunks[2]) };
             const descriptor = try format.encodeDescriptor(a, .{ .dimensions = dimensions, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
             defer a.free(descriptor);
-            const global = format.encodeGlobal(0);
+            const global = format.encodeGlobal(.{});
             var store = try storage.Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
             var store_open = true;
             defer if (store_open) store.deinit();
@@ -17836,7 +18030,7 @@ const ConstructionAuthorityMeasurement = struct {
             recovered.drain(&fixture.client);
             recovered.drain(&observer);
             reopen_sample.report(&meter, kind, "partial-reopen-and-resubscribe");
-            fixture.service.worker_state.tick = 100;
+            fixture.service.worker_state.time = world_clock.Time.atTerrainTick(100);
             const completion_sample = Snapshot.begin(&meter);
             var turns: usize = 0;
             fixture.service.wakeConstructionWork();
@@ -18198,7 +18392,7 @@ const WarehouseAuthorityFixture = struct {
         self.service.world_session += 1;
         self.service.store = saved;
         self.service.worker_state.persistence_service = &self.service;
-        self.service.worker_state.tick = try format.decodeGlobal(saved.global);
+        self.service.worker_state.time = try format.decodeGlobal(saved.global);
         self.service.status.sequence = saved.sequence;
         self.service.status.durable_sequence = saved.sequence;
         self.service.players.clearRetainingCapacity();
@@ -18853,7 +19047,7 @@ const WarehousePersistenceTest = struct {
         const dimensions: [3]u32 = @bitCast(test_layout.size_in_chunks);
         const descriptor = try format.encodeDescriptor(a, .{ .dimensions = dimensions, .generator_id = format.generator_id, .seed = 0, .settings = &format.flat_settings });
         defer a.free(descriptor);
-        const global = format.encodeGlobal(0);
+        const global = format.encodeGlobal(.{});
         self.store = try storage.Store.create(a, self.path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
         self.store_open = true;
         errdefer self.store.deinit();
@@ -19405,7 +19599,7 @@ test "warehouse authority soil cargo stays outside support and grass while real 
         try std.testing.expectEqual(transformations.Kind.initialize_grass, event.kind);
         try std.testing.expectEqual(@as(u5, 5), transformations.coordinates(event.block)[2]);
     }
-    state.tick = 100;
+    state.time = world_clock.Time.atTerrainTick(100);
     try service.completeConstruction(1);
     try std.testing.expectEqual(@as(usize, 1), service.construction_grass.items.len);
     try service.initializeConstructionGrass(service.construction_grass.items[0]);
@@ -19414,7 +19608,7 @@ test "warehouse authority soil cargo stays outside support and grass while real 
     try std.testing.expectEqual(transformations.Kind.grow_grass, initialized.metadata.timed.events.items[0].kind);
     try std.testing.expectEqual(transformations.index(.{ 12, 10, 5 }), initialized.metadata.timed.events.items[0].block);
     try std.testing.expectEqual(@as(u64, 100) + transformations.transformation_delay, initialized.metadata.timed.events.items[0].due_tick);
-    state.tick = 100 + transformations.transformation_delay;
+    state.time = world_clock.Time.atTerrainTick(100 + transformations.transformation_delay);
     try std.testing.expect(state.transformChunk(a, .{ 0, 0, 2 }));
     const grown = state.modified_chunks.get(id).?;
     try std.testing.expectEqual(.dirt, grown.content.getBlock(.{ 10, 10, 5 }));
@@ -19798,7 +19992,7 @@ test "extraction restore rejects fabricated immutable floor claims without chang
     const id = f.layout.encodeChunkId(0, 0, 0);
     const record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = id, .revision = 7, .is_unreachable = false, .blocks = std.mem.asBytes(&raw.content.blocks.blocks), .metadata = metadata });
     defer a.free(record);
-    const global = format.encodeGlobal(0);
+    const global = format.encodeGlobal(.{});
     var changes = try zone_wire.encodeChanges(a, &zones, 0, .{});
     defer changes.deinit(a);
     try f.store.beginSnapshotWithZones(1, &global, &.{}, 0, 1, &.{}, &.{}, null, changes.bytes);
@@ -19956,7 +20150,7 @@ test "extraction zone soil gained and inherited deadlines survive restart and fo
         }
     }.ready);
     try std.testing.expectEqual(@as(usize, 2), covered.metadata.timed.events.items.len);
-    f.service.advanceTo(transformations.transformation_delay);
+    try f.service.advanceTo(world_clock.Time.atTerrainTick(transformations.transformation_delay));
     const grown = try waitForExtractionClientView(viewer, &view, coords, struct {
         fn ready(current: WorldChunk) bool {
             return current.content.getBlock(.{ 10, 10, 16 }) == .grass and current.content.getBlock(.{ 11, 10, 16 }) == .grass;
@@ -20200,7 +20394,7 @@ pub const ExtractionZoneSaveBenchmark = if (@import("builtin").is_test) struct {
         const dimensions: [3]u32 = @bitCast(test_layout.size_in_chunks);
         const descriptor = try format.encodeDescriptor(a, .{ .dimensions = dimensions, .generator_id = format.generator_id, .seed = 0, .settings = &format.flat_settings });
         defer a.free(descriptor);
-        const global = format.encodeGlobal(0);
+        const global = format.encodeGlobal(.{});
 
         {
             var store = try storage.Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});

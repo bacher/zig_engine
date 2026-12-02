@@ -15,11 +15,11 @@ const positions = [_]engine.ChunkCoords{ .{ 1, 1, 1 }, .{ 2, 1, 1 }, .{ 1, 2, 1 
 const Model = struct {
     blocks: [4][32768]u8,
     revisions: [4]u64 = @splat(0),
-    tick: u64 = 0,
+    milliseconds: u64 = 0,
     player: ?format.Player = null,
     fn init(self: *Model) void {
         self.revisions = @splat(0);
-        self.tick = 0;
+        self.milliseconds = 0;
         self.player = null;
         // Independent flat-world oracle: lower half of z-chunk1 is rock.
         for (&self.blocks) |*blocks| {
@@ -69,7 +69,7 @@ const Harness = struct {
         self.layout = try engine.WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
         const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
         defer a.free(descriptor);
-        const global = format.encodeGlobal(0);
+        const global = format.encodeGlobal(.{});
         self.store = try storage.Store.create(a, self.path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
         self.store_open = true;
         errdefer self.store.deinit();
@@ -126,7 +126,7 @@ const Harness = struct {
         return error.TestOperationTimeout;
     }
     fn save(self: *Harness, model: *Model, final: bool) !void {
-        self.service.?.advanceTo(model.tick);
+        try self.service.?.advanceTo(.{ .milliseconds = model.milliseconds });
         if (model.player) |player| self.client.?.publishCheckpoint(player);
         const intent = self.service.?.requestSave(final);
         const deadline = persistence.now(io) + 10 * std.time.ns_per_s;
@@ -150,7 +150,7 @@ const Harness = struct {
         self.store_open = false;
         self.store = try storage.Store.open(a, self.path, .{});
         self.store_open = true;
-        try std.testing.expectEqual(expected.tick, try format.decodeGlobal(self.store.global));
+        try std.testing.expectEqual(expected.milliseconds, (try format.decodeGlobal(self.store.global)).milliseconds);
         for (positions, 0..) |coords, index| {
             const encoded = try self.store.readChunk(a, self.layout.encodeChunkCoords(coords));
             if (encoded) |bytes| {
@@ -162,7 +162,7 @@ const Harness = struct {
             } else try std.testing.expectEqual(@as(u64, 0), expected.revisions[index]);
         }
         try self.start();
-        try std.testing.expectEqual(expected.tick, self.service.?.restoredTick());
+        try std.testing.expectEqual(expected.milliseconds, self.service.?.restoredTime().milliseconds);
         if (expected.player) |player| try std.testing.expectEqualDeep(player, self.service.?.restoredPlayer(player.id).?);
         // Exercise asynchronous persisted reload through public chunk subscriptions.
         for (positions, 0..) |coords, index| {
@@ -207,13 +207,13 @@ test "seeded public service saves recover exact acknowledged prefixes and discar
         var prng = std.Random.DefaultPrng.init(seed);
         for (0..4) |round| {
             for (0..8) |_| try harness.edit(current, prng.random());
-            current.tick = (round + 1) * 10;
+            current.milliseconds = (round + 1) * 10;
             current.player = .{ .id = seed, .feet = .{ @floatFromInt(round + 1), 2.5, 0 }, .yaw = 0.25, .pitch = -0.1 };
             try harness.save(current, round % 2 == 1);
             durable.* = current.*;
             for (0..3) |_| try harness.edit(current, prng.random());
             // The saved player and logical clock must survive, not this newer suffix.
-            harness.service.?.advanceTo(current.tick + 1);
+            try harness.service.?.advanceTo(.{ .milliseconds = current.milliseconds + 1 });
             var unsaved_player = current.player.?;
             unsaved_player.feet[0] += 100;
             harness.client.?.publishCheckpoint(unsaved_player);

@@ -317,7 +317,7 @@ test "exit pause fences a simulation dispatch preempted before submission and re
     const layout = try @import("engine").WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
     const descriptor = try format.encodeDescriptor(allocator, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
     defer allocator.free(descriptor);
-    const global = format.encodeGlobal(0);
+    const global = format.encodeGlobal(.{});
     var store = try storage.Store.create(allocator, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
     defer store.deinit();
     const service = try WorldDataService.createPersistent(io, allocator, &layout, .flat, &store, .{});

@@ -191,7 +191,7 @@ pub const Store = struct {
         const player_count = get(u64, &header, 96);
         const player_len = get(u64, &header, 104);
         const chunk_len = get(u64, &header, 112);
-        if (descriptor_len > format.maximum_descriptor_size or global_len != 10 or chunk_count > limits.max_chunks or player_len > limits.max_players_bytes) return error.Capacity;
+        if (descriptor_len > format.maximum_descriptor_size or global_len != format.global_size or chunk_count > limits.max_chunks or player_len > limits.max_players_bytes) return error.Capacity;
         const index_start = try add(120, try add(descriptor_len, global_len));
         const player_start = try add(index_start, try mul(chunk_count, 12));
         const blueprint_start = try add(player_start, player_len);
@@ -801,7 +801,7 @@ pub const Store = struct {
                 if (available >= 16 and get(u64, &partial, 8) <= previous.sequence) return error.Corruption;
                 if (available >= 24 and get(u64, &partial, 16) != previous.sequence) return error.Corruption;
                 if (available >= 56 and !std.mem.eql(u8, partial[24..56], &previous.digest)) return error.Corruption;
-                if (available >= 60 and get(u32, &partial, 56) != 10) return error.Corruption;
+                if (available >= 60 and get(u32, &partial, 56) != format.global_size) return error.Corruption;
                 segment.tail = true;
                 break;
             }
@@ -815,7 +815,7 @@ pub const Store = struct {
             const pcount = get(u64, &header, 60);
             const plen = get(u64, &header, 68);
             const count = get(u64, &header, 76);
-            if (glen != 10 or plen > self.limits.max_players_bytes or count > self.limits.max_chunks) return error.Corruption;
+            if (glen != format.global_size or plen > self.limits.max_players_bytes or count > self.limits.max_chunks) return error.Corruption;
             cursor = try add(cursor, 84);
             if (try add(glen, plen) > size - cursor) {
                 segment.tail = true;
@@ -1275,14 +1275,14 @@ test "native durable creation, WAL commit, repair, recovery, and indexed base re
     defer std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
     const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
     defer a.free(descriptor);
-    const global = format.encodeGlobal(0);
+    const global = format.encodeGlobal(.{});
     var store = try Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
     try std.testing.expectError(error.Busy, Store.open(a, path, .{}));
     var blocks: [32768]u8 = @splat(0);
     blocks[17] = 1;
     const encoded = try format.encodeChunk(a, uuid, .{ .id = 1, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
     defer a.free(encoded);
-    const later = format.encodeGlobal(60);
+    const later = format.encodeGlobal(.{ .milliseconds = 60 });
     try store.beginSnapshot(1, &later, &.{}, 0, 1);
     try store.appendChunk(encoded);
     _ = try store.commitSnapshot();
@@ -1322,7 +1322,7 @@ const Fixture = struct {
         errdefer a.free(path);
         const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
         defer a.free(descriptor);
-        const global = format.encodeGlobal(0);
+        const global = format.encodeGlobal(.{});
         return .{ .path = path, .store = try Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{}) };
     }
     fn deinit(self: *Fixture) void {
@@ -1365,7 +1365,7 @@ test "warehouse persistence commits stock cargo promises and player state at one
     try state.getPtr(source.identity).?.put(.dirt, 8);
     const before = try warehouse_records.encodeState(a, &state, .{});
     defer a.free(before);
-    const tick = format.encodeGlobal(12);
+    const tick = format.encodeGlobal(.{ .milliseconds = 12 });
     const player_before = try format.encodePlayer(.{ .id = 9, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = @intFromEnum(model.BlockType.dirt) });
     const player_after = try format.encodePlayer(.{ .id = 9, .feet = .{ 1, 2, 3 }, .yaw = 0, .pitch = 0 });
     try f.store.beginSnapshotWithSimulation(1, &tick, &player_before, 1, 0, &.{}, &.{}, before);
@@ -1412,14 +1412,14 @@ test "warehouse persistence retains unchanged snapshots and freezes compaction g
     _ = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 10, 10, 70 }, .{ 2, 2 }), .pallet);
     const initial = try warehouse_records.encodeState(a, &state, .{});
     defer a.free(initial);
-    const tick = format.encodeGlobal(1);
+    const tick = format.encodeGlobal(.{ .milliseconds = 1 });
     try f.store.beginSnapshotWithSimulation(1, &tick, &.{}, 0, 0, &.{}, &.{}, initial);
     _ = try f.store.commitSnapshot();
     const segment = f.store.segments.items[f.store.active.?];
     const start = segment.end;
     try f.store.beginSnapshot(2, &tick, &.{}, 0, 0);
     _ = try f.store.commitSnapshot();
-    try std.testing.expectEqual(@as(u64, 84 + 10 + 8 + 8 + 8 + 8 + 56), f.store.segments.items[f.store.active.?].end - start);
+    try std.testing.expectEqual(@as(u64, 84 + format.global_size + 8 + 8 + 8 + 8 + 56), f.store.segments.items[f.store.active.?].end - start);
     try std.testing.expectEqualSlices(u8, initial, f.store.warehouses);
     var compact = try f.store.prepareCompaction();
     var compact_alive = true;
@@ -1447,7 +1447,7 @@ test "warehouse persistence preparation failures preserve the preceding durable 
     const record = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 10, 10, 70 }, .{ 2, 2 }), .dirt);
     const before = try warehouse_records.encodeState(a, &state, .{});
     defer a.free(before);
-    const tick = format.encodeGlobal(1);
+    const tick = format.encodeGlobal(.{ .milliseconds = 1 });
     try f.store.beginSnapshotWithSimulation(1, &tick, &.{}, 0, 0, &.{}, &.{}, before);
     _ = try f.store.commitSnapshot();
     try state.getPtr(record.identity).?.put(.dirt, 1);
@@ -1489,7 +1489,7 @@ test "warehouse persistence preparation failures preserve the preceding durable 
 test "torn append and failed truncation/fullflush require successful repair before retry" {
     var f = try Fixture.init();
     defer f.deinit();
-    const tick = format.encodeGlobal(12);
+    const tick = format.encodeGlobal(.{ .milliseconds = 12 });
     var fault: io.Faults = .{ .operation = .write, .partial_write = 17 };
     f.store.setFaults(&fault);
     try std.testing.expectError(error.Io, f.store.beginSnapshot(1, &tick, &.{}, 0, 0));
@@ -1511,7 +1511,7 @@ test "torn append and failed truncation/fullflush require successful repair befo
 test "failed commit synchronization is unacknowledged and repaired to memory boundary" {
     var f = try Fixture.init();
     defer f.deinit();
-    const tick = format.encodeGlobal(12);
+    const tick = format.encodeGlobal(.{ .milliseconds = 12 });
     try f.store.beginSnapshot(1, &tick, &.{}, 0, 0);
     var fault: io.Faults = .{ .operation = .full_sync };
     f.store.setFaults(&fault);
@@ -1526,7 +1526,7 @@ test "failed commit synchronization is unacknowledged and repaired to memory bou
 test "restart may recover complete unacknowledged commit after sync error" {
     var f = try Fixture.init();
     defer f.deinit();
-    const tick = format.encodeGlobal(12);
+    const tick = format.encodeGlobal(.{ .milliseconds = 12 });
     try f.store.beginSnapshot(1, &tick, &.{}, 0, 0);
     var fault: io.Faults = .{ .operation = .full_sync };
     f.store.setFaults(&fault);
@@ -1539,7 +1539,7 @@ test "compaction primitive failures preserve committed state across restart" {
     for ([_]io.Operation{ .write, .full_sync, .rename, .directory_sync, .remove }) |operation| {
         var f = try Fixture.init();
         defer f.deinit();
-        const tick = format.encodeGlobal(99);
+        const tick = format.encodeGlobal(.{ .milliseconds = 99 });
         try f.store.beginSnapshot(7, &tick, &.{}, 0, 0);
         _ = try f.store.commitSnapshot();
         var fault: io.Faults = .{ .operation = operation };
@@ -1547,14 +1547,14 @@ test "compaction primitive failures preserve committed state across restart" {
         try std.testing.expectError(error.Io, f.store.compact());
         try f.reopen();
         try std.testing.expectEqual(@as(u64, 7), f.store.sequence);
-        try std.testing.expectEqual(@as(u64, 99), try format.decodeGlobal(f.store.global));
+        try std.testing.expectEqual(@as(u64, 99), (try format.decodeGlobal(f.store.global)).milliseconds);
     }
 }
 
 test "incomplete final transaction is excluded but complete digest corruption is fatal" {
     var f = try Fixture.init();
     defer f.deinit();
-    const tick = format.encodeGlobal(20);
+    const tick = format.encodeGlobal(.{ .milliseconds = 20 });
     try f.store.beginSnapshot(1, &tick, &.{}, 0, 0);
     _ = try f.store.commitSnapshot();
     try f.store.beginSnapshot(2, &tick, &.{}, 0, 0);
@@ -1593,7 +1593,7 @@ test "incomplete final transaction is excluded but complete digest corruption is
 test "detached cancellation preserves inputs and newer WAL commits" {
     var f = try Fixture.init();
     defer f.deinit();
-    const tick = format.encodeGlobal(1);
+    const tick = format.encodeGlobal(.{ .milliseconds = 1 });
     try f.store.beginSnapshot(1, &tick, &.{}, 0, 0);
     _ = try f.store.commitSnapshot();
     var compact = try f.store.prepareCompaction();
@@ -1611,7 +1611,7 @@ test "rotation establishes complete headers before admission and retries uncerta
     for ([_]io.Operation{ .write, .full_sync, .rename, .directory_sync }) |operation| {
         var f = try Fixture.init();
         defer f.deinit();
-        const tick = format.encodeGlobal(1);
+        const tick = format.encodeGlobal(.{ .milliseconds = 1 });
         try f.store.beginSnapshot(1, &tick, &.{}, 0, 0);
         _ = try f.store.commitSnapshot();
         var fault: io.Faults = .{ .operation = operation, .partial_write = 23 };
@@ -1630,7 +1630,7 @@ test "old indexed read handles survive replacement while latest catalog tracks e
     var f = try Fixture.init();
     defer f.deinit();
     const a = std.testing.allocator;
-    const tick = format.encodeGlobal(1);
+    const tick = format.encodeGlobal(.{ .milliseconds = 1 });
     var blocks: [32768]u8 = @splat(0);
     blocks[3] = 1;
     const first = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 1, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
@@ -1678,7 +1678,7 @@ test "missing committed predecessor fails without deleting surviving evidence" {
     var f = try Fixture.init();
     defer f.deinit();
     const a = std.testing.allocator;
-    const tick = format.encodeGlobal(1);
+    const tick = format.encodeGlobal(.{ .milliseconds = 1 });
     try f.store.beginSnapshot(1, &tick, &.{}, 0, 0);
     _ = try f.store.commitSnapshot();
     const missing = try a.dupeZ(u8, f.store.segments.items[f.store.active.?].name);
@@ -1713,7 +1713,7 @@ test "modeled power loss distinguishes unacknowledged sync survival and validate
         const record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 2, .revision = 37, .is_unreachable = true, .blocks = &blocks, .metadata = &.{} });
         defer a.free(record);
         const player = try format.encodePlayer(.{ .id = 99, .feet = .{ 12.5, 1.5, 2.5 }, .yaw = 0.25, .pitch = -0.5 });
-        const tick = format.encodeGlobal(321);
+        const tick = format.encodeGlobal(.{ .milliseconds = 321 });
         try f.store.beginSnapshot(8, &tick, &player, 1, 1);
         try f.store.appendChunk(record);
         model.failed_sync_survives = failed_sync_survives;
@@ -1727,7 +1727,7 @@ test "modeled power loss distinguishes unacknowledged sync survival and validate
         f.store = try Store.open(a, f.path, .{});
         const survives = failed_sync_survives or survival == .survive_unsynced;
         try std.testing.expectEqual(@as(u64, if (survives) 8 else 0), f.store.sequence);
-        try std.testing.expectEqual(@as(u64, if (survives) 321 else 0), try format.decodeGlobal(f.store.global));
+        try std.testing.expectEqual(@as(u64, if (survives) 321 else 0), (try format.decodeGlobal(f.store.global)).milliseconds);
         try std.testing.expectEqual(@as(u64, if (survives) 1 else 0), f.store.player_count);
         const loaded = try f.store.readChunk(a, 2);
         if (survives) {
@@ -1754,7 +1754,7 @@ test "modeled rename before directory barrier and reappearing retired segments r
         defer io.test_model = null;
         var f = try Fixture.init();
         defer f.deinit();
-        const tick = format.encodeGlobal(123);
+        const tick = format.encodeGlobal(.{ .milliseconds = 123 });
         try f.store.beginSnapshot(1, &tick, &.{}, 0, 0);
         _ = try f.store.commitSnapshot();
         var fault: io.Faults = .{ .operation = .directory_sync, .after = failed_directory_barrier };
@@ -1780,7 +1780,7 @@ test "modeled rename before directory barrier and reappearing retired segments r
         if (failed_directory_barrier == 1 and survival == .survive_unsynced) try std.testing.expectEqual(@as(usize, 0), names.len);
         f.store = try Store.open(a, f.path, .{});
         try std.testing.expectEqual(@as(u64, 1), f.store.sequence);
-        try std.testing.expectEqual(@as(u64, 123), try format.decodeGlobal(f.store.global));
+        try std.testing.expectEqual(@as(u64, 123), (try format.decodeGlobal(f.store.global)).milliseconds);
     };
 }
 
@@ -1793,7 +1793,7 @@ test "modeled unsynced partial appends and repaired lengths obey power-loss boun
         defer io.test_model = null;
         var f = try Fixture.init();
         defer f.deinit();
-        const tick = format.encodeGlobal(1);
+        const tick = format.encodeGlobal(.{ .milliseconds = 1 });
         try f.store.beginSnapshot(1, &tick, &.{}, 0, 0);
         _ = try f.store.commitSnapshot();
         var fault: io.Faults = .{ .operation = .write, .partial_write = 25 };
@@ -1843,7 +1843,7 @@ test "snapshot zero includes initial overrides and canonical players and survive
     const encoded = try format.encodeChunk(a, uuid, .{ .id = 2, .revision = 9, .is_unreachable = true, .blocks = &blocks, .metadata = &.{} });
     defer a.free(encoded);
     const player = try format.encodePlayer(.{ .id = 17, .feet = .{ 1, 2, 3 }, .yaw = 0.5, .pitch = 0.25 });
-    const tick = format.encodeGlobal(7);
+    const tick = format.encodeGlobal(.{ .milliseconds = 7 });
     var store = try Store.create(a, "model", .{ .world_uuid = uuid, .descriptor = descriptor, .global = &tick, .players = &player, .player_count = 1, .chunks = &.{encoded} }, .{});
     const initial_digest = store.digest;
     store.deinit();
@@ -1852,7 +1852,7 @@ test "snapshot zero includes initial overrides and canonical players and survive
     defer store.deinit();
     try std.testing.expectEqualSlices(u8, &initial_digest, &store.digest);
     try std.testing.expectEqual(@as(u64, 0), store.sequence);
-    try std.testing.expectEqual(@as(u64, 7), try format.decodeGlobal(store.global));
+    try std.testing.expectEqual(@as(u64, 7), (try format.decodeGlobal(store.global)).milliseconds);
     const record = (try store.readChunk(a, 2)).?;
     defer a.free(record);
     try std.testing.expectEqualSlices(u8, encoded, record);
@@ -1873,7 +1873,7 @@ test "natural and seeded flat identities survive durable creation and reopen" {
         defer io.test_model = null;
         const encoded_descriptor = try format.encodeDescriptor(a, descriptor);
         defer a.free(encoded_descriptor);
-        const global = format.encodeGlobal(0);
+        const global = format.encodeGlobal(.{});
         var store = try Store.create(a, "model", .{ .world_uuid = @splat(0x6b), .descriptor = encoded_descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
         store.deinit();
         try model.crash(.lose_unsynced);
@@ -1929,7 +1929,7 @@ test "checksummed invalid descriptors fail before recovery or source retirement"
 test "controlled commit rejects before hash mutation and durable footer I/O" {
     var f = try Fixture.init();
     defer f.deinit();
-    const tick = format.encodeGlobal(1);
+    const tick = format.encodeGlobal(.{ .milliseconds = 1 });
     try f.store.beginSnapshot(1, &tick, &.{}, 0, 0);
     const before = try f.store.segments.items[f.store.active.?].file.size();
     var allowed = false;
@@ -1967,7 +1967,7 @@ test "native file offsets and durable sparse lengths exceed four GiB" {
     try std.testing.expectEqual(offset + 2, try file.size());
 }
 
-test "modeled crash never publishes half a multi-chunk snapshot or its global/player state" {
+test "world clock modeled crash never publishes half a multi-chunk snapshot or its global/player state" {
     const a = std.testing.allocator;
     var model = io.Model.init(a);
     defer model.deinit();
@@ -1978,7 +1978,8 @@ test "modeled crash never publishes half a multi-chunk snapshot or its global/pl
     var blocks: [32768]u8 = @splat(0);
     blocks[0] = 255;
     const player1 = try format.encodePlayer(.{ .id = 1, .feet = .{ 1, 2, 3 }, .yaw = 0, .pitch = 0, .inventory = 2 });
-    const tick1 = format.encodeGlobal(60);
+    const first_time: format.WorldTime = .{ .milliseconds = 16, .sub_ms_ns = 666_666 };
+    const tick1 = format.encodeGlobal(first_time);
     try f.store.beginSnapshot(1, &tick1, &player1, 1, 2);
     for (0..2) |section| {
         const metadata = try format.encodeMetadata(a, .{ .roads = &.{.{ .formation = .{ .high_endpoint = .{ 32, 0, 0 }, .direction = 1, .length = 2, .section = @intCast(section) } }}, .construction = &.{0}, .timers = &.{.{ .cell = 0, .kind = 1, .deadline = 100 }} });
@@ -1989,7 +1990,7 @@ test "modeled crash never publishes half a multi-chunk snapshot or its global/pl
     }
     _ = try f.store.commitSnapshot();
     const player2 = try format.encodePlayer(.{ .id = 1, .feet = .{ 9, 9, 9 }, .yaw = 1, .pitch = 1, .inventory = 8 });
-    const tick2 = format.encodeGlobal(120);
+    const tick2 = format.encodeGlobal(.{ .milliseconds = 16, .sub_ms_ns = 666_667 });
     try f.store.beginSnapshot(2, &tick2, &player2, 1, 2);
     @memset(&blocks, 0);
     const changed = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 0, .revision = 2, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
@@ -2001,7 +2002,7 @@ test "modeled crash never publishes half a multi-chunk snapshot or its global/pl
     f.store.deinit();
     f.store = try Store.open(a, f.path, .{});
     try std.testing.expectEqual(@as(u64, 1), f.store.sequence);
-    try std.testing.expectEqual(@as(u64, 60), try format.decodeGlobal(f.store.global));
+    try std.testing.expectEqual(first_time, try format.decodeGlobal(f.store.global));
     const player = try format.decodePlayer(f.store.players);
     try std.testing.expectEqual(@as(f64, 1), player.feet[0]);
     try std.testing.expectEqual(@as(?u8, 2), player.inventory);
@@ -2030,7 +2031,7 @@ test "modeled failed fullflush at publication and retirement has both uncertain 
         defer io.test_model = null;
         var f = try Fixture.init();
         defer f.deinit();
-        const tick = format.encodeGlobal(99);
+        const tick = format.encodeGlobal(.{ .milliseconds = 99 });
         try f.store.beginSnapshot(1, &tick, &.{}, 0, 0);
         _ = try f.store.commitSnapshot();
         model.failed_sync_survives = survives;
@@ -2053,7 +2054,7 @@ test "modeled failed fullflush at publication and retirement has both uncertain 
         if (failed_flush == 2 and survives) try std.testing.expectEqual(@as(usize, 0), names.len) else try std.testing.expect(names.len > 0);
         f.store = try Store.open(a, f.path, .{});
         try std.testing.expectEqual(@as(u64, 1), f.store.sequence);
-        try std.testing.expectEqual(@as(u64, 99), try format.decodeGlobal(f.store.global));
+        try std.testing.expectEqual(@as(u64, 99), (try format.decodeGlobal(f.store.global)).milliseconds);
     };
 }
 
@@ -2061,7 +2062,7 @@ test "creation preserves orphaned persistence artifacts and accepts an empty pre
     const a = std.testing.allocator;
     const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
     defer a.free(descriptor);
-    const global = format.encodeGlobal(0);
+    const global = format.encodeGlobal(.{});
     for ([_]?[:0]const u8{ null, "world.base", "orphan.wal", "initial.tmp", "initial-chunks.tmp", "compact.tmp", "segment.pending" }) |artifact| {
         var uuid: Uuid = undefined;
         std.c.arc4random_buf(&uuid, uuid.len);
@@ -2118,7 +2119,7 @@ test "fresh nested save path through a parent alias creates parents and preserve
     defer a.free(path);
     const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
     defer a.free(descriptor);
-    const global = format.encodeGlobal(17);
+    const global = format.encodeGlobal(.{ .milliseconds = 17 });
     const initial: Initial = .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 };
     var trace: io.Faults = .{ .enabled = false };
     var store = try Store.createWithFaults(a, path, initial, .{}, &trace);
@@ -2143,14 +2144,14 @@ test "fresh nested save path through a parent alias creates parents and preserve
     var reopened = try Store.open(a, path, .{});
     defer reopened.deinit();
     try std.testing.expectEqualSlices(u8, &uuid, &reopened.world_uuid);
-    try std.testing.expectEqual(@as(u64, 17), try format.decodeGlobal(reopened.global));
+    try std.testing.expectEqual(@as(u64, 17), (try format.decodeGlobal(reopened.global)).milliseconds);
 }
 
 test "nested creation propagates mkdir namespace and fullflush failures without overwriting evidence" {
     const a = std.testing.allocator;
     const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
     defer a.free(descriptor);
-    const global = format.encodeGlobal(0);
+    const global = format.encodeGlobal(.{});
     const Failure = struct { operation: io.Operation, after: usize };
     // directory_sync0 is base installation, subsequent ones are bottom-up
     // ancestor barriers; full_sync2 is the flush after that complete chain.
@@ -2290,6 +2291,10 @@ test "version ten full-zone WAL worlds are rejected read only by both base and W
     try rejectDevelopmentVersion(10);
 }
 
+test "world clock rejects version eleven tick-only worlds read only at base and WAL gates" {
+    try rejectDevelopmentVersion(11);
+}
+
 test "damaged WAL version bytes are corruption before compatibility classification" {
     const a = std.testing.allocator;
     var model = io.Model.init(a);
@@ -2339,7 +2344,7 @@ test "blueprint publication and fulfillment recover atomically with terrain and 
         var f = try Fixture.init();
         defer f.deinit();
         const initial_player = try format.encodePlayer(.{ .id = 7, .feet = .{ 1, 1, 5 }, .yaw = 0, .pitch = 0, .inventory = 2 });
-        const tick = format.encodeGlobal(1);
+        const tick = format.encodeGlobal(.{ .milliseconds = 1 });
         try f.store.beginSnapshot(1, &tick, &initial_player, 1, 0);
         _ = try f.store.commitSnapshot();
         const changes = try blueprint_records.encodeOps(a, &.{ .{ .definition = .{ .id = 1, .owner = 7, .name = "Soil", .size = .{ 2, 1, 1 }, .cells = &.{ 2, 2 }, .target_count = 2 } }, .{ .instance = .{ .id = 1, .definition_id = 1, .owner = 7, .origin = .{ 0, 0, 0 }, .rotation = 0 } }, .{ .fulfill = .{ .instance_id = 1, .cell_index = 0 } } });
@@ -2389,7 +2394,7 @@ test "completed blueprint site frees quota for a same-batch replacement across W
     f.store.limits = limits;
     const initial = try blueprint_records.encodeOps(a, &.{ .{ .definition = definition }, .{ .instance = .{ .id = 1, .definition_id = 1, .owner = 7, .origin = .{ 0, 0, 0 }, .rotation = 0 } } });
     defer a.free(initial);
-    const tick = format.encodeGlobal(1);
+    const tick = format.encodeGlobal(.{ .milliseconds = 1 });
     try f.store.beginSnapshotWithBlueprints(1, &tick, &.{}, 0, 0, initial);
     _ = try f.store.commitSnapshot();
     const replacement = try blueprint_records.encodeOps(a, &.{ .{ .fulfill = .{ .instance_id = 1, .cell_index = 0 } }, .{ .transfer = .{ .instance_id = 1, .chunk_id = 0, .terrain_revision = 1 } }, .{ .complete = .{ .instance_id = 1, .completion_tick = 1, .soil_group_count = 1 } }, .{ .grass_initialized = .{ .instance_id = 1, .chunk_id = 0 } }, .{ .instance = .{ .id = 2, .definition_id = 1, .owner = 7, .origin = .{ 1, 0, 0 }, .rotation = 0 } } });
@@ -2431,7 +2436,7 @@ test "unfinished progress survives checkpoint racing a final fulfillment and unc
     defer f.deinit();
     const changes = try blueprint_records.encodeOps(a, &.{ .{ .definition = .{ .id = 1, .owner = 7, .name = "Soil", .size = .{ 2, 1, 1 }, .cells = &.{ 2, 2 }, .target_count = 2 } }, .{ .instance = .{ .id = 9, .definition_id = 1, .owner = 7, .origin = .{ 0, 0, 0 }, .rotation = 0 } }, .{ .fulfill = .{ .instance_id = 9, .cell_index = 0 } } });
     defer a.free(changes);
-    const tick = format.encodeGlobal(1);
+    const tick = format.encodeGlobal(.{ .milliseconds = 1 });
     const carrying = try format.encodePlayer(.{ .id = 7, .feet = .{ 1, 1, 5 }, .yaw = 0, .pitch = 0, .inventory = 2 });
     var blocks: [32768]u8 = @splat(0);
     blocks[0] = 3;
@@ -2481,7 +2486,7 @@ test "pending work replaces and clears with road terrain across concurrent compa
     var f = try Fixture.init();
     defer f.deinit();
     const pending = [_]u8{ 1, 2, 0, 0, 0 };
-    const tick = format.encodeGlobal(1);
+    const tick = format.encodeGlobal(.{ .milliseconds = 1 });
     var blocks: [32768]u8 = @splat(0);
     blocks[0] = 255;
     const unfinished_metadata = try format.encodeMetadata(a, .{ .roads = &.{.{}} });
@@ -2538,7 +2543,7 @@ test "modeled uncertain commit keeps road result and work clear atomic" {
         var f = try Fixture.init();
         defer f.deinit();
         const pending = [_]u8{ 1, 0, 0, 0, 0 };
-        const tick = format.encodeGlobal(1);
+        const tick = format.encodeGlobal(.{ .milliseconds = 1 });
         var blocks: [32768]u8 = @splat(0);
         blocks[0] = 255;
         const unfinished_metadata = try format.encodeMetadata(a, .{ .roads = &.{.{}} });
@@ -2577,7 +2582,7 @@ test "snapshot zero pending work and torn replacements survive model recovery" {
     defer io.test_model = null;
     const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
     defer a.free(descriptor);
-    const tick = format.encodeGlobal(0);
+    const tick = format.encodeGlobal(.{});
     const pending = [_]u8{ 1, 2, 0, 0, 0 };
     var store = try Store.create(a, "model", .{ .world_uuid = @splat(4), .descriptor = descriptor, .global = &tick, .players = &.{}, .player_count = 0, .pending_work = &pending }, .{});
     const digest = store.digest;
@@ -2598,7 +2603,7 @@ test "snapshot zero pending work and torn replacements survive model recovery" {
 test "pending work preflight rejects invalid and over-capacity sets before WAL mutation" {
     var f = try Fixture.init();
     defer f.deinit();
-    const tick = format.encodeGlobal(0);
+    const tick = format.encodeGlobal(.{});
     const invalid = [_]u8{ 2, 0, 0, 0, 0 };
     const before = try f.store.segments.items[f.store.active.?].file.size();
     try std.testing.expectError(error.InvalidDeferredWork, f.store.beginSnapshotWithState(1, &tick, &.{}, 0, 0, &.{}, &invalid));
@@ -2618,7 +2623,7 @@ test "modeled torn pending-work length and keys cannot publish a partial snapsho
         defer io.test_model = null;
         var f = try Fixture.init();
         defer f.deinit();
-        const tick = format.encodeGlobal(1);
+        const tick = format.encodeGlobal(.{ .milliseconds = 1 });
         try f.store.beginSnapshotWithState(1, &tick, &.{}, 0, 1, &.{}, &pending);
         const tx = &f.store.transaction.?;
         const file = f.store.segments.items[f.store.active.?].file;
@@ -2640,7 +2645,7 @@ test "checksummed unknown pending-work kinds are rejected from base and WAL" {
         defer io.test_model = null;
         const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
         defer a.free(descriptor);
-        const tick = format.encodeGlobal(0);
+        const tick = format.encodeGlobal(.{});
         const pending = [_]u8{ 1, 2, 0, 0, 0 };
         var store = try Store.create(a, "model", .{ .world_uuid = @splat(5), .descriptor = descriptor, .global = &tick, .players = &.{}, .player_count = 0, .pending_work = if (from_wal) &.{} else &pending }, .{});
         if (from_wal) {
@@ -2697,7 +2702,7 @@ test "construction transfer completion and grass activation recover atomically a
         };
         const initial = try blueprint_records.encodeOps(a, initial_ops[0 .. 3 + stage]);
         defer a.free(initial);
-        const tick = format.encodeGlobal(1);
+        const tick = format.encodeGlobal(.{ .milliseconds = 1 });
         var blocks: [32768]u8 = @splat(0);
         blocks[0] = 2;
         const marker = try format.encodeMetadata(a, .{ .construction = &.{0}, .timers = &.{.{ .cell = 0, .kind = 2, .deadline = 1 }} });
@@ -2790,7 +2795,7 @@ const IncrementalZoneTest = struct {
     fn commit(store: *Store, state: *model.State, tick: u64, player: []const u8) !void {
         var capture = try zone_records.encodeChanges(store.allocator, state, store.zones.revision, store.limits.zones);
         defer capture.deinit(store.allocator);
-        const global = format.encodeGlobal(tick);
+        const global = format.encodeGlobal(.{ .milliseconds = tick });
         try store.beginSnapshotWithZones(store.sequence + 1, &global, player, @intFromBool(player.len != 0), 0, &.{}, &.{}, null, capture.bytes);
         _ = try store.commitSnapshot();
         state.acknowledgeCapture(capture.record_count, capture.versions);
@@ -2812,7 +2817,7 @@ test "incremental extraction WAL torn prefixes and footer preserve the previous 
         try std.testing.expect(state.removeCell(T.first));
         var capture = try zone_records.encodeChanges(a, &state, f.store.zones.revision, .{});
         defer capture.deinit(a);
-        const global = format.encodeGlobal(20);
+        const global = format.encodeGlobal(.{ .milliseconds = 20 });
         var faults: io.Faults = .{ .operation = .write, .after = failure_at, .partial_write = 17 };
         f.store.setFaults(&faults);
         const attempt: ?anyerror = blk: {
@@ -2826,7 +2831,7 @@ test "incremental extraction WAL torn prefixes and footer preserve the previous 
         f.store.deinit();
         f.store = try Store.open(a, f.path, .{});
         try std.testing.expectEqual(@as(u64, 1), f.store.sequence);
-        try std.testing.expectEqual(@as(u64, 10), try format.decodeGlobal(f.store.global));
+        try std.testing.expectEqual(@as(u64, 10), (try format.decodeGlobal(f.store.global)).milliseconds);
         try std.testing.expectEqualSlices(u8, &old_player, f.store.players);
         var before = try f.store.zones.restore(a, T.world_size, .{});
         defer before.deinit(a);
@@ -2938,7 +2943,7 @@ test "incremental extraction base decode releases its raw image before recovery 
     defer state.deinit(a);
     try T.commit(&f.store, &state, 10, &.{});
     try f.store.compact();
-    const tick = format.encodeGlobal(20);
+    const tick = format.encodeGlobal(.{ .milliseconds = 20 });
     try f.store.beginSnapshot(2, &tick, &.{}, 0, 0);
     _ = try f.store.commitSnapshot();
     var images: ImageAllocations = .{ .backing = a, .image_size = f.store.zones.encoded_size };

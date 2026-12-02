@@ -94,6 +94,7 @@ const Game = struct {
     engine: *Engine,
     world: ?World = null,
     world_data: ?*WorldDataService = null,
+    world_clock_ready: bool = false,
     world_client: ?*world_data_service.Client = null,
     simulation: ?*SimulationWorker = null,
     persistence_store: ?*persistence_storage.Store = null,
@@ -164,7 +165,6 @@ const Game = struct {
     construction_handoff_stamps: std.AutoHashMapUnmanaged(u32, construction_stream.GeometryStamp) = .empty,
     miniature_revision: u64 = 0,
     package_pending_cells: std.ArrayList(struct { block: [3]u32, material: ?voxel_chunk_module.BlockType }) = .empty,
-    fractional_ticks: f64 = 0,
     /// Active subscriptions, including loads still in flight. Kept until cache eviction.
     chunk_subscriptions: std.AutoHashMapUnmanaged(u32, u64) = .empty,
     /// Last accepted block snapshot's subscription; retained blocks may predate a promotion.
@@ -1343,6 +1343,12 @@ const Game = struct {
         game.world_client = null;
     }
 
+    fn startWorldClock(game: *Game) void {
+        if (game.world_clock_ready or game.world_data == null) return;
+        game.world_clock_ready = true;
+        onPauseChanged(game.engine, game);
+    }
+
     pub fn deinit(game: *Game) void {
         game.stopWorkers();
         game.map_state.deinit(game.engine.gctx);
@@ -1383,8 +1389,6 @@ const Game = struct {
         defer game.buildBlueprintRenderInstances();
         defer game.retireConstructionSources();
 
-        game.advanceWorldClock();
-
         game.flushBlockOperations();
         game.updateMapTeleport();
         game.updateChunksAroundCamera(false);
@@ -1420,16 +1424,6 @@ const Game = struct {
         if (!grid.tryUploadToGPU(game.engine.gctx)) return;
         game.finishConstructionGeometry();
         game.rebuildMiniatureChunks();
-    }
-
-    fn advanceWorldClock(game: *Game) void {
-        if (!game.exit_requested and !game.engine.paused and std.math.isFinite(game.engine.frame_delta) and game.engine.frame_delta > 0) {
-            game.fractional_ticks += game.engine.frame_delta * @as(f64, @floatFromInt(transformations.ticks_per_second));
-            const ticks: transformations.Tick = @intFromFloat(@floor(game.fractional_ticks));
-            game.fractional_ticks -= @as(f64, @floatFromInt(ticks));
-            game.world.?.simulation_tick +|= ticks;
-            if (ticks != 0) if (game.world_data) |service| service.advanceTo(game.world.?.simulation_tick);
-        }
     }
 
     fn checkpoint(game: *Game) void {
@@ -2934,14 +2928,13 @@ const BlockAction = union(enum) {
 fn initWorld(game: *Game) !void {
     const generator = if (game.persistence_store) |store| try savedGenerator(store.descriptor) else world_generator.WorldGenerator{ .natural = .{ .seed = 12345 } };
     game.world_data = if (game.persistence_store) |store|
-        try WorldDataService.createPersistent(game.engine.io, game.allocator, game.engine.active_scene.?.layout, generator, store, .{})
+        try WorldDataService.createPersistentRealtime(game.engine.io, game.allocator, game.engine.active_scene.?.layout, generator, store, .{})
     else
-        try WorldDataService.create(game.engine.io, game.allocator, game.engine.active_scene.?.layout, generator);
+        try WorldDataService.createRealtime(game.engine.io, game.allocator, game.engine.active_scene.?.layout, generator);
     game.world = try World.init(game.allocator, game.engine.active_scene.?.layout);
     game.world.?.playable_y_inset = game.world_data.?.preparedGenerator().playableYInset();
     game.world.?.immutable_floor = .{ .context = game.world_data.?.preparedGenerator(), .immutable_at = canonicalFloorAt };
     game.world.?.pending_operation_limit = 256;
-    game.world.?.simulation_tick = game.world_data.?.restoredTick();
     game.world_client = try game.world_data.?.createClient();
 }
 
@@ -2977,7 +2970,7 @@ fn openSelectedWorld(init: std.process.Init, options: persistence_launch.Options
         .settings = &settings,
     });
     defer init.gpa.free(descriptor);
-    const global = persistence_format.encodeGlobal(0);
+    const global = persistence_format.encodeGlobal(.{});
     return persistence_storage.Store.create(init.gpa, path, .{
         .world_uuid = uuid,
         .descriptor = descriptor,
@@ -3294,6 +3287,7 @@ fn onGameplayInputChanged(engine: *Engine, game_opaque: *anyopaque) void {
 
 fn onPauseChanged(engine: *Engine, game_opaque: *anyopaque) void {
     const game: *Game = @ptrCast(@alignCast(game_opaque));
+    if (game.world_data) |service| service.setClockPaused(!game.world_clock_ready or engine.paused or game.exit_requested);
     if (game.simulation) |simulation| {
         if (engine.paused or game.exit_requested) simulation.pauseDispatch() else simulation.resumeDispatch();
     }
@@ -3301,6 +3295,8 @@ fn onPauseChanged(engine: *Engine, game_opaque: *anyopaque) void {
 
 fn onUpdate(engine: *Engine, game_opaque: *anyopaque) void {
     const game: *Game = @ptrCast(@alignCast(game_opaque));
+    // The engine prepares initial scene resources before its first update.
+    game.startWorldClock();
 
     if (game.saved_game_objects.get("man_1")) |obj| {
         obj.setRotation(zmath.quatFromRollPitchYaw(0, 0, @floatCast(engine.time)));
@@ -3590,6 +3586,27 @@ fn drawPersistence(game: *Game) void {
     }
 }
 
+test "world clock starts after initial scene preparation and respects an existing pause" {
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const service = try WorldDataService.createRealtime(std.testing.io, std.testing.allocator, &test_layout, .flat);
+    defer service.destroy();
+    game.world_data = service;
+    game.world_clock_ready = false;
+    fixture.engine.setPaused(true);
+    game.startWorldClock();
+    try std.testing.expect(game.world_clock_ready);
+    try std.Io.sleep(std.testing.io, .fromMilliseconds(100), .awake);
+    try std.testing.expectEqual(world_data_service.world_clock.Time{}, service.worldTime());
+    fixture.engine.setPaused(false);
+    const deadline = @import("persistence/coordinator.zig").now(std.testing.io) + 5 * std.time.ns_per_s;
+    while (service.worldTime().milliseconds == 0 and @import("persistence/coordinator.zig").now(std.testing.io) < deadline)
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    try std.testing.expect(service.worldTime().milliseconds > 0);
+}
+
 test "menu cancels pending controls and pauses world time and background simulation" {
     var fixture: StreamingTest = .{};
     fixture.init();
@@ -3601,6 +3618,7 @@ test "menu cancels pending controls and pauses world time and background simulat
     // Use the real admission gate without starting the NPC's startup/cadence loop.
     var simulation: SimulationWorker = .{ .client = try service.createClient(), .worker = undefined };
     game.simulation = &simulation;
+    game.world_data = service;
     game.player = PlayerController.init(std.testing.allocator, .{ 0, 0, 0 });
     handleKeyPress(game, .{ .key = .e, .mods = .{} });
     game.updateBlockTool();
@@ -3615,9 +3633,9 @@ test "menu cancels pending controls and pauses world time and background simulat
     try std.testing.expect(!simulation.paused.load(.acquire));
     game.jump_requested = true;
     fixture.engine.frame_delta = 0.125;
-    game.advanceWorldClock();
-    const tick = game.world.?.simulation_tick;
-    const fraction = game.fractional_ticks;
+    try service.advanceBy(@intFromFloat(fixture.engine.frame_delta * std.time.ns_per_s));
+    const tick = service.worldTime().terrainTick();
+    const fraction = service.worldTime().sub_ms_ns;
     try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
     try std.testing.expectEqual(.menu, game.overlay);
     try std.testing.expect(fixture.engine.paused);
@@ -3633,16 +3651,16 @@ test "menu cancels pending controls and pauses world time and background simulat
     try std.testing.expectEqual(null, game.block_interaction.requested);
     // Even an elapsed sample provided by a caller cannot advance paused timers.
     fixture.engine.frame_delta = 120;
-    game.advanceWorldClock();
-    try std.testing.expectEqual(tick, game.world.?.simulation_tick);
-    try std.testing.expectEqual(fraction, game.fractional_ticks);
+    try service.advanceBy(@intFromFloat(fixture.engine.frame_delta * std.time.ns_per_s));
+    try std.testing.expectEqual(tick, service.worldTime().terrainTick());
+    try std.testing.expectEqual(fraction, service.worldTime().sub_ms_ns);
     game.handleMenuAction(.resume_game);
     try std.testing.expect(!simulation.paused.load(.acquire));
-    game.advanceWorldClock();
-    try std.testing.expectEqual(tick, game.world.?.simulation_tick);
+    try service.advanceBy(@intFromFloat(fixture.engine.frame_delta * std.time.ns_per_s));
+    try std.testing.expectEqual(tick, service.worldTime().terrainTick());
     fixture.engine.frame_delta = 0.125;
-    game.advanceWorldClock();
-    try std.testing.expect(game.world.?.simulation_tick > tick);
+    try service.advanceBy(@intFromFloat(fixture.engine.frame_delta * std.time.ns_per_s));
+    try std.testing.expect(service.worldTime().terrainTick() > tick);
     // Future multiplayer sessions continue world timers and NPC admission.
     game.menu_pauses_game = false;
     handleKeyPress(game, .{ .key = .e, .mods = .{} });
@@ -3658,8 +3676,8 @@ test "menu cancels pending controls and pauses world time and background simulat
     try std.testing.expectEqual(frame_delta, fixture.engine.frame_delta);
     try std.testing.expect(!simulation.paused.load(.acquire));
     fixture.engine.frame_delta = 1;
-    game.advanceWorldClock();
-    try std.testing.expect(game.world.?.simulation_tick > tick + transformations.ticks_per_second / 2);
+    try service.advanceBy(@intFromFloat(fixture.engine.frame_delta * std.time.ns_per_s));
+    try std.testing.expect(service.worldTime().terrainTick() > tick + transformations.ticks_per_second / 2);
     try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
     try std.testing.expectEqual(.none, game.overlay);
     try std.testing.expect(!fixture.engine.gameplay_input_blocked);
@@ -3676,6 +3694,7 @@ test "world map captures gameplay and pending controls while simulation keeps ru
     defer service.destroy();
     var simulation: SimulationWorker = .{ .client = try service.createClient(), .worker = undefined };
     game.simulation = &simulation;
+    game.world_data = service;
     game.player = PlayerController.init(std.testing.allocator, .{ 0, 0, 0 });
     handleMouseButtonPress(game, .{ .button = .left, .mods = .{} });
     game.updateBlockTool();
@@ -3684,7 +3703,7 @@ test "world map captures gameplay and pending controls while simulation keeps ru
     try game.tool_commands.append(game.allocator, .remove);
     fixture.input.cursor_position_delta = .{ 20, -10 };
     fixture.engine.frame_delta = 0.125;
-    const tick = game.world.?.simulation_tick;
+    const tick = service.worldTime().terrainTick();
 
     try std.testing.expect(handleUIKeyPress(game, .{ .key = .m, .mods = .{} }));
     try std.testing.expectEqual(.world_map, game.overlay);
@@ -3704,8 +3723,8 @@ test "world map captures gameplay and pending controls while simulation keeps ru
     try std.testing.expect(!game.jump_requested);
     try std.testing.expectEqual(.player, game.control_mode);
     try std.testing.expectEqual(null, game.block_interaction.requested);
-    game.advanceWorldClock();
-    try std.testing.expect(game.world.?.simulation_tick > tick);
+    try service.advanceBy(@intFromFloat(fixture.engine.frame_delta * std.time.ns_per_s));
+    try std.testing.expect(service.worldTime().terrainTick() > tick);
 
     // The click that closes the map can remain physically held without starting a tool.
     fixture.input.cursor_left_button_pressed = true;
@@ -3885,7 +3904,7 @@ test "debug map teleport releases controls when a persisted edit dependency is c
         .settings = &persistence_format.flat_settings,
     });
     defer allocator.free(descriptor);
-    const global = persistence_format.encodeGlobal(0);
+    const global = persistence_format.encodeGlobal(.{});
     var store = try persistence_storage.Store.create(allocator, path, .{
         .world_uuid = uuid,
         .descriptor = descriptor,
@@ -5845,7 +5864,7 @@ const StreamingTest = struct {
             .cursor_position = .{ 0, 0 },
         };
         self.engine.input_controller = &self.input;
-        self.game = .{ .allocator = std.testing.allocator, .engine = &self.engine, .world = World.init(std.testing.allocator, self.scene.layout) catch unreachable };
+        self.game = .{ .allocator = std.testing.allocator, .engine = &self.engine, .world_clock_ready = true, .world = World.init(std.testing.allocator, self.scene.layout) catch unreachable };
     }
 
     fn deinit(self: *StreamingTest) void {
@@ -6904,7 +6923,7 @@ test "shutdown cannot save ahead of optimistic edits that have not been admitted
         .settings = &persistence_format.flat_settings,
     });
     defer allocator.free(descriptor);
-    const global = persistence_format.encodeGlobal(0);
+    const global = persistence_format.encodeGlobal(.{});
     var store = try persistence_storage.Store.create(allocator, path, .{
         .world_uuid = uuid,
         .descriptor = descriptor,
@@ -6968,7 +6987,7 @@ test "persistent service initialization releases partial ownership at every allo
         .settings = &persistence_format.flat_settings,
     });
     defer allocator.free(descriptor);
-    const global = persistence_format.encodeGlobal(12);
+    const global = persistence_format.encodeGlobal(.{ .milliseconds = 12 });
     const player = try persistence_format.encodePlayer(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
     var store = try persistence_storage.Store.create(allocator, path, .{
         .world_uuid = uuid,
@@ -6982,7 +7001,7 @@ test "persistent service initialization releases partial ownership at every allo
         fn run(a: std.mem.Allocator, saved: *persistence_storage.Store) !void {
             const service = try WorldDataService.createPersistent(std.testing.io, a, &test_layout, .flat, saved, .{});
             defer service.destroy();
-            try std.testing.expectEqual(@as(u64, 12), service.restoredTick());
+            try std.testing.expectEqual(@as(u64, 12), service.restoredTime().milliseconds);
             try std.testing.expectEqual(@as(u64, 1), service.restoredPlayer(1).?.id);
         }
     };

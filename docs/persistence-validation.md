@@ -1,6 +1,6 @@
 # Persistence v1 validation
 
-Current saves use format 11 and retain certified extraction zones. The [incremental persistence checks](validation/extraction-zone-persistence.md) cover changed chunks, permanent bounds, concurrent/failed cuts and compaction. The [activation checks](validation/certified-quarry-extraction.md) cover top-layer commands, coherent frontier/inventory recovery and invalid current-format records. Version-9/10 base and WAL files are rejected read-only.
+Current saves use format 12 and retain the common millisecond clock and its nanosecond remainder in the shared world cut. See [clock validation and suspension limits](world-clock.md). They retain certified extraction zones. The [incremental persistence checks](validation/extraction-zone-persistence.md) cover changed chunks, permanent bounds, concurrent/failed cuts and compaction. The [activation checks](validation/certified-quarry-extraction.md) cover top-layer commands, coherent frontier/inventory recovery and invalid current-format records. Version-9/10/11 base and WAL files are rejected read-only.
 Format 8 introduced warehouse stock and accepted deliveries. See
 [warehouse validation](validation/warehouses.md) for those snapshot and restore checks. See [construction authority validation](validation/construction-authority.md)
 for that implementation and [the ownership spec](../specs/features/construction-state-ownership.md#implementation-evidence)

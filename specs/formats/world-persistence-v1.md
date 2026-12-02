@@ -3,7 +3,8 @@
 This is the normative format reference for the
 [world-persistence feature spec](../features/world-persistence.md). It contains the existing
 binary layouts, encoding rules, compatibility policy, checksums, and metadata bounds
-for current format 11. Formats 1–10 are rejected as incompatible development worlds.
+for current format 12. Formats 1–11 are rejected as incompatible development worlds.
+Version 12 stores the common millisecond clock and its sub-millisecond remainder.
 Version 11 journals incremental zone chunks and append-only permanent bounds.
 Version 10 introduced fully admitted quarries and their extraction guarantee across
 all writers. Their zone image uses `ZGEXTR02` and omits the obsolete resource-mask byte.
@@ -63,7 +64,7 @@ range, with actual decoding support for every accepted version. These are distin
 snapshot sequences, world ticks, and generator versions. The minimum is an engine support
 policy; a second per-file version field is not required for this initial design.
 
-The current writer and minimum reader both use version 11. Development formats 1–10
+The current writer and minimum reader both use version 12. Development formats 1–11
 are rejected before their gameplay records are interpreted. A version bump alone does
 not implement compatibility: incompatible changes must also raise the minimum unless
 the engine supplies every required older decoding path. Pre-release development saves
@@ -77,7 +78,7 @@ and unfinished instances without independent rule-version fields or migration.
 
 Raw-resource IDs 16–19 qualify as carried items and warehouse cargo using the existing
 material bytes and inventory schema 1. The extension originally landed in format 9;
-format 11 retains those values and the certified-quarry guarantees introduced in format 10.
+format 12 retains those values and the certified-quarry guarantees introduced in format 10.
 
 Validate material membership before publishing a typed chunk, including chunks with no
 metadata. Accepted raw IDs are 0–6, 8–20, 23 (pallet), and 255. Legacy packed dirt ID 7 is reserved
@@ -331,9 +332,16 @@ lifetime.
 
 ### Global and player records
 
-Global schema 1 contains `u16 schema_version = 1` followed by `u64 world_tick`, exactly
-10 bytes. Future persistent globals require an explicit schema/format change. Resume this
-tick without adding offline time; the tick rate is in the immutable descriptor.
+Global schema 2 contains `u16 schema_version = 2`, `u64 world_time_ms`, and
+`u32 sub_ms_ns`, exactly 14 bytes. Require `sub_ms_ns < 1,000,000`; it retains input
+conversion progress below a millisecond. Resume this exact time without adding offline
+time or a process-local sample. Derive the terrain tick as
+`floor((world_time_ms * 1,000,000 + sub_ms_ns) * ticks_per_second / 1,000,000,000)`
+using widened integer arithmetic. The immutable descriptor still specifies 60 terrain
+ticks per second, and stored terrain/construction/zone deadlines retain those units.
+The global record shares the same transaction and compaction boundary as all world and
+player records. Schema 1 is incompatible with format 12; future persistent globals
+require an explicit schema/format change. [Runtime clock policy](../../docs/world-clock.md).
 
 Each player record has this layout:
 

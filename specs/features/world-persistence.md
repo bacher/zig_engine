@@ -145,7 +145,7 @@ mechanisms without overriding those contracts.
 - R1: Capture a boundary between complete authoritative transactions, including every
   affected chunk and completed timer operations at the capture boundary. Preserve pending
   timers and their original deadlines, including overdue timers awaiting a later pass or
-  deferred for dependencies/resources. A saved world tick does not imply that every timer
+  deferred for dependencies/resources. A saved world time does not imply that every timer
   due before it has executed. No snapshot may contain half a road formation, timer transition,
   or cross-chunk edit. Timer-pass eligibility follows R47.
   Unloaded chunks retain their saved timer state without being activated for a snapshot.
@@ -159,8 +159,8 @@ mechanisms without overriding those contracts.
   an exceptional visible pause of world-changing actions when saving falls behind; rendering,
   camera, UI, and completion handling remain responsive in that mode.
 - R3: Save only persistent differences from generated terrain. Persist world identity,
-  dimensions/topology, chunk size, generator identity/version/seed/settings, world tick,
-  and a monotonic u64 snapshot sequence independent of world tick.
+  dimensions/topology, chunk size, generator identity/version/seed/settings, common world time in milliseconds with its
+  sub-millisecond remainder, and a monotonic u64 snapshot sequence independent of world time.
 - R4: Persist complete changed chunk images, including gameplay metadata and historical
   flags. A changed chunk that becomes empty remains an explicit empty override; absence
   means fallback to the persisted generated baseline, not empty air.
@@ -239,9 +239,11 @@ mechanisms without overriding those contracts.
   legacy schema 0 loads an empty slot. Multiplayer gameplay remains future work.
   Restore position/view, reset motion safely, and
   validate/resolve the restored player's collision against authoritative loaded terrain.
-- R18: Resume from the saved world tick without adding offline elapsed time. Timer deadlines
-  retain their saved relationship to world time. Autosave interval is separate from this
-  simulation time policy.
+- R18: Resume from the saved millisecond world time and retained sub-millisecond remainder
+  without adding offline elapsed time. Derive the current 60 Hz terrain tick from that
+  timeline; timer deadlines retain their saved relationship to world time. Autosave
+  interval is separate from this simulation time policy. See the [clock implementation
+  and suspension limits](../../docs/world-clock.md).
 - R19: Initial implementation must use compactor background worker QoS/priority where
   available, bounded buffers, incremental I/O, and cancellation/yield points. Adaptive
   throttling and contention feedback are follow-up improvements unless measurements show
@@ -771,10 +773,11 @@ mechanisms without overriding those contracts.
   passes before readiness, preserving saved ownership without whole-world scans/preloads.
   Runtime cursors/repeat flags remain volatile. See [unfinished world work](deferred-world-work.md)
   for canonical encoding, membership generations, bounds, and validation. Format 4 introduced
-  these keys. The current format-11 gates reject development formats 1–10 without migration. Version 10
+  these keys. The current format-12 gates reject development formats 1–11 without migration. Version 10
   introduced the certified-quarry invariant and derived occupied-layer frontiers on reopen.
   Version 11 captures appended permanent bounds and changed zone chunks in the same transaction;
   empty-chunk updates explicitly remove old occupied cells, and later/failed cuts remain dirty.
+  Version 12 saves the common millisecond clock and its nanosecond remainder in global schema 2.
 
 ## Clarifications
 
@@ -1772,8 +1775,10 @@ are established yet. A scalar codec microbenchmark alone would not settle frame-
 
 ### Simulation Pause and Catch-Up Semantics
 
-The global world tick continues under the application's existing world-pause rules while
-capture defers simulation execution. A saved tick describes time, not an assertion that every
+The common world clock continues under the application's existing world-pause rules while
+capture defers simulation execution. Its live driver runs independently of rendering and
+authority execution; controlled worlds have one explicit driver. The saved clock describes
+time, not an assertion that every
 actor/event has reached it. Existing terrain timers retain original deadlines, including
 ones overdue at the capture boundary. Use R47's current-state evaluation and finite chain.
 Stop new simulation dispatch, not completion processing or the world service itself.

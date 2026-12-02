@@ -784,7 +784,6 @@ pub const World = struct {
     pending_byte_limit: usize = 8 * 1024 * 1024,
     pending_accounted_count: usize = 0,
     pending_dynamic_bytes: usize = 0,
-    simulation_tick: transformations.Tick = 0,
     immutable_floor: ?mutation_guard.CanonicalFloor = null,
     playable_y_inset: u32 = 0,
     last_edit_result: ?EditResult = null,
