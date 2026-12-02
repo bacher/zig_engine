@@ -105,6 +105,11 @@ commit footer. Unchanged warehouse state costs an eight-byte WAL retention prefi
 
 ## Native memory and capture
 
+The measurements below describe the original warehouse-only format. Format 13 adds
+quarry schedules and uses 123-byte retained delivery records; its full-cap image is
+712,752 bytes. These historical native-memory figures have not been remeasured here.
+See [durable quarry job validation](durable-quarry-jobs.md) for the authority checks.
+
 Measured with Zig 0.16.0 on macOS arm64, Apple M4 Max, 16 logical CPUs and 64 GiB RAM.
 Allocator counters count requested native allocations and capacities; they exclude allocator
 headers and the rest of the process. These are local prototype results, not the 4–8-core

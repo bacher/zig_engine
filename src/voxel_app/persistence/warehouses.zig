@@ -4,10 +4,12 @@ const std = @import("std");
 const format = @import("format.zig");
 const model = @import("../warehouse_state.zig");
 const deliveries = @import("../warehouse_deliveries.zig");
+const quarry_jobs = @import("../quarry_jobs.zig");
 pub const Limits = struct { max_warehouses: usize = 4096, max_deliveries: usize = 4096, max_bytes: usize = 2 * 1024 * 1024 };
 const header_size = 48;
 const record_size = 51;
-const delivery_size = 48;
+const quarry_size = 74;
+const delivery_size = 49 + quarry_size;
 
 pub fn encodedSize(warehouse_count: usize, delivery_count: usize) !usize {
     return std.math.add(usize, header_size, try std.math.add(usize, try std.math.mul(usize, record_size, warehouse_count), try std.math.mul(usize, delivery_size, delivery_count)));
@@ -42,7 +44,7 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
     defer a.free(tasks);
     const bytes = try a.alloc(u8, size);
     errdefer a.free(bytes);
-    @memcpy(bytes[0..8], "ZGWARE01");
+    @memcpy(bytes[0..8], "ZGWARE02");
     var pos: usize = 8;
     format.put(u64, bytes, &pos, state.next_id);
     format.put(u64, bytes, &pos, state.revision);
@@ -66,6 +68,7 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
     for (tasks) |id| {
         const task = state.delivery_state.records.get(id).?;
         format.put(u64, bytes, &pos, task.id);
+        format.put(u8, bytes, &pos, if (task.intent.source.kind == .quarry) 1 else 0);
         putIdentity(bytes, &pos, task.intent.source);
         putIdentity(bytes, &pos, task.intent.destination);
         format.put(u8, bytes, &pos, @intFromEnum(task.intent.material));
@@ -73,6 +76,16 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
         format.put(u16, bytes, &pos, task.cargo);
         format.put(u16, bytes, &pos, task.remaining_promise);
         format.put(u8, bytes, &pos, @intFromBool(task.complete));
+        if (task.quarry) |job| {
+            format.put(u8, bytes, &pos, @intFromEnum(job.source_material));
+            for (job.source_cell) |coordinate| format.put(u32, bytes, &pos, coordinate);
+            for (job.endpoint) |coordinate| format.put(u32, bytes, &pos, coordinate);
+            inline for (.{ "actual_start_ms", "assigned_start_ms", "extraction_due_ms", "arrival_due_ms", "haul_ms", "food_cost" }) |field| format.put(u64, bytes, &pos, @field(job, field));
+            format.put(u8, bytes, &pos, @intFromEnum(job.phase));
+        } else {
+            @memset(bytes[pos..][0..quarry_size], 0);
+            pos += quarry_size;
+        }
     }
     std.debug.assert(pos == bytes.len);
     return bytes;
@@ -103,7 +116,7 @@ pub fn decodeState(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32, 
     if (bytes.len == 0) return state;
     if (bytes.len > limits.max_bytes) return error.Capacity;
     var reader: format.Reader = .{ .bytes = bytes };
-    if (!std.mem.eql(u8, try reader.take(8), "ZGWARE01")) return error.InvalidWarehouse;
+    if (!std.mem.eql(u8, try reader.take(8), "ZGWARE02")) return error.InvalidWarehouse;
     state.next_id = try reader.int(u64);
     state.revision = try reader.int(u64);
     state.delivery_state.next_id = try reader.int(u64);
@@ -135,17 +148,35 @@ pub fn decodeState(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32, 
         const id = try reader.int(u64);
         if (id <= previous) return error.InvalidWarehouse;
         previous = id;
-        const source = try readIdentity(&reader, session);
+        const quarry_source = try readBool(&reader);
+        var source = try readIdentity(&reader, session);
+        if (quarry_source) source.kind = .quarry;
         const destination = try readIdentity(&reader, session);
-        if (source.id >= state.next_id or destination.id >= state.next_id or source.eql(destination)) return error.InvalidWarehouse;
+        if ((!quarry_source and source.id >= state.next_id) or destination.id >= state.next_id or source.eql(destination)) return error.InvalidWarehouse;
         const material = try readMaterial(&reader);
         const quantity = try reader.int(u16);
-        const task: deliveries.Delivery = .{ .id = id, .intent = .{ .source = source, .destination = destination, .material = material, .quantity = quantity }, .cargo = try reader.int(u16), .remaining_promise = try reader.int(u16), .complete = try readBool(&reader) };
+        var task: deliveries.Delivery = .{ .id = id, .intent = .{ .source = source, .destination = destination, .material = material, .quantity = quantity }, .cargo = try reader.int(u16), .remaining_promise = try reader.int(u16), .complete = try readBool(&reader) };
+        if (quarry_source) {
+            const raw = try reader.int(u8);
+            if (!format.validBlockMaterial(raw)) return error.InvalidWarehouse;
+            var job: quarry_jobs.Schedule = undefined;
+            job.source_material = @enumFromInt(raw);
+            for (&job.source_cell) |*coordinate| coordinate.* = try reader.int(u32);
+            for (&job.endpoint) |*coordinate| coordinate.* = try reader.int(u32);
+            inline for (.{ "actual_start_ms", "assigned_start_ms", "extraction_due_ms", "arrival_due_ms", "haul_ms", "food_cost" }) |field| @field(job, field) = try reader.int(u64);
+            job.phase = switch (try reader.int(u8)) {
+                0 => .extracting,
+                1 => .hauling,
+                else => return error.InvalidWarehouse,
+            };
+            task.quarry = job;
+        } else if (!std.mem.allEqual(u8, try reader.take(quarry_size), 0)) return error.InvalidWarehouse;
         state.delivery_state.records.putAssumeCapacityNoClobber(id, task);
     }
     try reader.done();
     try state.validate(a);
     try state.rebuildClaims(a);
+    try state.quarry_work.rebuild(a, state.delivery_state.records);
     return state;
 }
 
@@ -176,6 +207,63 @@ test "warehouse codec restores one cargo promise cut under a fresh session" {
     var final = try decodeState(a, final_bytes, state.world_size, 9, .{});
     defer final.deinit(a);
     try std.testing.expectEqual(@as(u64, 1), final.delivery_state.completed_through);
+}
+
+fn quarryRoundtrip(a: std.mem.Allocator, malformed_checks: bool) !void {
+    var state = model.State.init(7, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    const destination = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 20, 10, 20 }, .{ 1, 1 }), .crushed_stone);
+    const job: quarry_jobs.Schedule = .{
+        .source_cell = .{ 10, 10, 20 },
+        .source_material = .stone,
+        .endpoint = .{ 19, 10, 20 },
+        .actual_start_ms = 100,
+        .assigned_start_ms = 100,
+        .extraction_due_ms = 18100,
+        .arrival_due_ms = 22600,
+        .haul_ms = 4500,
+        .food_cost = 90,
+    };
+    const prepared = try state.prepareQuarryDelivery(a, 1, .{ .world_session = 7, .kind = .quarry, .id = 9, .lifetime = 9 }, destination.identity, .crushed_stone, job);
+    state.commitQuarryDelivery(prepared);
+    const bytes = try encodeState(a, &state, .{});
+    defer a.free(bytes);
+    var decoded = try decodeState(a, bytes, state.world_size, 8, .{});
+    defer decoded.deinit(a);
+    try std.testing.expectEqualDeep(job, decoded.delivery_state.records.get(1).?.quarry.?);
+    try std.testing.expectEqual(quarry_jobs.Counts{ .extracting = 1, .obligations = 1 }, decoded.quarry_work.get(9));
+    try std.testing.expectEqual(@as(usize, 2), decoded.quarry_work.deadlines.items.len);
+    try std.testing.expectEqual(@as(u64, 8), decoded.delivery_state.records.get(1).?.intent.source.world_session);
+    const roundtrip = try encodeState(a, &decoded, .{});
+    defer a.free(roundtrip);
+    try std.testing.expectEqualSlices(u8, bytes, roundtrip);
+    if (malformed_checks) {
+        const malformed = try a.dupe(u8, bytes);
+        defer a.free(malformed);
+        const start = header_size + record_size;
+        malformed[start + 8] = 2; // Only warehouse and quarry source tags exist.
+        try std.testing.expectError(error.InvalidWarehouse, decodeState(a, malformed, state.world_size, 9, .{}));
+        @memcpy(malformed, bytes);
+        malformed[start + 49] = @intFromEnum(model.BlockType.water);
+        try std.testing.expectError(error.InvalidJobSchedule, decodeState(a, malformed, state.world_size, 9, .{}));
+        @memcpy(malformed, bytes);
+        malformed[start + 122] = 2;
+        try std.testing.expectError(error.InvalidWarehouse, decodeState(a, malformed, state.world_size, 9, .{}));
+        @memcpy(malformed, bytes);
+        malformed[start + 98] +%= 1; // Arrival must equal extraction plus paid travel.
+        try std.testing.expectError(error.InvalidJobSchedule, decodeState(a, malformed, state.world_size, 9, .{}));
+    }
+    while (decoded.quarry_work.peek()) |event| {
+        _ = try decoded.advanceQuarryEvent(event, job.arrival_due_ms);
+        decoded.quarry_work.pop();
+    }
+    try std.testing.expectEqual(@as(u16, 1), decoded.records.get(destination.identity.id).?.stock);
+    try decoded.validate(a);
+}
+
+test "quarry job codec restores typed custody phase and deadlines and rejects malformed schedules under allocation failure" {
+    try quarryRoundtrip(std.testing.allocator, true);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, quarryRoundtrip, .{false});
 }
 
 test "warehouse codec raw resources preserve stock accepted cargo and destination promises" {
@@ -314,9 +402,9 @@ test "warehouse codec preserves pinned completed tasks whose endpoint has unregi
 }
 
 /// Conservative additional peak for validating a frozen snapshot. This covers
-/// record/layout/task tables, eight discovery entries per warehouse, hash growth
-/// overlap, and linear aggregate scratch. The measured 4096+4096 retained state
-/// is about 5.95 MB; the bound also covers transient allocation overlap.
+/// record/layout/task tables, quarry counters/deadlines, eight discovery entries
+/// per warehouse, hash growth overlap and linear aggregate scratch. The bound
+/// also covers temporary allocation overlap during rebuild.
 pub fn preparationMemoryBound(bytes: []const u8, limits: Limits) !usize {
     if (bytes.len == 0) return 0;
     if (bytes.len < header_size or bytes.len > limits.max_bytes) return error.InvalidWarehouse;
@@ -329,7 +417,7 @@ pub fn preparationMemoryBound(bytes: []const u8, limits: Limits) !usize {
 /// Count-only form admits capture before its encoded snapshot is allocated.
 pub fn preparationMemoryBoundCounts(warehouses: usize, tasks: usize, limits: Limits) !usize {
     if (warehouses > limits.max_warehouses or tasks > limits.max_deliveries or try encodedSize(warehouses, tasks) > limits.max_bytes) return error.Capacity;
-    return std.math.add(usize, 512, try std.math.add(usize, try std.math.mul(usize, warehouses, 2048), try std.math.mul(usize, tasks, 512)));
+    return std.math.add(usize, 512, try std.math.add(usize, try std.math.mul(usize, warehouses, 2048), try std.math.mul(usize, tasks, 1024)));
 }
 
 test "warehouse compact capture and validation stay within the full capacity transient bound" {
@@ -364,7 +452,7 @@ test "warehouse compact capture and validation stay within the full capacity tra
         const transient = meter.stats().peak - retained;
         const admitted = 2 * encoded.len + try preparationMemoryBound(encoded, .{});
         try std.testing.expect(transient <= admitted);
-        try std.testing.expectEqual(@as(usize, 405552), encoded.len);
+        try std.testing.expectEqual(@as(usize, 712752), encoded.len);
         std.debug.print("\nwarehouse capture capacity retained_bytes={d} encoded_bytes={d} encoding_peak_extra_bytes={d} validation_peak_extra_bytes={d} admitted_extra_bytes={d}\n", .{ retained, encoded.len, encoding_peak, transient, admitted });
     }
     try std.testing.expectEqual(@as(usize, 0), meter.stats().used);

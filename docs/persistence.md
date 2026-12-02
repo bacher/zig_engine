@@ -34,7 +34,7 @@ versions only, not intermediate development builds, including builds between rel
 
 The game runs one current gameplay/construction logic. It does not select historical rules
 from a world or blueprint. Compatibility with older file encodings is separate: the current
-implementation reads and writes format 12. Formats 1–11 are incompatible development
+implementation reads and writes format 13. Formats 1–12 are incompatible development
 saves and are rejected as whole worlds. The base and WAL readers enforce the supported inclusive
 range through `minimum_readable_version` and `current_write_version`.
 
@@ -49,9 +49,16 @@ current game logic.
 Metal ore, limestone, clay, and coal use their existing IDs 16–19 in the one-slot
 inventory, warehouse stock, and accepted delivery cargo. This extends the allowed material
 values without changing inventory schema 1. The extension originally landed in format 9;
-format 12 keeps those IDs and their ordinary placement/support rules.
+format 13 keeps those IDs and their ordinary placement/support rules.
 
-Version 12 saves the common millisecond world clock and its sub-millisecond remainder in
+Version 13 stores one quarry extraction/haul job in the accepted-delivery image,
+including cargo, both start timestamps, deadlines, endpoint and fixed travel cost.
+The shared WAL captures the removed source, terrain/zone effects, reservation and
+job phase together. Recovery validates the source and destination relationships and
+rebuilds local extraction places, obligations and deadlines. See
+[durable quarry job validation](validation/durable-quarry-jobs.md).
+
+Version 12 introduced the common millisecond world clock and its sub-millisecond remainder in
 global schema 2. Terrain still derives 60 Hz deadlines from that same timeline. The clock
 shares the existing terrain/inventory capture and WAL boundary, resumes without offline
 progress, and preserves fractional terrain boundaries through compaction and reopen.

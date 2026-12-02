@@ -1,6 +1,6 @@
 //! Shared, typed construction identities. These values cross publication and
 //! capture boundaries; they do not grant access to the owning mutable state.
-pub const ObjectKind = enum(u8) { construction, warehouse };
+pub const ObjectKind = enum(u8) { construction, warehouse, quarry };
 
 pub const Identity = struct {
     world_session: u64,

@@ -3,6 +3,7 @@
 const std = @import("std");
 pub const Identity = @import("construction_state.zig").Identity;
 pub const BlockType = @import("engine").voxel_chunk.BlockType;
+pub const quarry_jobs = @import("quarry_jobs.zig");
 
 pub const Intent = struct {
     source: Identity,
@@ -17,6 +18,7 @@ pub const Delivery = struct {
     cargo: u16,
     remaining_promise: u16,
     complete: bool = false,
+    quarry: ?quarry_jobs.Schedule = null,
 };
 
 pub const Transition = enum { applied, replayed };
@@ -81,6 +83,13 @@ pub const Store = struct {
         while (iterator.next()) |entry| {
             const record = entry.value_ptr.*;
             if (entry.key_ptr.* != record.id or record.id <= self.completed_through or record.id >= self.next_id or record.intent.quantity == 0 or !record.intent.material.canStoreInWarehouse()) return error.InvalidDeliveryState;
+            if ((record.intent.source.kind == .quarry) != (record.quarry != null) or
+                (record.intent.source.kind != .quarry and record.intent.source.kind != .warehouse) or
+                record.intent.destination.kind != .warehouse) return error.InvalidDeliveryState;
+            if (record.quarry) |job| {
+                if (record.intent.quantity != 1 or record.intent.source.lifetime != record.intent.source.id or
+                    (record.complete and job.phase != .hauling)) return error.InvalidDeliveryState;
+            }
             if (record.complete) {
                 if (record.cargo != 0 or record.remaining_promise != 0) return error.InvalidDeliveryState;
             } else if (record.cargo != record.intent.quantity or record.remaining_promise != record.intent.quantity) return error.InvalidDeliveryState;

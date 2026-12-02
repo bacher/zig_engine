@@ -2295,6 +2295,10 @@ test "world clock rejects version eleven tick-only worlds read only at base and 
     try rejectDevelopmentVersion(11);
 }
 
+test "durable quarry job rejects version twelve worlds read only at base and WAL gates" {
+    try rejectDevelopmentVersion(12);
+}
+
 test "damaged WAL version bytes are corruption before compatibility classification" {
     const a = std.testing.allocator;
     var model = io.Model.init(a);
@@ -2317,7 +2321,7 @@ test "damaged WAL version bytes are corruption before compatibility classificati
         wal.write(&original_header, 0) catch unreachable;
         f.store = Store.open(a, f.path, .{}) catch unreachable;
     }
-    for ([_]u32{ 9, 10, format.current_write_version + 1 }) |version| {
+    for ([_]u32{ 9, 10, 11, 12, format.current_write_version + 1 }) |version| {
         var damaged = original_header;
         put(u32, &damaged, 8, version);
         try wal.write(&damaged, 0);
