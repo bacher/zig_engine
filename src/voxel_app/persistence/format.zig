@@ -247,7 +247,7 @@ pub fn encodeChunk(allocator: std.mem.Allocator, uuid: Uuid, chunk: ChunkView) !
 
 pub const global_size = 14;
 pub fn encodeGlobal(time: WorldTime) [global_size]u8 {
-    std.debug.assert(time.sub_ms_ns < std.time.ns_per_ms);
+    std.debug.assert(time.isValid());
     var out: [global_size]u8 = undefined;
     var p: usize = 0;
     put(u16, &out, &p, 2);
@@ -259,7 +259,7 @@ pub fn decodeGlobal(bytes: []const u8) Error!WorldTime {
     var r: Reader = .{ .bytes = bytes };
     if (try r.int(u16) != 2) return error.UnsupportedVersion;
     const time: WorldTime = .{ .milliseconds = try r.int(u64), .sub_ms_ns = try r.int(u32) };
-    if (time.sub_ms_ns >= std.time.ns_per_ms) return error.InvalidFormat;
+    if (!time.isValid()) return error.InvalidFormat;
     try r.done();
     return time;
 }

@@ -8,6 +8,10 @@ pub const Time = struct {
     milliseconds: u64 = 0,
     sub_ms_ns: u32 = 0,
 
+    pub fn isValid(self: Time) bool {
+        return self.sub_ms_ns < std.time.ns_per_ms;
+    }
+
     pub fn order(a: Time, b: Time) std.math.Order {
         const whole = std.math.order(a.milliseconds, b.milliseconds);
         return if (whole == .eq) std.math.order(a.sub_ms_ns, b.sub_ms_ns) else whole;

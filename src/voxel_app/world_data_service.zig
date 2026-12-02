@@ -1479,18 +1479,22 @@ pub const WorldDataService = struct {
         self.clock_mutex.lockUncancelable(self.io);
         defer self.clock_mutex.unlock(self.io);
         if (self.clock_mode != .controlled) return error.LiveClockRunning;
+        const previous = self.clock_driver.time;
         self.clock_driver.advance(elapsed_ns);
-        self.submitClock();
+        self.submitClock(previous);
     }
 
     /// Absolute simulation time for controlled timer fixtures; this is never a wall
-    /// timestamp. Paused samples are ignored and older samples cannot rewind time.
-    pub fn advanceTo(self: *WorldDataService, time: world_clock.Time) error{LiveClockRunning}!void {
+    /// timestamp. Reject noncanonical remainders before admission, including while
+    /// paused. Valid paused samples are ignored and older samples cannot rewind time.
+    pub fn advanceTo(self: *WorldDataService, time: world_clock.Time) error{ LiveClockRunning, InvalidClockTime }!void {
+        if (!time.isValid()) return error.InvalidClockTime;
         self.clock_mutex.lockUncancelable(self.io);
         defer self.clock_mutex.unlock(self.io);
         if (self.clock_mode != .controlled) return error.LiveClockRunning;
+        const previous = self.clock_driver.time;
         if (!self.clock_driver.paused) self.clock_driver.time = world_clock.Time.max(self.clock_driver.time, time);
-        self.submitClock();
+        self.submitClock(previous);
     }
 
     /// Fence live sampling with pause/exit, including the partial running sample.
@@ -1499,24 +1503,29 @@ pub const WorldDataService = struct {
         self.clock_mutex.lockUncancelable(self.io);
         defer self.clock_mutex.unlock(self.io);
         if (paused == self.clock_driver.paused) return;
+        const previous = self.clock_driver.time;
         if (self.clock_mode == .realtime) {
             self.clock_driver.setPaused(paused, Io.Clock.awake.now(self.io).nanoseconds);
         } else self.clock_driver.paused = paused;
-        self.submitClock();
+        self.submitClock(previous);
     }
 
     fn runClock(self: *WorldDataService) void {
         while (true) {
             Io.sleep(self.io, .fromMilliseconds(world_clock.sample_interval_ms), .awake) catch return;
             self.clock_mutex.lockUncancelable(self.io);
-            self.clock_driver.sample(Io.Clock.awake.now(self.io).nanoseconds);
-            self.submitClock();
+            if (!self.clock_driver.paused) {
+                const previous = self.clock_driver.time;
+                self.clock_driver.sample(Io.Clock.awake.now(self.io).nanoseconds);
+                self.submitClock(previous);
+            }
             self.clock_mutex.unlock(self.io);
         }
     }
 
     /// Called under clock_mutex. One allocation-free slot replaces per-tick commands.
-    fn submitClock(self: *WorldDataService) void {
+    fn submitClock(self: *WorldDataService, previous: world_clock.Time) void {
+        if (world_clock.Time.order(previous, self.clock_driver.time) == .eq) return;
         self.requests.mutex.lockUncancelable(self.io);
         defer self.requests.mutex.unlock(self.io);
         if (world_clock.Time.order(self.pending_time, self.clock_driver.time) != .lt) return;
@@ -8839,6 +8848,58 @@ const PersistenceFixture = struct {
         return error.ServiceStopped;
     }
 };
+
+test "world clock rejects invalid absolute times before idle running or paused admission and saves remain usable" {
+    const Check = struct {
+        fn rejected(service: *WorldDataService, time: world_clock.Time) !void {
+            const before = service.worldTime();
+            service.requests.mutex.lockUncancelable(service.io);
+            const pending = service.pending_time;
+            const wakeup = service.clock_wakeup;
+            const queued = service.requests.items.items.len;
+            service.requests.mutex.unlock(service.io);
+            try std.testing.expectError(error.InvalidClockTime, service.advanceTo(time));
+            try std.testing.expectEqual(before, service.worldTime());
+            service.requests.mutex.lockUncancelable(service.io);
+            defer service.requests.mutex.unlock(service.io);
+            try std.testing.expectEqual(pending, service.pending_time);
+            try std.testing.expectEqual(wakeup, service.clock_wakeup);
+            try std.testing.expectEqual(queued, service.requests.items.items.len);
+        }
+        fn invalidSamples(service: *WorldDataService) !void {
+            for ([_]world_clock.Time{
+                .{ .sub_ms_ns = std.time.ns_per_ms },
+                .{ .milliseconds = 1_000, .sub_ms_ns = std.math.maxInt(u32) },
+                .{ .milliseconds = std.math.maxInt(u64), .sub_ms_ns = std.math.maxInt(u32) },
+            }) |time| try rejected(service, time);
+        }
+    };
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    // An idle service must not acquire an invalid pending value or wakeup.
+    try Check.invalidSamples(f.service);
+    try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    try std.testing.expectEqual(world_clock.Time{}, try format.decodeGlobal(f.store.global));
+    const boundary: world_clock.Time = .{ .milliseconds = 16, .sub_ms_ns = std.time.ns_per_ms - 1 };
+    try f.service.advanceTo(boundary);
+    try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    try std.testing.expectEqual(boundary, try format.decodeGlobal(f.store.global));
+    try Check.invalidSamples(f.service);
+    try f.service.advanceTo(.{});
+    try std.testing.expectEqual(boundary, f.service.worldTime());
+    f.service.setClockPaused(true);
+    try Check.invalidSamples(f.service);
+    try f.service.advanceTo(.{ .milliseconds = 1_000 });
+    try std.testing.expectEqual(boundary, f.service.worldTime());
+    f.service.setClockPaused(false);
+    try f.service.advanceBy(1);
+    const continued: world_clock.Time = .{ .milliseconds = 17 };
+    try std.testing.expectEqual(continued, f.service.worldTime());
+    try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    try std.testing.expectEqual(continued, f.service.restoredTime());
+    try std.testing.expectEqual(continued, f.service.worldTime());
+}
 
 test "world clock controlled headless saves retain fractional boundaries and no offline progress" {
     const f = try PersistenceFixture.init(.{});

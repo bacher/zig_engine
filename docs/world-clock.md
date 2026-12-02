@@ -34,10 +34,15 @@ or an explicit simulation timestamp with `advanceTo`. Both enter the same coales
 authority boundary as live sampling. Neither accepts an advance in live mode;
 `LiveClockRunning` prevents two competing sources. Controlled elapsed intervals may
 be arbitrarily long and are not interpreted as process suspension.
+`advanceTo` rejects a noncanonical remainder with `InvalidClockTime` before changing
+time or publishing an update, including while paused. It accepts remainders from
+0 through 999,999 ns and never normalizes invalid input into a different timestamp.
 
 `setClockPaused` shares the producer's mutex. A live pause admits the last running
 partial sample before closing the gate. A resume resets the real-time baseline, with
-no paused-time debt. Controlled advances while paused have no effect. The existing
+no paused-time debt. Controlled advances while paused have no effect. Paused live
+iterations skip sampling and mailbox locking; unchanged samples and transitions also
+leave the mailbox alone. The existing
 game pause callback fences the common clock and the demonstration worker's command
 admission. A non-pausing menu or map leaves the clock running. Exit pauses before the
 final save; canceling exit resumes from that stopped time. Destruction cancels and
@@ -110,6 +115,9 @@ service/format/storage boundaries:
   clock/terrain/player cut, including the sub-millisecond remainder.
 - The global decoder rejects old tick schema and invalid remainders. Base and WAL
   readers reject obsolete format-11 worlds read-only.
+- Controlled admission rejects invalid remainders in idle, advanced and paused worlds
+  without changing time, pending publications or queued requests. The last valid
+  nanosecond below the millisecond boundary advances, saves and reopens normally.
 
 Existing menu/map/exit tests exercise the game callback and preserve supported pause
 modes. The unit suspension cases inject timestamps; they are not hardware sleep or
