@@ -9,7 +9,8 @@ and NPC graphics remain later milestones. World format 14 is unchanged.
 The executor owns `quarry_scheduler.zig`. It retains the current top layer, a monotonic
 horizontal discovery cursor and source queues grouped by yielded material. Each visit
 examines at most eight new cells and attempts at most one admission, then gives the next
-quarry a turn. A layer is discovered once and retained across starts. Demand for another
+quarry a turn. A layer is discovered once and retained across starts. Permanent exhaustion releases the
+source-array allocation, including when the final start consumes the turn's start budget. Demand for another
 material in that layer can proceed; undemanded upper cells remain in place even when a
 lower material is requested. Every attempt calls `tryStartQuarryJob`, which checks the
 physical source, current yield, enabled mode, current highest layer, shared extraction
@@ -34,12 +35,16 @@ demand; fairness guarantees turns, with no equal-share reservation policy. The e
 start preflight and supply-cache selection retain their own authority bounds; these
 scheduler limits do not establish the sustainable workload or implement clock slowdown.
 
-Cold dependencies, allocation/transient-read failures and retained-delivery capacity waits
-have separate queues. Cold reads are asynchronous background dependencies: an unaccepted
+Cold dependencies and source-preparation failures are retained per source, with
+separate wait queues from quarry-wide retention capacity. A failed or stalled cell yields
+to healthy peers of either the same or another material in its current layer. Cold reads are asynchronous background dependencies: an unaccepted
 opportunity cannot block unrelated ready admissions or become a final-save obligation.
-Read completion wakes cold work. Failed preparation retries through a 100 ms wall-clock
+Read completion wakes cold work. If source-index growth runs out of memory, already
+retained healthy cells can still start while index growth waits for its bounded retry. Failed preparation retries through a 100 ms wall-clock
 watchdog; healthy unmatched and capacity-blocked work never polls. Permanent failures wait
-for relevant changes or reopening. Unfinished accepted jobs keep priority and their fixed
+for relevant changes or reopening. Each unresolved source owns its diagnostic; successful
+retry or source removal clears that failure while preserving other source failures and
+unrelated background-work diagnostics. Unfinished accepted jobs keep priority and their fixed
 common-clock deadlines, including after quarry/destination Stop or active capacity reduction.
 The existing 4,096 retained-delivery cap remains in force.
 
@@ -67,15 +72,23 @@ constructors, registration and demand, covering:
 - Sixty-five registered sites including a quiet region, bounded turns, and unchanged idle
   examination/attempt counters across common-clock ticks.
 - Retention refusal and wake at handover; allocator failures without lost sources or busy
-  retry; changes during incremental linking and continuously coalesced fanout.
+  retry, including admitting retained cells while source-index growth waits; changes during incremental linking and continuously coalesced fanout.
 - A paused start preempted before admission, final save, and successful resume.
-- A stalled persisted read alongside a resident ready source and player command; final
+- A stalled persisted read alongside resident ready cells in the same quarry and in a
+  separate quarry, plus a player command; final
   draining with that unaccepted read outstanding, and joined teardown.
-- Transient disk failure followed by bounded retry and exactly one real acceptance.
+- Permanent and repeatedly failing sources alongside healthy peers of the same/different
+  material, explicit repair wakes, diagnostic ownership and released exhausted storage.
+- Transient disk failure followed by bounded retry, exactly one real acceptance and a
+  cleared published error; unrelated outstanding failures remain visible.
+- Player-first and job-first commits, manual deposit and rejected duplicate mining with
+  exact player inventory, incoming promise and warehouse stock across reopen.
 
 Validation on 2026-12-02 uses the warm Zig cache. The normal game build passed. The
-automatic-only Debug run passed 24/24 tests; the final broader ReleaseSafe quarry run
-passed 152/152, including the realtime game-constructor scenario. The full build/test
+automatic-only Debug run passed 24/24 tests; the broader ReleaseSafe quarry run
+passed 159/159 after review follow-ups, including the realtime game constructor, source-level
+failure isolation, player cargo conservation and diagnostic recovery. The repaired manual
+raw-resource mining fixture passed 9/9 filtered tests. The full build/test
 command below is the final regression check:
 
 ```sh

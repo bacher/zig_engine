@@ -1183,7 +1183,7 @@ pub const WorldDataService = struct {
     reader: ?Io.Future(void) = null,
     read_pending: std.AutoHashMapUnmanaged(u32, u64) = .empty,
     /// Only reads without a foreground consumer; these never gate final saves.
-    deferred_reads: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    deferred_reads: std.AutoHashMapUnmanaged(u32, enum { other, quarry }) = .empty,
     read_failed: std.AutoHashMapUnmanaged(u32, anyerror) = .empty,
     loaded_ring: std.ArrayList(LoadedChunk) = .empty,
     loaded_head: usize = 0,
@@ -1264,6 +1264,8 @@ pub const WorldDataService = struct {
     internal_capture_suspended: bool = false,
     captured_work_generation: u64 = 0,
     processing_deferred_work: bool = false,
+    processing_quarry_work: bool = false,
+    non_quarry_work_error_name: ?[]const u8 = null,
     deferred_work_log: DeferredWorkLog = .{},
     /// Retained mutations stay FIFO without shifting request payloads on drain/retry.
     pending: std.Deque(Pending) = .empty,
@@ -2432,6 +2434,7 @@ pub const WorldDataService = struct {
 
     fn noteDeferredWorkFailure(self: *WorldDataService, err: anyerror) void {
         // A saved obligation makes background failure independent of save success.
+        self.non_quarry_work_error_name = @errorName(err);
         self.status.deferred_work_error_name = @errorName(err);
         self.status.progress_generation +%= 1;
         if (self.deferred_work_log.failure(persistence.now(self.io))) {
@@ -2440,6 +2443,19 @@ pub const WorldDataService = struct {
     }
 
     fn clearDeferredWorkFailure(self: *WorldDataService) void {
+        self.non_quarry_work_error_name = null;
+        self.refreshDeferredWorkError();
+    }
+
+    fn refreshDeferredWorkError(self: *WorldDataService) void {
+        const current = self.non_quarry_work_error_name orelse if (self.quarry_opportunities.currentError()) |err| @errorName(err) else null;
+        if (current) |name| {
+            if (self.status.deferred_work_error_name) |previous| if (std.mem.eql(u8, previous, name)) return;
+            self.status.deferred_work_error_name = name;
+            self.status.progress_generation +%= 1;
+            if (self.deferred_work_log.failure(persistence.now(self.io))) background_work_log.warn("Background world work failed: {s}", .{name});
+            return;
+        }
         const previous = self.status.deferred_work_error_name orelse return;
         self.status.deferred_work_error_name = null;
         if (self.deferred_work_log.recover()) {
@@ -2550,7 +2566,9 @@ pub const WorldDataService = struct {
                 if (self.blueprint_task) |task| task.waiting_for_data = false;
                 self.blueprint_road_waiting = false;
                 _ = self.read_pending.remove(loaded.id);
-                const deferred_only = self.deferred_reads.remove(loaded.id);
+                const deferred = self.deferred_reads.fetchRemove(loaded.id);
+                const deferred_only = deferred != null;
+                const quarry_only = deferred != null and deferred.?.value == .quarry;
                 if (loaded.result) |chunk| {
                     const current_revision = self.worker_state.modified_chunks.get(loaded.id);
                     if (current_revision != null or (self.catalog.?.revision(loaded.id) orelse 0) != loaded.revision) {
@@ -2559,12 +2577,12 @@ pub const WorldDataService = struct {
                         self.installLoaded(loaded.id, loaded.revision, chunk) catch |err| {
                             chunk.deinit(self.worker_state.liveAllocator(self.allocator));
                             self.read_failed.put(self.allocator, loaded.id, err) catch {};
-                            self.noteDeferredWorkFailure(err);
+                            if (!quarry_only) self.noteDeferredWorkFailure(err);
                         };
                     }
                 } else |err| {
                     self.read_failed.put(self.allocator, loaded.id, err) catch {};
-                    self.noteDeferredWorkFailure(err);
+                    if (!quarry_only) self.noteDeferredWorkFailure(err);
                 }
                 // Background dependency loads have no foreground publication to wake.
                 if (!deferred_only) {
@@ -3777,6 +3795,8 @@ pub const WorldDataService = struct {
         const previous_deferred = self.processing_deferred_work;
         self.processing_deferred_work = true;
         defer self.processing_deferred_work = previous_deferred;
+        self.processing_quarry_work = true;
+        defer self.processing_quarry_work = false;
         defer self.read_discovered = false;
         defer self.operation_deferred = false;
         _ = self.tryStartQuarryJob(start) catch |err| {
@@ -3789,14 +3809,12 @@ pub const WorldDataService = struct {
                 error.Capacity, error.Busy, error.CapacityExceeded => return .capacity,
                 error.DependencyPending => {
                     if (self.blocked_dependency_error) |failure| {
-                        self.noteDeferredWorkFailure(failure);
-                        return if (isRetryableReadFailure(failure)) .retry else .failed;
+                        return if (isRetryableReadFailure(failure)) .{ .retry = failure } else .{ .failed = failure };
                     }
                     return .read;
                 },
                 else => {
-                    self.noteDeferredWorkFailure(err);
-                    return if (err == error.OutOfMemory or isRetryableReadFailure(err)) .retry else .failed;
+                    return if (err == error.OutOfMemory or isRetryableReadFailure(err)) .{ .retry = err } else .{ .failed = err };
                 },
             }
         };
@@ -5475,7 +5493,7 @@ pub const WorldDataService = struct {
     /// Publication for every caller of the certified physical edit. All backing
     /// capacity was reserved by that edit before its resource commit.
     fn publishPhysicalEdit(self: *WorldDataService, block: [3]u32, result: WorkerState.ApplyResult, reply_client: ?*Client) void {
-        if (self.worker_state.zones.recordAt(block)) |quarry| self.quarry_opportunities.wakeQuarry(quarry.id, false);
+        if (self.worker_state.zones.recordAt(block)) |quarry| self.quarry_opportunities.wakeQuarry(quarry.id, reply_client != null);
         const coords, const local = world_module.splitBlockCoords(block);
         const position = self.layout.encodeChunkCoords(coords);
         for (self.worker_state.road_changes.items) |id| {
@@ -5594,6 +5612,7 @@ pub const WorldDataService = struct {
     }
 
     fn publishPersistenceStatus(self: *WorldDataService) void {
+        self.refreshDeferredWorkError();
         self.updateSimulationPause();
         if (self.budget) |budget| {
             const stats = budget.stats();
@@ -6201,6 +6220,7 @@ pub const WorldDataService = struct {
 
     fn failDependencyRead(self: *WorldDataService, err: anyerror) void {
         self.blocked_dependency_error = err;
+        if (self.processing_quarry_work) return;
         if (self.processing_deferred_work) self.noteDeferredWorkFailure(err) else self.noteDrainFailure(err);
     }
 
@@ -6210,6 +6230,9 @@ pub const WorldDataService = struct {
         if (catalog.revision(id) == null) return true;
         // A foreground consumer promotes a shared dependency into its save fence.
         if (!self.processing_deferred_work and self.deferred_reads.count() != 0) _ = self.deferred_reads.remove(id);
+        if (!self.processing_quarry_work) {
+            if (self.deferred_reads.getPtr(id)) |owner| owner.* = .other;
+        }
         self.read_discovered = true;
         if (self.read_failed.get(id)) |err| {
             self.terminal_read_failure = true;
@@ -6243,7 +6266,7 @@ pub const WorldDataService = struct {
                     self.failDependencyRead(error.OutOfMemory);
                     return false;
                 };
-                if (self.processing_deferred_work) self.deferred_reads.putAssumeCapacity(id, {});
+                if (self.processing_deferred_work) self.deferred_reads.putAssumeCapacity(id, if (self.processing_quarry_work) .quarry else .other);
                 self.read_requests.tryPush(self.io, self.allocator, handle.*) catch |err| {
                     _ = self.read_pending.remove(id);
                     _ = self.deferred_reads.remove(id);
@@ -10161,7 +10184,7 @@ test "raw resource public mining preserves same type through zones retries place
         try f.store.appendChunk(encoded);
         _ = try f.store.commitSnapshot();
         try f.store.compact();
-        f.service = try WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, .{});
+        f.service = try WorldDataService.createPersistentManualFixture(std.testing.io, a, &f.layout, .flat, &f.store, .{});
         var client = try f.service.createClient();
         client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
         var viewpoint: [3]f64 = undefined;
@@ -22077,6 +22100,14 @@ test "automatic quarry pause fences a start preempted before admission and final
 }
 
 test "automatic quarry cold read stall leaves ready work and commands runnable and final drain excludes unaccepted reads" {
+    try exerciseAutomaticQuarryReadStall(false);
+}
+
+test "automatic quarry cold source does not hold ready cells in the same layer behind its read" {
+    try exerciseAutomaticQuarryReadStall(true);
+}
+
+fn exerciseAutomaticQuarryReadStall(same_quarry: bool) !void {
     const A = AutomaticQuarryTest;
     const T = QuarryJobAuthorityTest;
     const io = std.testing.io;
@@ -22087,9 +22118,14 @@ test "automatic quarry cold read stall leaves ready work and commands runnable a
     f.service.setClockPaused(true);
     var client = try f.service.createClient();
     const destination = try A.warehouse(client, T.pallet, .crushed_stone);
+    if (same_quarry) try A.put(client, destination, 3);
     _ = try A.command(client, T.pallet, .{ .stop = destination.identity });
-    const ready: [3]u32 = .{ 70, 70, 20 };
-    for ([_][3]u32{ T.cell, ready }) |cell| try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = cell, .size = .{ 1, 1, 1 } } });
+    const ready: [3]u32 = if (same_quarry) .{ 70, 10, 20 } else .{ 70, 70, 20 };
+    if (same_quarry) {
+        try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = T.cell, .size = .{ 61, 1, 1 } } });
+    } else {
+        for ([_][3]u32{ T.cell, ready }) |cell| try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = cell, .size = .{ 1, 1, 1 } } });
+    }
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
     f.service.destroy();
     stopped = true;
@@ -22101,7 +22137,7 @@ test "automatic quarry cold read stall leaves ready work and commands runnable a
     defer gate.released.set(io);
     _ = try A.settle(f.service);
     client = try f.service.createClient();
-    _ = client.requestChunks(.{ 2, 2 }, 0, 1);
+    _ = client.requestChunks(.{ @intCast(ready[0] / CHUNK_SIZE), @intCast(ready[1] / CHUNK_SIZE) }, 0, 1);
     var replies: std.ArrayList(ChunkResponse) = .empty;
     defer deinitResponses(&replies);
     try std.testing.expect(try client.waitResponses(&replies));
@@ -22119,7 +22155,13 @@ test "automatic quarry cold read stall leaves ready work and commands runnable a
     try std.testing.expectEqual(@as(usize, 0), f.service.persistenceStatus().pending_commands);
     var saved = try warehouse_wire.decodeState(a, f.store.warehouses, f.layout.size_in_blocks, 99, .{});
     defer saved.deinit(a);
-    try std.testing.expectEqual(ready, saved.delivery_state.records.get(1).?.quarry.?.source_cell);
+    const accepted = saved.delivery_state.records.get(1).?.quarry.?.source_cell;
+    if (same_quarry) {
+        try std.testing.expect(accepted[0] > T.cell[0] and accepted[0] <= 70);
+        try std.testing.expectEqual(@as(u32, 10), accepted[1]);
+        try std.testing.expectEqual(@as(u64, 1), saved.delivery_state.records.get(1).?.intent.source.id);
+        try std.testing.expect(f.service.quarrySchedulingStats().read_blocks != 0);
+    } else try std.testing.expectEqual(ready, accepted);
     try std.testing.expectEqual(@as(u16, 1), saved.records.get(1).?.incoming);
     // Teardown joins an outstanding read without admitting its still-present source.
     var destroying = try io.concurrent(WorldDataService.destroy, .{f.service});
@@ -22142,7 +22184,7 @@ test "automatic quarry cold read stall leaves ready work and commands runnable a
     var zones = try f.store.zones.restore(a, f.layout.size_in_blocks, .{});
     defer zones.deinit(a);
     try std.testing.expect(zones.cellAt(T.cell) != null);
-    try std.testing.expectEqual(null, zones.cellAt(ready));
+    try std.testing.expectEqual(null, zones.cellAt(accepted));
 }
 
 test "automatic quarry transient cold read failure retries without losing the source or reservation" {
@@ -22179,6 +22221,8 @@ test "automatic quarry transient cold read failure retries without losing the so
     try std.testing.expectEqual(before.attempts, f.service.quarrySchedulingStats().attempts);
     failure.enabled.store(false, .release);
     try A.waitStarts(f.service, 1);
+    try std.testing.expectEqual(@as(usize, 0), f.service.quarrySchedulingStats().outstanding_failures);
+    try std.testing.expectEqual(null, f.service.persistenceStatus().deferred_work_error_name);
     f.store.setFaults(null);
     try T.save(f);
     try T.cut(f, .extracting, 0, 1, 1, true);
@@ -22207,4 +22251,84 @@ test "automatic quarry realtime game constructor fences startup and starts ordin
     f.service.setClockPaused(true);
     try T.save(f);
     try T.cut(f, .extracting, 0, 1, 1, true);
+}
+
+test "automatic quarry player and scheduler commits retain one cargo owner through manual deposit and duplicate mining" {
+    const A = AutomaticQuarryTest;
+    const T = QuarryJobAuthorityTest;
+    const f = try PersistenceFixture.initAutomatic(.{});
+    defer f.deinit();
+    f.service.setClockPaused(true);
+    const client = try f.service.createClient();
+    client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    const destination = try A.warehouse(client, T.pallet, .crushed_stone);
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = T.cell, .size = .{ 2, 1, 1 } } });
+    const manual = try PersistenceFixture.operationResult(client, .{ .block = T.cell, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } });
+    try std.testing.expectEqual(.success, manual.status);
+    try std.testing.expectEqual(rules.BlockType.crushed_stone, manual.player_inventory.?.material.?);
+    f.service.setClockPaused(false);
+    try A.waitStarts(f.service, 1);
+    const deposit: warehouse_commands.Payload = .{
+        .actor = .{ .player_id = 1, .viewpoint = T.view(&f.layout, T.pallet) },
+        .action = .{ .transfer = .{ .identity = destination.identity, .aim_cell = T.pallet, .direction = .put, .material = .crushed_stone } },
+    };
+    const deposited = try waitWarehouseCommand(client, try client.trySubmitWarehouse(deposit), deposit);
+    try std.testing.expectEqual(.success, deposited.status);
+    try std.testing.expectEqual(null, deposited.player_inventory.?.material);
+    try std.testing.expectEqual(@as(u16, 1), deposited.warehouse.?.stock);
+    try std.testing.expectEqual(@as(u16, 1), deposited.warehouse.?.incoming);
+    const automated: [3]u32 = .{ T.cell[0] + 1, T.cell[1], T.cell[2] };
+    for ([_][3]u32{ T.cell, automated }) |cell| {
+        const duplicate = try PersistenceFixture.operationResult(client, .{ .block = cell, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } });
+        try std.testing.expectEqual(.already_removed, duplicate.status);
+        try std.testing.expectEqual(null, duplicate.player_inventory.?.material);
+    }
+    try T.save(f);
+    const job = f.service.worker_state.warehouses.delivery_state.records.get(1).?.quarry.?;
+    try std.testing.expectEqual(automated, job.source_cell);
+    try std.testing.expectEqual(@as(u64, 1), f.service.quarrySchedulingStats().starts);
+    try f.service.advanceTo(.{ .milliseconds = job.arrival_due_ms });
+    try T.save(f);
+    try f.reopen();
+    try std.testing.expectEqual(@as(?u8, null), f.service.restoredPlayer(1).?.inventory);
+    try std.testing.expectEqual(@as(u16, 2), f.service.worker_state.warehouses.records.get(1).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), f.service.worker_state.warehouses.records.get(1).?.incoming);
+}
+
+test "automatic quarry diagnostic recovery preserves an unrelated outstanding background failure" {
+    const a = std.testing.allocator;
+    var f: WarehouseAuthorityFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.service;
+    service.worker_state.zones = .init(service.layout.size_in_blocks);
+    service.quarry_opportunities = try .init(a, 0);
+    defer service.quarry_opportunities.deinit(a);
+    const cell: [3]u32 = .{ 10, 10, 20 };
+    _ = try service.worker_state.zones.register(a, .{ .min = cell, .size = .{ 1, 1, 1 } }, .{}, &.{.{ .cell = cell, .value = .{ .material = .stone } }});
+    const Preparation = struct {
+        zones: *extraction_zone_state.State,
+        repaired: bool = false,
+        fn start(self: *@This(), job: quarry_jobs.Start) quarry_scheduler.Attempt {
+            if (!self.repaired) return .{ .retry = error.Io };
+            std.debug.assert(self.zones.removeCell(job.cell));
+            return .accepted;
+        }
+    };
+    var preparation: Preparation = .{ .zones = &service.worker_state.zones };
+    while (service.quarry_opportunities.ready(&service.worker_state.zones)) _ = service.quarry_opportunities.run(a, &service.worker_state.zones, &service.worker_state.warehouses, .{}, &preparation, Preparation.start);
+    service.refreshDeferredWorkError();
+    try std.testing.expectEqualStrings("Io", service.status.deferred_work_error_name.?);
+    service.noteDeferredWorkFailure(error.InvalidWorldData);
+    service.clearDeferredWorkFailure();
+    try std.testing.expectEqualStrings("Io", service.status.deferred_work_error_name.?);
+    service.noteDeferredWorkFailure(error.InvalidWorldData);
+    preparation.repaired = true;
+    service.quarry_opportunities.retryFailures();
+    while (service.quarry_opportunities.ready(&service.worker_state.zones)) _ = service.quarry_opportunities.run(a, &service.worker_state.zones, &service.worker_state.warehouses, .{}, &preparation, Preparation.start);
+    service.refreshDeferredWorkError();
+    try std.testing.expectEqual(null, service.quarry_opportunities.currentError());
+    try std.testing.expectEqualStrings("InvalidWorldData", service.status.deferred_work_error_name.?);
+    service.clearDeferredWorkFailure();
+    try std.testing.expectEqual(null, service.status.deferred_work_error_name);
 }

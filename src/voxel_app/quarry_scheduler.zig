@@ -36,21 +36,44 @@ pub const Stats = struct {
     read_blocks: u64 = 0,
     capacity_blocks: u64 = 0,
     failures: u64 = 0,
+    outstanding_failures: usize = 0,
     max_turn_examinations: usize = 0,
     max_turn_starts: usize = 0,
 };
 
-/// A failed preparation owns no scarce resources and cannot block another quarry.
-pub const Attempt = enum { accepted, no_destination, source_changed, no_slot, stopped, paused, read, retry, capacity, failed };
+/// Failed source preparation owns no resource and cannot block its healthy peers.
+pub const Attempt = union(enum) {
+    accepted,
+    no_destination,
+    source_changed,
+    no_slot,
+    stopped,
+    paused,
+    read,
+    retry: anyerror,
+    capacity,
+    failed: anyerror,
+};
 pub const Wait = enum(u8) { idle, ready, read, retry, capacity, failed };
 const wait_count = @typeInfo(Wait).@"enum".fields.len;
 const Queue = struct { head: u32 = nil, tail: u32 = nil };
-const Source = struct { cell: zones.Cell, next: u32 = nil };
+const Link = struct { linked: bool = false, previous: u32 = nil, next: u32 = nil };
+const Source = struct {
+    cell: zones.Cell,
+    material: usize,
+    next: u32 = nil,
+    wait_serial: u64 = 0,
+    failure: ?anyerror = null,
+    failure_previous: u32 = nil,
+    failure_next: u32 = nil,
+};
 
 const Quarry = struct {
     layer: ?u32 = null,
     scan: u64 = 0,
     scanned: bool = false,
+    index_retry: bool = false,
+    index_retry_epoch: u64 = 0,
     sources: std.ArrayList(Source) = .empty,
     heads: [material_count]u32 = @splat(nil),
     tails: [material_count]u32 = @splat(nil),
@@ -61,11 +84,21 @@ const Quarry = struct {
     previous: u32 = nil,
     next: u32 = nil,
     wait_serial: u64 = 0,
+    source_heads: [wait_count]u32 = @splat(nil),
+    source_tails: [wait_count]u32 = @splat(nil),
+    source_links: [wait_count]Link = @splat(.{}),
+    source_wake_links: [wait_count]Link = @splat(.{}),
+    force_sources_through: u64 = 0,
+    failure_head: u32 = nil,
+    failure_tail: u32 = nil,
+    failure_count: usize = 0,
+    failure_link: Link = .{},
 
     fn resetLayer(self: *Quarry, layer: ?u32) void {
         self.layer = layer;
         self.scan = 0;
         self.scanned = layer == null;
+        self.index_retry = false;
         self.sources.clearRetainingCapacity();
         self.heads = @splat(nil);
         self.tails = @splat(nil);
@@ -77,12 +110,18 @@ const Quarry = struct {
         const slot = materialIndex(material);
         const index = std.math.cast(u32, self.sources.items.len) orelse return error.OutOfMemory;
         if (index == nil) return error.OutOfMemory;
-        try self.sources.append(a, .{ .cell = cell });
-        if (self.tails[slot] != nil) self.sources.items[self.tails[slot]].next = index else self.heads[slot] = index;
-        self.tails[slot] = index;
+        try self.sources.append(a, .{ .cell = cell, .material = slot });
+        self.appendIndex(index);
         // One initial check per material/layer, even while discovery continues.
         if (!self.seen.isSet(slot)) self.awake.set(slot);
         self.seen.set(slot);
+    }
+
+    fn appendIndex(self: *Quarry, index: u32) void {
+        const slot = self.sources.items[index].material;
+        self.sources.items[index].next = nil;
+        if (self.tails[slot] != nil) self.sources.items[self.tails[slot]].next = index else self.heads[slot] = index;
+        self.tails[slot] = index;
     }
 
     fn popSource(self: *Quarry, material: usize) void {
@@ -103,6 +142,13 @@ const Quarry = struct {
     fn hasSource(self: *const Quarry) bool {
         for (self.heads, 0..) |head, material| if (head != nil and self.awake.isSet(material)) return true;
         return false;
+    }
+
+    fn forcedSource(self: *const Quarry) ?usize {
+        for (self.source_heads, 0..) |head, reason| {
+            if (head != nil and self.sources.items[head].wait_serial <= self.force_sources_through) return reason;
+        }
+        return null;
     }
 };
 
@@ -130,6 +176,12 @@ const Destination = struct {
 pub const Scheduler = struct {
     quarries: std.ArrayList(Quarry) = .empty,
     queues: [wait_count]Queue = @splat(.{}),
+    source_queues: [wait_count]Queue = @splat(.{}),
+    source_wake_queues: [wait_count]Queue = @splat(.{}),
+    source_quarry_counts: [wait_count]usize = @splat(0),
+    source_seed_remaining: [wait_count]usize = @splat(0),
+    seed_next: bool = true,
+    failure_quarries: Queue = .{},
     wait_serial: u64 = 0,
     wake_through: [wait_count]u64 = @splat(0),
     wait_cursor: usize = 0,
@@ -143,6 +195,8 @@ pub const Scheduler = struct {
     sweep_cursor: ?usize = null,
     sweep_again: bool = false,
     bootstrap_retry: bool = false,
+    retry_epoch: u64 = 0,
+    retry_requested: bool = false,
     stage: u8 = 0,
     stats: Stats = .{},
 
@@ -222,7 +276,10 @@ pub const Scheduler = struct {
     pub fn wakeQuarry(self: *Scheduler, id: zones.Id, all_materials: bool) void {
         if (id == 0 or id > self.quarries.items.len) return; // Bootstrap owns it.
         const slot: u32 = @intCast(id - 1);
-        if (all_materials) self.quarries.items[slot].awake = .initFull();
+        if (all_materials) {
+            self.quarries.items[slot].awake = .initFull();
+            self.quarries.items[slot].force_sources_through = self.wait_serial;
+        }
         self.moveQuarry(slot, .ready);
     }
 
@@ -231,14 +288,18 @@ pub const Scheduler = struct {
         const quarry = &self.quarries.items[slot];
         const index = materialIndex(material);
         quarry.awake.set(index);
-        if (!quarry.scanned or quarry.heads[index] != nil) self.moveQuarry(slot, .ready);
+        quarry.force_sources_through = self.wait_serial;
+        if (!quarry.scanned or quarry.heads[index] != nil or quarry.forcedSource() != null) self.moveQuarry(slot, .ready);
     }
 
     pub fn wakeWaiters(self: *Scheduler, wait: Wait) void {
-        self.wake_through[@intFromEnum(wait)] = self.wait_serial;
+        const reason = @intFromEnum(wait);
+        self.wake_through[reason] = self.wait_serial;
+        self.source_seed_remaining[reason] = self.source_quarry_counts[reason];
     }
 
     pub fn retryFailures(self: *Scheduler) void {
+        self.retry_epoch +%= 1;
         self.bootstrap_retry = false;
         self.destination_retry_through = self.wait_serial;
         self.wakeWaiters(.retry);
@@ -249,7 +310,16 @@ pub const Scheduler = struct {
             if (index <= @intFromEnum(Wait.ready) or queue.head == nil) continue;
             if (self.quarries.items[queue.head].wait_serial <= self.wake_through[index]) return true;
         }
+        for (self.source_wake_queues, 0..) |queue, reason| {
+            if (queue.head != nil or self.source_seed_remaining[reason] != 0) return true;
+        }
         return false;
+    }
+
+    pub fn currentError(self: *const Scheduler) ?anyerror {
+        if (self.failure_quarries.head == nil) return null;
+        const quarry = &self.quarries.items[self.failure_quarries.head];
+        return quarry.sources.items[quarry.failure_head].failure;
     }
 
     pub fn ready(self: *const Scheduler, state: *const zones.State) bool {
@@ -264,6 +334,7 @@ pub const Scheduler = struct {
         var examinations: usize = 0;
         var starts: usize = 0;
         var retry = false;
+        self.retry_requested = false;
         var empty_stages: u8 = 0;
         while (examinations < budget.examinations and empty_stages < 4) {
             const stage = self.stage;
@@ -315,6 +386,27 @@ pub const Scheduler = struct {
                             const index = self.wait_cursor;
                             self.wait_cursor = (index + 1) % wait_count;
                             if (index <= @intFromEnum(Wait.ready)) continue;
+                            const active = self.source_wake_queues[index].head;
+                            if (self.source_seed_remaining[index] != 0 and (active == nil or self.seed_next)) {
+                                self.source_seed_remaining[index] -= 1;
+                                const source_head = self.source_queues[index].head;
+                                if (source_head != nil) {
+                                    self.linkSourceQuarry(source_head, index, true);
+                                    const quarry = &self.quarries.items[source_head];
+                                    if (quarry.sources.items[quarry.source_heads[index]].wait_serial <= self.wake_through[index]) self.linkSourceWake(source_head, index, true);
+                                } else self.source_seed_remaining[index] = 0;
+                                self.seed_next = false;
+                                progressed = true;
+                                break;
+                            } else if (active != nil) {
+                                self.activateSource(active, index);
+                                const quarry = &self.quarries.items[active];
+                                const head = quarry.source_heads[index];
+                                self.linkSourceWake(active, index, head != nil and quarry.sources.items[head].wait_serial <= self.wake_through[index]);
+                                self.seed_next = true;
+                                progressed = true;
+                                break;
+                            }
                             const head = self.queues[index].head;
                             if (head != nil and self.quarries.items[head].wait_serial <= self.wake_through[index]) {
                                 self.moveQuarry(head, .ready);
@@ -335,8 +427,11 @@ pub const Scheduler = struct {
                         empty_stages = 0;
                         continue;
                     };
-                    if (result == .accepted) starts += 1;
-                    if (result == .retry) retry = true;
+                    if (result) |attempt| switch (attempt) {
+                        .accepted => starts += 1,
+                        .retry => retry = true,
+                        else => {},
+                    };
                     progressed = true;
                 },
                 else => unreachable,
@@ -349,7 +444,7 @@ pub const Scheduler = struct {
         self.stats.examinations +|= examinations;
         self.stats.max_turn_examinations = @max(self.stats.max_turn_examinations, examinations);
         self.stats.max_turn_starts = @max(self.stats.max_turn_starts, starts);
-        return retry;
+        return retry or self.retry_requested;
     }
 
     fn destinationRetryReady(self: *const Scheduler) bool {
@@ -390,38 +485,58 @@ pub const Scheduler = struct {
     fn stepQuarry(self: *Scheduler, a: std.mem.Allocator, state: *const zones.State, storage: *const warehouses.State, slot: u32, examinations: *usize, limit: usize, context: anytype, comptime start: anytype) !?Attempt {
         const quarry = &self.quarries.items[slot];
         const record = state.records.items[slot];
-        if (!record.enabled) return null;
         const layer = state.highestOccupiedLayer(record.id);
-        if (layer != quarry.layer) quarry.resetLayer(layer);
+        if (layer != quarry.layer or (layer == null and !quarry.scanned)) self.resetLayer(a, slot, layer);
+        if (quarry.index_retry and quarry.index_retry_epoch != self.retry_epoch) quarry.index_retry = false;
+        if (!record.enabled) return null;
         if (layer == null or storage.quarry_work.get(record.id).extracting >= jobs.slotLimit(record.bounds)) return null;
+        if (quarry.forcedSource()) |reason| {
+            if (examinations.* + 1 >= limit) {
+                self.moveQuarry(slot, .ready);
+                return null;
+            }
+            self.activateSource(slot, reason);
+            examinations.* += 1;
+        }
         // Small quanta prevent a broad, cold layer from delaying small ready sites.
         var scanned: usize = 0;
         const area = @as(u64, record.bounds.size[0]) * record.bounds.size[1];
-        while (!quarry.scanned and scanned < 8 and examinations.* + 1 < limit) : (scanned += 1) {
+        while (!quarry.scanned and !quarry.index_retry and scanned < 8 and examinations.* + 1 < limit) : (scanned += 1) {
             const cell: zones.Cell = .{
                 @intCast((record.bounds.min[0] + quarry.scan % record.bounds.size[0]) % state.world_size[0]),
                 @intCast(record.bounds.min[1] + quarry.scan / record.bounds.size[0]),
                 layer.?,
             };
-            if (state.cellAt(cell)) |value| if (outcome.forSource(value.material)) |yielded| try quarry.append(a, cell, yielded.material);
-            quarry.scan += 1;
-            quarry.scanned = quarry.scan == area;
             examinations.* += 1;
             self.stats.layer_cells +|= 1;
+            if (state.cellAt(cell)) |value| if (outcome.forSource(value.material)) |yielded| {
+                quarry.append(a, cell, yielded.material) catch {
+                    // Index growth can wait while already retained healthy cells
+                    // still receive admission turns under allocator pressure.
+                    quarry.index_retry = true;
+                    quarry.index_retry_epoch = self.retry_epoch;
+                    self.retry_requested = true;
+                    break;
+                };
+            };
+            quarry.scan += 1;
+            quarry.scanned = quarry.scan == area;
         }
         if (examinations.* + 1 >= limit) {
             self.moveQuarry(slot, .ready);
             return null;
         }
         const material = quarry.nextMaterial() orelse {
-            if (!quarry.scanned) self.moveQuarry(slot, .ready);
+            if (quarry.forcedSource() != null or (!quarry.scanned and !quarry.index_retry)) self.moveQuarry(slot, .ready) else if (quarry.index_retry) self.moveQuarry(slot, .retry);
             return null;
         };
-        const cell = quarry.sources.items[quarry.heads[material]].cell;
+        const source_index = quarry.heads[material];
+        const cell = quarry.sources.items[source_index].cell;
         const current = state.cellAt(cell);
         if (current == null or cell[2] != layer.? or outcome.forSource(current.?.material) == null or
             outcome.forSource(current.?.material).?.material != materials[material])
         {
+            self.clearSourceFailure(slot, source_index);
             quarry.popSource(material);
             self.moveQuarry(slot, .ready);
             return .source_changed;
@@ -431,33 +546,159 @@ pub const Scheduler = struct {
         switch (result) {
             .accepted => {
                 self.stats.starts +|= 1;
+                self.clearSourceFailure(slot, source_index);
                 quarry.popSource(material);
             },
-            .source_changed => quarry.popSource(material),
+            .source_changed => {
+                self.clearSourceFailure(slot, source_index);
+                quarry.popSource(material);
+            },
             .no_destination => quarry.awake.unset(material),
             .read => {
                 self.stats.read_blocks +|= 1;
-                self.moveQuarry(slot, .read);
+                quarry.popSource(material);
+                self.waitSource(slot, source_index, .read);
             },
-            .retry => {
+            .retry => |err| {
                 self.stats.failures +|= 1;
-                self.moveQuarry(slot, .retry);
+                self.recordSourceFailure(slot, source_index, err);
+                quarry.popSource(material);
+                self.waitSource(slot, source_index, .retry);
             },
             .capacity => {
                 self.stats.capacity_blocks +|= 1;
                 self.moveQuarry(slot, .capacity);
             },
-            .failed => {
+            .failed => |err| {
                 self.stats.failures +|= 1;
-                self.moveQuarry(slot, .failed);
+                self.recordSourceFailure(slot, source_index, err);
+                quarry.popSource(material);
+                self.waitSource(slot, source_index, .failed);
             },
             .no_slot, .stopped => {},
             .paused => self.moveQuarry(slot, .ready),
         }
-        if (result == .accepted or result == .source_changed or result == .no_destination) {
-            if (state.highestOccupiedLayer(record.id) != layer or !quarry.scanned or quarry.hasSource()) self.moveQuarry(slot, .ready);
+        if (result != .capacity and result != .stopped and result != .no_slot and result != .paused) {
+            const highest = state.highestOccupiedLayer(record.id);
+            if (highest == null) {
+                self.resetLayer(a, slot, null);
+                self.moveQuarry(slot, .idle);
+            } else if (highest != layer or (!quarry.scanned and !quarry.index_retry) or quarry.hasSource() or quarry.forcedSource() != null) self.moveQuarry(slot, .ready) else if (quarry.index_retry) self.moveQuarry(slot, .retry);
         }
         return result;
+    }
+
+    fn resetLayer(self: *Scheduler, a: std.mem.Allocator, slot: u32, layer: ?u32) void {
+        const quarry = &self.quarries.items[slot];
+        for (0..wait_count) |reason| {
+            self.linkSourceQuarry(slot, reason, false);
+            self.linkSourceWake(slot, reason, false);
+        }
+        self.stats.outstanding_failures -= quarry.failure_count;
+        self.linkFailureQuarry(slot, false);
+        quarry.failure_head = nil;
+        quarry.failure_tail = nil;
+        quarry.failure_count = 0;
+        quarry.source_heads = @splat(nil);
+        quarry.source_tails = @splat(nil);
+        quarry.force_sources_through = 0;
+        if (layer == null) {
+            quarry.sources.deinit(a);
+            quarry.sources = .empty;
+        }
+        quarry.resetLayer(layer);
+    }
+
+    fn waitSource(self: *Scheduler, slot: u32, source_index: u32, wait: Wait) void {
+        const quarry = &self.quarries.items[slot];
+        const reason = @intFromEnum(wait);
+        const source = &quarry.sources.items[source_index];
+        self.wait_serial +|= 1;
+        source.wait_serial = self.wait_serial;
+        source.next = nil;
+        if (quarry.source_tails[reason] != nil) quarry.sources.items[quarry.source_tails[reason]].next = source_index else quarry.source_heads[reason] = source_index;
+        quarry.source_tails[reason] = source_index;
+        if (!quarry.source_links[reason].linked) self.linkSourceQuarry(slot, reason, true);
+    }
+
+    fn activateSource(self: *Scheduler, slot: u32, reason: usize) void {
+        const quarry = &self.quarries.items[slot];
+        const source_index = quarry.source_heads[reason];
+        quarry.source_heads[reason] = quarry.sources.items[source_index].next;
+        if (quarry.source_heads[reason] == nil) quarry.source_tails[reason] = nil;
+        // Rotate blocked owners independently of their ordinary ready queue.
+        self.linkSourceQuarry(slot, reason, quarry.source_heads[reason] != nil);
+        const head = quarry.source_heads[reason];
+        if (head == nil or quarry.sources.items[head].wait_serial > self.wake_through[reason]) self.linkSourceWake(slot, reason, false);
+        quarry.appendIndex(source_index);
+        quarry.awake.set(quarry.sources.items[source_index].material);
+        self.moveQuarry(slot, .ready);
+    }
+
+    fn linkSourceQuarry(self: *Scheduler, slot: u32, reason: usize, linked: bool) void {
+        const was_linked = self.quarries.items[slot].source_links[reason].linked;
+        if (was_linked and !linked) self.source_quarry_counts[reason] -= 1;
+        if (!was_linked and linked) self.source_quarry_counts[reason] += 1;
+        self.linkAuxiliary(slot, reason, "source_links", &self.source_queues[reason], linked);
+    }
+
+    fn linkSourceWake(self: *Scheduler, slot: u32, reason: usize, linked: bool) void {
+        self.linkAuxiliary(slot, reason, "source_wake_links", &self.source_wake_queues[reason], linked);
+    }
+
+    fn linkAuxiliary(self: *Scheduler, slot: u32, reason: usize, comptime field: []const u8, queue: *Queue, linked: bool) void {
+        const link = &@field(self.quarries.items[slot], field)[reason];
+        if (link.linked) {
+            if (link.previous != nil) @field(self.quarries.items[link.previous], field)[reason].next = link.next else queue.head = link.next;
+            if (link.next != nil) @field(self.quarries.items[link.next], field)[reason].previous = link.previous else queue.tail = link.previous;
+        }
+        link.* = .{};
+        if (!linked) return;
+        link.* = .{ .linked = true, .previous = queue.tail };
+        if (queue.tail != nil) @field(self.quarries.items[queue.tail], field)[reason].next = slot else queue.head = slot;
+        queue.tail = slot;
+    }
+
+    fn recordSourceFailure(self: *Scheduler, slot: u32, source_index: u32, err: anyerror) void {
+        const quarry = &self.quarries.items[slot];
+        const source = &quarry.sources.items[source_index];
+        if (source.failure == null) {
+            source.failure_previous = quarry.failure_tail;
+            if (quarry.failure_tail != nil) quarry.sources.items[quarry.failure_tail].failure_next = source_index else quarry.failure_head = source_index;
+            quarry.failure_tail = source_index;
+            quarry.failure_count += 1;
+            self.stats.outstanding_failures += 1;
+            if (!quarry.failure_link.linked) self.linkFailureQuarry(slot, true);
+        }
+        source.failure = err;
+    }
+
+    fn clearSourceFailure(self: *Scheduler, slot: u32, source_index: u32) void {
+        const quarry = &self.quarries.items[slot];
+        const source = &quarry.sources.items[source_index];
+        if (source.failure == null) return;
+        if (source.failure_previous != nil) quarry.sources.items[source.failure_previous].failure_next = source.failure_next else quarry.failure_head = source.failure_next;
+        if (source.failure_next != nil) quarry.sources.items[source.failure_next].failure_previous = source.failure_previous else quarry.failure_tail = source.failure_previous;
+        source.failure = null;
+        source.failure_previous = nil;
+        source.failure_next = nil;
+        quarry.failure_count -= 1;
+        self.stats.outstanding_failures -= 1;
+        if (quarry.failure_head == nil) self.linkFailureQuarry(slot, false);
+    }
+
+    fn linkFailureQuarry(self: *Scheduler, slot: u32, linked: bool) void {
+        const link = &self.quarries.items[slot].failure_link;
+        const queue = &self.failure_quarries;
+        if (link.linked) {
+            if (link.previous != nil) self.quarries.items[link.previous].failure_link.next = link.next else queue.head = link.next;
+            if (link.next != nil) self.quarries.items[link.next].failure_link.previous = link.previous else queue.tail = link.previous;
+        }
+        link.* = .{};
+        if (!linked) return;
+        link.* = .{ .linked = true, .previous = queue.tail };
+        if (queue.tail != nil) self.quarries.items[queue.tail].failure_link.next = slot else queue.head = slot;
+        queue.tail = slot;
     }
 
     fn moveQuarry(self: *Scheduler, slot: u32, target: Wait) void {
@@ -507,11 +748,13 @@ pub const Scheduler = struct {
 
 const TestWorld = struct {
     const a = std.testing.allocator;
+    const Fault = struct { cell: zones.Cell, err: anyerror, transient: bool };
     zones_state: zones.State = .init(.{ 8192, 8192, 128 }),
     warehouse_state: warehouses.State = .init(1, .{ 8192, 8192, 128 }),
     scheduler: Scheduler,
     cache: supply.Cache = .{},
     blocked: ?zones.Id = null,
+    source_failures: [2]?Fault = @splat(null),
 
     fn init() !TestWorld {
         return .{ .scheduler = try .init(a, 8) };
@@ -536,7 +779,10 @@ const TestWorld = struct {
     }
     fn accept(self: *TestWorld, start: jobs.Start) Attempt {
         if (self.blocked == start.quarry) return .read;
-        const selected = (self.cache.select(a, &self.zones_state, &self.warehouse_state, start.quarry, start.cell) catch return .retry) orelse return .no_destination;
+        const selected = (self.cache.select(a, &self.zones_state, &self.warehouse_state, start.quarry, start.cell) catch |err| return .{ .retry = err }) orelse return .no_destination;
+        for (self.source_failures) |fault| if (fault) |failure| {
+            if (std.meta.eql(failure.cell, start.cell)) return if (failure.transient) .{ .retry = failure.err } else .{ .failed = failure.err };
+        };
         const value = self.zones_state.cellAt(start.cell).?;
         const extraction = jobs.extractionMilliseconds(value.material).?;
         const delivery = self.warehouse_state.prepareQuarryDelivery(a, start.id, .{ .world_session = 1, .kind = .quarry, .id = start.quarry, .lifetime = start.quarry }, selected.destination, selected.material, .{
@@ -549,7 +795,7 @@ const TestWorld = struct {
             .arrival_due_ms = extraction + selected.haul.milliseconds,
             .haul_ms = selected.haul.milliseconds,
             .food_cost = selected.haul.food,
-        }) catch |err| return if (err == error.Busy) .capacity else .retry;
+        }) catch |err| return if (err == error.Busy) .capacity else .{ .retry = err };
         std.debug.assert(self.zones_state.removeCell(start.cell));
         self.warehouse_state.commitQuarryDelivery(delivery);
         self.scheduler.warehouseChanged(self.warehouse_state.get(selected.destination).?);
@@ -665,5 +911,80 @@ test "automatic quarry scheduler converges when destination material and registr
     for (world.scheduler.quarries.items[0..80]) |quarry| try std.testing.expect(quarry.heads[materialIndex(.crushed_stone)] == nil);
     try std.testing.expectEqual(@as(u64, 81), world.scheduler.stats.starts);
     try std.testing.expectEqual(blocked.layer_cells, world.scheduler.stats.layer_cells);
+    try world.warehouse_state.validate(TestWorld.a);
+}
+
+test "automatic quarry failing sources yield to same-material and different-material peers and release exhausted storage" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    const cells = [_]zones.SourceCell{
+        .{ .cell = .{ 450, 450, 20 }, .value = .{ .material = .stone } },
+        .{ .cell = .{ 451, 450, 20 }, .value = .{ .material = .clay } },
+        .{ .cell = .{ 452, 450, 20 }, .value = .{ .material = .stone } },
+        .{ .cell = .{ 453, 450, 20 }, .value = .{ .material = .clay } },
+    };
+    _ = try world.zones_state.register(TestWorld.a, .{ .min = cells[0].cell, .size = .{ 20, 1, 1 } }, .{}, &cells);
+    _ = try world.warehouse(.{ 500, 500, 40 }, .crushed_stone, 1);
+    _ = try world.warehouse(.{ 510, 500, 40 }, .clay, 1);
+    world.source_failures = .{
+        .{ .cell = cells[0].cell, .err = error.ChecksumMismatch, .transient = false },
+        .{ .cell = cells[1].cell, .err = error.Io, .transient = true },
+    };
+    try world.idle(.{});
+    try std.testing.expectEqual(@as(u64, 2), world.scheduler.stats.starts);
+    try std.testing.expectEqual(@as(u16, 1), world.warehouse_state.records.get(1).?.incoming);
+    try std.testing.expectEqual(@as(u16, 1), world.warehouse_state.records.get(2).?.incoming);
+    try std.testing.expectEqual(@as(usize, 2), world.scheduler.stats.outstanding_failures);
+    try std.testing.expectEqual(error.ChecksumMismatch, world.scheduler.currentError().?);
+    const stalled = world.scheduler.stats;
+    for (0..50) |_| _ = world.turn(TestWorld.a, .{});
+    try std.testing.expectEqualDeep(stalled, world.scheduler.stats);
+    world.scheduler.retryFailures();
+    try world.idle(.{});
+    try std.testing.expectEqual(@as(u64, 2), world.scheduler.stats.starts);
+    const failed_retry = world.scheduler.stats;
+    for (0..50) |_| _ = world.turn(TestWorld.a, .{});
+    try std.testing.expectEqualDeep(failed_retry, world.scheduler.stats);
+    world.source_failures[1] = null;
+    world.scheduler.retryFailures();
+    try world.idle(.{});
+    try std.testing.expectEqual(@as(u64, 3), world.scheduler.stats.starts);
+    try std.testing.expectEqual(@as(usize, 1), world.scheduler.stats.outstanding_failures);
+    try std.testing.expectEqual(error.ChecksumMismatch, world.scheduler.currentError().?);
+    world.source_failures[0] = null;
+    world.scheduler.wakeQuarry(1, true);
+    try world.idle(.{});
+    try std.testing.expectEqual(@as(u64, 4), world.scheduler.stats.starts);
+    try std.testing.expectEqual(@as(usize, 0), world.scheduler.stats.outstanding_failures);
+    try std.testing.expectEqual(null, world.scheduler.currentError());
+    try std.testing.expectEqual(@as(usize, 0), world.scheduler.quarries.items[0].sources.capacity);
+    try world.warehouse_state.validate(TestWorld.a);
+}
+
+test "automatic quarry index allocation pressure still admits already retained healthy cells" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    const quarry = try world.quarry(.{ 450, 450, 20 }, 20, .stone);
+    _ = try world.warehouse(.{ 500, 500, 40 }, .crushed_stone, 1);
+    // Retain one valid discovery prefix, then fail its next growth allocation.
+    var prefix: Quarry = .{ .layer = 20, .scan = 1 };
+    try prefix.sources.ensureTotalCapacityPrecise(TestWorld.a, 1);
+    try prefix.append(TestWorld.a, quarry.bounds.min, .crushed_stone);
+    world.scheduler.quarries.append(TestWorld.a, prefix) catch |err| {
+        prefix.sources.deinit(TestWorld.a);
+        return err;
+    };
+    world.scheduler.moveQuarry(0, .ready);
+    var failing = std.testing.FailingAllocator.init(TestWorld.a, .{ .fail_index = 0 });
+    try std.testing.expect(world.turn(failing.allocator(), .{}));
+    try std.testing.expectEqual(@as(u64, 1), world.scheduler.stats.starts);
+    try std.testing.expectEqual(null, world.zones_state.cellAt(quarry.bounds.min));
+    const waiting = world.scheduler.stats;
+    for (0..20) |_| _ = world.turn(failing.allocator(), .{});
+    try std.testing.expectEqualDeep(waiting, world.scheduler.stats);
+    world.scheduler.retryFailures();
+    try world.idle(.{});
+    try std.testing.expectEqual(@as(u64, 4), world.scheduler.stats.starts);
+    try std.testing.expectEqual(@as(u16, 4), world.warehouse_state.records.get(1).?.incoming);
     try world.warehouse_state.validate(TestWorld.a);
 }
