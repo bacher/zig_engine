@@ -1242,6 +1242,9 @@ pub const WorldDataService = struct {
     clock_mode: enum { controlled, realtime } = .controlled,
     clock_driver: world_clock.Driver = .{},
     clock_worker: ?Io.Future(void) = null,
+    clock_overload: world_clock.Overload = .{}, // guarded by clock_mutex
+    clock_feedback: world_clock.Feedback = .{}, // guarded by requests.mutex
+    clock_feedback_due: bool = false, // executor-owned, at most once per heartbeat
     /// The same synchronized gate fences time and new automatic admissions.
     starts_paused: std.atomic.Value(bool) = .init(false),
     quarry_scheduling: enum { automatic, manual_fixture } = .automatic,
@@ -1254,6 +1257,7 @@ pub const WorldDataService = struct {
     /// escapes to the measuring thread, and applications contain no probe.
     test_workload_call: if (@import("builtin").is_test) std.atomic.Value(?*QuarryWorkloadBenchmark.Call) else void = if (@import("builtin").is_test) .init(null) else {},
     test_workload_metrics: if (@import("builtin").is_test) ?*QuarryWorkloadBenchmark.Metrics else void = if (@import("builtin").is_test) null else {},
+    test_runnable_capacity: if (@import("builtin").is_test) ?QuarryWorkloadBenchmark.Capacity else void = if (@import("builtin").is_test) null else {},
 
     waiting_reads: std.ArrayList(Request) = .empty,
     retry_reads: std.ArrayList(Request) = .empty,
@@ -1612,6 +1616,22 @@ pub const WorldDataService = struct {
         return self.clock_driver.time;
     }
 
+    /// Cheap aggregate state for diagnostics and the later feedback slice. The
+    /// requested rate is not a measurement of effective simulation speed.
+    pub fn clockStatus(self: *WorldDataService) world_clock.Status {
+        self.clock_mutex.lockUncancelable(self.io);
+        defer self.clock_mutex.unlock(self.io);
+        return .{
+            .time = self.clock_driver.time,
+            .paused = self.clock_driver.paused,
+            .rate_per_mille = self.clock_driver.rate_per_mille,
+            .overloaded = self.clock_overload.overloaded,
+            .pressure = self.clock_overload.pressure,
+            .reductions = self.clock_overload.reductions,
+            .probes = self.clock_overload.probes,
+        };
+    }
+
     /// Controlled mode has one explicit caller and no live time source. Wall time,
     /// observers and frame deltas never advance this mode implicitly.
     pub fn advanceBy(self: *WorldDataService, elapsed_ns: u64) error{LiveClockRunning}!void {
@@ -1645,7 +1665,9 @@ pub const WorldDataService = struct {
         self.starts_paused.store(paused, .release);
         const previous = self.clock_driver.time;
         if (self.clock_mode == .realtime) {
-            self.clock_driver.setPaused(paused, Io.Clock.awake.now(self.io).nanoseconds);
+            const now_ns = Io.Clock.awake.now(self.io).nanoseconds;
+            self.clock_driver.setPaused(paused, now_ns);
+            self.clock_overload.resetWindow(now_ns);
         } else self.clock_driver.paused = paused;
         self.submitClock(previous);
         // Resume can expose work without advancing even one nanosecond.
@@ -1660,12 +1682,63 @@ pub const WorldDataService = struct {
             Io.sleep(self.io, .fromMilliseconds(world_clock.sample_interval_ms), .awake) catch return;
             self.clock_mutex.lockUncancelable(self.io);
             if (!self.clock_driver.paused) {
-                const previous = self.clock_driver.time;
-                self.clock_driver.sample(Io.Clock.awake.now(self.io).nanoseconds);
-                self.submitClock(previous);
+                self.sampleRealtimeClock(Io.Clock.awake.now(self.io).nanoseconds);
             }
             self.clock_mutex.unlock(self.io);
         }
+    }
+
+    /// Called only by the live source under clock_mutex. One bounded summary read
+    /// per heartbeat replaces inspection of jobs, sources or command queues.
+    fn sampleRealtimeClock(self: *WorldDataService, now_ns: i96) void {
+        const previous_time = self.clock_driver.time;
+        const previous_ns = self.clock_driver.previous_sample_ns;
+        self.clock_driver.sample(now_ns);
+        if (previous_ns) |previous| {
+            const elapsed = now_ns - previous;
+            if (elapsed > 0 and elapsed <= world_clock.suspension_gap_ns) {
+                self.requests.mutex.lockUncancelable(self.io);
+                const feedback = self.clock_feedback;
+                self.requests.mutex.unlock(self.io);
+                self.clock_overload.observe(now_ns, @intCast(elapsed), self.clock_driver.time, feedback);
+            } else self.clock_overload.resetWindow(now_ns);
+        } else self.clock_overload.resetWindow(now_ns);
+        // This affects only future live intervals, never accepted task schedules.
+        self.clock_driver.rate_per_mille = self.clock_overload.rate_per_mille;
+        self.submitClock(previous_time);
+    }
+
+    fn publishClockFeedback(self: *WorldDataService) void {
+        if (self.clock_mode != .realtime or !self.clock_feedback_due) return;
+        self.clock_feedback_due = false;
+        const now_ns = Io.Clock.awake.now(self.io).nanoseconds;
+        const state = &self.worker_state.warehouses;
+        // A blueprint authority turn can prevent admission without making the
+        // queued quarry opportunity cease to be runnable. Retain that evidence;
+        // explicit pause/save gates below and full-ledger waits are separate.
+        const admission_ready = self.quarry_scheduling == .automatic and !self.starts_paused.load(.acquire) and
+            !self.is_shutting_down.load(.acquire) and self.quarry_opportunities.ready(&self.worker_state.zones) and
+            state.delivery_state.records.count() < state.delivery_state.record_limit;
+        const oldest = if (admission_ready) self.quarry_opportunities.oldestReadyStamp() else null;
+        const next = if (!self.quarry_deadlines_waiting) state.quarry_work.peek() else null;
+        const feedback: world_clock.Feedback = .{
+            .sampled_ns = now_ns,
+            .next_due_ms = if (next) |event| event.at else null,
+            .admission_ready = admission_ready,
+            .oldest_admission_ns = if (oldest) |stamp| @as(i96, stamp) * std.time.ns_per_ms else null,
+            .excluded = self.source_holds.count() != 0 or self.lifecycle.finalPolicy() or self.shutdown_started,
+        };
+        self.requests.mutex.lockUncancelable(self.io);
+        self.clock_feedback = feedback;
+        self.requests.mutex.unlock(self.io);
+    }
+
+    fn excludeClockCapture(self: *WorldDataService) void {
+        if (self.clock_mode != .realtime) return;
+        self.clock_feedback_due = true;
+        self.requests.mutex.lockUncancelable(self.io);
+        self.clock_feedback.excluded = true;
+        self.requests.mutex.unlock(self.io);
     }
 
     /// Called under clock_mutex. One allocation-free slot replaces per-tick commands.
@@ -1848,6 +1921,7 @@ pub const WorldDataService = struct {
                 self.publishPersistenceStatus();
                 call.done.set(self.io);
             };
+            self.publishClockFeedback();
         }
     }
 
@@ -3983,6 +4057,7 @@ pub const WorldDataService = struct {
 
     fn quarryDeadlinesReady(self: *const WorldDataService) bool {
         if (self.quarry_deadlines_waiting or self.shutdown_started) return false;
+        if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| if (capacity.events_left == 0) return false;
         const event = self.worker_state.warehouses.quarry_work.peek() orelse return false;
         return event.at <= self.worker_state.time.milliseconds;
     }
@@ -4000,6 +4075,9 @@ pub const WorldDataService = struct {
                 return;
             };
             state.quarry_work.pop();
+            if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
+                capacity.events_left -= 1;
+            };
             if (changed == .applied) {
                 if (@import("builtin").is_test) if (self.test_workload_metrics) |metrics| metrics.finished(event, self.worker_state.time.milliseconds, state.delivery_state.records.count());
                 if (event.kind == .arrival) {
@@ -4013,6 +4091,7 @@ pub const WorldDataService = struct {
     }
 
     fn quarrySchedulingReady(self: *const WorldDataService) bool {
+        if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| if (capacity.starts_left == 0) return false;
         return self.quarry_scheduling == .automatic and !self.starts_paused.load(.acquire) and
             !self.is_shutting_down.load(.acquire) and !self.lifecycle.finalPolicy() and self.blueprint_task == null and
             self.source_holds.count() == 0 and self.quarry_opportunities.ready(&self.worker_state.zones);
@@ -4020,7 +4099,16 @@ pub const WorldDataService = struct {
 
     fn processQuarryScheduling(self: *WorldDataService) void {
         if (!self.quarrySchedulingReady()) return;
-        if (self.quarry_opportunities.run(self.allocator, &self.worker_state.zones, &self.worker_state.warehouses, .{}, self, tryAutomaticQuarryJob)) {
+        var scheduling_budget: quarry_scheduler.Budget = .{};
+        const starts_before = self.quarry_opportunities.stats.starts;
+        if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| {
+            scheduling_budget.starts = @min(scheduling_budget.starts, capacity.starts_left);
+        };
+        const retry = self.quarry_opportunities.run(self.allocator, &self.worker_state.zones, &self.worker_state.warehouses, scheduling_budget, self, tryAutomaticQuarryJob);
+        if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
+            capacity.starts_left -= @intCast(self.quarry_opportunities.stats.starts - starts_before);
+        };
+        if (retry) {
             // Only failed preparation retries use wall time. Unmatched demand,
             // full active capacity and healthy idle quarries never poll.
             if (self.quarry_retry_deadline == null) self.quarry_retry_deadline = persistence.now(self.io) + 100 * std.time.ns_per_ms;
@@ -5887,7 +5975,13 @@ pub const WorldDataService = struct {
     }
 
     fn updateSimulationPause(self: *WorldDataService) void {
-        self.simulation_paused.store(self.source_holds.count() != 0, .release);
+        const paused = self.source_holds.count() != 0;
+        // The executor is the only writer; unchanged status publication needs
+        // neither a read/modify/write nor another feedback publication.
+        if (self.simulation_paused.load(.monotonic) != paused) {
+            self.simulation_paused.store(paused, .release);
+            self.clock_feedback_due = true;
+        }
     }
 
     /// Conservative bounded superset of every write performed by afterEdit: road runs
@@ -6011,6 +6105,17 @@ pub const WorldDataService = struct {
             }
             if (self.clock_wakeup) {
                 self.clock_wakeup = false;
+                if (self.clock_mode == .realtime) {
+                    self.clock_feedback_due = true;
+                    const heartbeat_ns = Io.Clock.awake.now(self.io).nanoseconds;
+                    self.quarry_opportunities.ready_stamp_ms = @intCast(@max(0, @divTrunc(heartbeat_ns, std.time.ns_per_ms)));
+                    if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
+                        if (heartbeat_ns >= capacity.until_ns) self.test_runnable_capacity = null else {
+                            capacity.events_left = capacity.events_per_heartbeat;
+                            capacity.starts_left = capacity.starts_per_heartbeat;
+                        }
+                    };
+                }
                 self.async_progress = true;
                 const next = world_clock.Time.max(self.worker_state.time, self.pending_time);
                 if (world_clock.Time.order(next, self.worker_state.time) != .eq) {
@@ -6086,6 +6191,7 @@ pub const WorldDataService = struct {
     }
 
     fn beginCapture(self: *WorldDataService, intent: u64, final: bool) !void {
+        self.excludeClockCapture();
         // Freeze pending obligations with the same terrain/progress prefix.
         defer self.updateSimulationPause();
         self.status.intent_id = intent;
@@ -9660,6 +9766,144 @@ test "world clock live heartbeat advances without observers across a long author
     }
     // Exercise cancellation/join of an active live driver, as on world close.
     service.setClockPaused(false);
+}
+
+test "world clock overload live boundary retains accepted schedules excludes capture and leaves controlled time explicit" {
+    const T = QuarryJobAuthorityTest;
+    var fixture: WarehouseAuthorityFixture = undefined;
+    try T.direct(&fixture, .{ .min = T.cell, .size = .{ 1, 1, 1 } });
+    defer fixture.deinit();
+    const service = &fixture.service;
+    try std.testing.expectEqual(.applied, try service.tryStartQuarryJob(.{ .id = 1, .quarry = 1, .cell = T.cell }));
+    const accepted = service.worker_state.warehouses.delivery_state.records.get(1).?;
+    service.clock_mode = .realtime;
+    service.quarry_scheduling = .manual_fixture;
+    service.clock_feedback_due = true;
+    service.publishClockFeedback();
+    const origin = Io.Clock.awake.now(service.io).nanoseconds;
+    service.sampleRealtimeClock(origin);
+    for (1..501) |step| service.sampleRealtimeClock(origin + @as(i96, @intCast(step)) * 50 * std.time.ns_per_ms);
+    try std.testing.expect(service.clockStatus().overloaded);
+    try std.testing.expect(service.clockStatus().rate_per_mille < 1_000);
+    try std.testing.expectEqualDeep(accepted, service.worker_state.warehouses.delivery_state.records.get(1).?);
+    try std.testing.expectEqual(@as(u32, 1), service.worker_state.warehouses.quarry_work.get(1).extracting);
+    const reductions = service.clockStatus().reductions;
+    service.excludeClockCapture();
+    for (501..701) |step| service.sampleRealtimeClock(origin + @as(i96, @intCast(step)) * 50 * std.time.ns_per_ms);
+    try std.testing.expectEqual(reductions, service.clockStatus().reductions);
+    try std.testing.expectEqual(world_clock.Pressure{}, service.clockStatus().pressure);
+    try std.testing.expectEqual(@as(u64, 0), service.clock_overload.bad_ns);
+    try std.testing.expectEqual(@as(u64, 0), service.clock_overload.good_ns);
+    const before_gap = service.worldTime();
+    const before_gap_rate = service.clockStatus().rate_per_mille;
+    service.sampleRealtimeClock(origin + 100 * std.time.ns_per_s);
+    try std.testing.expectEqual(before_gap, service.worldTime());
+    try std.testing.expectEqual(before_gap_rate, service.clockStatus().rate_per_mille);
+    service.clock_feedback = .{ .sampled_ns = origin, .admission_ready = true, .oldest_admission_ns = origin };
+    service.sampleRealtimeClock(origin + 100_050 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u64, 50), service.clockStatus().pressure.admission_ms);
+    try std.testing.expectEqual(@as(u64, 50), service.clockStatus().pressure.authority_ms);
+    try std.testing.expectEqual(@as(u64, 0), service.clock_overload.bad_ns);
+    // Explicit-time fixtures keep their caller's complete interval even if the
+    // same driver was previously rate-limited; no second live source is created.
+    service.clock_mode = .controlled;
+    var expected = service.worldTime();
+    expected.advance(5 * std.time.ns_per_s);
+    try service.advanceBy(5 * std.time.ns_per_s);
+    try std.testing.expectEqual(expected, service.worldTime());
+    // Applying due accepted work still uses the original paid schedule and the
+    // common terrain time. There is no rate-specific task mutation or charge.
+    service.worker_state.time = service.worldTime();
+    service.processQuarryDeadlines();
+    const after = service.worker_state.warehouses.delivery_state.records.get(1).?;
+    try std.testing.expectEqual(.hauling, after.quarry.?.phase);
+    var expected_schedule = accepted.quarry.?;
+    expected_schedule.phase = .hauling;
+    try std.testing.expectEqualDeep(expected_schedule, after.quarry.?);
+    try std.testing.expectEqual(accepted.cargo, after.cargo);
+    try std.testing.expectEqual(accepted.remaining_promise, after.remaining_promise);
+    try std.testing.expectEqual(service.worldTime().terrainTick(), service.worker_state.time.terrainTick());
+}
+
+test "world clock live idle and gameplay waits stay at one x without automatic polling measurement" {
+    if (@import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const T = QuarryJobAuthorityTest;
+    const A = AutomaticQuarryTest;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    for ([_]enum { idle, missing_destination, full_ledger }{ .idle, .missing_destination, .full_ledger }) |mode| {
+        const service = try WorldDataService.createRealtime(io, a, &layout, .flat);
+        defer service.destroy();
+        if (mode != .idle) {
+            const client = try service.createClient();
+            if (mode == .full_ledger) {
+                const Limit = struct {
+                    fn apply(owner: *WorldDataService, _: *anyopaque) void {
+                        owner.worker_state.warehouses.delivery_state.record_limit = 1;
+                    }
+                };
+                var unused: u8 = 0;
+                var call: QuarryWorkloadBenchmark.Call = .{ .context = &unused, .run = Limit.apply };
+                QuarryWorkloadBenchmark.invoke(service, &call);
+                _ = try A.warehouse(client, T.pallet, .crushed_stone);
+            }
+            try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = T.cell, .size = .{ 1, 1, 1 } } });
+            try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = .{ 70, 70, 20 }, .size = .{ 1, 1, 1 } } });
+        }
+        service.setClockPaused(false);
+        if (mode == .full_ledger) try A.waitStarts(service, 1);
+        const before = try A.settle(service);
+        if (mode == .full_ledger) try std.testing.expect(before.capacity_blocks != 0);
+        const start_time = service.worldTime();
+        const wall = Io.Clock.awake.now(io).nanoseconds;
+        const cpu = Io.Clock.cpu_process.now(io).nanoseconds;
+        try Io.sleep(io, .fromSeconds(3), .awake);
+        const after = try A.settle(service);
+        const status = service.clockStatus();
+        try std.testing.expectEqual(before.examinations, after.examinations);
+        try std.testing.expectEqual(@as(u16, 1_000), status.rate_per_mille);
+        try std.testing.expect(!status.overloaded);
+        try std.testing.expectEqual(@as(u64, 0), status.reductions);
+        try std.testing.expect(status.time.milliseconds - start_time.milliseconds >= 2_800);
+        std.debug.print("world_clock_wait mode={s} wall_ms={d} sim_ms={d} process_cpu_us={d} examination_delta={d} starts={d} capacity_blocks={d} rate_per_mille={d} overloaded={} reductions={d}\n", .{
+            @tagName(mode),                                                                @divTrunc(Io.Clock.awake.now(io).nanoseconds - wall, std.time.ns_per_ms), status.time.milliseconds - start_time.milliseconds,
+            @divTrunc(Io.Clock.cpu_process.now(io).nanoseconds - cpu, std.time.ns_per_us), after.examinations - before.examinations,                                 after.starts,
+            after.capacity_blocks,                                                         status.rate_per_mille,                                                    status.overloaded,
+            status.reductions,
+        });
+    }
+}
+
+test "world clock overload retains runnable authority gate evidence but excludes ledger and save waits" {
+    var fixture: BlueprintSaveFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const a = std.testing.allocator;
+    defer service.quarry_opportunities.deinit(a);
+    service.clock_mode = .realtime;
+    try service.quarry_opportunities.quarries.append(a, .{});
+    service.quarry_opportunities.wakeQuarry(1, false);
+    // Only pointer identity is inspected: the active authority gate owns its
+    // state elsewhere and cannot execute concurrently in this CPU fixture.
+    var authority_task: BlueprintAdmissionTask = undefined;
+    service.blueprint_task = &authority_task;
+    defer service.blueprint_task = null;
+    try std.testing.expect(!service.quarrySchedulingReady());
+    service.clock_feedback_due = true;
+    service.publishClockFeedback();
+    service.blueprint_task = null;
+    try std.testing.expect(service.clock_feedback.admission_ready);
+    service.worker_state.warehouses.delivery_state.record_limit = 0;
+    service.clock_feedback_due = true;
+    service.publishClockFeedback();
+    try std.testing.expect(!service.clock_feedback.admission_ready);
+    try std.testing.expectEqual(@as(?i96, null), service.clock_feedback.oldest_admission_ns);
+    try service.source_holds.put(a, 0, 1);
+    service.clock_feedback_due = true;
+    service.publishClockFeedback();
+    try std.testing.expect(service.clock_feedback.excluded);
 }
 
 test "world clock WAL capture freezes time terrain deadlines and inventory before later progress" {
@@ -21122,6 +21366,28 @@ test "extraction zone baselines make progress after a lagging reader releases th
 /// Small test-only bridge for the opt-in workload driver. Automatic starts,
 /// deadlines, publication, capture and restore still use the ordinary service.
 pub const QuarryWorkloadBenchmark = if (@import("builtin").is_test) struct {
+    /// Constrain real runnable throughput without sleeping the authority, changing
+    /// gameplay durations, or adding a polling source. The normal heartbeat
+    /// replenishes these test-only tokens and removes the constraint on expiry.
+    pub const Capacity = struct {
+        until_ns: i96,
+        starts_per_heartbeat: usize,
+        events_per_heartbeat: usize,
+        starts_left: usize,
+        events_left: usize,
+    };
+
+    pub fn constrainRunnable(service: *WorldDataService, wall_ms: u64) !void {
+        service.test_runnable_capacity = .{
+            .until_ns = Io.Clock.awake.now(service.io).nanoseconds + @as(i96, wall_ms) * std.time.ns_per_ms,
+            .starts_per_heartbeat = 1,
+            .events_per_heartbeat = 1,
+            .starts_left = 1,
+            .events_left = 1,
+        };
+        service.clock_feedback_due = true;
+    }
+
     /// Worker-owned, fixed-size counters, installed only by the opt-in driver.
     pub const Metrics = struct {
         pub const Window = struct {

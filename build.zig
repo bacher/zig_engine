@@ -465,6 +465,8 @@ pub fn build(b: *std.Build) void {
     quarry_workload_options.addOption(u32, "client_burst", b.option(u32, "quarry-client-burst", "Additional initial client edits, including Busy retries") orelse 0);
     quarry_workload_options.addOption(u64, "seed", b.option(u64, "quarry-seed", "Reproducible flat-world floor seed") orelse 0x51_4d_2026);
     quarry_workload_options.addOption(bool, "realtime", b.option(bool, "quarry-realtime", "Use the ordinary independent live 1x clock driver") orelse false);
+    quarry_workload_options.addOption(u64, "pressure_ms", b.option(u64, "quarry-pressure-ms", "Test-only runnable-capacity constraint in awake wall milliseconds; 0 disables") orelse 0);
+    quarry_workload_options.addOption(bool, "pressure_before_fill", b.option(bool, "quarry-pressure-before-fill", "Start the test-only runnable constraint before initial admission rather than turnover") orelse false);
     quarry_workload_options.addOption(bool, "suite", b.option(bool, "quarry-suite", "Sweep 1/16/64/128 sites, geometry, retention and observers") orelse false);
     const quarry_workload_benchmark = b.addTest(.{
         .filters = &.{"quarry simulation workload benchmark"},

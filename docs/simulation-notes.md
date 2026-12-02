@@ -242,7 +242,7 @@ Events must preserve causality and consistent resource accounting. Independent e
 
 Single-player pause stops simulation time. Opening an individual player's menu in multiplayer does not pause the shared world; its owner or an administrator may explicitly pause it for everyone. A whole-process suspension, such as computer sleep or a debugger stop, likewise contributes no simulation time. Resume from the stopped simulation time without accelerated catch-up for the suspension interval, retaining already scheduled events and their simulation-time deadlines.
 
-An individual worker falling behind or a task being processed late is not a suspension of the whole world. The following sections define delayed-work and coordinated-slowdown behavior; implementation mechanisms remain unselected. These gameplay rules resolve **SIM-04**. The [world-clock implementation](world-clock.md) now selects a millisecond timeline, exact terrain conversion and one driver per mode, including a concrete heartbeat-gap suspension policy and its platform limits. Scheduling and coordinated overload slowdown remain later work.
+An individual worker falling behind or a task being processed late is not a suspension of the whole world. The following sections define delayed-work and coordinated-slowdown behavior. These gameplay rules resolve **SIM-04**. The [world-clock implementation](world-clock.md) selects a millisecond timeline, exact terrain conversion and one driver per mode, including a concrete heartbeat-gap suspension policy and its platform limits. The first coordinated controller now uses bounded quarry deadline, runnable-queue and authority-checkpoint evidence; the broader economy's scheduling remains open.
 
 ## Late processing and dependent work
 
@@ -282,7 +282,7 @@ When capacity recovers, return to normal 1x speed without accelerating the clock
 
 Do not promise a fixed percentage of production-rate accuracy before the prototype is measured. At the target workload, compare expected and actual output for short operations, long operations, and complete production chains. Measure output relative to simulation time as well as effective simulation speed relative to real time, so intentional slowdown can be distinguished from inter-operation delays. Shared slowdown does not guarantee equal losses across industries; evaluate those differences separately.
 
-Numeric production-rate tolerances are deferred to prototype acceptance criteria in **SIM-03**. Overload/recovery thresholds and measurement windows belong to **SIM-07**, while work budgets and the implementation of the shared slowdown policy remain design work under **SIM-06** and **SIM-08**. Revisit these before accepting the simulation prototype or committing to the corresponding scheduling design.
+Numeric production-rate tolerances are deferred to prototype acceptance criteria in **SIM-03**. The initial live controller selects 500 ms of deadline/runnable lag sustained for two running wall seconds, 25% rate reductions, and ten-percentage-point recovery probes after five healthy seconds at most 150 ms behind. It clears an episode only after a further healthy window at 1×. Its [operational contract and limits](world-clock.md#coordinated-overload-control) and [live evidence](validation/world-clock-overload.md) cover the current quarry service. Broader work budgets and future schedulers remain under **SIM-06** and **SIM-08**; these measured prototype thresholds do not close full-economy acceptance.
 
 ## Global overload feedback
 
@@ -294,7 +294,7 @@ Keep this feedback inexpensive through aggregate measurements; do not scan all o
 
 At this stage, overload feedback does not require object panels or per-object explanations of why an operation has not started automatically. Future panels may show missing gameplay resources, but their design is not selected here. Capacity-waiting statuses and distinctions between unchecked prerequisites and known shortages are not requirements for the current UI scope; reconsider them only when designing the corresponding interfaces.
 
-These global feedback and scope rules partially resolve **SIM-07**. Numeric thresholds for slowdown, warning, and recovery, measurement windows, and treatment of sustained event-processing lag even when clock speed reads 100% remain open for overload-control design and prototype validation. No concrete UI layout or diagnostics implementation is selected.
+These global feedback and scope rules partially resolve **SIM-07**. The common-clock controller now selects initial slowdown/recovery windows and retains cheap sustained-lag state even while probing 100% speed. Measured-speed averaging, warning presentation and UI integration remain the next slice. No concrete UI layout is selected.
 
 ## Bounded work and fairness
 
