@@ -18,6 +18,17 @@ pub const Delivery = struct {
     cargo: u16,
     remaining_promise: u16,
     quarry: ?quarry_jobs.Schedule = null,
+
+    pub fn validate(self: Delivery, next_id: u64) Error!void {
+        if (self.id == 0 or self.id >= next_id or self.intent.quantity == 0 or !self.intent.material.canStoreInWarehouse()) return error.InvalidDeliveryState;
+        if ((self.intent.source.kind == .quarry) != (self.quarry != null) or
+            (self.intent.source.kind != .quarry and self.intent.source.kind != .warehouse) or
+            self.intent.destination.kind != .warehouse) return error.InvalidDeliveryState;
+        if (self.quarry != null) {
+            if (self.intent.quantity != 1 or self.intent.source.lifetime != self.intent.source.id) return error.InvalidDeliveryState;
+        }
+        if (self.cargo != self.intent.quantity or self.remaining_promise != self.intent.quantity) return error.InvalidDeliveryState;
+    }
 };
 
 pub const Transition = enum { applied, replayed };
@@ -81,14 +92,8 @@ pub const Store = struct {
         var iterator = self.records.iterator();
         while (iterator.next()) |entry| {
             const record = entry.value_ptr.*;
-            if (entry.key_ptr.* != record.id or record.id == 0 or record.id >= self.next_id or record.intent.quantity == 0 or !record.intent.material.canStoreInWarehouse()) return error.InvalidDeliveryState;
-            if ((record.intent.source.kind == .quarry) != (record.quarry != null) or
-                (record.intent.source.kind != .quarry and record.intent.source.kind != .warehouse) or
-                record.intent.destination.kind != .warehouse) return error.InvalidDeliveryState;
-            if (record.quarry != null) {
-                if (record.intent.quantity != 1 or record.intent.source.lifetime != record.intent.source.id) return error.InvalidDeliveryState;
-            }
-            if (record.cargo != record.intent.quantity or record.remaining_promise != record.intent.quantity) return error.InvalidDeliveryState;
+            if (entry.key_ptr.* != record.id) return error.InvalidDeliveryState;
+            try record.validate(self.next_id);
         }
     }
 };

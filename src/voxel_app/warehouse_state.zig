@@ -11,6 +11,15 @@ pub const Cell = layout.Cell;
 pub const Geometry = layout.Geometry;
 pub const Transition = deliveries.Transition;
 pub const Error = error{ InvalidIdentity, InvalidMaterial, InvalidQuantity, InvalidStock, InvalidActiveCount, CapacityExceeded, EmptyStock, Stopped, Busy, NotStopped, MissingWarehouse, ConflictingClaim, IdentityExhausted, RevisionExhausted, SameWarehouse, InvalidObligations, InvalidJobSchedule, Overflow, QuarryTimingRequired, NotDue } || layout.Error || deliveries.Error || std.mem.Allocator.Error;
+const Accounting = struct { incoming: u32 = 0, obligations: u32 = 0 };
+
+/// validate() creates one empty accounting table and reserves it once. Four
+/// buckets per row cover 80%-load power-of-two rounding; the fixed allowance
+/// covers the minimum table, header and alignment. There is no growth overlap.
+pub fn validationMemoryBound(warehouse_count: usize) !usize {
+    const bucket_bytes = @sizeOf(u64) + @sizeOf(Accounting) + 1;
+    return std.math.add(usize, 512, try std.math.mul(usize, warehouse_count, 4 * bucket_bytes));
+}
 
 pub const Record = struct {
     identity: Identity,
@@ -399,7 +408,6 @@ pub const State = struct {
     pub fn validate(self: *const State, allocator: std.mem.Allocator) Error!void {
         if (self.next_id == 0 or self.records.count() > self.record_limit) return error.InvalidIdentity;
         try self.delivery_state.validate();
-        const Accounting = struct { incoming: u32 = 0, obligations: u32 = 0 };
         var accounting: std.AutoHashMapUnmanaged(u64, Accounting) = .empty;
         defer accounting.deinit(allocator);
         try accounting.ensureTotalCapacity(allocator, self.records.count());
@@ -708,6 +716,22 @@ test "warehouse native capacity bounds 4096 simultaneous deliveries and eight di
     std.debug.print("\nwarehouse cap native retained={d} estimate={d}; record={d} layout={d} delivery={d} ref={d}; capacities warehouse={d} layout={d} delivery={d} chunk={d} refs={d}\n", .{ live_bytes, state.estimatedOwnedBytes(), @sizeOf(Record), @sizeOf(layout.Layout), @sizeOf(deliveries.Delivery), @sizeOf(claims_module.Reference), state.records.capacity(), state.layouts.capacity(), state.delivery_state.records.capacity(), state.claims.by_chunk.capacity(), reference_capacity });
     state.deinit(allocator);
     try std.testing.expectEqual(counted.allocated_bytes, counted.freed_bytes);
+}
+
+test "warehouse aggregate validation scratch bound covers native hash capacity rounding" {
+    const a = std.testing.allocator;
+    const Budget = @import("persistence/budget.zig").Budget;
+    for ([_]usize{ 0, 1, 6, 7, 12, 13, 25, 26, 51, 52, 102, 103 }) |count| {
+        var state = State.init(1, .{ 8192, 128, 128 });
+        defer state.deinit(a);
+        for (0..count) |index| {
+            _ = try state.register(a, try Geometry.fromMinimum(state.world_size, .{ @intCast(10 + 64 * index), 10, 31 }, .{ 1, 1 }), .dirt);
+        }
+        var meter = Budget.init(a, try validationMemoryBound(count));
+        try state.validate(meter.allocator());
+        try std.testing.expectEqual(@as(usize, 0), meter.stats().used);
+        try std.testing.expectEqual(@as(u64, 0), meter.stats().rejections);
+    }
 }
 
 test {

@@ -9,6 +9,8 @@ consumer interval and regional interests are unchanged.
 This is the next isolated experiment after [#95's workload baseline](quarry-workload.md).
 It removes the completed-ID admission stall; it does not raise production limits
 or establish a 100,000-task, target-PC or mixed-economy budget.
+The following [warehouse/task capture prerequisite](warehouse-task-capture.md)
+keeps these shipping limits while probing larger active populations explicitly.
 
 ## Authority and replay
 

@@ -21153,8 +21153,10 @@ pub const QuarryWorkloadBenchmark = if (@import("builtin").is_test) struct {
         warehouse_bytes: usize,
         sources: usize,
         zone_bytes: usize,
+        working_reserved_bytes: usize,
+        output_capacity_bytes: usize,
     };
-    pub const TaskImage = struct { cpu_ns: i96, bytes: usize };
+    pub const TaskImage = struct { cpu_ns: i96, bytes: usize, preparation_bound_bytes: usize };
 
     /// One measuring thread, with at most one outstanding call. This is a
     /// sampling/setup boundary, never the automatic per-start path.
@@ -21233,7 +21235,7 @@ pub const QuarryWorkloadBenchmark = if (@import("builtin").is_test) struct {
         const image = try warehouse_wire.encodeState(service.allocator, state, service.store.?.limits.warehouses);
         defer service.allocator.free(image);
         const image_cpu = Io.Clock.cpu_thread.now(service.io).nanoseconds - image_start;
-        return .{ .cpu_ns = image_cpu, .bytes = image.len };
+        return .{ .cpu_ns = image_cpu, .bytes = image.len, .preparation_bound_bytes = try warehouse_wire.preparationMemoryBound(image, service.store.?.limits.warehouses) };
     }
 
     pub fn capture(service: *WorldDataService) !Capture {
@@ -21253,6 +21255,8 @@ pub const QuarryWorkloadBenchmark = if (@import("builtin").is_test) struct {
             .warehouse_bytes = if (service.job.?.warehouse_snapshot) |bytes| bytes.len else 0,
             .sources = service.job.?.sources.len,
             .zone_bytes = if (service.job.?.zone_capture) |zone| zone.bytes.len else 0,
+            .working_reserved_bytes = service.job.?.working_reserved_bytes,
+            .output_capacity_bytes = service.job.?.limits.output_bytes,
         };
     }
 } else void;

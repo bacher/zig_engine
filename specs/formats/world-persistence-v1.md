@@ -561,7 +561,7 @@ retired tasks. Require `next_id - 1 = active_record_count + retired_count`, with
 missing active record or inconsistent issuance/retirement count without walking any ID gap.
 Active tasks retain their full accepted
 quantity as cargo and destination promise. Warehouse endpoint registrations and
-materials must match, and one linear aggregate validation must reproduce every
+materials must match, and one aggregate validation pass must reproduce every
 warehouse's incoming and obligation counts. Quarry custody additionally validates
 its permanent source claim, removed physical cell, unique source, current layer,
 phase/time relationship, extraction limit, original supply range, chosen side endpoint
@@ -586,6 +586,14 @@ member pallets, reserved envelope and support against the coherent terrain/const
 before admitting commands. Warehouse domain generations advance only after successful
 preflight; capture acknowledgment retires only its captured generation. The codec defines
 accepted cargo custody and completion state, not a full logistics scheduler.
+
+Store validates a borrowed warehouse image with streaming task reads, warehouse
+aggregates and sorted warehouse claim references. It does not build a disposable
+copy of the live delivery ledger or deadline heap solely for capture, base/WAL
+validation or compaction. Service restore builds those live structures once and
+retains all checks against coherent terrain, zones and world time. Capture still
+reserves both encoded byte images and the maximum scratch of its non-overlapping
+validation/encoding phases under the shared working-memory budget.
 
 ### Extraction zones
 
