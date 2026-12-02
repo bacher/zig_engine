@@ -470,9 +470,11 @@ eligible_by_range = supply_distance <= 100 metres
 
 Use the whole physical box dimensions, including every designated block. Compute centers
 in locally unwrapped X coordinates and use the shortest wrapped X displacement in the
-distance. The warehouse center is based on its registered geometry and does not move
-with stock rearrangement or changes to active capacity. Clamping a negative distance to
-zero does not change eligibility.
+distance. In storage coordinates a unit cell c occupies [c,c+1] and its center is c+0.5.
+The quarry center is `min + size/2`. The warehouse center is the geometric center of its
+registered w×h×6 storage envelope, excluding the halo: the footprint midpoint and base Z
+plus 3 metres. It does not move with stock rearrangement, filling order, or active capacity.
+Clamping a negative distance to zero does not change eligibility.
 
 Spatial eligibility is the same for every cell of that quarry or construction site. Do not
 shrink or move the reference box as extraction or construction proceeds, and do not repeat
@@ -488,7 +490,16 @@ returns.
 
 A baseline nearest search can filter current prerequisites and take the minimum squared
 wrapped distance from the work cell in one pass, without sorting all candidates or taking
-a square root per comparison. The expected working case is that the sphere of radius
+a square root per comparison. The implemented quarry selector uses the cell center to
+warehouse center distance, breaking ties by warehouse registration ID, then lifetime.
+Its disposable per-quarry cache chooses a cold traversal of nearby warehouse claim chunks
+or warehouse records using chunk count and retained hash-table capacity as a cost heuristic.
+An empty registry skips both traversals; a large enclosing sphere in a sparse world avoids
+millions of empty chunk probes. Cold counters distinguish chunk probes, scanned table
+buckets (including holes left by removals), and live records. Registration, removal, or a claims rebuild
+invalidates geometry; stock, material, Stop/Enable, incoming promises, and active-capacity
+changes only filter the retained candidates. Reopen rebuilds this unsaved cache on demand.
+The expected working case is that the sphere of radius
 `object_radius + 100 metres` yields a candidate list small enough for this local scan.
 Validate that expectation under **SIM-03** by measuring candidate counts and lookup cost
 against task-start rates, object sizes, and warehouse density. More elaborate indexes or
@@ -507,8 +518,11 @@ task's journey. Accepted schedules retain the existing fixed-plan rules.
 
 The object radius can be computed once. Candidate eligibility can use squared center
 distance against `(100 + object_radius)^2`, avoiding a square root for every candidate.
-Exact warehouse endpoint geometry and remaining supply-range policies belong to **SIM-17**
-and **WH-03**.
+The [isolated selector](../src/voxel_app/quarry_supply.zig) preserves exact half-cell
+centers and the inclusive boundary with integer arithmetic. It reads real registered
+sources and warehouses, reserves nothing, and starts no jobs; acceptance must recheck the
+source, layer, lifecycle, demand, and capacity together with the durable job transition.
+Remaining supply-range policies belong to **SIM-17** and **WH-03**.
 
 ## Warehouse roles and balancing
 
@@ -648,7 +662,7 @@ For first-version quarry deliveries, let dx be the shortest signed displacement 
 travel_seconds = (abs(dx) + abs(dy) + 2 * abs(dz)) * 0.5
 ```
 
-A horizontal block takes 0.5 seconds; a vertical block takes 1 second in either direction. Future NPC transport animations move along one axis at a time, with no diagonal motion. The precise axis order and endpoint-selection rule remain open. Warehouse selection retains the agreed straight-line distance ordering; the duration calculation uses the axis distances above. Terrain does not introduce detours or block transport in this version.
+A horizontal block takes 0.5 seconds; a vertical block takes 1 second in either direction. Future NPC transport animations move along one axis at a time, with no diagonal motion. The precise axis order remains open. After selecting the warehouse by center distance, choose the existing base-level side-halo candidate with minimum transport time, breaking equal-time ties by canonical (X,Y,Z) lexicographic order. Source and endpoint positions use their unit-cell centers; their displacement is therefore an integer number of blocks. Equal half-world X alternatives choose positive X. Terrain does not introduce detours or block transport in this version.
 
 The food cost of transport is:
 
@@ -657,6 +671,10 @@ travel_food = (abs(dx) + abs(dy) + abs(dz) * (dz > 0 ? 5 : 2)) * 10
 ```
 
 Each horizontal block costs 10 food units, each upward block 50, and each downward block 20. There is no vertical surcharge at equal heights. The formula multiplies the ascent/descent rate by the magnitude of the height difference; it is not a fixed charge per journey. For dx=3, dy=4, and dz=2, travel takes 5.5 seconds and costs 170 food units; with dz=-2 it still takes 5.5 seconds but costs 110 units.
+
+The shared [haul calculation](../src/voxel_app/quarry_supply.zig) returns exact integer
+milliseconds (`500 * (abs(dx) + abs(dy) + 2*abs(dz))`) and integer food units. Endpoint
+selection uses this same calculation. It reads no terrain and performs no food payment.
 
 Set the extraction and delivery schedule and their operating costs when accepting the combined task. The temporary unlimited-food assumption above covers both phases and all other work. Finite dispenser integration and the food cost of extraction itself remain to be specified before food becomes a limited resource.
 
