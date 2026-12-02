@@ -41,7 +41,9 @@ normally imply positive travel.
 New starts defer during terrain capture holds or cold required reads. Deferred
 requests retain their intent and recheck current state at retry. Failure to retain
 a request completes its preowned waiter with an ordinary allocation error and
-changes no resource. Shutdown releases retained internal waiters. Existing
+changes no resource. A known failed dependency completes the retained attempt with
+its read error and releases the FIFO head; a later repaired attempt rechecks the
+same job ID. Shutdown releases retained internal waiters. Existing
 warehouse-to-warehouse start and handover APIs retain their accounting; they cannot
 prematurely hand over a timed quarry job.
 
@@ -50,7 +52,8 @@ migration. The existing shared WAL transaction captures job/warehouse accounting
 source/terrain/zone changes, phase and world time together. Later phase changes
 keep a frozen older warehouse image dirty until another save captures them.
 Recovery validates the source claim and physical hole, unique retained sources,
-phase/time relationships, slot limit, destination endpoint and travel cost, in
+phase/time relationships, slot limit, original whole-quarry supply range,
+destination endpoint and travel cost, in
 addition to warehouse promise/obligation checks. It rebuilds local quarry counters
 and the deadline heap from unfinished jobs, and lazily rebuilds supply caches.
 Existing full-volume zone validation still runs at reopen; this change makes no
@@ -76,4 +79,7 @@ partial WAL writes at acceptance, extraction and handover, with both retry and
 rollback to the preceding durable cut. Codec checks cover allocation failure,
 typed custody, malformed schedules and fresh-session identities. Recovery rejects
 occupied/missing sources, invalid phase times and altered travel obligations.
+They also reject an otherwise coherent active job targeting a real out-of-range
+warehouse, while the terminal-read regression proves that a queued warehouse
+command behind the failed start proceeds and a repaired start still commits once.
 Storage checks reject format-12 base/WAL files without rewriting them.

@@ -3484,7 +3484,8 @@ pub const WorldDataService = struct {
         self.operation_deferred = false;
         self.read_discovered = false;
         request.completion.result = self.tryStartQuarryJob(request.start) catch |err| {
-            if (err == error.DependencyPending or err == error.CapturePending) {
+            const failed_dependency = err == error.DependencyPending and self.terminal_read_failure;
+            if ((err == error.DependencyPending and !failed_dependency) or err == error.CapturePending) {
                 self.pending.pushFront(self.allocator, .{ .request = .{ .quarry_start = request }, .since = self.processing_since orelse persistence.now(self.io) }) catch |failure| {
                     request.completion.result = failure;
                     request.completion.ready.set(self.io);
@@ -3494,7 +3495,10 @@ pub const WorldDataService = struct {
                 if (self.blocked_dependency_error) |failure| self.noteDrainFailure(failure);
                 return;
             }
-            request.completion.result = err;
+            request.completion.result = if (failed_dependency) self.blocked_dependency_error orelse error.MissingData else err;
+            // A failed attempt has resolved its FIFO entry. Other commands may
+            // proceed even when this dependency remains unavailable.
+            self.read_discovered = false;
             request.completion.ready.set(self.io);
             return;
         };
@@ -3505,6 +3509,7 @@ pub const WorldDataService = struct {
     /// supplies a stable job ID, never a stale destination, yield or layer claim.
     fn tryStartQuarryJob(self: *WorldDataService, start: quarry_jobs.Start) !warehouse_state.Transition {
         self.read_discovered = false;
+        self.terminal_read_failure = false;
         self.blocked_dependency_error = null;
         if (self.is_shutting_down.load(.acquire)) return error.ServiceStopped;
         const state = &self.worker_state;
@@ -4350,6 +4355,7 @@ pub const WorldDataService = struct {
             if (travel.milliseconds != job.haul_ms or travel.food != job.food_cost) return error.InvalidQuarryJob;
             if (!delivery.complete) {
                 const destination = state.get(delivery.intent.destination) orelse return error.InvalidQuarryJob;
+                if (!quarry_supply.inSupplyRange(state.world_size, quarry.bounds, destination.geometry)) return error.InvalidQuarryJob;
                 const endpoint = try quarry_supply.bestEndpoint(state.world_size, job.source_cell, destination.geometry);
                 if (!std.meta.eql(endpoint.cell, job.endpoint)) return error.InvalidQuarryJob;
             }
@@ -20980,6 +20986,50 @@ test "durable quarry job deferred request allocation failure and shutdown releas
     try std.testing.expectEqual(.applied, try s.tryStartQuarryJob(request));
 }
 
+test "durable quarry job terminal cold read resolves its retained FIFO head and permits a coherent retry" {
+    const T = QuarryJobAuthorityTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    try T.seed(f, .{ .min = T.cell, .size = .{ 1, 1, 1 } });
+    try f.reopen();
+    const service = f.service;
+    const id = f.layout.encodeChunkCoords(world_module.splitBlockCoords(T.cell)[0]);
+    const revision = service.catalog.?.revision(id).?;
+    // Retain the actual authority request while its cold read is outstanding.
+    try service.read_pending.put(a, id, revision);
+    var completion: QuarryStartCompletion = .{};
+    const request: quarry_jobs.Start = .{ .id = 1, .quarry = 1, .cell = T.cell };
+    try service.requests.tryPush(io, a, .{ .quarry_start = .{ .start = request, .completion = &completion } });
+    const deadline = persistence.now(io) + 5 * std.time.ns_per_s;
+    while (service.persistenceStatus().pending_commands != 1) {
+        if (persistence.now(io) > deadline) return error.TestQuarryDeferralTimeout;
+        try Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    const client = try service.createClient();
+    const destination = service.worker_state.warehouses.records.get(1).?;
+    const stop: warehouse_commands.Payload = .{ .actor = .{ .viewpoint = T.view(&f.layout, T.pallet) }, .action = .{ .stop = destination.identity } };
+    const stopped = try client.trySubmitWarehouse(stop);
+    // A permanent read failure must resolve the quarry head, then the warehouse
+    // mutation behind it, without a save retry or another data completion.
+    try service.requests.tryPush(io, a, .{ .chunk_loaded = .{ .id = id, .revision = revision, .result = error.ChecksumMismatch } });
+    try completion.ready.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    try std.testing.expectError(error.ChecksumMismatch, completion.result);
+    try std.testing.expectEqual(.success, (try waitWarehouseCommand(client, stopped, stop)).status);
+    try T.save(f);
+    try T.cut(f, null, 0, 0, 0, false);
+    try std.testing.expectEqual(@as(usize, 0), service.persistenceStatus().pending_commands);
+    // Repairing availability allows the same job ID to recheck and start once.
+    try std.testing.expect(service.read_failed.remove(id));
+    const enable: warehouse_commands.Payload = .{ .actor = stop.actor, .action = .{ .enable = destination.identity } };
+    try std.testing.expectEqual(.success, (try waitWarehouseCommand(client, try client.trySubmitWarehouse(enable), enable)).status);
+    try std.testing.expectEqual(.applied, try T.start(service, request));
+    try std.testing.expectEqual(.replayed, try T.start(service, request));
+    try T.save(f);
+    try T.cut(f, .extracting, 0, 1, 1, true);
+}
+
 test "durable quarry job torn WAL restores one complete cut at acceptance extraction and handover and retries a failed capture" {
     const T = QuarryJobAuthorityTest;
     for (0..3) |phase| for ([_]bool{ false, true }) |retry_capture| {
@@ -21062,6 +21112,46 @@ test "durable quarry job recovery rejects occupied or missing sources bad phase 
         defer f.store.warehouses = original;
         try std.testing.expectError(error.InvalidQuarryJob, WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, .{}));
     }
+}
+
+test "durable quarry job recovery rejects a coherent destination outside the original quarry supply range" {
+    const T = QuarryJobAuthorityTest;
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    try T.seed(f, .{ .min = T.cell, .size = .{ 1, 1, 1 } });
+    const builder = try f.service.createClient();
+    const far: [3]u32 = .{ 25, 120, 49 };
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = .{ far[0], far[1], far[2] - 1 }, .action = .{ .put = .dirt } }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = far, .action = .{ .put = .pallet } }));
+    const registration: warehouse_commands.Payload = .{ .actor = .{ .viewpoint = T.view(&f.layout, far) }, .action = .{ .register = .{ .aim_cell = far, .material = .crushed_stone } } };
+    try std.testing.expectEqual(.success, (try waitWarehouseCommand(builder, try builder.trySubmitWarehouse(registration), registration)).status);
+    try std.testing.expectEqual(.applied, try T.start(f.service, .{ .id = 1, .quarry = 1, .cell = T.cell }));
+    try T.save(f);
+    try f.reopen();
+    var state = try warehouse_wire.decodeState(a, f.store.warehouses, f.layout.size_in_blocks, 99, .{});
+    defer state.deinit(a);
+    const original = state.records.getPtr(1).?;
+    const outside = state.records.getPtr(2).?;
+    try std.testing.expect(!quarry_supply.inSupplyRange(state.world_size, f.service.worker_state.zones.get(1).?.bounds, outside.geometry));
+    original.incoming -= 1;
+    original.obligations -= 1;
+    outside.incoming += 1;
+    outside.obligations += 1;
+    const delivery = state.delivery_state.records.getPtr(1).?;
+    delivery.intent.destination = outside.identity;
+    const endpoint = try quarry_supply.bestEndpoint(state.world_size, T.cell, outside.geometry);
+    delivery.quarry.?.endpoint = endpoint.cell;
+    delivery.quarry.?.haul_ms = endpoint.haul.milliseconds;
+    delivery.quarry.?.food_cost = endpoint.haul.food;
+    delivery.quarry.?.arrival_due_ms = delivery.quarry.?.extraction_due_ms + endpoint.haul.milliseconds;
+    try state.validate(a); // Cargo, promises, endpoint and cost agree internally.
+    const bad = try warehouse_wire.encodeState(a, &state, .{});
+    defer a.free(bad);
+    const saved = f.store.warehouses;
+    f.store.warehouses = bad;
+    defer f.store.warehouses = saved;
+    try std.testing.expectError(error.InvalidQuarryJob, WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, .{}));
 }
 
 test "durable quarry job cold wrapped road removal keeps formed-road publication and WAL metadata coherent" {

@@ -94,6 +94,12 @@ const Range = struct {
     }
 };
 
+/// Exact original-box membership shared by admission and recovery. Current
+/// demand, lifecycle and competing warehouses do not change this geometry.
+pub fn inSupplyRange(world_size: Cell, bounds: zones.Bounds, geometry: layout.Geometry) bool {
+    return Range.init(world_size[0], bounds).contains(warehouseCenter(world_size[0], geometry));
+}
+
 pub const Haul = struct {
     milliseconds: u64,
     food: u64,
@@ -297,6 +303,8 @@ test "quarry supply centers use full physical boxes and exact inclusive 100 metr
     const outside = try layout.Geometry.fromMinimum(size, .{ 304, 51, 20 }, .{ 2, 1 });
     try std.testing.expect(range.contains(warehouseCenter(size[0], boundary)));
     try std.testing.expect(!range.contains(warehouseCenter(size[0], outside))); // 0.5 m outside.
+    try std.testing.expect(inSupplyRange(size, .{ .min = .{ 200, 50, 20 }, .size = .{ 2, 3, 6 } }, boundary));
+    try std.testing.expect(!inSupplyRange(size, .{ .min = .{ 200, 50, 20 }, .size = .{ 2, 3, 6 } }, outside));
     try std.testing.expect(range.contains(range.center));
 
     // A floating-point tolerance must not admit a tiny excess at large scales.

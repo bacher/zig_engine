@@ -554,7 +554,9 @@ quantity as cargo and destination promise. Warehouse endpoint registrations and
 materials must match, and one linear aggregate validation must reproduce every
 warehouse's incoming and obligation counts. Quarry custody additionally validates
 its permanent source claim, removed physical cell, unique source, current layer,
-phase/time relationship, extraction limit, chosen side endpoint and fixed travel cost.
+phase/time relationship, extraction limit, original supply range, chosen side endpoint
+and fixed travel cost. Restore does not rerank the accepted warehouse against later
+demand or lifecycle changes.
 Rebuild per-quarry extracting/obligation counts and the deadline heap from unfinished
 jobs; never serialize those derived structures or discover active jobs by scanning terrain.
 Completed tasks retain zero cargo/promise and may reference an endpoint that has since

@@ -402,9 +402,9 @@ test "warehouse codec preserves pinned completed tasks whose endpoint has unregi
 }
 
 /// Conservative additional peak for validating a frozen snapshot. This covers
-/// record/layout/task tables, eight discovery entries per warehouse, hash growth
-/// overlap, and linear aggregate scratch. The measured 4096+4096 retained state
-/// is about 5.95 MB; the bound also covers transient allocation overlap.
+/// record/layout/task tables, quarry counters/deadlines, eight discovery entries
+/// per warehouse, hash growth overlap and linear aggregate scratch. The bound
+/// also covers temporary allocation overlap during rebuild.
 pub fn preparationMemoryBound(bytes: []const u8, limits: Limits) !usize {
     if (bytes.len == 0) return 0;
     if (bytes.len < header_size or bytes.len > limits.max_bytes) return error.InvalidWarehouse;
@@ -452,7 +452,7 @@ test "warehouse compact capture and validation stay within the full capacity tra
         const transient = meter.stats().peak - retained;
         const admitted = 2 * encoded.len + try preparationMemoryBound(encoded, .{});
         try std.testing.expect(transient <= admitted);
-        try std.testing.expectEqual(@as(usize, 405552), encoded.len);
+        try std.testing.expectEqual(@as(usize, 712752), encoded.len);
         std.debug.print("\nwarehouse capture capacity retained_bytes={d} encoded_bytes={d} encoding_peak_extra_bytes={d} validation_peak_extra_bytes={d} admitted_extra_bytes={d}\n", .{ retained, encoded.len, encoding_peak, transient, admitted });
     }
     try std.testing.expectEqual(@as(usize, 0), meter.stats().used);
