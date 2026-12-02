@@ -7,7 +7,7 @@ Construction ownership, transport and soil descriptions were reconciled with PR 
 
 ## System overview
 
-The project is a Zig 3D engine with two executable applications. The engine supplies a window integration, scene objects, camera controls, asset loading, GPU resources, and a fixed sequence of rendering passes. The demo application assembles a scene to exercise those facilities. The voxel application adds generated terrain, asynchronous world access, streaming, optimistic editing, and a small simulation worker.
+The project is a Zig 3D engine with two executable applications. The engine supplies a window integration, scene objects, camera controls, asset loading, GPU resources, and a fixed sequence of rendering passes. The demo application assembles a scene to exercise those facilities. The voxel application adds generated terrain, asynchronous world access, streaming, optimistic editing, and automatic quarry-to-warehouse jobs on the service executor.
 
 The voxel world has four distinct kinds of state:
 
@@ -23,7 +23,8 @@ flowchart TD
     Demo[Demo application] --> Engine
     Main[Voxel application main thread] --> Engine
     Main -->|load, evict, edit| Service[World-data service worker]
-    Simulation[Demonstration simulation worker] -->|its own client endpoint| Service
+    Clock[Common world clock] -->|coalesced time| Service
+    Service -->|executor-local admissions and phases| Quarry[Quarry scheduler and accepted jobs]
     Service -->|frozen borrowed sources| Capture[Persistence encoder]
     Capture -->|bounded encoded output| Writer[WAL writer]
     Service -->|async generation-safe reads| Base[Installed base]
@@ -42,10 +43,10 @@ flowchart TD
     Grid --> GPU
 ```
 
-The arrows show responsibilities and data flow, not separate processes. Construction state
-and world-data use the same service executor and coordinated capture while retaining separate
-authority. The concurrent demonstration worker is a separate endpoint producer, not the owner
-or executor of construction state.
+The arrows show responsibilities and data flow, not separate processes. Construction,
+warehouse and quarry state use the same service executor and coordinated capture while
+retaining separate authority. The common clock has an independent producer; automatic
+quarry admission and phase completion run locally on the executor.
 
 ## Code map
 
@@ -71,7 +72,7 @@ or executor of construction state.
 | [`construction_stream.zig`](../src/voxel_app/construction_stream.zig), [`construction_client.zig`](../src/voxel_app/construction_client.zig) | Typed construction publications, replicas, resync and handoff. |
 | [`construction_commands.zig`](../src/voxel_app/construction_commands.zig) | Shared external-intent ledger with bounded replay/acknowledgment. |
 | [`construction_geometry.zig`](../src/voxel_app/construction_geometry.zig) | Separate culled geometry for fulfilled targets. |
-| [`simulation_worker.zig`](../src/voxel_app/simulation_worker.zig) | A second world client that repeatedly edits one block. |
+| [`quarry_scheduler.zig`](../src/voxel_app/quarry_scheduler.zig), [`quarry_jobs.zig`](../src/voxel_app/quarry_jobs.zig) | Retained layer/material opportunities, bounded demand wakes, accepted phases and deadlines. |
 | [`player_controller.zig`](../src/voxel_app/player_controller.zig), [`terrain_collision.zig`](../src/voxel_app/terrain_collision.zig) | Application-owned player body, gravity, jumping/climbing, terrain sweeps, and recovery against the local block cache. |
 | [`gltf_loader/`](../gltf_loader) | Local glTF JSON, geometry, texture, skin, and animation input support. |
 
@@ -114,7 +115,7 @@ Rendering, camera orientation, and local movement consume monotonic frame elapse
 
 The engine exposes independent `setPaused` and `setGameplayInputBlocked` methods. Pause transitions discard the transition frame interval so the paused interval never becomes movement; input transitions release/restore cursor capture and reset mouse deltas without changing simulation time. The voxel app cancels holds and queued controls in `onGameplayInputChanged` and gates background simulation in `onPauseChanged`. Its menu policy can disable pausing for future multiplayer sessions while still blocking input. The application draws its menu after its other UI and dispatches Resume/Exit actions itself; the engine contains no menu state or rendering.
 
-The warehouse implementation shares the world-service executor while retaining separate world-data and simulation state domains. The full economy's scaling topology and processing cadence remain open. A separate worker at 20 or 40 steps/s was an exploratory option, not a requirement; the [simulation timing rules](simulation-notes.md#world-time-and-no-offline-progress) do not require fixed processing ticks. The current simulation worker remains the two-second block-edit example, and the world-data service remains command-driven. [Warehouse Q22](../specs/features/warehouses.md#q22--initial-execution-of-simulation-owned-warehouses) records this initial execution, its load-validation requirement, and retained independent/partitioned alternatives. Warehouse stock and accepted deliveries use local bounded transitions on that executor; the example simulation worker does not become a courier scheduler. Main-thread render/surface extraction stalls can still delay visible feedback. Player collisions use the latest delivered cache state, including optimistic edits, rather than waiting for authoritative worker state.
+The warehouse implementation shares the world-service executor while retaining separate world-data and simulation state domains. The full economy's scaling topology and processing cadence remain open. A separate worker at 20 or 40 steps/s was an exploratory option, not a requirement; the [simulation timing rules](simulation-notes.md#world-time-and-no-offline-progress) do not require fixed processing ticks. The service now interleaves client commands with bounded event-driven quarry admission and due job phases; [automatic scheduling](validation/automatic-quarry-scheduling.md) replaces the block-edit example. [Warehouse Q22](../specs/features/warehouses.md#q22--initial-execution-of-simulation-owned-warehouses) records this initial execution, its load-validation requirement, and retained independent/partitioned alternatives. Warehouse stock and accepted deliveries use local bounded transitions on that executor, with the same transaction used by normal gameplay and controlled headless tests. Main-thread render/surface extraction stalls can still delay visible feedback. Player collisions use the latest delivered cache state, including optimistic edits, rather than waiting for authoritative worker state.
 
 ## Ownership and concurrency boundaries
 
@@ -194,7 +195,7 @@ incompatible development saves are rejected through world-save version gates rat
 preserved through compatibility work. Any future migration policy between released game
 versions will be designed separately.
 
-The voxel app stops the simulation worker, submits any remaining local commands, and destroys the service before destroying its game state and engine. Service shutdown commits already submitted edits, skips pending generation work, and frees unconsumed replies. Persistent worlds drain admitted actions and player checkpoints before final capture, while unfinished road work is saved as typed chunk obligations and resumes after loading. A delayed or failed save keeps the loop responsive and offers wait/retry, cancel exit, and explicit quit without saving. See [persistence](persistence.md) for the storage lifecycle.
+The voxel app fences the common clock and new automatic starts, submits remaining local commands, and destroys the service before destroying its game state and engine. Accepted quarry jobs are saved at their current phase and resume from that cut. Service shutdown commits already submitted edits, skips pending generation work, and frees unconsumed replies. Persistent worlds drain admitted actions and player checkpoints before final capture, while unfinished road work is saved as typed chunk obligations and resumes after loading. A delayed or failed save keeps the loop responsive and offers wait/retry, cancel exit, and explicit quit without saving. See [persistence](persistence.md) for the storage lifecycle.
 
 ## Read next
 

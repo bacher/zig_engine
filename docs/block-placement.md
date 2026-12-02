@@ -56,7 +56,7 @@ and does not provide the same single-block height reset.
 Blueprint capture still rejects all four raw types.
 Extraction timing always uses the actual raw source: metal ore 6 seconds, limestone 4.5,
 clay 1.5, and coal 3, including after placement. The shared NPC duration is three times the
-player duration; automatic extraction is separate planned work.
+player duration; automatic quarry jobs use this same source-material timing.
 
 ### Pallets and packed warehouse cargo
 

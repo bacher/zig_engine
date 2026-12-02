@@ -200,9 +200,11 @@ terrain, including partially materialized sites. Conflicting targets, missing me
 obstructions or inconsistent cargo/promises fail before the service starts. Runtime claims,
 client subscriptions, visual pallet sources, command responses and GPU caches are derived.
 An accepted delivery retains cargo and its reserved capacity across restart; repeated handover
-cannot duplicate stock. No full scheduler, workforce-food system or offline simulation is added.
+cannot duplicate stock. [Automatic quarry scheduling](validation/automatic-quarry-scheduling.md)
+now reconstructs retained opportunities from registered objects and job-derived slots.
+Broader economy scheduling, finite food and offline simulation remain later work.
 
-Simulation and block timers pause while snapshot sources are held. The encoder releases sources as independent records become available, allowing gameplay to resume before disk synchronization. Warehouse-only local transitions can continue against their frozen byte snapshot. Conflicting player edits remain pending. Ordinary waits can cancel capture safely; saving that falls sufficiently behind can prioritize completion with visible status. UI/rendering continue, but world-changing actions may wait. Actual disk errors cannot be solved by prioritization; unsaved state stays dirty for retry.
+New automatic quarry starts and terrain timer mutations wait while snapshot sources are held. The encoder releases sources as independent records become available, allowing gameplay to resume before disk synchronization. Accepted extraction/haul phase changes and warehouse-local transitions can continue against their frozen byte snapshot. Conflicting player edits remain pending. Ordinary waits can cancel capture safely; saving that falls sufficiently behind can prioritize completion with visible status. UI/rendering continue, but world-changing actions may wait. Actual disk errors cannot be solved by prioritization; unsaved state stays dirty for retry.
 
 Closing the window or choosing Exit from the Escape menu stops producers and drains existing edits before publishing the final player checkpoint and save. The final capture is exempt from ordinary gameplay wait deadlines. After a failure or five seconds without meaningful progress, the dialog provides retry/wait, cancel exit, or explicit quit without saving. Quitting without saving may lose changes since the last durable snapshot. A durable WAL remains recoverable if final compaction fails.
 

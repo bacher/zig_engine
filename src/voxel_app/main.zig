@@ -34,7 +34,6 @@ const world_generator = @import("./world_generator.zig");
 const world_data_service = @import("./world_data_service.zig");
 const WorldDataService = world_data_service.WorldDataService;
 const ChunkResponse = world_data_service.ChunkResponse;
-const SimulationWorker = @import("./simulation_worker.zig").SimulationWorker;
 const player_module = @import("player_controller.zig");
 const PlayerController = player_module.PlayerController;
 const player_interaction = @import("player_interaction.zig");
@@ -96,7 +95,6 @@ const Game = struct {
     world_data: ?*WorldDataService = null,
     world_clock_ready: bool = false,
     world_client: ?*world_data_service.Client = null,
-    simulation: ?*SimulationWorker = null,
     persistence_store: ?*persistence_storage.Store = null,
     player_id: u64 = 1,
     next_autosave_at: f64 = 60,
@@ -1436,9 +1434,8 @@ const Game = struct {
 
     fn stopWorkers(game: *Game) void {
         game.blueprint_tool.stopCapture(game.allocator);
-        if (game.simulation) |simulation| simulation.destroy();
-        game.simulation = null;
         if (game.world_data) |world_data| {
+            world_data.setClockPaused(true);
             // Setup can fail before both world and client have been initialized.
             if (game.world != null and game.world_client != null) game.flushBlockOperations();
             // The floor callback borrows the service's immutable prepared generator.
@@ -1599,9 +1596,8 @@ const Game = struct {
         game.engine.setPaused(true);
         game.engine.setGameplayInputBlocked(true);
         game.block_interaction.cancelHold();
-        // Quiesce NPC admission before the final save can enter the service queue.
-        // Already admitted NPC commands precede that save; later ones await resume.
-        if (game.simulation) |simulation| simulation.pauseDispatch();
+        // Fence automatic starts and time before enqueueing the final save.
+        if (game.world_data) |service| service.setClockPaused(true);
         game.flushBlockOperations();
         // updatePersistence publishes the final checkpoint after all local intents
         // have entered the authority's ordered queue.
@@ -1621,7 +1617,6 @@ const Game = struct {
         game.engine.setPaused(false);
         game.engine.setGameplayInputBlocked(false);
         game.engine.active_scene.?.spectator_enabled = game.control_mode == .spectator;
-        if (game.simulation) |simulation| simulation.resumeDispatch();
     }
 
     fn updateGameplay(game: *Game, terrain_changed: bool) void {
@@ -3262,7 +3257,6 @@ pub fn main(init: std.process.Init) !void {
         // Fresh controller state discards velocity, climbing, and transient history.
     } else game.player.?.grounded = true;
     game.checkpoint();
-    game.simulation = try SimulationWorker.create(game.world_data.?);
     scene.spectator_enabled = false;
     engine.input_controller.cursor_capture = .always;
     game.player.?.applyCamera(scene.camera);
@@ -3395,9 +3389,6 @@ fn onGameplayInputChanged(engine: *Engine, game_opaque: *anyopaque) void {
 fn onPauseChanged(engine: *Engine, game_opaque: *anyopaque) void {
     const game: *Game = @ptrCast(@alignCast(game_opaque));
     if (game.world_data) |service| service.setClockPaused(!game.world_clock_ready or engine.paused or game.exit_requested);
-    if (game.simulation) |simulation| {
-        if (engine.paused or game.exit_requested) simulation.pauseDispatch() else simulation.resumeDispatch();
-    }
 }
 
 fn onUpdate(engine: *Engine, game_opaque: *anyopaque) void {
@@ -3730,9 +3721,6 @@ test "menu cancels pending controls and pauses world time and background simulat
     try fixture.preparePlayerToolTest();
     const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, .flat);
     defer service.destroy();
-    // Use the real admission gate without starting the NPC's startup/cadence loop.
-    var simulation: SimulationWorker = .{ .client = try service.createClient(), .worker = undefined };
-    game.simulation = &simulation;
     game.world_data = service;
     game.player = PlayerController.init(std.testing.allocator, .{ 0, 0, 0 });
     handleKeyPress(game, .{ .key = .e, .mods = .{} });
@@ -3740,12 +3728,12 @@ test "menu cancels pending controls and pauses world time and background simulat
     try std.testing.expect(game.block_interaction.holding != null);
     // Pausing alone gates simulation without opening UI or canceling controls.
     fixture.engine.setPaused(true);
-    try std.testing.expect(simulation.paused.load(.acquire));
+    try std.testing.expect(service.automaticStartsPaused());
     try std.testing.expectEqual(.none, game.overlay);
     try std.testing.expect(!fixture.engine.gameplay_input_blocked);
     try std.testing.expect(game.block_interaction.holding != null);
     fixture.engine.setPaused(false);
-    try std.testing.expect(!simulation.paused.load(.acquire));
+    try std.testing.expect(!service.automaticStartsPaused());
     game.jump_requested = true;
     fixture.engine.frame_delta = 0.125;
     try service.advanceBy(@intFromFloat(fixture.engine.frame_delta * std.time.ns_per_s));
@@ -3755,7 +3743,7 @@ test "menu cancels pending controls and pauses world time and background simulat
     try std.testing.expectEqual(.menu, game.overlay);
     try std.testing.expect(fixture.engine.paused);
     try std.testing.expect(fixture.engine.gameplay_input_blocked);
-    try std.testing.expect(simulation.paused.load(.acquire));
+    try std.testing.expect(service.automaticStartsPaused());
     try std.testing.expectEqual(null, game.block_interaction.holding);
     try std.testing.expect(!game.jump_requested);
     handleKeyPress(game, .{ .key = .space, .mods = .{} });
@@ -3770,7 +3758,7 @@ test "menu cancels pending controls and pauses world time and background simulat
     try std.testing.expectEqual(tick, service.worldTime().terrainTick());
     try std.testing.expectEqual(fraction, service.worldTime().sub_ms_ns);
     game.handleMenuAction(.resume_game);
-    try std.testing.expect(!simulation.paused.load(.acquire));
+    try std.testing.expect(!service.automaticStartsPaused());
     try service.advanceBy(@intFromFloat(fixture.engine.frame_delta * std.time.ns_per_s));
     try std.testing.expectEqual(tick, service.worldTime().terrainTick());
     fixture.engine.frame_delta = 0.125;
@@ -3789,7 +3777,7 @@ test "menu cancels pending controls and pauses world time and background simulat
     try std.testing.expect(!game.jump_requested);
     try std.testing.expectEqual(0, game.tool_commands.items.len);
     try std.testing.expectEqual(frame_delta, fixture.engine.frame_delta);
-    try std.testing.expect(!simulation.paused.load(.acquire));
+    try std.testing.expect(!service.automaticStartsPaused());
     fixture.engine.frame_delta = 1;
     try service.advanceBy(@intFromFloat(fixture.engine.frame_delta * std.time.ns_per_s));
     try std.testing.expect(service.worldTime().terrainTick() > tick + transformations.ticks_per_second / 2);
@@ -3807,8 +3795,6 @@ test "world map captures gameplay and pending controls while simulation keeps ru
     try fixture.preparePlayerToolTest();
     const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, .flat);
     defer service.destroy();
-    var simulation: SimulationWorker = .{ .client = try service.createClient(), .worker = undefined };
-    game.simulation = &simulation;
     game.world_data = service;
     game.player = PlayerController.init(std.testing.allocator, .{ 0, 0, 0 });
     handleMouseButtonPress(game, .{ .button = .left, .mods = .{} });
@@ -3823,7 +3809,7 @@ test "world map captures gameplay and pending controls while simulation keeps ru
     try std.testing.expect(handleUIKeyPress(game, .{ .key = .m, .mods = .{} }));
     try std.testing.expectEqual(.world_map, game.overlay);
     try std.testing.expect(!fixture.engine.paused);
-    try std.testing.expect(!simulation.paused.load(.acquire));
+    try std.testing.expect(!service.automaticStartsPaused());
     try std.testing.expect(fixture.engine.gameplay_input_blocked);
     try std.testing.expectEqual(.never, fixture.input.cursor_capture);
     try std.testing.expectEqualDeep([2]f32{ 0, 0 }, fixture.input.cursor_position_delta);
@@ -4654,7 +4640,6 @@ test {
     _ = world_module;
     _ = world_generator;
     _ = world_data_service;
-    _ = SimulationWorker;
     _ = player_module;
     _ = @import("standing_space.zig");
 }

@@ -298,7 +298,8 @@ implements same-type manual mining yields for metal ore, limestone, clay, and co
 inventory, warehouse, and persistence support. Placed blocks retain their raw identity and
 the same geological support semantics as before mining. The temporary prohibition in the original 2026-10-23
 generation delivery is superseded. Default-deny for other unconfigured materials and
-deeprock's permanent protection remain in force. Automatic quarry tasks remain planned.
+deeprock's permanent protection remain in force. Automatic quarry jobs now use the same
+material outcomes; client task publication remains a later prototype stage.
 
 - R36: Mining/removal eligibility is an explicit material capability, independent of
   placement, collision, face occlusion, and structural support. Default newly added or

@@ -46,7 +46,7 @@ ownership/orientation. Chunk flags include a historical revealed/unreachable pro
 Boundary masks, surfaces, subscription tokens, and optimistic client edits are derived or
 transient. World ticks were u64 at 60 ticks/second; per-chunk revisions then used u32.
 Several edits could occur during one tick. Player state then belonged to the main thread;
-the demonstration simulation also has private execution state.
+the former demonstration simulation also had private execution state; it has since been replaced by durable quarry jobs.
 
 The intended late-game workload is approximately 99.9% simulation-initiated chunk updates,
 when players mostly guide automation. Earlier play includes substantial manual building;
@@ -656,9 +656,10 @@ mechanisms without overriding those contracts.
   resident block-timer pass also handles R78 catch-up after loading, using finite local
   transition logic and preserving original deadlines.
   General NPC progress/debt representation, conservation rules, cross-chunk scheduling,
-  and economic event ordering belong to the future simulation design. Persist the state
+  and economic event ordering belong to the broader simulation design. Persist the state
   that design requires when it is introduced.
-  This does not add offline elapsed time or serialize the demo worker's private phase.
+  This does not add offline elapsed time. Accepted quarry jobs now retain both phases and
+  their fixed schedules in the shared warehouse/terrain transaction.
 - R70: Keep mutation and capture correctness under world-service authority. A writable flag
   or global capture notification is advisory to producers, not permission to mutate. The
   actual admission/commit must recheck the capture generation and complete write set.
@@ -813,7 +814,8 @@ mechanisms without overriding those contracts.
   and failure interactions follow Q15/Q38. No manual-save decision remains open for v1.
 - Q6: What should happen to the demonstration simulation's private put/remove phase?
   A6: CONFIRMED by the user: exclude the temporary demonstration worker's private state.
-  Its committed terrain changes remain world state. No actor continuation guarantee.
+  Its committed terrain changes remain world state. This historical exclusion applied to
+  the now-removed demo producer; accepted quarry jobs have coherent phase/cargo recovery.
 - Q7: What is the capture memory budget and exhaustion policy?
   A7: REVISED: no persistence COW reserve in v1. Source retention and independent encoded
   output have different lifetimes; cancellation can release capture holds without reclaiming
@@ -1651,13 +1653,14 @@ Multiplayer networking; inventory beyond the player's single carried block;
 offline simulation catch-up; nibble RLE; delta chunk journals; per-chunk
 mutation overlays/replay-on-read; heuristic encoded caching; adaptive I/O throttling unless
 profiling requires it; startup through a WAL overlay; serializing rendering caches or
-optimistic client state; unversioned procedural regeneration; and saving the temporary
-demonstration simulation's private state. Runtime loading of chunks from WAL records is
+optimistic client state; and unversioned procedural regeneration. The temporary demonstration
+producer was removed; durable quarry jobs now have their own typed phase/cargo state. Runtime loading of chunks from WAL records is
 also out of scope under the confirmed eviction policy. Persistence COW, synchronous encoding
 on the mutation worker, direct simulation-thread mutation leases, and an independent deadline
 scheduler with advance loading are deferred alternatives. Custom block/metadata pools and
-their page/size-class geometry are potential improvements outside persistence v1. Future NPC
-scheduling, inventories, and persistent actor/progress schemas are not implemented here.
+their page/size-class geometry are potential improvements outside persistence v1. Broader NPC
+scheduling, inventories, and actor schemas remain separate; accepted quarry extraction/haul
+phases, cargo, promises and automatic wake reconstruction are implemented.
 Global discovery/preloading of unfinished timers and a redesigned scheduled-event system
 are also deferred. A replacement-segment fallback for failed WAL append/repair is out of scope.
 Dedicated uniform/palette codecs, maintained material-count statistics, and general-purpose
@@ -2737,9 +2740,9 @@ durability by itself; report that distinction in validation results.
   `WorldChunk` ownership/layout and excluding transient/derived fields from serialization.
 - New application persistence modules: binary codec, base index, journal framing/recovery,
   save coordinator, allocation ownership, filesystem publication, and compaction.
-- `src/voxel_app/main.zig`, `player_controller.zig`, `simulation_worker.zig`: lifecycle,
-  authoritative player checkpoint publication, restored state, scheduling, stopping existing
-  producers for shutdown, and visible save status/errors. No demo-worker state serialization.
+- `src/voxel_app/main.zig`, `player_controller.zig`, `quarry_scheduler.zig`, `quarry_jobs.zig`:
+  lifecycle, authoritative checkpoints, restored state, bounded scheduling, pause/exit
+  admission fencing and visible save status/errors. Accepted jobs share the durable cut.
 - `build.zig` and CPU tests: persistence tests and deterministic fault injection.
 - `docs/voxel-world.md`, `docs/architecture.md`: ownership, save lifecycle, and compatibility.
 

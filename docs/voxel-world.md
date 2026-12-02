@@ -176,7 +176,7 @@ workload and measured scope.
 
 ## Authoritative service and client protocol
 
-`WorldDataService` runs one worker that serializes requests from all clients. Each client endpoint belongs to one producer/consumer thread and has its own request-ID sequence and response mailbox. The main thread and simulation worker use different endpoints.
+`WorldDataService` runs one worker that serializes requests from all clients. Each client endpoint belongs to one producer/consumer thread and has its own request-ID sequence and response mailbox. External producers use distinct endpoints; automatic quarry work uses executor-local transitions without a client endpoint.
 
 | Request | Meaning |
 | --- | --- |
@@ -368,7 +368,9 @@ Existing allocators provide block and metadata storage. Local persistence limits
 
 Shutdown stops producers, admits remaining local intents, publishes their dependent player checkpoint, and drains authoritative work before the final save. The render loop continues while saving. Ordinary gameplay capture deadlines do not cancel the final save; delayed or failed completion exposes wait/retry, cancel-exit, and explicit unsaved-exit choices. Worker and file ownership remains alive until safe completion or process exit.
 
-## Tools and simulation example
+<a id="tools-and-simulation-example"></a>
+
+## Tools and automatic quarry work
 
 In player mode, an empty one-slot inventory selects extraction; carrying a block selects placement. Hold E or mouse1 on the same target for its material's extraction duration, or one second to place. The shared [timing table](../specs/features/resource-extraction-zones.md#material-yields-and-extraction-duration) ranges from 0.5 seconds for foliage to six seconds for natural stone and reinforced concrete. It uses the source material before mining conversions; crushed stone takes 1.5 seconds. Timed actions share the progress bar. Releasing the initiating control cancels immediately, including release/repress events between frames. Looking away, leaving reach, losing target data, a changed target cell/material, loss of focus, changing control mode, or beginning exit cancels unfinished work. No world edit is submitted until the hold completes. Controls must be released before another press can start work; presses while awaiting acknowledgment are consumed.
 
@@ -411,7 +413,15 @@ Block and surface replies carry complete auxiliary pallet lists, so cargo/empty 
 without rebuilding terrain surfaces. See [packed blocks](packed-blocks.md) and
 [warehouse rendering validation](validation/warehouse-rendering.md).
 
-The simulation worker initially loads the central chunk column, finds the surface at its horizontal midpoint, then evicts those subscriptions. It submits one dirt put, waits for the result, and waits two seconds between subsequent operations. A successful put switches the next action to remove; a failed put retries a put. Removal switches back to putting. It communicates only through its own service endpoint, so visible changes arrive on the main thread through ordinary subscriptions. This is a concurrency example, not a broader NPC simulation system.
+Enabled registered quarries now offer retained top-layer sources to enabled warehouses
+with matching replenishment demand and capacity. The service schedules bounded, rotating
+admission turns and calls the same atomic source-removal/reservation transition used by
+accounting tests. A failed cold preparation leaves the source untouched and lets unrelated
+ready work continue. Both extraction and haul use the common clock, and accepted jobs finish
+after Stop. Source edits and warehouse stock still arrive through ordinary subscriptions;
+client job-state publication remains later work. Startup, pause and exit fence new starts as
+well as time. See [automatic scheduling](validation/automatic-quarry-scheduling.md) for the
+normal G/warehouse flow, wake indexes and headless regression command.
 
 ## Sources and regression coverage
 
@@ -426,7 +436,7 @@ The simulation worker initially loads the central chunk column, finds the surfac
 | [`generation_desert.zig`](../src/voxel_app/generation_desert.zig), [`generation_geography.zig`](../src/voxel_app/generation_geography.zig) | Dunes/flats fields, lowland slopes and shore transitions, mountain integration, and climate-appropriate feet versus exposed upper/steeper stone. |
 | [`generation_mountains.zig`](../src/voxel_app/generation_mountains.zig) | Fixed peak slots, bounded nearby kernels, shared centerline, asymmetric pointed bodies, saddles, and separate influence/profile/grade samples. |
 | [`boundary_mask.zig`](../src/voxel_app/boundary_mask.zig), [`world_engine_glue.zig`](../src/voxel_app/world_engine_glue.zig) | Mask coordinates/sizes and cross-chunk face extraction. |
-| [`simulation_worker.zig`](../src/voxel_app/simulation_worker.zig) | Surface selection, result-dependent action changes, cancellation, and subscription updates. |
+| [`quarry_scheduler.zig`](../src/voxel_app/quarry_scheduler.zig), [`quarry_jobs.zig`](../src/voxel_app/quarry_jobs.zig) | Bounded event-driven source matching, fair turns, blocked-read isolation, accepted phases and deadlines. |
 | [`voxel_tests.zig`](../src/engine/voxel_tests.zig), [`voxel_grid.zig`](../src/engine/voxel/voxel_grid.zig), [`voxel/`](../src/engine/voxel) | GPU data preparation, slot allocation/reuse, exact preflight, and fixed limits. |
 
 Run `zig build test` for the root build's registered tests. Runtime-layout regressions cover

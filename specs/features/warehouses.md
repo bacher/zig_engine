@@ -2738,7 +2738,7 @@ that runtime implementation or performance validation has been completed.
 ## Out of Scope
 
 Pallet crafting and pallet blueprint support;
-full courier scheduling, route search, supplier matching, and production recipes;
+courier scheduling beyond the quarry prototype, route search, broader supplier allocation, and production recipes;
 perishable/partial food crates; workbench
 implementation; new road behavior; a universal pattern language; released-save migrations;
 multiplayer networking; liquid storage and handling pending a separate mechanics design.
@@ -2747,7 +2747,7 @@ for pallets and uses the existing selected-material value.
 In-place expansion, shrink, and merging are deferred under Q11; current footprint changes
 require unregister, ordinary rebuilding, and new registration.
 Executor-local warehouse interfaces implement capacity, accepted cargo handover and lifecycle;
-the future scheduler must establish its own routing/payment prerequisites before calling them. Q2/Q3/Q4 fix reduced-capacity demand/admission/layout,
+the quarry scheduler now establishes source, supply, timing and payment prerequisites before calling them. Other future callers must establish their own prerequisites. Q2/Q3/Q4 fix reduced-capacity demand/admission/layout,
 departure reservations, and stop/enable contracts. Full demand allocation and exceptional
 failure policies remain separate work rather than being implied by excluding the scheduler.
 Player cancellation of accepted work is excluded from the first simulation version under SIM-16.

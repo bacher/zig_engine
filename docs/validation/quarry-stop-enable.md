@@ -20,8 +20,9 @@ created before Stop, including one queued or retried afterward, cannot reserve a
 warehouse or remove its source once Stop has committed. Accepted job replay is
 recognized first. Existing extraction deadlines, slot release, cargo, incoming
 promises and handover continue unchanged. Manual mining and all permanent claim
-and structural checks remain active in either mode. This adds no automatic
-matching, cancellation, dismantling, or NPC rendering.
+and structural checks remain active in either mode. The [automatic scheduler](automatic-quarry-scheduling.md)
+uses this same gate and wakes retained opportunities on Enable. Cancellation, dismantling
+and NPC rendering remain later work.
 
 Mode changes allocate no authority storage, visit only the quarry's bounded claim
 chunks, and leave frontier, occupied images, terrain and warehouse geometry alone.

@@ -49,12 +49,12 @@ not repeated edits to the same chunks. Metadata and other storage add to it. Mea
 world capacity and age separately from capture-output memory before attributing growth to
 allocator overhead. Early compaction can help, but installation of an older revision does
 not make a newer live version evictable.
-The temporary demo simulation does not define the future scheduler or actor-state schema.
+The initial quarry scheduler retains bounded event-driven opportunities and durable extraction/haul jobs. It does not settle the full economy scheduler, resource budgets or general actor-state schema.
 
 The planned late-game workload is approximately 99.9% simulation-initiated chunk updates,
 with players mostly guiding automation; earlier play includes substantial manual building.
 Couriers span chunks, workers consume inputs at benches, and builders follow blueprints;
-none are implemented here. Treat this ratio as a planning assumption, not an admission or
+Quarry extraction and haul are implemented; workstation workers and automated builders remain later work. Treat this ratio as a planning assumption, not an admission or
 worst-case capacity guarantee.
 Simulation runs in the service process; player interaction must also work over a wire.
 

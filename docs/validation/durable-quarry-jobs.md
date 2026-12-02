@@ -3,14 +3,15 @@
 This implements milestone 3 of the simulation prototype: a manually driven internal
 start on the real world-data-service executor, followed by common-clock extraction
 and handover with no observers. [Quarry Stop/Enable](quarry-stop-enable.md) now
-controls admission through the player command path. Automatic matching, client task
-publication, NPC rendering, finite food, and scale tuning remain later stages.
+controls admission through the player command path. [Automatic scheduling](automatic-quarry-scheduling.md)
+now calls the same transition in gameplay. Client task publication, NPC rendering, finite
+food, and scale tuning remain later stages.
 
 `WorldDataService.tryStartQuarryJob` is the executor transition. The private
 `QuarryStartRequest` supplies a stable delivery ID, quarry ID, and source cell;
 it is absent from `Client` and the external command protocol. The authority tests
-submit this internal request through the actual worker queue. A future scheduler
-can call the same transition while it owns the executor.
+submit this internal request through the actual worker queue in explicit manual fixture
+mode. Normal constructors enable the automatic scheduler on this same executor transition.
 
 At every new acceptance the authority checks the permanent quarry identity, enabled mode, physical
 source, highest occupied layer, and `max(1, round(width * length / 5))` extraction
