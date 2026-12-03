@@ -1244,7 +1244,10 @@ pub const WorldDataService = struct {
     clock_worker: ?Io.Future(void) = null,
     clock_overload: world_clock.Overload = .{}, // guarded by clock_mutex
     clock_feedback: world_clock.Feedback = .{}, // guarded by requests.mutex
-    clock_feedback_due: bool = false, // executor-owned, at most once per heartbeat
+    clock_feedback_sample_ns: i96 = 0, // latest producer stamp, guarded by requests.mutex
+    clock_feedback_reset: bool = false, // consumed by the producer, guarded by requests.mutex
+    clock_feedback_published: world_clock.Feedback = .{}, // executor-owned comparison cache
+    clock_feedback_due: bool = false, // executor-owned checkpoint refresh on a heartbeat
     /// The same synchronized gate fences time and new automatic admissions.
     starts_paused: std.atomic.Value(bool) = .init(false),
     quarry_scheduling: enum { automatic, manual_fixture } = .automatic,
@@ -1694,12 +1697,19 @@ pub const WorldDataService = struct {
         const previous_time = self.clock_driver.time;
         const previous_ns = self.clock_driver.previous_sample_ns;
         self.clock_driver.sample(now_ns);
-        if (previous_ns) |previous| {
+        self.requests.mutex.lockUncancelable(self.io);
+        const feedback = self.clock_feedback;
+        const reset = self.clock_feedback_reset;
+        self.clock_feedback_reset = false;
+        self.clock_feedback_sample_ns = now_ns;
+        self.requests.mutex.unlock(self.io);
+        if (reset) {
+            // A whole capture can start and release its last source between
+            // samples. Normal feedback replacement cannot consume this boundary.
+            self.clock_overload.resetWindow(now_ns);
+        } else if (previous_ns) |previous| {
             const elapsed = now_ns - previous;
             if (elapsed > 0 and elapsed <= world_clock.suspension_gap_ns) {
-                self.requests.mutex.lockUncancelable(self.io);
-                const feedback = self.clock_feedback;
-                self.requests.mutex.unlock(self.io);
                 self.clock_overload.observe(now_ns, @intCast(elapsed), self.clock_driver.time, feedback);
             } else self.clock_overload.resetWindow(now_ns);
         } else self.clock_overload.resetWindow(now_ns);
@@ -1709,9 +1719,7 @@ pub const WorldDataService = struct {
     }
 
     fn publishClockFeedback(self: *WorldDataService) void {
-        if (self.clock_mode != .realtime or !self.clock_feedback_due) return;
-        self.clock_feedback_due = false;
-        const now_ns = Io.Clock.awake.now(self.io).nanoseconds;
+        if (self.clock_mode != .realtime) return;
         const state = &self.worker_state.warehouses;
         // A blueprint authority turn can prevent admission without making the
         // queued quarry opportunity cease to be runnable. Retain that evidence;
@@ -1721,22 +1729,31 @@ pub const WorldDataService = struct {
             state.delivery_state.records.count() < state.delivery_state.record_limit;
         const oldest = if (admission_ready) self.quarry_opportunities.oldestReadyStamp() else null;
         const next = if (!self.quarry_deadlines_waiting) state.quarry_work.peek() else null;
-        const feedback: world_clock.Feedback = .{
-            .sampled_ns = now_ns,
+        var feedback: world_clock.Feedback = .{
+            .sampled_ns = self.clock_feedback_published.sampled_ns,
             .next_due_ms = if (next) |event| event.at else null,
             .admission_ready = admission_ready,
             .oldest_admission_ns = if (oldest) |stamp| @as(i96, stamp) * std.time.ns_per_ms else null,
             .excluded = self.source_holds.count() != 0 or self.lifecycle.finalPolicy() or self.shutdown_started,
         };
+        if (!self.clock_feedback_due and std.meta.eql(feedback, self.clock_feedback_published)) return;
+        self.clock_feedback_due = false;
         self.requests.mutex.lockUncancelable(self.io);
+        // Reuse the latest producer stamp at bounded executor boundaries. Work
+        // that drains, changes deadline or enters a known wait must not remain
+        // falsely runnable until another heartbeat. No per-job clock read/lock
+        // is added, and unchanged evidence needs no mailbox acquisition.
+        feedback.sampled_ns = self.clock_feedback_sample_ns;
         self.clock_feedback = feedback;
         self.requests.mutex.unlock(self.io);
+        self.clock_feedback_published = feedback;
     }
 
     fn excludeClockCapture(self: *WorldDataService) void {
         if (self.clock_mode != .realtime) return;
         self.clock_feedback_due = true;
         self.requests.mutex.lockUncancelable(self.io);
+        self.clock_feedback_reset = true;
         self.clock_feedback.excluded = true;
         self.requests.mutex.unlock(self.io);
     }
@@ -4063,6 +4080,9 @@ pub const WorldDataService = struct {
     }
 
     fn processQuarryDeadlines(self: *WorldDataService) void {
+        // Refresh changed evidence before a following client batch can occupy
+        // the executor. This runs once per bounded pass, never once per event.
+        defer self.publishClockFeedback();
         const state = &self.worker_state.warehouses;
         for (0..128) |_| {
             if (!self.quarryDeadlinesReady()) return;
@@ -4098,6 +4118,9 @@ pub const WorldDataService = struct {
     }
 
     fn processQuarryScheduling(self: *WorldDataService) void {
+        // Publication/terrain work follows this bounded scheduling pass and may
+        // be long even after its last runnable admission opportunity drained.
+        defer self.publishClockFeedback();
         if (!self.quarrySchedulingReady()) return;
         var scheduling_budget: quarry_scheduler.Budget = .{};
         const starts_before = self.quarry_opportunities.stats.starts;
@@ -9904,6 +9927,160 @@ test "world clock overload retains runnable authority gate evidence but excludes
     service.clock_feedback_due = true;
     service.publishClockFeedback();
     try std.testing.expect(service.clock_feedback.excluded);
+}
+
+test "world clock overload refreshes drained admission between heartbeats before long client work" {
+    const a = std.testing.allocator;
+    var fixture: WarehouseAuthorityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    defer service.quarry_opportunities.deinit(a);
+    service.worker_state.persistence_service = service;
+    service.worker_state.zones = .init(test_layout.size_in_blocks);
+    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = QuarryJobAuthorityTest.cell, .size = .{ 1, 1, 1 } } });
+    service.clock_mode = .realtime;
+    const origin = Io.Clock.awake.now(service.io).nanoseconds;
+    service.sampleRealtimeClock(origin);
+    service.clock_feedback_due = true;
+    service.publishClockFeedback();
+    try std.testing.expect(service.clock_feedback.admission_ready);
+    try std.testing.expect(!service.clock_feedback_due);
+
+    // Both executor turns fit before the next producer sample. The second one
+    // discovers that the sole quarry has no destination, then starts long client
+    // work. No heartbeat is available to request another feedback publication.
+    service.processQuarryScheduling();
+    service.publishClockFeedback();
+    try std.testing.expect(service.quarry_opportunities.stats.examinations != 0);
+    try std.testing.expect(!service.quarrySchedulingReady());
+    try std.testing.expect(!service.clock_feedback.admission_ready);
+    try std.testing.expectEqual(@as(?u64, null), service.clock_feedback.next_due_ms);
+    const examined = service.quarry_opportunities.stats.examinations;
+    for (1..61) |step| service.sampleRealtimeClock(origin + @as(i96, @intCast(step)) * 50 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u16, 1_000), service.clockStatus().rate_per_mille);
+    try std.testing.expectEqual(@as(u64, 0), service.clockStatus().reductions);
+    try std.testing.expectEqual(world_clock.Pressure{}, service.clockStatus().pressure);
+    try std.testing.expectEqual(examined, service.quarry_opportunities.stats.examinations);
+}
+
+test "world clock overload refreshes replaced drained and blocked deadlines between heartbeats" {
+    const T = QuarryJobAuthorityTest;
+    var fixture: WarehouseAuthorityFixture = undefined;
+    try T.direct(&fixture, .{ .min = T.cell, .size = .{ 1, 1, 1 } });
+    defer fixture.deinit();
+    const service = &fixture.service;
+    try std.testing.expectEqual(.applied, try service.tryStartQuarryJob(.{ .id = 1, .quarry = 1, .cell = T.cell }));
+    const accepted = service.worker_state.warehouses.delivery_state.records.get(1).?.quarry.?;
+    service.quarry_scheduling = .manual_fixture;
+    service.clock_mode = .realtime;
+    service.worker_state.time = .{ .milliseconds = accepted.extraction_due_ms };
+    service.clock_driver.time = service.worker_state.time;
+    service.sampleRealtimeClock(0);
+    service.clock_feedback_due = true;
+    service.publishClockFeedback();
+    try std.testing.expectEqual(@as(?u64, accepted.extraction_due_ms), service.clock_feedback.next_due_ms);
+
+    // Extraction drains before the next heartbeat and leaves a future arrival.
+    // Long client work must not age the already completed extraction deadline.
+    service.processQuarryDeadlines();
+    service.publishClockFeedback();
+    try std.testing.expectEqual(@as(?u64, accepted.arrival_due_ms), service.clock_feedback.next_due_ms);
+    try std.testing.expect(accepted.arrival_due_ms > accepted.extraction_due_ms + 3_000);
+    for (1..61) |step| service.sampleRealtimeClock(@as(i96, @intCast(step)) * 50 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u16, 1_000), service.clockStatus().rate_per_mille);
+    try std.testing.expectEqual(world_clock.Pressure{}, service.clockStatus().pressure);
+
+    // Known preparation waits also remove accepted work from runnable evidence,
+    // and a later wake restores its actual deadline without a clock wake.
+    service.quarry_deadlines_waiting = true;
+    service.publishClockFeedback();
+    try std.testing.expectEqual(@as(?u64, null), service.clock_feedback.next_due_ms);
+    service.quarry_deadlines_waiting = false;
+    service.publishClockFeedback();
+    try std.testing.expectEqual(@as(?u64, accepted.arrival_due_ms), service.clock_feedback.next_due_ms);
+
+    service.worker_state.time = .{ .milliseconds = accepted.arrival_due_ms };
+    service.clock_driver.time = service.worker_state.time;
+    service.processQuarryDeadlines();
+    service.publishClockFeedback();
+    try std.testing.expectEqual(@as(?u64, null), service.clock_feedback.next_due_ms);
+    for (61..121) |step| service.sampleRealtimeClock(@as(i96, @intCast(step)) * 50 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u16, 1_000), service.clockStatus().rate_per_mille);
+    try std.testing.expectEqual(@as(u64, 0), service.clockStatus().reductions);
+    try std.testing.expectEqual(world_clock.Pressure{}, service.clockStatus().pressure);
+}
+
+test "world clock overload refreshes a tiny accepted future deadline before a genuine executor stall" {
+    const T = QuarryJobAuthorityTest;
+    var fixture: WarehouseAuthorityFixture = undefined;
+    try T.direct(&fixture, .{ .min = T.cell, .size = .{ 1, 1, 1 } });
+    defer fixture.deinit();
+    const service = &fixture.service;
+    service.quarry_scheduling = .manual_fixture;
+    service.clock_mode = .realtime;
+    service.sampleRealtimeClock(0);
+    service.clock_feedback_due = true;
+    service.publishClockFeedback();
+    try std.testing.expect(!service.clock_feedback_due);
+    try std.testing.expectEqual(@as(?u64, null), service.clock_feedback.next_due_ms);
+
+    try std.testing.expectEqual(.applied, try service.tryStartQuarryJob(.{ .id = 1, .quarry = 1, .cell = T.cell }));
+    const deadline = service.worker_state.warehouses.quarry_work.peek().?.at;
+    service.worker_state.time = .{ .milliseconds = deadline - 1 };
+    service.clock_driver.time = service.worker_state.time;
+    service.publishClockFeedback();
+    try std.testing.expectEqual(@as(?u64, deadline), service.clock_feedback.next_due_ms);
+    // A future deadline is retained even with only 1 ms remaining. The producer
+    // must still detect genuine stalled due work when no executor turn follows.
+    for (1..61) |step| service.sampleRealtimeClock(@as(i96, @intCast(step)) * 50 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u16, 750), service.clockStatus().rate_per_mille);
+    try std.testing.expectEqual(@as(u64, 1), service.clockStatus().reductions);
+    try std.testing.expect(service.clockStatus().pressure.authority_ms >= 3_000);
+}
+
+test "world clock overload retains a complete capture reset between adjacent live samples" {
+    const a = std.testing.allocator;
+    var fixture: WarehousePersistenceTest = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.authority.service;
+    defer service.quarry_opportunities.deinit(a);
+    _ = try fixture.authority.base(.{ 10, 10, 70 }, .{ 1, 1 });
+    service.clock_mode = .realtime;
+    service.sampleRealtimeClock(0);
+    // Keep an old, unserved FIFO head across the actual source capture. A fresh
+    // authority checkpoint alone cannot hide this queue's pre-capture age.
+    try service.quarry_opportunities.quarries.append(a, .{});
+    service.quarry_opportunities.wakeQuarry(1, false);
+    service.clock_feedback_due = true;
+    service.publishClockFeedback();
+    for (1..49) |step| service.sampleRealtimeClock(@as(i96, @intCast(step)) * 50 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u64, 1_950 * std.time.ns_per_ms), service.clock_overload.bad_ns);
+
+    // Begin, release every hold, finish, and overwrite the normal feedback slot
+    // entirely between samples 48 and 49. The reset must survive that overwrite.
+    try service.beginCapture(1, false);
+    try std.testing.expect(service.source_holds.count() != 0);
+    try BlueprintJournalBudgetTest.waitJob(service);
+    try std.testing.expectEqual(@as(usize, 0), service.source_holds.count());
+    service.publishClockFeedback();
+    try std.testing.expect(!service.clock_feedback.excluded);
+    try std.testing.expect(service.clock_feedback.admission_ready);
+    service.sampleRealtimeClock(2_450 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u16, 1_000), service.clockStatus().rate_per_mille);
+    try std.testing.expectEqual(@as(u64, 0), service.clock_overload.bad_ns);
+    try std.testing.expectEqual(@as(u64, 0), service.clock_overload.good_ns);
+    try std.testing.expectEqual(world_clock.Pressure{}, service.clockStatus().pressure);
+    service.sampleRealtimeClock(2_500 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u64, 50), service.clockStatus().pressure.admission_ms);
+    // The reset is consumed once; resumed runnable work can earn a new full
+    // pressure window rather than having the sticky boundary suppress it forever.
+    for (51..98) |step| service.sampleRealtimeClock(@as(i96, @intCast(step)) * 50 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u16, 1_000), service.clockStatus().rate_per_mille);
+    try std.testing.expectEqual(@as(u64, 1_950 * std.time.ns_per_ms), service.clock_overload.bad_ns);
+    service.sampleRealtimeClock(4_900 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u16, 750), service.clockStatus().rate_per_mille);
 }
 
 test "world clock WAL capture freezes time terrain deadlines and inventory before later progress" {

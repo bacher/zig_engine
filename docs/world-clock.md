@@ -81,11 +81,14 @@ or recovery credit for an interval the world did not run.
 ## Coordinated overload control
 
 The live source now controls the common clock using a fixed-size executor summary.
-The authority refreshes it at most once per existing 50 ms clock wake, after a
-complete executor turn. It reports the earliest accepted quarry phase deadline,
-the oldest of the quarry and destination ready-queue heads, and its awake-clock
-checkpoint. A future accepted deadline remains in the summary, allowing the source
-to notice that it became due while the authority was stalled.
+The authority refreshes its checkpoint on each existing 50 ms clock wake. It also
+publishes changed evidence at bounded deadline and scheduling pass boundaries,
+before following client or publication work can occupy the executor. It reports
+the earliest accepted quarry phase deadline, the oldest of the quarry and
+destination ready-queue heads, and its checkpoint using the latest producer stamp.
+A future accepted deadline remains in the summary, allowing the source to notice
+that it became due while the authority was stalled. Drained, replaced and known
+blocked work cannot leave an obsolete positive summary until the next heartbeat.
 
 Pressure is the maximum of three inexpensive ages:
 
@@ -104,8 +107,11 @@ active-ledger capacity suppresses admission evidence, including its wake churn;
 accepted due work remains observable. Counts of attempts, waiting objects and
 capacity refusals do not control time. No object, source, job or command scan is
 added, and enqueue stamping adds no clock read or lock. The producer reads one
-bounded summary under the existing mailbox mutex. There is no additional polling
-task, watchdog deadline, per-operation clock lock, client or renderer dependency.
+bounded summary under the existing mailbox mutex. The executor compares the fixed
+evidence with its cached publication without a clock read or lock; only a heartbeat
+refresh or changed evidence takes the mailbox mutex, once per bounded pass rather
+than per job. There is no additional polling task, watchdog deadline, per-operation
+clock lock, client or renderer dependency.
 
 The initial policy is deliberately coarse:
 
@@ -132,8 +138,10 @@ and `advanceTo` remain explicit simulation-time inputs and bypass this policy.
 Capture preparation explicitly excludes its synchronous work before taking the
 snapshot; source holds and final-save policy keep feedback excluded. Pause,
 suspension and excluded save intervals reset both dwell windows and the baseline
-used to age old queue/checkpoint stamps. They preserve the current requested rate,
-then earn new recovery or pressure evidence after running resumes. Saving neither
+used to age old queue/checkpoint stamps. A capture reset stays latched until the
+producer consumes it, even if every source is released and ordinary feedback is
+republished between adjacent heartbeats. These boundaries preserve the current
+requested rate, then earn new recovery or pressure evidence after running resumes. Saving neither
 pauses the independent time source nor changes real storage cadence. Reopen starts
 paused at exactly the saved common time, with fresh 1× control state: rates,
 episodes, wall stamps and quotas are not persisted.
@@ -214,6 +222,12 @@ Overload regressions cover exact rate conversion, brief and sustained delays,
 threshold boundaries, the hysteresis band and floor, successful and failed recovery
 probes, stale idle versus runnable checkpoints, future deadlines, save/pause/gap
 window resets, unchanged accepted jobs, and controlled-mode inputs after slowdown.
+Executor regressions drain ready work to a missing-destination wait, replace and
+drain accepted deadlines, and enter/leave known deadline waits between heartbeats
+before advancing only the live producer. A deadline only 1 ms in the future still
+detects a genuinely stalled executor. An actual capture starts, releases every
+source and completes between two samples with 1.95 s of prior bad dwell; the next
+sample resets the dwell and queue-age baseline, then consumes a fresh full window.
 FIFO tests distinguish an ageing entry from continuous service and coalesced wakes.
 The opt-in live harness constrains actual start/event opportunities using the
 existing heartbeat, automatically restores normal capacity, checks client edits,

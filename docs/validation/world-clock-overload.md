@@ -41,8 +41,13 @@ exclusion/reset boundary. They do not earn pressure or recovery time.
 
 There are no new scans or periodic wake sources. Ready enqueues copy a coarse
 caller-supplied stamp without reading a clock or taking a lock. An executor summary
-is published at most once per ordinary 20 Hz heartbeat. Controlled-time callers
-continue to supply their complete explicit simulation intervals.
+refreshes its checkpoint on each ordinary 20 Hz heartbeat, and changed fixed-size
+evidence is republished at bounded deadline/scheduling pass boundaries before
+client/publication work. Unchanged evidence needs no lock, changed evidence reuses
+the latest producer stamp without another clock read, and neither path adds a
+per-job lock. Capture resets remain latched until sampled even if a complete
+capture fits between heartbeats. Controlled-time callers continue to supply their
+complete explicit simulation intervals.
 
 ## Live admission pressure and recovery
 
@@ -177,6 +182,18 @@ coalesced wakes, served entries and blocked waits. The live harness checks exact
 resource equations, normal command retry/accounting, coherent capture and canonical
 paused restore.
 
+Four additional regressions reproduce the two review interleavings and deadline
+variants. A real scheduler drains its only ready quarry to a missing-destination
+wait between heartbeats, then only the producer advances for three seconds. Real
+accepted work replaces extraction with a future arrival, enters/leaves a known
+deadline wait, and drains its last arrival without leaving stale positive evidence.
+A newly published deadline only 1 ms in the future still detects a genuine executor
+stall. Finally, an actual capture begins, releases all source holds and completes
+between adjacent samples after 1.95 s of bad dwell. The next sample consumes the
+latched reset, clears both dwell windows and the old queue-age baseline; continued
+pressure subsequently needs a fresh full dwell. All four fail on the reviewed
+`e320982` implementation and pass with the feedback/capture fixes.
+
 At the code/evidence freeze, focused checks pass:
 
 ```sh
@@ -186,7 +203,7 @@ zig build test-quarry-scheduler test-quarry-workload \
   -Doptimize=ReleaseSafe -j3 --summary all
 ```
 
-The clock/service run passes **25 checks**, with the opt-in ReleaseFast wait
+The clock/service run passes **29 checks**, with the opt-in ReleaseFast wait
 measurement skipped in ReleaseSafe. The scheduler/harness run passes **327/327**
 checks, including 18 workload regressions. Each live measurement command passes
 its **9/9** selected/imported checks. Imported checks overlap; these counts should
