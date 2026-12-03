@@ -9951,7 +9951,6 @@ test "world clock overload refreshes drained admission between heartbeats before
     // discovers that the sole quarry has no destination, then starts long client
     // work. No heartbeat is available to request another feedback publication.
     service.processQuarryScheduling();
-    service.publishClockFeedback();
     try std.testing.expect(service.quarry_opportunities.stats.examinations != 0);
     try std.testing.expect(!service.quarrySchedulingReady());
     try std.testing.expect(!service.clock_feedback.admission_ready);
@@ -9984,7 +9983,6 @@ test "world clock overload refreshes replaced drained and blocked deadlines betw
     // Extraction drains before the next heartbeat and leaves a future arrival.
     // Long client work must not age the already completed extraction deadline.
     service.processQuarryDeadlines();
-    service.publishClockFeedback();
     try std.testing.expectEqual(@as(?u64, accepted.arrival_due_ms), service.clock_feedback.next_due_ms);
     try std.testing.expect(accepted.arrival_due_ms > accepted.extraction_due_ms + 3_000);
     for (1..61) |step| service.sampleRealtimeClock(@as(i96, @intCast(step)) * 50 * std.time.ns_per_ms);
@@ -10003,7 +10001,6 @@ test "world clock overload refreshes replaced drained and blocked deadlines betw
     service.worker_state.time = .{ .milliseconds = accepted.arrival_due_ms };
     service.clock_driver.time = service.worker_state.time;
     service.processQuarryDeadlines();
-    service.publishClockFeedback();
     try std.testing.expectEqual(@as(?u64, null), service.clock_feedback.next_due_ms);
     for (61..121) |step| service.sampleRealtimeClock(@as(i96, @intCast(step)) * 50 * std.time.ns_per_ms);
     try std.testing.expectEqual(@as(u16, 1_000), service.clockStatus().rate_per_mille);
