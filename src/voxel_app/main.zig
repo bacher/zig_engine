@@ -3729,12 +3729,18 @@ const SimulationHudTest = struct {
     const Bounds = struct {
         min: [2]f32 = @splat(std.math.inf(f32)),
         max: [2]f32 = @splat(-std.math.inf(f32)),
+        vertices: usize = 0,
 
         fn add(self: *@This(), position: [2]f32) void {
+            self.vertices += 1;
             for (0..2) |axis| {
                 self.min[axis] = @min(self.min[axis], position[axis]);
                 self.max[axis] = @max(self.max[axis], position[axis]);
             }
+        }
+
+        fn expectDrawn(self: @This()) !void {
+            try std.testing.expect(self.vertices > 0);
         }
     };
 
@@ -3788,6 +3794,7 @@ test "simulation HUD ordinary render preserves measured warning pause and recove
             var windows: usize = 0;
             var text_vertices: usize = 0;
             var warning_vertices: usize = 0;
+            var crosshair_vertices: usize = 0;
             const data = zgui.getDrawData();
             for (data.cmd_lists.items[0..@intCast(data.cmd_lists.len)]) |list| {
                 const name = std.mem.span(list.getOwnerName().?);
@@ -3797,10 +3804,14 @@ test "simulation HUD ordinary render preserves measured warning pause and recove
                         if (vertex.color == zgui.colorConvertFloat4ToU32(simulation_hud.text_color)) text_vertices += 1;
                         if (vertex.color == zgui.colorConvertFloat4ToU32(simulation_hud.warning_color)) warning_vertices += 1;
                     }
-                } else try std.testing.expect(std.mem.eql(u8, name, "##Foreground"));
+                } else {
+                    try std.testing.expect(std.mem.eql(u8, name, "##Foreground"));
+                    crosshair_vertices += list.getVertexBuffer().len;
+                }
             }
             var buffer: [96]u8 = undefined;
             try std.testing.expectEqual(@as(usize, 1), windows);
+            try std.testing.expect(crosshair_vertices > 0);
             try std.testing.expectEqual(SimulationHudTest.glyphVertices(simulation_hud.label(case.view, case.starting, &buffer)), text_vertices);
             try std.testing.expectEqual(if (case.view.overloaded and !case.starting) SimulationHudTest.glyphVertices(simulation_hud.warning) else 0, warning_vertices);
             try std.testing.expect(!zgui.io.getWantCaptureMouse());
@@ -3856,7 +3867,9 @@ test "simulation HUD bottom lane clears placement feedback tools and crosshair a
         }
         var hud: SimulationHudTest.Bounds = .{};
         var preview: SimulationHudTest.Bounds = .{};
-        var other: SimulationHudTest.Bounds = .{};
+        var action: SimulationHudTest.Bounds = .{};
+        var tools: SimulationHudTest.Bounds = .{};
+        var crosshair: SimulationHudTest.Bounds = .{};
         var glyph_height: f32 = 0;
         var glyph_top: f32 = 0;
         var glyph_vertices: usize = 0;
@@ -3865,8 +3878,11 @@ test "simulation HUD bottom lane clears placement feedback tools and crosshair a
             const name = std.mem.span(list.getOwnerName().?);
             const is_hud = std.mem.eql(u8, name, "##simulation-speed");
             const is_preview = std.mem.eql(u8, name, "##placement-preview-error");
+            const is_action = std.mem.eql(u8, name, "##block-action-error");
+            const is_tools = std.mem.eql(u8, name, "Blueprint status");
+            const is_crosshair = std.mem.eql(u8, name, "##Foreground");
             for (list.getVertexBuffer()) |vertex| {
-                if (is_hud) hud.add(vertex.pos) else if (is_preview) preview.add(vertex.pos) else other.add(vertex.pos);
+                if (is_hud) hud.add(vertex.pos) else if (is_preview) preview.add(vertex.pos) else if (is_action) action.add(vertex.pos) else if (is_tools) tools.add(vertex.pos) else if (is_crosshair) crosshair.add(vertex.pos);
                 if (is_hud and vertex.color == zgui.colorConvertFloat4ToU32(simulation_hud.text_color)) {
                     if (glyph_vertices % 4 == 0) glyph_top = vertex.pos[1];
                     glyph_height = @max(glyph_height, vertex.pos[1] - glyph_top);
@@ -3884,10 +3900,17 @@ test "simulation HUD bottom lane clears placement feedback tools and crosshair a
                 try std.testing.expect(vertex.pos[1] >= command.clip_rect[1] and vertex.pos[1] <= command.clip_rect[3]);
             };
         }
+        try hud.expectDrawn();
+        try preview.expectDrawn();
+        try action.expectDrawn();
+        try tools.expectDrawn();
+        try crosshair.expectDrawn();
         try std.testing.expect(hud.min[0] >= 0 and hud.max[0] <= viewport.screen[0] / 2);
         try std.testing.expect(hud.min[1] >= 0 and hud.max[1] <= viewport.screen[1]);
         try std.testing.expect(preview.max[1] < hud.min[1]);
-        try std.testing.expect(other.max[1] < hud.min[1]);
+        try std.testing.expect(action.max[1] < hud.min[1]);
+        try std.testing.expect(tools.max[1] < hud.min[1]);
+        try std.testing.expect(crosshair.max[1] < hud.min[1]);
         try std.testing.expect(glyph_height >= 14 * viewport.scale * 0.6 and glyph_height <= 14 * viewport.scale);
     }
 }
@@ -4008,7 +4031,8 @@ test "simulation HUD remains clear of the normal map and paused menu at ordinary
                     for (list.getVertexBuffer()) |vertex| panel.add(vertex.pos);
                 }
             }
-            try std.testing.expect(panel.max[1] > panel.min[1]);
+            try hud.expectDrawn();
+            try panel.expectDrawn();
             try std.testing.expect(panel.max[1] < hud.min[1]);
         }
     }

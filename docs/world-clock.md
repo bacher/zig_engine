@@ -148,8 +148,10 @@ episodes, wall stamps and quotas are not persisted.
 
 `clockStatus()` exposes requested rate, the latched episode, the three current
 ages, rate-change counters, pause state, common time and measured speed. Requested
-rate is distinct from the measured advancement described below. The ordinary game
-uses `clockView()`, a compact read-only presentation value.
+rate is distinct from the measured advancement described below. The same locked
+diagnostic cut includes a `View` with lifecycle, measured speed and episode state;
+the workload report takes all clock fields from this one snapshot. The ordinary
+game uses `clockView()`, a compact read-only atomic presentation value.
 
 Coverage is specific to the current quarry proxy. Queue-head age measures delayed
 processing opportunities, not total time to finish discovery, establish supply
@@ -200,8 +202,11 @@ existing heartbeat (at most five bucket parts for an admitted interval), with no
 object scan, per-job work, new wake source or observer-dependent control.
 
 Both persistent and ephemeral voxel gameplay show a small passive bottom-left chip:
-`Simulation speed: 75%`. Startup says `Simulation starting...`; pause says
-`Simulation paused`; the fresh-sample interval says `Simulation speed: measuring...`.
+`Simulation speed: 75%`. The normal loop updates before drawing, and its first
+update resumes the prepared world clock when unpaused. The usual first visible
+state in unpaused play is `Simulation speed: measuring...` until fresh samples are ready; an existing
+pause instead says `Simulation paused`. `Simulation starting...` is a fallback if
+drawn before that first update, exercised explicitly by the headless fixture.
 Controlled fixtures say `Simulation time: controlled`. FPS remains in the separate
 debug window; requested rate stays in diagnostics. Placement hints and the map
 reserve the chip's bottom lane, and its font/layout follow the current ImGui DPI scale.

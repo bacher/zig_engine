@@ -303,7 +303,10 @@ sixteen 250 ms buckets, after one second of fresh samples. A passive bottom-left
 `Simulation speed: 75%` chip is separate from FPS and requested rate.
 One persistent amber `Sustained simulation overload` line announces an episode and
 remains through recovery probes, including measured 100%; it clears after sustained
-recovery without a popup. Startup, pause and remeasurement have explicit wording.
+recovery without a popup. Pause and remeasurement have explicit wording. The normal
+loop resumes an unpaused world's clock before its first draw, usually showing the
+measuring state;
+the starting label is a fallback for a draw before that update.
 Pause and heartbeat suspension reset the average; reopen restores no old samples
 or episode. An atomic presentation value avoids per-frame authority requests or
 simulation locks, and the chip reserves space above it for placement hints.

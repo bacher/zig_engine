@@ -1626,6 +1626,7 @@ pub const WorldDataService = struct {
     pub fn clockStatus(self: *WorldDataService) world_clock.Status {
         self.clock_mutex.lockUncancelable(self.io);
         defer self.clock_mutex.unlock(self.io);
+        const view = self.clockViewLocked();
         return .{
             .time = self.clock_driver.time,
             .paused = self.clock_driver.paused,
@@ -1634,7 +1635,8 @@ pub const WorldDataService = struct {
             .pressure = self.clock_overload.pressure,
             .reductions = self.clock_overload.reductions,
             .probes = self.clock_overload.probes,
-            .measured_per_mille = if (self.clock_mode == .realtime and !self.clock_driver.paused) self.clock_driver.speed.perMille() else null,
+            .measured_per_mille = if (view.state == .running) @as(u16, view.measured_per_mille) else null,
+            .view = view,
         };
     }
 
@@ -1646,14 +1648,18 @@ pub const WorldDataService = struct {
 
     /// Called under clock_mutex at existing producer/pause boundaries only.
     fn publishClockView(self: *WorldDataService) void {
+        self.clock_view.store(@bitCast(self.clockViewLocked()), .monotonic);
+    }
+
+    /// Derive the view from this same locked cut, not a later atomic publication.
+    fn clockViewLocked(self: *const WorldDataService) world_clock.View {
         const speed = self.clock_driver.speed.perMille();
         const state: @FieldType(world_clock.View, "state") = if (self.clock_driver.paused) .paused else if (self.clock_mode == .controlled) .controlled else if (speed == null) .warming else .running;
-        const view: world_clock.View = .{
+        return .{
             .state = state,
             .measured_per_mille = if (state == .running) @intCast(speed.?) else 0,
             .overloaded = self.clock_overload.overloaded,
         };
-        self.clock_view.store(@bitCast(view), .monotonic);
     }
 
     /// Controlled mode has one explicit caller and no live time source. Wall time,
@@ -9840,6 +9846,10 @@ test "world clock measured view stays independent of readers and carries one epi
     // event-processing lag is visible even while the measured clock says 100%.
     try std.testing.expectEqual(@as(u10, 1_000), service.clockView().measured_per_mille);
     try std.testing.expectEqual(@as(u16, 750), service.clockStatus().rate_per_mille);
+    const downstep = service.clockStatus();
+    try std.testing.expectEqual(@as(?u16, 1_000), downstep.measured_per_mille);
+    try std.testing.expectEqual(service.clockView(), downstep.view);
+    try std.testing.expect(downstep.overloaded and downstep.view.overloaded);
     for (0..400) |_| {
         step += 1;
         service.clock_feedback = .{ .sampled_ns = step * 50 * std.time.ns_per_ms };
@@ -9855,6 +9865,7 @@ test "world clock measured view stays independent of readers and carries one epi
         service.sampleRealtimeClock(step * 50 * std.time.ns_per_ms);
     }
     const healthy = service.clockView();
+    try std.testing.expectEqual(healthy, service.clockStatus().view);
     try std.testing.expectEqual(@as(u10, 1_000), healthy.measured_per_mille);
     try std.testing.expect(!healthy.overloaded);
     const time = service.clock_driver.time;

@@ -116,7 +116,8 @@ work after reopen and authoritative completion.
 
 Ordinary saved and ephemeral gameplay show `Simulation speed: 100%` at
 the bottom left, averaged over approximately four running seconds and separate from
-rendering FPS. Startup, pause and fresh measurement have explicit labels. Sustained
+rendering FPS. Unpaused gameplay normally first shows `Simulation speed: measuring...`
+while samples warm up; paused worlds are labelled explicitly. Sustained
 overload adds one persistent amber warning through recovery probes, including 100%,
 and clears after sustained recovery. See the [clock and feedback contract](docs/world-clock.md#measured-speed-and-player-feedback).
 

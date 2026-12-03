@@ -155,6 +155,7 @@ pub const Status = struct {
     reductions: u64,
     probes: u64,
     measured_per_mille: ?u16,
+    view: View, // Same diagnostic cut as the requested rate and pressure.
 };
 
 /// Read-only presentation value. A running speed is measured, never the requested

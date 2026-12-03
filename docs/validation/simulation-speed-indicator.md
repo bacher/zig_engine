@@ -17,8 +17,12 @@ prototype tuning choices. Rendering frequency and status polling add no samples.
 Controlled-time advances have no inferred real-time speed.
 
 Pause and discarded heartbeat gaps reset the average; resuming measures fresh time.
-Startup says `Simulation starting...`, pause says `Simulation paused`, and warm-up
-says `Simulation speed: measuring...`. Reopen restores the common saved timeline
+The normal engine loop updates before drawing, and the first update resumes the
+prepared world clock when unpaused. The usual first visible unpaused state is
+therefore
+`Simulation speed: measuring...`; an existing pause says `Simulation paused`.
+`Simulation starting...` is a pre-update fallback, explicitly exercised by rendering
+before the fixture starts the clock. Reopen restores the common saved timeline
 with fresh control/measurement state. Saves continue earning measured running time
 because they do not stop the independent clock.
 
@@ -54,7 +58,8 @@ The clock, service and real ImGui application checks cover:
   neither common time nor the measurement cut.
 - The production `initWorld` path for ephemeral, persistent and reopened worlds,
   reaching measured 100% without engine updates, client polling or render callbacks.
-- Ordinary `onRender` output with startup, warm-up, pause, 75%, 100% with overload,
+- The pre-update fallback and ordinary `onRender` output with warm-up, pause, 75%,
+  100% with overload,
   failed/repeated probes and recovery: actual glyph counts verify complete labels,
   there is exactly one HUD window, and ImGui requests no mouse, keyboard or text
   capture. Input remains enabled during ordinary gameplay.
@@ -62,6 +67,18 @@ The clock, service and real ImGui application checks cover:
   placement/action hints, blueprint status, crosshair, map and pause menu at
   960×540, 1280×720, 2560×1440 at 2× DPI and 1600×900 at 1.25×, including a return
   from scaled to ordinary layout.
+- Each expected HUD, placement preview, action message, blueprint status, crosshair,
+  map and menu draw must have vertices before its bounds participate in separation
+  checks. Missing geometry cannot pass through an uninitialized infinite bound.
+- Requested rate, measured speed, lifecycle and episode for each harness report row
+  come from one locked diagnostic cut. A regression supplies different diagnostic
+  and HUD publication generations and checks running/paused reporting; gameplay
+  keeps its independent atomic read. Restoring the old split read makes that
+  regression fail with `expected .running, found .warming`.
+
+At the review-fix freeze, the focused ReleaseSafe checks pass: **32 clock/service
+checks with one opt-in measurement skip**, **16/16 HUD checks**, and **19/19 harness
+regressions**. Imported checks overlap and should not be summed.
 
 Reproduce focused checks and the normal build/full suite with:
 
@@ -95,23 +112,26 @@ allows one start/event examination per existing heartbeat for six awake seconds,
 then removes itself. It does not change accepted durations or schedules.
 
 The quota produces two downsteps to 0.562× before initial fill finishes. The
-subsequent recovery shows the measurement following actual recent advancement:
+subsequent recovery shows the measurement following actual recent advancement.
+This refreshed run follows the coherent-snapshot review fix; each row takes
+requested rate, measured speed, lifecycle and episode from one locked diagnostic
+snapshot, while gameplay continues using its atomic presentation value:
 
 | Turnover wall time | Requested rate | Measured rate | Episode active |
 | ---: | ---: | ---: | :---: |
-| 3.634 s | 56.2% | 56.2% | Yes |
-| 6.872 s | 66.2% | 61.0% | Yes |
-| 12.663 s | 76.2% | 72.9% | Yes |
-| 26.437 s | 100% | 97.4% | Yes |
-| 28.446 s | 100% | 99.4% | Yes |
-| 30.498 s | 100% | 100% | No |
+| 3.606 s | 56.2% | 56.2% | Yes |
+| 6.903 s | 66.2% | 60.9% | Yes |
+| 12.648 s | 76.2% | 72.8% | Yes |
+| 26.398 s | 100% | 97.4% | Yes |
+| 28.432 s | 100% | 99.4% | Yes |
+| 30.457 s | 100% | 100% | No |
 
-Turnover advances **35.049 simulation seconds in 41.035 wall seconds** (85.4% over
+Turnover advances **35.026 simulation seconds in 41.013 wall seconds** (85.4% over
 the whole run), with no accelerated catch-up. That whole-run ratio differs from
-the final healthy trailing average by design. The service starts and finishes
-3,346 extraction phases and hands over 3,264 units. All **99 client edits** finish,
-with 8.944 ms response p99. The final coherent save reopens **3,346 live jobs** at
-**39,909 ms + 849,910 ns**, with identical canonical accepted-task bytes and checked
+the final healthy trailing average by design. The service starts 3,346 new tasks,
+finishes 3,347 extraction phases and hands over 3,264 units. All **99 client edits** finish,
+with 7.212 ms response p99. The final coherent save reopens **3,346 live jobs** at
+**39,901 ms + 64,940 ns**, with identical canonical accepted-task bytes and checked
 resource equations. The run passes **9/9 selected/imported checks**. It is shorter
 than the 60-second periodic save cadence; periodic-save evidence remains in the
 [controller validation](world-clock-overload.md).

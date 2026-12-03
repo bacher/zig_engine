@@ -399,8 +399,10 @@ zgui and can appear together. See [placement diagnostics](block-placement.md#edi
 Persistent and ephemeral gameplay show measured global simulation speed in a passive
 bottom-left chip, separate from debug FPS. The independent common clock measures
 approximately four running seconds after a one-second warm-up; rendering and clients
-do not drive it. Startup, pause and remeasurement have explicit labels. One persistent
-amber warning marks sustained overload and stays through full-speed recovery probes;
+do not drive it. Pause and remeasurement have explicit labels. The usual first
+visible unpaused state measures fresh samples; a draw before the first update has
+a starting fallback. One persistent amber warning marks sustained overload and
+stays through full-speed recovery probes;
 there are no repeating notifications or recovery popups. Placement hints and the map
 reserve the chip's bottom lane, and all dimensions follow the current DPI scale. It captures
 no input. The [clock contract](world-clock.md#measured-speed-and-player-feedback)
