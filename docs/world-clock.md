@@ -22,11 +22,13 @@ The game uses `WorldDataService.createRealtime` or `createPersistentRealtime`. E
 starts one independent clock task at 20 Hz. It starts paused through world restoration,
 spawn recovery and scene setup. The game resumes it on the first engine update, after initial scene preparation. Closing or failing to open the world earns no progress.
 
-That task samples the OS awake clock at 1:1 speed and submits a coalesced absolute
+That task samples the OS awake clock, normally at 1:1 speed, and submits a coalesced absolute
 simulation time. A single allocation-free mailbox slot holds the newest value;
 the authority does not queue one request per millisecond or terrain tick. Rendering,
 subscriptions and client counts do not drive it. An ordinary long renderer or authority
 frame can leave work late while the independent time source continues running.
+The live overload controller below reduces future increments when runnable work
+stays late. It never speeds the clock above 1:1.
 
 `create` and `createPersistent` select controlled mode for headless callers and tests.
 They start no live clock task. One caller supplies elapsed nanoseconds with `advanceBy`,
@@ -72,8 +74,96 @@ stop and loses that interval. Discarding a gap also discards the adjacent runnin
 fractions inside that sample. A debugger configured to stop only selected threads may
 leave the clock task running. Ordinary slow frames have no duration cap, but an
 environment that cannot schedule the independent task has these stated limits.
-Quarry admission is now bounded and event-driven on the service executor. Coordinated
-overload slowdown and broader economy scheduling remain later work.
+Quarry admission remains bounded and event-driven on the service executor. A clock
+heartbeat gap also resets the overload observation window; it cannot earn pressure
+or recovery credit for an interval the world did not run.
+
+## Coordinated overload control
+
+The live source now controls the common clock using a fixed-size executor summary.
+The authority refreshes its checkpoint on each existing 50 ms clock wake. It also
+publishes changed evidence at bounded deadline and scheduling pass boundaries,
+before following client or publication work can occupy the executor. It reports
+the earliest accepted quarry phase deadline, the oldest of the quarry and
+destination ready-queue heads, and its checkpoint using the latest producer stamp.
+A future accepted deadline remains in the summary, allowing the source to notice
+that it became due while the authority was stalled. Drained, replaced and known
+blocked work cannot leave an obsolete positive summary until the next heartbeat.
+
+Pressure is the maximum of three inexpensive ages:
+
+- Accepted deadline lateness in **simulation milliseconds**, from the heap head.
+- Waiting time of an individual runnable admission queue entry in **awake wall
+  milliseconds**. Enqueues copy a cached coarse stamp. Servicing and requeueing an
+  entry gives its next opportunity a new stamp; a coalesced wake does not. Continuous
+  healthy turnover therefore does not accumulate age.
+- A stale authority checkpoint in **awake wall milliseconds**, only while accepted
+  work is due or admission has runnable work with ledger headroom.
+
+The ready queues contain checks/discovery and admission opportunities, not proof
+that every prerequisite has already passed. Known missing destinations, extraction
+slots, read waits, failed preparation and retry waits leave those queues. Full
+active-ledger capacity suppresses admission evidence, including its wake churn;
+accepted due work remains observable. Counts of attempts, waiting objects and
+capacity refusals do not control time. No object, source, job or command scan is
+added, and enqueue stamping adds no clock read or lock. The producer reads one
+bounded summary under the existing mailbox mutex. The executor compares the fixed
+evidence with its cached publication without a clock read or lock; only a heartbeat
+refresh or changed evidence takes the mailbox mutex, once per bounded pass rather
+than per job. There is no additional polling task, watchdog deadline, per-operation
+clock lock, client or renderer dependency.
+
+The initial policy is deliberately coarse:
+
+| Condition | Required running wall time | Action |
+| --- | ---: | --- |
+| Any age at least 500 ms | 2 seconds continuously | Multiply the requested rate by 0.75, rounding down; repeat only after another 2 seconds |
+| Every age at most 150 ms | 5 seconds continuously | Probe with an additional 0.1×, capped at 1× |
+| Every age at most 150 ms while already at 1× | A further 5 seconds | Clear the sustained-overload episode |
+| Between the high and low thresholds | — | Reset both dwell windows; retain the rate and episode |
+
+The minimum requested rate is **0.025×**. A failed final probe remains in the same
+overload episode: health measured at 0.9× does not establish health at 1×. These
+windows bound response and probing rather than promise a production-rate accuracy
+or a universally optimal rate. Rates can probe and retreat under marginal capacity;
+the latched episode avoids repeatedly reporting recovery during those probes.
+
+Only future live intervals are scaled, with integer per-mille arithmetic and a
+sub-nanosecond conversion remainder. The common saved time still retains its
+nanosecond remainder below one millisecond. Accepted schedules, duration, payment,
+cargo, obligations, bounded compensation and terrain's 60 Hz conversion are
+unchanged. Unadvanced real time creates no catch-up debt. Controlled `advanceBy`
+and `advanceTo` remain explicit simulation-time inputs and bypass this policy.
+
+Capture preparation explicitly excludes its synchronous work before taking the
+snapshot; source holds and final-save policy keep feedback excluded. Pause,
+suspension and excluded save intervals reset both dwell windows and the baseline
+used to age old queue/checkpoint stamps. A capture reset stays latched until the
+producer consumes it, even if every source is released and ordinary feedback is
+republished between adjacent heartbeats. These boundaries preserve the current
+requested rate, then earn new recovery or pressure evidence after running resumes. Saving neither
+pauses the independent time source nor changes real storage cadence. Reopen starts
+paused at exactly the saved common time, with fresh 1× control state: rates,
+episodes, wall stamps and quotas are not persisted.
+
+`clockStatus()` exposes requested rate, the latched episode, the three current
+ages, rate-change counters, pause state and common time. Requested rate is not an
+effective-speed measurement. A later feedback slice must measure common-time
+advancement against real time and handle pause separately; this change adds no UI.
+
+Coverage is specific to the current quarry proxy. Queue-head age measures delayed
+processing opportunities, not total time to finish discovery, establish supply
+links or accept a job. Bootstrap, source-wake fanout and read/retry queues have no
+individual age metric; a fully stalled authority is covered once a summary has
+known runnable work or an accepted deadline becomes due. It cannot infer work
+still hidden in an unprocessed registration command. Future production/building
+schedulers must supply equivalent evidence. Current terrain timers are lazy grass
+initialization/growth; their due status can include cold-data waits and does not
+control slowdown. They still use the same slowed terrain time. Explicit preparation failures remain
+diagnostics/retry problems. Work exceeding even the minimum rate can remain late;
+the policy does not guarantee capacity on all machines or erase pending work.
+The existing heartbeat suspension inference still applies under OS starvation.
+See the [live validation and threshold evidence](validation/world-clock-overload.md).
 
 ## Persistence and cadence
 
@@ -127,3 +217,18 @@ modes. `zig build test-world-service test-quarry-scheduler -Dtest-filter='automa
 also checks the realtime game constructor, preempted admission at pause, both restored
 job phases, zero observers and stock-driven wakeup. The unit suspension cases inject
 timestamps; they are not hardware sleep or debugger integration measurements.
+
+Overload regressions cover exact rate conversion, brief and sustained delays,
+threshold boundaries, the hysteresis band and floor, successful and failed recovery
+probes, stale idle versus runnable checkpoints, future deadlines, save/pause/gap
+window resets, unchanged accepted jobs, and controlled-mode inputs after slowdown.
+Executor regressions drain ready work to a missing-destination wait, replace and
+drain accepted deadlines, and enter/leave known deadline waits between heartbeats
+before advancing only the live producer. A deadline only 1 ms in the future still
+detects a genuinely stalled executor. An actual capture starts, releases every
+source and completes between two samples with 1.95 s of prior bad dwell; the next
+sample resets the dwell and queue-age baseline, then consumes a fresh full window.
+FIFO tests distinguish an ageing entry from continuous service and coalesced wakes.
+The opt-in live harness constrains actual start/event opportunities using the
+existing heartbeat, automatically restores normal capacity, checks client edits,
+and verifies coherent saved/reopened resources and canonical accepted schedules.

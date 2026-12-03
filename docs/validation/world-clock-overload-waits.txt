@@ -1,0 +1,44 @@
+# 2026-12-02; c548835 plus common-clock overload change; same M4 Max host as #99; Zig 0.16.0
+# Three real live services, sequentially: idle, missing destination, full active ledger. No task observers.
+$ zig build test-world-service -Doptimize=ReleaseFast -Dtest-filter='world clock live idle' --global-cache-dir /private/tmp/zig-engine-overload-cache -j3 --summary all
+
+run test w
+world_clock_wait mode=idle wall_ms=3010 sim_ms=2976 process_cpu_us=1056 examination_delta=0 starts=0 capacity_blocks=0 rate_per_mille=1000 overloaded=false reductions=0
+world_clock_wait mode=missing_destination wall_ms=3013 sim_ms=3016 process_cpu_us=1234 examination_delta=0 starts=0 capacity_blocks=0 rate_per_mille=1000 overloaded=false reductions=0
+world_clock_wait mode=full_ledger wall_ms=3007 sim_ms=3002 process_cpu_us=1232 examination_delta=0 starts=1 capacity_blocks=2 rate_per_mille=1000 overloaded=false reductions=0
+
+Build Summary: 16/16 steps succeeded; 9/9 tests passed
+test-world-service success
++- run test 9 pass (9 total) 9s MaxRSS:11M
+   +- compile test ReleaseFast native success 27s MaxRSS:1G
+      +- WriteFile cached
+      +- compile lib engine_wrapped ReleaseFast native cached 94ms MaxRSS:35M
+      |  +- WriteFile  cached
+      |  +- compile lib glfw ReleaseFast native cached 128ms MaxRSS:34M
+      |  +- WriteFile cached
+      |  +- compile lib zdawn ReleaseFast native cached 101ms MaxRSS:34M
+      |  +- WriteFile cached
+      |  +- compile lib imgui ReleaseFast native cached 155ms MaxRSS:34M
+      |  +- compile lib glfw ReleaseFast native (reused)
+      |  +- compile lib zdawn ReleaseFast native (reused)
+      |  +- compile lib imgui ReleaseFast native (reused)
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      |  +- options cached
+      +- compile lib engine_wrapped ReleaseFast native (+14 more reused dependencies)
+      +- WriteFile  (reused)
+      +- compile lib glfw ReleaseFast native (reused)
+      +- WriteFile (reused)
+      +- compile lib zdawn ReleaseFast native (reused)
+      +- WriteFile (reused)
+      +- compile lib imgui ReleaseFast native (reused)
+      +- compile lib glfw ReleaseFast native (reused)
+      +- compile lib zdawn ReleaseFast native (reused)
+      +- compile lib imgui ReleaseFast native (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)
+      +- options (reused)

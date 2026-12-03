@@ -1,4 +1,4 @@
-//! Disposable, executor-owned quarry opportunities. No terrain generation, clocks,
+//! Disposable, executor-owned quarry opportunities. No terrain generation, clock reads,
 //! reservations or persistence live here: every acceptance uses the owner's real
 //! start transaction. Idle opportunities are retained until a relevant wake.
 const std = @import("std");
@@ -81,6 +81,7 @@ const Quarry = struct {
     awake: Materials = .initEmpty(),
     material_cursor: usize = 0,
     queue: Wait = .idle,
+    ready_stamp_ms: u64 = 0,
     previous: u32 = nil,
     next: u32 = nil,
     wait_serial: u64 = 0,
@@ -163,6 +164,7 @@ const Destination = struct {
     wake_again: bool = false,
     graph_next: bool = true,
     queue: DestinationQueue = .idle,
+    ready_stamp_ms: u64 = 0,
     previous: u32 = nil,
     next: u32 = nil,
     wait_serial: u64 = 0,
@@ -199,6 +201,9 @@ pub const Scheduler = struct {
     retry_requested: bool = false,
     stage: u8 = 0,
     stats: Stats = .{},
+    /// A coarse caller-supplied awake-clock stamp. Enqueues need no clock read,
+    /// lock or per-object timer. Only the two FIFO heads are sampled for overload.
+    ready_stamp_ms: u64 = 0,
 
     /// Prepare bounded metadata capacity before starting the authority. Afterwards
     /// stock/lifecycle notifications allocate nothing, including at saturation.
@@ -326,6 +331,14 @@ pub const Scheduler = struct {
         return (!self.bootstrap_retry and self.quarries.items.len < state.records.items.len) or self.sweep_cursor != null or
             self.destination_ready.head != nil or self.destinationRetryReady() or
             self.queues[@intFromEnum(Wait.ready)].head != nil or self.waitingWakeReady();
+    }
+
+    pub fn oldestReadyStamp(self: *const Scheduler) ?u64 {
+        const quarry = self.queues[@intFromEnum(Wait.ready)].head;
+        const destination = self.destination_ready.head;
+        const first: ?u64 = if (quarry == nil) null else self.quarries.items[quarry].ready_stamp_ms;
+        const second: ?u64 = if (destination == nil) null else self.destinations[destination].ready_stamp_ms;
+        return if (first) |value| @min(value, second orelse value) else second;
     }
 
     /// Both discovery and acceptance yield to the owner after a bounded turn.
@@ -710,6 +723,7 @@ pub const Scheduler = struct {
             if (quarry.next != nil) self.quarries.items[quarry.next].previous = quarry.previous else queue.tail = quarry.previous;
         }
         quarry.queue = target;
+        if (target == .ready) quarry.ready_stamp_ms = self.ready_stamp_ms;
         quarry.previous = nil;
         quarry.next = nil;
         if (target == .idle) return;
@@ -732,6 +746,7 @@ pub const Scheduler = struct {
             if (destination.next != nil) self.destinations[destination.next].previous = destination.previous else queue.tail = destination.previous;
         }
         destination.queue = target;
+        if (target == .ready) destination.ready_stamp_ms = self.ready_stamp_ms;
         destination.previous = nil;
         destination.next = nil;
         if (target == .idle) return;
@@ -822,6 +837,35 @@ const TestWorld = struct {
         return error.SchedulerDidNotIdle;
     }
 };
+
+test "automatic quarry overload samples individual FIFO age without ageing blocked waits or healthy turnover" {
+    const a = std.testing.allocator;
+    var scheduler = try Scheduler.init(a, 1);
+    defer scheduler.deinit(a);
+    try scheduler.quarries.append(a, .{});
+    try scheduler.quarries.append(a, .{});
+    scheduler.ready_stamp_ms = 100;
+    scheduler.moveQuarry(0, .ready);
+    scheduler.ready_stamp_ms = 200;
+    scheduler.moveQuarry(1, .ready);
+    scheduler.wakeQuarry(1, false); // Coalescing cannot rejuvenate an old entry.
+    try std.testing.expectEqual(@as(?u64, 100), scheduler.oldestReadyStamp());
+    scheduler.moveQuarry(0, .idle);
+    scheduler.moveQuarry(0, .ready); // A completed processing opportunity does.
+    try std.testing.expectEqual(@as(?u64, 200), scheduler.oldestReadyStamp());
+    scheduler.moveQuarry(1, .capacity);
+    scheduler.moveQuarry(0, .read);
+    try std.testing.expectEqual(@as(?u64, null), scheduler.oldestReadyStamp());
+    scheduler.ready_stamp_ms = 300;
+    scheduler.moveDestination(0, .ready);
+    try std.testing.expectEqual(@as(?u64, 300), scheduler.oldestReadyStamp());
+    scheduler.ready_stamp_ms = 400;
+    scheduler.moveDestination(0, .idle);
+    scheduler.moveDestination(0, .ready);
+    try std.testing.expectEqual(@as(?u64, 400), scheduler.oldestReadyStamp());
+    scheduler.moveDestination(0, .retry);
+    try std.testing.expectEqual(@as(?u64, null), scheduler.oldestReadyStamp());
+}
 
 test "automatic quarry scheduler budgets discovery and starts and rotates hot cold and quiet regions" {
     var world = try TestWorld.init();

@@ -39,11 +39,13 @@ const Config = struct {
     client_burst: u32 = options.client_burst,
     seed: u64 = options.seed,
     realtime: bool = options.realtime,
+    pressure_ms: u64 = options.pressure_ms,
+    pressure_before_fill: bool = options.pressure_before_fill,
 
     fn validate(self: Config) !void {
         if (self.sites == 0 or self.sites > 4096 or self.active_limit == 0 or self.image_bytes == 0 or self.step_ms == 0 or self.duration_ms == 0 or
             self.client_period_ms == 0 or self.clients == 0 or self.clients > 16 or
-            self.stagger_ms > self.warmup_ms or
+            self.stagger_ms > self.warmup_ms or (self.pressure_ms != 0 and !self.realtime) or
             (self.pattern == .pinned and (self.sites < 2 or self.stagger_ms != 0))) return error.InvalidWorkloadOptions;
     }
 
@@ -60,7 +62,7 @@ test "quarry simulation workload benchmark" {
     if (@import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
     const config: Config = .{};
     try config.validate();
-    std.debug.print("\nquarry_workload version=4 zig={s} optimize={s} arch={s} os={s} allocator=tracked_smp active_delivery_limit={d} warehouse_image_limit_bytes={d} benchmark_active_override={d} benchmark_image_override={d} warehouse_limit=4096 pending_commands=256 scheduler_examinations=256 scheduler_starts=16 due_events_per_pass=128 autosave_wall_ms=60000\n", .{
+    std.debug.print("\nquarry_workload version=5 zig={s} optimize={s} arch={s} os={s} allocator=tracked_smp active_delivery_limit={d} warehouse_image_limit_bytes={d} benchmark_active_override={d} benchmark_image_override={d} warehouse_limit=4096 pending_commands=256 scheduler_examinations=256 scheduler_starts=16 due_events_per_pass=128 autosave_wall_ms=60000\n", .{
         @import("builtin").zig_version_string, @tagName(@import("builtin").mode), @tagName(@import("builtin").cpu.arch), @tagName(@import("builtin").os.tag),
         config.active_limit,                   config.image_bytes,                options.active_limit,                  options.image_bytes,
     });
@@ -380,6 +382,11 @@ const Snapshot = struct {
     indexed_sources: usize = 0,
     metrics: Bridge.Metrics = .{},
     first_job_due_ms: u64 = 0,
+    rate_per_mille: u16 = 1_000,
+    overloaded: bool = false,
+    control_pressure: service_module.world_clock.Pressure = .{},
+    reductions: u64 = 0,
+    probes: u64 = 0,
     examinations: u64 = 0,
     sample_cpu_ns: i96 = 0,
 
@@ -389,6 +396,12 @@ const Snapshot = struct {
         const state = &service.worker_state;
         const warehouses = &state.warehouses;
         self.time_ms = state.time.milliseconds;
+        const clock = service.clockStatus();
+        self.rate_per_mille = clock.rate_per_mille;
+        self.overloaded = clock.overloaded;
+        self.control_pressure = clock.pressure;
+        self.reductions = clock.reductions;
+        self.probes = clock.probes;
         self.sub_ms_ns = state.time.sub_ms_ns;
         self.starts = warehouses.delivery_state.next_id - 1;
         self.retained = warehouses.delivery_state.records.count();
@@ -856,6 +869,9 @@ fn runCase(config: Config) !Outcome {
 
     const fill_start = Stamp.now();
     const initial_time = f.service.?.worldTime().milliseconds;
+    if (config.pressure_ms != 0 and config.pressure_before_fill) {
+        try onWorker(f.service.?, config.pressure_ms, Bridge.constrainRunnable);
+    }
     try onWorker(f.service.?, Fixture.Activation{ .fixture = &f, .origin_ms = initial_time }, Fixture.enableDue);
     f.service.?.setClockPaused(false);
     if (config.pattern == .pinned) {
@@ -897,6 +913,12 @@ fn runCase(config: Config) !Outcome {
     try save(&f, "filled");
 
     const before = try f.sample();
+    std.debug.print("quarry_clock initial_rate_per_mille={d} initial_reductions={d} test_pressure_wall_ms={d} pressure_before_fill={} constrained_starts_per_heartbeat={d} constrained_events_per_heartbeat={d}\n", .{
+        before.rate_per_mille, before.reductions, config.pressure_ms, config.pressure_before_fill, @as(u8, @intFromBool(config.pressure_ms != 0)), @as(u8, @intFromBool(config.pressure_ms != 0)),
+    });
+    if (config.pressure_ms != 0 and !config.pressure_before_fill) {
+        try onWorker(f.service.?, config.pressure_ms, Bridge.constrainRunnable);
+    }
     try onWorker(f.service.?, &f, Fixture.beginWindow);
     const scheduler_before = f.service.?.quarrySchedulingStats();
     const observer_before = ObserverCounters.read(observers);
@@ -925,6 +947,11 @@ fn runCase(config: Config) !Outcome {
     var next_autosave = start.wall + 60 * std.time.ns_per_s;
     var next_compaction = start.wall + 600 * std.time.ns_per_s;
     var autosaves_requested: u64 = 0;
+    var minimum_rate = before.rate_per_mille;
+    var maximum_due_pressure_ms: u64 = 0;
+    var maximum_admission_pressure_ms: u64 = 0;
+    var maximum_authority_pressure_ms: u64 = 0;
+    var recovered_wall_ns: i96 = 0;
     try editor.offer(a, config.client_burst);
     f.service.?.setClockPaused(false);
     while (sampled_ms < config.duration_ms) {
@@ -966,6 +993,11 @@ fn runCase(config: Config) !Outcome {
             quiet_examinations += snapshot.examinations - previous_snapshot.examinations;
         }
         sampled_ms = snapshot.time_ms - before.time_ms;
+        minimum_rate = @min(minimum_rate, snapshot.rate_per_mille);
+        maximum_due_pressure_ms = @max(maximum_due_pressure_ms, snapshot.control_pressure.due_ms);
+        maximum_admission_pressure_ms = @max(maximum_admission_pressure_ms, snapshot.control_pressure.admission_ms);
+        maximum_authority_pressure_ms = @max(maximum_authority_pressure_ms, snapshot.control_pressure.authority_ms);
+        if (minimum_rate < 1_000 and snapshot.rate_per_mille == 1_000 and !snapshot.overloaded and recovered_wall_ns == 0) recovered_wall_ns = wall - start.wall;
         try live_samples.append(a, snapshot.live);
         const sample_interval_ms = snapshot.time_ms - previous_snapshot.time_ms;
         minimum_sample_interval_ms = @min(minimum_sample_interval_ms, sample_interval_ms);
@@ -978,8 +1010,9 @@ fn runCase(config: Config) !Outcome {
         max_capacity_quarries = @max(max_capacity_quarries, snapshot.capacity_quarries);
         if (config.report_ms != 0 and sampled_ms >= next_report_ms) {
             const interval = start.elapsed();
-            std.debug.print("quarry_interval sim_ms={d} wall_s={d:.3} process_cpu_s={d:.3} live={d} extracting={d} starts={d} finishes={d} handovers={d} due={d} oldest_overdue_ms={d} pending={d} ingress={d} durable_sequence={d}\n", .{
-                sampled_ms, seconds(interval.wall), seconds(interval.cpu), snapshot.live, snapshot.extracting, snapshot.starts - before.starts, snapshot.extraction_finishes - before.extraction_finishes, snapshot.handovers - before.handovers, snapshot.due_events, snapshot.oldest_overdue_ms, snapshot.pending_commands, snapshot.ingress, f.service.?.persistenceStatus().durable_sequence,
+            std.debug.print("quarry_interval sim_ms={d} wall_s={d:.3} process_cpu_s={d:.3} live={d} extracting={d} starts={d} finishes={d} handovers={d} due={d} oldest_overdue_ms={d} pending={d} ingress={d} durable_sequence={d} rate_per_mille={d} overload={} control_due_ms={d} control_admission_ms={d} control_authority_ms={d} reductions={d} probes={d}\n", .{
+                sampled_ms,              seconds(interval.wall), seconds(interval.cpu),            snapshot.live,                          snapshot.extracting,                    snapshot.starts - before.starts, snapshot.extraction_finishes - before.extraction_finishes, snapshot.handovers - before.handovers, snapshot.due_events, snapshot.oldest_overdue_ms, snapshot.pending_commands, snapshot.ingress, f.service.?.persistenceStatus().durable_sequence,
+                snapshot.rate_per_mille, snapshot.overloaded,    snapshot.control_pressure.due_ms, snapshot.control_pressure.admission_ms, snapshot.control_pressure.authority_ms, snapshot.reductions,             snapshot.probes,
             });
             next_report_ms = sampled_ms +| config.report_ms;
         }
@@ -1003,6 +1036,9 @@ fn runCase(config: Config) !Outcome {
     const handovers = final.handovers - before.handovers;
     const occupancy = Occupancy.summarize(live_samples.items, config.active_limit);
     const live_window = final.metrics.window orelse return error.WorkloadMetricsUnavailable;
+    std.debug.print("quarry_clock_result minimum_rate_per_mille={d} final_rate_per_mille={d} overloaded={} reductions={d} probes={d} sampled_due_pressure_ms={d} sampled_admission_pressure_ms={d} sampled_authority_pressure_ms={d} recovered_wall_s={d:.3} unadvanced_wall_s={d:.3}\n", .{
+        minimum_rate, final.rate_per_mille, final.overloaded, final.reductions, final.probes, maximum_due_pressure_ms, maximum_admission_pressure_ms, maximum_authority_pressure_ms, seconds(recovered_wall_ns), wall_seconds - sim_seconds,
+    });
     std.debug.print("quarry_occupancy window=turnover target_live=100000 exact_min_live={d} exact_max_live={d} exact_min_at_sim_ms={d} live_transitions={d} exact_window_sim_ms={d} sampled_min_live={?d} sampled_median_live={?d} sampled_max_live={?d} samples={d} samples_at_least_100k={d} nominal_sample_interval_ms={d} actual_sample_interval_min_ms={d} actual_sample_interval_mean_ms={d:.3} actual_sample_interval_max_ms={d} sampled_span_ms={d} actual_samples_per_sim_s={d:.3}\n", .{
         live_window.minimum_live,                                                                  live_window.maximum_live,   live_window.minimum_at_ms - before.time_ms, live_window.live_transitions,                                                                     final.time_ms - before.time_ms, occupancy.minimum, occupancy.median, occupancy.maximum, occupancy.samples, occupancy.at_least_100k, config.step_ms, if (occupancy.samples == 0) 0 else minimum_sample_interval_ms,
         @as(f64, @floatFromInt(sampled_ms)) / @as(f64, @floatFromInt(@max(1, occupancy.samples))), maximum_sample_interval_ms, sampled_ms,                                 @as(f64, @floatFromInt(occupancy.samples)) * 1000 / @as(f64, @floatFromInt(@max(1, sampled_ms))),
