@@ -383,6 +383,7 @@ const Snapshot = struct {
     metrics: Bridge.Metrics = .{},
     first_job_due_ms: u64 = 0,
     rate_per_mille: u16 = 1_000,
+    clock_view: service_module.world_clock.View = .{},
     overloaded: bool = false,
     control_pressure: service_module.world_clock.Pressure = .{},
     reductions: u64 = 0,
@@ -398,6 +399,7 @@ const Snapshot = struct {
         self.time_ms = state.time.milliseconds;
         const clock = service.clockStatus();
         self.rate_per_mille = clock.rate_per_mille;
+        self.clock_view = service.clockView();
         self.overloaded = clock.overloaded;
         self.control_pressure = clock.pressure;
         self.reductions = clock.reductions;
@@ -1010,9 +1012,9 @@ fn runCase(config: Config) !Outcome {
         max_capacity_quarries = @max(max_capacity_quarries, snapshot.capacity_quarries);
         if (config.report_ms != 0 and sampled_ms >= next_report_ms) {
             const interval = start.elapsed();
-            std.debug.print("quarry_interval sim_ms={d} wall_s={d:.3} process_cpu_s={d:.3} live={d} extracting={d} starts={d} finishes={d} handovers={d} due={d} oldest_overdue_ms={d} pending={d} ingress={d} durable_sequence={d} rate_per_mille={d} overload={} control_due_ms={d} control_admission_ms={d} control_authority_ms={d} reductions={d} probes={d}\n", .{
-                sampled_ms,              seconds(interval.wall), seconds(interval.cpu),            snapshot.live,                          snapshot.extracting,                    snapshot.starts - before.starts, snapshot.extraction_finishes - before.extraction_finishes, snapshot.handovers - before.handovers, snapshot.due_events, snapshot.oldest_overdue_ms, snapshot.pending_commands, snapshot.ingress, f.service.?.persistenceStatus().durable_sequence,
-                snapshot.rate_per_mille, snapshot.overloaded,    snapshot.control_pressure.due_ms, snapshot.control_pressure.admission_ms, snapshot.control_pressure.authority_ms, snapshot.reductions,             snapshot.probes,
+            std.debug.print("quarry_interval sim_ms={d} wall_s={d:.3} process_cpu_s={d:.3} live={d} extracting={d} starts={d} finishes={d} handovers={d} due={d} oldest_overdue_ms={d} pending={d} ingress={d} durable_sequence={d} rate_per_mille={d} overload={} control_due_ms={d} control_admission_ms={d} control_authority_ms={d} reductions={d} probes={d} speed_state={s} measured_per_mille={?d}\n", .{
+                sampled_ms,              seconds(interval.wall), seconds(interval.cpu),            snapshot.live,                          snapshot.extracting,                    snapshot.starts - before.starts, snapshot.extraction_finishes - before.extraction_finishes, snapshot.handovers - before.handovers, snapshot.due_events,                                                                                    snapshot.oldest_overdue_ms, snapshot.pending_commands, snapshot.ingress, f.service.?.persistenceStatus().durable_sequence,
+                snapshot.rate_per_mille, snapshot.overloaded,    snapshot.control_pressure.due_ms, snapshot.control_pressure.admission_ms, snapshot.control_pressure.authority_ms, snapshot.reductions,             snapshot.probes,                                           @tagName(snapshot.clock_view.state),   if (snapshot.clock_view.state == .running) @as(?u16, snapshot.clock_view.measured_per_mille) else null,
             });
             next_report_ms = sampled_ms +| config.report_ms;
         }

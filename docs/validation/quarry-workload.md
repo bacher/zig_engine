@@ -20,8 +20,9 @@ historical matrix are fan-out stress; the bounded publication report measures a
 normal single observer of the nearest four sites at the same global coverage.
 
 This is the first workload/baseline part of milestone 6. It measures the automatic
-quarry prototype and identifies the next experiments. Clock slowdown and overload UI
-remain separate changes. Historical output and tables
+quarry prototype and identifies the next experiments. Subsequent changes implement
+[clock slowdown](world-clock-overload.md) and the
+[measured-speed overload HUD](simulation-speed-indicator.md). Historical output and tables
 below retain their original measurements; the retirement report replays the same workload.
 
 ## Reproduction

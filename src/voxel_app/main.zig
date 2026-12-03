@@ -66,6 +66,7 @@ const warehouse_recognition = @import("warehouse_recognition.zig");
 const packed_geometry = @import("packed_geometry.zig");
 const block_diagnostics = @import("block_diagnostics.zig");
 const block_messages = @import("block_messages.zig");
+const simulation_hud = @import("simulation_hud.zig");
 const held_block = @import("engine").held_block;
 const empty_hands = @import("engine").empty_hands;
 const held_item_motion = @import("engine").held_item_motion;
@@ -3662,7 +3663,8 @@ fn onRenderOverlay3D(engine: *Engine, pass: wgpu.RenderPassEncoder, game_opaque:
 
 fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque) void {
     const game: *Game = @ptrCast(@alignCast(game_opaque));
-    if (game.overlay == .none and (!engine.gameplay_input_blocked or game.extraction_draft.active())) block_messages.draw(game.current_placement_preview, &game.block_action_error, engine.time);
+    const simulation_inset = if (game.world_data) |service| simulation_hud.draw(service.clockView(), !game.world_clock_ready) else 0;
+    if (game.overlay == .none and (!engine.gameplay_input_blocked or game.extraction_draft.active())) block_messages.drawAbove(game.current_placement_preview, &game.block_action_error, engine.time, simulation_inset);
     if (game.overlay == .none and !engine.gameplay_input_blocked) {
         if (game.extraction_draft.active()) {
             if (game.extraction_draft.aims()) drawCrosshair();
@@ -3674,7 +3676,9 @@ fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque)
         }
     }
     if (game.overlay == .world_map) if (game.world_data) |service| if (engine.active_scene) |scene| {
-        game.handleMapAction(game.map_state.draw(game.allocator, engine.gctx, service.preparedGenerator(), game.mapView(scene)));
+        var view = game.mapView(scene);
+        view.bottom_inset = simulation_inset;
+        game.handleMapAction(game.map_state.draw(game.allocator, engine.gctx, service.preparedGenerator(), view));
     };
     game.drawBlueprintUI();
     game.drawExtractionUI();
@@ -3718,6 +3722,295 @@ fn drawPersistence(game: *Game) void {
         if (zgui.button("Retry saving world", .{})) _ = game.world_data.?.requestSave(false);
     } else {
         zgui.textUnformatted("Saving is behind. World-changing actions may wait while saving catches up.");
+    }
+}
+
+const SimulationHudTest = struct {
+    const Bounds = struct {
+        min: [2]f32 = @splat(std.math.inf(f32)),
+        max: [2]f32 = @splat(-std.math.inf(f32)),
+
+        fn add(self: *@This(), position: [2]f32) void {
+            for (0..2) |axis| {
+                self.min[axis] = @min(self.min[axis], position[axis]);
+                self.max[axis] = @max(self.max[axis], position[axis]);
+            }
+        }
+    };
+
+    fn glyphVertices(text: []const u8) usize {
+        var count: usize = 0;
+        for (text) |byte| if (byte != ' ' and byte != '\n') {
+            count += 4;
+        };
+        return count;
+    }
+};
+
+test "simulation HUD ordinary render preserves measured warning pause and recovery without input capture" {
+    zgui.init(std.testing.allocator);
+    defer zgui.deinit();
+    zgui.io.setIniFilename(null);
+    zgui.io.setBackendFlags(.{ .renderer_has_textures = true });
+    zgui.io.setDisplaySize(1280, 720);
+    _ = zgui.io.addFontFromFile("content/Roboto-Medium.ttf", 16);
+    var dpi = zgui_utils.DpiScaling.init();
+    dpi.update(.{ 1, 1 });
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    var service: WorldDataService = .{ .layout = &test_layout, .io = std.testing.io, .allocator = std.testing.allocator, .worker = undefined, .worker_state = undefined };
+    fixture.game.world_data = &service;
+    const Case = struct { view: world_data_service.world_clock.View, starting: bool = false };
+    for ([_]Case{
+        .{ .view = .{ .state = .paused }, .starting = true },
+        .{ .view = .{ .state = .warming } },
+        .{ .view = .{ .state = .running, .measured_per_mille = 1_000 } },
+        .{ .view = .{ .state = .running, .measured_per_mille = 1_000, .overloaded = true } },
+        .{ .view = .{ .state = .running, .measured_per_mille = 750, .overloaded = true } },
+        .{ .view = .{ .state = .paused, .overloaded = true } },
+        .{ .view = .{ .state = .warming, .overloaded = true } },
+        .{ .view = .{ .state = .running, .measured_per_mille = 1_000, .overloaded = true } },
+        .{ .view = .{ .state = .running, .measured_per_mille = 750, .overloaded = true } },
+        .{ .view = .{ .state = .running, .measured_per_mille = 1_000, .overloaded = true } },
+        .{ .view = .{ .state = .running, .measured_per_mille = 1_000 } },
+        .{ .view = .{} },
+    }) |case| {
+        service.clock_view.store(@bitCast(case.view), .monotonic);
+        fixture.game.world_clock_ready = !case.starting;
+        for (0..3) |frame| {
+            zgui.io.addMousePositionEvent(80, 685);
+            zgui.io.addMouseButtonEvent(.left, frame == 1);
+            zgui.io.addKeyEvent(.space, frame == 1);
+            zgui.newFrame();
+            onRender(&fixture.engine, undefined, &fixture.game);
+            zgui.render();
+            var windows: usize = 0;
+            var text_vertices: usize = 0;
+            var warning_vertices: usize = 0;
+            const data = zgui.getDrawData();
+            for (data.cmd_lists.items[0..@intCast(data.cmd_lists.len)]) |list| {
+                const name = std.mem.span(list.getOwnerName().?);
+                if (std.mem.eql(u8, name, "##simulation-speed")) {
+                    windows += 1;
+                    for (list.getVertexBuffer()) |vertex| {
+                        if (vertex.color == zgui.colorConvertFloat4ToU32(simulation_hud.text_color)) text_vertices += 1;
+                        if (vertex.color == zgui.colorConvertFloat4ToU32(simulation_hud.warning_color)) warning_vertices += 1;
+                    }
+                } else try std.testing.expect(std.mem.eql(u8, name, "##Foreground"));
+            }
+            var buffer: [96]u8 = undefined;
+            try std.testing.expectEqual(@as(usize, 1), windows);
+            try std.testing.expectEqual(SimulationHudTest.glyphVertices(simulation_hud.label(case.view, case.starting, &buffer)), text_vertices);
+            try std.testing.expectEqual(if (case.view.overloaded and !case.starting) SimulationHudTest.glyphVertices(simulation_hud.warning) else 0, warning_vertices);
+            try std.testing.expect(!zgui.io.getWantCaptureMouse());
+            try std.testing.expect(!zgui.io.getWantCaptureKeyboard());
+            try std.testing.expect(!zgui.io.getWantTextInput());
+            try std.testing.expect(!fixture.engine.gameplay_input_blocked and !fixture.engine.paused);
+        }
+    }
+}
+
+test "simulation HUD bottom lane clears placement feedback tools and crosshair across DPI changes" {
+    zgui.init(std.testing.allocator);
+    defer zgui.deinit();
+    zgui.io.setIniFilename(null);
+    zgui.io.setBackendFlags(.{ .renderer_has_textures = true });
+    _ = zgui.io.addFontFromFile("content/Roboto-Medium.ttf", 16);
+    var dpi = zgui_utils.DpiScaling.init();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    var service: WorldDataService = .{ .layout = &test_layout, .io = std.testing.io, .allocator = std.testing.allocator, .worker = undefined, .worker_state = undefined };
+    service.clock_view.store(@bitCast(world_data_service.world_clock.View{ .state = .running, .measured_per_mille = 1_000, .overloaded = true }), .monotonic);
+    const game = &fixture.game;
+    game.world_data = &service;
+    game.blueprint_tool.mode = .capture;
+    game.blueprint_tool.selection.stage = .anchor;
+    game.current_placement_preview = .{
+        .block = .{ 0, 0, 0 },
+        .material = .dirt,
+        .result = .{ .status = .constraint_violation, .failure = .{
+            .reason = .would_invalidate_structure,
+            .cause = .earth_footprint,
+            .subject = .{ 0, 0, 0 },
+            .actual = 1,
+            .limit = 9,
+        } },
+    };
+    game.block_action_error.show("This action would leave another structure unsupported.", 0);
+    for ([_]struct { screen: [2]f32, scale: f32 }{
+        .{ .screen = .{ 960, 540 }, .scale = 1 },
+        .{ .screen = .{ 1280, 720 }, .scale = 1 },
+        .{ .screen = .{ 2560, 1440 }, .scale = 2 },
+        .{ .screen = .{ 1600, 900 }, .scale = 1.25 },
+        .{ .screen = .{ 1280, 720 }, .scale = 1 },
+    }) |viewport| {
+        dpi.update(.{ viewport.scale, viewport.scale });
+        zgui.io.setDisplaySize(viewport.screen[0], viewport.screen[1]);
+        // Existing tool windows auto-size after their first measurement.
+        for (0..2) |_| {
+            zgui.newFrame();
+            onRender(&fixture.engine, undefined, game);
+            zgui.render();
+        }
+        var hud: SimulationHudTest.Bounds = .{};
+        var preview: SimulationHudTest.Bounds = .{};
+        var other: SimulationHudTest.Bounds = .{};
+        var glyph_height: f32 = 0;
+        var glyph_top: f32 = 0;
+        var glyph_vertices: usize = 0;
+        const data = zgui.getDrawData();
+        for (data.cmd_lists.items[0..@intCast(data.cmd_lists.len)]) |list| {
+            const name = std.mem.span(list.getOwnerName().?);
+            const is_hud = std.mem.eql(u8, name, "##simulation-speed");
+            const is_preview = std.mem.eql(u8, name, "##placement-preview-error");
+            for (list.getVertexBuffer()) |vertex| {
+                if (is_hud) hud.add(vertex.pos) else if (is_preview) preview.add(vertex.pos) else other.add(vertex.pos);
+                if (is_hud and vertex.color == zgui.colorConvertFloat4ToU32(simulation_hud.text_color)) {
+                    if (glyph_vertices % 4 == 0) glyph_top = vertex.pos[1];
+                    glyph_height = @max(glyph_height, vertex.pos[1] - glyph_top);
+                    glyph_vertices += 1;
+                }
+            }
+            if (!is_hud) continue;
+            // Every submitted HUD glyph remains within its actual ImGui clip.
+            const vertices = list.getVertexBuffer();
+            const indices = list.getIndexBuffer();
+            for (list.getCmdBuffer()) |command| for (indices[command.idx_offset..][0..command.elem_count]) |index| {
+                const vertex = vertices[command.vtx_offset + index];
+                if (vertex.color != zgui.colorConvertFloat4ToU32(simulation_hud.text_color) and vertex.color != zgui.colorConvertFloat4ToU32(simulation_hud.warning_color)) continue;
+                try std.testing.expect(vertex.pos[0] >= command.clip_rect[0] and vertex.pos[0] <= command.clip_rect[2]);
+                try std.testing.expect(vertex.pos[1] >= command.clip_rect[1] and vertex.pos[1] <= command.clip_rect[3]);
+            };
+        }
+        try std.testing.expect(hud.min[0] >= 0 and hud.max[0] <= viewport.screen[0] / 2);
+        try std.testing.expect(hud.min[1] >= 0 and hud.max[1] <= viewport.screen[1]);
+        try std.testing.expect(preview.max[1] < hud.min[1]);
+        try std.testing.expect(other.max[1] < hud.min[1]);
+        try std.testing.expect(glyph_height >= 14 * viewport.scale * 0.6 and glyph_height <= 14 * viewport.scale);
+    }
+}
+
+test "simulation HUD normal game setup measures ephemeral persistent and reopened worlds without render callbacks" {
+    const allocator = std.testing.allocator;
+    var uuid: [16]u8 = undefined;
+    std.c.arc4random_buf(&uuid, uuid.len);
+    const path = try std.fmt.allocPrintSentinel(allocator, "/private/tmp/simulation-hud-game-{x}", .{uuid}, 0);
+    defer allocator.free(path);
+    defer std.Io.Dir.cwd().deleteTree(std.testing.io, path) catch {};
+    const descriptor = try persistence_format.encodeDescriptor(allocator, .{
+        .dimensions = test_layout.size_in_chunks,
+        .generator_id = 2,
+        .seed = 0,
+        .settings = &persistence_format.flat_settings,
+    });
+    defer allocator.free(descriptor);
+    const saved_time: world_data_service.world_clock.Time = .{ .milliseconds = 42_000, .sub_ms_ns = 321 };
+    const global = persistence_format.encodeGlobal(saved_time);
+    var store = try persistence_storage.Store.create(allocator, path, .{
+        .world_uuid = uuid,
+        .descriptor = descriptor,
+        .global = &global,
+        .players = &.{},
+        .player_count = 0,
+    }, .{});
+    defer store.deinit();
+    zgui.init(allocator);
+    defer zgui.deinit();
+    zgui.io.setIniFilename(null);
+    zgui.io.setBackendFlags(.{ .renderer_has_textures = true });
+    zgui.io.setDisplaySize(1280, 720);
+    _ = zgui.io.addFontFromFile("content/Roboto-Medium.ttf", 16);
+    for ([_]bool{ false, true, true }) |persistent| {
+        var fixture: StreamingTest = .{};
+        fixture.init();
+        defer fixture.deinit();
+        const game = &fixture.game;
+        game.world.?.deinit();
+        game.world = null;
+        game.world_clock_ready = false;
+        game.persistence_store = if (persistent) &store else null;
+        // The production entry point selects the two real-time constructors.
+        try initWorld(game);
+        defer game.stopWorkers();
+        const service = game.world_data.?;
+        try std.testing.expectEqual(.paused, service.clockView().state);
+        const initial = service.worldTime();
+        try std.testing.expectEqual(if (persistent) saved_time else world_data_service.world_clock.Time{}, initial);
+        zgui.newFrame();
+        onRender(&fixture.engine, undefined, game);
+        zgui.render();
+        game.startWorldClock();
+        try std.testing.expectEqual(.warming, service.clockView().state);
+        // No engine update, client polling or rendering supplies elapsed time.
+        const deadline = std.Io.Clock.awake.now(std.testing.io).nanoseconds + 5 * std.time.ns_per_s;
+        while (service.clockView().state != .running and std.Io.Clock.awake.now(std.testing.io).nanoseconds < deadline)
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(10), .awake);
+        try std.testing.expectEqual(.running, service.clockView().state);
+        try std.testing.expectEqual(@as(u10, 1_000), service.clockView().measured_per_mille);
+        try std.testing.expect(service.worldTime().milliseconds >= initial.milliseconds + 1_000);
+        try std.testing.expect(!service.clockView().overloaded);
+        zgui.newFrame();
+        onRender(&fixture.engine, undefined, game);
+        zgui.render();
+        fixture.engine.setPaused(true);
+        try std.testing.expectEqual(.paused, service.clockView().state);
+        fixture.engine.setPaused(false);
+        try std.testing.expectEqual(.warming, service.clockView().state);
+    }
+}
+
+test "simulation HUD remains clear of the normal map and paused menu at ordinary resolutions" {
+    zgui.init(std.testing.allocator);
+    defer zgui.deinit();
+    zgui.io.setIniFilename(null);
+    zgui.io.setBackendFlags(.{ .renderer_has_textures = true });
+    _ = zgui.io.addFontFromFile("content/Roboto-Medium.ttf", 16);
+    var dpi = zgui_utils.DpiScaling.init();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, .flat);
+    defer service.destroy();
+    const game = &fixture.game;
+    game.world_data = service;
+    game.map_state.failed = true; // Real panel's unavailable-texture path needs no GPU.
+    for ([_]struct { screen: [2]f32, scale: f32 }{
+        .{ .screen = .{ 960, 540 }, .scale = 1 },
+        .{ .screen = .{ 1280, 720 }, .scale = 1 },
+        .{ .screen = .{ 2560, 1440 }, .scale = 2 },
+        .{ .screen = .{ 1600, 900 }, .scale = 1.25 },
+    }) |viewport| {
+        dpi.update(.{ viewport.scale, viewport.scale });
+        zgui.io.setDisplaySize(viewport.screen[0], viewport.screen[1]);
+        for ([_]Game.Overlay{ .menu, .world_map }) |overlay| {
+            game.overlay = overlay;
+            fixture.engine.paused = overlay == .menu;
+            service.clock_view.store(@bitCast(world_data_service.world_clock.View{
+                .state = if (fixture.engine.paused) .paused else .running,
+                .measured_per_mille = 1_000,
+                .overloaded = true,
+            }), .monotonic);
+            for (0..2) |_| {
+                zgui.newFrame();
+                onRender(&fixture.engine, undefined, game);
+                zgui.render();
+            }
+            var hud: SimulationHudTest.Bounds = .{};
+            var panel: SimulationHudTest.Bounds = .{};
+            const data = zgui.getDrawData();
+            for (data.cmd_lists.items[0..@intCast(data.cmd_lists.len)]) |list| {
+                const name = std.mem.span(list.getOwnerName().?);
+                if (std.mem.eql(u8, name, "##simulation-speed")) {
+                    for (list.getVertexBuffer()) |vertex| hud.add(vertex.pos);
+                } else if (std.mem.eql(u8, name, if (overlay == .menu) "Game menu" else "World map")) {
+                    for (list.getVertexBuffer()) |vertex| panel.add(vertex.pos);
+                }
+            }
+            try std.testing.expect(panel.max[1] > panel.min[1]);
+            try std.testing.expect(panel.max[1] < hud.min[1]);
+        }
     }
 }
 

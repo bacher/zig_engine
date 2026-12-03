@@ -114,6 +114,12 @@ links the same normal-mode headless flow. [Regional task data](docs/validation/r
 already reaches the game client through ordinary chunk subscriptions, including ongoing
 work after reopen and authoritative completion.
 
+Ordinary saved and ephemeral gameplay show `Simulation speed: 100%` at
+the bottom left, averaged over approximately four running seconds and separate from
+rendering FPS. Startup, pause and fresh measurement have explicit labels. Sustained
+overload adds one persistent amber warning through recovery probes, including 100%,
+and clears after sustained recovery. See the [clock and feedback contract](docs/world-clock.md#measured-speed-and-player-feedback).
+
 The player's carried block, or the observer's selected block in putting mode, is displayed at the bottom centre of the camera view, tilted as a held item and partially clipped by the viewport's bottom edge. Adaptive road items use the same uneven model as unformed placed blocks. It stays visible over nearby terrain even without a placement target. Empty player inventory shows two boxy arms at the lower left and right, textured with the arm regions of `content/default-skin.png`. Observer removing mode hides the held item. The block's resting position, rotation, and scale are shared by player and spectator modes; carrying a block hides the empty hands.
 
 Held items and empty hands use Hybrid animation: walking bob, acceleration lag, jump/landing response, and look sway from actual camera movement. Looking down smoothly raises them to reveal more; looking up lowers them. This pitch offset persists while holding the angle, and looking straight ahead restores the resting pose after motion settles. Picking up or placing a block and changing material preserve the animation. Both player and spectator modes follow their active camera, with motion scaling with speed. See [held-item motion and tuning](docs/rendering.md#held-item-motion).

@@ -28,20 +28,24 @@ pub const TimedError = struct {
 };
 
 pub fn draw(preview: ?placement_preview.Preview, action_error: *const TimedError, now: f64) void {
+    drawAbove(preview, action_error, now, 0);
+}
+
+pub fn drawAbove(preview: ?placement_preview.Preview, action_error: *const TimedError, now: f64, bottom_inset: f32) void {
     const screen = zgui.io.getDisplaySize();
     if (screen[0] <= 0 or screen[1] <= 0) return;
     // Layout uses GUI display units; font sizes are scaled by zgui itself.
     const scale = zgui.getStyle().font_scale_dpi;
     var buffer: [block_diagnostics.message_capacity]u8 = undefined;
     if (preview) |current| if (current.errorMessage(&buffer)) |message| {
-        drawMessage("##placement-preview-error", message, screen, scale, .preview);
+        drawMessage("##placement-preview-error", message, screen, scale, .preview, bottom_inset);
     };
     if (action_error.message(now)) |message| {
-        drawMessage("##block-action-error", message, screen, scale, .action);
+        drawMessage("##block-action-error", message, screen, scale, .action, 0);
     }
 }
 
-fn drawMessage(name: [:0]const u8, message: []const u8, screen: [2]f32, scale: f32, kind: enum { preview, action }) void {
+fn drawMessage(name: [:0]const u8, message: []const u8, screen: [2]f32, scale: f32, kind: enum { preview, action }, bottom_inset: f32) void {
     const is_preview = kind == .preview;
     // Transparent gutters keep the outline and glyph antialiasing inside the clip rect.
     const padding: [2]f32 = if (is_preview) .{ 12 * scale, 8 * scale } else .{ 4 * scale, 4 * scale };
@@ -53,7 +57,7 @@ fn drawMessage(name: [:0]const u8, message: []const u8, screen: [2]f32, scale: f
     const text_size = zgui.calcTextSize(message, .{ .wrap_width = max_width });
     zgui.setNextWindowPos(.{
         .x = screen[0] / 2,
-        .y = if (is_preview) screen[1] - @min(28 * scale, screen[1] * 0.1) else @min(48 * scale, screen[1] * 0.1),
+        .y = if (is_preview) screen[1] - @min(28 * scale, screen[1] * 0.1) - bottom_inset else @min(48 * scale, screen[1] * 0.1),
         .pivot_x = 0.5,
         .pivot_y = if (is_preview) 1 else 0,
     });

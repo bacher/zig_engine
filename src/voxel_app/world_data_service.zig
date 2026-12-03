@@ -1243,6 +1243,7 @@ pub const WorldDataService = struct {
     clock_driver: world_clock.Driver = .{},
     clock_worker: ?Io.Future(void) = null,
     clock_overload: world_clock.Overload = .{}, // guarded by clock_mutex
+    clock_view: std.atomic.Value(u16) = .init(@bitCast(world_clock.View{})),
     clock_feedback: world_clock.Feedback = .{}, // guarded by requests.mutex
     clock_feedback_sample_ns: i96 = 0, // latest producer stamp, guarded by requests.mutex
     clock_feedback_reset: bool = false, // consumed by the producer, guarded by requests.mutex
@@ -1411,6 +1412,7 @@ pub const WorldDataService = struct {
             .budget = budget,
             .clock_mode = clock_mode,
             .clock_driver = .{ .paused = clock_mode == .realtime },
+            .clock_view = .init(@bitCast(world_clock.View{ .state = if (clock_mode == .realtime) .paused else .controlled })),
             .starts_paused = .init(clock_mode == .realtime),
             .quarry_scheduling = quarry_scheduling,
         };
@@ -1619,8 +1621,8 @@ pub const WorldDataService = struct {
         return self.clock_driver.time;
     }
 
-    /// Cheap aggregate state for diagnostics and the later feedback slice. The
-    /// requested rate is not a measurement of effective simulation speed.
+    /// Aggregate diagnostics; the requested rate and measured advancement differ
+    /// during transitions. Presentation uses the independent atomic view below.
     pub fn clockStatus(self: *WorldDataService) world_clock.Status {
         self.clock_mutex.lockUncancelable(self.io);
         defer self.clock_mutex.unlock(self.io);
@@ -1632,7 +1634,26 @@ pub const WorldDataService = struct {
             .pressure = self.clock_overload.pressure,
             .reductions = self.clock_overload.reductions,
             .probes = self.clock_overload.probes,
+            .measured_per_mille = if (self.clock_mode == .realtime and !self.clock_driver.paused) self.clock_driver.speed.perMille() else null,
         };
+    }
+
+    /// One immutable value, with no authority request or producer/mailbox lock.
+    /// Loading it cannot advance time or alter the measurement window.
+    pub fn clockView(self: *const WorldDataService) world_clock.View {
+        return @bitCast(self.clock_view.load(.monotonic));
+    }
+
+    /// Called under clock_mutex at existing producer/pause boundaries only.
+    fn publishClockView(self: *WorldDataService) void {
+        const speed = self.clock_driver.speed.perMille();
+        const state: @FieldType(world_clock.View, "state") = if (self.clock_driver.paused) .paused else if (self.clock_mode == .controlled) .controlled else if (speed == null) .warming else .running;
+        const view: world_clock.View = .{
+            .state = state,
+            .measured_per_mille = if (state == .running) @intCast(speed.?) else 0,
+            .overloaded = self.clock_overload.overloaded,
+        };
+        self.clock_view.store(@bitCast(view), .monotonic);
     }
 
     /// Controlled mode has one explicit caller and no live time source. Wall time,
@@ -1672,6 +1693,7 @@ pub const WorldDataService = struct {
             self.clock_driver.setPaused(paused, now_ns);
             self.clock_overload.resetWindow(now_ns);
         } else self.clock_driver.paused = paused;
+        self.publishClockView();
         self.submitClock(previous);
         // Resume can expose work without advancing even one nanosecond.
         self.requests.mutex.lockUncancelable(self.io);
@@ -1715,6 +1737,7 @@ pub const WorldDataService = struct {
         } else self.clock_overload.resetWindow(now_ns);
         // This affects only future live intervals, never accepted task schedules.
         self.clock_driver.rate_per_mille = self.clock_overload.rate_per_mille;
+        self.publishClockView();
         self.submitClock(previous_time);
     }
 
@@ -9777,7 +9800,11 @@ test "world clock live heartbeat advances without observers across a long author
         service.setClockPaused(false);
         try Io.sleep(io, .fromMilliseconds(1_200), .awake);
         try std.testing.expect(service.worldTime().milliseconds >= 1_000);
+        try std.testing.expectEqual(.running, service.clockView().state);
+        try std.testing.expectEqual(@as(u10, 1_000), service.clockView().measured_per_mille);
+        try std.testing.expect(!service.clockView().overloaded);
         service.setClockPaused(true);
+        try std.testing.expectEqual(.paused, service.clockView().state);
         const paused = service.worldTime();
         try Io.sleep(io, .fromMilliseconds(100), .awake);
         try std.testing.expectEqual(paused, service.worldTime());
@@ -9789,6 +9816,58 @@ test "world clock live heartbeat advances without observers across a long author
     }
     // Exercise cancellation/join of an active live driver, as on world close.
     service.setClockPaused(false);
+}
+
+test "world clock measured view stays independent of readers and carries one episode through full speed probes" {
+    var fixture: WarehouseAuthorityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    try service.advanceBy(5 * std.time.ns_per_s);
+    try std.testing.expectEqual(.controlled, service.clockView().state);
+    try std.testing.expectEqual(null, service.clockStatus().measured_per_mille);
+    service.clock_mode = .realtime; // Deterministic producer without a live worker.
+    service.sampleRealtimeClock(0);
+    try std.testing.expectEqual(.warming, service.clockView().state);
+    var step: i96 = 0;
+    for (0..40) |_| {
+        step += 1;
+        service.clock_feedback = .{ .sampled_ns = step * 50 * std.time.ns_per_ms, .next_due_ms = 0 };
+        service.sampleRealtimeClock(step * 50 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(service.clockView().overloaded);
+    // The sample admitting the first downstep still advanced at 1x. Sustained
+    // event-processing lag is visible even while the measured clock says 100%.
+    try std.testing.expectEqual(@as(u10, 1_000), service.clockView().measured_per_mille);
+    try std.testing.expectEqual(@as(u16, 750), service.clockStatus().rate_per_mille);
+    for (0..400) |_| {
+        step += 1;
+        service.clock_feedback = .{ .sampled_ns = step * 50 * std.time.ns_per_ms };
+        service.sampleRealtimeClock(step * 50 * std.time.ns_per_ms);
+        if (service.clockStatus().rate_per_mille == 1_000) break;
+    }
+    try std.testing.expectEqual(@as(u16, 1_000), service.clockStatus().rate_per_mille);
+    try std.testing.expect(service.clockView().overloaded);
+    // Five more healthy seconds at the actual full rate clear the same episode.
+    for (0..100) |_| {
+        step += 1;
+        service.clock_feedback = .{ .sampled_ns = step * 50 * std.time.ns_per_ms };
+        service.sampleRealtimeClock(step * 50 * std.time.ns_per_ms);
+    }
+    const healthy = service.clockView();
+    try std.testing.expectEqual(@as(u10, 1_000), healthy.measured_per_mille);
+    try std.testing.expect(!healthy.overloaded);
+    const time = service.clock_driver.time;
+    const speed = service.clock_driver.speed;
+    // The UI's single load works even while both simulation-facing locks are
+    // held. Arbitrarily many reads cannot earn time or change the averaging cut.
+    service.clock_mutex.lockUncancelable(service.io);
+    defer service.clock_mutex.unlock(service.io);
+    service.requests.mutex.lockUncancelable(service.io);
+    defer service.requests.mutex.unlock(service.io);
+    for (0..10_000) |_| try std.testing.expectEqual(healthy, service.clockView());
+    try std.testing.expectEqual(time, service.clock_driver.time);
+    try std.testing.expectEqualDeep(speed, service.clock_driver.speed);
 }
 
 test "world clock overload live boundary retains accepted schedules excludes capture and leaves controlled time explicit" {

@@ -154,6 +154,58 @@ pub const Status = struct {
     pressure: Pressure,
     reductions: u64,
     probes: u64,
+    measured_per_mille: ?u16,
+};
+
+/// Read-only presentation value. A running speed is measured, never the requested
+/// multiplier. It is small enough to publish atomically without client locks.
+pub const View = packed struct(u16) {
+    state: enum(u2) { controlled, paused, warming, running } = .controlled,
+    measured_per_mille: u10 = 0, // meaningful only in .running
+    overloaded: bool = false,
+    reserved: u3 = 0,
+};
+
+/// Approximately four trailing running seconds, in fixed 250 ms buckets. Keeping
+/// the current bucket plus fifteen predecessors gives 3.75–4 s once full. Samples
+/// crossing a bucket boundary split their actual advancement with integer carry;
+/// varying heartbeat/render frequency does not give short intervals extra weight.
+pub const Speed = struct {
+    pub const bucket_ns = 250 * std.time.ns_per_ms;
+    pub const bucket_count = 16;
+    pub const warmup_ns = std.time.ns_per_s;
+    const Bucket = struct { real_ns: u64 = 0, simulation_ns: u64 = 0 };
+
+    buckets: [bucket_count]Bucket = @splat(.{}),
+    current: usize = 0,
+    real_ns: u64 = 0,
+    simulation_ns: u64 = 0,
+
+    pub fn record(self: *Speed, elapsed_ns: u64, advancement_ns: u64) void {
+        var real_left = elapsed_ns;
+        var simulation_left = advancement_ns;
+        while (real_left != 0) {
+            if (self.buckets[self.current].real_ns == bucket_ns) {
+                self.current = (self.current + 1) % bucket_count;
+                self.real_ns -= self.buckets[self.current].real_ns;
+                self.simulation_ns -= self.buckets[self.current].simulation_ns;
+                self.buckets[self.current] = .{};
+            }
+            const part = @min(real_left, bucket_ns - self.buckets[self.current].real_ns);
+            const advanced: u64 = @intCast(@as(u128, simulation_left) * part / real_left);
+            self.buckets[self.current].real_ns += part;
+            self.buckets[self.current].simulation_ns += advanced;
+            self.real_ns += part;
+            self.simulation_ns += advanced;
+            real_left -= part;
+            simulation_left -= advanced;
+        }
+    }
+
+    pub fn perMille(self: *const Speed) ?u16 {
+        if (self.real_ns < warmup_ns) return null;
+        return @intCast(@min(1_000, (@as(u128, self.simulation_ns) * 1_000 + self.real_ns / 2) / self.real_ns));
+    }
 };
 
 pub const Driver = struct {
@@ -162,6 +214,7 @@ pub const Driver = struct {
     previous_sample_ns: ?i96 = null,
     rate_per_mille: u16 = 1_000,
     scale_remainder: u16 = 0,
+    speed: Speed = .{},
 
     /// Explicit elapsed simulation time for the controlled/headless mode. Long
     /// intervals are intentional here and are never treated as a suspension.
@@ -177,11 +230,20 @@ pub const Driver = struct {
         self.previous_sample_ns = now_ns;
         if (self.paused) return;
         const elapsed = now_ns - (previous orelse return);
-        if (elapsed <= 0 or elapsed > suspension_gap_ns) return;
+        if (elapsed <= 0 or elapsed > suspension_gap_ns) {
+            self.speed = .{};
+            return;
+        }
         std.debug.assert(self.rate_per_mille <= 1_000);
         const scaled = @as(u64, @intCast(elapsed)) * self.rate_per_mille + self.scale_remainder;
+        const before = self.time;
         self.time.advance(scaled / 1_000);
         self.scale_remainder = @intCast(scaled % 1_000);
+        // Measure the admitted clock itself, including its conversion remainder
+        // and saturation behavior, rather than reporting the selected multiplier.
+        const before_ns = @as(u128, before.milliseconds) * std.time.ns_per_ms + before.sub_ms_ns;
+        const after_ns = @as(u128, self.time.milliseconds) * std.time.ns_per_ms + self.time.sub_ms_ns;
+        self.speed.record(@intCast(elapsed), @intCast(after_ns - before_ns));
     }
 
     pub fn setPaused(self: *Driver, paused: bool, now_ns: i96) void {
@@ -189,6 +251,7 @@ pub const Driver = struct {
         // baseline, including when the live task has not run during the pause.
         self.sample(now_ns);
         self.paused = paused;
+        self.speed = .{};
     }
 };
 
@@ -372,4 +435,67 @@ test "world clock overload excludes save pause and suspension windows from both 
     try std.testing.expectEqual(@as(u16, 750), fixture.controller.rate_per_mille);
     fixture.ticks(1, 0);
     try std.testing.expectEqual(@as(u16, 850), fixture.controller.rate_per_mille);
+}
+
+test "world clock measured speed weights mixed rates by running time independently of sample frequency" {
+    var fine: Driver = .{};
+    var sparse: Driver = .{};
+    fine.sample(0);
+    sparse.sample(0);
+    for (1..81) |step| {
+        fine.rate_per_mille = if (step <= 40) 1_000 else 500;
+        fine.sample(@as(i96, @intCast(step)) * 50 * std.time.ns_per_ms);
+    }
+    for ([_]u64{ 700, 1_000, 1_150, 2_000, 2_001, 2_700, 3_000, 4_000 }) |ms| {
+        sparse.rate_per_mille = if (ms <= 2_000) 1_000 else 500;
+        sparse.sample(@as(i96, ms) * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(fine.time, sparse.time);
+    try std.testing.expectEqual(@as(u64, 3_000), fine.time.milliseconds);
+    try std.testing.expectEqual(@as(?u16, 750), fine.speed.perMille());
+    try std.testing.expectEqualDeep(fine.speed, sparse.speed);
+    try std.testing.expect(fine.speed.perMille().? != fine.rate_per_mille);
+    // A full rolling replacement forgets the earlier faster intervals.
+    for (81..161) |step| fine.sample(@as(i96, @intCast(step)) * 50 * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(?u16, 500), fine.speed.perMille());
+    try std.testing.expect(fine.speed.real_ns <= Speed.bucket_count * Speed.bucket_ns);
+
+    // Advancement is observed after the clock mutation, even at timeline saturation.
+    var saturated: Driver = .{ .time = .{ .milliseconds = std.math.maxInt(u64), .sub_ms_ns = std.time.ns_per_ms - 1 } };
+    saturated.sample(0);
+    saturated.sample(std.time.ns_per_s);
+    try std.testing.expectEqual(@as(?u16, 0), saturated.speed.perMille());
+}
+
+test "world clock measured speed warms from fresh running time after pause reopen and suspension" {
+    var driver: Driver = .{};
+    driver.sample(0);
+    for (1..20) |step| driver.sample(@as(i96, @intCast(step)) * 50 * std.time.ns_per_ms);
+    try std.testing.expectEqual(null, driver.speed.perMille());
+    driver.sample(std.time.ns_per_s);
+    try std.testing.expectEqual(@as(?u16, 1_000), driver.speed.perMille());
+    driver.setPaused(true, 1_025 * std.time.ns_per_ms);
+    const paused_time = driver.time;
+    driver.sample(120 * std.time.ns_per_s);
+    driver.setPaused(false, 130 * std.time.ns_per_s);
+    try std.testing.expectEqual(paused_time, driver.time);
+    try std.testing.expectEqual(null, driver.speed.perMille());
+    driver.rate_per_mille = 500;
+    // Exactly one second is still a running interval.
+    driver.sample(131 * std.time.ns_per_s);
+    try std.testing.expectEqual(@as(?u16, 500), driver.speed.perMille());
+    const before_gap = driver.time;
+    driver.sample(132 * std.time.ns_per_s + 1);
+    try std.testing.expectEqual(before_gap, driver.time);
+    try std.testing.expectEqual(null, driver.speed.perMille());
+    driver.sample(133 * std.time.ns_per_s + 1);
+    try std.testing.expectEqual(@as(?u16, 500), driver.speed.perMille());
+    var reopened: Driver = .{ .time = driver.time, .paused = true };
+    try std.testing.expectEqual(null, reopened.speed.perMille());
+    reopened.setPaused(false, 200 * std.time.ns_per_s);
+    try std.testing.expectEqual(driver.time, reopened.time);
+    try std.testing.expectEqual(null, reopened.speed.perMille());
+    // Explicit controlled advancement never pretends to measure a real-time ratio.
+    reopened.advance(10 * std.time.ns_per_s);
+    try std.testing.expectEqual(null, reopened.speed.perMille());
 }

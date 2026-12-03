@@ -147,9 +147,9 @@ paused at exactly the saved common time, with fresh 1× control state: rates,
 episodes, wall stamps and quotas are not persisted.
 
 `clockStatus()` exposes requested rate, the latched episode, the three current
-ages, rate-change counters, pause state and common time. Requested rate is not an
-effective-speed measurement. A later feedback slice must measure common-time
-advancement against real time and handle pause separately; this change adds no UI.
+ages, rate-change counters, pause state, common time and measured speed. Requested
+rate is distinct from the measured advancement described below. The ordinary game
+uses `clockView()`, a compact read-only presentation value.
 
 Coverage is specific to the current quarry proxy. Queue-head age measures delayed
 processing opportunities, not total time to finish discovery, establish supply
@@ -164,6 +164,56 @@ diagnostics/retry problems. Work exceeding even the minimum rate can remain late
 the policy does not guarantee capacity on all machines or erase pending work.
 The existing heartbeat suspension inference still applies under OS starvation.
 See the [live validation and threshold evidence](validation/world-clock-overload.md).
+
+## Measured speed and player feedback
+
+The existing independent live producer measures actual common-clock advancement
+against each admitted running awake interval. It subtracts the clock before and
+after advancement, including the sub-millisecond remainder, rather than reporting
+the controller's requested multiplier. Rendering, client counts, subscriptions and
+status reads neither contribute samples nor change the result. The measurement
+describes clock progress, not completed events or production-rate accuracy.
+
+Sixteen fixed 250 ms buckets retain approximately four trailing running seconds
+(3.75–4 seconds once full). Samples crossing a bucket boundary divide their actual
+advancement proportionally with integer remainder retained in the remaining part;
+the average weights real duration, not number of callbacks. No value is published
+until one running second has been measured. These window and warm-up lengths are
+prototype choices. The ratio is rounded to per-mille resolution and the HUD rounds
+that to a whole percent. A new requested rate therefore differs from the displayed
+average during a transition.
+
+Pause transitions and a discarded heartbeat gap clear the measurement. Resume
+warms up from fresh running time, without a zero-speed or overload inference from
+the excluded interval. Startup and reopen remain paused through scene preparation;
+reopen restores only saved common time, never an old speed sample or episode.
+Save-feedback exclusions do not reset this average: the independent clock still
+advances during saves, so that running time belongs in its measured speed.
+Controlled `advanceBy`/`advanceTo` never invent a real-time speed.
+
+The producer publishes lifecycle state, measured speed and the independent overload
+latch in one atomic 16-bit `View`, also updated at pause transitions. `clockView()`
+loads that immutable value without a clock/mailbox mutex, authority request, clock
+read or allocation. The value is suitable for later client transport; it adds no
+network protocol today. Measurement adds only bounded bucket arithmetic to the
+existing heartbeat (at most five bucket parts for an admitted interval), with no
+object scan, per-job work, new wake source or observer-dependent control.
+
+Both persistent and ephemeral voxel gameplay show a small passive bottom-left chip:
+`Simulation speed: 75%`. Startup says `Simulation starting...`; pause says
+`Simulation paused`; the fresh-sample interval says `Simulation speed: measuring...`.
+Controlled fixtures say `Simulation time: controlled`. FPS remains in the separate
+debug window; requested rate stays in diagnostics. Placement hints and the map
+reserve the chip's bottom lane, and its font/layout follow the current ImGui DPI scale.
+
+One persistent amber `Sustained simulation overload` line announces and retains each
+controller episode. It can accompany measured 100%: sustained lag may have just
+triggered a reduction, or the controller may be testing full speed. It remains
+latched through failed probes, pauses and remeasurement until the existing five
+healthy seconds at 1× clear the episode. There is no transient toast, modal, timer
+that re-announces an episode, or recovery popup. It never captures gameplay input
+or attributes the shortage to an individual object or hardware subsystem.
+See [indicator validation](validation/simulation-speed-indicator.md).
 
 ## Persistence and cadence
 

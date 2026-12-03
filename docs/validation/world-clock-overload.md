@@ -4,7 +4,8 @@ The real automatic quarry service now slows the shared world clock when accepted
 deadlines or runnable processing opportunities stay late. It returns to 1× through
 capacity probes and preserves time lost during slowdown as an actual reduction in
 world progress. Accepted jobs, food costs, cargo and reservations are unchanged.
-The next slice adds player feedback; this change exposes only cheap aggregate status.
+The subsequent [measured-speed feedback slice](simulation-speed-indicator.md) adds
+the passive gameplay HUD using cheap aggregate status and an independent average.
 
 The [operational contract](../world-clock.md#coordinated-overload-control) describes
 the indicators, integer rates, gates, hysteresis and coverage limits. Initial high
@@ -194,7 +195,7 @@ latched reset, clears both dwell windows and the old queue-age baseline; continu
 pressure subsequently needs a fresh full dwell. All four fail on the reviewed
 `e320982` implementation and pass with the feedback/capture fixes.
 
-At the code/evidence freeze, focused checks pass:
+At the controller code/evidence freeze for #100, focused checks passed:
 
 ```sh
 zig build test-world-service -Doptimize=ReleaseSafe \

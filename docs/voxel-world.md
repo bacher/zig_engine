@@ -394,6 +394,18 @@ translucent rounded background. Actual edit failures show medium red text at the
 without a background for four seconds, independently of the preview hint. Both overlays use
 zgui and can appear together. See [placement diagnostics](block-placement.md#edits-and-diagnostics).
 
+### Simulation feedback
+
+Persistent and ephemeral gameplay show measured global simulation speed in a passive
+bottom-left chip, separate from debug FPS. The independent common clock measures
+approximately four running seconds after a one-second warm-up; rendering and clients
+do not drive it. Startup, pause and remeasurement have explicit labels. One persistent
+amber warning marks sustained overload and stays through full-speed recovery probes;
+there are no repeating notifications or recovery popups. Placement hints and the map
+reserve the chip's bottom lane, and all dimensions follow the current DPI scale. It captures
+no input. The [clock contract](world-clock.md#measured-speed-and-player-feedback)
+documents measurement, episode semantics and prototype tuning.
+
 ### Warehouse interactions
 
 Right-click a loose pallet to open a registration dialog, or registered pallets/goods to manage
