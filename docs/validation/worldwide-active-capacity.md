@@ -155,8 +155,9 @@ initial offered burst. This measured CPU does not by itself set an acceptable
 target-PC processing delay or CPU budget. Repeated capacity wakes remain a
 concrete future tuning opportunity: the local run performs
 28.01 capacity blocks per handover. They measure hard-cap admission churn while
-the common clock still runs at 1×. A future overload controller must distinguish
-that pressure from actual clock slowdown or event lag.
+the common clock ran at 1× in this capacity measurement. The subsequent
+[overload controller](world-clock-overload.md) distinguishes that churn from
+sustained runnable/deadline lag and leaves healthy full-ledger waiting at 1×.
 
 All **2,312 local-run client edits** complete, with **256 Busy retries**.
 Admission p95/p99 is **7.293/7.563 ms** and authoritative-response p95/p99 is
@@ -319,5 +320,7 @@ all changed-document local links and exactly one EOF newline in each new measure
 log are checked.
 
 Mixed production/building, rendering and streaming pressure, longer world growth,
-compaction, overload control and reference-hardware measurements remain follow-up
-work; this capacity change does not close those requirements.
+compaction and reference-hardware measurements remain follow-up work; this capacity
+change does not close those requirements. Subsequent slices implement
+[quarry overload control](world-clock-overload.md) and
+[measured-speed feedback](simulation-speed-indicator.md).

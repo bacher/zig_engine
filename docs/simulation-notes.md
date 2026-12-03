@@ -29,8 +29,11 @@ cargo, promise, phase and schedule together with the quarry mode. Player-accessi
 [automatic scheduler](validation/automatic-quarry-scheduling.md) now starts real jobs
 from ordinary registrations and demand in gameplay and controlled headless worlds.
 [Regional task observation](validation/regional-quarry-jobs.md) now delivers both phases
-and authoritative completion through ordinary game chunk subscriptions. This completes
-the first prototype through the client data boundary; NPC presentation remains deferred.
+and authoritative completion through ordinary game chunk subscriptions. The
+[measured speed and overload HUD](world-clock.md#measured-speed-and-player-feedback)
+completes the first prototype's software feedback scope in ordinary gameplay.
+NPC presentation remains deferred; representative mixed-economy and reference-PC
+acceptance remain under **SIM-02** and **SIM-03**.
 
 Food is always available and never depleted, with no dispenser or coverage prerequisite.
 Transport ignores terrain and uses the agreed direct-displacement time calculation;
@@ -288,13 +291,30 @@ Numeric production-rate tolerances are deferred to prototype acceptance criteria
 
 Provide a world-level simulation-speed indicator and an unobtrusive warning for sustained overload. The speed indicator reports measured simulation-clock advancement relative to real time, averaged over a suitable interval: 75% means approximately 0.75 simulation seconds per real second. Show it separately from rendering FPS, and use measured advancement rather than only the requested clock-speed multiplier. Clock speed alone does not establish that every event is being processed promptly.
 
-Brief delays should not trigger warnings. Use stable conditions for entering and leaving the overload state so the interface does not repeatedly switch between warning and normal states. Warn once when sustained overload begins and retain an indicator while it persists, without interrupting play or repeatedly displaying notifications. After sustained recovery, return the indicator to normal; a separate recovery popup is not required. Thresholds, averaging windows, and the mechanism for stabilizing state changes remain to be selected and validated with the prototype.
+Brief delays should not trigger warnings. Use stable conditions for entering and leaving the overload state so the interface does not repeatedly switch between warning and normal states. Warn once when sustained overload begins and retain an indicator while it persists, without interrupting play or repeatedly displaying notifications. After sustained recovery, return the indicator to normal; a separate recovery popup is not required. The prototype uses the controller episode above, including its additional healthy dwell at 1×, independently of the measured percent.
 
 Keep this feedback inexpensive through aggregate measurements; do not scan all objects or trigger additional prerequisite checks to explain overload. Detailed attribution to CPU, memory, disk, or world-data service contention is left to debugging tools for now, rather than promised as a player-facing diagnosis.
 
 At this stage, overload feedback does not require object panels or per-object explanations of why an operation has not started automatically. Future panels may show missing gameplay resources, but their design is not selected here. Capacity-waiting statuses and distinctions between unchecked prerequisites and known shortages are not requirements for the current UI scope; reconsider them only when designing the corresponding interfaces.
 
-These global feedback and scope rules partially resolve **SIM-07**. The common-clock controller now selects initial slowdown/recovery windows and retains cheap sustained-lag state even while probing 100% speed. Measured-speed averaging, warning presentation and UI integration remain the next slice. No concrete UI layout is selected.
+**SIM-07 is implemented for the first prototype.** The independent common-clock
+producer averages actual advancement over approximately four running seconds using
+sixteen 250 ms buckets, after one second of fresh samples. A passive bottom-left
+`Simulation speed: 75%` chip is separate from FPS and requested rate.
+One persistent amber `Sustained simulation overload` line announces an episode and
+remains through recovery probes, including measured 100%; it clears after sustained
+recovery without a popup. Pause and remeasurement have explicit wording. The normal
+loop resumes an unpaused world's clock before its first draw, usually showing the
+measuring state;
+the starting label is a fallback for a draw before that update.
+Pause and heartbeat suspension reset the average; reopen restores no old samples
+or episode. An atomic presentation value avoids per-frame authority requests or
+simulation locks, and the chip reserves space above it for placement hints.
+The [clock contract](world-clock.md#measured-speed-and-player-feedback) documents
+rounding, exact window bounds and exclusions; [validation](validation/simulation-speed-indicator.md)
+covers ordinary persistent/ephemeral entry points and real ImGui rendering.
+Thresholds and window sizes are measured prototype tuning choices, not a guarantee
+for the reference hardware or future production/construction schedulers.
 
 ## Bounded work and fairness
 
@@ -306,7 +326,7 @@ Repeated notifications may be combined when their meaning is preserved. Several 
 
 All active regions must receive processing regardless of player presence. A large industrial area may legitimately need more CPU time than a single workstation; equal CPU allocation per chunk is not required. Continuous load in one region must not leave others without processing indefinitely. Player presence may prioritize delivery of visual data, but must not accelerate nearby production. Client requests and subscriptions to the world-data service need bounded budgets so they cannot displace simulation work.
 
-These admission, obligation, notification, and fairness rules partially resolve **SIM-06**. Concrete limits for events, routing and deferred work, budget distribution between work classes and regions, bounded representation and retry of deferred admission, and client-request budgets remain to be designed and measured. Coordinate them with the common-clock slowdown policy and **SIM-03**, **SIM-08**, and **SIM-12**. The first quarry slice uses the shared executor, up to 256 scheduler examination units and 16 accepted starts per turn, with up to 128 due phase events before and after the client batch. It retains source queues, reverse warehouse supply links and separate read/retry/retention waits. These are initial bounds, not a sustainable-workload result; the broader topology and overload policy remain open. See the [scheduler validation](validation/automatic-quarry-scheduling.md).
+These admission, obligation, notification, and fairness rules partially resolve **SIM-06**. Concrete limits for events, routing and deferred work, budget distribution between work classes and regions, bounded representation and retry of deferred admission, and client-request budgets remain to be designed and measured. Coordinate them with the common-clock slowdown policy and **SIM-03**, **SIM-08**, and **SIM-12**. The first quarry slice uses the shared executor, up to 256 scheduler examination units and 16 accepted starts per turn, with up to 128 due phase events before and after the client batch. It retains source queues, reverse warehouse supply links and separate read/retry/retention waits. These are initial bounds, not a sustainable mixed-economy result; the broader topology and signals from future schedulers remain open. The quarry controller and global feedback are implemented. See the [scheduler validation](validation/automatic-quarry-scheduling.md).
 
 ## Consistency of condition checks
 
@@ -762,6 +782,6 @@ This remains an architecture idea, not a selected mechanism. Acquiring and relea
 
 ## Whole-world operation and visible overload
 
-Simulation must support active work across the entire world, including distant areas. When system resources are insufficient, processing may be throttled and prioritized according to a policy still to be designed. This must preserve the [principles for time, observation, and overload](../DESIGN_PRINCIPLES.md#budget-memory-and-define-overload-behavior), including coordinated slowdown under sustained overload.
+Simulation must support active work across the entire world, including distant areas. The quarry prototype now has bounded scheduling and common-clock slowdown; policies for the wider economy remain to be designed. They must preserve the [principles for time, observation, and overload](../DESIGN_PRINCIPLES.md#budget-memory-and-define-overload-behavior), including coordinated slowdown under sustained overload.
 
-Persistent capacity shortages must be communicated through the [global overload feedback](#global-overload-feedback), including measured simulation speed and an unobtrusive warning. Exact notification thresholds, measurement windows, and UI layout are not selected.
+Persistent capacity shortages use the [global overload feedback](#global-overload-feedback), including measured simulation speed and an unobtrusive warning. The first prototype selects concrete thresholds, averaging and passive HUD layout; reference-hardware and mixed-economy acceptance remain open.

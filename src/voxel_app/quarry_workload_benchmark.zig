@@ -383,6 +383,7 @@ const Snapshot = struct {
     metrics: Bridge.Metrics = .{},
     first_job_due_ms: u64 = 0,
     rate_per_mille: u16 = 1_000,
+    clock_view: service_module.world_clock.View = .{},
     overloaded: bool = false,
     control_pressure: service_module.world_clock.Pressure = .{},
     reductions: u64 = 0,
@@ -398,6 +399,7 @@ const Snapshot = struct {
         self.time_ms = state.time.milliseconds;
         const clock = service.clockStatus();
         self.rate_per_mille = clock.rate_per_mille;
+        self.clock_view = clock.view;
         self.overloaded = clock.overloaded;
         self.control_pressure = clock.pressure;
         self.reductions = clock.reductions;
@@ -1010,9 +1012,9 @@ fn runCase(config: Config) !Outcome {
         max_capacity_quarries = @max(max_capacity_quarries, snapshot.capacity_quarries);
         if (config.report_ms != 0 and sampled_ms >= next_report_ms) {
             const interval = start.elapsed();
-            std.debug.print("quarry_interval sim_ms={d} wall_s={d:.3} process_cpu_s={d:.3} live={d} extracting={d} starts={d} finishes={d} handovers={d} due={d} oldest_overdue_ms={d} pending={d} ingress={d} durable_sequence={d} rate_per_mille={d} overload={} control_due_ms={d} control_admission_ms={d} control_authority_ms={d} reductions={d} probes={d}\n", .{
-                sampled_ms,              seconds(interval.wall), seconds(interval.cpu),            snapshot.live,                          snapshot.extracting,                    snapshot.starts - before.starts, snapshot.extraction_finishes - before.extraction_finishes, snapshot.handovers - before.handovers, snapshot.due_events, snapshot.oldest_overdue_ms, snapshot.pending_commands, snapshot.ingress, f.service.?.persistenceStatus().durable_sequence,
-                snapshot.rate_per_mille, snapshot.overloaded,    snapshot.control_pressure.due_ms, snapshot.control_pressure.admission_ms, snapshot.control_pressure.authority_ms, snapshot.reductions,             snapshot.probes,
+            std.debug.print("quarry_interval sim_ms={d} wall_s={d:.3} process_cpu_s={d:.3} live={d} extracting={d} starts={d} finishes={d} handovers={d} due={d} oldest_overdue_ms={d} pending={d} ingress={d} durable_sequence={d} rate_per_mille={d} overload={} control_due_ms={d} control_admission_ms={d} control_authority_ms={d} reductions={d} probes={d} speed_state={s} measured_per_mille={?d}\n", .{
+                sampled_ms,              seconds(interval.wall), seconds(interval.cpu),            snapshot.live,                          snapshot.extracting,                    snapshot.starts - before.starts, snapshot.extraction_finishes - before.extraction_finishes, snapshot.handovers - before.handovers, snapshot.due_events,                                                                                    snapshot.oldest_overdue_ms, snapshot.pending_commands, snapshot.ingress, f.service.?.persistenceStatus().durable_sequence,
+                snapshot.rate_per_mille, snapshot.overloaded,    snapshot.control_pressure.due_ms, snapshot.control_pressure.admission_ms, snapshot.control_pressure.authority_ms, snapshot.reductions,             snapshot.probes,                                           @tagName(snapshot.clock_view.state),   if (snapshot.clock_view.state == .running) @as(?u16, snapshot.clock_view.measured_per_mille) else null,
             });
             next_report_ms = sampled_ms +| config.report_ms;
         }
@@ -1304,6 +1306,61 @@ const RegressionFixture = struct {
         self.temporary.cleanup();
     }
 };
+
+test "quarry workload regression clock report uses one diagnostic cut instead of a separate HUD publication" {
+    var fixture: RegressionFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const Check = struct {
+        fn run(service: *Service, _: void) !void {
+            // No live producer exists in this controlled fixture. Supply different
+            // diagnostic/HUD generations explicitly to reproduce the split-read
+            // hazard without relying on a producer tick landing between calls.
+            service.clock_mutex.lockUncancelable(io);
+            const saved_mode = service.clock_mode;
+            const saved_driver = service.clock_driver;
+            const saved_overload = service.clock_overload;
+            const saved_view = service.clock_view.load(.monotonic);
+            service.clock_mode = .realtime;
+            service.clock_driver = .{ .rate_per_mille = 662 };
+            service.clock_driver.speed.record(std.time.ns_per_s, 610 * std.time.ns_per_ms);
+            service.clock_overload.overloaded = true;
+            service.clock_overload.probes = 1;
+            service.clock_view.store(@bitCast(service_module.world_clock.View{ .state = .warming }), .monotonic);
+            service.clock_mutex.unlock(io);
+            defer {
+                service.clock_mutex.lockUncancelable(io);
+                service.clock_mode = saved_mode;
+                service.clock_driver = saved_driver;
+                service.clock_overload = saved_overload;
+                service.clock_view.store(saved_view, .monotonic);
+                service.clock_mutex.unlock(io);
+            }
+            var running: Snapshot = .{};
+            try Snapshot.read(service, &running);
+            try std.testing.expectEqual(@as(u16, 662), running.rate_per_mille);
+            try std.testing.expectEqual(.running, running.clock_view.state);
+            try std.testing.expectEqual(@as(u10, 610), running.clock_view.measured_per_mille);
+            try std.testing.expect(running.overloaded and running.clock_view.overloaded);
+            try std.testing.expectEqual(@as(u64, 1), running.probes);
+
+            service.clock_mutex.lockUncancelable(io);
+            service.clock_driver.paused = true;
+            service.clock_driver.rate_per_mille = 1_000;
+            service.clock_overload.overloaded = false;
+            service.clock_view.store(@bitCast(running.clock_view), .monotonic);
+            service.clock_mutex.unlock(io);
+            var paused: Snapshot = .{};
+            try Snapshot.read(service, &paused);
+            try std.testing.expectEqual(@as(u16, 1_000), paused.rate_per_mille);
+            try std.testing.expectEqual(.paused, paused.clock_view.state);
+            try std.testing.expectEqual(@as(u10, 0), paused.clock_view.measured_per_mille);
+            try std.testing.expect(!paused.overloaded and !paused.clock_view.overloaded);
+            try std.testing.expectEqual(null, service.clockStatus().measured_per_mille);
+        }
+    };
+    try onWorker(fixture.world.service.?, {}, Check.run);
+}
 
 test "quarry workload regression staggered enables wait for executor time when the admitted clock is ahead" {
     var fixture: RegressionFixture = undefined;

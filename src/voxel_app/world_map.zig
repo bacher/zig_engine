@@ -14,6 +14,7 @@ pub const View = struct {
     spectator: ?Pose = null,
     teleport_status: ?[]const u8 = null,
     teleport_pending: bool = false,
+    bottom_inset: f32 = 0, // Reserved gameplay HUD lane, in GUI display units.
 };
 pub const Action = struct { close: bool = false, teleport_xy: ?[2]f64 = null };
 
@@ -104,7 +105,8 @@ fn panelLayout(screen: [2]f32, world_size: [2]u32, scale: f32) ?Panel {
 fn drawPanel(texture: ?zgui.TextureRef, layout: *const engine.WorldLayout, view: View) Action {
     const screen = zgui.io.getDisplaySize();
     const scale = zgui.getStyle().font_scale_dpi;
-    const panel = panelLayout(screen, .{ layout.size_in_blocks[0], layout.size_in_blocks[1] }, scale) orelse return .{};
+    const available_screen: [2]f32 = .{ screen[0], @max(0, screen[1] - @max(0, view.bottom_inset)) };
+    const panel = panelLayout(available_screen, .{ layout.size_in_blocks[0], layout.size_in_blocks[1] }, scale) orelse return .{};
     zgui.setNextWindowPos(.{ .x = panel.window.position[0], .y = panel.window.position[1] });
     zgui.setNextWindowSize(.{ .w = panel.window.size[0], .h = panel.window.size[1] });
     zgui.setNextWindowFocus();
