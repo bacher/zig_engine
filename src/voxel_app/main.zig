@@ -191,20 +191,28 @@ const Game = struct {
     saved_game_objects: std.StringHashMapUnmanaged(*GameObject) = .empty,
     saved_game_object_groups: std.StringHashMapUnmanaged(*GameObjectGroup) = .empty,
 
-    fn clearToolInputs(game: *Game) void {
+    fn clearEditInputs(game: *Game) void {
         game.block_interaction.loseFocus();
         game.blueprint_tool.press.loseFocus();
         game.extraction_click = false;
         game.warehouse_tool.cancelHold();
         game.tool_commands.clearRetainingCapacity();
+        game.clearBlockFocus();
+    }
+
+    fn clearToolInputs(game: *Game) void {
+        game.clearEditInputs();
         game.jump_requested = false;
         game.engine.input_controller.cursor_position_delta = .{ 0, 0 };
         if (game.player) |*player| player.resetJumpInput();
-        game.clearBlockFocus();
     }
 
     fn updateBlueprintInputBlock(game: *Game) void {
         game.clearToolInputs();
+        game.updateGameplayInputBlock();
+    }
+
+    fn updateGameplayInputBlock(game: *Game) void {
         game.engine.setGameplayInputBlocked(game.overlay != .none or game.blueprint_tool.controlsBlocked() or game.warehouse_tool.dialog != null or game.extraction_draft.stage == .confirmation or game.quarry_management_open);
     }
 
@@ -220,12 +228,14 @@ const Game = struct {
         game.extraction_mouse_needs_release = game.extraction_mouse_needs_release or game.block_interaction.mouse_down;
         game.extraction_draft.enter();
         game.extraction_status = null;
-        game.updateBlueprintInputBlock();
+        game.clearEditInputs();
+        game.updateGameplayInputBlock();
     }
 
     fn leaveExtractionDraft(game: *Game) void {
         game.extraction_draft.leave();
-        game.updateBlueprintInputBlock();
+        game.clearEditInputs();
+        game.updateGameplayInputBlock();
     }
 
     fn backToExtractionBox(game: *Game) void {
@@ -1648,17 +1658,16 @@ const Game = struct {
         // UI captures controls without suspending gravity or terrain collisions.
         var player_input: player_module.Input = .{};
         if (!engine.gameplay_input_blocked) {
-            if (!game.extraction_draft.active() or game.extraction_draft.aims()) player.look(input.cursor_position_delta);
-            if (!game.extraction_draft.active()) {
-                const forward = @as(i8, @intFromBool(input.isKeyPressed(.w))) - @as(i8, @intFromBool(input.isKeyPressed(.s)));
-                const right = @as(i8, @intFromBool(input.isKeyPressed(.d))) - @as(i8, @intFromBool(input.isKeyPressed(.a)));
-                player_input = .{
-                    .forward = @floatFromInt(forward),
-                    .right = @floatFromInt(right),
-                    .jump_pressed = game.jump_requested,
-                    .jump_down = input.isKeyPressed(.space),
-                };
-            }
+            // Depth selection owns mouse motion; the other in-world stages allow looking.
+            if (game.extraction_draft.stage != .depth) player.look(input.cursor_position_delta);
+            const forward = @as(i8, @intFromBool(input.isKeyPressed(.w))) - @as(i8, @intFromBool(input.isKeyPressed(.s)));
+            const right = @as(i8, @intFromBool(input.isKeyPressed(.d))) - @as(i8, @intFromBool(input.isKeyPressed(.a)));
+            player_input = .{
+                .forward = @floatFromInt(forward),
+                .right = @floatFromInt(right),
+                .jump_pressed = game.jump_requested,
+                .jump_down = input.isKeyPressed(.space),
+            };
         }
         const result = player.update(&game.world.?, player_input, elapsed, engine.time) catch |err| {
             std.debug.print("player update failed: {}\n", .{err});
@@ -3403,17 +3412,12 @@ fn onCloseRequest(_: *Engine, game_opaque: *anyopaque) bool {
 
 fn onGameplayInputChanged(engine: *Engine, game_opaque: *anyopaque) void {
     const game: *Game = @ptrCast(@alignCast(game_opaque));
-    game.block_interaction.loseFocus();
-    game.blueprint_tool.press.loseFocus();
-    game.extraction_click = false;
-    game.warehouse_tool.cancelHold();
-    game.tool_commands.clearRetainingCapacity();
+    game.clearEditInputs();
     game.jump_requested = false;
     if (game.player) |*player| {
         player.resetJumpInput();
         if (!engine.gameplay_input_blocked) player.terrainChanged();
     }
-    game.clearBlockFocus();
 }
 
 fn onPauseChanged(engine: *Engine, game_opaque: *anyopaque) void {
@@ -3466,6 +3470,7 @@ fn handleUIKeyPress(game: *Game, key_params: KeyParams) bool {
             .g => if (!key_params.mods.control) game.leaveExtractionDraft(),
             .e => game.extraction_key_needs_release = true,
             .enter, .kp_enter => if (game.extraction_draft.openConfirmation(game.layout().size_in_blocks)) game.updateBlueprintInputBlock(),
+            .w, .a, .s, .d, .space => return game.extraction_draft.stage == .confirmation,
             else => {},
         }
         return true;
@@ -3525,8 +3530,8 @@ fn handleUIKeyPress(game: *Game, key_params: KeyParams) bool {
 }
 
 fn handleKeyPress(game: *Game, key_params: KeyParams) void {
-    if (game.exit_requested or game.engine.gameplay_input_blocked or game.extraction_draft.active()) return;
-    if (game.blueprint_tool.mode != .none and key_params.key != .space) return;
+    if (game.exit_requested or game.engine.gameplay_input_blocked) return;
+    if ((game.blueprint_tool.mode != .none or game.extraction_draft.active()) and key_params.key != .space) return;
     switch (key_params.key) {
         .x => if (game.control_mode == .spectator) game.queueBlockAction(.remove),
         .e => if (!key_params.mods.control and !game.extraction_key_needs_release) {
@@ -8730,6 +8735,235 @@ test "extraction draft targets the surface, keeps anchor height, and renders bur
     game.updateExtractionTool();
     try std.testing.expectEqual(.ready, game.extraction_draft.stage);
     try std.testing.expectEqual(@as(u32, 1), game.extraction_draft.bounds.?.size[2]);
+}
+
+test "extraction draft keeps WASD movement and stage-specific mouse controls through normal input" {
+    const left: MouseButtonParams = .{ .button = .left, .mods = .{} };
+    for ([_]ExtractionDraft.Stage{ .anchor, .footprint, .depth, .ready }, 0..) |stage, clicks| {
+        var fixture: StreamingTest = .{};
+        fixture.init();
+        defer fixture.deinit();
+        try fixture.preparePlayerToolTest();
+        const game = &fixture.game;
+        try std.testing.expect(handleUIKeyPress(game, .{ .key = .g, .mods = .{} }));
+        for (0..clicks) |_| {
+            handleMouseButtonPress(game, left);
+            handleMouseButtonRelease(game, left);
+            game.updateExtractionTool();
+        }
+        try std.testing.expectEqual(stage, game.extraction_draft.stage);
+        game.player = PlayerController.init(std.testing.allocator, .{ 0.5, 0.5, 0 });
+        game.player.?.applyCamera(&fixture.camera);
+        fixture.engine.frame_delta = 0.1;
+        for ([_]struct { key: zglfw.Key, axis: usize, direction: f64 }{
+            .{ .key = .w, .axis = 1, .direction = 1 },
+            .{ .key = .s, .axis = 1, .direction = -1 },
+            .{ .key = .d, .axis = 0, .direction = 1 },
+            .{ .key = .a, .axis = 0, .direction = -1 },
+        }) |movement| {
+            const before = game.player.?.position;
+            const key: KeyParams = .{ .key = movement.key, .mods = .{} };
+            try fixture.input.pressed_keys.put(key.key, {});
+            try std.testing.expect(!handleUIKeyPress(game, key));
+            handleKeyPress(game, key);
+            fixture.engine.time += fixture.engine.frame_delta;
+            game.updateGameplay(false);
+            game.updateExtractionTool();
+            var expected: [3]f64 = before;
+            expected[movement.axis] += movement.direction * player_module.walk_speed * fixture.engine.frame_delta;
+            inline for (0..3) |axis| try std.testing.expectApproxEqAbs(expected[axis], game.player.?.position[axis], 0.000001);
+            try fixture.input.release_queue.put(key.key, {});
+            handleKeyRelease(game, key);
+            fixture.input.flushQueue();
+        }
+        try std.testing.expect(!fixture.engine.gameplay_input_blocked);
+        try std.testing.expectEqual(.always, fixture.input.cursor_capture);
+
+        const bounds = game.extraction_draft.bounds;
+        fixture.engine.frame_delta = 0;
+        fixture.input.cursor_position_delta = .{ 12, 24 };
+        game.updateGameplay(false);
+        game.updateExtractionTool();
+        if (stage == .depth) {
+            try std.testing.expectEqual(@as(f32, 0), game.player.?.yaw);
+            try std.testing.expectEqual(@as(f32, 0), game.player.?.pitch);
+            const deeper = game.extraction_draft.bounds.?;
+            try std.testing.expectEqual(@as(u32, 3), deeper.size[2]);
+            try std.testing.expectEqual(bounds.?.min[2], deeper.min[2] + deeper.size[2] - 1);
+            try std.testing.expectEqual(bounds.?.size[0], deeper.size[0]);
+            try std.testing.expectEqual(bounds.?.size[1], deeper.size[1]);
+        } else {
+            try std.testing.expect(game.player.?.yaw != 0 and game.player.?.pitch != 0);
+            if (stage == .ready) try std.testing.expectEqualDeep(bounds, game.extraction_draft.bounds);
+        }
+
+        // Selection continues to own tools and mode/overlay changes.
+        for ([_]zglfw.Key{ .e, .q, .m, .z, .b, .tab, .x, .one }) |key| {
+            const params: KeyParams = .{ .key = key, .mods = .{} };
+            try std.testing.expect(handleUIKeyPress(game, params));
+            handleKeyPress(game, params);
+        }
+        handleMouseButtonPress(game, .{ .button = .right, .mods = .{} });
+        try std.testing.expectEqual(.player, game.control_mode);
+        try std.testing.expectEqual(.none, game.overlay);
+        try std.testing.expectEqual(.none, game.blueprint_tool.mode);
+        try std.testing.expectEqual(null, game.warehouse_tool.dialog);
+        try std.testing.expectEqual(null, game.block_interaction.requested);
+        try std.testing.expectEqual(null, game.block_interaction.holding);
+        try std.testing.expectEqual(@as(usize, 0), game.tool_commands.items.len);
+        try std.testing.expectEqual(@as(usize, 0), game.world.?.pending_operations.items.len);
+    }
+}
+
+test "extraction draft preserves quick-tap and held Space jumps and discards edges on focus loss" {
+    const left: MouseButtonParams = .{ .button = .left, .mods = .{} };
+    for ([_]ExtractionDraft.Stage{ .anchor, .footprint, .depth, .ready }, 0..) |stage, clicks| {
+        for ([_]bool{ false, true }) |held| {
+            var fixture: StreamingTest = .{};
+            fixture.init();
+            defer fixture.deinit();
+            try fixture.preparePlayerToolTest();
+            const game = &fixture.game;
+            try std.testing.expect(handleUIKeyPress(game, .{ .key = .g, .mods = .{} }));
+            for (0..clicks) |_| {
+                handleMouseButtonPress(game, left);
+                handleMouseButtonRelease(game, left);
+                game.updateExtractionTool();
+            }
+            try std.testing.expectEqual(stage, game.extraction_draft.stage);
+            game.player = PlayerController.init(std.testing.allocator, .{ 0.5, 0.5, 0 });
+            const space: KeyParams = .{ .key = .space, .mods = .{} };
+            try std.testing.expect(!handleUIKeyPress(game, space));
+            handleKeyPress(game, space);
+            if (held) try fixture.input.pressed_keys.put(.space, {}) else handleKeyRelease(game, space);
+            fixture.engine.frame_delta = 0.1;
+            fixture.engine.time = fixture.engine.frame_delta;
+            game.updateGameplay(false);
+            try std.testing.expectApproxEqAbs(player_module.jump_speed * 0.1 - 0.5 * player_module.gravity * 0.1 * 0.1, game.player.?.position[2], 0.000001);
+            try std.testing.expect(!game.jump_requested);
+            const jumped = game.player.?.position;
+            handleKeyPress(game, space);
+            fixture.input.focused = false;
+            game.updateGameplay(false);
+            try std.testing.expect(!game.jump_requested);
+            try std.testing.expectEqualDeep(jumped, game.player.?.position);
+            fixture.input.focused = true;
+            fixture.input.focus_changed = true;
+            game.updateGameplay(false);
+            try std.testing.expectEqualDeep(jumped, game.player.?.position);
+            fixture.input.focus_changed = false;
+            for (0..20) |_| {
+                fixture.engine.time += fixture.engine.frame_delta;
+                game.updateGameplay(false);
+            }
+            try std.testing.expect(game.player.?.grounded);
+            try std.testing.expectApproxEqAbs(@as(f64, 0), game.player.?.position[2], 0.000001);
+            try std.testing.expectEqual(@as(f64, 0), game.player.?.vertical_velocity);
+        }
+    }
+}
+
+test "extraction draft entry and cancellation preserve held walking climbing and a queued jump" {
+    for ([_]bool{ false, true }) |leaving| {
+        for ([_]bool{ false, true }) |held| {
+            var fixture: StreamingTest = .{};
+            fixture.init();
+            defer fixture.deinit();
+            try fixture.preparePlayerToolTest();
+            const game = &fixture.game;
+            const g: KeyParams = .{ .key = .g, .mods = .{} };
+            if (leaving) try std.testing.expect(handleUIKeyPress(game, g));
+            game.player = PlayerController.init(std.testing.allocator, .{ 1.5, 0.5, 0 });
+            try fixture.input.pressed_keys.put(.w, {});
+            const space: KeyParams = .{ .key = .space, .mods = .{} };
+            try std.testing.expect(!handleUIKeyPress(game, space));
+            handleKeyPress(game, space);
+            if (held) {
+                try fixture.input.pressed_keys.put(.space, {});
+                fixture.engine.frame_delta = player_module.climb_hold_seconds + 0.05;
+                fixture.engine.time = fixture.engine.frame_delta;
+                game.updateGameplay(false);
+                try std.testing.expect(game.player.?.auto_climb);
+            } else handleKeyRelease(game, space);
+            const before = game.player.?.position;
+            const velocity = if (held) game.player.?.vertical_velocity else player_module.jump_speed;
+            const held_seconds = game.player.?.space_held_seconds;
+            try std.testing.expect(handleUIKeyPress(game, g));
+            try std.testing.expectEqual(!leaving, game.extraction_draft.active());
+            try std.testing.expectEqual(!held, game.jump_requested);
+            try std.testing.expectEqual(held, game.player.?.auto_climb);
+            try std.testing.expectEqual(held_seconds, game.player.?.space_held_seconds);
+            fixture.engine.frame_delta = 0.1;
+            fixture.engine.time += fixture.engine.frame_delta;
+            game.updateGameplay(false);
+            try std.testing.expectApproxEqAbs(before[1] + player_module.walk_speed * 0.1, game.player.?.position[1], 0.000001);
+            try std.testing.expectApproxEqAbs(before[2] + velocity * 0.1 - 0.5 * player_module.gravity * 0.1 * 0.1, game.player.?.position[2], 0.000001);
+            if (held) {
+                try std.testing.expect(game.player.?.auto_climb);
+                try std.testing.expectApproxEqAbs(held_seconds + 0.1, game.player.?.space_held_seconds, 0.000001);
+            }
+        }
+    }
+}
+
+test "extraction confirmation captures movement and jump edges while physics continues without replay" {
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    try fixture.preparePlayerToolTest();
+    const game = &fixture.game;
+    const space: KeyParams = .{ .key = .space, .mods = .{} };
+    const escape: KeyParams = .{ .key = .escape, .mods = .{} };
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .g, .mods = .{} }));
+    game.extraction_draft.stage = .ready;
+    game.extraction_draft.bounds = .{ .min = StreamingTest.toolTarget(), .size = .{ 1, 1, 1 } };
+    const bounds = game.extraction_draft.bounds;
+    game.player = PlayerController.init(std.testing.allocator, .{ 0.5, 0.5, 0 });
+    try fixture.input.pressed_keys.put(.w, {});
+    try fixture.input.pressed_keys.put(.space, {});
+    try std.testing.expect(!handleUIKeyPress(game, space));
+    handleKeyPress(game, space);
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .enter, .mods = .{} }));
+    try std.testing.expect(fixture.engine.gameplay_input_blocked and !fixture.engine.paused);
+    try std.testing.expectEqual(.never, fixture.input.cursor_capture);
+    try std.testing.expect(!game.jump_requested);
+    for ([_]zglfw.Key{ .w, .a, .s, .d, .space }) |key| {
+        const params: KeyParams = .{ .key = key, .mods = .{} };
+        try std.testing.expect(handleUIKeyPress(game, params));
+        handleKeyPress(game, params);
+    }
+    handleMouseButtonPress(game, .{ .button = .left, .mods = .{} });
+    handleMouseButtonRelease(game, .{ .button = .left, .mods = .{} });
+    fixture.input.cursor_position_delta = .{ 20, 30 };
+    fixture.engine.frame_delta = 0.1;
+    fixture.engine.time = fixture.engine.frame_delta;
+    game.updateGameplay(false);
+    game.updateExtractionTool();
+    try std.testing.expectEqualDeep(Position{ 0.5, 0.5, 0 }, game.player.?.position);
+    try std.testing.expectEqual(@as(f32, 0), game.player.?.yaw);
+    try std.testing.expectEqual(@as(f32, 0), game.player.?.pitch);
+    try std.testing.expectEqualDeep(bounds, game.extraction_draft.bounds);
+    // Releasing movement inside the dialog must take effect on return to the box.
+    try fixture.input.release_queue.put(.w, {});
+    try fixture.input.release_queue.put(.space, {});
+    handleKeyRelease(game, space);
+    try std.testing.expect(handleUIKeyPress(game, escape));
+    try std.testing.expectEqual(.ready, game.extraction_draft.stage);
+    try std.testing.expect(!fixture.engine.gameplay_input_blocked);
+    try std.testing.expectEqual(.always, fixture.input.cursor_capture);
+    try std.testing.expectEqualDeep([2]f32{ 0, 0 }, fixture.input.cursor_position_delta);
+    fixture.engine.time += fixture.engine.frame_delta;
+    game.updateGameplay(false);
+    try std.testing.expectEqualDeep(Position{ 0.5, 0.5, 0 }, game.player.?.position);
+    try std.testing.expect(!game.jump_requested);
+    // Gravity remains live while confirmation owns the controls.
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .enter, .mods = .{} }));
+    game.player.?.position[2] = 0.5;
+    fixture.engine.time += fixture.engine.frame_delta;
+    game.updateGameplay(false);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.45), game.player.?.position[2], 0.000001);
+    try std.testing.expectEqual(null, game.block_interaction.holding);
+    try std.testing.expectEqual(@as(usize, 0), game.world.?.pending_operations.items.len);
 }
 
 test "extraction draft cancels ordinary holds and consumes E and Mouse1 until release" {

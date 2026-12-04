@@ -37,10 +37,14 @@ automatically seek current warehouse demand, commit a real extraction/haul task,
 recover both phases. Regional task publication is implemented under [T7](../../docs/validation/regional-quarry-jobs.md).
 
 - R1. Pressing G during gameplay enters extraction selection. Use the blueprint-style frame
-  and show the current step and its controls in the upper-right HUD. Entering cancels any unfinished ordinary mining or placement hold. The draft
-  and dialog own mouse and keyboard interaction (including E). On exit a held control
-  must be released and pressed again before it can start an ordinary edit. Already
-  submitted commands still receive their authoritative result.
+  and show the current step and its controls in the upper-right HUD. Entering cancels any
+  unfinished ordinary mining or placement hold. W/A/S/D walking, Space jumping and held
+  climbing remain available throughout selection, including after the box is fixed.
+  Entering or canceling the in-world draft preserves held movement and pending jump presses.
+  Mouse look remains available except during depth selection, which owns mouse motion.
+  The draft owns editing and other tool shortcuts (including E). On exit a held editing
+  control must be released and pressed again before it can start an ordinary edit.
+  Already submitted commands still receive their authoritative result.
 - R2. Click a surface block to anchor the first corner. Move the pointer to extend an
   inclusive XY rectangle in either direction on the anchor's horizontal plane. Click to
   fix the opposite corner. Choose the shorter wrapped X displacement from the anchor
@@ -55,7 +59,10 @@ recover both phases. Regional task publication is implemented under [T7](../../d
 - R4. Enter opens the quarry confirmation dialog. Every occupied cell must yield a material
   a warehouse can store; the quarry has no material filter.
   Tell the player that placement stays blocked throughout the box after exhaustion and that v1
-  has no action to remove the zone. Escape returns to the box. Canceling leaves the world untouched.
+  has no action to remove the zone. The dialog releases the cursor and blocks movement,
+  look, and tools while player physics continue. Jump presses and mouse motion captured
+  by the dialog must not replay when it closes. Escape returns to the box. Canceling
+  leaves the world untouched.
 - R5. On confirmation the authority validates the current bounds, claims, and every
   nonair physical block's ordinary mining outcome, warehouse cargo eligibility, and shared
   NPC extraction duration. Reject the whole selection for unsupported contents, including
@@ -530,6 +537,9 @@ The shared values live in [extraction_timing.zig](../../src/voxel_app/extraction
   5×5×8. Reversing mouse movement can reduce it to one layer.
 - AC3. GIVEN a fixed box WHEN Enter opens confirmation THEN the player can submit a quarry
   whose occupied blocks yield warehouse cargo or return to the box. Canceling leaves no claim.
+  Walking and quick-tap or held Space jumps work in every in-world selection stage;
+  mouse look also works before and after depth selection. The confirmation dialog blocks
+  those controls while gravity and collisions continue, without replaying captured input.
 - AC4. GIVEN a box containing grass, sand, stone, ore, placed planks, and air WHEN confirmed
   THEN simulation owns every occupied cell and the physical view stays identical. If any
   selected block instead has an unsupported outcome, including leaves, water, or canonical
@@ -757,8 +767,9 @@ Its allocation-failure sweep also checks sparse ownership, frontier reconstructi
 and soil deadlines. The obsolete resource-mask byte has been absent since format 10.
 
 The game tests exercise the G sequence from a surface hit through the confirmation dialog,
-including a buried 5×5×8 preview, release of held controls, and confirmation through the
-world service. The service tests excavate a 5×5×8 mixed shaft and a 5×5×32 natural-stone
+including a buried 5×5×8 preview, walking and jumping during selection, stage-specific
+mouse controls, modal input capture, release of held editing controls, and confirmation
+through the world service. The service tests excavate a 5×5×8 mixed shaft and a 5×5×32 natural-stone
 shaft, inspect the resulting walls and floor, and reject mining the pallet's support.
 
 Restart tests cover a partially mined zone spanning the wrapped X seam, a road slope
