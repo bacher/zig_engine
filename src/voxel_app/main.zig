@@ -8865,30 +8865,44 @@ test "extraction draft preserves quick-tap and held Space jumps and discards edg
 
 test "extraction draft entry and cancellation preserve held walking climbing and a queued jump" {
     for ([_]bool{ false, true }) |leaving| {
-        var fixture: StreamingTest = .{};
-        fixture.init();
-        defer fixture.deinit();
-        try fixture.preparePlayerToolTest();
-        const game = &fixture.game;
-        const g: KeyParams = .{ .key = .g, .mods = .{} };
-        if (leaving) try std.testing.expect(handleUIKeyPress(game, g));
-        game.player = PlayerController.init(std.testing.allocator, .{ 0.5, 0.5, 0 });
-        game.player.?.space_held_seconds = player_module.climb_hold_seconds;
-        game.player.?.auto_climb = true;
-        try fixture.input.pressed_keys.put(.w, {});
-        const space: KeyParams = .{ .key = .space, .mods = .{} };
-        try std.testing.expect(!handleUIKeyPress(game, space));
-        handleKeyPress(game, space);
-        handleKeyRelease(game, space);
-        try std.testing.expect(handleUIKeyPress(game, g));
-        try std.testing.expectEqual(!leaving, game.extraction_draft.active());
-        try std.testing.expect(game.jump_requested and game.player.?.auto_climb);
-        try std.testing.expectEqual(player_module.climb_hold_seconds, game.player.?.space_held_seconds);
-        fixture.engine.frame_delta = 0.1;
-        fixture.engine.time = fixture.engine.frame_delta;
-        game.updateGameplay(false);
-        try std.testing.expectApproxEqAbs(@as(f64, 1), game.player.?.position[1], 0.000001);
-        try std.testing.expectApproxEqAbs(player_module.jump_speed * 0.1 - 0.5 * player_module.gravity * 0.1 * 0.1, game.player.?.position[2], 0.000001);
+        for ([_]bool{ false, true }) |held| {
+            var fixture: StreamingTest = .{};
+            fixture.init();
+            defer fixture.deinit();
+            try fixture.preparePlayerToolTest();
+            const game = &fixture.game;
+            const g: KeyParams = .{ .key = .g, .mods = .{} };
+            if (leaving) try std.testing.expect(handleUIKeyPress(game, g));
+            game.player = PlayerController.init(std.testing.allocator, .{ 1.5, 0.5, 0 });
+            try fixture.input.pressed_keys.put(.w, {});
+            const space: KeyParams = .{ .key = .space, .mods = .{} };
+            try std.testing.expect(!handleUIKeyPress(game, space));
+            handleKeyPress(game, space);
+            if (held) {
+                try fixture.input.pressed_keys.put(.space, {});
+                fixture.engine.frame_delta = player_module.climb_hold_seconds + 0.05;
+                fixture.engine.time = fixture.engine.frame_delta;
+                game.updateGameplay(false);
+                try std.testing.expect(game.player.?.auto_climb);
+            } else handleKeyRelease(game, space);
+            const before = game.player.?.position;
+            const velocity = if (held) game.player.?.vertical_velocity else player_module.jump_speed;
+            const held_seconds = game.player.?.space_held_seconds;
+            try std.testing.expect(handleUIKeyPress(game, g));
+            try std.testing.expectEqual(!leaving, game.extraction_draft.active());
+            try std.testing.expectEqual(!held, game.jump_requested);
+            try std.testing.expectEqual(held, game.player.?.auto_climb);
+            try std.testing.expectEqual(held_seconds, game.player.?.space_held_seconds);
+            fixture.engine.frame_delta = 0.1;
+            fixture.engine.time += fixture.engine.frame_delta;
+            game.updateGameplay(false);
+            try std.testing.expectApproxEqAbs(before[1] + player_module.walk_speed * 0.1, game.player.?.position[1], 0.000001);
+            try std.testing.expectApproxEqAbs(before[2] + velocity * 0.1 - 0.5 * player_module.gravity * 0.1 * 0.1, game.player.?.position[2], 0.000001);
+            if (held) {
+                try std.testing.expect(game.player.?.auto_climb);
+                try std.testing.expectApproxEqAbs(held_seconds + 0.1, game.player.?.space_held_seconds, 0.000001);
+            }
+        }
     }
 }
 
