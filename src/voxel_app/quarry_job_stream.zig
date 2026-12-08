@@ -28,7 +28,7 @@ pub const Record = struct {
     arrival_due_ms: u64,
 
     pub fn from(delivery: deliveries.Delivery, bounds: zones.Bounds, geometry: warehouse_layout.Geometry) Record {
-        const job = delivery.quarry.?;
+        const job = delivery.work.quarry;
         return .{
             .identity = .{ .world_session = delivery.intent.source.world_session, .id = delivery.id },
             .quarry = delivery.intent.source,

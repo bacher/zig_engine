@@ -5,7 +5,7 @@ jobs. Ordinary enabled quarry and warehouse registrations are sufficient; no cli
 command, simulation subscription or injected job is needed. The game no longer launches
 the dirt put/remove demo. The [regional observation milestone](regional-quarry-jobs.md)
 now supplies client job baselines/updates. Overload UI, finite food, pathfinding and NPC
-graphics remain later milestones. Current format 15 adds [sparse delivery retirement](completed-delivery-retirement.md); the original scheduling slice left format 14 unchanged.
+graphics remain later milestones. Format 15 added [sparse delivery retirement](completed-delivery-retirement.md); the original scheduling slice left format 14 unchanged.
 
 The executor owns `quarry_scheduler.zig`. It retains the current top layer, a monotonic
 horizontal discovery cursor and source queues grouped by yielded material. Each visit

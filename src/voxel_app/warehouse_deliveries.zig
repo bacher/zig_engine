@@ -4,6 +4,7 @@ const std = @import("std");
 pub const Identity = @import("construction_state.zig").Identity;
 pub const BlockType = @import("engine").voxel_chunk.BlockType;
 pub const quarry_jobs = @import("quarry_jobs.zig");
+pub const construction_jobs = @import("construction_jobs.zig");
 
 /// Combined worldwide accepted cargo/work capacity. Storage and nonpersistent
 /// authority share this default; containers still grow only with actual work.
@@ -21,17 +22,33 @@ pub const Delivery = struct {
     intent: Intent,
     cargo: u16,
     remaining_promise: u16,
-    quarry: ?quarry_jobs.Schedule = null,
+    work: union(enum) { transfer, quarry: quarry_jobs.Schedule, construction: construction_jobs.Schedule } = .transfer,
+
+    pub fn quarrySchedule(self: Delivery) ?quarry_jobs.Schedule {
+        return switch (self.work) {
+            .quarry => |schedule| schedule,
+            else => null,
+        };
+    }
+
+    pub fn constructionSchedule(self: Delivery) ?construction_jobs.Schedule {
+        return switch (self.work) {
+            .construction => |schedule| schedule,
+            else => null,
+        };
+    }
 
     pub fn validate(self: Delivery, next_id: u64) Error!void {
         if (self.id == 0 or self.id >= next_id or self.intent.quantity == 0 or !self.intent.material.canStoreInWarehouse()) return error.InvalidDeliveryState;
-        if ((self.intent.source.kind == .quarry) != (self.quarry != null) or
+        if ((self.intent.source.kind == .quarry) != (self.work == .quarry) or
             (self.intent.source.kind != .quarry and self.intent.source.kind != .warehouse) or
-            self.intent.destination.kind != .warehouse) return error.InvalidDeliveryState;
-        if (self.quarry != null) {
+            (self.intent.destination.kind == .construction) != (self.work == .construction) or
+            (self.intent.destination.kind != .warehouse and self.intent.destination.kind != .construction)) return error.InvalidDeliveryState;
+        if (self.work == .quarry) {
             if (self.intent.quantity != 1 or self.intent.source.lifetime != self.intent.source.id) return error.InvalidDeliveryState;
         }
-        if (self.cargo != self.intent.quantity or self.remaining_promise != self.intent.quantity) return error.InvalidDeliveryState;
+        if (self.work == .construction and self.intent.quantity != 1) return error.InvalidDeliveryState;
+        if (self.cargo != self.intent.quantity or self.remaining_promise != (if (self.work == .construction) @as(u16, 0) else self.intent.quantity)) return error.InvalidDeliveryState;
     }
 };
 
@@ -101,3 +118,14 @@ pub const Store = struct {
         }
     }
 };
+
+test "construction job tagged payload preserves the quarry-only native record size" {
+    const Previous = struct {
+        id: u64,
+        intent: Intent,
+        cargo: u16,
+        remaining_promise: u16,
+        quarry: ?quarry_jobs.Schedule,
+    };
+    try std.testing.expectEqual(@sizeOf(Previous), @sizeOf(Delivery));
+}

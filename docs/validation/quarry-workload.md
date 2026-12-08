@@ -337,7 +337,7 @@ The completed-ID retention experiment is recorded in
 [the retirement report](completed-delivery-retirement.md), preserving duplicate
 recognition and coherent saves with this exact offered work, consumer interval and
 client interests. At this baseline the active record cap remained 4,096 and the
-warehouse/task image was limited to 2 MiB. Current format 15 uses
+warehouse/task image was limited to 2 MiB. Format 15 introduced
 122 encoded bytes per quarry job plus 51 bytes per warehouse and a 48-byte header;
 the historical format-14 baseline used 123 bytes per job. One hundred thousand
 current jobs alone would require 12,200,048 encoded bytes before warehouse records.

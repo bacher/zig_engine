@@ -23,7 +23,7 @@ reservations, extraction concurrency, and material-dependent timing. This scope 
 
 The [durable authority slice](validation/durable-quarry-jobs.md) is implemented: an
 internal executor request can start one job, and the common clock completes its
-extraction and haul phases with no observers. Save format 15 recovers its source,
+extraction and haul phases with no observers. The [current save format](../specs/formats/world-persistence-v1.md) recovers its source,
 cargo, promise, phase and schedule together with the quarry mode. Player-accessible
 [quarry Stop/Enable](validation/quarry-stop-enable.md) is implemented. The
 [automatic scheduler](validation/automatic-quarry-scheduling.md) now starts real jobs
@@ -224,6 +224,54 @@ Report errors per relevant boundary operation and world-hour, accumulated drift,
 and repeatable failure patterns; exercise retries, contention, capture, and crash recovery.
 Resource loss is distinct from coherent rollback of unsaved progress, and neither licenses
 unsafe concurrent memory access.
+
+### Automatic delivery and installation at a construction site
+
+The authority accepts an explicit dispatch and processes its installation deadline
+in an unobserved world. Automatic selection of the next ready target and warehouse
+is the next integration step. The following rules govern both paths.
+
+An applied blueprint requests one matching block for each ready target. A target is
+ready when it is pending, has no accepted builder, and passes the ordinary physical
+blueprint placement check. A newly installed block can make another target ready,
+including one in a neighboring site. A warehouse gaining stock can satisfy an
+outstanding request. Process these changes in bounded batches, including in regions
+with no players.
+
+Use the [whole-site supply range and actual work cell](#supply-reach-and-actual-haul-distance)
+to choose the nearest enabled warehouse with the material in stock. At dispatch,
+withdraw one item, claim that particular blueprint cell, and reserve one physical place
+at the source for a possible refund. The cargo belongs to the job until installation
+or refund. A player who gets there first can fill an unclaimed cell. Once dispatch
+succeeds, a competing placement in that cell leaves the player's item in hand.
+
+One site can have `max(1, round(width * length / 5))` active jobs. Width and length
+are the horizontal dimensions of the site. Each job occupies its place from dispatch
+through installation or cancellation. The common simulation clock supplies three
+timestamps for client observation:
+
+| Timestamp | Effect |
+| --- | --- |
+| Dispatch | Charge operating costs and start carrying the material from the warehouse pickup cell. Food is unlimited in this version. |
+| Arrival | The worker reaches the target and starts mounting the block. Travel uses the agreed displacement and directional food formulas from pickup to target. |
+| Installation deadline | Three simulation seconds after arrival for every material. The executor can handle both phases with one deadline event. |
+
+The cell remains physical air until the installation commits. A player or another
+task may build above or beside it whenever existing physical neighbors support that
+placement. Starting the mounting animation creates no support and imposes no additional
+restriction on neighbors. A client joining mid-job can distinguish travel from mounting
+using the saved schedule and common time.
+
+At the deadline, check support with the same up-to-five physical neighbors as a
+manual fill. Any eligible support suffices. On success install the cargo and release
+the claim, site place, source obligation and refund reservation together. If support
+has been lost, cancel the job, release those reservations and immediately credit one
+item to the original warehouse, even after Stop, capacity reduction or replenishment
+to target. Food stays spent. If that warehouse registration is gone, discard the item
+with the task. A warehouse rebuilt at the same coordinates has a different identity.
+Ordinary warehouse management requires outstanding deliveries to finish before removal.
+Unavailable world data or a temporarily busy service defers the decision. Save/reopen
+preserves accepted work, the claim, cargo, refund capacity and deadlines in one cut.
 
 ## Simulation state and startup
 
@@ -685,7 +733,7 @@ From successful designation onward, no construction outside the quarry may use a
 
 This strict decision supersedes the earlier safe-upper-prefix, first-excluded-level, and ordinary-check fallback rules. Every admitted quarry uses simplified mining throughout. Registration must carry the structural work so ordinary task starts do not repeat outside support searches. A missing destination, warehouse demand, capacity, or food may still pause work; admission guarantees extraction capability and structural safety, not immediate economic readiness.
 
-Later mutations, including manual mining, must preserve the admission guarantee and its extraction-order assumptions before they commit. If a proposed change cannot be shown safe, reject or defer it. Do not commit a change that breaks the guarantee and then fall back to ordinary checks. Destructive block-edit maintenance and certified manual top-layer extraction are implemented. The current format-15 gate retains format 10's guarantee and rejects older worlds through the normal version error; old-save migration, recertification, and a legacy manual mode are absent. Current-format save/reopen preserves the quarry frontier and coherent manual outcomes. The durable extraction/haul authority transition, recovery and automatic matching are implemented; [regional task publication](validation/regional-quarry-jobs.md) completes T7.
+Later mutations, including manual mining, must preserve the admission guarantee and its extraction-order assumptions before they commit. If a proposed change cannot be shown safe, reject or defer it. Do not commit a change that breaks the guarantee and then fall back to ordinary checks. Destructive block-edit maintenance and certified manual top-layer extraction are implemented. The current save format retains format 10's guarantee and rejects older worlds through the normal version error; old-save migration, recertification, and a legacy manual mode are absent. Current-format save/reopen preserves the quarry frontier and coherent manual outcomes. The durable extraction/haul authority transition, recovery and automatic matching are implemented; [regional task publication](validation/regional-quarry-jobs.md) completes T7.
 
 **Manual mining in certified quarries:** players may mine below the current automatic layer when a separate pre-commit check proves both the immediate edit and safety of the remaining permitted extraction orders. The authoritative below-layer path performs this check alongside ordinary destruction. A source in the highest occupied layer uses the admission guarantee without per-block outside searches. A harmless lower-layer hole is allowed; one that would strand a surviving internal root after a future peer removal is refused. Automatic extraction will stay top-down.
 

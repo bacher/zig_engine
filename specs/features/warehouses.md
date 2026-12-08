@@ -304,8 +304,9 @@ separate prototype stages.
 - R31: Reserve an aggregate quantity of destination capacity at successful delivery
   acceptance/departure, without assigning individual cargo cells. For an N-pallet warehouse
   with A active columns, present stock C, outstanding incoming reserved quantity I,
-  and positive new cargo quantity q, require `C + I + q <= 6A`. Preserve `C + I <= 6N`
-  across mutations, including reductions of A. Q2 selects the normal target 4A and
+  and positive new cargo quantity q, require `C + I + q <= 6A`. Also require physical
+  room for every outgoing construction job's possible refund as specified below.
+  Q2 selects the normal target 4A and
   demand `max(0, 4A - C - I)`; the hard admission ceiling remains separate from demand.
   No admission relies on forecast future consumption or chooses a full logistics scheduler.
   Preliminary planning creates no reservation. Successful departure coherently combines
@@ -316,7 +317,7 @@ separate prototype stages.
 - R32: Every unreserved addition, including player puts and observer/simulation stock edits,
   must fit outside outstanding incoming reservations within the active capacity:
   `C + I + q <= 6A`; known client prediction and authoritative acceptance use the same
-  rule. Successful handover of an accepted delivery's q items consumes its own matching
+  rule together with the physical refund-capacity check. Successful handover of an accepted delivery's q items consumes its own matching
   reservation and changes `I -= q`, `C += q` coherently with cargo ownership and completion.
   Do not charge that arrival another q units of free capacity as an ordinary unreserved
   put would. Validate delivery/registration identity, material, and its remaining promise;
@@ -808,10 +809,18 @@ its active prefix. Neither action changes the origin, footprint, hash selectors,
 | --- | --- |
 | Normal target | 4A |
 | Replenishment deficit | `max(0, 4A - C - I)`; existing surplus and incoming goods reduce demand |
-| New incoming departure or unreserved addition of q>0 | Require `C + I + q <= 6A` and all other admission prerequisites |
-| Existing stock plus accepted promises | Preserve `C + I <= 6N`, even if a reduction leaves it above 6A |
+| New incoming departure or unreserved addition of q>0 | Require `C + I + q <= 6A` and `C + I + R + q <= 6N`, where R counts places held for construction refunds |
+| Existing stock plus accepted promises | Preserve `C + I + R <= 6N`, even if a reduction puts C+I above 6A |
 | Handover of an accepted q-item delivery | `C += q`, `I -= q`; do not require a new 6A admission |
-| Active-count change | Preserve C, I, and accepted work; apply the new A and derive layout/demand |
+| Active-count change | Preserve C, I, R and accepted work; apply the new A and derive layout/demand |
+
+Each [warehouse-to-construction job](../../docs/simulation-notes.md#automatic-delivery-and-installation-at-a-construction-site)
+subtracts one unit from C and adds one to R at dispatch. This immediately opens
+replenishment demand. R holds space only against the physical ceiling. For example,
+a fully active single pallet can hold five items while reserving its sixth place
+for one outgoing builder. Installation releases that place. Cancellation for lost
+support exchanges the reservation for one item at the source even when the warehouse
+is stopped or its active capacity was reduced. C alone determines displayed goods.
 
 The deficit is the warehouse's capacity-based demand, not a chosen supplier search,
 allocation policy, or full logistics scheduler. Stop/Enable still gates automatic work.
@@ -879,7 +888,7 @@ delivery. Accept departure only if `C + I + q <= 6N` and all other start prerequ
 Capacity is available now; predicted future takes cannot justify an overcommitted start.
 Four levels remain the normal target, six the physical ceiling. Q2 generalizes new
 admission to `C + I + q <= 6A` and target demand to `max(0, 4A - C - I)` while retaining
-the physical invariant `C + I <= 6N`. Demand and the hard admission guard stay separate.
+physical capacity for both incoming goods and [construction refunds under Q2](#q2--what-does-active-capacity-restrict).
 
 | Event | Present stock C | Reserved incoming I | Other effects |
 | --- | --- | --- | --- |
@@ -2874,8 +2883,8 @@ Q12 selects derived per-chunk WarehouseId/registration/bounds entries over the f
 with at most eight entries per warehouse. They hold no independent stock or active-count
 copy. Client snapshots and layout/collision/GPU caches remain derived. Spatial claims retain
 multiple owners of shared clearance and retire each independently; no per-air-cell record
-is prescribed. World format 8 introduced explicit warehouse records. Current format 15
-uses `ZGWARE03` for sparse active warehouse/quarry deliveries and retains format 14's
+is prescribed. World format 8 introduced explicit warehouse records. Current format 16
+uses `ZGWARE04` for active warehouse, quarry and construction deliveries and retains format 14's
 quarry modes in the zone domain. [The persistence format](../formats/world-persistence-v1.md) defines
 the current wire layout independently of native layout.
 

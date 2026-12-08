@@ -3,7 +3,8 @@
 This is the normative format reference for the
 [world-persistence feature spec](../features/world-persistence.md). It contains the existing
 binary layouts, encoding rules, compatibility policy, checksums, and metadata bounds
-for current format 15. Formats 1–14 are rejected as incompatible development worlds.
+for current format 16. Formats 1–15 are rejected as incompatible development worlds.
+Version 16 adds timed warehouse-to-construction deliveries in the warehouse image.
 Version 15 replaces the contiguous completed-delivery frontier with a sparse active
 ledger, monotonic next ID and cumulative retired count, and removes the terminal flag.
 Version 14 adds persistent enabled/stopped quarry modes and separate incremental mode updates.
@@ -69,7 +70,7 @@ range, with actual decoding support for every accepted version. These are distin
 snapshot sequences, world ticks, and generator versions. The minimum is an engine support
 policy; a second per-file version field is not required for this initial design.
 
-The current writer and minimum reader both use version 15. Development formats 1–14
+The current writer and minimum reader both use version 16. Development formats 1–15
 are rejected before their gameplay records are interpreted. A version bump alone does
 not implement compatibility: incompatible changes must also raise the minimum unless
 the engine supplies every required older decoding path. Pre-release development saves
@@ -232,6 +233,7 @@ replaces `ZGEXTR02` with `ZGEXTR03` and `ZGEXDL01` with `ZGEXDL02`, adding quarr
 modes and their metadata revisions to base records and incremental updates.
 Version 15 replaces `ZGWARE02` with `ZGWARE03`: only active delivery records remain,
 the completed frontier becomes a cumulative retired count, and the completion byte is removed.
+Version 16 introduces task kind 2 in `ZGWARE04` for warehouse-to-construction work.
 The base and every WAL segment must pass this
 whole-world version gate before their gameplay data is published. No migration or
 historical ruleset dispatch is provided. Fixed base/WAL header sizes remain unchanged.
@@ -499,7 +501,7 @@ empty initial state. A nonempty image starts with this exact 48-byte header:
 
 | Field, in order | Encoding |
 | --- | --- |
-| Magic `ZGWARE03` | 8 bytes |
+| Magic `ZGWARE04` | 8 bytes |
 | Next warehouse ID | u64 |
 | Warehouse domain generation | u64 |
 | Next delivery ID | u64 |
@@ -526,12 +528,12 @@ Active delivery records follow in strictly increasing ID order, each exactly 122
 | Field, in order | Encoding |
 | --- | --- |
 | Delivery ID | u64 |
-| Source kind: warehouse = 0, quarry = 1 | u8 |
+| Delivery kind (warehouse to warehouse = 0, quarry to warehouse = 1, warehouse to construction = 2) | u8 |
 | Source ID and lifetime | [2]u64 |
-| Destination warehouse ID and lifetime | [2]u64 |
+| Destination ID and lifetime | [2]u64 |
 | Cargo material | u8 |
 | Accepted quantity, owned cargo, remaining destination promise | [3]u16 |
-| Quarry schedule, or all zeroes for a warehouse source | 74 bytes |
+| Schedule for the delivery kind (all zeroes for kind 0) | 74 bytes |
 
 A quarry schedule stores source material (`u8`), source cell and destination endpoint
 (each `[3]u32`), actual start, assigned start, extraction deadline, arrival deadline,
@@ -541,6 +543,21 @@ source ID/lifetime identify its permanent quarry; no source warehouse is require
 Current ordinary starts have equal assigned and actual timestamps. Durations must
 match the source material, and arrival equals extraction deadline plus haul duration.
 The cost records the agreed travel tariff under unlimited food, with no mining tariff.
+
+A construction schedule stores the following fields in order:
+
+| Bytes in the 74-byte payload | Value |
+| --- | --- |
+| 0–11 | Blueprint target X, Y, Z (three u32) |
+| 12–15 | Definition cell index (u32) |
+| 16–27 | Warehouse pickup X, Y, Z (three u32) |
+| 28–59 | Dispatch, arrival and installation deadline in milliseconds, then paid travel food (four u64) |
+| 60–73 | Fourteen zero bytes |
+
+The installation deadline is 3,000 simulation milliseconds after arrival. Restoring the job claims the pending
+target, occupies one site place until completion, and holds one physical place for a
+possible refund at the original warehouse. A missing source registration owns no
+refund place. Installation may still succeed using the job's cargo.
 
 Nonempty image length must equal `48 + 51*warehouse_count + 122*delivery_count` exactly.
 The current limits are 4,096 warehouses, 131,072 simultaneously active tasks worldwide and
@@ -553,17 +570,20 @@ IDs/lifetimes are nonzero; warehouse endpoint IDs lie below the next warehouse I
 A quarry source has its permanent zone ID as its lifetime. World-session identities
 and endpoint kinds are reconstructed for the newly opened session. Geometry must form a
 legal at-most-5-by-5 footprint with valid full six-level bounds.
-Stock plus incoming cannot exceed its physical capacity, and active columns cannot exceed its
-footprint. Disabled or reduced-capacity warehouses retain already accepted incoming promises.
+Stock, incoming promises and physical places held for construction refunds must fit
+the physical capacity. Active columns cannot exceed the footprint. Disabling columns
+preserves promises already made.
 
 Task IDs are unique, nonzero and below the monotonic next delivery ID; gaps identify
 retired tasks. Require `next_id - 1 = active_record_count + retired_count`, with
 `retired_count < next_id`, using checked bounds before subtraction. This catches a
 missing active record or inconsistent issuance/retirement count without walking any ID gap.
-Active tasks retain their full accepted
-quantity as cargo and destination promise. Warehouse endpoint registrations and
-materials must match, and one aggregate validation pass must reproduce every
-warehouse's incoming and obligation counts. Quarry custody additionally validates
+Active tasks retain their full accepted quantity as cargo. Deliveries to warehouses
+also retain an equal destination promise. Construction deliveries have zero destination
+promise and claim a single blueprint target. A construction job can outlive its source
+registration. Every matching warehouse registration must carry the task's material.
+Aggregate validation reproduces each warehouse's incoming and obligation counts.
+Quarry custody additionally validates
 its permanent source claim, removed physical cell, unique source, current layer,
 phase/time relationship, extraction limit, original supply range, chosen side endpoint
 and fixed travel cost. Restore does not rerank the accepted warehouse against later
@@ -589,7 +609,9 @@ preflight; capture acknowledgment retires only its captured generation. The code
 accepted cargo custody and completion state, not a full logistics scheduler.
 
 Store validates a borrowed warehouse image with streaming task reads, warehouse
-aggregates and sorted warehouse claim references. It does not build a disposable
+aggregates and sorted warehouse claim references. A separate sorted array of
+construction target keys detects duplicate reservations. The array has one entry
+per accepted builder and is released before warehouse claim validation. Store does not build a disposable
 copy of the live delivery ledger or deadline heap solely for capture, base/WAL
 validation or compaction. Service restore builds those live structures once and
 retains all checks against coherent terrain, zones and world time. Capture still

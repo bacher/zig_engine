@@ -34,7 +34,7 @@ versions only, not intermediate development builds, including builds between rel
 
 The game runs one current gameplay/construction logic. It does not select historical rules
 from a world or blueprint. Compatibility with older file encodings is separate: the current
-implementation reads and writes format 15. Formats 1–14 are incompatible development
+implementation reads and writes format 16. Formats 1–15 are incompatible development
 saves and are rejected as whole worlds. The base and WAL readers enforce the supported inclusive
 range through `minimum_readable_version` and `current_write_version`.
 
@@ -51,7 +51,11 @@ inventory, warehouse stock, and accepted delivery cargo. This extends the allowe
 values without changing inventory schema 1. The extension originally landed in format 9;
 format 15 keeps those IDs and their ordinary placement/support rules.
 
-Version 15 uses `ZGWARE03` for a sparse active-delivery ledger. Each handover
+Version 16 uses `ZGWARE04` to store accepted construction deliveries with their target,
+pickup, dispatch, arrival and installation deadline. Reopening restores the target claim
+and the source's physical refund capacity from the job.
+
+Version 15 introduced `ZGWARE03` for a sparse active-delivery ledger. Each handover
 retires its ID immediately; monotonic issuance and a cumulative retired count
 recognize old retries without terminal records or scans through historical IDs.
 Its shared snapshot still accounts for every live cargo, promise and obligation.

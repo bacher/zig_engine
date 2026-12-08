@@ -107,7 +107,7 @@ commit footer. Unchanged warehouse state costs an eight-byte WAL retention prefi
 
 The measurements below describe the original warehouse-only format. Format 13 adds
 quarry schedules and used 123-byte retained delivery records in formats 13–14;
-that full-cap image was 712,752 bytes. Current format 15 stores 122-byte active
+that full-cap image was 712,752 bytes. Format 15 introduced 122-byte active
 records; its full-cap image is 708,656 bytes. See
 [delivery retirement validation](completed-delivery-retirement.md) for current
 capacity checks and workload measurements. Historical native-memory figures below

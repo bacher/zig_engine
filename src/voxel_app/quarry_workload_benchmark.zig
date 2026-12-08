@@ -417,7 +417,7 @@ const Snapshot = struct {
         if (self.full) {
             var jobs = warehouses.delivery_state.records.valueIterator();
             while (jobs.next()) |job| {
-                const schedule = job.quarry orelse return error.NonQuarryWorkloadCargo;
+                const schedule = job.quarrySchedule() orelse return error.NonQuarryWorkloadCargo;
                 if (state.zones.recordAt(schedule.source_cell) == null or state.zones.cellAt(schedule.source_cell) != null) return error.WorkloadSourceNotRemoved;
                 self.cargo += job.cargo;
                 self.promises += job.remaining_promise;
@@ -432,7 +432,7 @@ const Snapshot = struct {
             self.live = metrics.starts - metrics.handovers;
             self.extracting = metrics.starts - metrics.extraction_finishes;
             if (self.live != self.retained) return error.WorkloadCounterMismatch;
-            if (warehouses.delivery_state.records.get(1)) |job| self.first_job_due_ms = job.quarry.?.arrival_due_ms;
+            if (warehouses.delivery_state.records.get(1)) |job| self.first_job_due_ms = job.work.quarry.arrival_due_ms;
         }
         self.handovers = self.starts - self.live;
         if (self.handovers != warehouses.delivery_state.retired_count) return error.WorkloadCounterMismatch;
@@ -1422,7 +1422,7 @@ test "quarry workload regression staggered warmup accepts real jobs at their cau
             var earliest_second: u64 = std.math.maxInt(u64);
             var jobs = service.worker_state.warehouses.delivery_state.records.valueIterator();
             while (jobs.next()) |job| {
-                const schedule = job.quarry.?;
+                const schedule = job.work.quarry;
                 try std.testing.expectEqual(schedule.actual_start_ms, schedule.assigned_start_ms);
                 try std.testing.expect(schedule.actual_start_ms >= enableDelay(@intCast(job.intent.source.id - 1), 3_000));
                 if (job.intent.source.id == 2) earliest_second = @min(earliest_second, schedule.actual_start_ms);

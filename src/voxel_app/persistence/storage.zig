@@ -1402,6 +1402,80 @@ test "warehouse persistence commits stock cargo promises and player state at one
     try std.testing.expectEqualSlices(u8, arrived, f.store.warehouses);
 }
 
+test "construction persistence recovers accepted cargo refund room and deadlines across torn WAL and compaction" {
+    const a = std.testing.allocator;
+    const model = @import("../warehouse_state.zig");
+    var f = try Fixture.init();
+    defer f.deinit();
+    var state = model.State.init(17, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    const source = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 10, 10, 70 }, .{ 1, 1 }), .dirt);
+    try state.getPtr(source.identity).?.put(.dirt, 6);
+    const before = try warehouse_records.encodeState(a, &state, .{});
+    defer a.free(before);
+    const dispatch_time = format.encodeGlobal(.{ .milliseconds = 100 });
+    try f.store.beginSnapshotWithSimulation(1, &dispatch_time, &.{}, 0, 0, &.{}, &.{}, before);
+    _ = try f.store.commitSnapshot();
+    const site: model.Identity = .{ .world_session = 17, .kind = .construction, .id = 99, .lifetime = 199 };
+    state.commitConstructionDelivery(a, try state.prepareConstructionDelivery(a, 1, source.identity, site, .dirt, .{
+        .target_cell = .{ 20, 10, 71 },
+        .cell_index = 3,
+        .pickup = .{ 11, 10, 70 },
+        .dispatch_ms = 100,
+        .arrival_ms = 5600,
+        .finish_ms = 8600,
+        .food_cost = 140,
+    }));
+    const accepted = try warehouse_records.encodeState(a, &state, .{});
+    defer a.free(accepted);
+    const malformed = try a.dupe(u8, accepted);
+    defer a.free(malformed);
+    malformed[malformed.len - 1] = 1;
+    try std.testing.expectError(error.InvalidWarehouse, f.store.beginSnapshotWithSimulation(2, &dispatch_time, &.{}, 0, 0, &.{}, &.{}, malformed));
+    try std.testing.expectEqual(Phase.ready, f.store.phase);
+    try std.testing.expectEqual(@as(u64, 1), f.store.sequence);
+    try f.store.beginSnapshotWithSimulation(2, &dispatch_time, &.{}, 0, 0, &.{}, &.{}, accepted);
+    try f.reopen();
+    try std.testing.expectEqualSlices(u8, before, f.store.warehouses);
+    try f.store.beginSnapshotWithSimulation(2, &dispatch_time, &.{}, 0, 0, &.{}, &.{}, accepted);
+    _ = try f.store.commitSnapshot();
+    {
+        var compact = try f.store.prepareCompaction();
+        defer compact.deinit();
+        try compact.run();
+        try f.store.installCompaction(&compact);
+    }
+    try f.reopen();
+    try std.testing.expectEqual(@as(u64, 100), (try format.decodeGlobal(f.store.global)).milliseconds);
+    var restored = try warehouse_records.decodeState(a, f.store.warehouses, state.world_size, 99, .{});
+    defer restored.deinit(a);
+    try std.testing.expectEqual(@as(u16, 5), restored.records.get(1).?.stock);
+    try std.testing.expectEqual(@as(u16, 1), restored.records.get(1).?.refund_slots);
+    try std.testing.expectEqual(@as(u32, 1), restored.records.get(1).?.obligations);
+    try std.testing.expectEqual(@as(u64, 8600), restored.construction_work.peek().?.at);
+    const job = restored.delivery_state.records.get(1).?;
+    try std.testing.expectEqual(@as(u16, 1), job.cargo);
+    try std.testing.expectEqual(@as(u16, 0), job.remaining_promise);
+    try std.testing.expectEqual(@as(u64, 99), job.intent.destination.world_session);
+    restored.commitConstructionFinish(try restored.prepareConstructionFinish(1), true);
+    restored.construction_work.pop();
+    const refunded = try warehouse_records.encodeState(a, &restored, .{});
+    defer a.free(refunded);
+    const finish_time = format.encodeGlobal(.{ .milliseconds = 8600 });
+    try f.store.beginSnapshotWithSimulation(3, &finish_time, &.{}, 0, 0, &.{}, &.{}, refunded);
+    try f.reopen();
+    try std.testing.expectEqualSlices(u8, accepted, f.store.warehouses);
+    try f.store.beginSnapshotWithSimulation(3, &finish_time, &.{}, 0, 0, &.{}, &.{}, refunded);
+    _ = try f.store.commitSnapshot();
+    try f.reopen();
+    var final = try warehouse_records.decodeState(a, f.store.warehouses, state.world_size, 100, .{});
+    defer final.deinit(a);
+    try std.testing.expectEqual(@as(u16, 6), final.records.get(1).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), final.records.get(1).?.refund_slots);
+    try std.testing.expectEqual(@as(u64, 1), final.delivery_state.retired_count);
+    try std.testing.expectEqual(@as(u32, 0), final.delivery_state.records.count());
+}
+
 test "warehouse persistence retains unchanged snapshots and freezes compaction generations" {
     const a = std.testing.allocator;
     const model = @import("../warehouse_state.zig");
@@ -2308,6 +2382,10 @@ test "sparse delivery ledger rejects version fourteen worlds read only at base a
     try rejectDevelopmentVersion(14);
 }
 
+test "construction delivery ledger rejects version fifteen worlds read only at base and WAL gates" {
+    try rejectDevelopmentVersion(15);
+}
+
 test "damaged WAL version bytes are corruption before compatibility classification" {
     const a = std.testing.allocator;
     var model = io.Model.init(a);
@@ -2330,7 +2408,7 @@ test "damaged WAL version bytes are corruption before compatibility classificati
         wal.write(&original_header, 0) catch unreachable;
         f.store = Store.open(a, f.path, .{}) catch unreachable;
     }
-    for ([_]u32{ 9, 10, 11, 12, 13, format.current_write_version + 1 }) |version| {
+    for ([_]u32{ 9, 10, 11, 12, 13, 14, 15, format.current_write_version + 1 }) |version| {
         var damaged = original_header;
         put(u32, &damaged, 8, version);
         try wal.write(&damaged, 0);

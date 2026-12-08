@@ -5,13 +5,14 @@ pub const layout = @import("warehouse_layout.zig");
 pub const claims_module = @import("warehouse_claims.zig");
 pub const deliveries = @import("warehouse_deliveries.zig");
 pub const quarry_jobs = @import("quarry_jobs.zig");
+pub const construction_jobs = @import("construction_jobs.zig");
 pub const Identity = @import("construction_state.zig").Identity;
 pub const BlockType = @import("engine").voxel_chunk.BlockType;
 pub const Cell = layout.Cell;
 pub const Geometry = layout.Geometry;
 pub const Transition = deliveries.Transition;
-pub const Error = error{ InvalidIdentity, InvalidMaterial, InvalidQuantity, InvalidStock, InvalidActiveCount, CapacityExceeded, EmptyStock, Stopped, Busy, NotStopped, MissingWarehouse, ConflictingClaim, IdentityExhausted, RevisionExhausted, SameWarehouse, InvalidObligations, InvalidJobSchedule, Overflow, QuarryTimingRequired, NotDue } || layout.Error || deliveries.Error || std.mem.Allocator.Error;
-const Accounting = struct { incoming: u32 = 0, obligations: u32 = 0 };
+pub const Error = error{ InvalidIdentity, InvalidMaterial, InvalidQuantity, InvalidStock, InvalidActiveCount, CapacityExceeded, EmptyStock, Stopped, Busy, NotStopped, MissingWarehouse, ConflictingClaim, IdentityExhausted, RevisionExhausted, SameWarehouse, InvalidObligations, InvalidJobSchedule, Overflow, QuarryTimingRequired, ConstructionTimingRequired, TargetClaimed, NotDue } || layout.Error || deliveries.Error || std.mem.Allocator.Error;
+const Accounting = struct { incoming: u32 = 0, obligations: u32 = 0, refund_slots: u32 = 0 };
 
 /// validate() creates one empty accounting table and reserves it once. Four
 /// buckets per row cover 80%-load power-of-two rounding; the fixed allowance
@@ -27,6 +28,9 @@ pub const Record = struct {
     material: BlockType,
     stock: u16 = 0,
     incoming: u16 = 0,
+    /// Rebuilt from accepted outgoing construction cargo. This holds only
+    /// physical room for a refund; it is neither stock nor incoming demand.
+    refund_slots: u16 = 0,
     active: u8,
     enabled: bool = true,
     obligations: u32 = 0,
@@ -44,7 +48,7 @@ pub const Record = struct {
         try self.geometry.bounds.validate();
         if (!self.material.canStoreInWarehouse()) return error.InvalidMaterial;
         if (self.active > self.geometry.bounds.count()) return error.InvalidActiveCount;
-        if (@as(u32, self.stock) + self.incoming > self.physicalCapacity()) return error.InvalidStock;
+        if (@as(u32, self.stock) + self.incoming + self.refund_slots > self.physicalCapacity()) return error.InvalidStock;
     }
 
     pub fn physicalCapacity(self: Record) u16 {
@@ -60,7 +64,7 @@ pub const Record = struct {
     }
 
     pub fn admissionRoom(self: Record) u16 {
-        return self.activeCapacity() -| (self.stock + self.incoming);
+        return @min(self.activeCapacity() -| (self.stock + self.incoming), self.physicalCapacity() -| (self.stock + self.incoming + self.refund_slots));
     }
 
     pub fn canAdd(self: Record, quantity: u16) bool {
@@ -68,7 +72,7 @@ pub const Record = struct {
     }
 
     pub fn canManage(self: Record) bool {
-        return !self.enabled and self.stock == 0 and self.incoming == 0 and self.obligations == 0;
+        return !self.enabled and self.stock == 0 and self.incoming == 0 and self.refund_slots == 0 and self.obligations == 0;
     }
 
     pub fn ensureRevision(self: Record) Error!void {
@@ -134,6 +138,7 @@ pub const State = struct {
     delivery_state: deliveries.Store = .{},
     /// Rebuilt from accepted jobs, never independently serialized.
     quarry_work: quarry_jobs.Index = .{},
+    construction_work: construction_jobs.Index = .{},
     world_session: u64 = 0,
     world_size: Cell = .{ 0, 0, 0 },
     next_id: u64 = 1,
@@ -153,6 +158,7 @@ pub const State = struct {
         self.claims.deinit(allocator);
         self.delivery_state.deinit(allocator);
         self.quarry_work.deinit(allocator);
+        self.construction_work.deinit(allocator);
         self.* = .{};
     }
 
@@ -161,6 +167,7 @@ pub const State = struct {
         result.claims = .{};
         result.layouts = .empty;
         result.quarry_work = .{};
+        result.construction_work = .{};
         result.records = try self.records.clone(allocator);
         errdefer result.records.deinit(allocator);
         result.delivery_state = try self.delivery_state.clone(allocator);
@@ -171,6 +178,9 @@ pub const State = struct {
             result.layouts.deinit(allocator);
         }
         try result.quarry_work.rebuild(allocator, result.delivery_state.records);
+        errdefer result.quarry_work.deinit(allocator);
+        errdefer result.construction_work.deinit(allocator);
+        try result.rebuildConstructionWork(allocator);
         return result;
     }
 
@@ -178,6 +188,10 @@ pub const State = struct {
         return self.records.capacity() * (@sizeOf(u64) + @sizeOf(Record) + 1) +
             self.delivery_state.records.capacity() * (@sizeOf(u64) + @sizeOf(deliveries.Delivery) + 1) +
             self.quarry_work.counts.capacity() * (@sizeOf(u64) + @sizeOf(quarry_jobs.Counts) + 1) + self.quarry_work.deadlines.capacity * @sizeOf(quarry_jobs.Event) +
+            self.construction_work.counts.capacity() * (@sizeOf(Identity) + @sizeOf(u32) + 1) +
+            self.construction_work.targets.capacity() * (@sizeOf(construction_jobs.Target) + @sizeOf(construction_jobs.Claim) + 1) +
+            self.construction_work.parked.capacity() * (@sizeOf(u32) + @sizeOf(construction_jobs.Parked) + 1) +
+            (self.construction_work.deadlines.capacity() + self.construction_work.waiting.buffer.len) * @sizeOf(construction_jobs.Event) +
             self.layouts.capacity() * (@sizeOf(u64) + @sizeOf(layout.Layout) + 1) + self.claims.estimatedOwnedBytes();
     }
 
@@ -332,7 +346,7 @@ pub const State = struct {
         try destination.ensureRevision();
         try self.delivery_state.prepare(allocator);
         try self.quarry_work.prepare(allocator, source.id);
-        return .{ .id = id, .intent = intent, .cargo = 1, .remaining_promise = 1, .quarry = schedule };
+        return .{ .id = id, .intent = intent, .cargo = 1, .remaining_promise = 1, .work = .{ .quarry = schedule } };
     }
 
     pub fn commitQuarryDelivery(self: *State, delivery: deliveries.Delivery) void {
@@ -341,13 +355,85 @@ pub const State = struct {
         destination.obligations += 1;
         destination.revision += 1;
         self.delivery_state.install(delivery);
-        self.quarry_work.install(delivery.id, delivery.intent.source.id, delivery.quarry.?);
+        self.quarry_work.install(delivery.id, delivery.intent.source.id, delivery.work.quarry);
         self.commitChanged();
     }
 
     pub fn handover(self: *State, id: u64) Error!Transition {
-        if (self.delivery_state.records.get(id)) |delivery| if (delivery.quarry != null) return error.QuarryTimingRequired;
+        if (self.delivery_state.records.get(id)) |delivery| {
+            if (delivery.work == .quarry) return error.QuarryTimingRequired;
+            if (delivery.work == .construction) return error.ConstructionTimingRequired;
+        }
         return self.handoverAccepted(id);
+    }
+
+    /// Source stock, refund room, exclusive target and site occupancy are one
+    /// acceptance. The service has already confirmed live support/site geometry.
+    pub fn prepareConstructionDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source_id: Identity, site: Identity, material: BlockType, schedule: construction_jobs.Schedule) Error!deliveries.Delivery {
+        if (site.kind != .construction or site.id == 0 or site.lifetime == 0 or site.world_session != self.world_session) return error.InvalidIdentity;
+        const intent: deliveries.Intent = .{ .source = source_id, .destination = site, .material = material, .quantity = 1 };
+        if (try self.delivery_state.existing(id, intent)) |_| return error.ConflictingDelivery;
+        try schedule.validate(self.world_size);
+        try self.ensureRevision();
+        const source = self.get(source_id) orelse return error.MissingWarehouse;
+        if (!source.enabled) return error.Stopped;
+        if (source.material != material or !material.canStoreInWarehouse()) return error.InvalidMaterial;
+        if (source.stock == 0) return error.EmptyStock;
+        if (source.obligations == std.math.maxInt(u32) or self.construction_work.count(site) == std.math.maxInt(u32)) return error.Busy;
+        try source.ensureRevision();
+        try self.delivery_state.prepare(allocator);
+        try self.construction_work.prepare(allocator, site, schedule.cell_index);
+        return .{ .id = id, .intent = intent, .cargo = 1, .remaining_promise = 0, .work = .{ .construction = schedule } };
+    }
+
+    pub fn commitConstructionDelivery(self: *State, allocator: std.mem.Allocator, delivery: deliveries.Delivery) void {
+        const source = self.getPtr(delivery.intent.source).?;
+        source.stock -= 1;
+        source.refund_slots += 1;
+        source.obligations += 1;
+        source.revision += 1;
+        self.delivery_state.install(delivery);
+        self.construction_work.install(allocator, delivery.id, delivery.intent.destination, delivery.work.construction);
+        self.commitChanged();
+    }
+
+    /// Prepare before changing physical construction progress. There must be no
+    /// fallible work between a successful fulfillment and terminal accounting.
+    pub fn prepareConstructionFinish(self: *State, id: u64) Error!deliveries.Delivery {
+        const delivery = self.delivery_state.records.get(id) orelse return error.MissingDelivery;
+        if (delivery.work != .construction or delivery.cargo != 1 or delivery.remaining_promise != 0) return error.InvalidDeliveryState;
+        try self.ensureRevision();
+        if (self.get(delivery.intent.source)) |source| {
+            if (source.refund_slots == 0 or source.obligations == 0 or source.material != delivery.intent.material) return error.InvalidDeliveryState;
+            try source.ensureRevision();
+        }
+        return delivery;
+    }
+
+    /// Stop/A=0 and stock above the active target do not affect reserved refunds.
+    /// A needed refund loses its original registration rather than crediting a
+    /// successor. Valid task-owned cargo may still install after source removal.
+    pub fn commitConstructionFinish(self: *State, delivery: deliveries.Delivery, refund: bool) void {
+        if (self.getPtr(delivery.intent.source)) |source| {
+            source.refund_slots -= 1;
+            source.obligations -= 1;
+            if (refund) source.stock += 1;
+            source.revision += 1;
+        }
+        self.construction_work.finish(delivery.intent.destination, delivery.work.construction.cell_index);
+        self.delivery_state.retire(delivery.id);
+        self.commitChanged();
+    }
+
+    pub fn rebuildConstructionWork(self: *State, allocator: std.mem.Allocator) Error!void {
+        try self.construction_work.rebuild(allocator, self.delivery_state.records);
+        var records = self.records.valueIterator();
+        while (records.next()) |record| record.refund_slots = 0;
+        var jobs = self.delivery_state.records.valueIterator();
+        while (jobs.next()) |job| {
+            if (job.work != .construction) continue;
+            if (self.getPtr(job.intent.source)) |source| source.refund_slots = std.math.add(u16, source.refund_slots, 1) catch return error.InvalidObligations;
+        }
     }
 
     /// Event remains queued until this transition succeeds. Late processing
@@ -359,7 +445,7 @@ pub const State = struct {
             if (event.id < self.delivery_state.next_id) return .replayed;
             return error.MissingDelivery;
         };
-        const job = if (delivery.quarry) |*job| job else return error.InvalidDeliveryState;
+        const job = if (delivery.work == .quarry) &delivery.work.quarry else return error.InvalidDeliveryState;
         if (event.kind == .arrival) {
             if (event.at != job.arrival_due_ms or job.phase != .hauling) return error.InvalidDeliveryState;
             return self.handoverAccepted(event.id);
@@ -380,7 +466,7 @@ pub const State = struct {
             return error.MissingDelivery;
         };
         try self.ensureRevision();
-        const source = if (delivery.quarry == null) self.getPtr(delivery.intent.source) orelse return error.MissingWarehouse else null;
+        const source = if (delivery.work != .quarry) self.getPtr(delivery.intent.source) orelse return error.MissingWarehouse else null;
         const destination = self.getPtr(delivery.intent.destination) orelse return error.MissingWarehouse;
         const quantity = delivery.intent.quantity;
         if (quantity == 0 or delivery.cargo != quantity or delivery.remaining_promise != quantity or destination.incoming < quantity or
@@ -411,6 +497,14 @@ pub const State = struct {
         var accounting: std.AutoHashMapUnmanaged(u64, Accounting) = .empty;
         defer accounting.deinit(allocator);
         try accounting.ensureTotalCapacity(allocator, self.records.count());
+        var construction_count: usize = 0;
+        var jobs = self.delivery_state.records.valueIterator();
+        while (jobs.next()) |delivery| if (delivery.work == .construction) {
+            construction_count += 1;
+        };
+        const targets = try allocator.alloc(construction_jobs.Target, construction_count);
+        defer allocator.free(targets);
+        var target_count: usize = 0;
         var records = self.records.iterator();
         while (records.next()) |entry| {
             const record = entry.value_ptr.*;
@@ -424,11 +518,24 @@ pub const State = struct {
             if (delivery.intent.source.id == 0 or delivery.intent.source.lifetime == 0 or
                 delivery.intent.destination.id == 0 or delivery.intent.destination.lifetime == 0 or
                 delivery.intent.source.world_session != self.world_session or delivery.intent.destination.world_session != self.world_session) return error.InvalidIdentity;
-            if (delivery.quarry) |job| try job.validate(self.world_size, delivery.intent.material);
+            if (delivery.quarrySchedule()) |job| try job.validate(self.world_size, delivery.intent.material);
             if (delivery.intent.source.eql(delivery.intent.destination)) return error.InvalidDeliveryState;
+            if (delivery.constructionSchedule()) |job| {
+                try job.validate(self.world_size);
+                if (delivery.intent.source.id >= self.next_id) return error.InvalidIdentity;
+                targets[target_count] = .{ .site = delivery.intent.destination, .cell_index = job.cell_index };
+                target_count += 1;
+                if (self.get(delivery.intent.source)) |source| {
+                    if (source.material != delivery.intent.material) return error.InvalidMaterial;
+                    const from = accounting.getPtr(source.identity.id).?;
+                    from.obligations = std.math.add(u32, from.obligations, 1) catch return error.InvalidObligations;
+                    from.refund_slots = std.math.add(u32, from.refund_slots, 1) catch return error.InvalidObligations;
+                }
+                continue;
+            }
             const destination = self.get(delivery.intent.destination) orelse return error.MissingWarehouse;
             if (destination.material != delivery.intent.material) return error.InvalidMaterial;
-            if (delivery.quarry == null) {
+            if (delivery.work != .quarry) {
                 const source = self.get(delivery.intent.source) orelse return error.MissingWarehouse;
                 if (source.material != delivery.intent.material) return error.InvalidMaterial;
                 const from = accounting.getPtr(source.identity.id).?;
@@ -438,10 +545,14 @@ pub const State = struct {
             to.obligations = std.math.add(u32, to.obligations, 1) catch return error.InvalidObligations;
             to.incoming = std.math.add(u32, to.incoming, delivery.remaining_promise) catch return error.InvalidObligations;
         }
+        std.mem.sort(construction_jobs.Target, targets, {}, construction_jobs.Target.less);
+        for (targets[0..targets.len -| 1], targets[@min(1, targets.len)..]) |first, second| {
+            if (std.meta.eql(first, second)) return error.TargetClaimed;
+        }
         records = self.records.iterator();
         while (records.next()) |entry| {
             const counts = accounting.get(entry.key_ptr.*).?;
-            if (entry.value_ptr.incoming != counts.incoming or entry.value_ptr.obligations != counts.obligations) return error.InvalidObligations;
+            if (entry.value_ptr.incoming != counts.incoming or entry.value_ptr.obligations != counts.obligations or entry.value_ptr.refund_slots != counts.refund_slots) return error.InvalidObligations;
         }
     }
 };
@@ -739,4 +850,42 @@ test {
     _ = @import("warehouse_recognition.zig");
     _ = @import("warehouse_claims.zig");
     _ = @import("persistence/warehouses.zig");
+}
+
+test "construction job physical refund room constrains manual transfer and quarry admissions across shrink" {
+    const a = std.testing.allocator;
+    var state = State.init(7, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    const source = try state.register(a, try Geometry.fromMinimum(state.world_size, .{ 10, 10, 20 }, .{ 2, 1 }), .crushed_stone);
+    const other = try state.register(a, try Geometry.fromMinimum(state.world_size, .{ 25, 10, 20 }, .{ 1, 1 }), .crushed_stone);
+    try state.getPtr(source.identity).?.put(.crushed_stone, 4);
+    try state.getPtr(other.identity).?.put(.crushed_stone, 6);
+    const site: Identity = .{ .world_session = 7, .kind = .construction, .id = 1, .lifetime = 1 };
+    const travel = try @import("supply_geometry.zig").haul(state.world_size, .{ 12, 10, 20 }, .{ 20, 10, 20 });
+    state.commitConstructionDelivery(a, try state.prepareConstructionDelivery(a, 1, source.identity, site, .crushed_stone, .{ .target_cell = .{ 20, 10, 20 }, .cell_index = 0, .pickup = .{ 12, 10, 20 }, .dispatch_ms = 0, .arrival_ms = travel.milliseconds, .finish_ms = travel.milliseconds + 3000, .food_cost = travel.food }));
+    const from = state.getPtr(source.identity).?;
+    try std.testing.expectEqual(@as(u16, 5), from.demand());
+    _ = try state.startDelivery(a, 2, other.identity, source.identity, .crushed_stone, 4);
+    _ = try from.setActive(1);
+    try std.testing.expectEqual(@as(u16, 0), from.admissionRoom());
+    try std.testing.expectError(error.CapacityExceeded, from.put(.crushed_stone, 1));
+    // Release ordinary stock while keeping the incoming promise and refund room.
+    _ = try from.take(3);
+    try from.put(.crushed_stone, 2);
+    try std.testing.expectEqual(@as(u16, 0), from.admissionRoom());
+    _ = try from.setActive(2);
+    try from.put(.crushed_stone, 5);
+    try std.testing.expectEqual(@as(u16, 0), from.admissionRoom());
+    try std.testing.expectError(error.CapacityExceeded, state.startDelivery(a, 3, other.identity, source.identity, .crushed_stone, 1));
+    const quarry: Identity = .{ .world_session = 7, .kind = .quarry, .id = 1, .lifetime = 1 };
+    try std.testing.expectError(error.CapacityExceeded, state.prepareQuarryDelivery(a, 3, quarry, source.identity, .crushed_stone, .{ .source_cell = .{ 5, 10, 20 }, .source_material = .stone, .endpoint = .{ 9, 10, 20 }, .actual_start_ms = 0, .assigned_start_ms = 0, .extraction_due_ms = quarry_jobs.extractionMilliseconds(.stone).?, .arrival_due_ms = quarry_jobs.extractionMilliseconds(.stone).? + 2000, .haul_ms = 2000, .food_cost = 40 }));
+    _ = try from.setActive(0);
+    _ = try from.setEnabled(false);
+    _ = try state.handover(2);
+    state.commitConstructionFinish(try state.prepareConstructionFinish(1), true);
+    state.construction_work.pop();
+    try std.testing.expectEqual(@as(u16, 12), from.stock);
+    try std.testing.expectEqual(@as(u16, 0), from.incoming);
+    try std.testing.expectEqual(@as(u16, 0), from.refund_slots);
+    try state.validate(a);
 }

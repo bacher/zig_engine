@@ -2,10 +2,10 @@
 const std = @import("std");
 const generation_settings = @import("../generation_settings.zig");
 pub const WorldTime = @import("../world_clock.zig").Time;
-// Version 15 stores only live delivery records with monotonic issuance and a
-// retired count, replacing format 14's contiguous completion frontier.
-pub const current_write_version: u32 = 15;
-pub const minimum_readable_version: u32 = 15;
+// Version 16 admits paid warehouse-to-construction work into the shared live
+// delivery ledger and reconstructs its refund reservations during recovery.
+pub const current_write_version: u32 = 16;
+pub const minimum_readable_version: u32 = 16;
 pub const Uuid = [16]u8;
 pub const Digest = [32]u8;
 pub const cell_count = 32768;

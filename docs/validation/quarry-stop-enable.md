@@ -36,7 +36,7 @@ undoing a newer observed mode, and unreferenced late results cannot revive an
 evicted quarry.
 
 World format 14 introduced `ZGEXTR03` base records and `ZGEXDL02` incremental zone
-updates. Current format 15 retains them and refuses development formats 1–14 read-only.
+updates. Format 15 retained them and rejected development formats 1–14 read-only.
 A base record stores its
 24-byte bounds, eight-byte mode revision and one-byte enabled value. An incremental
 mode entry is 17 bytes and changes no occupied-chunk buffer. Appended bounds,
