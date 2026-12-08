@@ -1,6 +1,6 @@
 //! Client task replicas, independent of rendering and authoritative deadlines.
 const std = @import("std");
-pub const stream = @import("quarry_job_stream.zig");
+pub const stream = @import("regional_job_stream.zig");
 pub const FirstSeen = enum { baseline, accepted_change, phase_change };
 pub const Entry = struct {
     record: stream.Record,
@@ -10,7 +10,7 @@ pub const Entry = struct {
 };
 pub const Departure = struct {
     identity: stream.Identity,
-    reason: enum { completed, left_interest, resync },
+    reason: enum { completed, cancelled, left_interest, resync },
     record: stream.Record,
 };
 pub const Page = struct {
@@ -106,7 +106,7 @@ pub const Cache = struct {
         std.debug.assert(entry.references != 0);
         entry.references -= 1;
         if (entry.references != 0) return;
-        if (entry.record.status != .completed) self.notify(.{ .identity = record.identity, .reason = reason, .record = entry.record });
+        if (!entry.record.terminal()) self.notify(.{ .identity = record.identity, .reason = reason, .record = entry.record });
         _ = self.jobs.remove(record.identity);
     }
 
@@ -154,25 +154,25 @@ pub const Cache = struct {
         region.resync = true;
     }
 
-    fn completion(self: *Cache, record: stream.Record, cut: u64) void {
-        var already_completed = false;
-        var first_visible_completion = false;
+    fn terminal(self: *Cache, record: stream.Record, cut: u64) void {
+        var already_terminal = false;
+        var first_visible_terminal = false;
         if (self.jobs.getPtr(record.identity)) |entry| {
-            already_completed = entry.record.status == .completed;
-            first_visible_completion = !already_completed;
+            already_terminal = entry.record.terminal();
+            first_visible_terminal = !already_terminal;
             entry.record = record;
         }
         if (self.terminals.contains(record.identity)) return;
         if (cut <= self.minimum_cut) {
             // An unseen old terminal may be forgotten, but a currently visible
-            // active job still deserves its first truthful completion. Marking
+            // active job still deserves its first truthful outcome. Marking
             // that entry above prevents a second notification while referenced;
             // after release its original cut remains behind the packet floor.
-            if (first_visible_completion) self.notify(.{ .identity = record.identity, .reason = .completed, .record = record });
+            if (first_visible_terminal) self.notify(.{ .identity = record.identity, .reason = if (record.status == .cancelled) .cancelled else .completed, .record = record });
             return;
         }
         self.terminals.putAssumeCapacity(record.identity, cut);
-        if (!already_completed) self.notify(.{ .identity = record.identity, .reason = .completed, .record = record });
+        if (!already_terminal) self.notify(.{ .identity = record.identity, .reason = if (record.status == .cancelled) .cancelled else .completed, .record = record });
     }
 
     fn fence(region: *Region, update: stream.Update) void {
@@ -195,8 +195,7 @@ pub const Cache = struct {
     }
 
     fn matches(self: *const Cache, record: stream.Record) bool {
-        return record.identity.world_session == self.world_session and record.identity.id != 0 and
-            record.quarry.world_session == self.world_session and record.destination.world_session == self.world_session;
+        return record.matchesSession(self.world_session);
     }
 
     fn firstSeen(self: *Cache, update: stream.Update, identity: stream.Identity) FirstSeen {
@@ -299,7 +298,7 @@ pub const Cache = struct {
         }
         var replacement: std.AutoHashMapUnmanaged(u64, stream.Record) = .empty;
         errdefer replacement.deinit(a);
-        var completions: u32 = 0;
+        var terminal_count: u32 = 0;
         if (!duplicate_page) {
             self.last_work.pages += 1;
             if (update.data == .baseline) {
@@ -307,7 +306,7 @@ pub const Cache = struct {
                 self.last_work.records += update.data.baseline.len;
                 try replacement.ensureTotalCapacity(a, @intCast(update.data.baseline.len));
                 for (update.data.baseline) |record| {
-                    if (!self.matches(record) or record.status == .completed or replacement.contains(record.identity.id)) return error.InvalidJobRecord;
+                    if (!self.matches(record) or record.terminal() or replacement.contains(record.identity.id)) return error.InvalidJobRecord;
                     if (self.terminals.contains(record.identity)) continue;
                     replacement.putAssumeCapacity(record.identity.id, record);
                 }
@@ -317,17 +316,17 @@ pub const Cache = struct {
                 if (!new_page) replacement = try old_page.?.records.clone(a);
                 for (update.data.changes.values[replayed..]) |change| switch (change) {
                     .accepted, .phase => |record| {
-                        if (!self.matches(record) or record.status == .completed) return error.InvalidJobRecord;
+                        if (!self.matches(record) or record.terminal()) return error.InvalidJobRecord;
                         if (self.terminals.contains(record.identity)) {
                             _ = replacement.remove(record.identity.id);
                             continue;
                         }
                         try replacement.put(a, record.identity.id, record);
                     },
-                    .completed => |event| {
+                    .completed, .cancelled => |event| {
                         const record = event.record;
-                        if (!self.matches(record) or record.status != .completed or record.cargo != 0 or event.cut == 0 or event.cut > update.cut) return error.InvalidJobRecord;
-                        completions += 1;
+                        if (!self.matches(record) or !record.terminal() or ((change == .cancelled) != (record.status == .cancelled)) or record.cargo != 0 or event.cut == 0 or event.cut > update.cut) return error.InvalidJobRecord;
+                        terminal_count += 1;
                         _ = replacement.remove(record.identity.id);
                     },
                     .left => |identity| {
@@ -340,12 +339,15 @@ pub const Cache = struct {
             }
             try region.pages.ensureUnusedCapacity(a, 1);
             try self.jobs.ensureUnusedCapacity(a, replacement.count());
-            try self.terminals.ensureUnusedCapacity(a, completions);
+            try self.terminals.ensureUnusedCapacity(a, terminal_count);
             // All fallible work is complete. Only this page changes references.
             const result = region.pages.getOrPutAssumeCapacity(update.page);
             if (!result.found_existing) result.value_ptr.* = .{};
             const page = result.value_ptr;
-            if (update.data == .changes) for (update.data.changes.values[replayed..]) |change| if (change == .completed) self.completion(change.completed.record, change.completed.cut);
+            if (update.data == .changes) for (update.data.changes.values[replayed..]) |change| switch (change) {
+                .completed, .cancelled => |event| self.terminal(event.record, event.cut),
+                else => {},
+            };
             self.last_work.records += page.records.count() + replacement.count();
             var old_records = page.records.valueIterator();
             while (old_records.next()) |record| if (!replacement.contains(record.identity.id)) self.release(record.*, if (update.data == .baseline) .resync else .left_interest);
@@ -391,21 +393,23 @@ pub const Cache = struct {
 fn testRecord(id: u64) stream.Record {
     return .{
         .identity = .{ .world_session = 7, .id = id },
-        .quarry = .{ .world_session = 7, .kind = .quarry, .id = 2, .lifetime = 2 },
-        .quarry_bounds = .{ .min = .{ 10, 10, 20 }, .size = .{ 1, 1, 1 } },
-        .source_cell = .{ 10, 10, 20 },
-        .source_material = .stone,
-        .destination = .{ .world_session = 7, .kind = .warehouse, .id = 1, .lifetime = 1 },
-        .destination_geometry = .{ .origin = .{ 45, 10, 49 }, .bounds = .{ .xmin = 0, .xmax = 0, .ymin = 0, .ymax = 0 } },
-        .endpoint = .{ 44, 10, 49 },
         .material = .crushed_stone,
         .quantity = 1,
         .cargo = 1,
         .status = .extracting,
-        .actual_start_ms = 100,
-        .assigned_start_ms = 100,
-        .extraction_due_ms = 18100,
-        .arrival_due_ms = 40000,
+        .work = .{ .quarry = .{
+            .quarry = .{ .world_session = 7, .kind = .quarry, .id = 2, .lifetime = 2 },
+            .quarry_bounds = .{ .min = .{ 10, 10, 20 }, .size = .{ 1, 1, 1 } },
+            .source_cell = .{ 10, 10, 20 },
+            .source_material = .stone,
+            .destination = .{ .world_session = 7, .kind = .warehouse, .id = 1, .lifetime = 1 },
+            .destination_geometry = .{ .origin = .{ 45, 10, 49 }, .bounds = .{ .xmin = 0, .xmax = 0, .ymin = 0, .ymax = 0 } },
+            .endpoint = .{ 44, 10, 49 },
+            .actual_start_ms = 100,
+            .assigned_start_ms = 100,
+            .extraction_due_ms = 18100,
+            .arrival_due_ms = 40000,
+        } },
     };
 }
 
@@ -723,7 +727,7 @@ test "regional quarry dense sweep keeps stable pages through hot overflow and te
     for (0..16) |round| {
         for (0..stream.history_limit + 1) |_| {
             var value = testRecord(1);
-            value.arrival_due_ms += round;
+            value.work.quarry.arrival_due_ms += round;
             try index.upsert(a, value, &.{3});
         }
         const update = try index.publication(a, 3, 1, cursor);
@@ -1148,4 +1152,164 @@ test "regional quarry new base zero page preserves accepted provenance while tru
             try std.testing.expectEqual(@as(usize, 2), index.regions.get(3).?.pages.items.len);
         }
     }
+}
+
+fn constructionTestRecord(id: u64) stream.Record {
+    return .fromConstruction(.{
+        .id = id,
+        .intent = .{
+            .source = .{ .world_session = 7, .kind = .warehouse, .id = 3, .lifetime = 31 },
+            .destination = .{ .world_session = 7, .kind = .construction, .id = 4, .lifetime = 42 },
+            .material = .planks,
+            .quantity = 1,
+        },
+        .cargo = 1,
+        .remaining_promise = 0,
+        .work = .{ .construction = .{
+            .pickup = .{ 127, 10, 20 },
+            .target_cell = .{ 0, 10, 20 },
+            .cell_index = 9,
+            .dispatch_ms = 1000,
+            .arrival_ms = 2000,
+            .finish_ms = 5000,
+            .food_cost = 1,
+        } },
+    });
+}
+
+test "regional construction accepted schedules derive travel mounting and pending authority on common clock" {
+    const a = std.testing.allocator;
+    var index: stream.Index = .{};
+    defer index.deinit(a);
+    var cache: Cache = .{};
+    defer cache.deinit(a);
+    _ = cache.acceptSession(7);
+    const layout = try @import("engine").WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const record = constructionTestRecord(1);
+    var endpoints: [2]stream.RegionId = undefined;
+    const keys = stream.endpointRegions(&layout, record, &endpoints);
+    try std.testing.expectEqual(@as(usize, 2), keys.len);
+    try std.testing.expectEqual(layout.encodeChunkCoords(.{ 3, 0, 0 }), keys[0]);
+    try std.testing.expectEqual(layout.encodeChunkCoords(.{ 0, 0, 0 }), keys[1]);
+    for (keys) |key| {
+        try index.watch(a, key);
+        try cache.subscribe(a, key, 1);
+    }
+    try index.upsert(a, record, keys);
+    for (keys) |key| try applyCurrent(&cache, &index, key);
+    const cut = index.cut;
+    const cases = [_]struct { time: u64, phase: stream.Phase }{
+        .{ .time = 1000, .phase = .traveling },
+        .{ .time = 1999, .phase = .traveling },
+        .{ .time = 2000, .phase = .mounting },
+        .{ .time = 4999, .phase = .mounting },
+        .{ .time = 5000, .phase = .awaiting_authority },
+        .{ .time = 9000, .phase = .awaiting_authority },
+    };
+    for (cases, 1..) |case, serial| {
+        cache.acceptTime(.{ .time = .{ .milliseconds = case.time }, .paused = case.time == 9000, .serial = serial });
+        const observed = cache.jobs.get(record.identity).?;
+        try std.testing.expectEqualDeep(record, observed.record);
+        try std.testing.expectEqual(case.phase, observed.record.phaseAt(cache.time_reference.?.time.milliseconds));
+        try std.testing.expectEqual(@as(usize, 2), observed.references);
+        try std.testing.expectEqual(@as(u32, 9), observed.record.work.construction.target_index);
+        try std.testing.expectEqual(@as(u64, 31), observed.record.work.construction.warehouse.lifetime);
+        try std.testing.expectEqual(@as(u64, 42), observed.record.work.construction.site.lifetime);
+        try std.testing.expectEqual(cut, index.cut);
+        try std.testing.expectEqual(@as(usize, 0), cache.departure_count);
+    }
+    // Rejoining a paused overdue job still describes accepted work, without
+    // inventing a success or emitting per-job arrival publications.
+    cache.invalidate(keys[0]);
+    cache.invalidate(keys[1]);
+    try std.testing.expectEqual(.resync, cache.departures[0].reason);
+    for (keys) |key| try applyCurrent(&cache, &index, key);
+    const joined = cache.jobs.get(record.identity).?;
+    try std.testing.expectEqual(.baseline, joined.first_seen);
+    try std.testing.expectEqual(.awaiting_authority, joined.record.phaseAt(cache.time_reference.?.time.milliseconds));
+    try std.testing.expectEqual(@as(u16, 1), joined.record.cargo);
+}
+
+test "regional construction completion and cancellation deduplicate across either endpoint arrival order alongside quarry" {
+    const a = std.testing.allocator;
+    for ([_]?stream.CancellationRefund{ null, .returned_to_source, .source_missing }) |refund| for ([_]bool{ false, true }) |reverse| {
+        var index: stream.Index = .{};
+        defer index.deinit(a);
+        var cache: Cache = .{};
+        defer cache.deinit(a);
+        _ = cache.acceptSession(7);
+        const keys = if (reverse) [_]stream.RegionId{ 5, 3 } else [_]stream.RegionId{ 3, 5 };
+        for (keys) |key| {
+            try index.watch(a, key);
+            try cache.subscribe(a, key, 1);
+            try applyCurrent(&cache, &index, key);
+        }
+        const builder = constructionTestRecord(1);
+        const quarry = testRecord(2);
+        try index.upsert(a, builder, &keys);
+        try index.upsert(a, quarry, &keys);
+        for (keys) |key| try applyCurrent(&cache, &index, key);
+        try std.testing.expectEqual(@as(u32, 2), cache.jobs.count());
+        try std.testing.expectEqual(.accepted_change, cache.jobs.get(builder.identity).?.first_seen);
+        try index.resolveConstruction(a, 1, .{ .resolved_ms = 8000, .cancellation = refund });
+        try applyCurrent(&cache, &index, keys[0]);
+        const terminal = cache.jobs.get(builder.identity).?;
+        try std.testing.expectEqual(if (refund != null) stream.Status.cancelled else .completed, terminal.record.status);
+        try std.testing.expectEqual(@as(usize, 1), terminal.references);
+        try applyCurrent(&cache, &index, keys[1]);
+        try std.testing.expectEqual(@as(u32, 1), cache.jobs.count());
+        try std.testing.expectEqualDeep(quarry, cache.jobs.get(quarry.identity).?.record);
+        try std.testing.expectEqual(@as(usize, 1), cache.departure_count);
+        const departed = cache.departures[0];
+        try std.testing.expectEqual(builder.identity, departed.identity);
+        try std.testing.expectEqual(@as(u16, 0), departed.record.cargo);
+        try std.testing.expectEqual(@as(?u64, 8000), departed.record.work.construction.resolved_ms);
+        try std.testing.expectEqual(refund, departed.record.work.construction.refund);
+        try std.testing.expectEqual(if (refund != null) @FieldType(Departure, "reason").cancelled else .completed, departed.reason);
+        cache.leave(a, keys[0], 1);
+        cache.leave(a, keys[1], 1);
+        try std.testing.expectEqual(@as(usize, 2), cache.departure_count);
+        try std.testing.expectEqual(.left_interest, cache.departures[1].reason);
+        try std.testing.expectEqual(quarry.identity, cache.departures[1].identity);
+    };
+}
+
+test "regional construction dropped cancellation repairs as resync and retired acceptance never reopens" {
+    const a = std.testing.allocator;
+    var index: stream.Index = .{};
+    defer index.deinit(a);
+    var cache: Cache = .{};
+    defer cache.deinit(a);
+    _ = cache.acceptSession(7);
+    try index.watch(a, 3);
+    try index.watch(a, 5);
+    try cache.subscribe(a, 3, 1);
+    try cache.subscribe(a, 5, 1);
+    for ([_]stream.RegionId{ 3, 5 }) |key| try applyCurrent(&cache, &index, key);
+    const record = constructionTestRecord(1);
+    try index.upsert(a, record, &.{ 3, 5 });
+    try applyCurrent(&cache, &index, 3);
+    const old_cursor = testCursor(cache.regions.get(5).?);
+    const dropped_active = try index.publication(a, 5, 1, old_cursor);
+    defer dropped_active.deinit(a);
+    try index.resolveConstruction(a, 1, .{ .resolved_ms = 6000, .cancellation = .source_missing });
+    const dropped_terminal = try index.publication(a, 3, 1, testCursor(cache.regions.get(3).?));
+    defer dropped_terminal.deinit(a);
+    _ = try cache.apply(a, index.check(3, 1, dropped_terminal.cursor));
+    try std.testing.expect(cache.regions.get(3).?.resync);
+    try applyCurrent(&cache, &index, 3);
+    try std.testing.expectEqual(@as(usize, 1), cache.departure_count);
+    try std.testing.expectEqual(.resync, cache.departures[0].reason);
+    cache.clearDepartures();
+    // A fresh envelope filtering accepted history may carry the true terminal,
+    // but it can never reinstall the already retired accepted task.
+    const replay = try index.publication(a, 5, 1, old_cursor);
+    defer replay.deinit(a);
+    try std.testing.expect(replay.data.changes.values[0] == .superseded);
+    _ = try cache.apply(a, replay);
+    try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
+    try std.testing.expectEqual(@as(usize, 1), cache.departure_count);
+    try std.testing.expectEqual(.cancelled, cache.departures[0].reason);
+    try std.testing.expect(!try cache.apply(a, dropped_active));
+    try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
 }

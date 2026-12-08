@@ -312,18 +312,19 @@ pub fn build(b: *std.Build) void {
     const run_warehouse_client_tests = b.addRunArtifact(warehouse_client_tests);
     b.step("test-warehouse-client", "Run warehouse subscription, prediction and logical collision tests").dependOn(&run_warehouse_client_tests.step);
 
-    const quarry_job_client_tests = b.addTest(.{
+    const regional_job_client_tests = b.addTest(.{
         .filters = test_filters,
         .root_module = b.createModule(.{
-            .root_source_file = b.path("src/voxel_app/quarry_job_client.zig"),
+            .root_source_file = b.path("src/voxel_app/regional_job_client.zig"),
             .target = target,
             .optimize = optimize,
         }),
     });
-    quarry_job_client_tests.root_module.linkLibrary(voxel_engine_lib);
-    quarry_job_client_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
-    const run_quarry_job_client_tests = b.addRunArtifact(quarry_job_client_tests);
-    b.step("test-quarry-observation", "Run regional job membership, recovery and client replica tests").dependOn(&run_quarry_job_client_tests.step);
+    regional_job_client_tests.root_module.linkLibrary(voxel_engine_lib);
+    regional_job_client_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    const run_regional_job_client_tests = b.addRunArtifact(regional_job_client_tests);
+    b.step("test-quarry-observation", "Run regional job membership, recovery and client replica tests").dependOn(&run_regional_job_client_tests.step);
+    b.step("test-regional-observation", "Run shared quarry/construction regional observation tests").dependOn(&run_regional_job_client_tests.step);
 
     const quarry_publication_benchmark = b.addTest(.{
         .filters = &.{"regional quarry publication scale benchmark"},
@@ -677,7 +678,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_quarry_scheduler_tests.step);
     test_step.dependOn(&run_construction_scheduler_tests.step);
     test_step.dependOn(&run_warehouse_client_tests.step);
-    test_step.dependOn(&run_quarry_job_client_tests.step);
+    test_step.dependOn(&run_regional_job_client_tests.step);
     test_step.dependOn(&run_packed_geometry_tests.step);
     const generation_tests = b.addTest(.{
         .filters = test_filters,

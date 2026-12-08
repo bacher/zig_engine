@@ -1,7 +1,7 @@
 # Regional quarry jobs and first prototype acceptance
 
 Ordinary game chunk subscriptions now deliver automatic quarry tasks through
-`ResponsePackage` into `Game.quarry_jobs`. This completes T7's client data boundary:
+`ResponsePackage` into `Game.regional_jobs`. This completes T7's client data boundary:
 real designation and warehouse demand produce extraction, hauling and one stock
 handover, with recovery during either phase. Save format 15 introduced
 [immediate active-ledger retirement](completed-delivery-retirement.md); observation
@@ -9,10 +9,33 @@ still receives the complete terminal payload from its own bounded derived index.
 NPC graphics, object task panels,
 pathfinding, axis order and finite food remain future work.
 
+## Construction deliveries
+
+Applying a blueprint in range of a stocked warehouse also produces observable work.
+Each accepted builder carries one block from a specific warehouse pickup cell to a
+reserved blueprint cell. Its record includes the warehouse and site registration
+identities, target index, material, quantity and both endpoint coordinates. The pickup
+and target chunks publish the same job identity.
+A client watching both sees one job. A client watching only the middle of the route
+receives it when an endpoint enters its subscribed area.
+
+The builder's schedule records dispatch, arrival and the installation deadline on the
+common simulation clock. Before arrival the cargo is in transit. From arrival until
+the deadline the builder mounts the block. If the deadline has passed and the authority
+is still waiting for a support chunk, the client can show the task awaiting confirmation.
+The target becomes solid when installation commits. Losing the final support instead
+cancels the task. The terminal record distinguishes a refund to the original warehouse
+from discarded cargo when that registration is gone. An observer that leaves the
+area or resynchronizes can forget a task without receiving its terminal outcome.
+
+Reopening a save during travel or mounting reconstructs the regional view from the
+active delivery. Reconnecting observers receive the original timestamps. This lets a
+future renderer resume the correct phase without a stream of position updates.
+
 ## Authority and membership
 
 `warehouse_deliveries.Delivery` remains the authority for identity, cargo and saved
-phase/schedule. `quarry_job_stream.Record` is a value projection containing the
+phase/schedule. The quarry variant of `regional_job_stream.Record` contains the
 world-session/job ID, quarry registration/bounds, original source cell and physical
 material, warehouse identity/geometry, actual endpoint, yielded material, accepted
 quantity, current cargo, authoritative status, actual/assigned starts, extraction
@@ -117,18 +140,26 @@ extraction places or warehouse handovers.
 A baseline carries at most 64 records; a delta carries at most 32 changes from one
 page. A publication query examines one directory slot or at most 32 shared history
 entries plus 32 exact active-identity lookups. A task lease contains at most 16 envelopes, including empty page slots.
-On this native arm64 build, records are 184 bytes, changes 200 bytes and envelopes
-144 bytes. Including the 192-byte `ResponsePackage` header and all reserved
-envelope storage, the maximum task package is:
+On arm64, a record for either job type is 200 bytes and a change is 216 bytes.
+The 144-byte envelope and 192-byte `ResponsePackage` header retain their previous
+sizes. The maximum native task package, including reserved envelope storage, is
 
 ```text
-192 + 16 * (144 + max(64 * 184, 32 * 200)) = 190,912 bytes
+192 + 16 * (144 + max(64 * 200, 32 * 216)) = 207,296 bytes
 ```
 
-The separate per-client gate is 104 bytes. These are native owned values/arrays,
+The previous quarry-only ceiling was 190,912 bytes. Both kinds share the same
+per-client lease. The separate per-client gate is 104 bytes. These are native owned values/arrays,
 not an encoded network size or allocator/RSS accounting. `ownedBytes()` counts a
 used envelope and its rows; the benchmark separately counts reserved unused
 envelope capacity and the package header.
+
+On 2026-12-08, `zig build bench-quarry-publication -Doptimize=ReleaseFast`
+exercised the shared record with 100,000 synthetic quarry jobs concentrated in two
+subscribed endpoint chunks. Joining both took 196 packages. The largest carried
+1,024 rows in 16 envelopes and occupied 207,296 bytes. The client deduplicated
+the two memberships. A one-row update occupied 360 bytes. Normal gameplay observes
+only the endpoint chunks subscribed by each client.
 
 The client clones and replaces at most one 64-row page, plus one old-epoch page
 cleanup, per envelope. Provenance, terminal retirement and the existing bounded

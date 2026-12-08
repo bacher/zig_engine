@@ -14,8 +14,8 @@ const format = @import("persistence/format.zig");
 const Budget = @import("persistence/budget.zig").Budget;
 const warehouse_wire = @import("persistence/warehouses.zig");
 const zones = @import("extraction_zone_state.zig");
-const Cache = @import("quarry_job_client.zig").Cache;
-const job_stream = @import("quarry_job_stream.zig");
+const Cache = @import("regional_job_client.zig").Cache;
+const job_stream = @import("regional_job_stream.zig");
 const options = @import("quarry_workload_options");
 const io = std.testing.io;
 
@@ -520,13 +520,13 @@ const Observer = struct {
             defer package.deinit(a);
             self.packages += 1;
             if (!self.cache.acceptSession(package.world_session)) return error.WorkloadObserverSession;
-            if (package.quarry_time) |time| self.cache.acceptTime(time);
-            var packet_bytes: usize = if (package.quarry_gate != null) @sizeOf(service_module.ResponsePackage) + package.quarry_jobs.capacity * @sizeOf(job_stream.Update) else 0;
+            if (package.regional_time) |time| self.cache.acceptTime(time);
+            var packet_bytes: usize = if (package.regional_gate != null) @sizeOf(service_module.ResponsePackage) + package.regional_jobs.capacity * @sizeOf(job_stream.Update) else 0;
             var packet_rows: usize = 0;
             var packet_pages: usize = 0;
             var packet_history: usize = 0;
             var packet_active: usize = 0;
-            for (package.quarry_jobs.items) |update| {
+            for (package.regional_jobs.items) |update| {
                 switch (update.data) {
                     .baseline => self.baselines += 1,
                     .changes => self.deltas += 1,
@@ -549,7 +549,7 @@ const Observer = struct {
                 self.max_apply_records = @max(self.max_apply_records, self.cache.last_work.records);
             }
             self.active_identity_checks += packet_active;
-            self.task_packages += @intFromBool(package.quarry_gate != null);
+            self.task_packages += @intFromBool(package.regional_gate != null);
             self.allocated_bytes += packet_bytes;
             self.max_package_bytes = @max(self.max_package_bytes, packet_bytes);
             self.max_package_rows = @max(self.max_package_rows, packet_rows);
@@ -561,7 +561,7 @@ const Observer = struct {
         }
         var regions = self.cache.regions.iterator();
         while (regions.next()) |entry| if (entry.value_ptr.resync) {
-            self.client.tryResyncQuarryJobs(entry.key_ptr.*, entry.value_ptr.token) catch |err| {
+            self.client.tryResyncRegionalJobs(entry.key_ptr.*, entry.value_ptr.token) catch |err| {
                 if (err == error.Busy) continue;
                 return err;
             };
@@ -1117,7 +1117,7 @@ fn reportObserverScopes(f: *Fixture, observers: []Observer, label: []const u8, e
                 defer visible.deinit(service.allocator);
                 var interests = observer.cache.regions.keyIterator();
                 while (interests.next()) |chunk| {
-                    const region = service.worker_state.quarry_observation.regions.getPtr(chunk.*) orelse continue;
+                    const region = service.worker_state.regional_observation.regions.getPtr(chunk.*) orelse continue;
                     for (region.pages.items) |page| for (page.records.items) |record| try visible.put(service.allocator, record.identity, {});
                 }
                 std.debug.print("quarry_observer_scope label={s} client_index={d} subscribed_chunks={d} authority_unique_jobs={d} installed_unique_jobs={d} lifetime_peak_installed_jobs={d} exact={} paused=true\n", .{
@@ -1136,7 +1136,7 @@ fn verifyObserverConvergence(f: *Fixture, observers: []Observer) !void {
         observers: []Observer,
         exact: bool = false,
         fn check(owner: *Service, context: *@This()) !void {
-            const index = &owner.worker_state.quarry_observation;
+            const index = &owner.worker_state.regional_observation;
             for (context.observers) |*observer| {
                 if (!observer.ready()) return;
                 var interests = observer.cache.regions.iterator();

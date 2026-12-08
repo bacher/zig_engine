@@ -259,8 +259,11 @@ timestamps for client observation:
 The cell remains physical air until the installation commits. A player or another
 task may build above or beside it whenever existing physical neighbors support that
 placement. Starting the mounting animation creates no support and imposes no additional
-restriction on neighbors. A client joining mid-job can distinguish travel from mounting
-using the saved schedule and common time.
+restriction on neighbors. A client subscribed to the warehouse pickup chunk or the target
+chunk receives the same job identity and schedule. It can distinguish travel from mounting
+when it joins mid-job or reopens a save. Reaching the installation deadline never confirms
+success on the client. The authority publishes installation or cancellation after it decides
+the outcome. [Regional construction task data](validation/regional-quarry-jobs.md#construction-deliveries)
 
 At the deadline, check support with the same up-to-five physical neighbors as a
 manual fill. Any eligible support suffices. On success install the cargo and release

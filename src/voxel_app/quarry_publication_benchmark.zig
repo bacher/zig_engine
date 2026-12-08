@@ -1,8 +1,8 @@
 //! Opt-in synthetic concentration probe, separate from automatic resource work.
 //! Uses actual ResponsePackage storage and replica application without a renderer.
 const std = @import("std");
-const stream = @import("quarry_job_stream.zig");
-const client_module = @import("quarry_job_client.zig");
+const stream = @import("regional_job_stream.zig");
+const client_module = @import("regional_job_client.zig");
 const service = @import("world_data_service.zig");
 const Budget = @import("persistence/budget.zig").Budget;
 const io = std.testing.io;
@@ -10,21 +10,23 @@ const io = std.testing.io;
 fn record(id: u64) stream.Record {
     return .{
         .identity = .{ .world_session = 7, .id = id },
-        .quarry = .{ .world_session = 7, .kind = .quarry, .id = 2, .lifetime = 2 },
-        .quarry_bounds = .{ .min = .{ 10, 10, 20 }, .size = .{ 1, 1, 1 } },
-        .source_cell = .{ 10, 10, 20 },
-        .source_material = .stone,
-        .destination = .{ .world_session = 7, .kind = .warehouse, .id = 1, .lifetime = 1 },
-        .destination_geometry = .{ .origin = .{ 45, 10, 49 }, .bounds = .{ .xmin = 0, .xmax = 0, .ymin = 0, .ymax = 0 } },
-        .endpoint = .{ 44, 10, 49 },
         .material = .crushed_stone,
         .quantity = 1,
         .cargo = 1,
         .status = .extracting,
-        .actual_start_ms = 100,
-        .assigned_start_ms = 100,
-        .extraction_due_ms = 18100,
-        .arrival_due_ms = 40000,
+        .work = .{ .quarry = .{
+            .quarry = .{ .world_session = 7, .kind = .quarry, .id = 2, .lifetime = 2 },
+            .quarry_bounds = .{ .min = .{ 10, 10, 20 }, .size = .{ 1, 1, 1 } },
+            .source_cell = .{ 10, 10, 20 },
+            .source_material = .stone,
+            .destination = .{ .world_session = 7, .kind = .warehouse, .id = 1, .lifetime = 1 },
+            .destination_geometry = .{ .origin = .{ 45, 10, 49 }, .bounds = .{ .xmin = 0, .xmax = 0, .ymin = 0, .ymax = 0 } },
+            .endpoint = .{ 44, 10, 49 },
+            .actual_start_ms = 100,
+            .assigned_start_ms = 100,
+            .extraction_due_ms = 18100,
+            .arrival_due_ms = 40000,
+        } },
     };
 }
 fn idFor(i: usize) u64 {
@@ -92,10 +94,10 @@ fn run(count: usize, holes: bool) !void {
         var package: service.ResponsePackage = .{ .world_session = 7 };
         defer package.deinit(a);
         const start = now();
-        try package.quarry_jobs.ensureTotalCapacityPrecise(a, stream.regions_per_package);
+        try package.regional_jobs.ensureTotalCapacityPrecise(a, stream.regions_per_package);
         var packet_pages: usize = 0;
         var packet_rows: usize = 0;
-        var packet_bytes: usize = @sizeOf(service.ResponsePackage) + package.quarry_jobs.capacity * @sizeOf(stream.Update);
+        var packet_bytes: usize = @sizeOf(service.ResponsePackage) + package.regional_jobs.capacity * @sizeOf(stream.Update);
         for (0..stream.regions_per_package / 2) |_| for (keys, &cursors) |key, *cursor| {
             if (!index.dirty(key, cursor.*)) continue;
             const update = try index.publication(a, key, 1, cursor.*);
@@ -103,10 +105,10 @@ fn run(count: usize, holes: bool) !void {
             packet_pages += update.work.pages;
             packet_rows += update.work.records;
             packet_bytes += update.ownedBytes() - @sizeOf(stream.Update);
-            package.quarry_jobs.appendAssumeCapacity(update);
+            package.regional_jobs.appendAssumeCapacity(update);
         };
         const copied = now();
-        for (package.quarry_jobs.items) |update| {
+        for (package.regional_jobs.items) |update| {
             _ = try cache.apply(a, update);
             max_client_records = @max(max_client_records, cache.last_work.records);
         }
@@ -140,7 +142,7 @@ fn run(count: usize, holes: bool) !void {
     var delta_work: usize = 0;
     for (&delta_ns, &delta_copy_ns, 0..) |*elapsed, *copy_elapsed, round| {
         var value = record(idFor(1));
-        value.arrival_due_ms += round;
+        value.work.quarry.arrival_due_ms += round;
         try index.upsert(a, value, &.{ 3, 5 });
         const start = now();
         const update = try index.publication(a, 3, 1, cursors[0]);

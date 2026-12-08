@@ -21,9 +21,10 @@ zig build test-quarry-supply # Run whole-quarry supply geometry and live destina
 zig build test-quarry-scheduler # Run bounded opportunity matching and fairness tests
 zig build test-construction-scheduler # Check warehouse matching and construction work scheduling
 zig build test-world-service -Dtest-filter='automatic construction' # Exercise automatic deliveries to applied blueprints
-zig build test-quarry-observation # Run regional job membership and client recovery tests
+zig build test-regional-observation # Check regional quarry/construction task data and client recovery
 zig build bench-quarry-publication -Doptimize=ReleaseFast # Opt-in synthetic packet/page/delta limits; docs/validation/bounded-regional-publication.md
 zig build test -Dtest-filter='regional quarry' # Run real service and Game prototype observation acceptance
+zig build test-app -Dtest-filter='regional construction' # Check delivery and mounting through the game client
 zig build test-world-service test-quarry-scheduler -Dtest-filter='automatic quarry' # Run normal automatic quarry delivery headlessly
 zig build bench-quarry-workload -Doptimize=ReleaseFast -Dquarry-suite=true # Opt-in real automatic workload, capture and restore; docs/validation/quarry-workload.md
 zig build test-quarry-workload -Doptimize=ReleaseSafe # Fast workload harness clock, save and geometry regressions
@@ -120,9 +121,11 @@ To try automatic construction, put a block of planks in an enabled warehouse tha
 planks. With empty hands, press Z and select a box around a separate plank on a supported
 floor. After validation, press Enter, name the blueprint and confirm. Press B, select
 the blueprint, point at a clear supported spot near the warehouse and press Mouse1 or E
-to apply it. The warehouse releases one block when the builder claims the target. The miniature becomes a solid plank after
-travel and three simulation seconds of mounting. You can leave the area or save and
-reopen during the trip. For a quarry-fed site, use a crushed-stone blueprint and have a
+to apply it. The warehouse releases one block when the builder claims the target. The
+miniature becomes a solid plank after travel and three simulation seconds of mounting.
+You can leave the area or save and reopen during the trip. On return, the client
+receives the builder's original schedule whenever it observes either endpoint of an
+ongoing delivery. For a quarry-fed site, use a crushed-stone blueprint and have a
 nearby quarry supply a crushed-stone warehouse. [Construction delivery rules](docs/simulation-notes.md#automatic-delivery-and-installation-at-a-construction-site)
 
 Ordinary saved and ephemeral gameplay show `Simulation speed: 100%` at
