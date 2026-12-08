@@ -1283,6 +1283,8 @@ pub const WorldDataService = struct {
     test_workload_call: if (@import("builtin").is_test) std.atomic.Value(?*QuarryWorkloadBenchmark.Call) else void = if (@import("builtin").is_test) .init(null) else {},
     test_workload_metrics: if (@import("builtin").is_test) ?*QuarryWorkloadBenchmark.Metrics else void = if (@import("builtin").is_test) null else {},
     test_runnable_capacity: if (@import("builtin").is_test) ?QuarryWorkloadBenchmark.Capacity else void = if (@import("builtin").is_test) null else {},
+    test_regional_publication_work: if (@import("builtin").is_test) ?*RegionalPublicationBenchmark.Work else void = if (@import("builtin").is_test) null else {},
+    test_regional_publication_reference: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
 
     waiting_reads: std.ArrayList(Request) = .empty,
     retry_reads: std.ArrayList(Request) = .empty,
@@ -4013,10 +4015,15 @@ pub const WorldDataService = struct {
         var dirty = false;
         client.regional_scan_passes += 1;
         var known = client.subscriptions.iterator();
-        while (known.next()) |entry| if (self.regionJobsDirty(entry.key_ptr.*, entry.value_ptr.*)) {
-            dirty = true;
-            break;
-        };
+        while (known.next()) |entry| {
+            if (@import("builtin").is_test) if (self.test_regional_publication_work) |work| {
+                work.dirty_probe_entries += 1;
+            };
+            if (self.regionJobsDirty(entry.key_ptr.*, entry.value_ptr.*)) {
+                dirty = true;
+                break;
+            }
+        }
         if (!dirty and !refresh and !check_due) return;
         if (client.regional_gate == null) client.regional_gate = try PublicationBudget.create(self.allocator, self.io, 1, self, wakeConstructionPublication);
         const gate = client.regional_gate.?;
@@ -4027,14 +4034,23 @@ pub const WorldDataService = struct {
         defer package.deinit(self.allocator);
         try package.regional_jobs.ensureTotalCapacityPrecise(self.allocator, regional_job_stream.regions_per_package);
         const change_limit: usize = if (check_due) regional_job_stream.regions_per_package / 2 else regional_job_stream.regions_per_package;
-        try self.appendRegionalJobChanges(client, &package, change_limit);
+        var scan: RegionalPublicationScan = .{ .remaining = client.subscriptions.count() };
+        try self.appendRegionalJobChanges(client, &package, change_limit, &scan);
         // A rotating bounded watermark set detects packet loss even if the last
         // change was completion and this region will never change again.
         if (check_due and package.regional_jobs.items.len < regional_job_stream.regions_per_package) {
             var subscriptions = client.subscriptions.iterator();
             var position: usize = 0;
             while (subscriptions.next()) |entry| : (position += 1) {
-                if (position < client.regional_check_cursor) continue;
+                if (@import("builtin").is_test) if (self.test_regional_publication_work) |work| {
+                    work.check_entries += 1;
+                };
+                if (position < client.regional_check_cursor) {
+                    if (@import("builtin").is_test) if (self.test_regional_publication_work) |work| {
+                        work.check_cursor_skips += 1;
+                    };
+                    continue;
+                }
                 client.regional_check_cursor = position + 1;
                 if (self.regionJobsDirty(entry.key_ptr.*, entry.value_ptr.*)) continue;
                 package.regional_jobs.appendAssumeCapacity(self.worker_state.regional_observation.check(entry.key_ptr.*, entry.value_ptr.id, entry.value_ptr.job_cursor));
@@ -4046,7 +4062,7 @@ pub const WorldDataService = struct {
         }
         // Checks keep their reserved opportunity. Any share they do not use
         // carries more pages, including successive pages of one dense interest.
-        try self.appendRegionalJobChanges(client, &package, regional_job_stream.regions_per_package);
+        try self.appendRegionalJobChanges(client, &package, regional_job_stream.regions_per_package, &scan);
         client.pending.regional_jobs = package.regional_jobs;
         client.pending.regional_time = package.regional_time;
         client.pending.regional_gate = package.regional_gate;
@@ -4054,36 +4070,78 @@ pub const WorldDataService = struct {
         package.regional_gate = null;
     }
 
-    fn appendRegionalJobChanges(self: *WorldDataService, client: *Client, package: *ResponsePackage, limit: usize) !void {
-        while (package.regional_jobs.items.len < limit) {
+    const RegionalPublicationScan = struct {
+        const Interest = struct { key: ChunkId, token: u64, position: usize, cursor: regional_job_stream.Cursor, unfinished: bool = true };
+        remaining: usize,
+        interests: [regional_job_stream.regions_per_package]Interest = undefined,
+        count: usize = 0,
+        unfinished: usize = 0,
+        next: usize = 0,
+    };
+
+    fn appendRegionalJobChanges(self: *WorldDataService, client: *Client, package: *ResponsePackage, limit: usize, scan: *RegionalPublicationScan) !void {
+        if (@import("builtin").is_test) if (self.test_regional_publication_reference)
+            return RegionalPublicationBenchmark.appendReference(self, client, package, limit);
+        if (package.regional_jobs.items.len >= limit) return;
+        const empty_cursor = client.regional_publish_cursor;
+        if (scan.remaining != 0) first_sweep: {
             const start = @min(client.regional_publish_cursor, client.subscriptions.count());
-            var appended = false;
-            // Each pass gives every interested region one opportunity before
-            // taking another page from the same region. Local cursors commit
-            // only when the complete owned packet reaches the mailbox.
+            // Both append phases share this first fair sweep. Once it finishes,
+            // only interests that emitted an unfinished page can contribute
+            // again at this executor cut; at most one lease's worth fit here.
             for (0..2) |pass| {
+                if (@import("builtin").is_test) if (self.test_regional_publication_work) |work| {
+                    work.change_iterator_starts += 1;
+                };
                 var subscriptions = client.subscriptions.iterator();
                 var position: usize = 0;
                 while (subscriptions.next()) |entry| : (position += 1) {
-                    if (if (pass == 0) position < start else position >= start) continue;
-                    client.regional_publish_cursor = (position + 1) % client.subscriptions.count();
-                    const sub = entry.value_ptr;
-                    var cursor = sub.job_cursor;
-                    var i = package.regional_jobs.items.len;
-                    while (i != 0) {
-                        i -= 1;
-                        const previous = package.regional_jobs.items[i];
-                        if (previous.region != entry.key_ptr.* or previous.subscription_id != sub.id) continue;
-                        cursor = previous.cursor;
-                        break;
+                    if (@import("builtin").is_test) if (self.test_regional_publication_work) |work| {
+                        work.change_entries += 1;
+                    };
+                    if (if (pass == 0) position < start else position >= start) {
+                        if (@import("builtin").is_test) if (self.test_regional_publication_work) |work| {
+                            work.change_cursor_skips += 1;
+                        };
+                        continue;
                     }
-                    if (!self.worker_state.regional_observation.dirty(entry.key_ptr.*, cursor)) continue;
-                    package.regional_jobs.appendAssumeCapacity(try self.worker_state.regional_observation.publication(self.allocator, entry.key_ptr.*, sub.id, cursor));
-                    appended = true;
-                    if (package.regional_jobs.items.len == limit) return;
+                    client.regional_publish_cursor = (position + 1) % client.subscriptions.count();
+                    scan.remaining -= 1;
+                    const sub = entry.value_ptr;
+                    if (self.worker_state.regional_observation.dirty(entry.key_ptr.*, sub.job_cursor)) {
+                        const update = try self.worker_state.regional_observation.publication(self.allocator, entry.key_ptr.*, sub.id, sub.job_cursor);
+                        package.regional_jobs.appendAssumeCapacity(update);
+                        if (self.worker_state.regional_observation.dirty(entry.key_ptr.*, update.cursor)) {
+                            scan.interests[scan.count] = .{ .key = entry.key_ptr.*, .token = sub.id, .position = position, .cursor = update.cursor };
+                            scan.count += 1;
+                            scan.unfinished += 1;
+                        }
+                        if (package.regional_jobs.items.len == limit) return;
+                    }
+                    if (scan.remaining == 0) break :first_sweep;
                 }
             }
-            if (!appended) return;
+        }
+        while (package.regional_jobs.items.len < limit and scan.unfinished != 0) {
+            if (@import("builtin").is_test) if (self.test_regional_publication_work) |work| {
+                work.unfinished_interest_visits += 1;
+            };
+            const interest = &scan.interests[scan.next];
+            scan.next = (scan.next + 1) % scan.count;
+            if (!interest.unfinished) continue;
+            client.regional_publish_cursor = (interest.position + 1) % client.subscriptions.count();
+            const update = try self.worker_state.regional_observation.publication(self.allocator, interest.key, interest.token, interest.cursor);
+            package.regional_jobs.appendAssumeCapacity(update);
+            interest.cursor = update.cursor;
+            if (!self.worker_state.regional_observation.dirty(interest.key, interest.cursor)) {
+                interest.unfinished = false;
+                scan.unfinished -= 1;
+            }
+        }
+        if (package.regional_jobs.items.len < limit) {
+            // An exhausted old-style scan returned to its entry rotation even
+            // when its last emitted page lay earlier in that circular sweep.
+            client.regional_publish_cursor = empty_cursor;
         }
     }
 
@@ -18302,6 +18360,287 @@ pub const CommandSubmissionBenchmark = if (@import("builtin").is_test) struct {
     }
 } else void;
 
+/// The opt-in scale root seeds a projection and clean terrain interests, then
+/// calls the actual packet constructor and mailbox commit. No resource work,
+/// renderer, background executor or alternate publication algorithm is timed.
+pub const RegionalPublicationBenchmark = if (@import("builtin").is_test) struct {
+    pub const Work = struct {
+        dirty_probe_entries: usize = 0,
+        change_entries: usize = 0,
+        change_cursor_skips: usize = 0,
+        change_iterator_starts: usize = 0,
+        unfinished_interest_visits: usize = 0,
+        check_entries: usize = 0,
+        check_cursor_skips: usize = 0,
+
+        pub fn entries(self: Work) usize {
+            return self.dirty_probe_entries + self.change_entries + self.check_entries;
+        }
+
+        pub fn add(self: *Work, other: Work) void {
+            inline for (std.meta.fields(Work)) |field| @field(self, field.name) += @field(other, field.name);
+        }
+    };
+    pub const Packet = struct { envelopes: usize = 0, pages: usize = 0, rows: usize = 0, checks: usize = 0, owned_bytes: usize };
+    pub const Fixture = struct {
+        base: WarehouseAuthorityFixture,
+        dense_key: ChunkId = undefined,
+        dense_position: usize,
+        subscriptions: usize,
+    };
+
+    pub fn init(f: *Fixture, a: std.mem.Allocator, clean_interests: usize, jobs: usize, template: regional_job_stream.Record) !void {
+        const subscriptions = clean_interests + 1;
+        if (subscriptions > 512 * 256 * 8 or jobs == 0) return error.InvalidRegionalPublicationBenchmark;
+        f.* = .{ .base = undefined, .dense_position = subscriptions * 3 / 4, .subscriptions = subscriptions };
+        try f.base.initWithAllocator(a);
+        errdefer f.base.deinit();
+        const service = &f.base.service;
+        service.world_session = template.identity.world_session;
+        const index = &service.worker_state.regional_observation;
+        try f.base.client.subscriptions.ensureTotalCapacity(a, @intCast(subscriptions));
+        for (0..subscriptions) |i| {
+            const key = test_layout.encodeChunkCoords(.{ @intCast(i % 512), @intCast(i / 512 % 256), @intCast(i / (512 * 256)) });
+            try f.base.client.subscriptions.put(a, key, .{ .id = 1, .mode = .surface, .job_cursor = .{ .epoch = index.epoch, .revision = 0 } });
+            try index.watch(a, key);
+        }
+        var keys = f.base.client.subscriptions.keyIterator();
+        var position: usize = 0;
+        while (keys.next()) |key| : (position += 1) if (position == f.dense_position) {
+            f.dense_key = key.*;
+            break;
+        };
+        for (0..jobs) |i| {
+            var value = template;
+            value.identity.id = @as(u64, @intCast(i)) * 1048576 + 1;
+            try index.upsert(a, value, &.{f.dense_key});
+        }
+        f.base.client.regional_time_sent = .{ .time = service.worker_state.time, .paused = false };
+        rewind(f);
+    }
+
+    pub fn deinit(f: *Fixture) void {
+        f.base.deinit();
+    }
+
+    pub fn rewind(f: *Fixture) void {
+        f.base.client.subscriptions.getPtr(f.dense_key).?.job_cursor.resync();
+        f.base.client.regional_publish_cursor = 0;
+        f.base.client.regional_check_cursor = f.dense_position;
+    }
+
+    pub fn checksDue(f: *Fixture, due: bool) void {
+        f.base.client.regional_check_time_ms = f.base.service.worker_state.time.milliseconds;
+        f.base.client.regional_check_deadline = if (due) 0 else std.math.maxInt(i96);
+    }
+
+    pub fn reference(f: *Fixture, enabled: bool) void {
+        f.base.service.test_regional_publication_reference = enabled;
+    }
+
+    pub fn more(f: *Fixture) bool {
+        return f.base.service.worker_state.regional_observation.dirty(f.dense_key, f.base.client.subscriptions.get(f.dense_key).?.job_cursor);
+    }
+
+    pub fn prepare(f: *Fixture, work: *Work) !Packet {
+        const service = &f.base.service;
+        work.* = .{};
+        service.test_regional_publication_work = work;
+        defer service.test_regional_publication_work = null;
+        try service.prepareRegionalJobPublication(&f.base.client);
+        const pending = &f.base.client.pending;
+        if (pending.regional_gate == null) return error.MissingRegionalPublication;
+        var packet: Packet = .{ .envelopes = pending.regional_jobs.items.len, .owned_bytes = @sizeOf(ResponsePackage) + pending.regional_jobs.capacity * @sizeOf(regional_job_stream.Update) };
+        for (pending.regional_jobs.items) |update| {
+            packet.pages += update.work.pages;
+            packet.rows += update.work.records;
+            packet.checks += @intFromBool(update.data == .check);
+            packet.owned_bytes += update.ownedBytes() - @sizeOf(regional_job_stream.Update);
+        }
+        return packet;
+    }
+
+    pub fn commit(f: *Fixture) !void {
+        try f.base.service.publishClientPackage(&f.base.client, &f.base.client.pending);
+        for (f.base.client.responses.items.items) |*package| package.deinit(f.base.service.allocator);
+        f.base.client.responses.items.clearRetainingCapacity();
+    }
+
+    // Previous selection loop only: the real constructor, watermark share,
+    // envelope allocator and commit remain shared by both measured paths.
+    fn appendReference(service: *WorldDataService, client: *Client, package: *ResponsePackage, limit: usize) !void {
+        while (package.regional_jobs.items.len < limit) {
+            const start = @min(client.regional_publish_cursor, client.subscriptions.count());
+            var appended = false;
+            for (0..2) |pass| {
+                if (service.test_regional_publication_work) |work| work.change_iterator_starts += 1;
+                var subscriptions = client.subscriptions.iterator();
+                var position: usize = 0;
+                while (subscriptions.next()) |entry| : (position += 1) {
+                    if (service.test_regional_publication_work) |work| work.change_entries += 1;
+                    if (if (pass == 0) position < start else position >= start) {
+                        if (service.test_regional_publication_work) |work| work.change_cursor_skips += 1;
+                        continue;
+                    }
+                    client.regional_publish_cursor = (position + 1) % client.subscriptions.count();
+                    const sub = entry.value_ptr;
+                    var cursor = sub.job_cursor;
+                    var i = package.regional_jobs.items.len;
+                    while (i != 0) {
+                        i -= 1;
+                        const previous = package.regional_jobs.items[i];
+                        if (previous.region != entry.key_ptr.* or previous.subscription_id != sub.id) continue;
+                        cursor = previous.cursor;
+                        break;
+                    }
+                    if (!service.worker_state.regional_observation.dirty(entry.key_ptr.*, cursor)) continue;
+                    package.regional_jobs.appendAssumeCapacity(try service.worker_state.regional_observation.publication(service.allocator, entry.key_ptr.*, sub.id, cursor));
+                    appended = true;
+                    if (package.regional_jobs.items.len == limit) return;
+                }
+            }
+            if (!appended) return;
+        }
+    }
+} else void;
+
+test "regional publication service counts clean interests and resumed cursor skips" {
+    const T = RegionalPublicationBenchmark;
+    const warehouse: warehouse_state.Identity = .{ .world_session = 73, .kind = .warehouse, .id = 1, .lifetime = 1 };
+    const site: warehouse_state.Identity = .{ .world_session = 73, .kind = .construction, .id = 1, .lifetime = 1 };
+    const template: regional_job_stream.Record = .{ .identity = .{ .world_session = 73, .id = 1 }, .material = .planks, .quantity = 1, .cargo = 1, .status = .accepted, .work = .{ .construction = .{ .warehouse = warehouse, .site = site, .target_index = 0, .pickup = .{ 25, 10, 49 }, .target = .{ 10, 10, 49 }, .dispatch_ms = 0, .arrival_ms = 7500, .finish_ms = 10500 } } };
+    var fixture: T.Fixture = undefined;
+    try T.init(&fixture, std.testing.allocator, 64, regional_job_stream.page_size * 32, template);
+    defer T.deinit(&fixture);
+    fixture.base.client.regional_publish_cursor = fixture.dense_position + 1;
+    var work: T.Work = .{};
+    T.checksDue(&fixture, false);
+    const first = try T.prepare(&fixture, &work);
+    try std.testing.expectEqual(@as(usize, 16), first.envelopes);
+    try std.testing.expectEqual(@as(usize, 16), first.pages);
+    try std.testing.expectEqual(@as(usize, 1024), first.rows);
+    try std.testing.expectEqual(fixture.dense_position + 1, work.dirty_probe_entries);
+    try std.testing.expect(work.change_entries <= fixture.subscriptions * 2);
+    try std.testing.expect(work.change_cursor_skips >= fixture.dense_position);
+    try std.testing.expectEqual(@as(usize, 15), work.unfinished_interest_visits);
+    try std.testing.expectEqual(@as(usize, 0), work.check_entries);
+    try T.commit(&fixture);
+    T.checksDue(&fixture, true);
+    const second = try T.prepare(&fixture, &work);
+    try std.testing.expectEqual(@as(usize, 16), second.envelopes);
+    try std.testing.expectEqual(@as(usize, 8), second.pages);
+    try std.testing.expectEqual(@as(usize, 8), second.checks);
+    try std.testing.expect(work.check_cursor_skips >= fixture.dense_position);
+    try T.commit(&fixture);
+}
+
+test "regional publication unfinished interests match full scan packet order cursors and competing region fairness" {
+    const T = RegionalPublicationBenchmark;
+    const a = std.testing.allocator;
+    const jobs = regional_job_stream.page_size * 3 + 1;
+    const template: regional_job_stream.Record = .{ .identity = .{ .world_session = 73, .id = 1 }, .material = .planks, .quantity = 1, .cargo = 1, .status = .accepted, .work = .{ .construction = .{ .warehouse = .{ .world_session = 73, .kind = .warehouse, .id = 1, .lifetime = 1 }, .site = .{ .world_session = 73, .kind = .construction, .id = 1, .lifetime = 1 }, .target_index = 0, .pickup = .{ 25, 10, 49 }, .target = .{ 10, 10, 49 }, .dispatch_ms = 0, .arrival_ms = 7500, .finish_ms = 10500 } } };
+    const Helpers = struct {
+        fn dirty(f: *T.Fixture) bool {
+            var subscriptions = f.base.client.subscriptions.iterator();
+            while (subscriptions.next()) |entry| if (f.base.service.regionJobsDirty(entry.key_ptr.*, entry.value_ptr.*)) return true;
+            return false;
+        }
+    };
+    for ([_]struct { clean: usize, extra_dirty: usize }{
+        .{ .clean = 0, .extra_dirty = 0 },
+        .{ .clean = 4, .extra_dirty = 4 },
+        .{ .clean = 31, .extra_dirty = 31 },
+        .{ .clean = 95, .extra_dirty = 31 },
+    }) |scenario| for ([_]bool{ false, true }) |due_checks| {
+        var before: T.Fixture = undefined;
+        try T.init(&before, a, scenario.clean, jobs, template);
+        defer T.deinit(&before);
+        T.reference(&before, true);
+        var after: T.Fixture = undefined;
+        try T.init(&after, a, scenario.clean, jobs, template);
+        defer T.deinit(&after);
+        for ([_]*T.Fixture{ &before, &after }) |fixture| {
+            var subscriptions = fixture.base.client.subscriptions.iterator();
+            var populated: usize = 0;
+            while (subscriptions.next()) |entry| {
+                if (populated == scenario.extra_dirty) break;
+                if (entry.key_ptr.* == fixture.dense_key) continue;
+                populated += 1;
+                for (0..jobs) |i| {
+                    var value = template;
+                    value.identity.id = (@as(u64, @intCast(populated)) * jobs + i) * 1048576 + 1;
+                    try fixture.base.service.worker_state.regional_observation.upsert(a, value, &.{entry.key_ptr.*});
+                }
+                entry.value_ptr.job_cursor.resync();
+            }
+            try std.testing.expectEqual(scenario.extra_dirty, populated);
+        }
+        var first_pages: std.AutoHashMapUnmanaged(ChunkId, void) = .empty;
+        defer first_pages.deinit(a);
+        var pages: usize = 0;
+        var rows: usize = 0;
+        var packets: usize = 0;
+        while (Helpers.dirty(&before)) {
+            try std.testing.expect(Helpers.dirty(&after));
+            T.checksDue(&before, due_checks);
+            T.checksDue(&after, due_checks);
+            var before_work: T.Work = .{};
+            var after_work: T.Work = .{};
+            try std.testing.expectEqualDeep(try T.prepare(&before, &before_work), try T.prepare(&after, &after_work));
+            try std.testing.expectEqualDeep(before.base.client.pending.regional_jobs.items, after.base.client.pending.regional_jobs.items);
+            try std.testing.expectEqualDeep(before.base.client.pending.regional_time, after.base.client.pending.regional_time);
+            try std.testing.expectEqual(before.base.client.regional_publish_cursor, after.base.client.regional_publish_cursor);
+            try std.testing.expectEqual(before.base.client.regional_check_cursor, after.base.client.regional_check_cursor);
+            for (after.base.client.pending.regional_jobs.items) |update| {
+                pages += update.work.pages;
+                rows += update.work.records;
+                if (update.work.pages == 0) continue;
+                if (update.page == 0) {
+                    try std.testing.expect(!first_pages.contains(update.region));
+                    try first_pages.put(a, update.region, {});
+                } else try std.testing.expectEqual(@as(u32, @intCast(scenario.extra_dirty + 1)), first_pages.count());
+            }
+            try T.commit(&before);
+            try T.commit(&after);
+            var subscriptions = before.base.client.subscriptions.iterator();
+            while (subscriptions.next()) |entry| try std.testing.expectEqualDeep(entry.value_ptr.job_cursor, after.base.client.subscriptions.get(entry.key_ptr.*).?.job_cursor);
+            packets += 1;
+            try std.testing.expect(packets <= 128);
+        }
+        try std.testing.expect(!Helpers.dirty(&after));
+        try std.testing.expectEqual((scenario.extra_dirty + 1) * 4, pages);
+        try std.testing.expectEqual((scenario.extra_dirty + 1) * jobs, rows);
+        // Once the baseline cursors commit, competing one-row terminal deltas
+        // must keep the same order and cannot be lost by the local ready set.
+        for ([_]*T.Fixture{ &before, &after }) |fixture| for (0..scenario.extra_dirty + 1) |region| {
+            const id = @as(u64, @intCast(region)) * jobs * 1048576 + 1;
+            try fixture.base.service.worker_state.regional_observation.resolveConstruction(a, id, .{ .resolved_ms = 10500 });
+        };
+        var terminals: usize = 0;
+        while (Helpers.dirty(&before)) {
+            try std.testing.expect(Helpers.dirty(&after));
+            T.checksDue(&before, due_checks);
+            T.checksDue(&after, due_checks);
+            var before_work: T.Work = .{};
+            var after_work: T.Work = .{};
+            try std.testing.expectEqualDeep(try T.prepare(&before, &before_work), try T.prepare(&after, &after_work));
+            try std.testing.expectEqualDeep(before.base.client.pending.regional_jobs.items, after.base.client.pending.regional_jobs.items);
+            try std.testing.expectEqual(before.base.client.regional_publish_cursor, after.base.client.regional_publish_cursor);
+            for (after.base.client.pending.regional_jobs.items) |update| if (update.data == .changes) {
+                for (update.data.changes.values) |change| if (change == .completed) {
+                    terminals += 1;
+                };
+            };
+            try T.commit(&before);
+            try T.commit(&after);
+            packets += 1;
+            try std.testing.expect(packets <= 128);
+        }
+        try std.testing.expect(!Helpers.dirty(&after));
+        try std.testing.expectEqual(scenario.extra_dirty + 1, terminals);
+    };
+}
+
 test "ordinary covering clears grass and growth while blueprint filling leaves soil below unchanged" {
     const a = std.testing.allocator;
     for ([_]bool{ false, true }) |directed| for ([_]rules.BlockType{ .dirt, .grass }) |soil| {
@@ -24103,7 +24442,7 @@ test "regional quarry real automatic subscriptions publish both phases, overlap,
     client.evictChunk(dest_id, dest_token);
     observer.cache.leave(R.a, dest_id, dest_token);
     try std.testing.expectEqual(@as(u32, 0), observer.cache.jobs.count());
-    try std.testing.expectEqual(.left_interest, observer.cache.departures[0].reason);
+    try std.testing.expectEqual(.left_interest, observer.cache.departureAt(0).reason);
     // Current data joins as an already-running baseline, during either phase.
     _ = try observer.subscribe(client, source, .blocks);
     try observer.wait(client, .extracting);
@@ -24135,9 +24474,9 @@ test "regional quarry real automatic subscriptions publish both phases, overlap,
     try observer.wait(client, null);
     try T.save(f);
     try T.cut(f, null, 1, 0, 0, true);
-    try std.testing.expectEqual(.completed, observer.cache.departures[0].reason);
-    try std.testing.expectEqual(current.identity, observer.cache.departures[0].identity);
-    try std.testing.expectEqual(@as(u16, 0), observer.cache.departures[0].record.cargo);
+    try std.testing.expectEqual(.completed, observer.cache.departureAt(0).reason);
+    try std.testing.expectEqual(current.identity, observer.cache.departureAt(0).identity);
+    try std.testing.expectEqual(@as(u16, 0), observer.cache.departureAt(0).record.cargo);
 }
 
 test "regional quarry lost final packet resync and stale controls converge while remote work stays unobserved" {
@@ -24186,7 +24525,7 @@ test "regional quarry lost final packet resync and stale controls converge while
     try std.testing.expectEqual(paused_time, f.service.worldTime());
     try observer.resync(client);
     try observer.wait(client, null);
-    try std.testing.expectEqual(.resync, observer.cache.departures[0].reason);
+    try std.testing.expectEqual(.resync, observer.cache.departureAt(0).reason);
     const renewed = try observer.subscribe(client, coords, .surface);
     try std.testing.expect(renewed != token);
     client.evictChunk(key, token);
@@ -25625,7 +25964,7 @@ test "regional construction common clock exposes late authority without filling 
     try std.testing.expectEqual(.planks, state.blueprints.physicalAt(T.cell).material);
     try std.testing.expectEqual(@as(u32, 0), observer.cache.jobs.count());
     try std.testing.expectEqual(@as(usize, 1), observer.cache.departure_count);
-    const completed = observer.cache.departures[0];
+    const completed = observer.cache.departureAt(0).*;
     try std.testing.expectEqual(.completed, completed.reason);
     try std.testing.expectEqual(@as(?u64, job.finish_ms + 2000), completed.record.work.construction.resolved_ms);
     try std.testing.expectEqual(job.finish_ms, completed.record.work.construction.finish_ms);
@@ -25675,7 +26014,7 @@ test "regional construction rebuild retains missing source lifetime and reports 
         try observer.publishDirect(&f.client);
         try std.testing.expectEqual(@as(u32, 0), observer.cache.jobs.count());
         try std.testing.expectEqual(@as(usize, 1), observer.cache.departure_count);
-        const terminal = observer.cache.departures[0];
+        const terminal = observer.cache.departureAt(0).*;
         try std.testing.expectEqual(if (support_lost) @FieldType(@import("regional_job_client.zig").Departure, "reason").cancelled else .completed, terminal.reason);
         try std.testing.expectEqual(@as(?regional_job_stream.CancellationRefund, if (support_lost) .source_missing else null), terminal.record.work.construction.refund);
         try std.testing.expectEqual(!support_lost, state.blueprints.instances.get(1).?.isFulfilled(0));
@@ -25721,6 +26060,6 @@ test "regional construction terminal projection OOM cannot roll back committed c
     try std.testing.expect(state.regional_observation.valid);
     try std.testing.expectEqual(@as(u32, 0), observer.cache.jobs.count());
     try std.testing.expectEqual(@as(usize, 1), observer.cache.departure_count);
-    try std.testing.expectEqual(.resync, observer.cache.departures[0].reason);
+    try std.testing.expectEqual(.resync, observer.cache.departureAt(0).reason);
     try state.warehouses.validate(a);
 }

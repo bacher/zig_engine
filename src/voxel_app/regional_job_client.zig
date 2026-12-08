@@ -45,7 +45,8 @@ pub const Cache = struct {
     jobs: std.AutoHashMapUnmanaged(stream.Identity, Entry) = .empty,
     terminals: std.AutoHashMapUnmanaged(stream.Identity, u64) = .empty,
     minimum_cut: u64 = 0,
-    departures: [64]Departure = undefined,
+    departure_buffer: [64]Departure = undefined,
+    departure_start: usize = 0,
     departure_count: usize = 0,
     departures_overflowed: bool = false,
     /// Intentional row work, including clone, provenance and notification copies.
@@ -55,7 +56,7 @@ pub const Cache = struct {
     pub const terminal_limit = 128;
     pub const maximum_record_work = 5 * stream.page_size + stream.history_limit;
     pub const maximum_provenance_work = stream.page_size * stream.history_limit;
-    pub const maximum_notification_work = (2 * stream.page_size + stream.history_limit) * 64;
+    pub const maximum_notification_work = 2 * stream.page_size + stream.history_limit;
 
     pub fn deinit(self: *Cache, a: std.mem.Allocator) void {
         var regions = self.regions.valueIterator();
@@ -85,18 +86,24 @@ pub const Cache = struct {
     }
 
     fn notify(self: *Cache, value: Departure) void {
-        if (self.departure_count == self.departures.len) {
-            self.departures_overflowed = true;
-            self.last_work.notification_copies += self.departures.len - 1;
-            std.mem.copyForwards(Departure, self.departures[0 .. self.departures.len - 1], self.departures[1..]);
-            self.departure_count -= 1;
-        }
+        const slot = (self.departure_start + self.departure_count) % self.departure_buffer.len;
+        self.departure_buffer[slot] = value;
         self.last_work.notification_copies += 1;
-        self.departures[self.departure_count] = value;
-        self.departure_count += 1;
+        if (self.departure_count == self.departure_buffer.len) {
+            self.departures_overflowed = true;
+            self.departure_start = (self.departure_start + 1) % self.departure_buffer.len;
+        } else self.departure_count += 1;
+    }
+
+    /// Borrow the retained departures from oldest to newest. The next cache
+    /// mutation may overwrite a borrowed entry when this bounded ring is full.
+    pub fn departureAt(self: *const Cache, index: usize) *const Departure {
+        std.debug.assert(index < self.departure_count);
+        return &self.departure_buffer[(self.departure_start + index) % self.departure_buffer.len];
     }
 
     pub fn clearDepartures(self: *Cache) void {
+        self.departure_start = 0;
         self.departure_count = 0;
         self.departures_overflowed = false;
     }
@@ -461,7 +468,7 @@ test "regional quarry arbitrary memberships deduplicate, move locally and distin
     try std.testing.expectEqual(@as(u32, 1), cache.jobs.count());
     cache.leave(a, 11, 1);
     try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
-    try std.testing.expectEqual(.left_interest, cache.departures[0].reason);
+    try std.testing.expectEqual(.left_interest, cache.departureAt(0).reason);
     try cache.subscribe(a, 9, 2);
     try cache.subscribe(a, 11, 2);
     try applyCurrent(&cache, &index, 9);
@@ -474,9 +481,9 @@ test "regional quarry arbitrary memberships deduplicate, move locally and distin
     try applyCurrent(&cache, &index, 11);
     try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
     try std.testing.expectEqual(@as(usize, 1), cache.departure_count);
-    try std.testing.expectEqual(.completed, cache.departures[0].reason);
-    try std.testing.expectEqual(@as(u16, 0), cache.departures[0].record.cargo);
-    try std.testing.expectEqual(record.quantity, cache.departures[0].record.quantity);
+    try std.testing.expectEqual(.completed, cache.departureAt(0).reason);
+    try std.testing.expectEqual(@as(u16, 0), cache.departureAt(0).record.cargo);
+    try std.testing.expectEqual(record.quantity, cache.departureAt(0).record.quantity);
 }
 
 test "regional quarry late observers, lost final packets, stale generations and common time converge" {
@@ -509,7 +516,7 @@ test "regional quarry late observers, lost final packets, stale generations and 
     try std.testing.expect(cache.regions.get(3).?.resync);
     try std.testing.expectEqual(@as(u32, 1), cache.jobs.count());
     try applyCurrent(&cache, &index, 3);
-    try std.testing.expectEqual(.resync, cache.departures[0].reason);
+    try std.testing.expectEqual(.resync, cache.departureAt(0).reason);
     try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
     try std.testing.expect(!cache.regions.get(3).?.resync);
     // Renewing the same region rejects old-token packets and old unsubscriptions.
@@ -558,7 +565,7 @@ test "regional quarry dense pages and bounded overflow recover without reemittin
     try std.testing.expectEqual(@as(usize, stream.history_limit), index.regions.get(3).?.history.items.len);
     try applyCurrent(&cache, &index, 3);
     try std.testing.expectEqual(@as(u32, 4096 - 64), cache.jobs.count());
-    for (cache.departures[0..cache.departure_count]) |departure| try std.testing.expect(departure.reason != .completed);
+    for (0..cache.departure_count) |i| try std.testing.expect(cache.departureAt(i).reason != .completed);
 }
 
 test "regional quarry projection allocation failures invalidate the whole cut and do not retain partial rows" {
@@ -878,7 +885,7 @@ test "regional quarry sweep replays a partially newer page without losing accept
     try std.testing.expect(!cache.regions.get(3).?.resync);
     try std.testing.expect(!cache.jobs.contains(testRecord(65).identity));
     try std.testing.expectEqual(.accepted_change, cache.jobs.get(testRecord(193).identity).?.first_seen);
-    try std.testing.expectEqual(.completed, cache.departures[0].reason);
+    try std.testing.expectEqual(.completed, cache.departureAt(0).reason);
     try std.testing.expectEqual(@as(u32, 192), cache.jobs.count());
     try std.testing.expect(!index.dirty(3, replay.cursor));
 }
@@ -972,7 +979,7 @@ test "regional quarry lost middle page and appended directory recover through ov
     try std.testing.expectEqual(@as(u32, 228), cache.jobs.count());
     try std.testing.expect(!try cache.apply(a, dropped));
     for (1..261) |id| try std.testing.expectEqual(id > 32, cache.jobs.contains(testRecord(@intCast(id)).identity));
-    for (cache.departures[0..cache.departure_count]) |departure| try std.testing.expect(departure.reason != .completed);
+    for (0..cache.departure_count) |i| try std.testing.expect(cache.departureAt(i).reason != .completed);
     var changed = testRecord(260);
     changed.status = .hauling;
     try index.upsert(a, changed, &.{3});
@@ -997,11 +1004,14 @@ test "regional quarry lost middle page and appended directory recover through ov
 
 fn countTargetCompletion(cache: *Cache, identity: stream.Identity) !usize {
     var count: usize = 0;
-    for (cache.departures[0..cache.departure_count]) |departure| if (std.meta.eql(departure.identity, identity)) {
-        try std.testing.expectEqual(.completed, departure.reason);
-        try std.testing.expectEqual(@as(u16, 0), departure.record.cargo);
-        count += 1;
-    };
+    for (0..cache.departure_count) |i| {
+        const departure = cache.departureAt(i);
+        if (std.meta.eql(departure.identity, identity)) {
+            try std.testing.expectEqual(.completed, departure.reason);
+            try std.testing.expectEqual(@as(u16, 0), departure.record.cargo);
+            count += 1;
+        }
+    }
     cache.clearDepartures();
     return count;
 }
@@ -1222,7 +1232,7 @@ test "regional construction accepted schedules derive travel mounting and pendin
     // inventing a success or emitting per-job arrival publications.
     cache.invalidate(keys[0]);
     cache.invalidate(keys[1]);
-    try std.testing.expectEqual(.resync, cache.departures[0].reason);
+    try std.testing.expectEqual(.resync, cache.departureAt(0).reason);
     for (keys) |key| try applyCurrent(&cache, &index, key);
     const joined = cache.jobs.get(record.identity).?;
     try std.testing.expectEqual(.baseline, joined.first_seen);
@@ -1260,7 +1270,7 @@ test "regional construction completion and cancellation deduplicate across eithe
         try std.testing.expectEqual(@as(u32, 1), cache.jobs.count());
         try std.testing.expectEqualDeep(quarry, cache.jobs.get(quarry.identity).?.record);
         try std.testing.expectEqual(@as(usize, 1), cache.departure_count);
-        const departed = cache.departures[0];
+        const departed = cache.departureAt(0).*;
         try std.testing.expectEqual(builder.identity, departed.identity);
         try std.testing.expectEqual(@as(u16, 0), departed.record.cargo);
         try std.testing.expectEqual(@as(?u64, 8000), departed.record.work.construction.resolved_ms);
@@ -1269,8 +1279,8 @@ test "regional construction completion and cancellation deduplicate across eithe
         cache.leave(a, keys[0], 1);
         cache.leave(a, keys[1], 1);
         try std.testing.expectEqual(@as(usize, 2), cache.departure_count);
-        try std.testing.expectEqual(.left_interest, cache.departures[1].reason);
-        try std.testing.expectEqual(quarry.identity, cache.departures[1].identity);
+        try std.testing.expectEqual(.left_interest, cache.departureAt(1).reason);
+        try std.testing.expectEqual(quarry.identity, cache.departureAt(1).identity);
     };
 }
 
@@ -1299,7 +1309,7 @@ test "regional construction dropped cancellation repairs as resync and retired a
     try std.testing.expect(cache.regions.get(3).?.resync);
     try applyCurrent(&cache, &index, 3);
     try std.testing.expectEqual(@as(usize, 1), cache.departure_count);
-    try std.testing.expectEqual(.resync, cache.departures[0].reason);
+    try std.testing.expectEqual(.resync, cache.departureAt(0).reason);
     cache.clearDepartures();
     // A fresh envelope filtering accepted history may carry the true terminal,
     // but it can never reinstall the already retired accepted task.
@@ -1309,7 +1319,80 @@ test "regional construction dropped cancellation repairs as resync and retired a
     _ = try cache.apply(a, replay);
     try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
     try std.testing.expectEqual(@as(usize, 1), cache.departure_count);
-    try std.testing.expectEqual(.cancelled, cache.departures[0].reason);
+    try std.testing.expectEqual(.cancelled, cache.departureAt(0).reason);
     try std.testing.expect(!try cache.apply(a, dropped_active));
     try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
+}
+
+test "regional job departure ring keeps ordered last64 mixed outcomes through repeated wraps and clear" {
+    const a = std.testing.allocator;
+    var index: stream.Index = .{};
+    defer index.deinit(a);
+    var cache: Cache = .{};
+    defer cache.deinit(a);
+    _ = cache.acceptSession(7);
+    var token: u64 = 1;
+    try index.watch(a, 3);
+    try cache.subscribe(a, 3, token);
+    try applyCurrent(&cache, &index, 3);
+    const notifications = 257;
+    for (0..notifications) |i| {
+        const id: u64 = i + 1;
+        const record = if (i % 3 == 0) testRecord(id) else constructionTestRecord(id);
+        try index.upsert(a, record, &.{3});
+        try applyCurrent(&cache, &index, 3);
+        switch (i % 3) {
+            0 => {
+                try index.complete(a, id);
+                try applyCurrent(&cache, &index, 3);
+            },
+            1 => {
+                try index.resolveConstruction(a, id, .{ .resolved_ms = 8000, .cancellation = .returned_to_source });
+                try applyCurrent(&cache, &index, 3);
+            },
+            2 => cache.leave(a, 3, token),
+            else => unreachable,
+        }
+        // Every full-ring insertion writes one record; it never shifts the
+        // other 63 large DTOs. Clear/rejoin does not create another outcome.
+        try std.testing.expectEqual(@as(usize, 1), cache.last_work.notification_copies);
+        try std.testing.expectEqual(@min(i + 1, 64), cache.departure_count);
+        try std.testing.expectEqual(i >= 64, cache.departures_overflowed);
+        const last = cache.departureAt(cache.departure_count - 1);
+        try std.testing.expectEqual(record.identity, last.identity);
+        if (i % 3 == 2) {
+            index.unwatch(a, 3);
+            try index.resolveConstruction(a, id, .{ .resolved_ms = 8000 });
+            token += 1;
+            try index.watch(a, 3);
+            try cache.subscribe(a, 3, token);
+            try applyCurrent(&cache, &index, 3);
+        }
+    }
+    for (0..cache.departure_count) |i| {
+        const departure = cache.departureAt(i);
+        const id = notifications - 64 + 1 + i;
+        try std.testing.expectEqual(@as(u64, id), departure.identity.id);
+        const reason: @FieldType(Departure, "reason") = switch ((id - 1) % 3) {
+            0 => .completed,
+            1 => .cancelled,
+            2 => .left_interest,
+            else => unreachable,
+        };
+        try std.testing.expectEqual(reason, departure.reason);
+        try std.testing.expectEqual(@as(u16, if (reason == .left_interest) 1 else 0), departure.record.cargo);
+    }
+    cache.clearDepartures();
+    try std.testing.expectEqual(@as(usize, 0), cache.departure_count);
+    try std.testing.expect(!cache.departures_overflowed);
+    const fresh = constructionTestRecord(notifications + 1);
+    try index.upsert(a, fresh, &.{3});
+    try applyCurrent(&cache, &index, 3);
+    try index.resolveConstruction(a, fresh.identity.id, .{ .resolved_ms = 8000, .cancellation = .source_missing });
+    try applyCurrent(&cache, &index, 3);
+    try std.testing.expectEqual(@as(usize, 1), cache.departure_count);
+    try std.testing.expectEqual(fresh.identity, cache.departureAt(0).identity);
+    try std.testing.expectEqual(.cancelled, cache.departureAt(0).reason);
+    try std.testing.expect(!cache.departures_overflowed);
+    try std.testing.expectEqual(@as(usize, 1), cache.last_work.notification_copies);
 }

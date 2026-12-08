@@ -121,7 +121,9 @@ completed status; every older active packet is rejected, and freshly constructed
 history cannot reintroduce an identity absent from the active index. Raising this floor does
 not discard unrelated stable pages or restart a dense join. New interests inherit
 the floor. Neither deadlines nor a missing baseline row invent a completion.
-Presentation departure notifications remain capped at 64 with an overflow flag.
+The presentation queue retains the latest 64 departures in a ring. Callers read them
+oldest first and can check the overflow flag. Each new departure writes one slot.
+The maximum number of notification writes per publication envelope is 160.
 
 Each client owns at most one unconsumed task publication through an independent
 lease. Changes and checks rotate across interests. Up to eight slots remain
@@ -261,3 +263,48 @@ checklist is reproducible but is not recorded as an executed interactive pass.
    phase, timing and completion directly in the normal client cache. Use the loss,
    overlap and slow-client regressions above for fault injection rather than adding
    a visible debugging UI.
+
+## Sparse subscribed-interest measurement (2026-12-08)
+
+The scale benchmark also calls the actual service packet constructor and mailbox
+commit with one 4,096-job dirty region and many already-clean chunk subscriptions.
+The dirty region occupies the 75% position in the subscription iterator. Sixteen
+warmed sweeps exercise continuing publication cursors and resumed watermark
+cursors. Test-only counters count every yielded subscription entry, including
+entries skipped before a cursor, separately for the dirty probe, change selection
+and watermark checks. They exclude empty hash buckets; CPU timings include that
+iterator work. Preparation timings exclude setup, mailbox commit and client work.
+
+The former selector repeatedly walked all subscriptions to fill a 16-envelope
+lease. The new selector shares its first fair sweep across the two append phases,
+then revisits at most 16 unfinished interests kept on the stack. It adds no
+persistent client index. A compact test-only copy of the former selection loop
+allows the same invocation to reproduce both paths through the shared constructor.
+
+On Zig 0.16.0, aarch64 macOS, the measured maximum entries per packet and CPU
+preparation p50/p99 in microseconds were:
+
+| Clean subscriptions | Checks due | Entries, before → after | CPU p50/p99, before → after |
+| ---: | :---: | ---: | ---: |
+| 256 | No | 8,353 → 643 | 48/88 → 6/21 |
+| 4,096 | No | 133,153 → 10,243 | 1,048/1,212 → 45/51 |
+| 65,536 | No | 2,129,953 → 163,843 | 20,788/21,216 → 1,508/1,821 |
+| 256 | Yes | 4,498 → 900 | 21/28 → 4/6 |
+| 4,096 | Yes | 70,738 → 13,380 | 438/565 → 50/86 |
+| 65,536 | Yes | 1,130,578 → 213,060 | 10,396/10,722 → 1,741/1,995 |
+
+Each row includes one additional dirty subscription. The 257-interest case is
+near an ordinary view's interest count; the larger cases are synthetic extremes.
+With checks due, eight page slots and eight watermark slots were retained; quiet
+packets held 16 pages. Both paths produced identical row/page totals and retained
+the 207,296-byte, 1,024-row and 16-envelope ceilings. Subscription traversal still
+scales linearly with the observer's interests; this is no hard CPU-time deadline.
+
+Reproduce with `zig build bench-quarry-publication -Doptimize=ReleaseFast
+--global-cache-dir /private/tmp/zig-engine-overload-cache -j3 --summary all`.
+The `regional_service_sparse` lines report both algorithms, cursor skips and the
+separate bounded stack-interest visits. `zig build test-world-service
+-Dtest-filter='regional publication'` compares complete packets and committed
+cursors against the former selector for 1, 5 and 32 competing dirty interests,
+with and without watermark reservations, including later terminal deltas. The
+combined regional service/application/protocol regression run passed 100 tests.

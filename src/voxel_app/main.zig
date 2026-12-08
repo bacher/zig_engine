@@ -11716,7 +11716,7 @@ test "regional quarry ordinary Game designation and warehouse client observe aut
     const destination = game.world.?.warehouses.record(initial.record.work.quarry.destination).?;
     try std.testing.expectEqual(@as(u16, 1), destination.stock);
     try std.testing.expectEqual(@as(u16, 0), destination.incoming);
-    try std.testing.expectEqual(.completed, game.regional_jobs.departures[game.regional_jobs.departure_count - 1].reason);
+    try std.testing.expectEqual(.completed, game.regional_jobs.departureAt(game.regional_jobs.departure_count - 1).reason);
     try std.testing.expect(game.regional_jobs.time_reference.?.time.milliseconds >= initial.record.work.quarry.arrival_due_ms);
 }
 
@@ -11829,7 +11829,7 @@ const RegionalConstructionGameTest = struct {
         for (0..5000) |_| {
             pump(game);
             if (game.regional_jobs.jobs.count() == 0 and game.regional_jobs.departure_count != 0) {
-                const result = game.regional_jobs.departures[game.regional_jobs.departure_count - 1];
+                const result = game.regional_jobs.departureAt(game.regional_jobs.departure_count - 1).*;
                 try std.testing.expectEqual(identity, result.identity);
                 return result;
             }
@@ -12022,7 +12022,7 @@ test "regional construction Game distinguishes leaving interest from support can
     T.pump(leaving);
     try std.testing.expectEqual(@as(u32, 0), leaving.regional_jobs.jobs.count());
     try std.testing.expectEqual(@as(usize, 1), leaving.regional_jobs.departure_count);
-    try std.testing.expectEqual(.left_interest, leaving.regional_jobs.departures[0].reason);
+    try std.testing.expectEqual(.left_interest, leaving.regional_jobs.departureAt(0).reason);
     leaving.requestChunkMode(T.target_coords, .blocks);
     try T.ready(leaving, T.target_coords);
     try T.physical(leaving, .none, seeded.site, false);
