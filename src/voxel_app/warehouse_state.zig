@@ -189,7 +189,8 @@ pub const State = struct {
             self.delivery_state.records.capacity() * (@sizeOf(u64) + @sizeOf(deliveries.Delivery) + 1) +
             self.quarry_work.counts.capacity() * (@sizeOf(u64) + @sizeOf(quarry_jobs.Counts) + 1) + self.quarry_work.deadlines.capacity * @sizeOf(quarry_jobs.Event) +
             self.construction_work.counts.capacity() * (@sizeOf(Identity) + @sizeOf(u32) + 1) +
-            self.construction_work.targets.capacity() * (@sizeOf(construction_jobs.Target) + @sizeOf(u64) + 1) +
+            self.construction_work.targets.capacity() * (@sizeOf(construction_jobs.Target) + @sizeOf(construction_jobs.Claim) + 1) +
+            self.construction_work.parked.capacity() * (@sizeOf(u32) + @sizeOf(construction_jobs.Parked) + 1) +
             (self.construction_work.deadlines.capacity() + self.construction_work.waiting.buffer.len) * @sizeOf(construction_jobs.Event) +
             self.layouts.capacity() * (@sizeOf(u64) + @sizeOf(layout.Layout) + 1) + self.claims.estimatedOwnedBytes();
     }

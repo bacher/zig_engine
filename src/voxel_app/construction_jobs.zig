@@ -50,18 +50,30 @@ pub const Event = struct {
         return if (a.at != b.at) std.math.order(a.at, b.at) else std.math.order(a.id, b.id);
     }
 };
+pub const Claim = struct { id: u64, next_parked: u64 = 0 };
+pub const Parked = struct { first: u64, last: u64, count: usize, failure: anyerror };
 
 pub const Index = struct {
     counts: std.AutoHashMapUnmanaged(Identity, u32) = .empty,
-    targets: std.AutoHashMapUnmanaged(Target, u64) = .empty,
+    targets: std.AutoHashMapUnmanaged(Target, Claim) = .empty,
     deadlines: std.PriorityQueue(Event, void, Event.compare) = .empty,
     waiting: std.Deque(Event) = .empty,
+    /// Permanent dependency failures have no retry timer. Intrusive links use
+    /// the already-owned claims; successful read installation/invalidation can
+    /// splice one dependency's jobs into bounded recovery work without a scan.
+    parked: std.AutoHashMapUnmanaged(u32, Parked) = .empty,
+    parked_count: usize = 0,
+    permanent_error: ?anyerror = null,
+    recovered_first: u64 = 0,
+    recovered_last: u64 = 0,
+    recovered_count: usize = 0,
 
     pub fn deinit(self: *Index, a: std.mem.Allocator) void {
         self.counts.deinit(a);
         self.targets.deinit(a);
         self.deadlines.deinit(a);
         self.waiting.deinit(a);
+        self.parked.deinit(a);
         self.* = .{};
     }
 
@@ -87,7 +99,7 @@ pub const Index = struct {
         const entry = self.counts.getOrPutAssumeCapacity(site);
         if (!entry.found_existing) entry.value_ptr.* = 0;
         entry.value_ptr.* += 1;
-        self.targets.putAssumeCapacityNoClobber(.{ .site = site, .cell_index = schedule.cell_index }, id);
+        self.targets.putAssumeCapacityNoClobber(.{ .site = site, .cell_index = schedule.cell_index }, .{ .id = id });
         std.debug.assert(self.deadlines.capacity() > self.deadlines.count());
         // prepare reserved this insertion; PriorityQueue has no public
         // pushAssumeCapacity, so the allocator cannot be called here.
@@ -119,6 +131,53 @@ pub const Index = struct {
 
     pub fn nextRetry(self: *const Index) ?Event {
         return if (self.waiting.len != 0) self.waiting.buffer[self.waiting.head] else null;
+    }
+
+    fn claimFor(self: *Index, records: anytype, id: u64) *Claim {
+        const delivery = records.get(id).?;
+        return self.targets.getPtr(.{ .site = delivery.intent.destination, .cell_index = delivery.work.construction.cell_index }).?;
+    }
+
+    pub fn park(self: *Index, a: std.mem.Allocator, records: anytype, event: Event, dependency: u32, failure: anyerror) !void {
+        const entry = try self.parked.getOrPut(a, dependency);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = .{ .first = event.id, .last = event.id, .count = 0, .failure = failure };
+        } else self.claimFor(records, entry.value_ptr.last).next_parked = event.id;
+        entry.value_ptr.last = event.id;
+        entry.value_ptr.failure = failure;
+        entry.value_ptr.count += 1;
+        self.parked_count += 1;
+        self.permanent_error = failure;
+    }
+
+    pub fn recoverDependency(self: *Index, records: anytype, dependency: u32) bool {
+        const recovered = (self.parked.fetchRemove(dependency) orelse return false).value;
+        if (self.recovered_last != 0) {
+            self.claimFor(records, self.recovered_last).next_parked = recovered.first;
+        } else self.recovered_first = recovered.first;
+        self.recovered_last = recovered.last;
+        self.recovered_count += recovered.count;
+        self.parked_count -= recovered.count;
+        // This lookup occurs only at explicit recovery, never on stock, clock,
+        // request or transient-retry traffic while the failure is unchanged.
+        var remaining = self.parked.valueIterator();
+        self.permanent_error = if (remaining.next()) |entry| entry.failure else null;
+        return true;
+    }
+
+    pub fn nextRecovered(self: *const Index, records: anytype) ?Event {
+        if (self.recovered_first == 0) return null;
+        return .{ .id = self.recovered_first, .at = records.get(self.recovered_first).?.work.construction.finish_ms };
+    }
+
+    pub fn popRecovered(self: *Index, records: anytype) Event {
+        const event = self.nextRecovered(records).?;
+        const claim = self.claimFor(records, event.id);
+        self.recovered_first = claim.next_parked;
+        claim.next_parked = 0;
+        self.recovered_count -= 1;
+        if (self.recovered_first == 0) self.recovered_last = 0;
+        return event;
     }
 
     pub fn rebuild(self: *Index, a: std.mem.Allocator, records: anytype) !void {

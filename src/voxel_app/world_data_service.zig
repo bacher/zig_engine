@@ -1284,6 +1284,7 @@ pub const WorldDataService = struct {
     read_discovered: bool = false,
     terminal_read_failure: bool = false,
     blocked_dependency_error: ?anyerror = null,
+    blocked_dependency_id: ?u32 = null,
     operation_deferred: bool = false,
     quarry_deadlines_waiting: bool = false,
     construction_jobs_retry_deadline: ?i96 = null,
@@ -1779,7 +1780,11 @@ pub const WorldDataService = struct {
         const quarry_next = if (!self.quarry_deadlines_waiting) state.quarry_work.peek() else null;
         const construction_next = state.construction_work.peek();
         const construction_retry = if (self.construction_jobs_retry_ready) state.construction_work.nextRetry() else null;
-        const construction_due: ?u64 = if (construction_next) |event| (if (construction_retry) |retry| @min(event.at, retry.at) else event.at) else if (construction_retry) |event| event.at else null;
+        const construction_recovered = state.construction_work.nextRecovered(state.delivery_state.records);
+        var construction_due: ?u64 = null;
+        for ([_]?construction_jobs.Event{ construction_next, construction_retry, construction_recovered }) |next| if (next) |event| {
+            construction_due = if (construction_due) |at| @min(event.at, at) else event.at;
+        };
         const next_due: ?u64 = if (quarry_next) |event| (if (construction_due) |at| @min(event.at, at) else event.at) else construction_due;
         var feedback: world_clock.Feedback = .{
             .sampled_ns = self.clock_feedback_published.sampled_ns,
@@ -2670,10 +2675,11 @@ pub const WorldDataService = struct {
     fn noteDeferredWorkFailure(self: *WorldDataService, err: anyerror) void {
         // A saved obligation makes background failure independent of save success.
         self.non_quarry_work_error_name = @errorName(err);
-        self.status.deferred_work_error_name = @errorName(err);
+        const reported = self.worker_state.warehouses.construction_work.permanent_error orelse err;
+        self.status.deferred_work_error_name = @errorName(reported);
         self.status.progress_generation +%= 1;
         if (self.deferred_work_log.failure(persistence.now(self.io))) {
-            background_work_log.warn("Background world work failed: {s}", .{@errorName(err)});
+            background_work_log.warn("Background world work failed: {s}", .{@errorName(reported)});
         }
     }
 
@@ -2683,7 +2689,7 @@ pub const WorldDataService = struct {
     }
 
     fn refreshDeferredWorkError(self: *WorldDataService) void {
-        const current = self.non_quarry_work_error_name orelse if (self.quarry_opportunities.currentError()) |err| @errorName(err) else null;
+        const current = if (self.worker_state.warehouses.construction_work.permanent_error) |err| @errorName(err) else self.non_quarry_work_error_name orelse if (self.quarry_opportunities.currentError()) |err| @errorName(err) else null;
         if (current) |name| {
             if (self.status.deferred_work_error_name) |previous| if (std.mem.eql(u8, previous, name)) return;
             self.status.deferred_work_error_name = name;
@@ -4204,6 +4210,7 @@ pub const WorldDataService = struct {
         if (self.shutdown_started or self.lifecycle.finalPolicy() or
             self.blueprint_task != null or self.source_holds.count() != 0) return false;
         const work = &self.worker_state.warehouses.construction_work;
+        if (work.recovered_count != 0) return true;
         if (self.construction_jobs_retry_ready and work.waiting.len != 0) return true;
         const event = work.peek() orelse return false;
         return event.at <= self.worker_state.time.milliseconds;
@@ -4219,16 +4226,22 @@ pub const WorldDataService = struct {
         const work = &self.worker_state.warehouses.construction_work;
         // Ordinary traffic never walks/revives blocked jobs. Retry a bounded
         // FIFO cohort after fresh due work; another failure rotates to the tail.
-        const retries: usize = if (self.construction_jobs_retry_ready) @min(work.waiting.len, 32) else 0;
+        const retry_ready = self.construction_jobs_retry_ready and work.waiting.len != 0;
+        const recovered: usize = @min(work.recovered_count, if (retry_ready) @as(usize, 16) else 32);
+        const retries: usize = if (retry_ready) @min(work.waiting.len, 32 - recovered) else 0;
         self.construction_jobs_retry_ready = false;
-        for (0..128 - retries) |_| {
+        for (0..128 - recovered - retries) |_| {
             const event = work.peek() orelse break;
             if (event.at > self.worker_state.time.milliseconds) break;
             work.pop();
             self.processConstructionJobDeadline(event);
         }
+        for (0..recovered) |_| self.processConstructionJobDeadline(work.popRecovered(self.worker_state.warehouses.delivery_state.records));
         for (0..retries) |_| self.processConstructionJobDeadline(work.waiting.popFront().?);
-        if (work.waiting.len != 0 and self.construction_jobs_retry_deadline == null) {
+        if (work.waiting.len == 0 and self.construction_jobs_retry_deadline != null) {
+            self.construction_jobs_retry_deadline = null;
+            self.scheduleWatchdog();
+        } else if (work.waiting.len != 0 and self.construction_jobs_retry_deadline == null) {
             self.construction_jobs_retry_deadline = persistence.now(self.io) + 100 * std.time.ns_per_ms;
             self.scheduleWatchdog();
         }
@@ -4237,7 +4250,21 @@ pub const WorldDataService = struct {
     fn processConstructionJobDeadline(self: *WorldDataService, event: construction_jobs.Event) void {
         self.read_discovered = false;
         self.blocked_dependency_error = null;
+        self.blocked_dependency_id = null;
+        self.terminal_read_failure = false;
         _ = self.tryFinishConstructionJob(event) catch |err| {
+            if (err == error.DependencyPending) if (self.blocked_dependency_error) |failure| if (!isRetryableReadFailure(failure)) {
+                if (self.blocked_dependency_id) |id| {
+                    const state = &self.worker_state.warehouses;
+                    state.construction_work.park(self.allocator, state.delivery_state.records, event, id, failure) catch |allocation_error| {
+                        state.construction_work.wait(event);
+                        self.noteDeferredWorkFailure(allocation_error);
+                        return;
+                    };
+                    self.noteDeferredWorkFailure(failure);
+                    return;
+                }
+            };
             self.worker_state.warehouses.construction_work.wait(event);
             if (err == error.JournalBackpressure) self.drainBlueprintJournal();
             if (err != error.DependencyPending and err != error.CapturePending and err != error.JournalBackpressure) self.noteDeferredWorkFailure(err);
@@ -6839,10 +6866,21 @@ pub const WorldDataService = struct {
         self.base_revisions.putAssumeCapacity(id, revision);
         self.wal_revisions.putAssumeCapacity(id, revision);
         if (WorkerState.hasExecutableTimer(chunk)) self.worker_state.timed_chunks.putAssumeCapacity(id, {});
+        self.invalidateBaseReadFailure(id);
     }
 
-    fn failDependencyRead(self: *WorldDataService, err: anyerror) void {
+    /// Explicit recovery/invalidation is scoped to this dependency. Ordinary
+    /// retryReadFailures only clears transient failures and never wakes parked
+    /// construction jobs for another read or a repeated clock/request sample.
+    fn invalidateBaseReadFailure(self: *WorldDataService, id: u32) void {
+        _ = self.read_failed.remove(id);
+        const state = &self.worker_state.warehouses;
+        if (state.construction_work.recoverDependency(state.delivery_state.records, id)) self.refreshDeferredWorkError();
+    }
+
+    fn failDependencyRead(self: *WorldDataService, id: u32, err: anyerror) void {
         self.blocked_dependency_error = err;
+        self.blocked_dependency_id = id;
         if (self.processing_quarry_work) return;
         if (self.processing_deferred_work) self.noteDeferredWorkFailure(err) else self.noteDrainFailure(err);
     }
@@ -6860,33 +6898,34 @@ pub const WorldDataService = struct {
         if (self.read_failed.get(id)) |err| {
             self.terminal_read_failure = true;
             self.blocked_dependency_error = err;
+            self.blocked_dependency_id = id;
             return false;
         }
         if (!self.read_pending.contains(id) and self.read_pending.count() < self.limits.pending_commands) {
             self.requests.mutex.lockUncancelable(self.io);
             if (self.loaded_ring.items.len == 0) self.loaded_ring.resize(self.allocator, self.limits.pending_commands) catch {
                 self.requests.mutex.unlock(self.io);
-                self.failDependencyRead(error.OutOfMemory);
+                self.failDependencyRead(id, error.OutOfMemory);
                 return false;
             };
             self.requests.mutex.unlock(self.io);
             self.read_failed.ensureUnusedCapacity(self.allocator, @intCast(self.read_pending.count() + 1)) catch {
-                self.failDependencyRead(error.OutOfMemory);
+                self.failDependencyRead(id, error.OutOfMemory);
                 return false;
             };
             var read = catalog.prepareRead(id) catch |err| {
-                self.failDependencyRead(err);
+                self.failDependencyRead(id, err);
                 return false;
             };
             if (read) |*handle| {
                 if (self.processing_deferred_work) self.deferred_reads.ensureUnusedCapacity(self.allocator, 1) catch {
                     handle.deinit();
-                    self.failDependencyRead(error.OutOfMemory);
+                    self.failDependencyRead(id, error.OutOfMemory);
                     return false;
                 };
                 self.read_pending.put(self.allocator, id, handle.revision) catch {
                     handle.deinit();
-                    self.failDependencyRead(error.OutOfMemory);
+                    self.failDependencyRead(id, error.OutOfMemory);
                     return false;
                 };
                 if (self.processing_deferred_work) self.deferred_reads.putAssumeCapacity(id, if (self.processing_quarry_work) .quarry else .other);
@@ -6894,7 +6933,7 @@ pub const WorldDataService = struct {
                     _ = self.read_pending.remove(id);
                     _ = self.deferred_reads.remove(id);
                     handle.deinit();
-                    self.failDependencyRead(err);
+                    self.failDependencyRead(id, err);
                     return false;
                 };
             }
@@ -7224,7 +7263,8 @@ const ReadContext = struct {
         if (self.state.blueprints.targetAt(block)) |target| {
             const instance = self.state.blueprints.instances.get(target.instance_id).?;
             const identity: warehouse_state.Identity = .{ .world_session = self.state.warehouses.world_session, .kind = .construction, .id = instance.id, .lifetime = instance.lifetime };
-            const job = self.state.warehouses.construction_work.targets.get(.{ .site = identity, .cell_index = target.cell_index });
+            const claim = self.state.warehouses.construction_work.targets.get(.{ .site = identity, .cell_index = target.cell_index });
+            const job: ?u64 = if (claim) |owned| owned.id else null;
             if (job != null and job != self.construction_job) return .{ .reason = .would_invalidate_structure, .subject = cell };
         }
         if (replacement != .none and self.state.zones.recordAt(block) != null) return .{ .reason = .extraction_zone_claim, .subject = cell };
@@ -24685,5 +24725,96 @@ test "construction job rotated wrapped targets share the original footprint slot
     try std.testing.expectError(error.NoConstructionPlace, service.tryStartConstructionJob(T.request(service, 3, 1, 1)));
     const job = state.warehouses.delivery_state.records.get(1).?.work.construction;
     try std.testing.expect(job.arrival_ms - job.dispatch_ms < 50 * 500);
+    try state.warehouses.validate(a);
+}
+
+test "construction job permanent persisted read failure parks without polling and resumes only after explicit recovery" {
+    const T = ConstructionJobAuthorityTest;
+    const a = std.testing.allocator;
+    const first: [3]u32 = .{ 20, 10, 64 };
+    const second: [3]u32 = .{ 70, 10, 70 };
+    var f: WarehousePersistenceTest = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.authority.service;
+    defer service.read_failed.deinit(a);
+    const state = &service.worker_state;
+    state.persistence_service = service;
+    state.zones = .init(test_layout.size_in_blocks);
+    const source = try state.warehouses.register(a, try f.authority.base(T.pallet, .{ 1, 1 }), .planks);
+    try state.warehouses.getPtr(source.identity).?.put(.planks, 4);
+    try seedQuarrySupportCell(service, .{ first[0], first[1], first[2] - 1 }, .stone, false);
+    // Use an actual saved base dependency, independently of construction's
+    // live fixtures, so requireBase must honor the permanent failure marker.
+    try service.beginCapture(1, false);
+    try BlueprintJournalBudgetTest.waitJob(service);
+    try f.store.compact();
+    service.catalog = try f.store.snapshotCatalog();
+    service.store = null;
+    try installFulfillmentTestSite(state, a, first, .{ 1, 1, 1 }, &.{.planks});
+    try seedQuarrySupportCell(service, .{ second[0], second[1], second[2] - 1 }, .stone, false);
+    const second_coords, const second_local = world_module.splitBlockCoords(second);
+    const second_chunk = state.modified_chunks.getPtr(test_layout.encodeChunkCoords(second_coords)).?;
+    if (second_chunk.content.getBlock(second_local) != .none) _ = try second_chunk.tryApply(a, second_local, .remove);
+    const instance = try state.blueprints.prepareInstance(a, &test_layout, 2, 1, 1, second, 0);
+    try state.blueprints.insertInstance(a, &test_layout, instance);
+    const first_request = T.request(service, 1, 1, 0);
+    _ = try service.tryStartConstructionJob(first_request);
+    _ = try service.tryStartConstructionJob(T.request(service, 2, 2, 0));
+    const first_job = state.warehouses.delivery_state.records.get(1).?.work.construction;
+    const second_job = state.warehouses.delivery_state.records.get(2).?.work.construction;
+    const support_id = test_layout.encodeChunkCoords(world_module.splitBlockCoords(.{ first[0], first[1], first[2] - 1 })[0]);
+    const held = state.modified_chunks.fetchRemove(support_id).?.value;
+    held.deinit(a);
+    state.generated_chunks.remove(a, support_id);
+    try service.read_failed.put(a, support_id, error.ChecksumMismatch);
+    state.time = .{ .milliseconds = @max(first_job.finish_ms, second_job.finish_ms) };
+    service.processConstructionJobDeadlines();
+    try std.testing.expect(state.warehouses.delivery_state.records.contains(1));
+    try std.testing.expect(!state.warehouses.delivery_state.records.contains(2));
+    try std.testing.expectEqual(@as(usize, 1), state.warehouses.construction_work.parked_count);
+    try std.testing.expectEqual(@as(usize, 0), state.warehouses.construction_work.waiting.len);
+    try std.testing.expectEqual(@as(?i96, null), service.construction_jobs_retry_deadline);
+    try std.testing.expectEqualStrings("ChecksumMismatch", service.status.deferred_work_error_name.?);
+    const attempts = state.blueprint_fulfillment_attempts;
+    for (0..8) |step| {
+        state.time.milliseconds += 1000;
+        service.processRequest(.{ .register_player = .{ .id = 2, .feet = .{ @floatFromInt(step), 0, 0 }, .yaw = 0, .pitch = 0 } });
+        service.wakeConstructionWork();
+        // A transient failure elsewhere can be cleared/retried without making
+        // this permanent dependency runnable or creating another timer for it.
+        try service.read_failed.put(a, support_id + 1, error.OutOfMemory);
+        service.construction_jobs_retry_deadline = persistence.now(service.io) - 1;
+        service.checkWatchdog();
+        service.processConstructionJobDeadlines();
+        service.clearDeferredWorkFailure();
+        try std.testing.expectEqual(attempts, state.blueprint_fulfillment_attempts);
+        try std.testing.expectEqual(@as(?i96, null), service.construction_jobs_retry_deadline);
+        try std.testing.expectEqual(error.ChecksumMismatch, service.read_failed.get(support_id).?);
+        try std.testing.expectEqualStrings("ChecksumMismatch", service.status.deferred_work_error_name.?);
+        try std.testing.expect(!service.constructionJobDeadlinesReady());
+    }
+    try std.testing.expectEqualDeep(first_job, state.warehouses.delivery_state.records.get(1).?.work.construction);
+    try std.testing.expectEqual(@as(u16, 1), state.warehouses.records.get(1).?.refund_slots);
+    try std.testing.expect(state.warehouses.construction_work.claimed(first_request.site, 0));
+    try std.testing.expectEqual(.none, state.blueprints.physicalAt(first).material);
+    try std.testing.expectEqual(@as(u32, 0), service.read_pending.count());
+    service.invalidateBaseReadFailure(support_id);
+    try std.testing.expectEqual(@as(usize, 0), state.warehouses.construction_work.parked_count);
+    try std.testing.expectEqual(@as(usize, 1), state.warehouses.construction_work.recovered_count);
+    try std.testing.expect(service.constructionJobDeadlinesReady());
+    var read = (try service.catalog.?.prepareRead(support_id)).?;
+    defer read.deinit();
+    const loaded = try service.readPersisted(&read);
+    service.installLoaded(support_id, read.revision, loaded) catch |err| {
+        loaded.deinit(a);
+        return err;
+    };
+    service.processConstructionJobDeadlines();
+    try std.testing.expectEqual(@as(u32, 0), state.warehouses.delivery_state.records.count());
+    try std.testing.expectEqual(.planks, state.blueprints.physicalAt(first).material);
+    try std.testing.expectEqual(@as(u16, 2), state.warehouses.records.get(1).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), state.warehouses.records.get(1).?.refund_slots);
+    try std.testing.expectEqual(@as(?[]const u8, null), service.status.deferred_work_error_name);
     try state.warehouses.validate(a);
 }
