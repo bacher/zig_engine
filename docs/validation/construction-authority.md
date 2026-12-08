@@ -188,3 +188,64 @@ The workload skips outside ReleaseFast. Re-execute its emitted test binary for i
 repetitions because a repeated Zig build may replay a cached test result. The two raw logs
 for this report are `/private/tmp/construction-authority-final-5.log` and
 `/private/tmp/construction-authority-final-6.log`; they are local validation artifacts.
+
+## Nearest construction supply lookup (2026-12-08)
+
+The [dense candidate traversal review](https://github.com/bacher/zig_engine/pull/104#discussion_r4846501281)
+identified complete warehouse scans hidden inside one target examination. Construction
+retains exact per-target nearest selection and charges the scan to its turn allowance.
+`Cache.last_lookup_work` resets on every call and counts candidate visits plus cold
+chunk probes/references or table bucket capacity/live records. Table capacity is a
+conservative charge that includes retained holes. `Cache.discovery` remains the last
+successful cold refresh for geometry diagnostics; warm calls do not debit it again.
+
+The scheduler spends its visit allowance on coarse queue/index work plus selector visits.
+`selector_examinations` and `max_turn_selector_examinations` expose the latter separately
+from the existing coarse counters. One complete lookup is an indivisible operation: a
+pass can exceed its remaining allowance by that lookup, then yields before another scan.
+A 4,096-candidate warm lookup therefore ends either the ordinary 256-visit pass or its
+128-visit share of a mixed quarry/construction turn. Selection, deterministic identity
+tie-breaking and transaction revalidation are unchanged; no partial ranking survives
+between turns. A regression gives a 20-job site an eight-visit allowance against 16
+eligible sources: each turn admits at most one job and all 20 places eventually fill.
+
+Measured with Zig 0.16.0 `ReleaseFast`, `std.heap.smp_allocator`, on an Apple M4 Max
+(16 cores, 64 GiB), macOS 26.7.3. Two independent executions take 1,024 complete lookups
+per row, with every candidate enabled and stocked. Cold calls force the ordinary cache
+invalidation path, including replacement allocation and release; warm calls retain the
+candidate geometry. The normal case has 16 one-pallet warehouses and an 8×8×8 site.
+Concentrated cases have 4,096 warehouses: one-pallet bases around a 128×128 site;
+5×5 bases around a 512×512 site, crossing chunk boundaries at Z=31; and an 8,191×1 site
+whose enclosing sphere chooses a table traversal. These are synthetic selector fixtures.
+
+Times are microseconds. p50/p99 ranges span the two executions; maxima are the largest
+observed samples across both. Timing overhead is included and matters for the small case.
+
+| Layout | Cache | Wall p50 µs | Wall p99 µs | Max wall µs | Selector visits |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Normal, 16 | Cold | 0.416–0.458 | 3.042–3.500 | 13.875 | 64 |
+| Normal, 16 | Warm | 0.250 | 0.334–0.375 | 0.584 | 16 |
+| Dense, 4,096 | Cold | 113.750–123.208 | 141.292–183.042 | 299.625 | 9,296 |
+| Dense, 4,096 | Warm | 23.875–24.792 | 31.750–32.250 | 45.292 | 4,096 |
+| Multi-chunk, 4,096 | Cold | 137.333–145.792 | 162.458–172.125 | 322.083 | 19,248 |
+| Multi-chunk, 4,096 | Warm | 23.500–24.042 | 29.500–30.083 | 77.000 | 4,096 |
+| Thin, 4,096 | Cold | 75.500–78.834 | 91.500–93.458 | 147.542 | 16,384 |
+| Thin, 4,096 | Warm | 19.291–19.958 | 24.583–24.750 | 62.167 | 4,096 |
+
+The cold multi-chunk lookup visits 3,600 chunks, 11,552 references and 4,096 candidates.
+The thin lookup charges 8,192 retained buckets, 4,096 live records and 4,096 candidates.
+The largest observed selector occupancy was 0.322 ms wall / 0.305 ms caller CPU cold,
+and 0.077 ms wall / 0.067 ms CPU warm. These are measured lookup costs on this host,
+not an absolute executor latency guarantee or a target-PC result. Registration, reverse
+notification fanout, transaction acceptance, terrain reads, persistence and rendering
+are outside the timed lookup. The debit prevents repeated dense lookups from compounding
+inside one construction pass; the single lookup remains synchronous.
+
+```sh
+zig build test-quarry-supply -Dtest-filter='construction supply nearest lookup measurement' -Doptimize=ReleaseFast -j3 --summary all --verbose --global-cache-dir /private/tmp/zig-engine-overload-cache
+zig build test-quarry-supply -Dtest-filter='construction supply charges cold discovery' -j3 --summary all --global-cache-dir /private/tmp/zig-engine-overload-cache
+zig build test-construction-scheduler -Dtest-filter='charges a large exact source lookup' -j3 --summary all --global-cache-dir /private/tmp/zig-engine-overload-cache
+```
+
+The benchmark skips outside `ReleaseFast`. For an independent repeat, run the emitted
+`.zig-cache/o/<hash>/test` binary directly; another identical build can replay cached output.

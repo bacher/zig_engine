@@ -24,6 +24,7 @@ pub const Budget = struct { examinations: usize = 256, starts: usize = 16 };
 pub const Stats = struct {
     idle: bool = true,
     examinations: u64 = 0,
+    selector_examinations: u64 = 0,
     target_cells: u64 = 0,
     graph_pairs: u64 = 0,
     wake_visits: u64 = 0,
@@ -32,6 +33,7 @@ pub const Stats = struct {
     read_blocks: u64 = 0,
     capacity_blocks: u64 = 0,
     max_turn_examinations: usize = 0,
+    max_turn_selector_examinations: usize = 0,
     max_turn_starts: usize = 0,
 };
 
@@ -45,12 +47,13 @@ pub const Attempt = union(enum) {
     capacity,
     paused,
     read,
-    retry,
+    retry: anyerror,
     failed: struct { dependency: u32, failure: anyerror },
+    terminal: anyerror,
 };
 const Queue = struct { head: u64 = none, tail: u64 = none };
 const SiteQueue = struct { head: u32 = nil, tail: u32 = nil };
-const Wait = enum { idle, ready, stock, support, claimed, read, retry, failed, done };
+const Wait = enum { idle, ready, stock, support, claimed, read, retry, failed, terminal, done };
 const Target = struct {
     index: u32,
     material: Material,
@@ -59,6 +62,7 @@ const Target = struct {
     next: u64 = none,
     serial: u64 = 0,
     dependency: u32 = 0,
+    failure: ?anyerror = null,
 };
 const Site = struct {
     identity: jobs.Identity,
@@ -80,6 +84,7 @@ const Site = struct {
     retired: bool = false,
     graph_cursor: usize = 0,
     graph_epoch: u64 = 0,
+    graph_ready_stamp_ms: u64 = 0,
     graph_linked: bool = false,
     graph_previous: u32 = nil,
     graph_next: u32 = nil,
@@ -123,6 +128,9 @@ const Failed = struct {
     active: bool = false,
     previous: u32 = nil,
     next: u32 = nil,
+    reported: bool = false,
+    failure_previous: u32 = nil,
+    failure_next: u32 = nil,
 };
 
 pub const PreparedSite = Site;
@@ -146,6 +154,8 @@ pub const Scheduler = struct {
     wake_through: [2]u64 = @splat(0),
     wake_stamp_ms: u64 = 0,
     failed: std.AutoHashMapUnmanaged(u32, Failed) = .empty,
+    failed_dependencies: SiteQueue = .{},
+    terminal: Queue = .{},
     recovery: SiteQueue = .{},
     permanent_error: ?anyerror = null,
     serial: u64 = 0,
@@ -276,6 +286,7 @@ pub const Scheduler = struct {
             .read => &self.waiting[0],
             .retry => &self.waiting[1],
             .failed => &self.failed.getPtr(entry.dependency).?.queue,
+            .terminal => &self.terminal,
             else => null,
         };
     }
@@ -287,6 +298,7 @@ pub const Scheduler = struct {
             if (entry.previous != none) self.target(entry.previous).next = entry.next else queue.head = entry.next;
             if (entry.next != none) self.target(entry.next).previous = entry.previous else queue.tail = entry.previous;
         }
+        if (was_failed and self.failed.getPtr(entry.dependency).?.queue.head == none) self.reportDependency(entry.dependency, false);
         entry.wait = wait;
         entry.previous = none;
         entry.next = none;
@@ -295,12 +307,13 @@ pub const Scheduler = struct {
             if (queue.tail != none) self.target(queue.tail).next = ref else queue.head = ref;
             queue.tail = ref;
         }
+        if (wait == .failed) self.reportDependency(entry.dependency, true);
         if (was_failed and wait == .done) {
             if (self.failed.getPtr(entry.dependency)) |dependency| if (!dependency.active and dependency.queue.head == none) {
                 _ = self.failed.remove(entry.dependency);
             };
-            self.refreshPermanentError();
         }
+        self.refreshPermanentError();
         if (wait == .read or wait == .retry or wait == .failed) {
             self.serial +|= 1;
             entry.serial = self.serial;
@@ -334,7 +347,7 @@ pub const Scheduler = struct {
 
     pub fn targetChanged(self: *Scheduler, instance: runtime.Instance, index: u32, chunk: u32, fulfilled: bool) void {
         const ref = self.reference(instance, index, chunk) orelse return;
-        if (self.target(ref).wait == .failed) return;
+        if (!fulfilled and (self.target(ref).wait == .failed or self.target(ref).wait == .terminal)) return;
         self.moveTarget(ref, if (fulfilled) .done else .ready);
         self.refreshSite(@intCast(ref >> 32));
     }
@@ -372,7 +385,9 @@ pub const Scheduler = struct {
         self.wake_stamp_ms = self.ready_stamp_ms;
     }
     pub fn currentError(self: *const Scheduler) ?anyerror {
-        return self.permanent_error;
+        if (self.permanent_error) |failure| return failure;
+        const ref = self.waiting[1].head;
+        return if (ref != none) self.sites.items[@intCast(ref >> 32)].targets[@as(u32, @truncate(ref))].failure else null;
     }
 
     fn waitingReady(self: *const Scheduler, reason: usize) bool {
@@ -393,7 +408,11 @@ pub const Scheduler = struct {
     }
     pub fn oldestReadyStamp(self: *const Scheduler) ?u64 {
         var stamp: ?u64 = null;
-        if (self.ready_sites.head != nil) stamp = self.sites.items[self.ready_sites.head].ready_stamp_ms;
+        if (self.graph_sites.head != nil) stamp = self.sites.items[self.graph_sites.head].graph_ready_stamp_ms;
+        if (self.ready_sites.head != nil) {
+            const site_stamp = self.sites.items[self.ready_sites.head].ready_stamp_ms;
+            stamp = @min(stamp orelse site_stamp, site_stamp);
+        }
         if (self.ready_sources.head != nil) {
             const source_stamp = self.sources[self.ready_sources.head].ready_stamp_ms;
             stamp = @min(stamp orelse source_stamp, source_stamp);
@@ -405,10 +424,14 @@ pub const Scheduler = struct {
 
     pub fn run(self: *Scheduler, a: std.mem.Allocator, state: *const runtime.State, storage: *const warehouses.State, budget: Budget, context: anytype, comptime start: anytype) bool {
         var examinations: usize = 0;
+        var selector_examinations: usize = 0;
         var starts: usize = 0;
         var retry = false;
         var empty_stages: u8 = 0;
-        while (examinations < budget.examinations and empty_stages < 5) {
+        // Exact nearest selection is atomic. Charge its actual visits and yield
+        // after a large lookup; a turn can exceed its visit allowance by at most
+        // that one lookup, rather than repeating it for every remaining start.
+        while (examinations < budget.examinations -| selector_examinations and empty_stages < 5) {
             const stage = self.stage;
             self.stage = (self.stage + 1) % 5;
             var progressed = false;
@@ -469,7 +492,7 @@ pub const Scheduler = struct {
                 3 => if (self.ready_sites.head != nil and starts < budget.starts) {
                     const slot = self.ready_sites.head;
                     self.moveSite(slot, .idle);
-                    const result = self.stepSite(a, state, storage, slot, context, start);
+                    const result = self.stepSite(a, state, storage, slot, &selector_examinations, context, start);
                     if (result) |attempt| {
                         if (attempt == .accepted) starts += 1;
                         if (attempt == .retry) retry = true;
@@ -489,7 +512,9 @@ pub const Scheduler = struct {
             } else empty_stages += 1;
         }
         self.stats.examinations +|= examinations;
+        self.stats.selector_examinations +|= selector_examinations;
         self.stats.max_turn_examinations = @max(self.stats.max_turn_examinations, examinations);
+        self.stats.max_turn_selector_examinations = @max(self.stats.max_turn_selector_examinations, selector_examinations);
         self.stats.max_turn_starts = @max(self.stats.max_turn_starts, starts);
         return retry;
     }
@@ -559,7 +584,7 @@ pub const Scheduler = struct {
         self.refreshSite(slot);
     }
 
-    fn stepSite(self: *Scheduler, a: std.mem.Allocator, state: *const runtime.State, storage: *const warehouses.State, slot: u32, context: anytype, comptime start: anytype) ?Attempt {
+    fn stepSite(self: *Scheduler, a: std.mem.Allocator, state: *const runtime.State, storage: *const warehouses.State, slot: u32, selector_examinations: *usize, context: anytype, comptime start: anytype) ?Attempt {
         const site = &self.sites.items[slot];
         if (!site.complete) {
             const instance = state.instances.get(site.identity.id);
@@ -619,9 +644,11 @@ pub const Scheduler = struct {
         const ref = site.ready.head;
         const entry = self.target(ref);
         const cell = runtime.worldCell(state.layout.?, site.bounds.min, site.size, site.rotation, blueprint.cellAtIndex(site.size, entry.index)).?;
-        const best = site.supply_cache.selectConstructionSource(a, storage, site.bounds, cell, entry.material) catch {
+        defer selector_examinations.* +|= site.supply_cache.last_lookup_work.examinations();
+        const best = site.supply_cache.selectConstructionSource(a, storage, site.bounds, cell, entry.material) catch |err| {
+            entry.failure = err;
             self.moveTarget(ref, .retry);
-            return .retry;
+            return .{ .retry = err };
         };
         const source = best orelse {
             self.moveTarget(ref, .stock);
@@ -652,11 +679,19 @@ pub const Scheduler = struct {
                 self.stats.read_blocks +|= 1;
                 self.moveTarget(ref, .read);
             },
-            .retry => self.moveTarget(ref, .retry),
+            .retry => |err| {
+                entry.failure = err;
+                self.moveTarget(ref, .retry);
+            },
+            .terminal => |err| {
+                entry.failure = err;
+                self.moveTarget(ref, .terminal);
+            },
             .failed => |failure| {
                 const parked = self.failed.getOrPut(a, failure.dependency) catch {
+                    entry.failure = error.OutOfMemory;
                     self.moveTarget(ref, .retry);
-                    return .retry;
+                    return .{ .retry = error.OutOfMemory };
                 };
                 if (!parked.found_existing) parked.value_ptr.* = .{ .failure = failure.failure };
                 parked.value_ptr.failure = failure.failure;
@@ -687,12 +722,28 @@ pub const Scheduler = struct {
     }
 
     fn refreshPermanentError(self: *Scheduler) void {
-        self.permanent_error = null;
-        var remaining = self.failed.valueIterator();
-        while (remaining.next()) |entry| if (entry.queue.head != none) {
-            self.permanent_error = entry.failure;
-            break;
-        };
+        self.permanent_error = if (self.failed_dependencies.head != nil)
+            self.failed.get(self.failed_dependencies.head).?.failure
+        else if (self.terminal.head != none)
+            self.target(self.terminal.head).failure
+        else
+            null;
+    }
+
+    fn reportDependency(self: *Scheduler, id: u32, reported: bool) void {
+        const dependency = self.failed.getPtr(id).?;
+        if (dependency.reported == reported) return;
+        if (dependency.reported) {
+            if (dependency.failure_previous != nil) self.failed.getPtr(dependency.failure_previous).?.failure_next = dependency.failure_next else self.failed_dependencies.head = dependency.failure_next;
+            if (dependency.failure_next != nil) self.failed.getPtr(dependency.failure_next).?.failure_previous = dependency.failure_previous else self.failed_dependencies.tail = dependency.failure_previous;
+        }
+        dependency.reported = reported;
+        dependency.failure_previous = nil;
+        dependency.failure_next = nil;
+        if (!reported) return;
+        dependency.failure_previous = self.failed_dependencies.tail;
+        if (self.failed_dependencies.tail != nil) self.failed.getPtr(self.failed_dependencies.tail).?.failure_next = id else self.failed_dependencies.head = id;
+        self.failed_dependencies.tail = id;
     }
 
     fn refreshSite(self: *Scheduler, slot: u32) void {
@@ -703,6 +754,7 @@ pub const Scheduler = struct {
 
     fn linkGraphSite(self: *Scheduler, slot: u32, linked: bool) void {
         const site = &self.sites.items[slot];
+        if (site.graph_linked == linked) return;
         if (site.graph_linked) {
             if (site.graph_previous != nil) self.sites.items[site.graph_previous].graph_next = site.graph_next else self.graph_sites.head = site.graph_next;
             if (site.graph_next != nil) self.sites.items[site.graph_next].graph_previous = site.graph_previous else self.graph_sites.tail = site.graph_previous;
@@ -711,6 +763,7 @@ pub const Scheduler = struct {
         site.graph_previous = nil;
         site.graph_next = nil;
         if (!linked) return;
+        site.graph_ready_stamp_ms = self.ready_stamp_ms;
         site.graph_previous = self.graph_sites.tail;
         if (self.graph_sites.tail != nil) self.sites.items[self.graph_sites.tail].graph_next = slot else self.graph_sites.head = slot;
         self.graph_sites.tail = slot;
@@ -804,7 +857,7 @@ const TestWorld = struct {
         const definition = self.sites.definitions.get(site_value.definition_id).?.definition;
         const cell = runtime.worldCell(layout, site_value.origin, definition.size, site_value.rotation, blueprint.cellAtIndex(definition.size, start.cell_index)).?;
         const pickup = geometry.bestPickup(layout.size_in_blocks, cell, self.storage.get(start.source).?.geometry) catch unreachable;
-        self.seen.ensureUnusedCapacity(a, 1) catch return .retry;
+        self.seen.ensureUnusedCapacity(a, 1) catch |err| return .{ .retry = err };
         const delivery = self.storage.prepareConstructionDelivery(a, start.id, start.source, start.site, .planks, .{
             .target_cell = cell,
             .cell_index = start.cell_index,
@@ -813,7 +866,7 @@ const TestWorld = struct {
             .arrival_ms = pickup.haul.milliseconds,
             .finish_ms = pickup.haul.milliseconds + jobs.installation_ms,
             .food_cost = pickup.haul.food,
-        }) catch |err| return if (err == error.Busy) .capacity else .retry;
+        }) catch |err| return if (err == error.Busy) .capacity else .{ .retry = err };
         self.storage.commitConstructionDelivery(a, delivery);
         self.scheduler.warehouseChanged(self.storage.get(start.source).?);
         self.seen.appendAssumeCapacity(start);
@@ -928,4 +981,59 @@ test "automatic construction scheduler retires adjacency and reuses completed si
         try std.testing.expectEqual(@as(usize, 1), world.scheduler.sites.items.len);
         try std.testing.expectEqual(@as(usize, 0), world.scheduler.sources[world.scheduler.by_source.get(warehouse_record.identity.id).?].sites.count());
     }
+}
+
+test "automatic construction scheduler preserves graph-only FIFO readiness age" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    _ = try world.site(.{ 300, 310, 20 }, .{ 1, 1, 1 });
+    world.scheduler.moveSite(0, .idle);
+    world.scheduler.ready_stamp_ms = 100;
+    world.scheduler.linkGraphSite(0, true);
+    try std.testing.expect(world.scheduler.ready());
+    try std.testing.expectEqual(@as(?u64, 100), world.scheduler.oldestReadyStamp());
+    world.scheduler.ready_stamp_ms = 400;
+    world.scheduler.linkGraphSite(0, true);
+    try std.testing.expectEqual(@as(?u64, 100), world.scheduler.oldestReadyStamp());
+    world.scheduler.linkGraphSite(0, false);
+    world.scheduler.linkGraphSite(0, true);
+    try std.testing.expectEqual(@as(?u64, 400), world.scheduler.oldestReadyStamp());
+    world.scheduler.linkGraphSite(0, false);
+    try std.testing.expectEqual(@as(?u64, null), world.scheduler.oldestReadyStamp());
+}
+
+test "automatic construction scheduler charges a large exact source lookup and yields before a second attempt" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    for (0..16) |index| _ = try world.warehouse(.{ 250 + @as(u32, @intCast(index)) * 8, 290, 20 }, 4);
+    _ = try world.site(.{ 300, 310, 20 }, .{ 100, 1, 1 });
+    const budget: Budget = .{ .examinations = 8, .starts = 16 };
+    try world.idle(budget);
+    try std.testing.expectEqual(@as(u64, 20), world.scheduler.stats.starts);
+    try std.testing.expectEqual(@as(usize, 1), world.scheduler.stats.max_turn_starts);
+    try std.testing.expect(world.scheduler.stats.max_turn_selector_examinations >= 16);
+    try std.testing.expect(world.scheduler.stats.selector_examinations >= 16 * 20);
+    try std.testing.expect(world.scheduler.stats.max_turn_examinations <= budget.examinations);
+}
+
+test "automatic construction scheduler selects remaining dependency errors without a retained-table scan" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    _ = try world.site(.{ 300, 310, 20 }, .{ 2, 1, 1 });
+    try world.idle(.{});
+    try world.scheduler.failed.ensureTotalCapacity(TestWorld.a, 32768);
+    const retained_capacity = world.scheduler.failed.capacity();
+    for ([_]u32{ 17, 29000 }, 0..) |dependency, index| {
+        try world.scheduler.failed.put(TestWorld.a, dependency, .{ .failure = if (index == 0) error.ChecksumMismatch else error.InvalidWorldData });
+        world.scheduler.target(index).dependency = dependency;
+        world.scheduler.moveTarget(index, .failed);
+    }
+    try std.testing.expectEqual(error.ChecksumMismatch, world.scheduler.currentError().?);
+    world.scheduler.moveTarget(0, .done);
+    try std.testing.expectEqual(@as(u32, 29000), world.scheduler.failed_dependencies.head);
+    try std.testing.expectEqual(error.InvalidWorldData, world.scheduler.currentError().?);
+    try std.testing.expectEqual(retained_capacity, world.scheduler.failed.capacity());
+    world.scheduler.moveTarget(1, .done);
+    try std.testing.expectEqual(@as(u32, nil), world.scheduler.failed_dependencies.head);
+    try std.testing.expectEqual(@as(?anyerror, null), world.scheduler.currentError());
 }

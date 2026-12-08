@@ -1245,7 +1245,7 @@ pub const WorldDataService = struct {
     reader: ?Io.Future(void) = null,
     read_pending: std.AutoHashMapUnmanaged(u32, u64) = .empty,
     /// Only reads without a foreground consumer; these never gate final saves.
-    deferred_reads: std.AutoHashMapUnmanaged(u32, enum { other, quarry }) = .empty,
+    deferred_reads: std.AutoHashMapUnmanaged(u32, enum { other, quarry, construction_admission }) = .empty,
     read_failed: std.AutoHashMapUnmanaged(u32, anyerror) = .empty,
     loaded_ring: std.ArrayList(LoadedChunk) = .empty,
     loaded_head: usize = 0,
@@ -1347,6 +1347,7 @@ pub const WorldDataService = struct {
     captured_work_generation: u64 = 0,
     processing_deferred_work: bool = false,
     processing_quarry_work: bool = false,
+    processing_construction_admission: bool = false,
     non_quarry_work_error_name: ?[]const u8 = null,
     deferred_work_log: DeferredWorkLog = .{},
     /// Retained mutations stay FIFO without shifting request payloads on drain/retry.
@@ -2847,7 +2848,7 @@ pub const WorldDataService = struct {
                 _ = self.read_pending.remove(loaded.id);
                 const deferred = self.deferred_reads.fetchRemove(loaded.id);
                 const deferred_only = deferred != null;
-                const quarry_only = deferred != null and deferred.?.value == .quarry;
+                const admission_only = deferred != null and deferred.?.value != .other;
                 if (loaded.result) |chunk| {
                     const current_revision = self.worker_state.modified_chunks.get(loaded.id);
                     if (current_revision != null or (self.catalog.?.revision(loaded.id) orelse 0) != loaded.revision) {
@@ -2856,12 +2857,12 @@ pub const WorldDataService = struct {
                         self.installLoaded(loaded.id, loaded.revision, chunk) catch |err| {
                             chunk.deinit(self.worker_state.liveAllocator(self.allocator));
                             self.read_failed.put(self.allocator, loaded.id, err) catch {};
-                            if (!quarry_only) self.noteDeferredWorkFailure(err);
+                            if (!admission_only) self.noteDeferredWorkFailure(err);
                         };
                     }
                 } else |err| {
                     self.read_failed.put(self.allocator, loaded.id, err) catch {};
-                    if (!quarry_only) self.noteDeferredWorkFailure(err);
+                    if (!admission_only) self.noteDeferredWorkFailure(err);
                 }
                 // Background dependency loads have no foreground publication to wake.
                 if (!deferred_only) {
@@ -3740,6 +3741,8 @@ pub const WorldDataService = struct {
                 const removed = try state.unregister(self.allocator, identity);
                 self.quarry_opportunities.warehouseRemoved(identity);
                 self.construction_opportunities.warehouseRemoved(identity);
+                self.quarry_opportunities.wakeWaiters(.capacity);
+                self.construction_opportunities.wakeCapacity();
                 self.warehouseDiscoveryChanged(removed.geometry);
                 result.retired = identity;
                 return result;
@@ -4493,6 +4496,9 @@ pub const WorldDataService = struct {
         const previous_deferred = self.processing_deferred_work;
         self.processing_deferred_work = true;
         defer self.processing_deferred_work = previous_deferred;
+        const previous_admission = self.processing_construction_admission;
+        self.processing_construction_admission = true;
+        defer self.processing_construction_admission = previous_admission;
         defer self.read_discovered = false;
         defer self.operation_deferred = false;
         _ = self.tryStartConstructionJob(start) catch |err| return switch (err) {
@@ -4500,14 +4506,14 @@ pub const WorldDataService = struct {
             error.InvalidConstructionTarget, error.MissingConstruction, error.InvalidIdentity => .changed,
             error.TargetClaimed => .claimed,
             error.NoConstructionPlace => .no_slot,
-            error.MissingWarehouse, error.Stopped, error.EmptyStock, error.WrongMaterial => .no_source,
+            error.MissingWarehouse, error.Stopped, error.EmptyStock, error.WrongMaterial, error.InvalidMaterial, error.SourceOutOfRange => .no_source,
             error.CapturePending, error.ServiceStopped => .paused,
             error.Busy => .capacity,
             error.DependencyPending => if (self.blocked_dependency_error) |failure|
-                (if (isRetryableReadFailure(failure) or self.blocked_dependency_id == null) .retry else .{ .failed = .{ .dependency = self.blocked_dependency_id.?, .failure = failure } })
+                (if (isRetryableReadFailure(failure)) .{ .retry = failure } else if (self.blocked_dependency_id) |id| .{ .failed = .{ .dependency = id, .failure = failure } } else .{ .terminal = failure })
             else
                 .read,
-            else => .retry,
+            else => if (err == error.OutOfMemory or isRetryableReadFailure(err)) .{ .retry = err } else .{ .terminal = err },
         };
         return .accepted;
     }
@@ -7062,7 +7068,7 @@ pub const WorldDataService = struct {
     fn failDependencyRead(self: *WorldDataService, id: u32, err: anyerror) void {
         self.blocked_dependency_error = err;
         self.blocked_dependency_id = id;
-        if (self.processing_quarry_work) return;
+        if (self.processing_quarry_work or self.processing_construction_admission) return;
         if (self.processing_deferred_work) self.noteDeferredWorkFailure(err) else self.noteDrainFailure(err);
     }
 
@@ -7072,7 +7078,7 @@ pub const WorldDataService = struct {
         if (catalog.revision(id) == null) return true;
         // A foreground consumer promotes a shared dependency into its save fence.
         if (!self.processing_deferred_work and self.deferred_reads.count() != 0) _ = self.deferred_reads.remove(id);
-        if (!self.processing_quarry_work) {
+        if (!self.processing_quarry_work and !self.processing_construction_admission) {
             if (self.deferred_reads.getPtr(id)) |owner| owner.* = .other;
         }
         self.read_discovered = true;
@@ -7109,7 +7115,7 @@ pub const WorldDataService = struct {
                     self.failDependencyRead(id, error.OutOfMemory);
                     return false;
                 };
-                if (self.processing_deferred_work) self.deferred_reads.putAssumeCapacity(id, if (self.processing_quarry_work) .quarry else .other);
+                if (self.processing_deferred_work) self.deferred_reads.putAssumeCapacity(id, if (self.processing_quarry_work) .quarry else if (self.processing_construction_admission) .construction_admission else .other);
                 self.read_requests.tryPush(self.io, self.allocator, handle.*) catch |err| {
                     _ = self.read_pending.remove(id);
                     _ = self.deferred_reads.remove(id);
@@ -25040,6 +25046,19 @@ test "construction job permanent persisted read failure parks without polling an
 }
 
 const AutomaticConstructionTest = struct {
+    fn enableDirect(service: *WorldDataService) !void {
+        const a = std.testing.allocator;
+        service.construction_opportunities = try .init(a, service.worker_state.warehouses.record_limit);
+        errdefer service.construction_opportunities.deinit(a);
+        var records = service.worker_state.warehouses.records.valueIterator();
+        while (records.next()) |record| service.construction_opportunities.warehouseChanged(record.*);
+        var instances = service.worker_state.blueprints.instances.valueIterator();
+        while (instances.next()) |instance| if (instance.phase == .building) {
+            const definition_value = service.worker_state.blueprints.definitions.get(instance.definition_id).?.definition;
+            service.construction_opportunities.addSite(try service.construction_opportunities.prepareSite(a, service.constructionIdentity(instance.*), instance.*, definition_value));
+        };
+    }
+
     fn definition(client: *Client, size: [3]u32, cells: []const rules.BlockType) !u64 {
         client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
         const compiled = try blueprint.compile(std.testing.allocator, .{ .size = size, .cells = cells }, .{ .horizontal_limit = blueprint.horizontalLimit(client.service.layout) });
@@ -25393,4 +25412,144 @@ test "automatic construction upper target uses physical side support while its l
     try std.testing.expectEqual(@as(u16, 0), finished.records.get(1).?.refund_slots);
     try A.progress(f, site, 0, true);
     try A.progress(f, site, 8, true);
+}
+
+test "automatic construction and quarry zero-delivery capacity waits wake when unregister frees encoded bytes" {
+    const A = AutomaticConstructionTest;
+    const W = AutomaticQuarryTest;
+    for ([_]bool{ false, true }) |quarry| {
+        const f = try PersistenceFixture.initAutomatic(.{});
+        defer f.deinit();
+        f.service.setClockPaused(true);
+        const client = try f.service.createClient();
+        const source = try W.warehouse(client, .{ 25, 10, 49 }, if (quarry) .crushed_stone else .planks);
+        const empty = try W.warehouse(client, .{ 50, 10, 49 }, .coal);
+        if (quarry) {
+            try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = QuarryJobAuthorityTest.cell, .size = .{ 1, 1, 1 } } });
+        } else {
+            try W.put(client, source, 1);
+            try A.foundation(client, .{ 10, 10, 49 }, .{ 1, 1 });
+            const definition_id = try A.definition(client, .{ 1, 1, 1 }, &.{.planks});
+            _ = try A.apply(client, definition_id, .{ 10, 10, 49 });
+        }
+        _ = try W.command(client, empty.geometry.origin, .{ .stop = empty.identity });
+        f.store.limits.warehouses.max_bytes = try warehouse_wire.encodedSize(1, 1);
+        f.service.setClockPaused(false);
+        if (quarry) {
+            const blocked = try W.settle(f.service);
+            try std.testing.expectEqual(@as(u64, 0), blocked.starts);
+            try std.testing.expect(blocked.capacity_blocks != 0);
+        } else {
+            try A.settle(f.service);
+            try std.testing.expectEqual(@as(u64, 0), f.service.constructionSchedulingStats().starts);
+            try std.testing.expect(f.service.constructionSchedulingStats().capacity_blocks != 0);
+        }
+        try std.testing.expectEqual(@as(u32, 0), f.service.worker_state.warehouses.delivery_state.records.count());
+        _ = try W.command(client, empty.geometry.origin, .{ .unregister = empty.identity });
+        if (quarry) try W.waitStarts(f.service, 1) else try A.waitStarts(f.service, 1);
+    }
+}
+
+test "automatic construction terminal timestamp delivery ID and revision failures park without retry timers" {
+    const a = std.testing.allocator;
+    const T = ConstructionJobAuthorityTest;
+    for ([_]enum { timestamp, delivery_id, revision, source_revision }{ .timestamp, .delivery_id, .revision, .source_revision }) |failure| {
+        var f: WarehouseAuthorityFixture = undefined;
+        try T.direct(&f, T.cell, .{ 1, 1, 1 }, &.{.planks});
+        defer f.deinit();
+        const service = &f.service;
+        try AutomaticConstructionTest.enableDirect(service);
+        defer service.construction_opportunities.deinit(a);
+        switch (failure) {
+            .timestamp => service.worker_state.time.milliseconds = std.math.maxInt(u64),
+            .delivery_id => service.worker_state.warehouses.delivery_state.next_id = std.math.maxInt(u64),
+            .revision => service.worker_state.warehouses.revision = std.math.maxInt(u64),
+            .source_revision => service.worker_state.warehouses.records.getPtr(1).?.revision = std.math.maxInt(u64),
+        }
+        service.processConstructionScheduling(.{});
+        const expected = switch (failure) {
+            .timestamp => error.Overflow,
+            .delivery_id => error.DeliveryIdExhausted,
+            .revision, .source_revision => error.RevisionExhausted,
+        };
+        try std.testing.expectEqual(expected, service.construction_opportunities.currentError().?);
+        try std.testing.expectEqual(@as(?i96, null), service.construction_scheduling_retry_deadline);
+        const attempts = service.construction_opportunities.stats.attempts;
+        for (0..8) |_| {
+            service.construction_opportunities.retryFailures();
+            service.construction_opportunities.wakeReads();
+            service.construction_opportunities.wakeCapacity();
+            service.checkWatchdog();
+            service.processConstructionScheduling(.{});
+        }
+        try std.testing.expectEqual(attempts, service.construction_opportunities.stats.attempts);
+        try std.testing.expectEqual(@as(u32, 0), service.worker_state.warehouses.delivery_state.records.count());
+        try std.testing.expectEqual(@as(u16, 4), service.worker_state.warehouses.records.get(1).?.stock);
+        service.publishPersistenceStatus();
+        try std.testing.expectEqualStrings(@errorName(expected), service.persistenceStatus().deferred_work_error_name.?);
+    }
+}
+
+test "automatic construction asynchronous admission read errors recover to unsupported without clearing unrelated deferred failures" {
+    const a = std.testing.allocator;
+    const T = ConstructionJobAuthorityTest;
+    const origin: [3]u32 = .{ 20, 10, 64 };
+    for ([_]anyerror{ error.ChecksumMismatch, error.Io }) |failure| for ([_]bool{ false, true }) |unrelated| {
+        var f: WarehousePersistenceTest = undefined;
+        try f.init();
+        defer f.deinit();
+        const service = &f.authority.service;
+        const state = &service.worker_state;
+        defer service.read_pending.deinit(a);
+        defer service.deferred_reads.deinit(a);
+        defer service.read_failed.deinit(a);
+        defer service.loaded_ring.deinit(a);
+        defer {
+            for (service.read_requests.items.items) |*read| read.deinit();
+            service.read_requests.deinit(a);
+        }
+        state.persistence_service = service;
+        state.zones = .init(test_layout.size_in_blocks);
+        const source = try state.warehouses.register(a, try f.authority.base(T.pallet, .{ 1, 1 }), .planks);
+        try state.warehouses.getPtr(source.identity).?.put(.planks, 4);
+        const support: [3]u32 = .{ origin[0], origin[1], origin[2] - 1 };
+        try seedQuarrySupportCell(service, support, .stone, false);
+        try service.beginCapture(1, false);
+        try BlueprintJournalBudgetTest.waitJob(service);
+        try f.store.compact();
+        service.catalog = try f.store.snapshotCatalog();
+        service.store = null;
+        try installFulfillmentTestSite(state, a, origin, .{ 1, 1, 1 }, &.{.planks});
+        try AutomaticConstructionTest.enableDirect(service);
+        defer service.construction_opportunities.deinit(a);
+        const support_coords, const support_local = world_module.splitBlockCoords(support);
+        const dependency = test_layout.encodeChunkCoords(support_coords);
+        state.modified_chunks.fetchRemove(dependency).?.value.deinit(a);
+        state.generated_chunks.remove(a, dependency);
+        if (unrelated) service.noteDeferredWorkFailure(error.Capacity);
+        service.processConstructionScheduling(.{});
+        try std.testing.expectEqual(.construction_admission, service.deferred_reads.get(dependency).?);
+        const read = &service.read_requests.items.items[0];
+        service.processAdmitted(.{ .chunk_loaded = .{ .id = dependency, .revision = read.revision, .result = failure } });
+        service.processConstructionScheduling(.{});
+        try std.testing.expectEqual(failure, service.construction_opportunities.currentError().?);
+        try std.testing.expectEqual(@as(?[]const u8, if (unrelated) "Capacity" else null), service.non_quarry_work_error_name);
+        var restored = try service.readPersisted(read);
+        try std.testing.expectEqual(.success, try restored.tryApply(a, support_local, .remove));
+        service.installLoaded(dependency, read.revision, restored) catch |err| {
+            restored.deinit(a);
+            return err;
+        };
+        if (failure == error.Io) {
+            service.construction_scheduling_retry_deadline = persistence.now(service.io) - 1;
+            service.checkWatchdog();
+        }
+        service.processConstructionScheduling(.{});
+        service.publishPersistenceStatus();
+        try std.testing.expectEqual(@as(?anyerror, null), service.construction_opportunities.currentError());
+        const reported = service.persistenceStatus().deferred_work_error_name;
+        if (unrelated) try std.testing.expectEqualStrings("Capacity", reported.?) else try std.testing.expectEqual(@as(?[]const u8, null), reported);
+        try std.testing.expectEqual(@as(u64, 0), service.construction_opportunities.stats.starts);
+        try std.testing.expectEqual(@as(u32, 0), state.warehouses.delivery_state.records.count());
+    };
 }

@@ -622,6 +622,15 @@ against task-start rates, object sizes, and warehouse density. More elaborate in
 a reusable center-based ordering may accelerate lookup while preserving the block-relative
 selection rule.
 
+Construction charges this complete nearest-source pass, including cold discovery, to its
+admission visit allowance. A lookup completes atomically and can exceed the remaining
+allowance; the scheduler then yields before another lookup. Separate selector counters
+include every retained candidate, chunk reference, chunk probe, live record, and the
+conservative retained-bucket cost of a table traversal. The
+[optimized measurements](validation/construction-authority.md#nearest-construction-supply-lookup-2026-12-08)
+cover normal and 4,096-source cold/warm cases, including multi-chunk warehouse footprints.
+This bounds how lookups compose within a turn; a single lookup has no hard wall-time bound.
+
 This is an intentional enclosing-sphere approximation, not the exact distance to the box
 or a maximum journey length. It can include warehouses more than 100 metres from the actual
 surface of an elongated object. A permitted warehouse serves the entire object even when

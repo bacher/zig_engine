@@ -36,10 +36,22 @@ const Candidate = struct { identity: Identity, center: Center };
 pub const Cache = struct {
     pub const Discovery = struct {
         chunk_probes: usize = 0,
-        /// The table iterator traverses every retained bucket, including holes.
+        references_scanned: usize = 0,
+        /// Conservative retained-bucket cost of the table traversal, with holes.
         record_buckets_scanned: usize = 0,
         /// Live warehouse records examined by the table traversal.
         records_scanned: usize = 0,
+    };
+    /// One exact nearest lookup is indivisible. Its caller can debit these
+    /// visits after selection, then yield before starting another large scan.
+    pub const LookupWork = struct {
+        discovery: Discovery = .{},
+        candidates_scanned: usize = 0,
+
+        pub fn examinations(self: LookupWork) usize {
+            return self.discovery.chunk_probes +| self.discovery.references_scanned +|
+                self.discovery.record_buckets_scanned +| self.discovery.records_scanned +| self.candidates_scanned;
+        }
     };
     candidates: std.ArrayList(Candidate) = .empty,
     bounds: ?zones.Bounds = null,
@@ -49,6 +61,8 @@ pub const Cache = struct {
     geometry_revision: u64 = 0,
     /// Last cold refresh work, retained unchanged on ordinary source/stock reads.
     discovery: Discovery = .{},
+    /// Current call only: a warm lookup has no cold discovery debit.
+    last_lookup_work: LookupWork = .{},
 
     pub fn deinit(self: *Cache, allocator: std.mem.Allocator) void {
         self.candidates.deinit(allocator);
@@ -69,6 +83,7 @@ pub const Cache = struct {
         const range = Range.init(state.world_size[0], bounds);
         var chunks = range.chunks(state.world_size);
         var discovery: Discovery = .{};
+        defer self.last_lookup_work.discovery = discovery;
         const probes = @as(u128, chunks.counts[0]) * chunks.counts[1] * chunks.counts[2];
         // Zero live registrations need neither empty chunks nor retained buckets.
         if (state.records.count() != 0) {
@@ -87,6 +102,7 @@ pub const Cache = struct {
                 while (chunks.next()) |coords| {
                     discovery.chunk_probes += 1;
                     for (state.claims.chunkReferences(coords)) |reference| {
+                        discovery.references_scanned += 1;
                         const center = warehouseCenter(state.world_size[0], reference.geometry);
                         const center_cell: Cell = .{ @intCast(@divFloor(center[0], 2)), @intCast(@divFloor(center[1], 2)), @intCast(@divFloor(center[2], 2)) };
                         if (!std.meta.eql(coords, warehouses.claims_module.cellChunk(center_cell)) or !range.contains(center)) continue;
@@ -115,6 +131,7 @@ pub const Cache = struct {
     /// Stock/lifecycle/configuration changes neither allocate nor sort/rebuild.
     /// The caller owns layer/slot checks and the eventual atomic reservation.
     pub fn select(self: *Cache, allocator: std.mem.Allocator, source_state: *const zones.State, destination_state: *const warehouses.State, quarry_id: zones.Id, source_cell: Cell) Error!?Selection {
+        self.last_lookup_work = .{};
         if (!std.meta.eql(source_state.world_size, destination_state.world_size)) return error.WorldMismatch;
         const quarry = source_state.get(quarry_id) orelse return error.MissingQuarry;
         if (!quarry.bounds.contains(source_state.world_size[0], source_cell)) return error.InvalidSource;
@@ -125,6 +142,7 @@ pub const Cache = struct {
         const from = cellCenter(source_cell);
         var best: ?warehouses.Record = null;
         var best_distance: u128 = 0;
+        self.last_lookup_work.candidates_scanned = self.candidates.items.len;
         for (self.candidates.items) |candidate| {
             const record = destination_state.get(candidate.identity) orelse continue;
             if (!record.enabled or record.material != yielded.material or record.demand() == 0 or !record.canAdd(1)) continue;
@@ -144,10 +162,12 @@ pub const Cache = struct {
     /// Reverse notification links may still be building: they never define a
     /// partial candidate set for acceptance.
     pub fn selectConstructionSource(self: *Cache, allocator: std.mem.Allocator, state: *const warehouses.State, bounds: zones.Bounds, target: Cell, material: warehouses.BlockType) std.mem.Allocator.Error!?Identity {
+        self.last_lookup_work = .{};
         try self.refresh(allocator, state, bounds);
         const from = cellCenter(target);
         var best: ?Identity = null;
         var best_distance: u128 = 0;
+        self.last_lookup_work.candidates_scanned = self.candidates.items.len;
         for (self.candidates.items) |candidate| {
             const record = state.get(candidate.identity) orelse continue;
             if (!record.enabled or record.stock == 0 or record.material != material) continue;
@@ -202,6 +222,30 @@ test "construction supply breaks equal wrapped center distances by stable wareho
     try std.testing.expect((try f.cache.selectConstructionSource(a, &f.destination, bounds, bounds.min, .planks)).?.eql(first.identity));
     _ = try f.destination.getPtr(first.identity).?.setEnabled(false);
     try std.testing.expect((try f.cache.selectConstructionSource(a, &f.destination, bounds, bounds.min, .planks)).?.eql(second.identity));
+}
+
+test "construction supply charges cold discovery once and every retained candidate on warm filtered lookups" {
+    const a = std.testing.allocator;
+    var f = Fixture.init(.{ 1024, 512, 128 });
+    defer f.deinit();
+    const bounds: zones.Bounds = .{ .min = .{ 300, 100, 20 }, .size = .{ 1, 1, 1 } };
+    const near = try f.warehouse(.{ 310, 100, 20 }, .{ 1, 1 }, .planks);
+    const far = try f.warehouse(.{ 340, 100, 20 }, .{ 1, 1 }, .planks);
+    try f.destination.getPtr(near.identity).?.put(.planks, 1);
+    try f.destination.getPtr(far.identity).?.put(.planks, 1);
+    try std.testing.expect((try f.cache.selectConstructionSource(a, &f.destination, bounds, bounds.min, .planks)).?.eql(near.identity));
+    const discovery = f.cache.discovery;
+    try std.testing.expectEqual(discovery, f.cache.last_lookup_work.discovery);
+    try std.testing.expectEqual(@as(usize, 2), f.cache.last_lookup_work.candidates_scanned);
+    try std.testing.expectEqual(@as(usize, f.destination.records.capacity() + 4), f.cache.last_lookup_work.examinations());
+    _ = try f.destination.getPtr(near.identity).?.setEnabled(false);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expect((try f.cache.selectConstructionSource(failing.allocator(), &f.destination, bounds, bounds.min, .planks)).?.eql(far.identity));
+    try std.testing.expectEqual(Cache.LookupWork{ .candidates_scanned = 2 }, f.cache.last_lookup_work);
+    try std.testing.expectEqual(discovery, f.cache.discovery);
+    _ = try f.destination.getPtr(far.identity).?.take(1);
+    try std.testing.expectEqual(null, try f.cache.selectConstructionSource(failing.allocator(), &f.destination, bounds, bounds.min, .planks));
+    try std.testing.expectEqual(@as(usize, 2), f.cache.last_lookup_work.examinations());
 }
 
 const Fixture = struct {
@@ -543,4 +587,56 @@ test "quarry supply scoped discovery deduplicates multi-chunk warehouses includi
     try std.testing.expectEqual(capacity, f.destination.records.capacity());
     try std.testing.expectEqual(null, try f.select(quarry.id, source_cell));
     try std.testing.expectEqual(Cache.Discovery{}, f.cache.discovery);
+}
+
+test "construction supply nearest lookup measurement" {
+    if (@import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
+    const a = std.heap.smp_allocator;
+    const io = std.testing.io;
+    const Case = struct { name: []const u8, count: usize, size: Cell, bounds: zones.Bounds, first: Cell, columns: usize, pitch: u32, footprint: [2]u8 = .{ 1, 1 } };
+    const cases = [_]Case{
+        .{ .name = "normal", .count = 16, .size = .{ 4096, 4096, 128 }, .bounds = .{ .min = .{ 512, 512, 32 }, .size = .{ 8, 8, 8 } }, .first = .{ 530, 530, 32 }, .columns = 4, .pitch = 8 },
+        .{ .name = "dense", .count = 4096, .size = .{ 4096, 4096, 128 }, .bounds = .{ .min = .{ 512, 512, 32 }, .size = .{ 128, 128, 1 } }, .first = .{ 512, 512, 20 }, .columns = 64, .pitch = 3 },
+        .{ .name = "dense-multichunk", .count = 4096, .size = .{ 4096, 4096, 128 }, .bounds = .{ .min = .{ 512, 512, 64 }, .size = .{ 512, 512, 1 } }, .first = .{ 510, 510, 31 }, .columns = 64, .pitch = 7, .footprint = .{ 5, 5 } },
+        .{ .name = "thin", .count = 4096, .size = .{ 16384, 16384, 128 }, .bounds = .{ .min = .{ 0, 512, 32 }, .size = .{ 8191, 1, 1 } }, .first = .{ 4000, 512, 20 }, .columns = 64, .pitch = 3 },
+    };
+    std.debug.print("construction_supply_lookup zig={s} optimize=ReleaseFast arch={s} os={s} allocator=smp synthetic=true\n", .{ @import("builtin").zig_version_string, @tagName(@import("builtin").cpu.arch), @tagName(@import("builtin").os.tag) });
+    for (cases) |case| {
+        var state = warehouses.State.init(73, case.size);
+        defer state.deinit(a);
+        for (0..case.count) |index| {
+            const minimum: Cell = .{ case.first[0] + @as(u32, @intCast(index % case.columns)) * case.pitch, case.first[1] + @as(u32, @intCast(index / case.columns)) * case.pitch, case.first[2] };
+            const record = try state.register(a, try layout.Geometry.fromMinimum(case.size, minimum, case.footprint), .planks);
+            try state.getPtr(record.identity).?.put(.planks, 1);
+        }
+        var cache: Cache = .{};
+        defer cache.deinit(a);
+        _ = try cache.selectConstructionSource(a, &state, case.bounds, case.bounds.min, .planks);
+        try std.testing.expectEqual(case.count, cache.candidateCount());
+        for ([_]bool{ true, false }) |cold| {
+            var wall: [1024]i96 = undefined;
+            var cpu: [1024]i96 = undefined;
+            for (&wall, &cpu) |*wall_ns, *cpu_ns| {
+                // Force the ordinary invalidation path, including replacement
+                // allocation and release, without changing eligible identities.
+                if (cold) cache.warehouse_owner = null;
+                const wall_start = std.Io.Clock.awake.now(io).nanoseconds;
+                const cpu_start = std.Io.Clock.cpu_thread.now(io).nanoseconds;
+                const chosen = (try cache.selectConstructionSource(a, &state, case.bounds, case.bounds.min, .planks)).?;
+                cpu_ns.* = std.Io.Clock.cpu_thread.now(io).nanoseconds - cpu_start;
+                wall_ns.* = std.Io.Clock.awake.now(io).nanoseconds - wall_start;
+                try std.testing.expectEqual(@as(u64, 1), chosen.id);
+                std.mem.doNotOptimizeAway(chosen);
+            }
+            std.mem.sort(i96, &wall, {}, std.sort.asc(i96));
+            std.mem.sort(i96, &cpu, {}, std.sort.asc(i96));
+            const us: f64 = std.time.ns_per_us;
+            std.debug.print("construction_supply_lookup case={s} registered={d} candidates={d} cold={any} samples={d} wall_p50_us={d:.3} wall_p99_us={d:.3} wall_max_us={d:.3} cpu_p50_us={d:.3} cpu_p99_us={d:.3} cpu_max_us={d:.3} lookup_examinations={d} cold_chunk_probes={d} cold_references={d} cold_record_buckets={d} cold_records={d}\n", .{
+                case.name,                                        case.count,                                                         cache.candidateCount(),                           cold,                                           wall.len,
+                @as(f64, @floatFromInt(wall[wall.len / 2])) / us, @as(f64, @floatFromInt(wall[(wall.len * 99 + 99) / 100 - 1])) / us, @as(f64, @floatFromInt(wall[wall.len - 1])) / us, @as(f64, @floatFromInt(cpu[cpu.len / 2])) / us, @as(f64, @floatFromInt(cpu[(cpu.len * 99 + 99) / 100 - 1])) / us,
+                @as(f64, @floatFromInt(cpu[cpu.len - 1])) / us,   cache.last_lookup_work.examinations(),                              cache.discovery.chunk_probes,                     cache.discovery.references_scanned,             cache.discovery.record_buckets_scanned,
+                cache.discovery.records_scanned,
+            });
+        }
+    }
 }
