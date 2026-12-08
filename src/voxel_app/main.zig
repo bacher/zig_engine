@@ -57,7 +57,7 @@ const construction_client = @import("construction_client.zig");
 const construction_geometry = @import("construction_geometry.zig");
 const placement_preview = @import("placement_preview.zig");
 const warehouse_stream = @import("warehouse_stream.zig");
-const quarry_job_client = @import("quarry_job_client.zig");
+const regional_job_client = @import("regional_job_client.zig");
 const warehouse_commands = @import("warehouse_commands.zig");
 const warehouse_tool_module = @import("warehouse_tool.zig");
 const warehouse_layout = @import("warehouse_layout.zig");
@@ -147,8 +147,8 @@ const Game = struct {
     quarry_mode_pending: ?struct { request_id: u64, id: u64 } = null,
     construction_cache: construction_client.Cache = .{},
     /// Regional task data for future presentation; terrain interest owns its
-    /// lifetime, while authoritative phase/time remain value-only replicas.
-    quarry_jobs: quarry_job_client.Cache = .{},
+    /// lifetime; accepted schedules and committed outcomes remain value replicas.
+    regional_jobs: regional_job_client.Cache = .{},
     warehouse_tool: warehouse_tool_module.Tool = .{},
     warehouse_subscriptions_dirty: bool = false,
     packed_cache: packed_geometry.Cache = .{},
@@ -1511,7 +1511,7 @@ const Game = struct {
         game.updateMapTeleport();
         game.updateChunksAroundCamera(false);
         const has_new_chunks = game.receiveChunks();
-        game.flushQuarryJobResyncs();
+        game.flushRegionalJobResyncs();
         game.flushConstructionRequests();
         game.receiveWarehouseResults();
         game.flushWarehouseSubscriptions();
@@ -1778,14 +1778,14 @@ const Game = struct {
         game.markConstructionChunkAndNeighborsDirty(world_module.splitBlockCoords(cell)[0]);
     }
 
-    fn flushQuarryJobResyncs(game: *Game) void {
+    fn flushRegionalJobResyncs(game: *Game) void {
         const client = game.world_client orelse return;
-        var regions = game.quarry_jobs.regions.iterator();
+        var regions = game.regional_jobs.regions.iterator();
         while (regions.next()) |entry| {
             if (!entry.value_ptr.resync) continue;
             const current = game.chunk_subscriptions.get(entry.key_ptr.*) orelse continue;
             if (current != entry.value_ptr.token) continue;
-            client.tryResyncQuarryJobs(entry.key_ptr.*, current) catch continue;
+            client.tryResyncRegionalJobs(entry.key_ptr.*, current) catch continue;
             entry.value_ptr.resync = false;
         }
     }
@@ -1798,7 +1798,7 @@ const Game = struct {
             return true;
         }
         _ = world.warehouses.acceptSession(package.world_session);
-        _ = game.quarry_jobs.acceptSession(package.world_session);
+        _ = game.regional_jobs.acceptSession(package.world_session);
         world.construction_availability = .{ .context = game, .chunk_available = constructionChunkAvailable, .read_revision = constructionReadRevision };
         world.construction_terrain_owner = .{ .context = &game.construction_cache, .terrain_revision = construction_client.Cache.terrainRevision };
         // Reconciliation can roll back a later prediction in a chunk with no
@@ -1862,14 +1862,14 @@ const Game = struct {
         }
         package.warehouse_updates.deinit(game.allocator);
         package.warehouse_updates = .empty;
-        if (package.quarry_time) |reference| game.quarry_jobs.acceptTime(reference);
-        for (package.quarry_jobs.items) |update| {
+        if (package.regional_time) |reference| game.regional_jobs.acceptTime(reference);
+        for (package.regional_jobs.items) |update| {
             const current = game.chunk_subscriptions.get(update.region) orelse continue;
             if (current != update.subscription_id) continue;
-            game.quarry_jobs.subscribe(game.allocator, update.region, current) catch return false;
-            _ = game.quarry_jobs.apply(game.allocator, update) catch return false;
+            game.regional_jobs.subscribe(game.allocator, update.region, current) catch return false;
+            _ = game.regional_jobs.apply(game.allocator, update) catch return false;
         }
-        package.releaseQuarryJobs(game.allocator);
+        package.releaseRegionalJobs(game.allocator);
         for (package.construction_updates.items) |update| {
             game.applyConstructionUpdate(update) catch return false;
         }
@@ -2243,7 +2243,7 @@ const Game = struct {
         game.engine.active_scene.?.voxel_grid.cancelPendingChunkLayer(coords, .terrain);
         game.engine.active_scene.?.voxel_grid.cancelPendingChunkLayer(coords, .construction);
         game.chunk_subscriptions.put(game.allocator, id, token) catch @panic("OOM");
-        game.quarry_jobs.subscribe(game.allocator, id, token) catch @panic("OOM");
+        game.regional_jobs.subscribe(game.allocator, id, token) catch @panic("OOM");
         game.chunk_modes.put(game.allocator, id, mode) catch @panic("OOM");
         game.construction_cache.invalidateReadView();
     }
@@ -2335,7 +2335,7 @@ const Game = struct {
         }
         for (evicted.items) |id| {
             const token = game.chunk_subscriptions.fetchRemove(id).?.value;
-            game.quarry_jobs.leave(game.allocator, id, token);
+            game.regional_jobs.leave(game.allocator, id, token);
             game.world_client.?.evictChunk(id, token);
             _ = game.chunk_modes.remove(id);
             game.removeChunkByIdIfNeeded(id);
@@ -2972,7 +2972,7 @@ const Game = struct {
         game.packed_cache.deinit(game.allocator);
         game.packed_extra_pallets.deinit(game.allocator);
         game.construction_cache.deinit(game.allocator);
-        game.quarry_jobs.deinit(game.allocator);
+        game.regional_jobs.deinit(game.allocator);
         game.blueprint_visible_chunks.deinit(game.allocator);
         game.miniature_cells.deinit(game.allocator);
         game.miniature_dirty_chunks.deinit(game.allocator);
@@ -6323,6 +6323,7 @@ const StreamingTest = struct {
         self.game.tool_commands.deinit(allocator);
         self.game.blueprint_tool.deinit(allocator);
         self.game.extraction_results.deinit(allocator);
+        self.game.regional_jobs.deinit(allocator);
         self.game.blueprint_render_instances.deinit(allocator);
         self.game.deinitMiniatureState();
         self.input.pressed_keys.deinit();
@@ -6349,7 +6350,7 @@ const StreamingTest = struct {
     fn subscribe(self: *StreamingTest, coords: ChunkCoords, token: u64, mode: world_data_service.Representation) !void {
         try self.game.chunk_subscriptions.put(self.game.allocator, self.game.layout().encodeChunkCoords(coords), token);
         try self.game.chunk_modes.put(self.game.allocator, self.game.layout().encodeChunkCoords(coords), mode);
-        try self.game.quarry_jobs.subscribe(self.game.allocator, self.game.layout().encodeChunkCoords(coords), token);
+        try self.game.regional_jobs.subscribe(self.game.allocator, self.game.layout().encodeChunkCoords(coords), token);
     }
 
     fn apply(self: *StreamingTest, responses: []const ChunkResponse) !void {
@@ -11633,13 +11634,13 @@ test "regional quarry ordinary Game designation and warehouse client observe aut
             _ = game_.receiveChunks();
             game_.receiveWarehouseResults();
             game_.flushWarehouseSubscriptions();
-            game_.flushQuarryJobResyncs();
+            game_.flushRegionalJobResyncs();
             game_.updateExtractionTool();
         }
-        fn phase(game_: *Game, expected: world_data_service.quarry_job_stream.Status) !void {
+        fn phase(game_: *Game, expected: world_data_service.regional_job_stream.Status) !void {
             for (0..5000) |_| {
                 pump(game_);
-                var jobs = game_.quarry_jobs.jobs.valueIterator();
+                var jobs = game_.regional_jobs.jobs.valueIterator();
                 if (jobs.next()) |job| if (job.record.status == expected) return;
                 try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
             }
@@ -11682,11 +11683,11 @@ test "regional quarry ordinary Game designation and warehouse client observe aut
     try std.testing.expect(game.world.?.quarryRecord(1) != null);
     service.setClockPaused(false);
     try Wait.phase(game, .extracting);
-    var jobs = game.quarry_jobs.jobs.valueIterator();
+    var jobs = game.regional_jobs.jobs.valueIterator();
     const initial = jobs.next().?.*;
     try std.testing.expectEqual(.accepted_change, initial.first_seen);
-    try std.testing.expectEqual(source, initial.record.source_cell);
-    try std.testing.expectEqual(voxel_chunk_module.BlockType.stone, initial.record.source_material);
+    try std.testing.expectEqual(source, initial.record.work.quarry.source_cell);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.stone, initial.record.work.quarry.source_material);
     try std.testing.expectEqual(voxel_chunk_module.BlockType.crushed_stone, initial.record.material);
     try std.testing.expectEqual(@as(u16, 1), initial.record.cargo);
     try std.testing.expectEqual(voxel_chunk_module.BlockType.none, game.world.?.physicalBlock(source).?);
@@ -11694,27 +11695,336 @@ test "regional quarry ordinary Game designation and warehouse client observe aut
     // old-token package arriving later must not recreate it in Game.applyPackage.
     token = game.world_client.?.requestChunksInMode(.{ 0, 0 }, 1, 2, .surface);
     try fixture.subscribe(coords, token, .surface);
-    try std.testing.expectEqual(@as(u32, 0), game.quarry_jobs.jobs.count());
+    try std.testing.expectEqual(@as(u32, 0), game.regional_jobs.jobs.count());
     var stale: world_data_service.ResponsePackage = .{ .world_session = service.world_session };
     defer stale.deinit(a);
-    try stale.quarry_jobs.append(a, .{ .region = key, .subscription_id = token - 1, .epoch = 99, .revision = 99, .data = .{ .baseline = try a.dupe(world_data_service.quarry_job_stream.Record, &.{initial.record}) } });
+    try stale.regional_jobs.append(a, .{ .region = key, .subscription_id = token - 1, .epoch = 99, .revision = 99, .data = .{ .baseline = try a.dupe(world_data_service.regional_job_stream.Record, &.{initial.record}) } });
     try std.testing.expect(game.applyPackage(&stale));
-    try std.testing.expectEqual(@as(u32, 0), game.quarry_jobs.jobs.count());
+    try std.testing.expectEqual(@as(u32, 0), game.regional_jobs.jobs.count());
     try Wait.phase(game, .extracting);
-    try std.testing.expectEqual(.baseline, game.quarry_jobs.jobs.get(initial.record.identity).?.first_seen);
-    try service.advanceTo(.{ .milliseconds = initial.record.extraction_due_ms });
+    try std.testing.expectEqual(.baseline, game.regional_jobs.jobs.get(initial.record.identity).?.first_seen);
+    try service.advanceTo(.{ .milliseconds = initial.record.work.quarry.extraction_due_ms });
     try Wait.phase(game, .hauling);
-    try service.advanceTo(.{ .milliseconds = initial.record.arrival_due_ms });
+    try service.advanceTo(.{ .milliseconds = initial.record.work.quarry.arrival_due_ms });
     for (0..5000) |_| {
         Wait.pump(game);
-        const record = game.world.?.warehouses.record(initial.record.destination);
-        if (game.quarry_jobs.jobs.count() == 0 and record != null and record.?.stock == 1) break;
+        const record = game.world.?.warehouses.record(initial.record.work.quarry.destination);
+        if (game.regional_jobs.jobs.count() == 0 and record != null and record.?.stock == 1) break;
         try std.Io.sleep(io, .fromMilliseconds(1), .awake);
     }
-    try std.testing.expectEqual(@as(u32, 0), game.quarry_jobs.jobs.count());
-    const destination = game.world.?.warehouses.record(initial.record.destination).?;
+    try std.testing.expectEqual(@as(u32, 0), game.regional_jobs.jobs.count());
+    const destination = game.world.?.warehouses.record(initial.record.work.quarry.destination).?;
     try std.testing.expectEqual(@as(u16, 1), destination.stock);
     try std.testing.expectEqual(@as(u16, 0), destination.incoming);
-    try std.testing.expectEqual(.completed, game.quarry_jobs.departures[game.quarry_jobs.departure_count - 1].reason);
-    try std.testing.expect(game.quarry_jobs.time_reference.?.time.milliseconds >= initial.record.arrival_due_ms);
+    try std.testing.expectEqual(.completed, game.regional_jobs.departureAt(game.regional_jobs.departure_count - 1).reason);
+    try std.testing.expect(game.regional_jobs.time_reference.?.time.milliseconds >= initial.record.work.quarry.arrival_due_ms);
+}
+
+const RegionalConstructionGameTest = struct {
+    const stream = @import("regional_job_stream.zig");
+    const WarehouseRecord = @import("warehouse_state.zig").Record;
+    const source_cell: [3]u32 = .{ 50, 10, 49 };
+    const origin: [3]u32 = .{ 10, 10, 49 };
+    const target: [3]u32 = .{ 11, 10, 49 };
+    const source_coords: ChunkCoords = .{ 1, 0, 1 };
+    const target_coords: ChunkCoords = .{ 0, 0, 1 };
+
+    fn pump(game: *Game) void {
+        _ = game.receiveChunks();
+        game.receiveWarehouseResults();
+        game.flushWarehouseSubscriptions();
+        game.flushConstructionRequests();
+        game.flushRegionalJobResyncs();
+    }
+
+    fn view(layout: *const WorldLayout, cell: [3]u32) Position {
+        var result: Position = undefined;
+        inline for (0..3) |axis| result[axis] = @as(f64, @floatFromInt(cell[axis])) - @as(f64, @floatFromInt(layout.origin_chunk[axis] * consts.CHUNK_SIZE)) + 0.5;
+        return result;
+    }
+
+    fn warehouseCommand(client: *world_data_service.Client, action: warehouse_commands.Action) !warehouse_commands.Result {
+        const point = view(client.service.layout, source_cell);
+        const payload: warehouse_commands.Payload = .{ .actor = .{ .viewpoint = .{ point[0], point[1], point[2] } }, .action = action };
+        const submission = try client.trySubmitWarehouse(payload);
+        for (0..5000) |_| {
+            const retry = try client.tryWarehouseCommand(submission.command, payload);
+            if (retry.outcome) |outcome| {
+                try std.testing.expectEqual(.success, outcome.warehouse.status);
+                _ = client.acknowledgeExternalCommand(submission.command);
+                return outcome.warehouse;
+            }
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.TestGameConstructionWarehouseTimeout;
+    }
+
+    fn seed(client: *world_data_service.Client) !struct { source: WarehouseRecord, site: u64 } {
+        for ([_]struct { cell: [3]u32, material: voxel_chunk_module.BlockType }{
+            .{ .cell = .{ source_cell[0], source_cell[1], source_cell[2] - 1 }, .material = .dirt },
+            .{ .cell = source_cell, .material = .pallet },
+        }) |put| try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(client, .{ .block = put.cell, .action = .{ .put = put.material } })).status);
+        const source = (try warehouseCommand(client, .{ .register = .{ .aim_cell = source_cell, .material = .planks } })).warehouse.?;
+        _ = try warehouseCommand(client, .{ .transfer = .{ .identity = source.identity, .aim_cell = source_cell, .material = .planks, .direction = .put } });
+        for (0..3) |y| for (0..5) |x| try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(client, .{
+            .block = .{ origin[0] - 1 + @as(u32, @intCast(x)), origin[1] - 1 + @as(u32, @intCast(y)), origin[2] - 1 },
+            .action = .{ .put = .limestone },
+        })).status);
+        client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+        // Only one plank is paid. Its planned neighbor keeps the completed
+        // design supported after floor removal but supplies no physical support
+        // to the actual job. The partial site retains its fulfillment bits.
+        const compiled = try blueprint.compile(std.testing.allocator, .{ .size = .{ 3, 1, 1 }, .cells = &.{ .rebar, .planks, .planks } }, .{ .horizontal_limit = blueprint.horizontalLimit(client.service.layout) });
+        try std.testing.expect(compiled == .valid);
+        var candidate = compiled.valid;
+        const request = client.trySaveBlueprint(1, "Observed automatic builder", &candidate) catch |err| {
+            candidate.deinit(std.testing.allocator);
+            return err;
+        };
+        const saved = try waitBlueprintForTest(client, request);
+        try std.testing.expectEqual(.success, saved.status);
+        const applied = try waitBlueprintForTest(client, try client.tryApplyBlueprint(1, saved.definition_id.?, origin, 0));
+        try std.testing.expectEqual(.success, applied.status);
+        return .{ .source = source, .site = applied.instance_id.? };
+    }
+
+    fn ready(game: *Game, coords: ChunkCoords) !void {
+        const key = game.layout().encodeChunkCoords(coords);
+        for (0..5000) |_| {
+            pump(game);
+            if (game.regional_jobs.regions.get(key)) |region| if (region.revision != null and game.world.?.hasChunk(coords)) return;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.TestGameConstructionBaselineTimeout;
+    }
+
+    fn job(game: *Game, identity: stream.Identity, references: usize) !stream.Record {
+        for (0..5000) |_| {
+            pump(game);
+            if (game.regional_jobs.jobs.get(identity)) |entry| if (entry.references == references) return entry.record;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.TestGameConstructionJobTimeout;
+    }
+
+    fn time(game: *Game, milliseconds: u64) !void {
+        for (0..5000) |_| {
+            pump(game);
+            if (game.regional_jobs.time_reference) |reference| if (reference.time.milliseconds >= milliseconds) return;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.TestGameConstructionTimeTimeout;
+    }
+
+    fn stock(game: *Game, identity: warehouse_commands.Identity, quantity: u16, refund: u16) !WarehouseRecord {
+        for (0..5000) |_| {
+            pump(game);
+            if (game.world.?.warehouses.record(identity)) |record| if (record.stock == quantity and record.refund_slots == refund) return record;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.TestGameConstructionStockTimeout;
+    }
+
+    fn departure(game: *Game, identity: stream.Identity) !@import("regional_job_client.zig").Departure {
+        for (0..5000) |_| {
+            pump(game);
+            if (game.regional_jobs.jobs.count() == 0 and game.regional_jobs.departure_count != 0) {
+                const result = game.regional_jobs.departureAt(game.regional_jobs.departure_count - 1).*;
+                try std.testing.expectEqual(identity, result.identity);
+                return result;
+            }
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.TestGameConstructionTerminalTimeout;
+    }
+
+    fn physical(game: *Game, expected: voxel_chunk_module.BlockType, site: u64, fulfilled: bool) !void {
+        for (0..5000) |_| {
+            pump(game);
+            if (game.world.?.physicalBlock(target) == expected) if (game.world.?.blueprints.instances.get(site)) |instance| if (instance.isFulfilled(1) == fulfilled) return;
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+        return error.TestGameConstructionPhysicalTimeout;
+    }
+};
+
+test "regional construction ordinary Game observes automatic endpoints overlap mounting reopen and committed success" {
+    const T = RegionalConstructionGameTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    var uuid: [16]u8 = undefined;
+    std.c.arc4random_buf(&uuid, uuid.len);
+    const path = try std.fmt.allocPrintSentinel(a, "/private/tmp/regional-construction-game-{x}", .{uuid}, 0);
+    defer a.free(path);
+    defer std.Io.Dir.cwd().deleteTree(io, path) catch {};
+    const descriptor = try persistence_format.encodeDescriptor(a, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = persistence_format.generator_id, .seed = 0, .settings = &persistence_format.flat_settings });
+    defer a.free(descriptor);
+    const global = persistence_format.encodeGlobal(.{});
+    var store = try persistence_storage.Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
+    var store_open = true;
+    defer if (store_open) store.deinit();
+    var initial: T.stream.Record = undefined;
+    {
+        const service = try WorldDataService.createPersistent(io, a, &layout, .flat, &store, .{});
+        defer service.destroy();
+        service.setClockPaused(true);
+        const seeded = try T.seed(try service.createClient());
+        var fixture: StreamingTest = .{};
+        fixture.initWithLayout(&layout);
+        defer fixture.deinit();
+        const game = &fixture.game;
+        game.world_client = try service.createClient();
+        game.requestChunkMode(T.source_coords, .blocks);
+        try T.ready(game, T.source_coords);
+        _ = try T.stock(game, seeded.source.identity, 1, 0);
+        try std.testing.expectEqual(@as(u32, 0), game.regional_jobs.jobs.count());
+        service.setClockPaused(false);
+        initial = try T.job(game, .{ .world_session = service.world_session, .id = 1 }, 1);
+        try std.testing.expectEqual(.accepted_change, game.regional_jobs.jobs.get(initial.identity).?.first_seen);
+        try std.testing.expectEqual(.accepted, initial.status);
+        try std.testing.expectEqual(.traveling, initial.phaseAt(initial.work.construction.dispatch_ms));
+        try std.testing.expectEqual(voxel_chunk_module.BlockType.planks, initial.material);
+        try std.testing.expectEqual(@as(u16, 1), initial.quantity);
+        try std.testing.expectEqual(@as(u16, 1), initial.cargo);
+        const work = initial.work.construction;
+        try std.testing.expectEqual(seeded.source.identity, work.warehouse);
+        try std.testing.expectEqual(warehouse_commands.Identity{ .world_session = service.world_session, .kind = .construction, .id = seeded.site, .lifetime = seeded.site }, work.site);
+        try std.testing.expectEqual(@as(u32, 1), work.target_index);
+        try std.testing.expectEqual([3]u32{ 49, 10, 49 }, work.pickup);
+        try std.testing.expectEqual(T.target, work.target);
+        try std.testing.expectEqual(work.arrival_ms + 3000, work.finish_ms);
+        try std.testing.expectEqual(@as(?u64, null), work.resolved_ms);
+        try std.testing.expectEqual(@as(u64, 1), service.constructionSchedulingStats().starts);
+        const carrying = try T.stock(game, work.warehouse, 0, 1);
+        try std.testing.expectEqual(@as(u32, 1), carrying.obligations);
+        // Each endpoint independently discovers the same accepted delivery.
+        // Loading both keeps one shared job, with two regional references.
+        game.requestChunkMode(T.target_coords, .blocks);
+        try std.testing.expectEqualDeep(initial, try T.job(game, initial.identity, 2));
+        try std.testing.expectEqual(@as(u32, 1), game.regional_jobs.jobs.count());
+        try T.physical(game, .none, seeded.site, false);
+        try service.advanceTo(.{ .milliseconds = work.arrival_ms + 1500 });
+        try T.time(game, work.arrival_ms + 1500);
+        try std.testing.expectEqualDeep(initial, game.regional_jobs.jobs.get(initial.identity).?.record);
+        try std.testing.expectEqual(.mounting, initial.phaseAt(game.regional_jobs.time_reference.?.time.milliseconds));
+        try T.physical(game, .none, seeded.site, false);
+        fixture.camera.updatePosition(T.view(&layout, T.target));
+        game.render_radius = 0;
+        game.updateChunksAroundCamera(false);
+        try std.testing.expectEqualDeep(initial, try T.job(game, initial.identity, 1));
+        try std.testing.expectEqual(@as(usize, 0), game.regional_jobs.departure_count);
+        const intent = service.requestSave(true);
+        var saved = false;
+        for (0..5000) |_| {
+            const status = service.persistenceStatus();
+            if (status.intent_id == intent and !status.active and (status.phase == .complete or status.phase == .failed)) {
+                try std.testing.expectEqual(.complete, status.phase);
+                saved = true;
+                break;
+            }
+            try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        try std.testing.expect(saved);
+    }
+    store.deinit();
+    store_open = false;
+    store = try persistence_storage.Store.open(a, path, .{});
+    store_open = true;
+    const service = try WorldDataService.createPersistent(io, a, &layout, .flat, &store, .{});
+    defer service.destroy();
+    var joined: StreamingTest = .{};
+    joined.initWithLayout(&layout);
+    defer joined.deinit();
+    const game = &joined.game;
+    game.world_client = try service.createClient();
+    game.requestChunkMode(T.target_coords, .blocks);
+    const restored = try T.job(game, .{ .world_session = service.world_session, .id = initial.identity.id }, 1);
+    try std.testing.expectEqual(.baseline, game.regional_jobs.jobs.get(restored.identity).?.first_seen);
+    try std.testing.expect(initial.identity.world_session != restored.identity.world_session);
+    try std.testing.expectEqual(initial.work.construction.dispatch_ms, restored.work.construction.dispatch_ms);
+    try std.testing.expectEqual(initial.work.construction.arrival_ms, restored.work.construction.arrival_ms);
+    try std.testing.expectEqual(initial.work.construction.finish_ms, restored.work.construction.finish_ms);
+    try std.testing.expectEqual(initial.work.construction.site.lifetime, restored.work.construction.site.lifetime);
+    try std.testing.expectEqual(initial.work.construction.warehouse.lifetime, restored.work.construction.warehouse.lifetime);
+    try std.testing.expectEqual(.mounting, restored.phaseAt(game.regional_jobs.time_reference.?.time.milliseconds));
+    try T.physical(game, .none, restored.work.construction.site.id, false);
+    try service.advanceTo(.{ .milliseconds = restored.work.construction.finish_ms - 1 });
+    try T.time(game, restored.work.construction.finish_ms - 1);
+    try T.physical(game, .none, restored.work.construction.site.id, false);
+    try std.testing.expectEqual(@as(u32, 1), game.regional_jobs.jobs.count());
+    try service.advanceTo(.{ .milliseconds = restored.work.construction.finish_ms });
+    const terminal = try T.departure(game, restored.identity);
+    try std.testing.expectEqual(.completed, terminal.reason);
+    try std.testing.expectEqual(.completed, terminal.record.status);
+    try std.testing.expectEqual(@as(u16, 0), terminal.record.cargo);
+    try std.testing.expect(terminal.record.work.construction.resolved_ms.? >= restored.work.construction.finish_ms);
+    try std.testing.expectEqual(null, terminal.record.work.construction.refund);
+    try T.physical(game, .planks, restored.work.construction.site.id, true);
+    game.requestChunkMode(T.source_coords, .blocks);
+    const finished = try T.stock(game, restored.work.construction.warehouse, 0, 0);
+    try std.testing.expectEqual(@as(u32, 0), finished.obligations);
+}
+
+test "regional construction Game distinguishes leaving interest from support cancellation and exact source refund" {
+    const T = RegionalConstructionGameTest;
+    const a = std.testing.allocator;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const service = try WorldDataService.create(std.testing.io, a, &layout, .flat);
+    defer service.destroy();
+    service.setClockPaused(true);
+    const editor = try service.createClient();
+    const seeded = try T.seed(editor);
+    var source: StreamingTest = .{};
+    source.initWithLayout(&layout);
+    defer source.deinit();
+    var target_view: StreamingTest = .{};
+    target_view.initWithLayout(&layout);
+    defer target_view.deinit();
+    const game = &source.game;
+    const leaving = &target_view.game;
+    game.world_client = try service.createClient();
+    leaving.world_client = try service.createClient();
+    game.requestChunkMode(T.source_coords, .blocks);
+    leaving.requestChunkMode(T.target_coords, .blocks);
+    try T.ready(game, T.source_coords);
+    try T.ready(leaving, T.target_coords);
+    service.setClockPaused(false);
+    const accepted = try T.job(game, .{ .world_session = service.world_session, .id = 1 }, 1);
+    try std.testing.expectEqualDeep(accepted, try T.job(leaving, accepted.identity, 1));
+    try T.physical(leaving, .none, seeded.site, false);
+    _ = try T.warehouseCommand(editor, .{ .configure = .{ .identity = seeded.source.identity, .active_columns = 0 } });
+    _ = try T.warehouseCommand(editor, .{ .stop = seeded.source.identity });
+    const carrying = try T.stock(game, seeded.source.identity, 0, 1);
+    try std.testing.expectEqual(@as(u32, 1), carrying.obligations);
+    leaving.regional_jobs.clearDepartures();
+    target_view.camera.updatePosition(T.view(&layout, .{ 90, 90, 100 }));
+    leaving.render_radius = 0;
+    leaving.updateChunksAroundCamera(false);
+    const left = try T.departure(leaving, accepted.identity);
+    try std.testing.expectEqual(.left_interest, left.reason);
+    try std.testing.expectEqual(.accepted, left.record.status);
+    try std.testing.expectEqualDeep(accepted, try T.job(game, accepted.identity, 1));
+    _ = try T.stock(game, seeded.source.identity, 0, 1);
+    // The final physical support can be removed while the paid target is air.
+    try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(editor, .{ .block = .{ T.target[0], T.target[1], T.target[2] - 1 }, .action = .remove })).status);
+    try service.advanceTo(.{ .milliseconds = accepted.work.construction.finish_ms });
+    const cancelled = try T.departure(game, accepted.identity);
+    try std.testing.expectEqual(.cancelled, cancelled.reason);
+    try std.testing.expectEqual(.cancelled, cancelled.record.status);
+    try std.testing.expectEqual(.returned_to_source, cancelled.record.work.construction.refund.?);
+    try std.testing.expectEqual(@as(u16, 0), cancelled.record.cargo);
+    try std.testing.expect(cancelled.record.work.construction.resolved_ms.? >= accepted.work.construction.finish_ms);
+    const refunded = try T.stock(game, seeded.source.identity, 1, 0);
+    try std.testing.expectEqual(@as(u32, 0), refunded.obligations);
+    try std.testing.expectEqual(@as(u8, 0), refunded.active);
+    try std.testing.expect(!refunded.enabled);
+    T.pump(leaving);
+    try std.testing.expectEqual(@as(u32, 0), leaving.regional_jobs.jobs.count());
+    try std.testing.expectEqual(@as(usize, 1), leaving.regional_jobs.departure_count);
+    try std.testing.expectEqual(.left_interest, leaving.regional_jobs.departureAt(0).reason);
+    leaving.requestChunkMode(T.target_coords, .blocks);
+    try T.ready(leaving, T.target_coords);
+    try T.physical(leaving, .none, seeded.site, false);
+    try std.testing.expectEqual(@as(u32, 0), leaving.regional_jobs.jobs.count());
 }

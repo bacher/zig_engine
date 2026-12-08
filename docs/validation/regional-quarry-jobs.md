@@ -1,7 +1,7 @@
 # Regional quarry jobs and first prototype acceptance
 
 Ordinary game chunk subscriptions now deliver automatic quarry tasks through
-`ResponsePackage` into `Game.quarry_jobs`. This completes T7's client data boundary:
+`ResponsePackage` into `Game.regional_jobs`. This completes T7's client data boundary:
 real designation and warehouse demand produce extraction, hauling and one stock
 handover, with recovery during either phase. Save format 15 introduced
 [immediate active-ledger retirement](completed-delivery-retirement.md); observation
@@ -9,10 +9,33 @@ still receives the complete terminal payload from its own bounded derived index.
 NPC graphics, object task panels,
 pathfinding, axis order and finite food remain future work.
 
+## Construction deliveries
+
+Applying a blueprint in range of a stocked warehouse also produces observable work.
+Each accepted builder carries one block from a specific warehouse pickup cell to a
+reserved blueprint cell. Its record includes the warehouse and site registration
+identities, target index, material, quantity and both endpoint coordinates. The pickup
+and target chunks publish the same job identity.
+A client watching both sees one job. A client watching only the middle of the route
+receives it when an endpoint enters its subscribed area.
+
+The builder's schedule records dispatch, arrival and the installation deadline on the
+common simulation clock. Before arrival the cargo is in transit. From arrival until
+the deadline the builder mounts the block. If the deadline has passed and the authority
+is still waiting for a support chunk, the client can show the task awaiting confirmation.
+The target becomes solid when installation commits. Losing the final support instead
+cancels the task. The terminal record distinguishes a refund to the original warehouse
+from discarded cargo when that registration is gone. An observer that leaves the
+area or resynchronizes can forget a task without receiving its terminal outcome.
+
+Reopening a save during travel or mounting reconstructs the regional view from the
+active delivery. Reconnecting observers receive the original timestamps. This lets a
+future renderer resume the correct phase without a stream of position updates.
+
 ## Authority and membership
 
 `warehouse_deliveries.Delivery` remains the authority for identity, cargo and saved
-phase/schedule. `quarry_job_stream.Record` is a value projection containing the
+phase/schedule. The quarry variant of `regional_job_stream.Record` contains the
 world-session/job ID, quarry registration/bounds, original source cell and physical
 material, warehouse identity/geometry, actual endpoint, yielded material, accepted
 quantity, current cargo, authoritative status, actual/assigned starts, extraction
@@ -98,7 +121,9 @@ completed status; every older active packet is rejected, and freshly constructed
 history cannot reintroduce an identity absent from the active index. Raising this floor does
 not discard unrelated stable pages or restart a dense join. New interests inherit
 the floor. Neither deadlines nor a missing baseline row invent a completion.
-Presentation departure notifications remain capped at 64 with an overflow flag.
+The presentation queue retains the latest 64 departures in a ring. Callers read them
+oldest first and can check the overflow flag. Each new departure writes one slot.
+The maximum number of notification writes per publication envelope is 160.
 
 Each client owns at most one unconsumed task publication through an independent
 lease. Changes and checks rotate across interests. Up to eight slots remain
@@ -117,18 +142,26 @@ extraction places or warehouse handovers.
 A baseline carries at most 64 records; a delta carries at most 32 changes from one
 page. A publication query examines one directory slot or at most 32 shared history
 entries plus 32 exact active-identity lookups. A task lease contains at most 16 envelopes, including empty page slots.
-On this native arm64 build, records are 184 bytes, changes 200 bytes and envelopes
-144 bytes. Including the 192-byte `ResponsePackage` header and all reserved
-envelope storage, the maximum task package is:
+On arm64, a record for either job type is 200 bytes and a change is 216 bytes.
+The 144-byte envelope and 192-byte `ResponsePackage` header retain their previous
+sizes. The maximum native task package, including reserved envelope storage, is
 
 ```text
-192 + 16 * (144 + max(64 * 184, 32 * 200)) = 190,912 bytes
+192 + 16 * (144 + max(64 * 200, 32 * 216)) = 207,296 bytes
 ```
 
-The separate per-client gate is 104 bytes. These are native owned values/arrays,
+The previous quarry-only ceiling was 190,912 bytes. Both kinds share the same
+per-client lease. The separate per-client gate is 104 bytes. These are native owned values/arrays,
 not an encoded network size or allocator/RSS accounting. `ownedBytes()` counts a
 used envelope and its rows; the benchmark separately counts reserved unused
 envelope capacity and the package header.
+
+On 2026-12-08, `zig build bench-quarry-publication -Doptimize=ReleaseFast`
+exercised the shared record with 100,000 synthetic quarry jobs concentrated in two
+subscribed endpoint chunks. Joining both took 196 packages. The largest carried
+1,024 rows in 16 envelopes and occupied 207,296 bytes. The client deduplicated
+the two memberships. A one-row update occupied 360 bytes. Normal gameplay observes
+only the endpoint chunks subscribed by each client.
 
 The client clones and replaces at most one 64-row page, plus one old-epoch page
 cleanup, per envelope. Provenance, terminal retirement and the existing bounded
@@ -230,3 +263,48 @@ checklist is reproducible but is not recorded as an executed interactive pass.
    phase, timing and completion directly in the normal client cache. Use the loss,
    overlap and slow-client regressions above for fault injection rather than adding
    a visible debugging UI.
+
+## Sparse subscribed-interest measurement (2026-12-08)
+
+The scale benchmark also calls the actual service packet constructor and mailbox
+commit with one 4,096-job dirty region and many already-clean chunk subscriptions.
+The dirty region occupies the 75% position in the subscription iterator. Sixteen
+warmed sweeps exercise continuing publication cursors and resumed watermark
+cursors. Test-only counters count every yielded subscription entry, including
+entries skipped before a cursor, separately for the dirty probe, change selection
+and watermark checks. They exclude empty hash buckets; CPU timings include that
+iterator work. Preparation timings exclude setup, mailbox commit and client work.
+
+The former selector repeatedly walked all subscriptions to fill a 16-envelope
+lease. The new selector shares its first fair sweep across the two append phases,
+then revisits at most 16 unfinished interests kept on the stack. It adds no
+persistent client index. A compact test-only copy of the former selection loop
+allows the same invocation to reproduce both paths through the shared constructor.
+
+On Zig 0.16.0, aarch64 macOS, the measured maximum entries per packet and CPU
+preparation p50/p99 in microseconds were:
+
+| Clean subscriptions | Checks due | Entries, before → after | CPU p50/p99, before → after |
+| ---: | :---: | ---: | ---: |
+| 256 | No | 8,353 → 643 | 48/88 → 6/21 |
+| 4,096 | No | 133,153 → 10,243 | 1,048/1,212 → 45/51 |
+| 65,536 | No | 2,129,953 → 163,843 | 20,788/21,216 → 1,508/1,821 |
+| 256 | Yes | 4,498 → 900 | 21/28 → 4/6 |
+| 4,096 | Yes | 70,738 → 13,380 | 438/565 → 50/86 |
+| 65,536 | Yes | 1,130,578 → 213,060 | 10,396/10,722 → 1,741/1,995 |
+
+Each row includes one additional dirty subscription. The 257-interest case is
+near an ordinary view's interest count; the larger cases are synthetic extremes.
+With checks due, eight page slots and eight watermark slots were retained; quiet
+packets held 16 pages. Both paths produced identical row/page totals and retained
+the 207,296-byte, 1,024-row and 16-envelope ceilings. Subscription traversal still
+scales linearly with the observer's interests; this is no hard CPU-time deadline.
+
+Reproduce with `zig build bench-quarry-publication -Doptimize=ReleaseFast
+--global-cache-dir /private/tmp/zig-engine-overload-cache -j3 --summary all`.
+The `regional_service_sparse` lines report both algorithms, cursor skips and the
+separate bounded stack-interest visits. `zig build test-world-service
+-Dtest-filter='regional publication'` compares complete packets and committed
+cursors against the former selector for 1, 5 and 32 competing dirty interests,
+with and without watermark reservations, including later terminal deltas. The
+combined regional service/application/protocol regression run passed 100 tests.

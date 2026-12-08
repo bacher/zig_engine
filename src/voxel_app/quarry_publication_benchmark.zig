@@ -1,8 +1,8 @@
 //! Opt-in synthetic concentration probe, separate from automatic resource work.
 //! Uses actual ResponsePackage storage and replica application without a renderer.
 const std = @import("std");
-const stream = @import("quarry_job_stream.zig");
-const client_module = @import("quarry_job_client.zig");
+const stream = @import("regional_job_stream.zig");
+const client_module = @import("regional_job_client.zig");
 const service = @import("world_data_service.zig");
 const Budget = @import("persistence/budget.zig").Budget;
 const io = std.testing.io;
@@ -10,21 +10,23 @@ const io = std.testing.io;
 fn record(id: u64) stream.Record {
     return .{
         .identity = .{ .world_session = 7, .id = id },
-        .quarry = .{ .world_session = 7, .kind = .quarry, .id = 2, .lifetime = 2 },
-        .quarry_bounds = .{ .min = .{ 10, 10, 20 }, .size = .{ 1, 1, 1 } },
-        .source_cell = .{ 10, 10, 20 },
-        .source_material = .stone,
-        .destination = .{ .world_session = 7, .kind = .warehouse, .id = 1, .lifetime = 1 },
-        .destination_geometry = .{ .origin = .{ 45, 10, 49 }, .bounds = .{ .xmin = 0, .xmax = 0, .ymin = 0, .ymax = 0 } },
-        .endpoint = .{ 44, 10, 49 },
         .material = .crushed_stone,
         .quantity = 1,
         .cargo = 1,
         .status = .extracting,
-        .actual_start_ms = 100,
-        .assigned_start_ms = 100,
-        .extraction_due_ms = 18100,
-        .arrival_due_ms = 40000,
+        .work = .{ .quarry = .{
+            .quarry = .{ .world_session = 7, .kind = .quarry, .id = 2, .lifetime = 2 },
+            .quarry_bounds = .{ .min = .{ 10, 10, 20 }, .size = .{ 1, 1, 1 } },
+            .source_cell = .{ 10, 10, 20 },
+            .source_material = .stone,
+            .destination = .{ .world_session = 7, .kind = .warehouse, .id = 1, .lifetime = 1 },
+            .destination_geometry = .{ .origin = .{ 45, 10, 49 }, .bounds = .{ .xmin = 0, .xmax = 0, .ymin = 0, .ymax = 0 } },
+            .endpoint = .{ 44, 10, 49 },
+            .actual_start_ms = 100,
+            .assigned_start_ms = 100,
+            .extraction_due_ms = 18100,
+            .arrival_due_ms = 40000,
+        } },
     };
 }
 fn idFor(i: usize) u64 {
@@ -55,6 +57,12 @@ test "regional quarry publication scale benchmark" {
     try memoryShape(100000);
     try clientMemoryShape(1);
     try clientMemoryShape(100000);
+    for ([_]usize{ 0, 256, 4096, 65536 }) |clean_interests| {
+        for ([_]bool{ true, false }) |reference| {
+            try runServiceSparse(clean_interests, false, reference);
+            try runServiceSparse(clean_interests, true, reference);
+        }
+    }
 }
 
 fn run(count: usize, holes: bool) !void {
@@ -92,10 +100,10 @@ fn run(count: usize, holes: bool) !void {
         var package: service.ResponsePackage = .{ .world_session = 7 };
         defer package.deinit(a);
         const start = now();
-        try package.quarry_jobs.ensureTotalCapacityPrecise(a, stream.regions_per_package);
+        try package.regional_jobs.ensureTotalCapacityPrecise(a, stream.regions_per_package);
         var packet_pages: usize = 0;
         var packet_rows: usize = 0;
-        var packet_bytes: usize = @sizeOf(service.ResponsePackage) + package.quarry_jobs.capacity * @sizeOf(stream.Update);
+        var packet_bytes: usize = @sizeOf(service.ResponsePackage) + package.regional_jobs.capacity * @sizeOf(stream.Update);
         for (0..stream.regions_per_package / 2) |_| for (keys, &cursors) |key, *cursor| {
             if (!index.dirty(key, cursor.*)) continue;
             const update = try index.publication(a, key, 1, cursor.*);
@@ -103,10 +111,10 @@ fn run(count: usize, holes: bool) !void {
             packet_pages += update.work.pages;
             packet_rows += update.work.records;
             packet_bytes += update.ownedBytes() - @sizeOf(stream.Update);
-            package.quarry_jobs.appendAssumeCapacity(update);
+            package.regional_jobs.appendAssumeCapacity(update);
         };
         const copied = now();
-        for (package.quarry_jobs.items) |update| {
+        for (package.regional_jobs.items) |update| {
             _ = try cache.apply(a, update);
             max_client_records = @max(max_client_records, cache.last_work.records);
         }
@@ -140,7 +148,7 @@ fn run(count: usize, holes: bool) !void {
     var delta_work: usize = 0;
     for (&delta_ns, &delta_copy_ns, 0..) |*elapsed, *copy_elapsed, round| {
         var value = record(idFor(1));
-        value.arrival_due_ms += round;
+        value.work.quarry.arrival_due_ms += round;
         try index.upsert(a, value, &.{ 3, 5 });
         const start = now();
         const update = try index.publication(a, 3, 1, cursors[0]);
@@ -177,12 +185,22 @@ fn memoryShape(count: usize) !void {
     try std.testing.expectEqual(@as(usize, 0), memory.stats().used);
 }
 
-fn fillCache(a: std.mem.Allocator, index: *const stream.Index, cache: *client_module.Cache, initial: [2]stream.Cursor) ![2]stream.Cursor {
+const ClientRepairWork = struct {
+    notification_copies: usize = 0,
+    max_notification_copies: usize = 0,
+};
+
+fn fillCache(a: std.mem.Allocator, index: *const stream.Index, cache: *client_module.Cache, initial: [2]stream.Cursor, work: ?*ClientRepairWork) ![2]stream.Cursor {
     var cursors = initial;
     for ([_]stream.RegionId{ 3, 5 }, &cursors) |key, *cursor| while (index.dirty(key, cursor.*)) {
         const update = try index.publication(std.heap.smp_allocator, key, 1, cursor.*);
         defer update.deinit(std.heap.smp_allocator);
         _ = try cache.apply(a, update);
+        if (work) |measured| {
+            measured.notification_copies += cache.last_work.notification_copies;
+            measured.max_notification_copies = @max(measured.max_notification_copies, cache.last_work.notification_copies);
+        }
+        try std.testing.expect(cache.last_work.notification_copies <= client_module.Cache.maximum_notification_work);
         cursor.* = update.cursor;
     };
     return cursors;
@@ -204,17 +222,85 @@ fn clientMemoryShape(count: usize) !void {
         try old.subscribe(old_memory.allocator(), key, 1);
         try fresh.subscribe(fresh_memory.allocator(), key, 1);
     }
-    var cursors = try fillCache(old_memory.allocator(), &index, &old, .{ .{}, .{} });
+    var cursors = try fillCache(old_memory.allocator(), &index, &old, .{ .{}, .{} }, null);
     const filled = old_memory.stats().used;
     for (1..count) |i| try index.complete(a, idFor(i));
     for (&cursors) |*cursor| cursor.resync();
-    _ = try fillCache(old_memory.allocator(), &index, &old, cursors);
-    _ = try fillCache(fresh_memory.allocator(), &index, &fresh, .{ .{}, .{} });
-    std.debug.print("regional_client_memory synthetic=true peak_jobs={d} memberships=2 remaining_jobs=1 filled_replica_bytes={d} sparse_existing_replica_bytes={d} sparse_fresh_replica_bytes={d} existing_aggregate_hash_capacity={d} fresh_aggregate_hash_capacity={d} existing_page_map_capacity={d} fresh_page_map_capacity={d}\n", .{
-        count, filled, old_memory.stats().used, fresh_memory.stats().used, old.jobs.capacity(), fresh.jobs.capacity(), old.regions.get(3).?.pages.capacity(), fresh.regions.get(3).?.pages.capacity(),
+    var repair_work: ClientRepairWork = .{};
+    _ = try fillCache(old_memory.allocator(), &index, &old, cursors, &repair_work);
+    _ = try fillCache(fresh_memory.allocator(), &index, &fresh, .{ .{}, .{} }, null);
+    try std.testing.expectEqual(count - 1, repair_work.notification_copies);
+    try std.testing.expectEqual(@min(count - 1, 64), old.departure_count);
+    for (0..old.departure_count) |i| try std.testing.expectEqual(.resync, old.departureAt(i).reason);
+    std.debug.print("regional_client_memory synthetic=true peak_jobs={d} memberships=2 remaining_jobs=1 filled_replica_bytes={d} sparse_existing_replica_bytes={d} sparse_fresh_replica_bytes={d} existing_aggregate_hash_capacity={d} fresh_aggregate_hash_capacity={d} existing_page_map_capacity={d} fresh_page_map_capacity={d} sparse_repair_notification_copies={d} sparse_repair_max_notification_copies_per_envelope={d} notification_copy_limit_per_envelope={d}\n", .{
+        count, filled, old_memory.stats().used, fresh_memory.stats().used, old.jobs.capacity(), fresh.jobs.capacity(), old.regions.get(3).?.pages.capacity(), fresh.regions.get(3).?.pages.capacity(), repair_work.notification_copies, repair_work.max_notification_copies, client_module.Cache.maximum_notification_work,
     });
     old.deinit(old_memory.allocator());
     fresh.deinit(fresh_memory.allocator());
     try std.testing.expectEqual(@as(usize, 0), old_memory.stats().used);
     try std.testing.expectEqual(@as(usize, 0), fresh_memory.stats().used);
+}
+
+fn runServiceSparse(clean_interests: usize, due_checks: bool, reference: bool) !void {
+    const T = service.RegionalPublicationBenchmark;
+    const a = std.heap.smp_allocator;
+    const jobs = 4096;
+    const rounds = 16;
+    var fixture: T.Fixture = undefined;
+    try T.init(&fixture, a, clean_interests, jobs, record(1));
+    defer T.deinit(&fixture);
+    T.reference(&fixture, reference);
+    // Warm the lease, mailbox and page allocator outside the measured sweeps.
+    while (T.more(&fixture)) {
+        T.checksDue(&fixture, due_checks);
+        var work: T.Work = .{};
+        _ = try T.prepare(&fixture, &work);
+        try T.commit(&fixture);
+    }
+    const samples = try a.alloc(i96, rounds * (jobs / stream.page_size));
+    defer a.free(samples);
+    var packets: usize = 0;
+    var total: T.Work = .{};
+    var max_entries: usize = 0;
+    var max_cursor_skips: usize = 0;
+    var max_packet_envelopes: usize = 0;
+    var max_packet_pages: usize = 0;
+    var max_packet_rows: usize = 0;
+    var max_packet_bytes: usize = 0;
+    var pages: usize = 0;
+    var checks: usize = 0;
+    var cpu_ns: i96 = 0;
+    for (0..rounds) |_| {
+        T.rewind(&fixture);
+        while (T.more(&fixture)) {
+            T.checksDue(&fixture, due_checks);
+            var work: T.Work = .{};
+            const start = now();
+            const packet = try T.prepare(&fixture, &work);
+            const elapsed = now() - start;
+            samples[packets] = elapsed;
+            packets += 1;
+            cpu_ns += elapsed;
+            total.add(work);
+            max_entries = @max(max_entries, work.entries());
+            max_cursor_skips = @max(max_cursor_skips, work.change_cursor_skips + work.check_cursor_skips);
+            max_packet_envelopes = @max(max_packet_envelopes, packet.envelopes);
+            max_packet_pages = @max(max_packet_pages, packet.pages);
+            max_packet_rows = @max(max_packet_rows, packet.rows);
+            max_packet_bytes = @max(max_packet_bytes, packet.owned_bytes);
+            pages += packet.pages;
+            checks += packet.checks;
+            if (packet.envelopes > stream.regions_per_package or packet.pages > stream.regions_per_package or
+                packet.rows > stream.regions_per_package * stream.page_size or packet.owned_bytes > @sizeOf(service.ResponsePackage) + stream.maximum_payload_bytes) return error.UnboundedPublication;
+            try T.commit(&fixture);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, rounds * (jobs / stream.page_size)), pages);
+    if (reference and clean_interests != 0) try std.testing.expect(total.change_cursor_skips != 0);
+    if (due_checks and clean_interests != 0) try std.testing.expect(total.check_cursor_skips != 0);
+    const timings = samples[0..packets];
+    std.mem.sort(i96, timings, {}, std.sort.asc(i96));
+    std.debug.print("regional_service_sparse synthetic=true algorithm={s} clean_subscriptions={d} subscriptions={d} dirty_regions=1 dense_jobs={d} dense_position={d} due_checks={} rounds={d} packets={d} pages={d} checks={d} examined_entries={d} dirty_probe_entries={d} change_entries={d} change_cursor_skips={d} change_iterator_starts={d} unfinished_interest_visits={d} check_entries={d} check_cursor_skips={d} max_examined_entries_per_packet={d} max_cursor_skips_per_packet={d} max_packet_envelopes={d} max_packet_pages={d} max_packet_rows={d} max_packet_bytes={d} preparation_cpu_us={d} preparation_packet_p50_p95_p99_max_us={d}/{d}/{d}/{d}\n", .{
+        if (reference) "full_scan_reference" else "unfinished_interests", clean_interests, fixture.subscriptions, jobs, fixture.dense_position, due_checks, rounds, packets, pages, checks, total.entries(), total.dirty_probe_entries, total.change_entries, total.change_cursor_skips, total.change_iterator_starts, total.unfinished_interest_visits, total.check_entries, total.check_cursor_skips, max_entries, max_cursor_skips, max_packet_envelopes, max_packet_pages, max_packet_rows, max_packet_bytes, micros(cpu_ns), p(timings, 50), p(timings, 95), p(timings, 99), micros(timings[timings.len - 1]),
+    });
 }

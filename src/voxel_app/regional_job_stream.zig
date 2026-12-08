@@ -1,5 +1,5 @@
-//! Disposable regional observation of accepted quarry deliveries. Neither this
-//! index nor its revisions are persisted or participate in resource accounting.
+//! Disposable regional observation of accepted quarry and construction work.
+//! The shared index and its revisions do not participate in resource accounting.
 const std = @import("std");
 const layout_module = @import("engine");
 const zones = @import("extraction_zone_state.zig");
@@ -8,9 +8,12 @@ const warehouse_layout = @import("warehouse_layout.zig");
 pub const RegionId = @import("consts.zig").ChunkId;
 pub const ObjectIdentity = deliveries.Identity;
 pub const Identity = struct { world_session: u64, id: u64 };
-pub const Status = enum(u8) { extracting, hauling, completed };
-pub const Record = struct {
-    identity: Identity,
+/// Extraction/haul progress is committed by quarry authority. Construction stays
+/// accepted throughout travel/mounting; its presentation uses the saved schedule.
+pub const Status = enum(u8) { extracting, hauling, accepted, completed, cancelled };
+pub const Phase = enum { extracting, hauling, traveling, mounting, awaiting_authority, completed, cancelled };
+pub const CancellationRefund = enum(u8) { returned_to_source, source_missing };
+pub const Quarry = struct {
     quarry: ObjectIdentity,
     quarry_bounds: zones.Bounds,
     source_cell: zones.Cell,
@@ -18,47 +21,126 @@ pub const Record = struct {
     destination: ObjectIdentity,
     destination_geometry: warehouse_layout.Geometry,
     endpoint: zones.Cell,
-    material: deliveries.BlockType,
-    quantity: u16,
-    cargo: u16,
-    status: Status,
     actual_start_ms: u64,
     assigned_start_ms: u64,
     extraction_due_ms: u64,
     arrival_due_ms: u64,
+};
+pub const Construction = struct {
+    warehouse: ObjectIdentity,
+    site: ObjectIdentity,
+    target_index: u32,
+    pickup: zones.Cell,
+    target: zones.Cell,
+    dispatch_ms: u64,
+    arrival_ms: u64,
+    /// Accepted deadline, never proof of physical fulfillment.
+    finish_ms: u64,
+    /// The common simulation time of committed success/cancellation, if known.
+    resolved_ms: ?u64 = null,
+    refund: ?CancellationRefund = null,
+};
+pub const Record = struct {
+    identity: Identity,
+    material: deliveries.BlockType,
+    quantity: u16,
+    cargo: u16,
+    status: Status,
+    work: union(enum) { quarry: Quarry, construction: Construction },
 
-    pub fn from(delivery: deliveries.Delivery, bounds: zones.Bounds, geometry: warehouse_layout.Geometry) Record {
+    pub fn fromQuarry(delivery: deliveries.Delivery, bounds: zones.Bounds, geometry: warehouse_layout.Geometry) Record {
         const job = delivery.work.quarry;
         return .{
             .identity = .{ .world_session = delivery.intent.source.world_session, .id = delivery.id },
-            .quarry = delivery.intent.source,
-            .quarry_bounds = bounds,
-            .source_cell = job.source_cell,
-            .source_material = job.source_material,
-            .destination = delivery.intent.destination,
-            .destination_geometry = geometry,
-            .endpoint = job.endpoint,
             .material = delivery.intent.material,
             .quantity = delivery.intent.quantity,
             .cargo = delivery.cargo,
             .status = if (job.phase == .extracting) .extracting else .hauling,
-            .actual_start_ms = job.actual_start_ms,
-            .assigned_start_ms = job.assigned_start_ms,
-            .extraction_due_ms = job.extraction_due_ms,
-            .arrival_due_ms = job.arrival_due_ms,
+            .work = .{ .quarry = .{
+                .quarry = delivery.intent.source,
+                .quarry_bounds = bounds,
+                .source_cell = job.source_cell,
+                .source_material = job.source_material,
+                .destination = delivery.intent.destination,
+                .destination_geometry = geometry,
+                .endpoint = job.endpoint,
+                .actual_start_ms = job.actual_start_ms,
+                .assigned_start_ms = job.assigned_start_ms,
+                .extraction_due_ms = job.extraction_due_ms,
+                .arrival_due_ms = job.arrival_due_ms,
+            } },
+        };
+    }
+
+    pub fn fromConstruction(delivery: deliveries.Delivery) Record {
+        const job = delivery.work.construction;
+        return .{
+            .identity = .{ .world_session = delivery.intent.source.world_session, .id = delivery.id },
+            .material = delivery.intent.material,
+            .quantity = delivery.intent.quantity,
+            .cargo = delivery.cargo,
+            .status = .accepted,
+            .work = .{ .construction = .{
+                .warehouse = delivery.intent.source,
+                .site = delivery.intent.destination,
+                .target_index = job.cell_index,
+                .pickup = job.pickup,
+                .target = job.target_cell,
+                .dispatch_ms = job.dispatch_ms,
+                .arrival_ms = job.arrival_ms,
+                .finish_ms = job.finish_ms,
+            } },
+        };
+    }
+
+    pub fn terminal(self: Record) bool {
+        return self.status == .completed or self.status == .cancelled;
+    }
+
+    /// Clock samples may change presentation, but never fulfill a target or
+    /// retire cargo. A late/blocked finish remains explicitly pending authority.
+    pub fn phaseAt(self: Record, milliseconds: u64) Phase {
+        return switch (self.status) {
+            .extracting => .extracting,
+            .hauling => .hauling,
+            .completed => .completed,
+            .cancelled => .cancelled,
+            .accepted => blk: {
+                const job = self.work.construction;
+                break :blk if (milliseconds < job.arrival_ms) .traveling else if (milliseconds < job.finish_ms) .mounting else .awaiting_authority;
+            },
+        };
+    }
+
+    pub fn matchesSession(self: Record, session: u64) bool {
+        if (self.identity.world_session != session or self.identity.id == 0) return false;
+        return switch (self.work) {
+            .quarry => |job| job.quarry.world_session == session and job.destination.world_session == session and
+                (self.status == .extracting or self.status == .hauling or self.status == .completed),
+            .construction => |job| job.warehouse.world_session == session and job.site.world_session == session and
+                job.warehouse.kind == .warehouse and job.site.kind == .construction and
+                job.arrival_ms >= job.dispatch_ms and job.finish_ms >= job.arrival_ms and
+                (switch (self.status) {
+                    .accepted => job.resolved_ms == null and job.refund == null,
+                    .completed => job.resolved_ms != null and job.resolved_ms.? >= job.finish_ms and job.refund == null,
+                    .cancelled => job.resolved_ms != null and job.resolved_ms.? >= job.finish_ms and job.refund != null,
+                    else => false,
+                }),
         };
     }
 };
 
+pub const Terminal = struct { record: Record, cut: u64 };
 pub const Change = union(enum) {
     accepted: Record,
     phase: Record,
-    completed: struct { record: Record, cut: u64 },
-    /// Membership changed; the authority has made no completion claim.
+    completed: Terminal,
+    cancelled: Terminal,
+    /// Membership changed; the authority has made no terminal claim.
     left: Identity,
     /// Preserve this historical revision slot without replaying an active DTO
     /// whose identity is no longer active at the envelope construction cut.
-    /// This is neither a membership departure nor a completion claim.
+    /// This is neither a membership departure nor a terminal claim.
     superseded,
 };
 /// A constant-size observer cursor. A sweep reads current pages independently;
@@ -131,8 +213,12 @@ pub const maximum_payload_bytes = regions_per_package * (@sizeOf(Update) + @max(
 /// All mapping policy lives here. The index accepts any number of region keys;
 /// later transit/movement mapping can use the same upsert/left protocol.
 pub fn endpointRegions(layout: *const layout_module.WorldLayout, value: Record, keys: *[2]RegionId) []const RegionId {
-    keys[0] = layout.encodeChunkCoords(@intCast(@as(@Vector(3, u32), value.source_cell) / @as(@Vector(3, u32), @splat(32))));
-    keys[1] = layout.encodeChunkCoords(@intCast(@as(@Vector(3, u32), value.endpoint) / @as(@Vector(3, u32), @splat(32))));
+    const source, const destination = switch (value.work) {
+        .quarry => |job| .{ job.source_cell, job.endpoint },
+        .construction => |job| .{ job.pickup, job.target },
+    };
+    keys[0] = layout.encodeChunkCoords(@intCast(@as(@Vector(3, u32), source) / @as(@Vector(3, u32), @splat(32))));
+    keys[1] = layout.encodeChunkCoords(@intCast(@as(@Vector(3, u32), destination) / @as(@Vector(3, u32), @splat(32))));
     return keys[0..if (keys[0] == keys[1]) @as(usize, 1) else 2];
 }
 
@@ -313,16 +399,42 @@ pub const Index = struct {
         if (old) |previous| a.free(previous.regions);
     }
 
+    /// Quarry handover is already committed when this disposable projection runs.
     pub fn complete(self: *Index, a: std.mem.Allocator, id: u64) !void {
         if (!self.valid) return;
-        errdefer self.invalidate(a);
         const entry = self.jobs.get(id) orelse return;
-        self.cut += 1;
+        std.debug.assert(entry.record.work == .quarry);
         var value = entry.record;
         value.status = .completed;
         value.cargo = 0;
+        try self.retire(a, id, value);
+    }
+
+    pub const ConstructionResult = struct {
+        resolved_ms: u64,
+        /// null means installed; otherwise the committed cancellation refund.
+        cancellation: ?CancellationRefund = null,
+    };
+
+    pub fn resolveConstruction(self: *Index, a: std.mem.Allocator, id: u64, result: ConstructionResult) !void {
+        if (!self.valid) return;
+        const entry = self.jobs.get(id) orelse return;
+        std.debug.assert(entry.record.work == .construction);
+        var value = entry.record;
+        value.status = if (result.cancellation != null) .cancelled else .completed;
+        value.cargo = 0;
+        value.work.construction.resolved_ms = result.resolved_ms;
+        value.work.construction.refund = result.cancellation;
+        try self.retire(a, id, value);
+    }
+
+    fn retire(self: *Index, a: std.mem.Allocator, id: u64, value: Record) !void {
+        errdefer self.invalidate(a);
+        const entry = self.jobs.get(id).?;
+        self.cut += 1;
+        const terminal_event: Terminal = .{ .record = value, .cut = self.cut };
         for (entry.regions) |item| {
-            try self.regions.getPtr(item.region).?.remove(a, item.page, id, .{ .completed = .{ .record = value, .cut = self.cut } });
+            try self.regions.getPtr(item.region).?.remove(a, item.page, id, if (value.status == .cancelled) .{ .cancelled = terminal_event } else .{ .completed = terminal_event });
             self.prune(a, item.region);
         }
         _ = self.jobs.remove(id);
@@ -375,7 +487,7 @@ pub const Index = struct {
                         // Envelopes formed after terminal-floor advancement
                         // must not launder an old active history payload through
                         // their newer construction cut. IDs never reopen after
-                        // authoritative completion within a world session.
+                        // authoritative retirement within a world session.
                         if (active == null or !std.meta.eql(active.?.record.identity, record.identity)) value.* = .superseded;
                     },
                     else => {},
