@@ -199,3 +199,59 @@ test "construction job capacity uses footprint and ignores height" {
         try std.testing.expectEqual(count, slotLimit(size));
     }
 }
+
+test "construction job dependency recovery splices distinct parked lists and pops every ID once" {
+    const a = std.testing.allocator;
+    const deliveries = @import("warehouse_deliveries.zig");
+    const site: Identity = .{ .world_session = 7, .kind = .construction, .id = 1, .lifetime = 1 };
+    const source: Identity = .{ .world_session = 7, .kind = .warehouse, .id = 1, .lifetime = 1 };
+    var store: deliveries.Store = .{};
+    defer store.deinit(a);
+    var index: Index = .{};
+    defer index.deinit(a);
+    for (0..3) |offset| {
+        const id = offset + 1;
+        const target: Cell = .{ @intCast(3 + offset), 10, 20 };
+        const pickup: Cell = .{ 1, 10, 20 };
+        const travel = try geometry.haul(.{ 128, 128, 128 }, pickup, target);
+        const schedule: Schedule = .{ .target_cell = target, .cell_index = @intCast(offset), .pickup = pickup, .dispatch_ms = 0, .arrival_ms = travel.milliseconds, .finish_ms = travel.milliseconds + installation_ms, .food_cost = travel.food };
+        try store.prepare(a);
+        try index.prepare(a, site, schedule.cell_index);
+        store.install(.{ .id = id, .intent = .{ .source = source, .destination = site, .material = .planks, .quantity = 1 }, .cargo = 1, .remaining_promise = 0, .work = .{ .construction = schedule } });
+        index.install(a, id, site, schedule);
+    }
+    for ([_]u32{ 17, 17, 29 }) |dependency| {
+        const event = index.peek().?;
+        index.pop();
+        try index.park(a, store.records, event, dependency, if (dependency == 17) error.ChecksumMismatch else error.InvalidWorldData);
+    }
+    try std.testing.expectEqual(@as(usize, 3), index.parked_count);
+    try std.testing.expect(index.recoverDependency(store.records, 17));
+    try std.testing.expectEqual(@as(usize, 1), index.parked_count);
+    try std.testing.expectEqual(error.InvalidWorldData, index.permanent_error.?);
+    try std.testing.expect(index.recoverDependency(store.records, 29));
+    try std.testing.expect(!index.recoverDependency(store.records, 17));
+    try std.testing.expectEqual(@as(usize, 0), index.parked.count());
+    try std.testing.expectEqual(@as(usize, 0), index.parked_count);
+    try std.testing.expectEqual(@as(usize, 3), index.recovered_count);
+    try std.testing.expectEqual(@as(u64, 1), index.recovered_first);
+    try std.testing.expectEqual(@as(u64, 3), index.recovered_last);
+    try std.testing.expect(index.permanent_error == null);
+    for (1..4) |id| {
+        const event = index.popRecovered(store.records);
+        try std.testing.expectEqual(id, event.id);
+        const schedule = store.records.get(event.id).?.work.construction;
+        try std.testing.expectEqual(schedule.finish_ms, event.at);
+        index.finish(site, schedule.cell_index);
+        store.retire(event.id);
+    }
+    try std.testing.expect(index.nextRecovered(store.records) == null);
+    try std.testing.expectEqual(@as(usize, 0), index.recovered_count);
+    try std.testing.expectEqual(@as(u64, 0), index.recovered_first);
+    try std.testing.expectEqual(@as(u64, 0), index.recovered_last);
+    try std.testing.expectEqual(@as(u32, 0), index.count(site));
+    try std.testing.expectEqual(@as(u32, 0), index.targets.count());
+    try std.testing.expectEqual(@as(usize, 0), index.deadlines.count());
+    try std.testing.expectEqual(@as(usize, 0), index.waiting.len);
+    try store.validate();
+}
