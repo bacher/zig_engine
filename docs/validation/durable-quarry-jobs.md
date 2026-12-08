@@ -50,7 +50,7 @@ warehouse-to-warehouse start and handover APIs retain their accounting; they can
 prematurely hand over a timed quarry job.
 
 Format 13 introduced `ZGWARE02`; format 14 added quarry modes in the zone image.
-Current format 15 uses `ZGWARE03` with only active deliveries, monotonic issuance
+Format 15 introduced `ZGWARE03` with only active deliveries, monotonic issuance
 and a cumulative retired count. Development formats 1–14 are refused without
 migration or rewriting them. The existing shared WAL transaction captures job/warehouse accounting,
 source/terrain/zone changes, phase and world time together. Later phase changes

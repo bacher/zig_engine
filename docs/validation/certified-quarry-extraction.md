@@ -67,7 +67,7 @@ rejected files.
 WAL classification follows recognizable-envelope, world-identity, and header-digest checks;
 a damaged version byte with a stale digest reports `Corruption` instead of incompatibility.
 The format-10 full base/initial zone image used `ZGEXTR02`, storing 24-byte bounds
-with creation order determining identity. Current format 15 retains `ZGEXTR03` and format 14's
+with creation order determining identity. Format 15 retained `ZGEXTR03` and format 14's
 enabled/stopped mode and its metadata revision; [mode changes](quarry-stop-enable.md)
 retain the same certification guarantee. The historical resource mask is removed. There is no per-zone
 certificate, migration, background recertification, or legacy manual mode. Format-11 WAL

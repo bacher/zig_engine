@@ -224,8 +224,8 @@ See [indicator validation](validation/simulation-speed-indicator.md).
 
 Save format 12 introduced global schema 2 in place of schema 1's terrain tick: `u16` schema 2,
 `u64` milliseconds, and `u32` nanosecond remainder, exactly 14 little-endian bytes.
-Remainders of 1,000,000 or more are invalid. Current format 15 retains this clock schema
-and persistent quarry modes, and adds sparse delivery retirement; formats 1–14 are rejected by both base and WAL
+Remainders of 1,000,000 or more are invalid. Format 16 retains this clock schema, persistent quarry modes and sparse delivery
+retirement. Formats 1–15 are rejected by both base and WAL
 version gates without migration or rewriting.
 
 The authority copies its current clock into the existing capture job alongside terrain,

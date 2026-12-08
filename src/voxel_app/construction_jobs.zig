@@ -1,0 +1,142 @@
+//! Paid one-block warehouse-to-construction work. Only the accepted delivery
+//! owns cargo; claims, site counts and the finish heap are disposable indexes.
+const std = @import("std");
+const geometry = @import("supply_geometry.zig");
+pub const Identity = @import("construction_state.zig").Identity;
+pub const Cell = geometry.Cell;
+
+/// Explicit dispatch for the authority slice. Ordinary matching supplies this
+/// same identity after selecting a source; it does not own a second claim.
+pub const Start = struct { id: u64, source: Identity, site: Identity, cell_index: u32 };
+pub const installation_ms = 3000;
+
+pub const Schedule = struct {
+    target_cell: Cell,
+    cell_index: u32,
+    pickup: Cell,
+    dispatch_ms: u64,
+    arrival_ms: u64,
+    finish_ms: u64,
+    food_cost: u64,
+
+    pub fn validate(self: Schedule, world_size: Cell) !void {
+        const travel = geometry.haul(world_size, self.pickup, self.target_cell) catch return error.InvalidJobSchedule;
+        if (self.arrival_ms != try std.math.add(u64, self.dispatch_ms, travel.milliseconds) or
+            self.finish_ms != try std.math.add(u64, self.arrival_ms, installation_ms) or
+            self.food_cost != travel.food) return error.InvalidJobSchedule;
+    }
+};
+
+pub fn slotLimit(size: Cell) u64 {
+    return @max(1, (@as(u64, size[0]) * size[1] + 2) / 5);
+}
+
+pub const Target = struct {
+    site: Identity,
+    cell_index: u32,
+
+    pub fn less(_: void, a: Target, b: Target) bool {
+        inline for (.{ "world_session", "id", "lifetime" }) |field| {
+            if (@field(a.site, field) != @field(b.site, field)) return @field(a.site, field) < @field(b.site, field);
+        }
+        return a.cell_index < b.cell_index;
+    }
+};
+pub const Event = struct {
+    id: u64,
+    at: u64,
+
+    fn compare(_: void, a: Event, b: Event) std.math.Order {
+        return if (a.at != b.at) std.math.order(a.at, b.at) else std.math.order(a.id, b.id);
+    }
+};
+
+pub const Index = struct {
+    counts: std.AutoHashMapUnmanaged(Identity, u32) = .empty,
+    targets: std.AutoHashMapUnmanaged(Target, u64) = .empty,
+    deadlines: std.PriorityQueue(Event, void, Event.compare) = .empty,
+    waiting: std.Deque(Event) = .empty,
+
+    pub fn deinit(self: *Index, a: std.mem.Allocator) void {
+        self.counts.deinit(a);
+        self.targets.deinit(a);
+        self.deadlines.deinit(a);
+        self.waiting.deinit(a);
+        self.* = .{};
+    }
+
+    pub fn count(self: *const Index, site: Identity) u32 {
+        return self.counts.get(site) orelse 0;
+    }
+
+    pub fn claimed(self: *const Index, site: Identity, cell_index: u32) bool {
+        return self.targets.contains(.{ .site = site, .cell_index = cell_index });
+    }
+
+    pub fn prepare(self: *Index, a: std.mem.Allocator, site: Identity, cell_index: u32) !void {
+        if (self.claimed(site, cell_index)) return error.TargetClaimed;
+        if (!self.counts.contains(site)) try self.counts.ensureUnusedCapacity(a, 1);
+        try self.targets.ensureUnusedCapacity(a, 1);
+        // Every active job can move between ready and dependency-waiting without
+        // allocation. One unavailable site must not pin other due sites.
+        try self.deadlines.ensureTotalCapacity(a, self.targets.count() + 1);
+        try self.waiting.ensureTotalCapacity(a, self.targets.count() + 1);
+    }
+
+    pub fn install(self: *Index, a: std.mem.Allocator, id: u64, site: Identity, schedule: Schedule) void {
+        const entry = self.counts.getOrPutAssumeCapacity(site);
+        if (!entry.found_existing) entry.value_ptr.* = 0;
+        entry.value_ptr.* += 1;
+        self.targets.putAssumeCapacityNoClobber(.{ .site = site, .cell_index = schedule.cell_index }, id);
+        std.debug.assert(self.deadlines.capacity() > self.deadlines.count());
+        // prepare reserved this insertion; PriorityQueue has no public
+        // pushAssumeCapacity, so the allocator cannot be called here.
+        self.deadlines.push(a, .{ .id = id, .at = schedule.finish_ms }) catch unreachable;
+    }
+
+    /// The caller retains its deadline until accounting succeeds or the event
+    /// enters the dependency/retry queue.
+    pub fn finish(self: *Index, site: Identity, cell_index: u32) void {
+        const count_ptr = self.counts.getPtr(site).?;
+        std.debug.assert(count_ptr.* != 0);
+        count_ptr.* -= 1;
+        if (count_ptr.* == 0) _ = self.counts.remove(site);
+        const removed = self.targets.remove(.{ .site = site, .cell_index = cell_index });
+        std.debug.assert(removed);
+    }
+
+    pub fn peek(self: *const Index) ?Event {
+        return self.deadlines.peek();
+    }
+
+    pub fn pop(self: *Index) void {
+        _ = self.deadlines.pop().?;
+    }
+
+    pub fn wait(self: *Index, event: Event) void {
+        self.waiting.pushBackAssumeCapacity(event);
+    }
+
+    pub fn nextRetry(self: *const Index) ?Event {
+        return if (self.waiting.len != 0) self.waiting.buffer[self.waiting.head] else null;
+    }
+
+    pub fn rebuild(self: *Index, a: std.mem.Allocator, records: anytype) !void {
+        var replacement: Index = .{};
+        errdefer replacement.deinit(a);
+        var jobs = records.valueIterator();
+        while (jobs.next()) |job| {
+            const schedule = job.constructionSchedule() orelse continue;
+            try replacement.prepare(a, job.intent.destination, schedule.cell_index);
+            replacement.install(a, job.id, job.intent.destination, schedule);
+        }
+        self.deinit(a);
+        self.* = replacement;
+    }
+};
+
+test "construction job capacity uses footprint and ignores height" {
+    for ([_]Cell{ .{ 1, 1, 1 }, .{ 1, 7, 100 }, .{ 1, 8, 1 }, .{ 5, 5, 30 } }, [_]u64{ 1, 1, 2, 5 }) |size, count| {
+        try std.testing.expectEqual(count, slotLimit(size));
+    }
+}

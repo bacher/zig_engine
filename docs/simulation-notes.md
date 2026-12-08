@@ -225,6 +225,54 @@ and repeatable failure patterns; exercise retries, contention, capture, and cras
 Resource loss is distinct from coherent rollback of unsaved progress, and neither licenses
 unsafe concurrent memory access.
 
+### Automatic delivery and installation at a construction site
+
+The authority accepts an explicit dispatch and processes its installation deadline
+in an unobserved world. Automatic selection of the next ready target and warehouse
+is the next integration step. The following rules govern both paths.
+
+An applied blueprint requests one matching block for each ready target. A target is
+ready when it is pending, has no accepted builder, and passes the ordinary physical
+blueprint placement check. A newly installed block can make another target ready,
+including one in a neighboring site. A warehouse gaining stock can satisfy an
+outstanding request. Process these changes in bounded batches, including in regions
+with no players.
+
+Use the [whole-site supply range and actual work cell](#supply-reach-and-actual-haul-distance)
+to choose the nearest enabled warehouse with the material in stock. At dispatch,
+withdraw one item, claim that particular blueprint cell, and reserve one physical place
+at the source for a possible refund. The cargo belongs to the job until installation
+or refund. A player who gets there first can fill an unclaimed cell. Once dispatch
+succeeds, a competing placement in that cell leaves the player's item in hand.
+
+One site can have `max(1, round(width * length / 5))` active jobs. Width and length
+are the horizontal dimensions of the site. Each job occupies its place from dispatch
+through installation or cancellation. The common simulation clock supplies three
+timestamps for client observation:
+
+| Timestamp | Effect |
+| --- | --- |
+| Dispatch | Charge operating costs and start carrying the material from the warehouse pickup cell. Food is unlimited in this version. |
+| Arrival | The worker reaches the target and starts mounting the block. Travel uses the agreed displacement and directional food formulas from pickup to target. |
+| Installation deadline | Three simulation seconds after arrival for every material. The executor can handle both phases with one deadline event. |
+
+The cell remains physical air until the installation commits. A player or another
+task may build above or beside it whenever existing physical neighbors support that
+placement. Starting the mounting animation creates no support and imposes no additional
+restriction on neighbors. A client joining mid-job can distinguish travel from mounting
+using the saved schedule and common time.
+
+At the deadline, check support with the same up-to-five physical neighbors as a
+manual fill. Any eligible support suffices. On success install the cargo and release
+the claim, site place, source obligation and refund reservation together. If support
+has been lost, cancel the job, release those reservations and immediately credit one
+item to the original warehouse, even after Stop, capacity reduction or replenishment
+to target. Food stays spent. If that warehouse registration is gone, discard the item
+with the task. A warehouse rebuilt at the same coordinates has a different identity.
+Ordinary warehouse management requires outstanding deliveries to finish before removal.
+Unavailable world data or a temporarily busy service defers the decision. Save/reopen
+preserves accepted work, the claim, cargo, refund capacity and deadlines in one cut.
+
 ## Simulation state and startup
 
 The simulation maintains task state and indexes plus the simulation-owned warehouse, extraction-zone and construction-target records, according to the responsibility split above. Ordinary base terrain remains in world-data chunks. Opening a world must resume simulation in all areas containing active event emitters without scanning the whole world. The concrete representations and recovery mechanism have not been designed.

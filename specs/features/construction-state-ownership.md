@@ -541,9 +541,11 @@ floor's grass scheduling checks composed cover, including its physical pallet ab
 
 Capture/restore must include partial construction transfers, warehouse objects/claims, player
 inventory, and any accepted tasks/cargo/reservations in the same coherent cut. Restore sources
-and typed indexes before accepting dependent work. A future builder installs its task-owned,
-already-paid cargo without charging the source warehouse again; publication snapshots never
-perform resource accounting. Full supplier/route/task scheduling remains separate work.
+and typed indexes before accepting dependent work. Each [automatic builder](../../docs/simulation-notes.md#automatic-delivery-and-installation-at-a-construction-site)
+claims a target at dispatch and installs its already-paid cargo after travel and three
+seconds of mounting. Until that commit the cell remains physical air. Neighboring targets
+use the ordinary support check throughout, including eligible lateral support above a
+reserved cell. The source warehouse retains physical capacity for a refund on lost support.
 
 Construction validation uses the existing player path and controlled internal operations;
 it need not implement warehouses or deliveries early. Verify the common boundaries in this

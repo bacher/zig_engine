@@ -323,7 +323,7 @@ pub const Cache = struct {
         for (self.pending.items) |prediction| {
             if (!std.meta.eql(prediction.identity, identity) or prediction.command.sequence <= entry.resolved_sequence or prediction.material != value.material) continue;
             if (prediction.delta > 0) {
-                if (@as(u32, value.stock) + value.incoming < @as(u32, value.active) * layout.levels) value.stock += 1;
+                if (value.canAdd(1)) value.stock += 1;
             } else if (value.stock != 0) value.stock -= 1;
         }
         return value;

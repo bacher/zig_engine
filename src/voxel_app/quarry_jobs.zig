@@ -134,7 +134,7 @@ pub const Index = struct {
         errdefer replacement.deinit(a);
         var jobs = records.valueIterator();
         while (jobs.next()) |job| {
-            const schedule = job.quarry orelse continue;
+            const schedule = job.quarrySchedule() orelse continue;
             try replacement.prepare(a, job.intent.source.id);
             replacement.install(job.id, job.intent.source.id, schedule);
         }

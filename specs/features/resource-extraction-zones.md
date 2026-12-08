@@ -266,7 +266,7 @@ outside structural data. Initial targeting and timed submission remain available
 refusal restores the cell and carried item through ordinary reconciliation. Missing or
 invalidated target/source data still defers. Client claims never authorize the service fast path.
 
-Current format 15 is required for both base files and WAL headers. It stores only active
+Current format 16 is required for both base files and WAL headers. It stores only active
 deliveries with monotonic issuance and a cumulative retired count. It retains format 10's
 certification semantics, format 11's incremental occupied chunks, format 13's durable jobs,
 and format 14’s persistent enabled/stopped modes with separate incremental mode updates. Old worlds are rejected before
@@ -709,7 +709,7 @@ confirmed zone remain outside this specification.
   integration; provide the NPC 3× duration for later simulation integration (R16, manual portion of AC25).
 - [x] T6. Enable the four same-type manual mining yields with inventory use/transfer, warehouse
   material eligibility, and coherent persistence (R15–R17, AC23). This landed in format 9/schema 1
-  with the explicit material-value extension; current saves require format 15. Automatic matching is implemented; regional task publication implements T7/AC24.
+  with the explicit material-value extension; current saves require format 16. Automatic matching is implemented; regional task publication implements T7/AC24.
 - [x] T7. Implement the agreed automatic quarry-to-warehouse prototype with save/recovery
   during both phases and client task-state publication, before adding NPC visualization.
   [Implementation, gameplay checklist and validation](../../docs/validation/regional-quarry-jobs.md).

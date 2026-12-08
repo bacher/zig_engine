@@ -3,7 +3,7 @@
 Ordinary game chunk subscriptions now deliver automatic quarry tasks through
 `ResponsePackage` into `Game.quarry_jobs`. This completes T7's client data boundary:
 real designation and warehouse demand produce extraction, hauling and one stock
-handover, with recovery during either phase. Current save format 15 adds
+handover, with recovery during either phase. Save format 15 introduced
 [immediate active-ledger retirement](completed-delivery-retirement.md); observation
 still receives the complete terminal payload from its own bounded derived index.
 NPC graphics, object task panels,
