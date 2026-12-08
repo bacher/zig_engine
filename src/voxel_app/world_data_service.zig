@@ -50,6 +50,7 @@ const quarry_outcome = @import("quarry_outcome.zig");
 const quarry_support = @import("quarry_support.zig");
 const quarry_jobs = @import("quarry_jobs.zig");
 const construction_jobs = @import("construction_jobs.zig");
+const construction_scheduler = @import("construction_scheduler.zig");
 const supply_geometry = @import("supply_geometry.zig");
 pub const quarry_job_stream = @import("quarry_job_stream.zig");
 const quarry_supply = @import("quarry_supply.zig");
@@ -1244,7 +1245,7 @@ pub const WorldDataService = struct {
     reader: ?Io.Future(void) = null,
     read_pending: std.AutoHashMapUnmanaged(u32, u64) = .empty,
     /// Only reads without a foreground consumer; these never gate final saves.
-    deferred_reads: std.AutoHashMapUnmanaged(u32, enum { other, quarry }) = .empty,
+    deferred_reads: std.AutoHashMapUnmanaged(u32, enum { other, quarry, construction_admission }) = .empty,
     read_failed: std.AutoHashMapUnmanaged(u32, anyerror) = .empty,
     loaded_ring: std.ArrayList(LoadedChunk) = .empty,
     loaded_head: usize = 0,
@@ -1269,6 +1270,10 @@ pub const WorldDataService = struct {
     starts_paused: std.atomic.Value(bool) = .init(false),
     quarry_scheduling: enum { automatic, manual_fixture } = .automatic,
     quarry_opportunities: quarry_scheduler.Scheduler = .{},
+    construction_opportunities: construction_scheduler.Scheduler = .{},
+    construction_scheduling_retry_deadline: ?i96 = null,
+    published_construction_stats: construction_scheduler.Stats = .{},
+    construction_admission_first: bool = false,
     next_quarry_time_sample: u64 = 1,
     published_quarry_stats: quarry_scheduler.Stats = .{},
     quarry_retry_deadline: ?i96 = null,
@@ -1342,6 +1347,7 @@ pub const WorldDataService = struct {
     captured_work_generation: u64 = 0,
     processing_deferred_work: bool = false,
     processing_quarry_work: bool = false,
+    processing_construction_admission: bool = false,
     non_quarry_work_error_name: ?[]const u8 = null,
     deferred_work_log: DeferredWorkLog = .{},
     /// Retained mutations stay FIFO without shifting request payloads on drain/retry.
@@ -1490,12 +1496,25 @@ pub const WorldDataService = struct {
         self.rebuildQuarryObservation() catch {};
         if (quarry_scheduling == .automatic) {
             self.quarry_opportunities = try .init(allocator, self.worker_state.warehouses.record_limit);
+            errdefer self.quarry_opportunities.deinit(allocator);
+            self.construction_opportunities = try .init(allocator, self.worker_state.warehouses.record_limit);
+            errdefer self.construction_opportunities.deinit(allocator);
             // Registered metadata only. Layer discovery and reverse supply links
             // are built incrementally by the executor, with no terrain search.
             var destinations = self.worker_state.warehouses.records.valueIterator();
-            while (destinations.next()) |record| self.quarry_opportunities.warehouseChanged(record.*);
+            while (destinations.next()) |record| {
+                self.quarry_opportunities.warehouseChanged(record.*);
+                self.construction_opportunities.warehouseChanged(record.*);
+            }
+            var sites = self.worker_state.blueprints.instances.valueIterator();
+            while (sites.next()) |instance| if (instance.phase == .building) {
+                const definition = self.worker_state.blueprints.definitions.get(instance.definition_id).?.definition;
+                const prepared_site = try self.construction_opportunities.prepareSite(allocator, self.constructionIdentity(instance.*), instance.*, definition);
+                self.construction_opportunities.addSite(prepared_site);
+            };
         }
         errdefer self.quarry_opportunities.deinit(allocator);
+        errdefer self.construction_opportunities.deinit(allocator);
         // Start idle background consumers first. If worker startup fails, join
         // every started task before errdefer frees the service and saved catalog.
         if (store != null) self.reader = try io.concurrent(runReader, .{self});
@@ -1533,6 +1552,12 @@ pub const WorldDataService = struct {
         self.status_mutex.lockUncancelable(self.io);
         defer self.status_mutex.unlock(self.io);
         return self.published_quarry_stats;
+    }
+
+    pub fn constructionSchedulingStats(self: *WorldDataService) construction_scheduler.Stats {
+        self.status_mutex.lockUncancelable(self.io);
+        defer self.status_mutex.unlock(self.io);
+        return self.published_construction_stats;
     }
 
     pub fn automaticStartsPaused(self: *const WorldDataService) bool {
@@ -1582,6 +1607,7 @@ pub const WorldDataService = struct {
         if (self.construction_retry_deadline) |retry| next = if (next) |at| @min(at, retry) else retry;
         if (self.quarry_retry_deadline) |retry| next = if (next) |at| @min(at, retry) else retry;
         if (self.construction_jobs_retry_deadline) |retry| next = if (next) |at| @min(at, retry) else retry;
+        if (self.construction_scheduling_retry_deadline) |retry| next = if (next) |at| @min(at, retry) else retry;
         for (self.clients.items) |client| {
             if (client.subscriptions.count() == 0) continue;
             if (client.quarry_retry_deadline) |retry| {
@@ -1773,10 +1799,14 @@ pub const WorldDataService = struct {
         // A blueprint authority turn can prevent admission without making the
         // queued quarry opportunity cease to be runnable. Retain that evidence;
         // explicit pause/save gates below and full-ledger waits are separate.
+        const quarry_ready = self.quarry_opportunities.ready(&self.worker_state.zones);
+        const construction_ready = self.construction_opportunities.ready();
         const admission_ready = self.quarry_scheduling == .automatic and !self.starts_paused.load(.acquire) and
-            !self.is_shutting_down.load(.acquire) and self.quarry_opportunities.ready(&self.worker_state.zones) and
+            !self.is_shutting_down.load(.acquire) and (quarry_ready or construction_ready) and
             state.delivery_state.records.count() < state.delivery_state.record_limit;
-        const oldest = if (admission_ready) self.quarry_opportunities.oldestReadyStamp() else null;
+        const quarry_stamp = if (admission_ready and quarry_ready) self.quarry_opportunities.oldestReadyStamp() else null;
+        const construction_stamp = if (admission_ready and construction_ready) self.construction_opportunities.oldestReadyStamp() else null;
+        const oldest = if (quarry_stamp) |stamp| @min(stamp, construction_stamp orelse stamp) else construction_stamp;
         const quarry_next = if (!self.quarry_deadlines_waiting) state.quarry_work.peek() else null;
         const construction_next = state.construction_work.peek();
         const construction_retry = if (self.construction_jobs_retry_ready) state.construction_work.nextRetry() else null;
@@ -1901,6 +1931,7 @@ pub const WorldDataService = struct {
         self.requests.deinit(self.allocator);
         self.worker_state.deinit(self.allocator);
         self.quarry_opportunities.deinit(self.allocator);
+        self.construction_opportunities.deinit(self.allocator);
         if (self.budget) |budget| {
             std.debug.assert(budget.stats().used == 0);
             self.allocator.destroy(budget);
@@ -1941,7 +1972,7 @@ pub const WorldDataService = struct {
                 // ending, including registration and terminal read completions.
                 self.requests.takeAll(self.io, &batch);
                 if (batch.items.len == 0) break;
-            } else if (self.async_progress or self.constructionJobDeadlinesReady() or self.quarryDeadlinesReady() or self.quarrySchedulingReady() or (self.blueprint_task != null and self.blueprint_task.?.future == null and !self.blueprint_task.?.waiting_for_data and !self.blueprint_task.?.waiting_for_journal and !self.blueprint_task.?.waiting_for_capture) or (self.blueprint_road_queue.count != 0 and !self.blueprint_road_waiting) or ((self.construction_work.items.len != 0 or self.construction_grass.items.len != 0) and !self.construction_waiting) or (self.next_surface_load < self.surface_loads.items.len and !self.is_shutting_down.load(.monotonic))) {
+            } else if (self.async_progress or self.constructionJobDeadlinesReady() or self.quarryDeadlinesReady() or self.quarrySchedulingReady() or self.constructionSchedulingReady() or (self.blueprint_task != null and self.blueprint_task.?.future == null and !self.blueprint_task.?.waiting_for_data and !self.blueprint_task.?.waiting_for_journal and !self.blueprint_task.?.waiting_for_capture) or (self.blueprint_road_queue.count != 0 and !self.blueprint_road_waiting) or ((self.construction_work.items.len != 0 or self.construction_grass.items.len != 0) and !self.construction_waiting) or (self.next_surface_load < self.surface_loads.items.len and !self.is_shutting_down.load(.monotonic))) {
                 self.requests.takeAll(self.io, &batch);
             } else if (!self.waitForWork(&batch)) break;
             self.drainPersistenceEvents();
@@ -1966,7 +1997,7 @@ pub const WorldDataService = struct {
             self.processBlueprintRoadUpdates();
             self.processQuarryDeadlines();
             self.processConstructionJobDeadlines();
-            self.processQuarryScheduling();
+            self.processAutomaticScheduling();
             self.processTransformations();
 
             // Coalesce every edited surface in this batch, including face dependencies, then
@@ -2689,7 +2720,7 @@ pub const WorldDataService = struct {
     }
 
     fn refreshDeferredWorkError(self: *WorldDataService) void {
-        const current = if (self.worker_state.warehouses.construction_work.permanent_error) |err| @errorName(err) else self.non_quarry_work_error_name orelse if (self.quarry_opportunities.currentError()) |err| @errorName(err) else null;
+        const current = if (self.worker_state.warehouses.construction_work.permanent_error) |err| @errorName(err) else self.non_quarry_work_error_name orelse if (self.construction_opportunities.currentError()) |err| @errorName(err) else if (self.quarry_opportunities.currentError()) |err| @errorName(err) else null;
         if (current) |name| {
             if (self.status.deferred_work_error_name) |previous| if (std.mem.eql(u8, previous, name)) return;
             self.status.deferred_work_error_name = name;
@@ -2811,12 +2842,13 @@ pub const WorldDataService = struct {
             },
             .chunk_loaded => |loaded| {
                 self.quarry_opportunities.wakeWaiters(.read);
+                self.construction_opportunities.wakeReads();
                 if (self.blueprint_task) |task| task.waiting_for_data = false;
                 self.blueprint_road_waiting = false;
                 _ = self.read_pending.remove(loaded.id);
                 const deferred = self.deferred_reads.fetchRemove(loaded.id);
                 const deferred_only = deferred != null;
-                const quarry_only = deferred != null and deferred.?.value == .quarry;
+                const admission_only = deferred != null and deferred.?.value != .other;
                 if (loaded.result) |chunk| {
                     const current_revision = self.worker_state.modified_chunks.get(loaded.id);
                     if (current_revision != null or (self.catalog.?.revision(loaded.id) orelse 0) != loaded.revision) {
@@ -2825,12 +2857,12 @@ pub const WorldDataService = struct {
                         self.installLoaded(loaded.id, loaded.revision, chunk) catch |err| {
                             chunk.deinit(self.worker_state.liveAllocator(self.allocator));
                             self.read_failed.put(self.allocator, loaded.id, err) catch {};
-                            if (!quarry_only) self.noteDeferredWorkFailure(err);
+                            if (!admission_only) self.noteDeferredWorkFailure(err);
                         };
                     }
                 } else |err| {
                     self.read_failed.put(self.allocator, loaded.id, err) catch {};
-                    if (!quarry_only) self.noteDeferredWorkFailure(err);
+                    if (!admission_only) self.noteDeferredWorkFailure(err);
                 }
                 // Background dependency loads have no foreground publication to wake.
                 if (!deferred_only) {
@@ -3661,6 +3693,7 @@ pub const WorldDataService = struct {
             if (self.worker_state.zones.intersects(warehouseEnvelope(self.layout.size_in_blocks, candidate))) return error.ConflictingClaim;
             const record = try state.register(self.allocator, candidate, payload.action.register.material);
             self.quarry_opportunities.warehouseChanged(record);
+            self.construction_opportunities.warehouseChanged(record);
             self.warehouseDiscoveryChanged(record.geometry);
             result.warehouse = record;
             return result;
@@ -3707,6 +3740,9 @@ pub const WorldDataService = struct {
                 if (!record.canManage()) return if (record.enabled) error.NotStopped else if (record.stock != 0) error.NotEmpty else error.Obligations;
                 const removed = try state.unregister(self.allocator, identity);
                 self.quarry_opportunities.warehouseRemoved(identity);
+                self.construction_opportunities.warehouseRemoved(identity);
+                self.quarry_opportunities.wakeWaiters(.capacity);
+                self.construction_opportunities.wakeCapacity();
                 self.warehouseDiscoveryChanged(removed.geometry);
                 result.retired = identity;
                 return result;
@@ -3714,6 +3750,7 @@ pub const WorldDataService = struct {
         }
         if (record.revision != before) state.commitChanged();
         self.quarry_opportunities.warehouseChanged(record.*);
+        self.construction_opportunities.warehouseChanged(record.*);
         result.warehouse = record.*;
         return result;
     }
@@ -4147,12 +4184,12 @@ pub const WorldDataService = struct {
         return event.at <= self.worker_state.time.milliseconds;
     }
 
-    /// Explicit dispatch exercises real stock/site authority without introducing
-    /// the next slice's source matching or event-driven opportunity scheduler.
+    /// Explicit commands and automatic matching share the same paid transition.
     fn tryStartConstructionJob(self: *WorldDataService, start: construction_jobs.Start) !warehouse_state.Transition {
         self.read_discovered = false;
         self.terminal_read_failure = false;
         self.blocked_dependency_error = null;
+        self.blocked_dependency_id = null;
         if (self.is_shutting_down.load(.acquire)) return error.ServiceStopped;
         const state = &self.worker_state;
         const storage_state = &state.warehouses;
@@ -4202,6 +4239,7 @@ pub const WorldDataService = struct {
         });
         storage_state.commitConstructionDelivery(self.allocator, delivery);
         self.quarry_opportunities.warehouseChanged(storage_state.get(start.source).?);
+        self.construction_opportunities.warehouseChanged(storage_state.get(start.source).?);
         self.lifecycle.unsaved_work = true;
         return .applied;
     }
@@ -4209,6 +4247,7 @@ pub const WorldDataService = struct {
     fn constructionJobDeadlinesReady(self: *const WorldDataService) bool {
         if (self.shutdown_started or self.lifecycle.finalPolicy() or
             self.blueprint_task != null or self.source_holds.count() != 0) return false;
+        if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| if (capacity.events_left == 0) return false;
         const work = &self.worker_state.warehouses.construction_work;
         if (work.recovered_count != 0) return true;
         if (self.construction_jobs_retry_ready and work.waiting.len != 0) return true;
@@ -4227,10 +4266,11 @@ pub const WorldDataService = struct {
         // Ordinary traffic never walks/revives blocked jobs. Retry a bounded
         // FIFO cohort after fresh due work; another failure rotates to the tail.
         const retry_ready = self.construction_jobs_retry_ready and work.waiting.len != 0;
-        const recovered: usize = @min(work.recovered_count, if (retry_ready) @as(usize, 16) else 32);
-        const retries: usize = if (retry_ready) @min(work.waiting.len, 32 - recovered) else 0;
+        const event_limit: usize = if (@import("builtin").is_test) (if (self.test_runnable_capacity) |capacity| @min(128, capacity.events_left) else 128) else 128;
+        const recovered: usize = @min(work.recovered_count, @min(event_limit, if (retry_ready) @as(usize, 16) else 32));
+        const retries: usize = if (retry_ready) @min(work.waiting.len, @min(event_limit - recovered, 32 - recovered)) else 0;
         self.construction_jobs_retry_ready = false;
-        for (0..128 - recovered - retries) |_| {
+        for (0..event_limit - recovered - retries) |_| {
             const event = work.peek() orelse break;
             if (event.at > self.worker_state.time.milliseconds) break;
             work.pop();
@@ -4248,6 +4288,9 @@ pub const WorldDataService = struct {
     }
 
     fn processConstructionJobDeadline(self: *WorldDataService, event: construction_jobs.Event) void {
+        if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
+            capacity.events_left -= 1;
+        };
         self.read_discovered = false;
         self.blocked_dependency_error = null;
         self.blocked_dependency_id = null;
@@ -4309,7 +4352,16 @@ pub const WorldDataService = struct {
         // one executor turn. No failure point remains after physical progress.
         storage_state.commitConstructionFinish(delivery, !installed);
         if (installed) self.recordBlueprintFulfillment(operation);
-        if (storage_state.get(delivery.intent.source)) |updated| self.quarry_opportunities.warehouseChanged(updated);
+        if (storage_state.get(delivery.intent.source)) |updated| {
+            self.quarry_opportunities.warehouseChanged(updated);
+            self.construction_opportunities.warehouseChanged(updated);
+        }
+        if (state.blueprints.instances.get(delivery.intent.destination.id)) |site| {
+            const coords, _ = world_module.splitBlockCoords(job.target_cell);
+            self.construction_opportunities.targetChanged(site, job.cell_index, self.layout.encodeChunkCoords(coords), installed);
+            self.construction_opportunities.releaseSite(site.id, site.phase != .building);
+        }
+        self.construction_opportunities.wakeCapacity();
         self.quarry_opportunities.wakeWaiters(.capacity);
         self.lifecycle.unsaved_work = true;
         return .applied;
@@ -4324,6 +4376,7 @@ pub const WorldDataService = struct {
             if (!self.quarryDeadlinesReady()) return;
             const event = state.quarry_work.peek().?;
             const quarry = if (state.delivery_state.records.get(event.id)) |delivery| delivery.intent.source.id else 0;
+            const destination: ?warehouse_state.Identity = if (state.delivery_state.records.get(event.id)) |delivery| delivery.intent.destination else null;
             const retained = state.delivery_state.records.count();
             const changed = state.advanceQuarryEvent(event, self.worker_state.time.milliseconds) catch |err| {
                 self.quarry_deadlines_waiting = true;
@@ -4341,7 +4394,14 @@ pub const WorldDataService = struct {
                 } else if (state.delivery_state.records.get(event.id)) |delivery| self.observeQuarryDelivery(delivery);
                 self.lifecycle.unsaved_work = true;
                 if (event.kind == .extraction) self.quarry_opportunities.wakeQuarry(quarry, false);
-                if (state.delivery_state.records.count() < retained) self.quarry_opportunities.wakeWaiters(.capacity);
+                if (event.kind == .arrival) if (destination) |identity| if (state.get(identity)) |record| {
+                    // I -> C preserves quarry demand but creates usable supply.
+                    self.construction_opportunities.warehouseChanged(record);
+                };
+                if (state.delivery_state.records.count() < retained) {
+                    self.quarry_opportunities.wakeWaiters(.capacity);
+                    self.construction_opportunities.wakeCapacity();
+                }
             }
         }
     }
@@ -4354,11 +4414,15 @@ pub const WorldDataService = struct {
     }
 
     fn processQuarryScheduling(self: *WorldDataService) void {
+        self.processQuarrySchedulingWithBudget(.{});
+    }
+
+    fn processQuarrySchedulingWithBudget(self: *WorldDataService, budget: quarry_scheduler.Budget) void {
         // Publication/terrain work follows this bounded scheduling pass and may
         // be long even after its last runnable admission opportunity drained.
         defer self.publishClockFeedback();
         if (!self.quarrySchedulingReady()) return;
-        var scheduling_budget: quarry_scheduler.Budget = .{};
+        var scheduling_budget = budget;
         const starts_before = self.quarry_opportunities.stats.starts;
         if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| {
             scheduling_budget.starts = @min(scheduling_budget.starts, capacity.starts_left);
@@ -4373,6 +4437,85 @@ pub const WorldDataService = struct {
             if (self.quarry_retry_deadline == null) self.quarry_retry_deadline = persistence.now(self.io) + 100 * std.time.ns_per_ms;
             self.scheduleWatchdog();
         }
+    }
+
+    fn constructionSchedulingReady(self: *const WorldDataService) bool {
+        if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| if (capacity.starts_left == 0) return false;
+        return self.quarry_scheduling == .automatic and !self.starts_paused.load(.acquire) and
+            !self.is_shutting_down.load(.acquire) and !self.lifecycle.finalPolicy() and self.blueprint_task == null and
+            self.source_holds.count() == 0 and self.construction_opportunities.ready();
+    }
+
+    /// Both admission classes share the original 256-examination/16-start turn.
+    /// A mixed turn reserves a share for each; ordering rotates when a test-only
+    /// runnable constraint leaves fewer starts than that share.
+    fn processAutomaticScheduling(self: *WorldDataService) void {
+        const quarry_ready = self.quarrySchedulingReady();
+        const construction_ready = self.constructionSchedulingReady();
+        const mixed = quarry_ready and construction_ready;
+        const budget: quarry_scheduler.Budget = if (mixed) .{ .examinations = 128, .starts = 8 } else .{};
+        self.construction_admission_first = !self.construction_admission_first;
+        if (self.construction_admission_first) {
+            if (construction_ready) self.processConstructionScheduling(.{ .examinations = budget.examinations, .starts = budget.starts });
+            if (quarry_ready) self.processQuarrySchedulingWithBudget(budget);
+        } else {
+            if (quarry_ready) self.processQuarrySchedulingWithBudget(budget);
+            if (construction_ready) self.processConstructionScheduling(.{ .examinations = budget.examinations, .starts = budget.starts });
+        }
+    }
+
+    fn processConstructionScheduling(self: *WorldDataService, requested: construction_scheduler.Budget) void {
+        defer self.publishClockFeedback();
+        if (!self.constructionSchedulingReady()) return;
+        const previous_deferred = self.processing_deferred_work;
+        self.processing_deferred_work = true;
+        defer self.processing_deferred_work = previous_deferred;
+        defer self.read_discovered = false;
+        var budget = requested;
+        const starts_before = self.construction_opportunities.stats.starts;
+        if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| {
+            budget.starts = @min(budget.starts, capacity.starts_left);
+        };
+        const retry = self.construction_opportunities.run(self.allocator, &self.worker_state.blueprints, &self.worker_state.warehouses, budget, self, tryAutomaticConstructionJob);
+        if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
+            capacity.starts_left -= @intCast(self.construction_opportunities.stats.starts - starts_before);
+        };
+        if (retry) {
+            if (self.construction_scheduling_retry_deadline == null) self.construction_scheduling_retry_deadline = persistence.now(self.io) + 100 * std.time.ns_per_ms;
+            self.scheduleWatchdog();
+        }
+        self.refreshDeferredWorkError();
+    }
+
+    fn tryAutomaticConstructionJob(self: *WorldDataService, start: construction_jobs.Start) construction_scheduler.Attempt {
+        if (@import("builtin").is_test) if (self.test_before_automatic_start) |hook| hook.call(hook.context);
+        self.clock_mutex.lockUncancelable(self.io);
+        defer self.clock_mutex.unlock(self.io);
+        if (self.clock_driver.paused or self.is_shutting_down.load(.acquire) or self.lifecycle.finalPolicy() or
+            self.blueprint_task != null or self.source_holds.count() != 0) return .paused;
+        const previous_deferred = self.processing_deferred_work;
+        self.processing_deferred_work = true;
+        defer self.processing_deferred_work = previous_deferred;
+        const previous_admission = self.processing_construction_admission;
+        self.processing_construction_admission = true;
+        defer self.processing_construction_admission = previous_admission;
+        defer self.read_discovered = false;
+        defer self.operation_deferred = false;
+        _ = self.tryStartConstructionJob(start) catch |err| return switch (err) {
+            error.UnsupportedTarget => .unsupported,
+            error.InvalidConstructionTarget, error.MissingConstruction, error.InvalidIdentity => .changed,
+            error.TargetClaimed => .claimed,
+            error.NoConstructionPlace => .no_slot,
+            error.MissingWarehouse, error.Stopped, error.EmptyStock, error.WrongMaterial, error.InvalidMaterial, error.SourceOutOfRange => .no_source,
+            error.CapturePending, error.ServiceStopped => .paused,
+            error.Busy => .capacity,
+            error.DependencyPending => if (self.blocked_dependency_error) |failure|
+                (if (isRetryableReadFailure(failure)) .{ .retry = failure } else if (self.blocked_dependency_id) |id| .{ .failed = .{ .dependency = id, .failure = failure } } else .{ .terminal = failure })
+            else
+                .read,
+            else => if (err == error.OutOfMemory or isRetryableReadFailure(err)) .{ .retry = err } else .{ .terminal = err },
+        };
+        return .accepted;
     }
 
     fn tryAutomaticQuarryJob(self: *WorldDataService, start: quarry_jobs.Start) quarry_scheduler.Attempt {
@@ -4434,10 +4577,14 @@ pub const WorldDataService = struct {
         if (self.is_shutting_down.load(.acquire)) return error.ServiceStopped;
         const state = &self.worker_state.warehouses;
         const before = state.revision;
-        for (transitions, results) |transition, *result| result.* = switch (transition) {
-            .start => |start| state.startDelivery(self.allocator, start.id, start.source, start.destination, start.material, start.quantity),
-            .handover => |id| state.handover(id),
-        };
+        for (transitions, results) |transition, *result| {
+            const destination: ?warehouse_state.Identity = if (transition == .handover) (if (state.delivery_state.records.get(transition.handover)) |delivery| delivery.intent.destination else null) else null;
+            result.* = switch (transition) {
+                .start => |start| state.startDelivery(self.allocator, start.id, start.source, start.destination, start.material, start.quantity),
+                .handover => |id| state.handover(id),
+            };
+            if (destination) |identity| if (state.get(identity)) |record| self.construction_opportunities.warehouseChanged(record);
+        }
         if (state.revision != before) {
             // These explicit fixture/internal transfers can open source demand
             // or release active delivery headroom as well as reserve a target.
@@ -4445,8 +4592,13 @@ pub const WorldDataService = struct {
                 .start => |start| {
                     if (state.get(start.source)) |record| self.quarry_opportunities.warehouseChanged(record);
                     if (state.get(start.destination)) |record| self.quarry_opportunities.warehouseChanged(record);
+                    if (state.get(start.source)) |record| self.construction_opportunities.warehouseChanged(record);
+                    if (state.get(start.destination)) |record| self.construction_opportunities.warehouseChanged(record);
                 },
-                .handover => self.quarry_opportunities.wakeWaiters(.capacity),
+                .handover => {
+                    self.quarry_opportunities.wakeWaiters(.capacity);
+                    self.construction_opportunities.wakeCapacity();
+                },
             };
         }
         if (state.revision != before) self.lifecycle.unsaved_work = true;
@@ -5500,6 +5652,9 @@ pub const WorldDataService = struct {
         };
         if (self.constructionOwnedBytes() > self.limits.construction_state_bytes) return error.Capacity;
         try self.construction_work.ensureTotalCapacity(self.allocator, self.construction_work.items.len + state.instances.count() + 1);
+        var scheduled_site: ?construction_scheduler.PreparedSite = null;
+        defer if (scheduled_site) |prepared_site| construction_scheduler.Scheduler.discardPrepared(self.allocator, prepared_site);
+        if (self.quarry_scheduling == .automatic and self.construction_opportunities.sources.len != 0) scheduled_site = try self.construction_opportunities.prepareSite(self.allocator, self.constructionIdentity(proposed), proposed, task.definition);
         try self.tryReserveConstructionPublication(1);
         // Surface writes and instance publication share one commit. Promotion,
         // revision checks and all capacity growth precede the first soil edit.
@@ -5545,6 +5700,10 @@ pub const WorldDataService = struct {
         }
         const instance = prepared.publication.instance;
         state.publishPublication(&prepared.publication);
+        if (scheduled_site) |prepared_site| {
+            self.construction_opportunities.addSite(prepared_site);
+            scheduled_site = null;
+        }
         self.retainPersistedConstructionBudget(next_persisted);
         if (self.store != null) {
             self.appendBlueprintJournal(.{ .instance = .{ .id = instance.id, .definition_id = instance.definition_id, .owner = instance.owner, .origin = instance.origin, .rotation = instance.rotation } });
@@ -5700,6 +5859,23 @@ pub const WorldDataService = struct {
         }
         if (self.store != null) self.appendBlueprintJournal(.{ .fulfill = .{ .instance_id = fulfillment.instance_id, .cell_index = fulfillment.cell_index } });
         self.markConstructionChanged(fulfillment.instance_id, fulfillment.cell_index, null);
+        const instance = self.worker_state.blueprints.instances.get(fulfillment.instance_id).?;
+        const coords, _ = world_module.splitBlockCoords(operation.block);
+        self.construction_opportunities.targetChanged(instance, fulfillment.cell_index, self.layout.encodeChunkCoords(coords), true);
+        self.construction_opportunities.releaseSite(instance.id, instance.phase != .building);
+        self.wakeConstructionNeighbors(operation.block);
+    }
+
+    fn wakeConstructionNeighbors(self: *WorldDataService, block: [3]u32) void {
+        const center: rules.Cell = .{ block[0], block[1], block[2] };
+        const offsets = [_]rules.Cell{ .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ -1, 0, 0 }, .{ 1, 0, 0 }, .{ 0, -1, 0 }, .{ 0, 1, 0 } };
+        for (offsets) |offset| {
+            const cell = @import("block_coordinates.zig").fromStorage(self.layout, center + offset) orelse continue;
+            const target = self.worker_state.blueprints.targetAt(cell) orelse continue;
+            const instance = self.worker_state.blueprints.instances.get(target.instance_id) orelse continue;
+            const coords, _ = world_module.splitBlockCoords(cell);
+            self.construction_opportunities.neighborChanged(instance, target.cell_index, self.layout.encodeChunkCoords(coords));
+        }
     }
 
     fn wakeConstructionWork(self: *WorldDataService) void {
@@ -6119,6 +6295,7 @@ pub const WorldDataService = struct {
     /// Publication for every caller of the certified physical edit. All backing
     /// capacity was reserved by that edit before its resource commit.
     fn publishPhysicalEdit(self: *WorldDataService, block: [3]u32, result: WorkerState.ApplyResult, reply_client: ?*Client) void {
+        self.wakeConstructionNeighbors(block);
         if (self.worker_state.zones.recordAt(block)) |quarry| self.quarry_opportunities.wakeQuarry(quarry.id, reply_client != null);
         const coords, const local = world_module.splitBlockCoords(block);
         const position = self.layout.encodeChunkCoords(coords);
@@ -6262,6 +6439,8 @@ pub const WorldDataService = struct {
         self.published_status = self.status;
         self.published_quarry_stats = self.quarry_opportunities.stats;
         self.published_quarry_stats.idle = self.quarry_scheduling == .manual_fixture or !self.quarry_opportunities.ready(&self.worker_state.zones);
+        self.published_construction_stats = self.construction_opportunities.stats;
+        self.published_construction_stats.idle = self.quarry_scheduling == .manual_fixture or !self.construction_opportunities.ready();
         self.status_mutex.unlock(self.io);
     }
 
@@ -6400,6 +6579,7 @@ pub const WorldDataService = struct {
                     self.clock_feedback_due = true;
                     const heartbeat_ns = Io.Clock.awake.now(self.io).nanoseconds;
                     self.quarry_opportunities.ready_stamp_ms = @intCast(@max(0, @divTrunc(heartbeat_ns, std.time.ns_per_ms)));
+                    self.construction_opportunities.ready_stamp_ms = self.quarry_opportunities.ready_stamp_ms;
                     if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
                         if (heartbeat_ns >= capacity.until_ns) self.test_runnable_capacity = null else {
                             capacity.events_left = capacity.events_per_heartbeat;
@@ -6763,6 +6943,12 @@ pub const WorldDataService = struct {
 
     fn checkWatchdog(self: *WorldDataService) void {
         const at = persistence.now(self.io);
+        if (self.construction_scheduling_retry_deadline) |retry| if (at >= retry) {
+            self.construction_scheduling_retry_deadline = null;
+            self.retryReadFailures();
+            self.construction_opportunities.retryFailures();
+            self.async_progress = true;
+        };
         if (self.quarry_retry_deadline) |retry| if (at >= retry) {
             self.quarry_retry_deadline = null;
             self.retryReadFailures();
@@ -6876,12 +7062,13 @@ pub const WorldDataService = struct {
         _ = self.read_failed.remove(id);
         const state = &self.worker_state.warehouses;
         if (state.construction_work.recoverDependency(state.delivery_state.records, id)) self.refreshDeferredWorkError();
+        self.construction_opportunities.recoverDependency(id);
     }
 
     fn failDependencyRead(self: *WorldDataService, id: u32, err: anyerror) void {
         self.blocked_dependency_error = err;
         self.blocked_dependency_id = id;
-        if (self.processing_quarry_work) return;
+        if (self.processing_quarry_work or self.processing_construction_admission) return;
         if (self.processing_deferred_work) self.noteDeferredWorkFailure(err) else self.noteDrainFailure(err);
     }
 
@@ -6891,7 +7078,7 @@ pub const WorldDataService = struct {
         if (catalog.revision(id) == null) return true;
         // A foreground consumer promotes a shared dependency into its save fence.
         if (!self.processing_deferred_work and self.deferred_reads.count() != 0) _ = self.deferred_reads.remove(id);
-        if (!self.processing_quarry_work) {
+        if (!self.processing_quarry_work and !self.processing_construction_admission) {
             if (self.deferred_reads.getPtr(id)) |owner| owner.* = .other;
         }
         self.read_discovered = true;
@@ -6928,7 +7115,7 @@ pub const WorldDataService = struct {
                     self.failDependencyRead(id, error.OutOfMemory);
                     return false;
                 };
-                if (self.processing_deferred_work) self.deferred_reads.putAssumeCapacity(id, if (self.processing_quarry_work) .quarry else .other);
+                if (self.processing_deferred_work) self.deferred_reads.putAssumeCapacity(id, if (self.processing_quarry_work) .quarry else if (self.processing_construction_admission) .construction_admission else .other);
                 self.read_requests.tryPush(self.io, self.allocator, handle.*) catch |err| {
                     _ = self.read_pending.remove(id);
                     _ = self.deferred_reads.remove(id);
@@ -10214,6 +10401,45 @@ test "world clock overload live boundary retains accepted schedules excludes cap
     try std.testing.expectEqual(accepted.cargo, after.cargo);
     try std.testing.expectEqual(accepted.remaining_promise, after.remaining_promise);
     try std.testing.expectEqual(service.worldTime().terrainTick(), service.worker_state.time.terrainTick());
+}
+
+test "automatic construction and quarry share bounded admissions and both progress with one overload start per turn" {
+    const a = std.testing.allocator;
+    const T = ConstructionJobAuthorityTest;
+    var f: WarehouseAuthorityFixture = undefined;
+    const cells = [_]rules.BlockType{.planks} ** 100;
+    try T.direct(&f, T.cell, .{ 100, 1, 1 }, &cells);
+    defer f.deinit();
+    const service = &f.service;
+    const destination = try service.worker_state.warehouses.register(a, try f.base(.{ 30, 30, 70 }, .{ 5, 5 }), .crushed_stone);
+    _ = destination;
+    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = .{ 10, 10, 20 }, .size = .{ 100, 1, 1 } } });
+    service.quarry_opportunities = try .init(a, service.worker_state.warehouses.record_limit);
+    defer service.quarry_opportunities.deinit(a);
+    service.construction_opportunities = try .init(a, service.worker_state.warehouses.record_limit);
+    defer service.construction_opportunities.deinit(a);
+    var records = service.worker_state.warehouses.records.valueIterator();
+    while (records.next()) |record| {
+        service.quarry_opportunities.warehouseChanged(record.*);
+        service.construction_opportunities.warehouseChanged(record.*);
+    }
+    const instance = service.worker_state.blueprints.instances.get(1).?;
+    const definition = service.worker_state.blueprints.definitions.get(instance.definition_id).?.definition;
+    service.construction_opportunities.addSite(try service.construction_opportunities.prepareSite(a, service.constructionIdentity(instance), instance, definition));
+    service.test_runnable_capacity = .{ .until_ns = std.math.maxInt(i96), .starts_per_heartbeat = 1, .events_per_heartbeat = 1, .starts_left = 1, .events_left = 1 };
+    for (0..16) |_| {
+        service.test_runnable_capacity.?.starts_left = 1;
+        const starts_before = service.quarry_opportunities.stats.starts + service.construction_opportunities.stats.starts;
+        const examinations_before = service.quarry_opportunities.stats.examinations + service.construction_opportunities.stats.examinations;
+        service.processAutomaticScheduling();
+        const starts_after = service.quarry_opportunities.stats.starts + service.construction_opportunities.stats.starts;
+        const examinations_after = service.quarry_opportunities.stats.examinations + service.construction_opportunities.stats.examinations;
+        try std.testing.expect(starts_after - starts_before <= 1);
+        try std.testing.expect(examinations_after - examinations_before <= 256);
+    }
+    try std.testing.expect(service.quarry_opportunities.stats.starts != 0);
+    try std.testing.expect(service.construction_opportunities.stats.starts != 0);
+    try service.worker_state.warehouses.validate(a);
 }
 
 test "world clock live idle and gameplay waits stay at one x without automatic polling measurement" {
@@ -24817,4 +25043,513 @@ test "construction job permanent persisted read failure parks without polling an
     try std.testing.expectEqual(@as(u16, 0), state.warehouses.records.get(1).?.refund_slots);
     try std.testing.expectEqual(@as(?[]const u8, null), service.status.deferred_work_error_name);
     try state.warehouses.validate(a);
+}
+
+const AutomaticConstructionTest = struct {
+    fn enableDirect(service: *WorldDataService) !void {
+        const a = std.testing.allocator;
+        service.construction_opportunities = try .init(a, service.worker_state.warehouses.record_limit);
+        errdefer service.construction_opportunities.deinit(a);
+        var records = service.worker_state.warehouses.records.valueIterator();
+        while (records.next()) |record| service.construction_opportunities.warehouseChanged(record.*);
+        var instances = service.worker_state.blueprints.instances.valueIterator();
+        while (instances.next()) |instance| if (instance.phase == .building) {
+            const definition_value = service.worker_state.blueprints.definitions.get(instance.definition_id).?.definition;
+            service.construction_opportunities.addSite(try service.construction_opportunities.prepareSite(a, service.constructionIdentity(instance.*), instance.*, definition_value));
+        };
+    }
+
+    fn definition(client: *Client, size: [3]u32, cells: []const rules.BlockType) !u64 {
+        client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+        const compiled = try blueprint.compile(std.testing.allocator, .{ .size = size, .cells = cells }, .{ .horizontal_limit = blueprint.horizontalLimit(client.service.layout) });
+        try std.testing.expect(compiled == .valid);
+        var candidate = compiled.valid;
+        const request = client.trySaveBlueprint(1, "Automatic construction", &candidate) catch |err| {
+            candidate.deinit(std.testing.allocator);
+            return err;
+        };
+        const result = try waitQuarryTestBlueprint(client, request);
+        try std.testing.expectEqual(.success, result.status);
+        return result.definition_id.?;
+    }
+
+    fn apply(client: *Client, definition_id: u64, origin: [3]u32) !u64 {
+        const result = try waitQuarryTestBlueprint(client, try client.tryApplyBlueprint(1, definition_id, origin, 0));
+        if (result.status != .success) std.debug.print("automatic construction apply at {any}: {any}\n", .{ origin, result });
+        try std.testing.expectEqual(.success, result.status);
+        return result.instance_id.?;
+    }
+
+    fn foundation(client: *Client, origin: [3]u32, size: [2]u32) !void {
+        for (0..size[1] + 2) |y| for (0..size[0] + 2) |x| {
+            const wrapped_x: u32 = @intCast(@mod(@as(i64, origin[0]) + @as(i64, @intCast(x)) - 1, @as(i64, client.service.layout.size_in_blocks[0])));
+            const status = try PersistenceFixture.operation(client, .{ .block = .{ wrapped_x, origin[1] - 1 + @as(u32, @intCast(y)), origin[2] - 1 }, .action = .{ .put = .limestone } });
+            try std.testing.expect(status == .success or status == .already_exists);
+        };
+    }
+
+    fn waitStarts(service: *WorldDataService, count: u64) !void {
+        const deadline = persistence.now(std.testing.io) + 10 * std.time.ns_per_s;
+        while (service.constructionSchedulingStats().starts < count) {
+            if (persistence.now(std.testing.io) >= deadline) return error.TestAutomaticConstructionTimeout;
+            try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+    }
+
+    fn settle(service: *WorldDataService) !void {
+        var previous = service.constructionSchedulingStats();
+        for (0..500) |_| {
+            try Io.sleep(std.testing.io, .fromMilliseconds(2), .awake);
+            const current = service.constructionSchedulingStats();
+            if (current.idle and current.examinations == previous.examinations) return;
+            previous = current;
+        }
+        return error.TestAutomaticConstructionDidNotIdle;
+    }
+
+    fn capture(f: *PersistenceFixture) !warehouse_state.State {
+        try settle(f.service);
+        try QuarryJobAuthorityTest.save(f);
+        return warehouse_wire.decodeState(std.testing.allocator, f.store.warehouses, f.layout.size_in_blocks, 99, .{});
+    }
+
+    fn progress(f: *PersistenceFixture, site_id: u64, index: u32, fulfilled: bool) !void {
+        if (f.store.blueprints.instances.get(site_id)) |site| {
+            try std.testing.expectEqual(fulfilled, site.isFulfilled(index));
+        } else try std.testing.expect(fulfilled);
+    }
+
+    fn waitRetired(f: *PersistenceFixture, count: u64) !warehouse_state.State {
+        const deadline = persistence.now(std.testing.io) + 10 * std.time.ns_per_s;
+        while (true) {
+            var snapshot = try capture(f);
+            if (snapshot.delivery_state.retired_count >= count) return snapshot;
+            snapshot.deinit(std.testing.allocator);
+            if (persistence.now(std.testing.io) >= deadline) return error.TestAutomaticConstructionCompletionTimeout;
+            try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+    }
+
+    fn waitComplete(f: *PersistenceFixture, site_id: u64) !void {
+        const deadline = persistence.now(std.testing.io) + 10 * std.time.ns_per_s;
+        while (true) {
+            try QuarryJobAuthorityTest.save(f);
+            if (!f.store.blueprints.instances.contains(site_id)) return;
+            if (persistence.now(std.testing.io) >= deadline) return error.TestAutomaticConstructionMaterializationTimeout;
+            try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+    }
+};
+
+test "automatic construction ordinary blueprint dispatches without observers and preserves mounting through pause and reopen" {
+    const A = AutomaticConstructionTest;
+    const W = AutomaticQuarryTest;
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.initAutomatic(.{});
+    defer f.deinit();
+    const client = try f.service.createClient();
+    const source = try W.warehouse(client, ConstructionJobAuthorityTest.public_pallet, .planks);
+    try W.put(client, source, 2);
+    _ = try W.command(client, source.geometry.origin, .{ .configure = .{ .identity = source.identity, .active_columns = 0 } });
+    const origin: [3]u32 = .{ 10, 10, 49 };
+    try A.foundation(client, origin, .{ 2, 4 });
+    // The site has two job places. Rebar has no stock, and the second plank
+    // needs the first to become physical support before it can dispatch.
+    const cells = [_]rules.BlockType{
+        .planks, .rebar, .rebar, .rebar, .rebar, .rebar, .rebar, .rebar,
+        .planks, .none,  .none,  .none,  .none,  .none,  .none,  .none,
+    };
+    try std.testing.expectEqual(@as(u64, 2), construction_jobs.slotLimit(.{ 2, 4, 2 }));
+    const site = try A.apply(client, try A.definition(client, .{ 2, 4, 2 }, &cells), origin);
+    try A.waitStarts(f.service, 1);
+    var dispatched = try A.capture(f);
+    defer dispatched.deinit(a);
+    try std.testing.expectEqual(@as(u32, 0), client.subscriptions.count());
+    try std.testing.expectEqual(@as(u32, 0), client.construction_subscriptions.count());
+    try std.testing.expectEqual(@as(u32, 0), client.warehouse_subscriptions.count());
+    try std.testing.expectEqual(@as(u32, 1), dispatched.delivery_state.records.count());
+    try std.testing.expectEqual(@as(u8, 0), dispatched.records.get(1).?.active);
+    try std.testing.expectEqual(@as(u16, 1), dispatched.records.get(1).?.stock);
+    try std.testing.expectEqual(@as(u16, 1), dispatched.records.get(1).?.refund_slots);
+    const first = dispatched.delivery_state.records.get(1).?.work.construction;
+    try std.testing.expectEqual(@as(u32, 0), first.cell_index);
+    try std.testing.expect(first.arrival_ms > first.dispatch_ms);
+    try std.testing.expectEqual(first.arrival_ms + 3000, first.finish_ms);
+    try A.progress(f, site, 0, false);
+    try A.progress(f, site, 8, false);
+    try f.service.advanceTo(.{ .milliseconds = first.arrival_ms });
+    var arrived = try A.capture(f);
+    defer arrived.deinit(a);
+    try std.testing.expectEqual(@as(u32, 1), arrived.delivery_state.records.count());
+    try std.testing.expectEqualDeep(first, arrived.delivery_state.records.get(1).?.work.construction);
+    try A.progress(f, site, 0, false);
+    try A.progress(f, site, 8, false);
+    f.service.setClockPaused(true);
+    try f.service.advanceTo(.{ .milliseconds = first.finish_ms + 5000 });
+    try QuarryJobAuthorityTest.save(f);
+    try std.testing.expectEqual(first.arrival_ms, (try format.decodeGlobal(f.store.global)).milliseconds);
+    try A.progress(f, site, 0, false);
+    try f.reopen();
+    try std.testing.expectEqual(@as(usize, 0), f.service.clients.items.len);
+    try std.testing.expectEqual(first.arrival_ms, f.service.worldTime().milliseconds);
+    try f.service.advanceTo(.{ .milliseconds = first.finish_ms - 1 });
+    var mounting = try A.capture(f);
+    defer mounting.deinit(a);
+    try std.testing.expectEqualDeep(first, mounting.delivery_state.records.get(1).?.work.construction);
+    try std.testing.expectEqual(@as(u32, 1), mounting.delivery_state.records.count());
+    try A.progress(f, site, 0, false);
+    try A.progress(f, site, 8, false);
+    try f.service.advanceTo(.{ .milliseconds = first.finish_ms });
+    try A.waitStarts(f.service, 1);
+    var next = try A.capture(f);
+    defer next.deinit(a);
+    try std.testing.expectEqual(@as(u64, 1), next.delivery_state.retired_count);
+    try std.testing.expectEqual(@as(u32, 1), next.delivery_state.records.count());
+    const second = next.delivery_state.records.get(2).?.work.construction;
+    try std.testing.expectEqual(@as(u32, 8), second.cell_index);
+    try std.testing.expectEqual(first.finish_ms, second.dispatch_ms);
+    try A.progress(f, site, 0, true);
+    try A.progress(f, site, 8, false);
+    try f.service.advanceTo(.{ .milliseconds = second.finish_ms });
+    var finished = try A.waitRetired(f, 2);
+    defer finished.deinit(a);
+    try std.testing.expectEqual(@as(u32, 0), finished.delivery_state.records.count());
+    try std.testing.expectEqual(@as(u16, 0), finished.records.get(1).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), finished.records.get(1).?.refund_slots);
+    try std.testing.expectEqual(@as(u32, 0), finished.records.get(1).?.obligations);
+    try A.progress(f, site, 0, true);
+    try A.progress(f, site, 8, true);
+    try std.testing.expectEqual(@as(u32, 7), f.store.blueprints.instances.get(site).?.remaining);
+}
+
+test "automatic construction waiting blueprint consumes quarry stock when handover leaves replenishment demand unchanged" {
+    const A = AutomaticConstructionTest;
+    const W = AutomaticQuarryTest;
+    const Q = QuarryJobAuthorityTest;
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.initAutomatic(.{});
+    defer f.deinit();
+    f.service.setClockPaused(true);
+    const client = try f.service.createClient();
+    _ = try W.warehouse(client, Q.pallet, .crushed_stone);
+    const origin: [3]u32 = .{ 45, 10, 49 };
+    try A.foundation(client, origin, .{ 1, 1 });
+    const site = try A.apply(client, try A.definition(client, .{ 1, 1, 1 }, &.{.crushed_stone}), origin);
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = Q.cell, .size = .{ 1, 1, 1 } } });
+    try Q.save(f);
+    try f.reopen();
+    try std.testing.expectEqual(@as(usize, 0), f.service.clients.items.len);
+    try W.waitStarts(f.service, 1);
+    var extracting = try A.capture(f);
+    defer extracting.deinit(a);
+    const quarry = extracting.delivery_state.records.get(1).?.work.quarry;
+    const incoming = extracting.records.get(1).?;
+    try std.testing.expectEqual(@as(u16, 0), incoming.stock);
+    try std.testing.expectEqual(@as(u16, 1), incoming.incoming);
+    try std.testing.expectEqual(@as(u64, 0), f.service.constructionSchedulingStats().starts);
+    try A.progress(f, site, 0, false);
+    try f.service.advanceTo(.{ .milliseconds = quarry.arrival_due_ms - 1 });
+    var hauling = try A.capture(f);
+    defer hauling.deinit(a);
+    try std.testing.expectEqual(.hauling, hauling.delivery_state.records.get(1).?.work.quarry.phase);
+    try std.testing.expectEqual(@as(u16, 0), hauling.records.get(1).?.stock);
+    try std.testing.expectEqual(@as(u64, 0), f.service.constructionSchedulingStats().starts);
+    // I -> S preserves S + I, so a replenishment-demand-only wake misses the
+    // newly usable stock even though the site's request has never changed.
+    var handed_over = incoming;
+    handed_over.incoming -= 1;
+    handed_over.stock += 1;
+    try std.testing.expectEqual(incoming.demand(), handed_over.demand());
+    try f.service.advanceTo(.{ .milliseconds = quarry.arrival_due_ms });
+    try A.waitStarts(f.service, 1);
+    var carrying = try A.capture(f);
+    defer carrying.deinit(a);
+    try std.testing.expectEqual(@as(u64, 1), carrying.delivery_state.retired_count);
+    try std.testing.expectEqual(@as(u32, 1), carrying.delivery_state.records.count());
+    const delivery = carrying.delivery_state.records.get(2).?;
+    const construction = delivery.work.construction;
+    try std.testing.expectEqual(rules.BlockType.crushed_stone, delivery.intent.material);
+    try std.testing.expectEqual(quarry.arrival_due_ms, construction.dispatch_ms);
+    try std.testing.expectEqualDeep(origin, construction.target_cell);
+    try std.testing.expectEqual(@as(u16, 0), carrying.records.get(1).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), carrying.records.get(1).?.incoming);
+    try std.testing.expectEqual(@as(u16, 1), carrying.records.get(1).?.refund_slots);
+    try f.service.advanceTo(.{ .milliseconds = construction.finish_ms - 1 });
+    var mounting = try A.capture(f);
+    defer mounting.deinit(a);
+    try std.testing.expectEqual(@as(u32, 1), mounting.delivery_state.records.count());
+    try A.progress(f, site, 0, false);
+    try f.service.advanceTo(.{ .milliseconds = construction.finish_ms });
+    var finished = try A.waitRetired(f, 2);
+    defer finished.deinit(a);
+    try std.testing.expectEqual(@as(u32, 0), finished.delivery_state.records.count());
+    try std.testing.expectEqual(@as(u16, 0), finished.records.get(1).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), finished.records.get(1).?.incoming);
+    try std.testing.expectEqual(@as(u16, 0), finished.records.get(1).?.refund_slots);
+    try A.waitComplete(f, site);
+    try f.reopen();
+    const rejoined = try f.service.createClient();
+    rejoined.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    const mined = try PersistenceFixture.operationResult(rejoined, .{ .block = origin, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } });
+    try std.testing.expectEqual(.success, mined.status);
+    try std.testing.expectEqual(@as(?rules.BlockType, .crushed_stone), mined.player_inventory.?.material);
+}
+
+test "automatic construction physical neighbor completion wakes a waiting site across the wrapped seam" {
+    const A = AutomaticConstructionTest;
+    const W = AutomaticQuarryTest;
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.initAutomatic(.{});
+    defer f.deinit();
+    f.service.setClockPaused(true);
+    const client = try f.service.createClient();
+    const source = try W.warehouse(client, .{ 12, 10, 49 }, .planks);
+    try W.put(client, source, 2);
+    const waiting_cell: [3]u32 = .{ 0, 10, 50 };
+    const neighbor_cell: [3]u32 = .{ f.layout.size_in_blocks[0] - 1, 10, 50 };
+    for ([_][3]u32{ waiting_cell, neighbor_cell }) |cell| {
+        try A.foundation(client, .{ cell[0], cell[1], cell[2] - 1 }, .{ 1, 1 });
+        try A.foundation(client, cell, .{ 1, 1 });
+    }
+    const definition_id = try A.definition(client, .{ 1, 1, 1 }, &.{.planks});
+    const waiting_site = try A.apply(client, definition_id, waiting_cell);
+    const neighbor_site = try A.apply(client, definition_id, neighbor_cell);
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ waiting_cell[0], waiting_cell[1], waiting_cell[2] - 1 }, .action = .remove }));
+    try QuarryJobAuthorityTest.save(f);
+    try f.reopen();
+    try std.testing.expectEqual(@as(usize, 0), f.service.clients.items.len);
+    try A.waitStarts(f.service, 1);
+    var first_trip = try A.capture(f);
+    defer first_trip.deinit(a);
+    try std.testing.expectEqual(@as(u32, 1), first_trip.delivery_state.records.count());
+    const neighbor = first_trip.delivery_state.records.get(1).?.work.construction;
+    try std.testing.expectEqualDeep(neighbor_cell, neighbor.target_cell);
+    try std.testing.expectEqual(@as(u16, 1), first_trip.records.get(1).?.stock);
+    try A.progress(f, waiting_site, 0, false);
+    for ([_]u64{ neighbor.arrival_ms, neighbor.finish_ms - 1 }) |time| {
+        try f.service.advanceTo(.{ .milliseconds = time });
+        var mounting = try A.capture(f);
+        defer mounting.deinit(a);
+        try std.testing.expectEqual(@as(u32, 1), mounting.delivery_state.records.count());
+        try std.testing.expectEqual(@as(u64, 1), f.service.constructionSchedulingStats().starts);
+        try A.progress(f, neighbor_site, 0, false);
+        try A.progress(f, waiting_site, 0, false);
+    }
+    try f.service.advanceTo(.{ .milliseconds = neighbor.finish_ms });
+    try A.waitStarts(f.service, 2);
+    var second_trip = try A.capture(f);
+    defer second_trip.deinit(a);
+    const waiting = second_trip.delivery_state.records.get(2).?.work.construction;
+    try std.testing.expectEqualDeep(waiting_cell, waiting.target_cell);
+    try std.testing.expectEqual(neighbor.finish_ms, waiting.dispatch_ms);
+    try std.testing.expectEqual(@as(u64, 1), second_trip.delivery_state.retired_count);
+    try A.progress(f, neighbor_site, 0, true);
+    try A.progress(f, waiting_site, 0, false);
+    try f.service.advanceTo(.{ .milliseconds = waiting.finish_ms });
+    var finished = try A.waitRetired(f, 2);
+    defer finished.deinit(a);
+    try std.testing.expectEqual(@as(u32, 0), finished.delivery_state.records.count());
+    try std.testing.expectEqual(@as(u16, 0), finished.records.get(1).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), finished.records.get(1).?.refund_slots);
+    try A.waitComplete(f, neighbor_site);
+    try A.waitComplete(f, waiting_site);
+    try f.reopen();
+    const rejoined = try f.service.createClient();
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(rejoined, .{ .block = waiting_cell, .action = .remove }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(rejoined, .{ .block = neighbor_cell, .action = .remove }));
+}
+
+test "automatic construction upper target uses physical side support while its lower target is mounting" {
+    const A = AutomaticConstructionTest;
+    const W = AutomaticQuarryTest;
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.initAutomatic(.{});
+    defer f.deinit();
+    const client = try f.service.createClient();
+    const source = try W.warehouse(client, ConstructionJobAuthorityTest.public_pallet, .planks);
+    try W.put(client, source, 2);
+    const origin: [3]u32 = .{ 10, 10, 49 };
+    try A.foundation(client, origin, .{ 2, 4 });
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ 9, 10, 49 }, .action = .{ .put = .limestone } }));
+    const cells = [_]rules.BlockType{
+        .planks, .rebar, .rebar, .rebar, .rebar, .rebar, .rebar, .rebar,
+        .planks, .none,  .none,  .none,  .none,  .none,  .none,  .none,
+    };
+    const site = try A.apply(client, try A.definition(client, .{ 2, 4, 2 }, &cells), origin);
+    try A.waitStarts(f.service, 1);
+    var dispatched = try A.capture(f);
+    defer dispatched.deinit(a);
+    const lower = dispatched.delivery_state.records.get(1).?.work.construction;
+    try std.testing.expectEqual(@as(u32, 0), lower.cell_index);
+    try std.testing.expectEqual(@as(u32, 1), dispatched.delivery_state.records.count());
+    try f.service.advanceTo(.{ .milliseconds = lower.arrival_ms });
+    var mounting = try A.capture(f);
+    defer mounting.deinit(a);
+    try std.testing.expectEqual(@as(u32, 1), mounting.delivery_state.records.count());
+    try A.progress(f, site, 0, false);
+    try A.progress(f, site, 8, false);
+    // The paid lower plank is still air. This ordinary physical neighbor gives
+    // the upper target its own support while the lower job keeps its claim.
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ 9, 10, 50 }, .action = .{ .put = .planks } }));
+    try A.waitStarts(f.service, 2);
+    var independent = try A.capture(f);
+    defer independent.deinit(a);
+    const upper = independent.delivery_state.records.get(2).?.work.construction;
+    try std.testing.expectEqual(@as(u32, 8), upper.cell_index);
+    try std.testing.expectEqual(lower.arrival_ms, upper.dispatch_ms);
+    try std.testing.expect(upper.dispatch_ms < lower.finish_ms);
+    try std.testing.expectEqual(@as(u32, 2), independent.delivery_state.records.count());
+    try std.testing.expectEqualDeep(lower, independent.delivery_state.records.get(1).?.work.construction);
+    try std.testing.expectEqual(@as(u16, 0), independent.records.get(1).?.stock);
+    try std.testing.expectEqual(@as(u16, 2), independent.records.get(1).?.refund_slots);
+    try A.progress(f, site, 0, false);
+    try A.progress(f, site, 8, false);
+    try f.service.advanceTo(.{ .milliseconds = upper.finish_ms });
+    var finished = try A.waitRetired(f, 2);
+    defer finished.deinit(a);
+    try std.testing.expectEqual(@as(u32, 0), finished.delivery_state.records.count());
+    try std.testing.expectEqual(@as(u16, 0), finished.records.get(1).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), finished.records.get(1).?.refund_slots);
+    try A.progress(f, site, 0, true);
+    try A.progress(f, site, 8, true);
+}
+
+test "automatic construction and quarry zero-delivery capacity waits wake when unregister frees encoded bytes" {
+    const A = AutomaticConstructionTest;
+    const W = AutomaticQuarryTest;
+    for ([_]bool{ false, true }) |quarry| {
+        const f = try PersistenceFixture.initAutomatic(.{});
+        defer f.deinit();
+        f.service.setClockPaused(true);
+        const client = try f.service.createClient();
+        const source = try W.warehouse(client, .{ 25, 10, 49 }, if (quarry) .crushed_stone else .planks);
+        const empty = try W.warehouse(client, .{ 50, 10, 49 }, .coal);
+        if (quarry) {
+            try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = QuarryJobAuthorityTest.cell, .size = .{ 1, 1, 1 } } });
+        } else {
+            try W.put(client, source, 1);
+            try A.foundation(client, .{ 10, 10, 49 }, .{ 1, 1 });
+            const definition_id = try A.definition(client, .{ 1, 1, 1 }, &.{.planks});
+            _ = try A.apply(client, definition_id, .{ 10, 10, 49 });
+        }
+        _ = try W.command(client, empty.geometry.origin, .{ .stop = empty.identity });
+        f.store.limits.warehouses.max_bytes = try warehouse_wire.encodedSize(1, 1);
+        f.service.setClockPaused(false);
+        if (quarry) {
+            const blocked = try W.settle(f.service);
+            try std.testing.expectEqual(@as(u64, 0), blocked.starts);
+            try std.testing.expect(blocked.capacity_blocks != 0);
+        } else {
+            try A.settle(f.service);
+            try std.testing.expectEqual(@as(u64, 0), f.service.constructionSchedulingStats().starts);
+            try std.testing.expect(f.service.constructionSchedulingStats().capacity_blocks != 0);
+        }
+        try std.testing.expectEqual(@as(u32, 0), f.service.worker_state.warehouses.delivery_state.records.count());
+        _ = try W.command(client, empty.geometry.origin, .{ .unregister = empty.identity });
+        if (quarry) try W.waitStarts(f.service, 1) else try A.waitStarts(f.service, 1);
+    }
+}
+
+test "automatic construction terminal timestamp delivery ID and revision failures park without retry timers" {
+    const a = std.testing.allocator;
+    const T = ConstructionJobAuthorityTest;
+    for ([_]enum { timestamp, delivery_id, revision, source_revision }{ .timestamp, .delivery_id, .revision, .source_revision }) |failure| {
+        var f: WarehouseAuthorityFixture = undefined;
+        try T.direct(&f, T.cell, .{ 1, 1, 1 }, &.{.planks});
+        defer f.deinit();
+        const service = &f.service;
+        try AutomaticConstructionTest.enableDirect(service);
+        defer service.construction_opportunities.deinit(a);
+        switch (failure) {
+            .timestamp => service.worker_state.time.milliseconds = std.math.maxInt(u64),
+            .delivery_id => service.worker_state.warehouses.delivery_state.next_id = std.math.maxInt(u64),
+            .revision => service.worker_state.warehouses.revision = std.math.maxInt(u64),
+            .source_revision => service.worker_state.warehouses.records.getPtr(1).?.revision = std.math.maxInt(u64),
+        }
+        service.processConstructionScheduling(.{});
+        const expected = switch (failure) {
+            .timestamp => error.Overflow,
+            .delivery_id => error.DeliveryIdExhausted,
+            .revision, .source_revision => error.RevisionExhausted,
+        };
+        try std.testing.expectEqual(expected, service.construction_opportunities.currentError().?);
+        try std.testing.expectEqual(@as(?i96, null), service.construction_scheduling_retry_deadline);
+        const attempts = service.construction_opportunities.stats.attempts;
+        for (0..8) |_| {
+            service.construction_opportunities.retryFailures();
+            service.construction_opportunities.wakeReads();
+            service.construction_opportunities.wakeCapacity();
+            service.checkWatchdog();
+            service.processConstructionScheduling(.{});
+        }
+        try std.testing.expectEqual(attempts, service.construction_opportunities.stats.attempts);
+        try std.testing.expectEqual(@as(u32, 0), service.worker_state.warehouses.delivery_state.records.count());
+        try std.testing.expectEqual(@as(u16, 4), service.worker_state.warehouses.records.get(1).?.stock);
+        service.publishPersistenceStatus();
+        try std.testing.expectEqualStrings(@errorName(expected), service.persistenceStatus().deferred_work_error_name.?);
+    }
+}
+
+test "automatic construction asynchronous admission read errors recover to unsupported without clearing unrelated deferred failures" {
+    const a = std.testing.allocator;
+    const T = ConstructionJobAuthorityTest;
+    const origin: [3]u32 = .{ 20, 10, 64 };
+    for ([_]anyerror{ error.ChecksumMismatch, error.Io }) |failure| for ([_]bool{ false, true }) |unrelated| {
+        var f: WarehousePersistenceTest = undefined;
+        try f.init();
+        defer f.deinit();
+        const service = &f.authority.service;
+        const state = &service.worker_state;
+        defer service.read_pending.deinit(a);
+        defer service.deferred_reads.deinit(a);
+        defer service.read_failed.deinit(a);
+        defer service.loaded_ring.deinit(a);
+        defer {
+            for (service.read_requests.items.items) |*read| read.deinit();
+            service.read_requests.deinit(a);
+        }
+        state.persistence_service = service;
+        state.zones = .init(test_layout.size_in_blocks);
+        const source = try state.warehouses.register(a, try f.authority.base(T.pallet, .{ 1, 1 }), .planks);
+        try state.warehouses.getPtr(source.identity).?.put(.planks, 4);
+        const support: [3]u32 = .{ origin[0], origin[1], origin[2] - 1 };
+        try seedQuarrySupportCell(service, support, .stone, false);
+        try service.beginCapture(1, false);
+        try BlueprintJournalBudgetTest.waitJob(service);
+        try f.store.compact();
+        service.catalog = try f.store.snapshotCatalog();
+        service.store = null;
+        try installFulfillmentTestSite(state, a, origin, .{ 1, 1, 1 }, &.{.planks});
+        try AutomaticConstructionTest.enableDirect(service);
+        defer service.construction_opportunities.deinit(a);
+        const support_coords, const support_local = world_module.splitBlockCoords(support);
+        const dependency = test_layout.encodeChunkCoords(support_coords);
+        state.modified_chunks.fetchRemove(dependency).?.value.deinit(a);
+        state.generated_chunks.remove(a, dependency);
+        if (unrelated) service.noteDeferredWorkFailure(error.Capacity);
+        service.processConstructionScheduling(.{});
+        try std.testing.expectEqual(.construction_admission, service.deferred_reads.get(dependency).?);
+        const read = &service.read_requests.items.items[0];
+        service.processAdmitted(.{ .chunk_loaded = .{ .id = dependency, .revision = read.revision, .result = failure } });
+        service.processConstructionScheduling(.{});
+        try std.testing.expectEqual(failure, service.construction_opportunities.currentError().?);
+        try std.testing.expectEqual(@as(?[]const u8, if (unrelated) "Capacity" else null), service.non_quarry_work_error_name);
+        var restored = try service.readPersisted(read);
+        try std.testing.expectEqual(.success, try restored.tryApply(a, support_local, .remove));
+        service.installLoaded(dependency, read.revision, restored) catch |err| {
+            restored.deinit(a);
+            return err;
+        };
+        if (failure == error.Io) {
+            service.construction_scheduling_retry_deadline = persistence.now(service.io) - 1;
+            service.checkWatchdog();
+        }
+        service.processConstructionScheduling(.{});
+        service.publishPersistenceStatus();
+        try std.testing.expectEqual(@as(?anyerror, null), service.construction_opportunities.currentError());
+        const reported = service.persistenceStatus().deferred_work_error_name;
+        if (unrelated) try std.testing.expectEqualStrings("Capacity", reported.?) else try std.testing.expectEqual(@as(?[]const u8, null), reported);
+        try std.testing.expectEqual(@as(u64, 0), service.construction_opportunities.stats.starts);
+        try std.testing.expectEqual(@as(u32, 0), state.warehouses.delivery_state.records.count());
+    };
 }

@@ -46,7 +46,7 @@ no paused-time debt. Controlled advances while paused have no effect. Paused liv
 iterations skip sampling and mailbox locking; unchanged samples and repeated calls with
 the same pause state leave the mailbox alone. A pause/resume transition also sends an
 allocation-free wake when time is unchanged. The game pause callback fences both the
-common clock and executor-local automatic quarry admission with the same mutex. A
+common clock and automatic dispatch from quarries and construction sites with the same mutex. A
 non-pausing menu or map leaves the clock running. Exit pauses before the
 final save; canceling exit resumes from that stopped time. Destruction cancels and
 joins the live clock task before shutting down the authority and freeing its mailbox.
@@ -84,8 +84,8 @@ The live source now controls the common clock using a fixed-size executor summar
 The authority refreshes its checkpoint on each existing 50 ms clock wake. It also
 publishes changed evidence at bounded deadline and scheduling pass boundaries,
 before following client or publication work can occupy the executor. It reports
-the earliest accepted quarry phase deadline, the oldest of the quarry and
-destination ready-queue heads, and its checkpoint using the latest producer stamp.
+the earliest runnable quarry or construction deadline, the oldest runnable admission
+from either scheduler, and its checkpoint using the latest producer stamp.
 A future accepted deadline remains in the summary, allowing the source to notice
 that it became due while the authority was stalled. Drained, replaced and known
 blocked work cannot leave an obsolete positive summary until the next heartbeat.

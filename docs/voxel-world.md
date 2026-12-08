@@ -440,6 +440,13 @@ authoritative completion from leaving or resynchronizing their interest. Startup
 well as time. See [automatic scheduling](validation/automatic-quarry-scheduling.md) for the
 normal G/warehouse flow, wake indexes and headless regression command.
 
+An applied blueprint draws materials from enabled warehouses in range. For each
+ready cell, the site chooses the nearest stocked warehouse relative to that cell.
+Stock leaves the warehouse at dispatch. Until the builder finishes mounting, the
+target remains empty for collision and support. A quarry delivery can supply a
+waiting site as soon as its material reaches the warehouse. The same sequence runs
+in an unobserved region. [Construction delivery and installation](simulation-notes.md#automatic-delivery-and-installation-at-a-construction-site)
+
 ## Sources and regression coverage
 
 | Source/test file | Behavior to inspect |

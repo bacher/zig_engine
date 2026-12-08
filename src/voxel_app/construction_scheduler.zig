@@ -1,0 +1,1039 @@
+//! Disposable construction opportunities, owned by the world executor. Targets
+//! are discovered once and then wait for stock, physical neighbors, dependencies
+//! or released places. Acceptance always uses the real paid job transaction.
+const std = @import("std");
+const runtime = @import("blueprint_runtime.zig");
+const blueprint = @import("blueprint.zig");
+const warehouses = @import("warehouse_state.zig");
+const geometry = @import("supply_geometry.zig");
+const jobs = @import("construction_jobs.zig");
+const supply = @import("quarry_supply.zig");
+const Material = warehouses.BlockType;
+const materials = std.meta.tags(Material);
+const material_count = materials.len;
+const Materials = std.StaticBitSet(material_count);
+const nil = std.math.maxInt(u32);
+const none = std.math.maxInt(u64);
+
+fn materialIndex(material: Material) usize {
+    inline for (materials, 0..) |value, index| if (material == value) return index;
+    unreachable;
+}
+
+pub const Budget = struct { examinations: usize = 256, starts: usize = 16 };
+pub const Stats = struct {
+    idle: bool = true,
+    examinations: u64 = 0,
+    selector_examinations: u64 = 0,
+    target_cells: u64 = 0,
+    graph_pairs: u64 = 0,
+    wake_visits: u64 = 0,
+    attempts: u64 = 0,
+    starts: u64 = 0,
+    read_blocks: u64 = 0,
+    capacity_blocks: u64 = 0,
+    max_turn_examinations: usize = 0,
+    max_turn_selector_examinations: usize = 0,
+    max_turn_starts: usize = 0,
+};
+
+pub const Attempt = union(enum) {
+    accepted,
+    changed,
+    unsupported,
+    claimed,
+    no_source,
+    no_slot,
+    capacity,
+    paused,
+    read,
+    retry: anyerror,
+    failed: struct { dependency: u32, failure: anyerror },
+    terminal: anyerror,
+};
+const Queue = struct { head: u64 = none, tail: u64 = none };
+const SiteQueue = struct { head: u32 = nil, tail: u32 = nil };
+const Wait = enum { idle, ready, stock, support, claimed, read, retry, failed, terminal, done };
+const Target = struct {
+    index: u32,
+    material: Material,
+    wait: Wait = .idle,
+    previous: u64 = none,
+    next: u64 = none,
+    serial: u64 = 0,
+    dependency: u32 = 0,
+    failure: ?anyerror = null,
+};
+const Site = struct {
+    identity: jobs.Identity,
+    bounds: @import("extraction_zone.zig").Bounds,
+    size: geometry.Cell,
+    rotation: u2,
+    targets: []Target,
+    discovered: u32 = 0,
+    ready: Queue = .{},
+    stock: [material_count]Queue = @splat(.{}),
+    awake: Materials = .initEmpty(),
+    material_cursor: usize = 0,
+    discover_next: bool = true,
+    full: bool = false,
+    complete: bool = false,
+    cleanup: u32 = 0,
+    supply_cache: supply.Cache = .{},
+    sources: std.AutoArrayHashMapUnmanaged(u32, u64) = .empty,
+    retired: bool = false,
+    graph_cursor: usize = 0,
+    graph_epoch: u64 = 0,
+    graph_ready_stamp_ms: u64 = 0,
+    graph_linked: bool = false,
+    graph_previous: u32 = nil,
+    graph_next: u32 = nil,
+    queue: enum { idle, ready, capacity } = .idle,
+    previous: u32 = nil,
+    next: u32 = nil,
+    serial: u64 = 0,
+    ready_stamp_ms: u64 = 0,
+
+    fn runnable(self: *const Site) bool {
+        if (self.retired) return false;
+        return (self.complete and self.targets.len != 0) or (!self.complete and !self.full and
+            (self.discovered < self.targets.len or self.ready.head != none or self.awake.count() != 0));
+    }
+};
+const Source = struct {
+    record: ?warehouses.Record = null,
+    active_slot: u32 = nil,
+    sites: std.AutoArrayHashMapUnmanaged(u32, u64) = .empty,
+    linked_through: usize = 0,
+    wake_cursor: usize = 0,
+    wake_until: usize = 0,
+    wake_again: bool = false,
+    graph_next: bool = true,
+    queue: enum { idle, ready, retry } = .idle,
+    previous: u32 = nil,
+    next: u32 = nil,
+    serial: u64 = 0,
+    ready_stamp_ms: u64 = 0,
+
+    fn available(self: *const Source) bool {
+        const record = self.record orelse return false;
+        // Active columns restrict replenishment, not use of present stock.
+        return record.enabled and record.stock != 0;
+    }
+};
+const Failed = struct {
+    queue: Queue = .{},
+    failure: anyerror,
+    through: u64 = 0,
+    active: bool = false,
+    previous: u32 = nil,
+    next: u32 = nil,
+    reported: bool = false,
+    failure_previous: u32 = nil,
+    failure_next: u32 = nil,
+};
+
+pub const PreparedSite = Site;
+pub const Scheduler = struct {
+    sites: std.ArrayList(Site) = .empty,
+    by_site: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    free_sites: std.ArrayList(u32) = .empty,
+    graph_sites: SiteQueue = .{},
+    ready_sites: SiteQueue = .{},
+    capacity_sites: SiteQueue = .{},
+    capacity_through: u64 = 0,
+    sources: []Source = &.{},
+    by_source: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    free_sources: std.ArrayList(u32) = .empty,
+    active_sources: std.ArrayList(u32) = .empty,
+    source_epoch: u64 = 0,
+    ready_sources: SiteQueue = .{},
+    retry_sources: SiteQueue = .{},
+    source_retry_through: u64 = 0,
+    waiting: [2]Queue = @splat(.{}), // base reads, transient preparation failures
+    wake_through: [2]u64 = @splat(0),
+    wake_stamp_ms: u64 = 0,
+    failed: std.AutoHashMapUnmanaged(u32, Failed) = .empty,
+    failed_dependencies: SiteQueue = .{},
+    terminal: Queue = .{},
+    recovery: SiteQueue = .{},
+    permanent_error: ?anyerror = null,
+    serial: u64 = 0,
+    stage: u3 = 0,
+    ready_stamp_ms: u64 = 0,
+    stats: Stats = .{},
+
+    pub fn init(a: std.mem.Allocator, source_limit: usize) !Scheduler {
+        var self: Scheduler = .{};
+        errdefer self.deinit(a);
+        self.sources = try a.alloc(Source, source_limit);
+        @memset(self.sources, .{});
+        try self.by_source.ensureTotalCapacity(a, @intCast(source_limit));
+        try self.free_sources.ensureTotalCapacity(a, source_limit);
+        try self.active_sources.ensureTotalCapacity(a, source_limit);
+        var index = source_limit;
+        while (index != 0) {
+            index -= 1;
+            self.free_sources.appendAssumeCapacity(@intCast(index));
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *Scheduler, a: std.mem.Allocator) void {
+        for (self.sites.items) |*site| {
+            a.free(site.targets);
+            site.supply_cache.deinit(a);
+            site.sources.deinit(a);
+        }
+        self.sites.deinit(a);
+        self.by_site.deinit(a);
+        self.free_sites.deinit(a);
+        for (self.sources) |*source| source.sites.deinit(a);
+        a.free(self.sources);
+        self.by_source.deinit(a);
+        self.free_sources.deinit(a);
+        self.active_sources.deinit(a);
+        self.failed.deinit(a);
+        self.* = .{};
+    }
+
+    /// Reserve before publishing a blueprint. The array is initialized one
+    /// target per scheduler examination, without a synchronous whole-site walk.
+    pub fn prepareSite(self: *Scheduler, a: std.mem.Allocator, identity: jobs.Identity, instance: runtime.Instance, definition: blueprint.Definition) !PreparedSite {
+        try self.sites.ensureUnusedCapacity(a, 1);
+        try self.by_site.ensureUnusedCapacity(a, 1);
+        try self.free_sites.ensureTotalCapacity(a, self.sites.items.len + 1);
+        return .{
+            .identity = identity,
+            .bounds = .{ .min = instance.origin, .size = blueprint.rotatedSize(definition.size, instance.rotation) },
+            .size = definition.size,
+            .rotation = instance.rotation,
+            .targets = try a.alloc(Target, instance.target_indices.len),
+        };
+    }
+
+    pub fn discardPrepared(a: std.mem.Allocator, prepared: PreparedSite) void {
+        a.free(prepared.targets);
+    }
+
+    pub fn addSite(self: *Scheduler, prepared: PreparedSite) void {
+        const slot = self.free_sites.pop() orelse slot: {
+            const index: u32 = @intCast(self.sites.items.len);
+            self.sites.appendAssumeCapacity(prepared);
+            break :slot index;
+        };
+        self.sites.items[slot] = prepared;
+        self.sites.items[slot].graph_epoch = self.source_epoch;
+        self.by_site.putAssumeCapacityNoClobber(prepared.identity.id, slot);
+        self.moveSite(slot, .ready);
+        if (self.by_source.count() != 0) self.linkGraphSite(slot, true);
+    }
+
+    pub fn warehouseChanged(self: *Scheduler, record: warehouses.Record) void {
+        if (self.sources.len == 0) return; // Explicit authority fixtures.
+        const slot = self.by_source.get(record.identity.id) orelse slot: {
+            const free = self.free_sources.pop().?;
+            self.by_source.putAssumeCapacityNoClobber(record.identity.id, free);
+            self.sources[free].active_slot = @intCast(self.active_sources.items.len);
+            self.active_sources.appendAssumeCapacity(free);
+            self.source_epoch +|= 1;
+            break :slot free;
+        };
+        const source = &self.sources[slot];
+        const before = source.record;
+        const was_available = source.available();
+        source.record = record;
+        if (before == null or !before.?.identity.eql(record.identity) or !std.meta.eql(before.?.geometry, record.geometry)) {
+            source.sites.clearRetainingCapacity();
+            source.linked_through = 0;
+            source.wake_cursor = 0;
+            source.wake_until = 0;
+            source.wake_again = false;
+        }
+        if (source.available() and (!was_available or before.?.material != record.material or record.stock > before.?.stock)) {
+            if (source.wake_cursor < source.wake_until) source.wake_again = true else {
+                source.wake_cursor = 0;
+                source.wake_until = source.sites.count();
+            }
+        }
+        if (source.linked_through < self.sites.items.len or source.wake_cursor < source.wake_until) self.moveSource(slot, .ready);
+    }
+
+    pub fn warehouseRemoved(self: *Scheduler, identity: jobs.Identity) void {
+        const slot = self.by_source.get(identity.id) orelse return;
+        if (!self.sources[slot].record.?.identity.eql(identity)) return;
+        self.moveSource(slot, .idle);
+        self.sources[slot].record = null;
+        const active_slot = self.sources[slot].active_slot;
+        _ = self.active_sources.swapRemove(active_slot);
+        if (active_slot < self.active_sources.items.len) self.sources[self.active_sources.items[active_slot]].active_slot = active_slot;
+        self.sources[slot].active_slot = nil;
+        self.source_epoch +|= 1;
+        _ = self.by_source.remove(identity.id);
+        self.free_sources.appendAssumeCapacity(slot);
+    }
+
+    fn target(self: *Scheduler, ref: u64) *Target {
+        return &self.sites.items[@intCast(ref >> 32)].targets[@as(u32, @truncate(ref))];
+    }
+
+    fn queueFor(self: *Scheduler, ref: u64) ?*Queue {
+        const entry = self.target(ref);
+        const site = &self.sites.items[@intCast(ref >> 32)];
+        return switch (entry.wait) {
+            .ready => &site.ready,
+            .stock => &site.stock[materialIndex(entry.material)],
+            .read => &self.waiting[0],
+            .retry => &self.waiting[1],
+            .failed => &self.failed.getPtr(entry.dependency).?.queue,
+            .terminal => &self.terminal,
+            else => null,
+        };
+    }
+
+    fn moveTarget(self: *Scheduler, ref: u64, wait: Wait) void {
+        const entry = self.target(ref);
+        const was_failed = entry.wait == .failed;
+        if (self.queueFor(ref)) |queue| {
+            if (entry.previous != none) self.target(entry.previous).next = entry.next else queue.head = entry.next;
+            if (entry.next != none) self.target(entry.next).previous = entry.previous else queue.tail = entry.previous;
+        }
+        if (was_failed and self.failed.getPtr(entry.dependency).?.queue.head == none) self.reportDependency(entry.dependency, false);
+        entry.wait = wait;
+        entry.previous = none;
+        entry.next = none;
+        if (self.queueFor(ref)) |queue| {
+            entry.previous = queue.tail;
+            if (queue.tail != none) self.target(queue.tail).next = ref else queue.head = ref;
+            queue.tail = ref;
+        }
+        if (wait == .failed) self.reportDependency(entry.dependency, true);
+        if (was_failed and wait == .done) {
+            if (self.failed.getPtr(entry.dependency)) |dependency| if (!dependency.active and dependency.queue.head == none) {
+                _ = self.failed.remove(entry.dependency);
+            };
+        }
+        self.refreshPermanentError();
+        if (wait == .read or wait == .retry or wait == .failed) {
+            self.serial +|= 1;
+            entry.serial = self.serial;
+        }
+    }
+
+    /// The immutable per-chunk target indexes locate a discovered entry without
+    /// a site scan. Undiscovered cells already have an initial processing turn.
+    fn reference(self: *Scheduler, instance: runtime.Instance, index: u32, chunk: u32) ?u64 {
+        const slot = self.by_site.get(instance.id) orelse return null;
+        const site = &self.sites.items[slot];
+        if (site.complete) return null;
+        const group = instance.target_groups[instance.groupIndex(chunk) orelse return null];
+        const indices = instance.targetsOfGroup(group);
+        const local = std.sort.binarySearch(u32, indices, index, struct {
+            fn compare(key: u32, value: u32) std.math.Order {
+                return std.math.order(key, value);
+            }
+        }.compare) orelse return null;
+        const ordinal: u32 = group.first + @as(u32, @intCast(local));
+        if (ordinal >= site.discovered) return null;
+        return (@as(u64, slot) << 32) | ordinal;
+    }
+
+    pub fn neighborChanged(self: *Scheduler, instance: runtime.Instance, index: u32, chunk: u32) void {
+        const ref = self.reference(instance, index, chunk) orelse return;
+        if (self.target(ref).wait != .support) return;
+        self.moveTarget(ref, .ready);
+        self.refreshSite(@intCast(ref >> 32));
+    }
+
+    pub fn targetChanged(self: *Scheduler, instance: runtime.Instance, index: u32, chunk: u32, fulfilled: bool) void {
+        const ref = self.reference(instance, index, chunk) orelse return;
+        if (!fulfilled and (self.target(ref).wait == .failed or self.target(ref).wait == .terminal)) return;
+        self.moveTarget(ref, if (fulfilled) .done else .ready);
+        self.refreshSite(@intCast(ref >> 32));
+    }
+
+    pub fn releaseSite(self: *Scheduler, id: u64, complete: bool) void {
+        const slot = self.by_site.get(id) orelse return;
+        self.sites.items[slot].full = false;
+        self.sites.items[slot].complete = complete;
+        if (complete) self.moveSite(slot, .idle);
+        self.refreshSite(slot);
+    }
+
+    pub fn wakeReads(self: *Scheduler) void {
+        self.wake_through[0] = self.serial;
+        self.wake_stamp_ms = self.ready_stamp_ms;
+    }
+    pub fn retryFailures(self: *Scheduler) void {
+        self.wake_through[1] = self.serial;
+        self.source_retry_through = self.serial;
+        self.wake_stamp_ms = self.ready_stamp_ms;
+    }
+    pub fn wakeCapacity(self: *Scheduler) void {
+        self.capacity_through = self.serial;
+        self.wake_stamp_ms = self.ready_stamp_ms;
+    }
+    pub fn recoverDependency(self: *Scheduler, id: u32) void {
+        const entry = self.failed.getPtr(id) orelse return;
+        entry.through = self.serial;
+        if (entry.active or entry.queue.head == none) return;
+        entry.active = true;
+        entry.previous = self.recovery.tail;
+        entry.next = nil;
+        if (self.recovery.tail != nil) self.failed.getPtr(self.recovery.tail).?.next = id else self.recovery.head = id;
+        self.recovery.tail = id;
+        self.wake_stamp_ms = self.ready_stamp_ms;
+    }
+    pub fn currentError(self: *const Scheduler) ?anyerror {
+        if (self.permanent_error) |failure| return failure;
+        const ref = self.waiting[1].head;
+        return if (ref != none) self.sites.items[@intCast(ref >> 32)].targets[@as(u32, @truncate(ref))].failure else null;
+    }
+
+    fn waitingReady(self: *const Scheduler, reason: usize) bool {
+        const ref = self.waiting[reason].head;
+        if (ref == none) return false;
+        const entry = self.sites.items[@intCast(ref >> 32)].targets[@as(u32, @truncate(ref))];
+        return entry.serial <= self.wake_through[reason];
+    }
+    fn capacityReady(self: *const Scheduler) bool {
+        return self.capacity_sites.head != nil and self.sites.items[self.capacity_sites.head].serial <= self.capacity_through;
+    }
+    fn sourceRetryReady(self: *const Scheduler) bool {
+        return self.retry_sources.head != nil and self.sources[self.retry_sources.head].serial <= self.source_retry_through;
+    }
+    pub fn ready(self: *const Scheduler) bool {
+        return self.graph_sites.head != nil or self.ready_sources.head != nil or self.ready_sites.head != nil or
+            self.waitingReady(0) or self.waitingReady(1) or self.capacityReady() or self.sourceRetryReady() or self.recovery.head != nil;
+    }
+    pub fn oldestReadyStamp(self: *const Scheduler) ?u64 {
+        var stamp: ?u64 = null;
+        if (self.graph_sites.head != nil) stamp = self.sites.items[self.graph_sites.head].graph_ready_stamp_ms;
+        if (self.ready_sites.head != nil) {
+            const site_stamp = self.sites.items[self.ready_sites.head].ready_stamp_ms;
+            stamp = @min(stamp orelse site_stamp, site_stamp);
+        }
+        if (self.ready_sources.head != nil) {
+            const source_stamp = self.sources[self.ready_sources.head].ready_stamp_ms;
+            stamp = @min(stamp orelse source_stamp, source_stamp);
+        }
+        if (self.waitingReady(0) or self.waitingReady(1) or self.capacityReady() or self.sourceRetryReady() or self.recovery.head != nil)
+            stamp = @min(stamp orelse self.wake_stamp_ms, self.wake_stamp_ms);
+        return stamp;
+    }
+
+    pub fn run(self: *Scheduler, a: std.mem.Allocator, state: *const runtime.State, storage: *const warehouses.State, budget: Budget, context: anytype, comptime start: anytype) bool {
+        var examinations: usize = 0;
+        var selector_examinations: usize = 0;
+        var starts: usize = 0;
+        var retry = false;
+        var empty_stages: u8 = 0;
+        // Exact nearest selection is atomic. Charge its actual visits and yield
+        // after a large lookup; a turn can exceed its visit allowance by at most
+        // that one lookup, rather than repeating it for every remaining start.
+        while (examinations < budget.examinations -| selector_examinations and empty_stages < 5) {
+            const stage = self.stage;
+            self.stage = (self.stage + 1) % 5;
+            var progressed = false;
+            switch (stage) {
+                0 => if (self.graph_sites.head != nil) {
+                    const slot = self.graph_sites.head;
+                    const site = &self.sites.items[slot];
+                    self.linkGraphSite(slot, false);
+                    if (!site.complete and site.graph_cursor < self.active_sources.items.len) {
+                        const source_slot = self.active_sources.items[site.graph_cursor];
+                        self.linkPair(a, storage.world_size, source_slot, slot) catch {
+                            // The source's bounded retry pass repairs this edge.
+                            self.sources[source_slot].linked_through = @min(self.sources[source_slot].linked_through, slot);
+                            self.moveSource(source_slot, .retry);
+                            retry = true;
+                        };
+                        site.graph_cursor += 1;
+                    }
+                    if (!site.complete) {
+                        if (site.graph_cursor >= self.active_sources.items.len and site.graph_epoch != self.source_epoch) {
+                            site.graph_cursor = 0;
+                            site.graph_epoch = self.source_epoch;
+                        }
+                        if (site.graph_cursor < self.active_sources.items.len) self.linkGraphSite(slot, true);
+                    }
+                    progressed = true;
+                },
+                1 => if (self.ready_sources.head != nil) {
+                    const slot = self.ready_sources.head;
+                    self.moveSource(slot, .idle);
+                    self.stepSource(a, storage.world_size, slot) catch {
+                        self.moveSource(slot, .retry);
+                        retry = true;
+                    };
+                    progressed = true;
+                },
+                2 => {
+                    if (self.waitingReady(0)) {
+                        const ref = self.waiting[0].head;
+                        self.moveTarget(ref, .ready);
+                        self.refreshSite(@intCast(ref >> 32));
+                        progressed = true;
+                    } else if (self.waitingReady(1)) {
+                        const ref = self.waiting[1].head;
+                        self.moveTarget(ref, .ready);
+                        self.refreshSite(@intCast(ref >> 32));
+                        progressed = true;
+                    } else if (self.capacityReady()) {
+                        const slot = self.capacity_sites.head;
+                        self.moveSite(slot, .idle);
+                        self.refreshSite(slot);
+                        progressed = true;
+                    } else if (self.sourceRetryReady()) {
+                        self.moveSource(self.retry_sources.head, .ready);
+                        progressed = true;
+                    }
+                },
+                3 => if (self.ready_sites.head != nil and starts < budget.starts) {
+                    const slot = self.ready_sites.head;
+                    self.moveSite(slot, .idle);
+                    const result = self.stepSite(a, state, storage, slot, &selector_examinations, context, start);
+                    if (result) |attempt| {
+                        if (attempt == .accepted) starts += 1;
+                        if (attempt == .retry) retry = true;
+                        if (attempt != .capacity) self.refreshSite(slot);
+                    } else self.refreshSite(slot);
+                    progressed = true;
+                },
+                4 => if (self.recovery.head != nil) {
+                    self.stepRecovery();
+                    progressed = true;
+                },
+                else => unreachable,
+            }
+            if (progressed) {
+                examinations += 1;
+                empty_stages = 0;
+            } else empty_stages += 1;
+        }
+        self.stats.examinations +|= examinations;
+        self.stats.selector_examinations +|= selector_examinations;
+        self.stats.max_turn_examinations = @max(self.stats.max_turn_examinations, examinations);
+        self.stats.max_turn_selector_examinations = @max(self.stats.max_turn_selector_examinations, selector_examinations);
+        self.stats.max_turn_starts = @max(self.stats.max_turn_starts, starts);
+        return retry;
+    }
+
+    fn stepSource(self: *Scheduler, a: std.mem.Allocator, world_size: geometry.Cell, slot: u32) !void {
+        const source = &self.sources[slot];
+        const record = source.record orelse return;
+        const link = source.linked_through < self.sites.items.len;
+        const wake = source.wake_cursor < source.wake_until;
+        if (link and (!wake or source.graph_next)) {
+            const site_slot: u32 = @intCast(source.linked_through);
+            try self.linkPair(a, world_size, slot, site_slot);
+            source.linked_through += 1;
+            source.graph_next = false;
+        } else if (wake) {
+            const site_slot = source.sites.keys()[source.wake_cursor];
+            const site_id = source.sites.values()[source.wake_cursor];
+            source.wake_cursor += 1;
+            self.stats.wake_visits +|= 1;
+            if (source.available() and self.sites.items[site_slot].identity.id == site_id) self.wakeMaterial(site_slot, record.material);
+            source.graph_next = true;
+            if (source.wake_cursor == source.wake_until and source.wake_again) {
+                source.wake_again = false;
+                source.wake_cursor = 0;
+                source.wake_until = source.sites.count();
+            }
+        }
+        if (source.linked_through < self.sites.items.len or source.wake_cursor < source.wake_until) self.moveSource(slot, .ready);
+    }
+
+    fn linkPair(self: *Scheduler, a: std.mem.Allocator, world_size: geometry.Cell, source_slot: u32, site_slot: u32) !void {
+        const source = &self.sources[source_slot];
+        const record = source.record orelse return;
+        const site = &self.sites.items[site_slot];
+        self.stats.graph_pairs +|= 1;
+        if (site.complete or site.retired or !geometry.inSupplyRange(world_size, site.bounds, record.geometry)) {
+            _ = site.sources.swapRemove(source_slot);
+            self.unlinkPair(source_slot, site_slot);
+            return;
+        }
+        try source.sites.ensureUnusedCapacity(a, 1);
+        try site.sources.ensureUnusedCapacity(a, 1);
+        const existing = source.sites.get(site_slot);
+        source.sites.putAssumeCapacity(site_slot, site.identity.id);
+        site.sources.putAssumeCapacity(source_slot, record.identity.id);
+        if (existing != site.identity.id and source.available()) self.wakeMaterial(site_slot, record.material);
+    }
+
+    fn unlinkPair(self: *Scheduler, source_slot: u32, site_slot: u32) void {
+        const source = &self.sources[source_slot];
+        if (!source.sites.swapRemove(site_slot)) return;
+        if (source.wake_cursor < source.wake_until) source.wake_again = true;
+        source.wake_cursor = @min(source.wake_cursor, source.sites.count());
+        source.wake_until = @min(source.wake_until, source.sites.count());
+        if (source.wake_cursor == source.wake_until and source.wake_again) {
+            source.wake_again = false;
+            source.wake_cursor = 0;
+            source.wake_until = source.sites.count();
+        }
+    }
+
+    fn wakeMaterial(self: *Scheduler, slot: u32, material: Material) void {
+        const site = &self.sites.items[slot];
+        if (site.complete or site.retired) return;
+        const index = materialIndex(material);
+        if (site.stock[index].head != none) site.awake.set(index);
+        self.refreshSite(slot);
+    }
+
+    fn stepSite(self: *Scheduler, a: std.mem.Allocator, state: *const runtime.State, storage: *const warehouses.State, slot: u32, selector_examinations: *usize, context: anytype, comptime start: anytype) ?Attempt {
+        const site = &self.sites.items[slot];
+        if (!site.complete) {
+            const instance = state.instances.get(site.identity.id);
+            if (instance == null or instance.?.phase != .building) site.complete = true;
+        }
+        if (site.complete) {
+            self.linkGraphSite(slot, false);
+            if (site.cleanup < site.discovered) {
+                self.moveTarget((@as(u64, slot) << 32) | site.cleanup, .done);
+                site.cleanup += 1;
+            } else if (site.sources.count() != 0) {
+                const source_slot = site.sources.keys()[site.sources.count() - 1];
+                self.unlinkPair(source_slot, slot);
+                _ = site.sources.swapRemove(source_slot);
+            } else {
+                a.free(site.targets);
+                site.targets = &.{};
+                site.supply_cache.deinit(a);
+                site.sources.deinit(a);
+                site.sources = .empty;
+                site.retired = true;
+                _ = self.by_site.remove(site.identity.id);
+                self.free_sites.appendAssumeCapacity(slot);
+            }
+            return null;
+        }
+        if (storage.construction_work.count(site.identity) >= jobs.slotLimit(site.size)) {
+            site.full = true;
+            return .no_slot;
+        }
+        if (site.ready.head == none and site.awake.count() != 0) {
+            for (0..material_count) |_| {
+                const material = site.material_cursor;
+                site.material_cursor = (material + 1) % material_count;
+                if (!site.awake.isSet(material)) continue;
+                const ref = site.stock[material].head;
+                if (ref != none) self.moveTarget(ref, .ready);
+                if (site.stock[material].head == none) site.awake.unset(material);
+                site.discover_next = false;
+                return null;
+            }
+        }
+        if (site.discovered < site.targets.len and (site.discover_next or site.ready.head == none)) {
+            const ordinal = site.discovered;
+            const instance = state.instances.get(site.identity.id).?;
+            const index = instance.target_indices[ordinal];
+            const definition = state.definitions.get(instance.definition_id).?.definition;
+            site.targets[ordinal] = .{ .index = index, .material = definition.cells[index] };
+            site.discovered += 1;
+            self.stats.target_cells +|= 1;
+            self.moveTarget((@as(u64, slot) << 32) | ordinal, if (instance.isFulfilled(index)) .done else .ready);
+            site.discover_next = false;
+            return null;
+        }
+        if (site.ready.head == none) return null;
+        site.discover_next = true;
+        const ref = site.ready.head;
+        const entry = self.target(ref);
+        const cell = runtime.worldCell(state.layout.?, site.bounds.min, site.size, site.rotation, blueprint.cellAtIndex(site.size, entry.index)).?;
+        defer selector_examinations.* +|= site.supply_cache.last_lookup_work.examinations();
+        const best = site.supply_cache.selectConstructionSource(a, storage, site.bounds, cell, entry.material) catch |err| {
+            entry.failure = err;
+            self.moveTarget(ref, .retry);
+            return .{ .retry = err };
+        };
+        const source = best orelse {
+            self.moveTarget(ref, .stock);
+            site.awake.unset(materialIndex(entry.material));
+            return .no_source;
+        };
+        self.stats.attempts +|= 1;
+        const result: Attempt = start(context, jobs.Start{ .id = storage.delivery_state.next_id, .source = source, .site = site.identity, .cell_index = entry.index });
+        switch (result) {
+            .accepted => {
+                self.stats.starts +|= 1;
+                self.moveTarget(ref, .claimed);
+            },
+            .changed => self.moveTarget(ref, .done),
+            .unsupported => self.moveTarget(ref, .support),
+            .claimed => self.moveTarget(ref, .claimed),
+            .no_source => {
+                self.moveTarget(ref, .stock);
+                site.awake.unset(materialIndex(entry.material));
+            },
+            .no_slot => site.full = true,
+            .capacity => {
+                self.stats.capacity_blocks +|= 1;
+                self.moveSite(slot, .capacity);
+            },
+            .paused => {},
+            .read => {
+                self.stats.read_blocks +|= 1;
+                self.moveTarget(ref, .read);
+            },
+            .retry => |err| {
+                entry.failure = err;
+                self.moveTarget(ref, .retry);
+            },
+            .terminal => |err| {
+                entry.failure = err;
+                self.moveTarget(ref, .terminal);
+            },
+            .failed => |failure| {
+                const parked = self.failed.getOrPut(a, failure.dependency) catch {
+                    entry.failure = error.OutOfMemory;
+                    self.moveTarget(ref, .retry);
+                    return .{ .retry = error.OutOfMemory };
+                };
+                if (!parked.found_existing) parked.value_ptr.* = .{ .failure = failure.failure };
+                parked.value_ptr.failure = failure.failure;
+                entry.dependency = failure.dependency;
+                self.moveTarget(ref, .failed);
+                self.permanent_error = failure.failure;
+            },
+        }
+        return result;
+    }
+
+    fn stepRecovery(self: *Scheduler) void {
+        const id = self.recovery.head;
+        const dependency = self.failed.getPtr(id).?;
+        if (dependency.queue.head != none and self.target(dependency.queue.head).serial <= dependency.through) {
+            const ref = dependency.queue.head;
+            self.moveTarget(ref, .ready);
+            self.refreshSite(@intCast(ref >> 32));
+        } else {
+            self.recovery.head = dependency.next;
+            if (dependency.next != nil) self.failed.getPtr(dependency.next).?.previous = nil else self.recovery.tail = nil;
+            dependency.active = false;
+            dependency.previous = nil;
+            dependency.next = nil;
+            if (dependency.queue.head == none) _ = self.failed.remove(id);
+            self.refreshPermanentError();
+        }
+    }
+
+    fn refreshPermanentError(self: *Scheduler) void {
+        self.permanent_error = if (self.failed_dependencies.head != nil)
+            self.failed.get(self.failed_dependencies.head).?.failure
+        else if (self.terminal.head != none)
+            self.target(self.terminal.head).failure
+        else
+            null;
+    }
+
+    fn reportDependency(self: *Scheduler, id: u32, reported: bool) void {
+        const dependency = self.failed.getPtr(id).?;
+        if (dependency.reported == reported) return;
+        if (dependency.reported) {
+            if (dependency.failure_previous != nil) self.failed.getPtr(dependency.failure_previous).?.failure_next = dependency.failure_next else self.failed_dependencies.head = dependency.failure_next;
+            if (dependency.failure_next != nil) self.failed.getPtr(dependency.failure_next).?.failure_previous = dependency.failure_previous else self.failed_dependencies.tail = dependency.failure_previous;
+        }
+        dependency.reported = reported;
+        dependency.failure_previous = nil;
+        dependency.failure_next = nil;
+        if (!reported) return;
+        dependency.failure_previous = self.failed_dependencies.tail;
+        if (self.failed_dependencies.tail != nil) self.failed.getPtr(self.failed_dependencies.tail).?.failure_next = id else self.failed_dependencies.head = id;
+        self.failed_dependencies.tail = id;
+    }
+
+    fn refreshSite(self: *Scheduler, slot: u32) void {
+        const site = &self.sites.items[slot];
+        if (site.queue == .capacity) return;
+        if (site.runnable()) self.moveSite(slot, .ready);
+    }
+
+    fn linkGraphSite(self: *Scheduler, slot: u32, linked: bool) void {
+        const site = &self.sites.items[slot];
+        if (site.graph_linked == linked) return;
+        if (site.graph_linked) {
+            if (site.graph_previous != nil) self.sites.items[site.graph_previous].graph_next = site.graph_next else self.graph_sites.head = site.graph_next;
+            if (site.graph_next != nil) self.sites.items[site.graph_next].graph_previous = site.graph_previous else self.graph_sites.tail = site.graph_previous;
+        }
+        site.graph_linked = linked;
+        site.graph_previous = nil;
+        site.graph_next = nil;
+        if (!linked) return;
+        site.graph_ready_stamp_ms = self.ready_stamp_ms;
+        site.graph_previous = self.graph_sites.tail;
+        if (self.graph_sites.tail != nil) self.sites.items[self.graph_sites.tail].graph_next = slot else self.graph_sites.head = slot;
+        self.graph_sites.tail = slot;
+    }
+
+    fn moveSite(self: *Scheduler, slot: u32, next: @FieldType(Site, "queue")) void {
+        const site = &self.sites.items[slot];
+        if (site.queue == next) return;
+        if (site.queue != .idle) {
+            const queue = if (site.queue == .ready) &self.ready_sites else &self.capacity_sites;
+            if (site.previous != nil) self.sites.items[site.previous].next = site.next else queue.head = site.next;
+            if (site.next != nil) self.sites.items[site.next].previous = site.previous else queue.tail = site.previous;
+        }
+        site.queue = next;
+        site.previous = nil;
+        site.next = nil;
+        if (next == .idle) return;
+        const queue = if (next == .ready) &self.ready_sites else &self.capacity_sites;
+        site.previous = queue.tail;
+        if (queue.tail != nil) self.sites.items[queue.tail].next = slot else queue.head = slot;
+        queue.tail = slot;
+        if (next == .ready) site.ready_stamp_ms = self.ready_stamp_ms else {
+            self.serial +|= 1;
+            site.serial = self.serial;
+        }
+    }
+
+    fn moveSource(self: *Scheduler, slot: u32, next: @FieldType(Source, "queue")) void {
+        const source = &self.sources[slot];
+        if (source.queue == next) return;
+        if (source.queue != .idle) {
+            const queue = if (source.queue == .ready) &self.ready_sources else &self.retry_sources;
+            if (source.previous != nil) self.sources[source.previous].next = source.next else queue.head = source.next;
+            if (source.next != nil) self.sources[source.next].previous = source.previous else queue.tail = source.previous;
+        }
+        source.queue = next;
+        source.previous = nil;
+        source.next = nil;
+        if (next == .idle) return;
+        const queue = if (next == .ready) &self.ready_sources else &self.retry_sources;
+        source.previous = queue.tail;
+        if (queue.tail != nil) self.sources[queue.tail].next = slot else queue.head = slot;
+        queue.tail = slot;
+        if (next == .ready) source.ready_stamp_ms = self.ready_stamp_ms else {
+            self.serial +|= 1;
+            source.serial = self.serial;
+        }
+    }
+};
+
+const TestWorld = struct {
+    const a = std.testing.allocator;
+    const layout = &@import("test_world.zig").layout;
+    sites: runtime.State = .{ .layout = layout },
+    storage: warehouses.State = .init(7, layout.size_in_blocks),
+    scheduler: Scheduler,
+    seen: std.ArrayList(jobs.Start) = .empty,
+    fault_index: ?u32 = null,
+    fault: Attempt = .unsupported,
+
+    fn init() !TestWorld {
+        return .{ .scheduler = try .init(a, 16) };
+    }
+    fn deinit(self: *TestWorld) void {
+        self.scheduler.deinit(a);
+        self.sites.deinit(a);
+        self.storage.deinit(a);
+        self.seen.deinit(a);
+    }
+    fn site(self: *TestWorld, origin: geometry.Cell, size: geometry.Cell) !runtime.Instance {
+        const id = self.sites.max_instance_id + 1;
+        const cells = try a.alloc(Material, @as(usize, size[0]) * size[1] * size[2]);
+        @memset(cells, .planks);
+        try self.sites.insertDefinition(a, .{ .id = id, .owner = 1, .name = try a.dupe(u8, "Scheduler"), .definition = .{ .size = size, .cells = cells, .target_count = @intCast(cells.len) } });
+        const instance = try self.sites.prepareInstance(a, layout, id, id, 1, origin, 0);
+        try self.sites.insertInstance(a, layout, instance);
+        const identity: jobs.Identity = .{ .world_session = 7, .id = id, .lifetime = id };
+        const prepared = try self.scheduler.prepareSite(a, identity, instance, self.sites.definitions.get(id).?.definition);
+        self.scheduler.addSite(prepared);
+        return instance;
+    }
+    fn warehouse(self: *TestWorld, cell: geometry.Cell, stock: u16) !warehouses.Record {
+        const record = try self.storage.register(a, try warehouses.Geometry.fromMinimum(layout.size_in_blocks, cell, .{ 4, 4 }), .planks);
+        if (stock != 0) try self.storage.getPtr(record.identity).?.put(.planks, stock);
+        self.scheduler.warehouseChanged(self.storage.get(record.identity).?);
+        return record;
+    }
+    fn accept(self: *TestWorld, start: jobs.Start) Attempt {
+        if (self.fault_index == start.cell_index) return self.fault;
+        const site_value = self.sites.instances.get(start.site.id).?;
+        const definition = self.sites.definitions.get(site_value.definition_id).?.definition;
+        const cell = runtime.worldCell(layout, site_value.origin, definition.size, site_value.rotation, blueprint.cellAtIndex(definition.size, start.cell_index)).?;
+        const pickup = geometry.bestPickup(layout.size_in_blocks, cell, self.storage.get(start.source).?.geometry) catch unreachable;
+        self.seen.ensureUnusedCapacity(a, 1) catch |err| return .{ .retry = err };
+        const delivery = self.storage.prepareConstructionDelivery(a, start.id, start.source, start.site, .planks, .{
+            .target_cell = cell,
+            .cell_index = start.cell_index,
+            .pickup = pickup.cell,
+            .dispatch_ms = 0,
+            .arrival_ms = pickup.haul.milliseconds,
+            .finish_ms = pickup.haul.milliseconds + jobs.installation_ms,
+            .food_cost = pickup.haul.food,
+        }) catch |err| return if (err == error.Busy) .capacity else .{ .retry = err };
+        self.storage.commitConstructionDelivery(a, delivery);
+        self.scheduler.warehouseChanged(self.storage.get(start.source).?);
+        self.seen.appendAssumeCapacity(start);
+        return .accepted;
+    }
+    fn turn(self: *TestWorld, budget: Budget) bool {
+        return self.scheduler.run(a, &self.sites, &self.storage, budget, self, accept);
+    }
+    fn idle(self: *TestWorld, budget: Budget) !void {
+        for (0..20_000) |_| {
+            if (!self.scheduler.ready()) return;
+            _ = self.turn(budget);
+        }
+        return error.SchedulerDidNotIdle;
+    }
+    fn finish(self: *TestWorld, id: u64) !void {
+        const delivery = try self.storage.prepareConstructionFinish(id);
+        const job = delivery.work.construction;
+        try std.testing.expect(self.sites.fulfill(layout, .{ .instance_id = delivery.intent.destination.id, .cell_index = job.cell_index }));
+        self.storage.commitConstructionFinish(delivery, false);
+        const instance = self.sites.instances.get(delivery.intent.destination.id).?;
+        const coords: [3]i32 = .{ @intCast(job.target_cell[0] / 32), @intCast(job.target_cell[1] / 32), @intCast(job.target_cell[2] / 32) };
+        self.scheduler.targetChanged(instance, job.cell_index, layout.encodeChunkCoords(coords), true);
+        self.scheduler.releaseSite(instance.id, instance.phase != .building);
+        self.scheduler.wakeCapacity();
+    }
+};
+
+test "automatic construction scheduler ranks complete stock before reverse linking and refreshes nearer registrations" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    _ = try world.site(.{ 300, 300, 20 }, .{ 2, 1, 1 });
+    const far = try world.warehouse(.{ 380, 300, 20 }, 4);
+    const near = try world.warehouse(.{ 310, 300, 20 }, 4);
+    // Give the ready target a turn before source slot 1 links its notification.
+    world.scheduler.stage = 3;
+    _ = world.turn(.{ .examinations = 1, .starts = 1 });
+    world.scheduler.stage = 3;
+    _ = world.turn(.{ .examinations = 1, .starts = 1 });
+    try std.testing.expectEqual(@as(usize, 1), world.seen.items.len);
+    try std.testing.expect(world.seen.items[0].source.eql(near.identity));
+    try std.testing.expectEqual(@as(usize, 0), world.scheduler.sources[world.scheduler.by_source.get(near.identity.id).?].linked_through);
+    try std.testing.expectEqual(@as(u16, 4), world.storage.get(far.identity).?.stock);
+    try world.finish(1);
+    const closest = try world.warehouse(.{ 300, 310, 20 }, 4);
+    // Cell 1 is closer to x=310 than y=310; make only the new source eligible.
+    _ = try world.storage.getPtr(near.identity).?.setEnabled(false);
+    world.scheduler.warehouseChanged(world.storage.get(near.identity).?);
+    try world.idle(.{});
+    try std.testing.expectEqual(@as(usize, 2), world.seen.items.len);
+    try std.testing.expect(world.seen.items[1].source.eql(closest.identity));
+}
+
+test "automatic construction scheduler bounds rounds fairly and stays idle without relevant changes" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    _ = try world.warehouse(.{ 300, 300, 20 }, 64);
+    _ = try world.site(.{ 300, 310, 20 }, .{ 100, 1, 1 });
+    const quiet = try world.site(.{ 300, 320, 20 }, .{ 1, 1, 1 });
+    const budget: Budget = .{ .examinations = 12, .starts = 2 };
+    try world.idle(budget);
+    var found_quiet = false;
+    for (world.seen.items) |start| if (start.site.id == quiet.id) {
+        found_quiet = true;
+    };
+    try std.testing.expect(found_quiet);
+    try std.testing.expectEqual(@as(usize, 21), world.seen.items.len);
+    try std.testing.expect(world.scheduler.stats.max_turn_examinations <= budget.examinations);
+    try std.testing.expect(world.scheduler.stats.max_turn_starts <= budget.starts);
+    const before = world.scheduler.stats;
+    for (0..100) |_| _ = world.turn(budget);
+    try std.testing.expectEqualDeep(before, world.scheduler.stats);
+}
+
+test "automatic construction scheduler retains per-target read retries and parks permanent dependencies" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    _ = try world.warehouse(.{ 300, 300, 20 }, 64);
+    const site_value = try world.site(.{ 300, 310, 20 }, .{ 10, 1, 1 });
+    world.fault_index = 0;
+    world.fault = .{ .failed = .{ .dependency = 17, .failure = error.ChecksumMismatch } };
+    try world.idle(.{});
+    try std.testing.expectEqual(@as(usize, 2), world.seen.items.len);
+    try std.testing.expectEqual(error.ChecksumMismatch, world.scheduler.currentError().?);
+    const before = world.scheduler.stats.attempts;
+    for (0..20) |_| {
+        world.scheduler.retryFailures();
+        world.scheduler.wakeReads();
+        try world.idle(.{});
+    }
+    try std.testing.expectEqual(before, world.scheduler.stats.attempts);
+    // Release a site place, then recover only the failed dependency.
+    try world.finish(world.seen.items[0].id);
+    world.fault_index = null;
+    world.scheduler.recoverDependency(17);
+    try world.idle(.{});
+    try std.testing.expect(world.scheduler.stats.attempts > before);
+    try std.testing.expectEqual(@as(?anyerror, null), world.scheduler.currentError());
+    try std.testing.expectEqual(@as(u64, site_value.id), world.seen.items[0].site.id);
+}
+
+test "automatic construction scheduler retires adjacency and reuses completed site slots" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    const warehouse_record = try world.warehouse(.{ 300, 300, 20 }, 16);
+    for (0..8) |offset| {
+        const instance = try world.site(.{ 300 + @as(u32, @intCast(offset)), 310, 20 }, .{ 1, 1, 1 });
+        try world.idle(.{});
+        try world.finish(offset + 1);
+        try world.idle(.{});
+        try std.testing.expect(!world.scheduler.by_site.contains(instance.id));
+        try std.testing.expectEqual(@as(usize, 1), world.scheduler.sites.items.len);
+        try std.testing.expectEqual(@as(usize, 0), world.scheduler.sources[world.scheduler.by_source.get(warehouse_record.identity.id).?].sites.count());
+    }
+}
+
+test "automatic construction scheduler preserves graph-only FIFO readiness age" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    _ = try world.site(.{ 300, 310, 20 }, .{ 1, 1, 1 });
+    world.scheduler.moveSite(0, .idle);
+    world.scheduler.ready_stamp_ms = 100;
+    world.scheduler.linkGraphSite(0, true);
+    try std.testing.expect(world.scheduler.ready());
+    try std.testing.expectEqual(@as(?u64, 100), world.scheduler.oldestReadyStamp());
+    world.scheduler.ready_stamp_ms = 400;
+    world.scheduler.linkGraphSite(0, true);
+    try std.testing.expectEqual(@as(?u64, 100), world.scheduler.oldestReadyStamp());
+    world.scheduler.linkGraphSite(0, false);
+    world.scheduler.linkGraphSite(0, true);
+    try std.testing.expectEqual(@as(?u64, 400), world.scheduler.oldestReadyStamp());
+    world.scheduler.linkGraphSite(0, false);
+    try std.testing.expectEqual(@as(?u64, null), world.scheduler.oldestReadyStamp());
+}
+
+test "automatic construction scheduler charges a large exact source lookup and yields before a second attempt" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    for (0..16) |index| _ = try world.warehouse(.{ 250 + @as(u32, @intCast(index)) * 8, 290, 20 }, 4);
+    _ = try world.site(.{ 300, 310, 20 }, .{ 100, 1, 1 });
+    const budget: Budget = .{ .examinations = 8, .starts = 16 };
+    try world.idle(budget);
+    try std.testing.expectEqual(@as(u64, 20), world.scheduler.stats.starts);
+    try std.testing.expectEqual(@as(usize, 1), world.scheduler.stats.max_turn_starts);
+    try std.testing.expect(world.scheduler.stats.max_turn_selector_examinations >= 16);
+    try std.testing.expect(world.scheduler.stats.selector_examinations >= 16 * 20);
+    try std.testing.expect(world.scheduler.stats.max_turn_examinations <= budget.examinations);
+}
+
+test "automatic construction scheduler selects remaining dependency errors without a retained-table scan" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    _ = try world.site(.{ 300, 310, 20 }, .{ 2, 1, 1 });
+    try world.idle(.{});
+    try world.scheduler.failed.ensureTotalCapacity(TestWorld.a, 32768);
+    const retained_capacity = world.scheduler.failed.capacity();
+    for ([_]u32{ 17, 29000 }, 0..) |dependency, index| {
+        try world.scheduler.failed.put(TestWorld.a, dependency, .{ .failure = if (index == 0) error.ChecksumMismatch else error.InvalidWorldData });
+        world.scheduler.target(index).dependency = dependency;
+        world.scheduler.moveTarget(index, .failed);
+    }
+    try std.testing.expectEqual(error.ChecksumMismatch, world.scheduler.currentError().?);
+    world.scheduler.moveTarget(0, .done);
+    try std.testing.expectEqual(@as(u32, 29000), world.scheduler.failed_dependencies.head);
+    try std.testing.expectEqual(error.InvalidWorldData, world.scheduler.currentError().?);
+    try std.testing.expectEqual(retained_capacity, world.scheduler.failed.capacity());
+    world.scheduler.moveTarget(1, .done);
+    try std.testing.expectEqual(@as(u32, nil), world.scheduler.failed_dependencies.head);
+    try std.testing.expectEqual(@as(?anyerror, null), world.scheduler.currentError());
+}
