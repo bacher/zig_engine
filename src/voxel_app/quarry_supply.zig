@@ -42,7 +42,7 @@ pub const Cache = struct {
         records_scanned: usize = 0,
     };
     candidates: std.ArrayList(Candidate) = .empty,
-    quarry: ?zones.Record = null,
+    bounds: ?zones.Bounds = null,
     warehouse_owner: ?*const warehouses.State = null,
     world_session: u64 = 0,
     world_size: Cell = .{ 0, 0, 0 },
@@ -59,14 +59,14 @@ pub const Cache = struct {
         return self.candidates.items.len;
     }
 
-    fn refresh(self: *Cache, allocator: std.mem.Allocator, state: *const warehouses.State, quarry: zones.Record) std.mem.Allocator.Error!void {
+    fn refresh(self: *Cache, allocator: std.mem.Allocator, state: *const warehouses.State, bounds: zones.Bounds) std.mem.Allocator.Error!void {
         if (self.warehouse_owner == state and self.world_session == state.world_session and
             std.meta.eql(self.world_size, state.world_size) and self.geometry_revision == state.geometry_revision and
-            self.quarry != null and self.quarry.?.id == quarry.id and std.meta.eql(self.quarry.?.bounds, quarry.bounds)) return;
+            self.bounds != null and std.meta.eql(self.bounds.?, bounds)) return;
 
         var replacement: std.ArrayList(Candidate) = .empty;
         errdefer replacement.deinit(allocator);
-        const range = Range.init(state.world_size[0], quarry.bounds);
+        const range = Range.init(state.world_size[0], bounds);
         var chunks = range.chunks(state.world_size);
         var discovery: Discovery = .{};
         const probes = @as(u128, chunks.counts[0]) * chunks.counts[1] * chunks.counts[2];
@@ -101,7 +101,7 @@ pub const Cache = struct {
         self.candidates.deinit(allocator);
         self.* = .{
             .candidates = replacement,
-            .quarry = quarry,
+            .bounds = bounds,
             .warehouse_owner = state,
             .world_session = state.world_session,
             .world_size = state.world_size,
@@ -121,7 +121,7 @@ pub const Cache = struct {
         if (!quarry.enabled) return null;
         const source = source_state.cellAt(source_cell) orelse return null;
         const yielded = outcome.forSource(source.material) orelse return null;
-        try self.refresh(allocator, destination_state, quarry);
+        try self.refresh(allocator, destination_state, quarry.bounds);
         const from = cellCenter(source_cell);
         var best: ?warehouses.Record = null;
         var best_distance: u128 = 0;
@@ -138,11 +138,70 @@ pub const Cache = struct {
         const endpoint = bestEndpoint(destination_state.world_size, source_cell, record.geometry) catch unreachable;
         return .{ .destination = record.identity, .material = yielded.material, .endpoint = endpoint.cell, .haul = endpoint.haul, .distance_squared = best_distance };
     }
+
+    /// Construction shares the exact whole-object candidate discovery, while
+    /// current stock/lifecycle and actual target-cell distance select a source.
+    /// Reverse notification links may still be building: they never define a
+    /// partial candidate set for acceptance.
+    pub fn selectConstructionSource(self: *Cache, allocator: std.mem.Allocator, state: *const warehouses.State, bounds: zones.Bounds, target: Cell, material: warehouses.BlockType) std.mem.Allocator.Error!?Identity {
+        try self.refresh(allocator, state, bounds);
+        const from = cellCenter(target);
+        var best: ?Identity = null;
+        var best_distance: u128 = 0;
+        for (self.candidates.items) |candidate| {
+            const record = state.get(candidate.identity) orelse continue;
+            if (!record.enabled or record.stock == 0 or record.material != material) continue;
+            const distance = distanceSquared(state.world_size[0], from, candidate.center);
+            if (best == null or distance < best_distance or (distance == best_distance and identityLess(record.identity, best.?))) {
+                best = record.identity;
+                best_distance = distance;
+            }
+        }
+        return best;
+    }
 };
 
 fn identityLess(a: Identity, b: Identity) bool {
     // All candidates belong to the same session and warehouse kind.
     return a.id < b.id or (a.id == b.id and a.lifetime < b.lifetime);
+}
+
+test "construction supply shares whole wrapped bounds but ranks stocked enabled sources at each actual target" {
+    const a = std.testing.allocator;
+    var f = Fixture.init(.{ 1024, 512, 128 });
+    defer f.deinit();
+    const bounds: zones.Bounds = .{ .min = .{ 1020, 100, 20 }, .size = .{ 200, 1, 1 } };
+    const left = try f.warehouse(.{ 940, 100, 20 }, .{ 1, 1 }, .planks);
+    const right = try f.warehouse(.{ 274, 100, 20 }, .{ 1, 1 }, .planks);
+    _ = try f.warehouse(.{ 500, 100, 20 }, .{ 1, 1 }, .planks);
+    try f.destination.getPtr(left.identity).?.put(.planks, 4);
+    try f.destination.getPtr(right.identity).?.put(.planks, 4);
+    _ = try f.destination.getPtr(left.identity).?.setActive(0);
+    const selected = (try f.cache.selectConstructionSource(a, &f.destination, bounds, bounds.min, .planks)).?;
+    try std.testing.expect(selected.eql(left.identity));
+    try std.testing.expect((try f.cache.selectConstructionSource(a, &f.destination, bounds, .{ 195, 100, 20 }, .planks)).?.eql(right.identity));
+    try std.testing.expectEqual(@as(usize, 2), f.cache.candidateCount());
+    const discovery = f.cache.discovery;
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    _ = try f.destination.getPtr(left.identity).?.setEnabled(false);
+    try std.testing.expect((try f.cache.selectConstructionSource(failing.allocator(), &f.destination, bounds, bounds.min, .planks)).?.eql(right.identity));
+    _ = try f.destination.getPtr(right.identity).?.take(4);
+    try std.testing.expectEqual(null, try f.cache.selectConstructionSource(failing.allocator(), &f.destination, bounds, bounds.min, .planks));
+    try std.testing.expectEqual(discovery, f.cache.discovery);
+}
+
+test "construction supply breaks equal wrapped center distances by stable warehouse identity" {
+    const a = std.testing.allocator;
+    var f = Fixture.init(.{ 1024, 512, 128 });
+    defer f.deinit();
+    const bounds: zones.Bounds = .{ .min = .{ 1020, 100, 20 }, .size = .{ 1, 1, 1 } };
+    const first = try f.warehouse(.{ 1010, 100, 20 }, .{ 1, 1 }, .planks);
+    const second = try f.warehouse(.{ 6, 100, 20 }, .{ 1, 1 }, .planks);
+    try f.destination.getPtr(first.identity).?.put(.planks, 4);
+    try f.destination.getPtr(second.identity).?.put(.planks, 4);
+    try std.testing.expect((try f.cache.selectConstructionSource(a, &f.destination, bounds, bounds.min, .planks)).?.eql(first.identity));
+    _ = try f.destination.getPtr(first.identity).?.setEnabled(false);
+    try std.testing.expect((try f.cache.selectConstructionSource(a, &f.destination, bounds, bounds.min, .planks)).?.eql(second.identity));
 }
 
 const Fixture = struct {

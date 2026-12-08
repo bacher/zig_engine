@@ -19,6 +19,8 @@ zig build test-construction-client test-construction-geometry # Run construction
 zig build test-warehouse test-warehouse-client test-packed-geometry # Run warehouse state, client and geometry tests
 zig build test-quarry-supply # Run whole-quarry supply geometry and live destination selection tests
 zig build test-quarry-scheduler # Run bounded opportunity matching and fairness tests
+zig build test-construction-scheduler # Check warehouse matching and construction work scheduling
+zig build test-world-service -Dtest-filter='automatic construction' # Exercise automatic deliveries to applied blueprints
 zig build test-quarry-observation # Run regional job membership and client recovery tests
 zig build bench-quarry-publication -Doptimize=ReleaseFast # Opt-in synthetic packet/page/delta limits; docs/validation/bounded-regional-publication.md
 zig build test -Dtest-filter='regional quarry' # Run real service and Game prototype observation acceptance
@@ -79,7 +81,7 @@ The subsystem docs link to implementing modules and existing tests. The [Zig/WGS
 
 The voxel app starts in player mode: W/A/S/D walk, mouse movement looks around, and Space jumps up to 1.05 blocks to cross holes or reach a one-block elevation. Holding Space for 0.25 seconds enables automatic climbing of one-block steps and catching nearby hole edges without ground support. Pressing Space while airborne enables climbing immediately, only while held; releasing Space or movement cancels an ascent and resumes gravity. Grounded ascents ease over 0.25 seconds while moving forward, and small airborne lip catches use shorter ascents to preserve walking speed. A hole with a far edge one block higher requires jumping first; keep holding Space to enable climbing after 0.25 seconds, or release and press it again in flight to enable climbing immediately. Terrain blocks stop movement, gravity is 10 m/s², and one block is one metre.
 
-Q switches between player and debug spectator modes. Each spectator excursion starts at the player's eyes; the player freezes and returning restores its position and view. Spectator controls are W/A/S/D, Space/C for up/down, and looking by moving the mouse without holding a button, as in player mode. The demo app uses these spectator controls by default. Escape opens or closes the in-game menu. Resume closes the menu; Exit quits through the normal save-on-exit flow. The menu pauses single-player gameplay, including world time and automatic quarry starts, and releases the cursor. Ctrl+E toggles SSAO, Ctrl+R toggles its debug view, and Ctrl+B toggles blur; B opens the blueprint chooser.
+Q switches between player and debug spectator modes. Each spectator excursion starts at the player's eyes; the player freezes and returning restores its position and view. Spectator controls are W/A/S/D, Space/C for up/down, and looking by moving the mouse without holding a button, as in player mode. The demo app uses these spectator controls by default. Escape opens or closes the in-game menu. Resume closes the menu; Exit quits through the normal save-on-exit flow. The menu pauses single-player gameplay, including world time and automatic quarry and construction starts, and releases the cursor. Ctrl+E toggles SSAO, Ctrl+R toggles its debug view, and Ctrl+B toggles blur; B opens the blueprint chooser.
 
 In the voxel app, M toggles the [world map](docs/world-map.md). The inset map shows the whole world's terrain and a gold directional player marker. Spectator mode adds a cyan directional marker and dims the original player marker. While the map is open, movement, camera look, and block tools are blocked; simulation continues. M, Escape, or the Close button returns to the game. Escape closes the map before opening the game menu.
 
@@ -114,6 +116,15 @@ links the same normal-mode headless flow. [Regional task data](docs/validation/r
 already reaches the game client through ordinary chunk subscriptions, including ongoing
 work after reopen and authoritative completion.
 
+To try automatic construction, put a block of planks in an enabled warehouse that stores
+planks. With empty hands, press Z and select a box around a separate plank on a supported
+floor. After validation, press Enter, name the blueprint and confirm. Press B, select
+the blueprint, point at a clear supported spot near the warehouse and press Mouse1 or E
+to apply it. The warehouse releases one block when the builder claims the target. The miniature becomes a solid plank after
+travel and three simulation seconds of mounting. You can leave the area or save and
+reopen during the trip. For a quarry-fed site, use a crushed-stone blueprint and have a
+nearby quarry supply a crushed-stone warehouse. [Construction delivery rules](docs/simulation-notes.md#automatic-delivery-and-installation-at-a-construction-site)
+
 Ordinary saved and ephemeral gameplay show `Simulation speed: 100%` at
 the bottom left, averaged over approximately four running seconds and separate from
 rendering FPS. Unpaused gameplay normally first shows `Simulation speed: measuring...`
@@ -133,7 +144,7 @@ The player starts standing on the current block surface. Before the first frame,
 
 The world-data service owns ordinary terrain and player inventory; simulation owns active construction targets, warehouses, and extraction zones on the same service executor. Clients compose shared blueprint definitions and progress with terrain, then switch to ordinary chunks as completed sites materialize. The main thread applies edits optimistically and reconciles them against subscribed snapshots. The normal neighborhood retains blocks in a 3×3×3 core and requests surrounding geometry within a 7×7×7 box; outstanding edits pin chunks during reconciliation. Both local and service surfaces use neighbor boundary masks and the same exposed-face extractor.
 
-The fixed GPU face buffer is 4 MiB. Capacity pressure reduces the outer box to 5×5×5; uploads remain pending if that still cannot fit. Saved worlds retain modified blocks, historical reveal flags, construction/road metadata, lazy block timers, world time, player checkpoints, and each player's carried block. Autosave attempts run every 60 seconds, with base compaction every 10 minutes and a final save on exit. See [persistence](docs/persistence.md) for explicit world creation/opening and failure behavior. The service schedules real quarry extraction and warehouse delivery with no observer requirement; accepted jobs, reservations and both phase deadlines share the saved world cut.
+The fixed GPU face buffer is 4 MiB. Capacity pressure reduces the outer box to 5×5×5; uploads remain pending if that still cannot fit. Saved worlds retain modified blocks, historical reveal flags, construction/road metadata, lazy block timers, world time, player checkpoints, and each player's carried block. Autosave attempts run every 60 seconds, with base compaction every 10 minutes and a final save on exit. See [persistence](docs/persistence.md) for explicit world creation/opening and failure behavior. Quarries supply warehouses and warehouses supply construction sites even when no player is nearby. A save captures accepted jobs, reservations and their schedules together with the affected blocks.
 
 See [voxel world, streaming, and editing](docs/voxel-world.md) for the full protocol, handoff, surface extraction, and shutdown behavior.
 

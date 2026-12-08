@@ -227,9 +227,9 @@ unsafe concurrent memory access.
 
 ### Automatic delivery and installation at a construction site
 
-The authority accepts an explicit dispatch and processes its installation deadline
-in an unobserved world. Automatic selection of the next ready target and warehouse
-is the next integration step. The following rules govern both paths.
+Applying a blueprint starts the site's search for building materials. When a matching
+warehouse receives stock, including a delivery from a quarry, a pending site can use
+it. Both dispatch and installation run on the common clock with no players nearby.
 
 An applied blueprint requests one matching block for each ready target. A target is
 ready when it is pending, has no accepted builder, and passes the ordinary physical
