@@ -186,8 +186,8 @@ pub const Engine = struct {
         main_pass_time_taken: f32 = 0,
 
         // ---
-        active_space_nodes_count: u32 = 0,
-        find_objects_sub_invocations_count: u32 = 0,
+        /// Sum of the independent camera and three cascade queries.
+        object_visibility: @import("scene_object_visibility.zig").Stats = .{},
         instances_written_count: u32 = 0,
     } = .{},
 
@@ -615,6 +615,7 @@ pub const Engine = struct {
         const View = @import("chunk_visibility.zig").View;
         var changed: @import("chunk_visibility.zig").InstanceRange = .{};
         engine.temp_buffers.resetVisibleObjectsLists();
+        engine.frame_stats.object_visibility = .{};
         if (engine.active_scene) |scene| {
             const light = if (scene.directional_light) |*light| light else @panic("Configure a directional light with Scene.addDirectionalLight before drawing the scene");
             for (&light.cascades, 0..) |*cascade, pass| {
@@ -640,6 +641,10 @@ pub const Engine = struct {
         changed: *@import("chunk_visibility.zig").InstanceRange,
     ) void {
         const visible = scene.space_tree.query(view, pass);
+        const stats = scene.space_tree.last_stats;
+        engine.frame_stats.object_visibility.candidates += stats.candidates;
+        engine.frame_stats.object_visibility.exact_tests += stats.exact_tests;
+        engine.frame_stats.object_visibility.node_tests += stats.node_tests;
         for (visible) |object| {
             if (object.render_transform_collected) continue;
             object.render_transform_collected = true;
@@ -861,12 +866,6 @@ pub const Engine = struct {
 
                 if (engine.active_scene) |scene| {
                     const timer = std.Io.Timestamp.now(engine.io, .awake);
-
-                    // debug start
-                    const stats = scene.space_tree.getLastGetObjectsInBoundBoxStats();
-                    engine.frame_stats.active_space_nodes_count = stats.active_space_nodes_count;
-                    engine.frame_stats.find_objects_sub_invocations_count = stats.invocations_count;
-                    // debug end
 
                     const clip_from_chunk_uniform = engine.gctx.uniformsAllocate(zmath.Mat, 1);
                     clip_from_chunk_uniform.slice[0] = scene.camera.clip_from_world_chunked;

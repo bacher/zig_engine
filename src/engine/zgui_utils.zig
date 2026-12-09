@@ -143,8 +143,9 @@ pub fn drawDebugWindow(engine: *const Engine) void {
     zgui.text("objects drawn: {d}", .{engine.frame_stats.game_objects_drawn_count});
     zgui.text("shadow map pass time taken: {d:.3}ms", .{engine.frame_stats.shadow_map_pass_time_taken});
     zgui.text("main pass time taken: {d:.3}ms", .{engine.frame_stats.main_pass_time_taken});
-    zgui.text("active nodes: {d}", .{engine.frame_stats.active_space_nodes_count});
-    zgui.text("find objects sub-invokes: {d}", .{engine.frame_stats.find_objects_sub_invocations_count});
+    zgui.text("object candidates (4 passes): {d}", .{engine.frame_stats.object_visibility.candidates});
+    zgui.text("object bounds tests (4 passes): {d}", .{engine.frame_stats.object_visibility.exact_tests});
+    zgui.text("object hierarchy tests (4 passes): {d}", .{engine.frame_stats.object_visibility.node_tests});
     zgui.text("instances written: {d}", .{engine.frame_stats.instances_written_count});
     zgui.endGroup();
 

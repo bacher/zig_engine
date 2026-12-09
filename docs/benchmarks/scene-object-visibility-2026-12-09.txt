@@ -1,0 +1,340 @@
+object_visibility_benchmark synthetic=true mode=ReleaseFast arch=aarch64 wrap=true samples=9 small_scene_threshold=64 node_bytes=72 max_key_bits=131 cpu_queries_only=true
+storage wrap=true objects=1 shape=dense index_capacity_bytes=692 flat_equivalent_capacity_bytes=272 live_nodes=1 max_nodes=1
+query wrap=true objects=1 shape=dense scenario=camera_pan path=flat ns_per_4_passes=74.3 candidates_per_4=4.0 exact_tests_per_4=4.0 node_tests_per_4=0.0 hits_per_4=4.0 frames_per_sample=20000
+query wrap=true objects=1 shape=dense scenario=camera_pan path=indexed ns_per_4_passes=80.4 candidates_per_4=4.0 exact_tests_per_4=4.0 node_tests_per_4=0.0 hits_per_4=4.0 frames_per_sample=20000
+query wrap=true objects=1 shape=dense scenario=camera_pan path=selected ns_per_4_passes=79.7 candidates_per_4=4.0 exact_tests_per_4=4.0 node_tests_per_4=0.0 hits_per_4=4.0 frames_per_sample=20000
+query wrap=true objects=1 shape=dense scenario=camera_pan path=cells ns_per_4_passes=73.7 candidates_per_4=4.0 exact_tests_per_4=4.0 node_tests_per_4=0.0 hits_per_4=4.0 frames_per_sample=20000
+query wrap=true objects=1 shape=dense scenario=camera_teleport path=flat ns_per_4_passes=19.3 candidates_per_4=4.0 exact_tests_per_4=4.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=true objects=1 shape=dense scenario=camera_teleport path=indexed ns_per_4_passes=25.6 candidates_per_4=4.0 exact_tests_per_4=4.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=true objects=1 shape=dense scenario=camera_teleport path=selected ns_per_4_passes=19.7 candidates_per_4=4.0 exact_tests_per_4=4.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=true objects=1 shape=dense scenario=camera_teleport path=cells ns_per_4_passes=21.8 candidates_per_4=4.0 exact_tests_per_4=4.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+update wrap=true objects=1 shape=dense motion=within_cell flat_ns_per_object=7.4 indexed_ns_per_object=13.9 includes_cached_bounds=true allocations=0
+update wrap=true objects=1 shape=dense motion=crossing_cells flat_ns_per_object=7.3 indexed_ns_per_object=15.8 includes_cached_bounds=true allocations=0
+update wrap=true objects=1 shape=dense motion=teleport flat_ns_per_object=7.3 indexed_ns_per_object=15.6 includes_cached_bounds=true allocations=0
+lifecycle wrap=true objects=1 shape=dense flat_remove_add_ns_per_object=2.2 indexed_remove_add_ns_per_object=10.3 reserved=true
+storage wrap=true objects=5 shape=dense index_capacity_bytes=1676 flat_equivalent_capacity_bytes=368 live_nodes=9 max_nodes=9
+query wrap=true objects=5 shape=dense scenario=camera_pan path=flat ns_per_4_passes=288.5 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=0.0 hits_per_4=20.0 frames_per_sample=20000
+query wrap=true objects=5 shape=dense scenario=camera_pan path=indexed ns_per_4_passes=194.1 candidates_per_4=20.0 exact_tests_per_4=4.0 node_tests_per_4=8.0 hits_per_4=20.0 frames_per_sample=20000
+query wrap=true objects=5 shape=dense scenario=camera_pan path=selected ns_per_4_passes=289.6 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=0.0 hits_per_4=20.0 frames_per_sample=20000
+query wrap=true objects=5 shape=dense scenario=camera_pan path=cells ns_per_4_passes=191.9 candidates_per_4=20.0 exact_tests_per_4=4.0 node_tests_per_4=8.0 hits_per_4=20.0 frames_per_sample=20000
+query wrap=true objects=5 shape=dense scenario=camera_teleport path=flat ns_per_4_passes=81.6 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=true objects=5 shape=dense scenario=camera_teleport path=indexed ns_per_4_passes=30.4 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=true objects=5 shape=dense scenario=camera_teleport path=selected ns_per_4_passes=81.7 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=true objects=5 shape=dense scenario=camera_teleport path=cells ns_per_4_passes=26.8 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=20000
+update wrap=true objects=5 shape=dense motion=within_cell flat_ns_per_object=6.5 indexed_ns_per_object=22.4 includes_cached_bounds=true allocations=0
+update wrap=true objects=5 shape=dense motion=crossing_cells flat_ns_per_object=6.6 indexed_ns_per_object=58.0 includes_cached_bounds=true allocations=0
+update wrap=true objects=5 shape=dense motion=teleport flat_ns_per_object=6.6 indexed_ns_per_object=54.8 includes_cached_bounds=true allocations=0
+lifecycle wrap=true objects=5 shape=dense flat_remove_add_ns_per_object=4.3 indexed_remove_add_ns_per_object=34.9 reserved=true
+storage wrap=true objects=5 shape=one_cell index_capacity_bytes=1676 flat_equivalent_capacity_bytes=368 live_nodes=9 max_nodes=9
+query wrap=true objects=5 shape=one_cell scenario=camera_pan path=flat ns_per_4_passes=181.4 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=0.0 hits_per_4=7.5 frames_per_sample=20000
+query wrap=true objects=5 shape=one_cell scenario=camera_pan path=indexed ns_per_4_passes=413.7 candidates_per_4=15.5 exact_tests_per_4=15.5 node_tests_per_4=16.0 hits_per_4=7.5 frames_per_sample=20000
+query wrap=true objects=5 shape=one_cell scenario=camera_pan path=selected ns_per_4_passes=182.7 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=0.0 hits_per_4=7.5 frames_per_sample=20000
+query wrap=true objects=5 shape=one_cell scenario=camera_pan path=cells ns_per_4_passes=257.3 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=4.0 hits_per_4=7.5 frames_per_sample=20000
+query wrap=true objects=5 shape=one_cell scenario=camera_teleport path=flat ns_per_4_passes=84.0 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=true objects=5 shape=one_cell scenario=camera_teleport path=indexed ns_per_4_passes=30.7 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=true objects=5 shape=one_cell scenario=camera_teleport path=selected ns_per_4_passes=82.7 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=true objects=5 shape=one_cell scenario=camera_teleport path=cells ns_per_4_passes=28.0 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=20000
+update wrap=true objects=5 shape=one_cell motion=within_cell flat_ns_per_object=6.5 indexed_ns_per_object=22.7 includes_cached_bounds=true allocations=0
+update wrap=true objects=5 shape=one_cell motion=crossing_cells flat_ns_per_object=6.6 indexed_ns_per_object=55.0 includes_cached_bounds=true allocations=0
+update wrap=true objects=5 shape=one_cell motion=teleport flat_ns_per_object=6.6 indexed_ns_per_object=55.6 includes_cached_bounds=true allocations=0
+lifecycle wrap=true objects=5 shape=one_cell flat_remove_add_ns_per_object=4.3 indexed_remove_add_ns_per_object=36.5 reserved=true
+storage wrap=true objects=16 shape=one_cell index_capacity_bytes=4392 flat_equivalent_capacity_bytes=640 live_nodes=31 max_nodes=31
+query wrap=true objects=16 shape=one_cell scenario=camera_pan path=flat ns_per_4_passes=510.9 candidates_per_4=64.0 exact_tests_per_4=64.0 node_tests_per_4=0.0 hits_per_4=19.5 frames_per_sample=20000
+query wrap=true objects=16 shape=one_cell scenario=camera_pan path=indexed ns_per_4_passes=767.7 candidates_per_4=44.0 exact_tests_per_4=37.5 node_tests_per_4=28.0 hits_per_4=19.5 frames_per_sample=20000
+query wrap=true objects=16 shape=one_cell scenario=camera_pan path=selected ns_per_4_passes=512.8 candidates_per_4=64.0 exact_tests_per_4=64.0 node_tests_per_4=0.0 hits_per_4=19.5 frames_per_sample=20000
+query wrap=true objects=16 shape=one_cell scenario=camera_pan path=cells ns_per_4_passes=609.2 candidates_per_4=64.0 exact_tests_per_4=64.0 node_tests_per_4=4.0 hits_per_4=19.5 frames_per_sample=20000
+query wrap=true objects=16 shape=one_cell scenario=camera_teleport path=flat ns_per_4_passes=283.1 candidates_per_4=64.0 exact_tests_per_4=64.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=true objects=16 shape=one_cell scenario=camera_teleport path=indexed ns_per_4_passes=32.4 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=true objects=16 shape=one_cell scenario=camera_teleport path=selected ns_per_4_passes=279.5 candidates_per_4=64.0 exact_tests_per_4=64.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=true objects=16 shape=one_cell scenario=camera_teleport path=cells ns_per_4_passes=29.1 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=20000
+update wrap=true objects=16 shape=one_cell motion=within_cell flat_ns_per_object=6.9 indexed_ns_per_object=28.5 includes_cached_bounds=true allocations=0
+update wrap=true objects=16 shape=one_cell motion=crossing_cells flat_ns_per_object=6.9 indexed_ns_per_object=82.4 includes_cached_bounds=true allocations=0
+update wrap=true objects=16 shape=one_cell motion=teleport flat_ns_per_object=6.9 indexed_ns_per_object=85.4 includes_cached_bounds=true allocations=0
+lifecycle wrap=true objects=16 shape=one_cell flat_remove_add_ns_per_object=2.9 indexed_remove_add_ns_per_object=69.7 reserved=true
+storage wrap=true objects=32 shape=one_cell index_capacity_bytes=8328 flat_equivalent_capacity_bytes=1024 live_nodes=63 max_nodes=63
+query wrap=true objects=32 shape=one_cell scenario=camera_pan path=flat ns_per_4_passes=1057.5 candidates_per_4=128.0 exact_tests_per_4=128.0 node_tests_per_4=0.0 hits_per_4=43.5 frames_per_sample=20000
+query wrap=true objects=32 shape=one_cell scenario=camera_pan path=indexed ns_per_4_passes=1240.7 candidates_per_4=96.0 exact_tests_per_4=86.3 node_tests_per_4=28.0 hits_per_4=43.5 frames_per_sample=20000
+query wrap=true objects=32 shape=one_cell scenario=camera_pan path=selected ns_per_4_passes=1055.4 candidates_per_4=128.0 exact_tests_per_4=128.0 node_tests_per_4=0.0 hits_per_4=43.5 frames_per_sample=20000
+query wrap=true objects=32 shape=one_cell scenario=camera_pan path=cells ns_per_4_passes=1188.2 candidates_per_4=128.0 exact_tests_per_4=128.0 node_tests_per_4=4.0 hits_per_4=43.5 frames_per_sample=20000
+query wrap=true objects=32 shape=one_cell scenario=camera_teleport path=flat ns_per_4_passes=525.3 candidates_per_4=128.0 exact_tests_per_4=128.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=true objects=32 shape=one_cell scenario=camera_teleport path=indexed ns_per_4_passes=30.7 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=true objects=32 shape=one_cell scenario=camera_teleport path=selected ns_per_4_passes=522.9 candidates_per_4=128.0 exact_tests_per_4=128.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=true objects=32 shape=one_cell scenario=camera_teleport path=cells ns_per_4_passes=27.2 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=20000
+update wrap=true objects=32 shape=one_cell motion=within_cell flat_ns_per_object=6.4 indexed_ns_per_object=27.0 includes_cached_bounds=true allocations=0
+update wrap=true objects=32 shape=one_cell motion=crossing_cells flat_ns_per_object=6.4 indexed_ns_per_object=85.3 includes_cached_bounds=true allocations=0
+update wrap=true objects=32 shape=one_cell motion=teleport flat_ns_per_object=6.4 indexed_ns_per_object=88.2 includes_cached_bounds=true allocations=0
+lifecycle wrap=true objects=32 shape=one_cell flat_remove_add_ns_per_object=2.8 indexed_remove_add_ns_per_object=72.2 reserved=true
+storage wrap=true objects=64 shape=one_cell index_capacity_bytes=16200 flat_equivalent_capacity_bytes=1792 live_nodes=127 max_nodes=127
+query wrap=true objects=64 shape=one_cell scenario=camera_pan path=flat ns_per_4_passes=2136.3 candidates_per_4=256.0 exact_tests_per_4=256.0 node_tests_per_4=0.0 hits_per_4=88.6 frames_per_sample=15625
+query wrap=true objects=64 shape=one_cell scenario=camera_pan path=indexed ns_per_4_passes=2075.1 candidates_per_4=196.0 exact_tests_per_4=176.5 node_tests_per_4=28.0 hits_per_4=88.6 frames_per_sample=15625
+query wrap=true objects=64 shape=one_cell scenario=camera_pan path=selected ns_per_4_passes=2141.2 candidates_per_4=256.0 exact_tests_per_4=256.0 node_tests_per_4=0.0 hits_per_4=88.6 frames_per_sample=15625
+query wrap=true objects=64 shape=one_cell scenario=camera_pan path=cells ns_per_4_passes=2309.9 candidates_per_4=256.0 exact_tests_per_4=256.0 node_tests_per_4=4.0 hits_per_4=88.6 frames_per_sample=15625
+query wrap=true objects=64 shape=one_cell scenario=camera_teleport path=flat ns_per_4_passes=1050.8 candidates_per_4=256.0 exact_tests_per_4=256.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=15625
+query wrap=true objects=64 shape=one_cell scenario=camera_teleport path=indexed ns_per_4_passes=30.6 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=15625
+query wrap=true objects=64 shape=one_cell scenario=camera_teleport path=selected ns_per_4_passes=1050.5 candidates_per_4=256.0 exact_tests_per_4=256.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=15625
+query wrap=true objects=64 shape=one_cell scenario=camera_teleport path=cells ns_per_4_passes=26.9 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=15625
+update wrap=true objects=64 shape=one_cell motion=within_cell flat_ns_per_object=6.5 indexed_ns_per_object=27.3 includes_cached_bounds=true allocations=0
+update wrap=true objects=64 shape=one_cell motion=crossing_cells flat_ns_per_object=6.4 indexed_ns_per_object=86.6 includes_cached_bounds=true allocations=0
+update wrap=true objects=64 shape=one_cell motion=teleport flat_ns_per_object=6.5 indexed_ns_per_object=93.6 includes_cached_bounds=true allocations=0
+lifecycle wrap=true objects=64 shape=one_cell flat_remove_add_ns_per_object=2.8 indexed_remove_add_ns_per_object=78.3 reserved=true
+storage wrap=true objects=338 shape=dense index_capacity_bytes=83604 flat_equivalent_capacity_bytes=8368 live_nodes=675 max_nodes=675
+query wrap=true objects=338 shape=dense scenario=camera_pan path=flat ns_per_4_passes=18305.9 candidates_per_4=1352.0 exact_tests_per_4=1352.0 node_tests_per_4=0.0 hits_per_4=1216.5 frames_per_sample=2958
+query wrap=true objects=338 shape=dense scenario=camera_pan path=indexed ns_per_4_passes=6376.7 candidates_per_4=1352.0 exact_tests_per_4=338.0 node_tests_per_4=12.0 hits_per_4=1216.5 frames_per_sample=2958
+query wrap=true objects=338 shape=dense scenario=camera_pan path=selected ns_per_4_passes=6402.9 candidates_per_4=1352.0 exact_tests_per_4=338.0 node_tests_per_4=12.0 hits_per_4=1216.5 frames_per_sample=2958
+query wrap=true objects=338 shape=dense scenario=camera_pan path=cells ns_per_4_passes=6416.0 candidates_per_4=1352.0 exact_tests_per_4=338.0 node_tests_per_4=12.0 hits_per_4=1216.5 frames_per_sample=2958
+query wrap=true objects=338 shape=dense scenario=camera_teleport path=flat ns_per_4_passes=5513.2 candidates_per_4=1352.0 exact_tests_per_4=1352.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=2958
+query wrap=true objects=338 shape=dense scenario=camera_teleport path=indexed ns_per_4_passes=30.4 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=2958
+query wrap=true objects=338 shape=dense scenario=camera_teleport path=selected ns_per_4_passes=30.7 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=2958
+query wrap=true objects=338 shape=dense scenario=camera_teleport path=cells ns_per_4_passes=27.0 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=2958
+update wrap=true objects=338 shape=dense motion=within_cell flat_ns_per_object=6.3 indexed_ns_per_object=25.0 includes_cached_bounds=true allocations=0
+update wrap=true objects=338 shape=dense motion=crossing_cells flat_ns_per_object=6.3 indexed_ns_per_object=93.6 includes_cached_bounds=true allocations=0
+update wrap=true objects=338 shape=dense motion=teleport flat_ns_per_object=6.3 indexed_ns_per_object=87.9 includes_cached_bounds=true allocations=0
+lifecycle wrap=true objects=338 shape=dense flat_remove_add_ns_per_object=2.9 indexed_remove_add_ns_per_object=78.0 reserved=true
+storage wrap=true objects=338 shape=one_cell index_capacity_bytes=83604 flat_equivalent_capacity_bytes=8368 live_nodes=675 max_nodes=675
+query wrap=true objects=338 shape=one_cell scenario=camera_pan path=flat ns_per_4_passes=12091.4 candidates_per_4=1352.0 exact_tests_per_4=1352.0 node_tests_per_4=0.0 hits_per_4=461.6 frames_per_sample=2958
+query wrap=true objects=338 shape=one_cell scenario=camera_pan path=indexed ns_per_4_passes=10577.9 candidates_per_4=1189.3 exact_tests_per_4=1108.3 node_tests_per_4=28.0 hits_per_4=461.6 frames_per_sample=2958
+query wrap=true objects=338 shape=one_cell scenario=camera_pan path=selected ns_per_4_passes=10738.3 candidates_per_4=1189.3 exact_tests_per_4=1108.3 node_tests_per_4=28.0 hits_per_4=461.6 frames_per_sample=2958
+query wrap=true objects=338 shape=one_cell scenario=camera_pan path=cells ns_per_4_passes=12329.2 candidates_per_4=1352.0 exact_tests_per_4=1352.0 node_tests_per_4=4.0 hits_per_4=461.6 frames_per_sample=2958
+query wrap=true objects=338 shape=one_cell scenario=camera_teleport path=flat ns_per_4_passes=5547.7 candidates_per_4=1352.0 exact_tests_per_4=1352.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=2958
+query wrap=true objects=338 shape=one_cell scenario=camera_teleport path=indexed ns_per_4_passes=30.5 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=2958
+query wrap=true objects=338 shape=one_cell scenario=camera_teleport path=selected ns_per_4_passes=30.6 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=2958
+query wrap=true objects=338 shape=one_cell scenario=camera_teleport path=cells ns_per_4_passes=27.0 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=2958
+update wrap=true objects=338 shape=one_cell motion=within_cell flat_ns_per_object=6.3 indexed_ns_per_object=28.3 includes_cached_bounds=true allocations=0
+update wrap=true objects=338 shape=one_cell motion=crossing_cells flat_ns_per_object=6.3 indexed_ns_per_object=96.1 includes_cached_bounds=true allocations=0
+update wrap=true objects=338 shape=one_cell motion=teleport flat_ns_per_object=6.3 indexed_ns_per_object=102.3 includes_cached_bounds=true allocations=0
+lifecycle wrap=true objects=338 shape=one_cell flat_remove_add_ns_per_object=2.9 indexed_remove_add_ns_per_object=91.4 reserved=true
+storage wrap=true objects=16384 shape=sparse index_capacity_bytes=4030920 flat_equivalent_capacity_bytes=393472 live_nodes=32767 max_nodes=32767
+query wrap=true objects=16384 shape=sparse scenario=camera_pan path=flat ns_per_4_passes=315741.1 candidates_per_4=65536.0 exact_tests_per_4=65536.0 node_tests_per_4=0.0 hits_per_4=17.0 frames_per_sample=61
+query wrap=true objects=16384 shape=sparse scenario=camera_pan path=indexed ns_per_4_passes=3273.9 candidates_per_4=30.0 exact_tests_per_4=24.0 node_tests_per_4=238.0 hits_per_4=17.0 frames_per_sample=61
+query wrap=true objects=16384 shape=sparse scenario=camera_pan path=selected ns_per_4_passes=3243.2 candidates_per_4=30.0 exact_tests_per_4=24.0 node_tests_per_4=238.0 hits_per_4=17.0 frames_per_sample=61
+query wrap=true objects=16384 shape=sparse scenario=camera_pan path=cells ns_per_4_passes=3267.8 candidates_per_4=30.0 exact_tests_per_4=24.0 node_tests_per_4=238.0 hits_per_4=17.0 frames_per_sample=61
+query wrap=true objects=16384 shape=sparse scenario=camera_teleport path=flat ns_per_4_passes=267812.1 candidates_per_4=65536.0 exact_tests_per_4=65536.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=true objects=16384 shape=sparse scenario=camera_teleport path=indexed ns_per_4_passes=30.7 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=true objects=16384 shape=sparse scenario=camera_teleport path=selected ns_per_4_passes=31.4 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=true objects=16384 shape=sparse scenario=camera_teleport path=cells ns_per_4_passes=27.3 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+update wrap=true objects=16384 shape=sparse motion=within_cell flat_ns_per_object=6.4 indexed_ns_per_object=26.7 includes_cached_bounds=true allocations=0
+update wrap=true objects=16384 shape=sparse motion=crossing_cells flat_ns_per_object=6.4 indexed_ns_per_object=177.6 includes_cached_bounds=true allocations=0
+update wrap=true objects=16384 shape=sparse motion=teleport flat_ns_per_object=6.3 indexed_ns_per_object=162.2 includes_cached_bounds=true allocations=0
+lifecycle wrap=true objects=16384 shape=sparse flat_remove_add_ns_per_object=3.5 indexed_remove_add_ns_per_object=146.0 reserved=true
+storage wrap=true objects=65536 shape=sparse index_capacity_bytes=16122312 flat_equivalent_capacity_bytes=1573120 live_nodes=131071 max_nodes=131071
+query wrap=true objects=65536 shape=sparse scenario=camera_pan path=flat ns_per_4_passes=1263174.4 candidates_per_4=262144.0 exact_tests_per_4=262144.0 node_tests_per_4=0.0 hits_per_4=39.0 frames_per_sample=16
+query wrap=true objects=65536 shape=sparse scenario=camera_pan path=indexed ns_per_4_passes=5552.1 candidates_per_4=70.0 exact_tests_per_4=52.0 node_tests_per_4=358.5 hits_per_4=39.0 frames_per_sample=16
+query wrap=true objects=65536 shape=sparse scenario=camera_pan path=selected ns_per_4_passes=5479.2 candidates_per_4=70.0 exact_tests_per_4=52.0 node_tests_per_4=358.5 hits_per_4=39.0 frames_per_sample=16
+query wrap=true objects=65536 shape=sparse scenario=camera_pan path=cells ns_per_4_passes=5466.1 candidates_per_4=70.0 exact_tests_per_4=52.0 node_tests_per_4=358.5 hits_per_4=39.0 frames_per_sample=16
+query wrap=true objects=65536 shape=sparse scenario=camera_teleport path=flat ns_per_4_passes=1076549.5 candidates_per_4=262144.0 exact_tests_per_4=262144.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=16
+query wrap=true objects=65536 shape=sparse scenario=camera_teleport path=indexed ns_per_4_passes=33.9 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=16
+query wrap=true objects=65536 shape=sparse scenario=camera_teleport path=selected ns_per_4_passes=33.9 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=16
+query wrap=true objects=65536 shape=sparse scenario=camera_teleport path=cells ns_per_4_passes=31.3 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=16
+update wrap=true objects=65536 shape=sparse motion=within_cell flat_ns_per_object=6.4 indexed_ns_per_object=27.0 includes_cached_bounds=true allocations=0
+update wrap=true objects=65536 shape=sparse motion=crossing_cells flat_ns_per_object=6.3 indexed_ns_per_object=211.3 includes_cached_bounds=true allocations=0
+update wrap=true objects=65536 shape=sparse motion=teleport flat_ns_per_object=6.3 indexed_ns_per_object=204.7 includes_cached_bounds=true allocations=0
+lifecycle wrap=true objects=65536 shape=sparse flat_remove_add_ns_per_object=5.0 indexed_remove_add_ns_per_object=190.8 reserved=true
+storage wrap=true objects=16384 shape=dense index_capacity_bytes=4030920 flat_equivalent_capacity_bytes=393472 live_nodes=32767 max_nodes=32767
+query wrap=true objects=16384 shape=dense scenario=camera_pan path=flat ns_per_4_passes=734832.6 candidates_per_4=65536.0 exact_tests_per_4=65536.0 node_tests_per_4=0.0 hits_per_4=43522.5 frames_per_sample=61
+query wrap=true objects=16384 shape=dense scenario=camera_pan path=indexed ns_per_4_passes=506993.2 candidates_per_4=51200.0 exact_tests_per_4=21376.0 node_tests_per_4=74.3 hits_per_4=43522.5 frames_per_sample=61
+query wrap=true objects=16384 shape=dense scenario=camera_pan path=selected ns_per_4_passes=512956.3 candidates_per_4=51200.0 exact_tests_per_4=21376.0 node_tests_per_4=74.3 hits_per_4=43522.5 frames_per_sample=61
+query wrap=true objects=16384 shape=dense scenario=camera_pan path=cells ns_per_4_passes=668787.6 candidates_per_4=57344.0 exact_tests_per_4=37376.0 node_tests_per_4=26.0 hits_per_4=43522.5 frames_per_sample=61
+query wrap=true objects=16384 shape=dense scenario=camera_teleport path=flat ns_per_4_passes=274655.0 candidates_per_4=65536.0 exact_tests_per_4=65536.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=true objects=16384 shape=dense scenario=camera_teleport path=indexed ns_per_4_passes=31.4 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=true objects=16384 shape=dense scenario=camera_teleport path=selected ns_per_4_passes=33.5 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=true objects=16384 shape=dense scenario=camera_teleport path=cells ns_per_4_passes=28.7 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+update wrap=true objects=16384 shape=dense motion=within_cell flat_ns_per_object=6.5 indexed_ns_per_object=28.0 includes_cached_bounds=true allocations=0
+update wrap=true objects=16384 shape=dense motion=crossing_cells flat_ns_per_object=6.8 indexed_ns_per_object=159.8 includes_cached_bounds=true allocations=0
+update wrap=true objects=16384 shape=dense motion=teleport flat_ns_per_object=6.5 indexed_ns_per_object=152.2 includes_cached_bounds=true allocations=0
+lifecycle wrap=true objects=16384 shape=dense flat_remove_add_ns_per_object=4.1 indexed_remove_add_ns_per_object=140.8 reserved=true
+storage wrap=true objects=65536 shape=dense index_capacity_bytes=16122312 flat_equivalent_capacity_bytes=1573120 live_nodes=131071 max_nodes=131071
+query wrap=true objects=65536 shape=dense scenario=camera_pan path=flat ns_per_4_passes=2530080.8 candidates_per_4=262144.0 exact_tests_per_4=262144.0 node_tests_per_4=0.0 hits_per_4=126791.9 frames_per_sample=16
+query wrap=true objects=65536 shape=dense scenario=camera_pan path=indexed ns_per_4_passes=1689835.9 candidates_per_4=151808.0 exact_tests_per_4=53376.0 node_tests_per_4=215.5 hits_per_4=126791.9 frames_per_sample=16
+query wrap=true objects=65536 shape=dense scenario=camera_pan path=selected ns_per_4_passes=1622507.8 candidates_per_4=151808.0 exact_tests_per_4=53376.0 node_tests_per_4=215.5 hits_per_4=126791.9 frames_per_sample=16
+query wrap=true objects=65536 shape=dense scenario=camera_pan path=cells ns_per_4_passes=2108630.3 candidates_per_4=184320.0 exact_tests_per_4=102912.0 node_tests_per_4=88.0 hits_per_4=126791.9 frames_per_sample=16
+query wrap=true objects=65536 shape=dense scenario=camera_teleport path=flat ns_per_4_passes=1086976.6 candidates_per_4=262144.0 exact_tests_per_4=262144.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=16
+query wrap=true objects=65536 shape=dense scenario=camera_teleport path=indexed ns_per_4_passes=36.4 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=16
+query wrap=true objects=65536 shape=dense scenario=camera_teleport path=selected ns_per_4_passes=33.9 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=16
+query wrap=true objects=65536 shape=dense scenario=camera_teleport path=cells ns_per_4_passes=28.6 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=16
+update wrap=true objects=65536 shape=dense motion=within_cell flat_ns_per_object=6.6 indexed_ns_per_object=28.7 includes_cached_bounds=true allocations=0
+update wrap=true objects=65536 shape=dense motion=crossing_cells flat_ns_per_object=6.6 indexed_ns_per_object=179.7 includes_cached_bounds=true allocations=0
+update wrap=true objects=65536 shape=dense motion=teleport flat_ns_per_object=6.6 indexed_ns_per_object=172.8 includes_cached_bounds=true allocations=0
+lifecycle wrap=true objects=65536 shape=dense flat_remove_add_ns_per_object=5.3 indexed_remove_add_ns_per_object=160.3 reserved=true
+storage wrap=true objects=16384 shape=one_cell index_capacity_bytes=4030920 flat_equivalent_capacity_bytes=393472 live_nodes=32767 max_nodes=32767
+query wrap=true objects=16384 shape=one_cell scenario=camera_pan path=flat ns_per_4_passes=614845.6 candidates_per_4=65536.0 exact_tests_per_4=65536.0 node_tests_per_4=0.0 hits_per_4=22182.5 frames_per_sample=61
+query wrap=true objects=16384 shape=one_cell scenario=camera_pan path=indexed ns_per_4_passes=767751.4 candidates_per_4=60932.0 exact_tests_per_4=58693.3 node_tests_per_4=28.0 hits_per_4=22182.5 frames_per_sample=61
+query wrap=true objects=16384 shape=one_cell scenario=camera_pan path=selected ns_per_4_passes=762156.4 candidates_per_4=60932.0 exact_tests_per_4=58693.3 node_tests_per_4=28.0 hits_per_4=22182.5 frames_per_sample=61
+query wrap=true objects=16384 shape=one_cell scenario=camera_pan path=cells ns_per_4_passes=834758.9 candidates_per_4=65536.0 exact_tests_per_4=65536.0 node_tests_per_4=4.0 hits_per_4=22182.5 frames_per_sample=61
+query wrap=true objects=16384 shape=one_cell scenario=camera_teleport path=flat ns_per_4_passes=270443.3 candidates_per_4=65536.0 exact_tests_per_4=65536.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=true objects=16384 shape=one_cell scenario=camera_teleport path=indexed ns_per_4_passes=31.4 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=true objects=16384 shape=one_cell scenario=camera_teleport path=selected ns_per_4_passes=32.1 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=true objects=16384 shape=one_cell scenario=camera_teleport path=cells ns_per_4_passes=28.0 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+update wrap=true objects=16384 shape=one_cell motion=within_cell flat_ns_per_object=6.5 indexed_ns_per_object=39.2 includes_cached_bounds=true allocations=0
+update wrap=true objects=16384 shape=one_cell motion=crossing_cells flat_ns_per_object=6.5 indexed_ns_per_object=168.5 includes_cached_bounds=true allocations=0
+update wrap=true objects=16384 shape=one_cell motion=teleport flat_ns_per_object=6.5 indexed_ns_per_object=186.1 includes_cached_bounds=true allocations=0
+lifecycle wrap=true objects=16384 shape=one_cell flat_remove_add_ns_per_object=3.8 indexed_remove_add_ns_per_object=159.2 reserved=true
+object_visibility_benchmark synthetic=true mode=ReleaseFast arch=aarch64 wrap=false samples=9 small_scene_threshold=64 node_bytes=72 max_key_bits=131 cpu_queries_only=true
+storage wrap=false objects=1 shape=dense index_capacity_bytes=692 flat_equivalent_capacity_bytes=272 live_nodes=1 max_nodes=1
+query wrap=false objects=1 shape=dense scenario=camera_pan path=flat ns_per_4_passes=45.8 candidates_per_4=4.0 exact_tests_per_4=4.0 node_tests_per_4=0.0 hits_per_4=4.0 frames_per_sample=20000
+query wrap=false objects=1 shape=dense scenario=camera_pan path=indexed ns_per_4_passes=47.3 candidates_per_4=4.0 exact_tests_per_4=4.0 node_tests_per_4=0.0 hits_per_4=4.0 frames_per_sample=20000
+query wrap=false objects=1 shape=dense scenario=camera_pan path=selected ns_per_4_passes=45.3 candidates_per_4=4.0 exact_tests_per_4=4.0 node_tests_per_4=0.0 hits_per_4=4.0 frames_per_sample=20000
+query wrap=false objects=1 shape=dense scenario=camera_pan path=cells ns_per_4_passes=45.9 candidates_per_4=4.0 exact_tests_per_4=4.0 node_tests_per_4=0.0 hits_per_4=4.0 frames_per_sample=20000
+query wrap=false objects=1 shape=dense scenario=camera_teleport path=flat ns_per_4_passes=11.9 candidates_per_4=4.0 exact_tests_per_4=4.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=false objects=1 shape=dense scenario=camera_teleport path=indexed ns_per_4_passes=19.2 candidates_per_4=4.0 exact_tests_per_4=4.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=false objects=1 shape=dense scenario=camera_teleport path=selected ns_per_4_passes=12.4 candidates_per_4=4.0 exact_tests_per_4=4.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=false objects=1 shape=dense scenario=camera_teleport path=cells ns_per_4_passes=14.8 candidates_per_4=4.0 exact_tests_per_4=4.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+update wrap=false objects=1 shape=dense motion=within_cell flat_ns_per_object=7.1 indexed_ns_per_object=14.0 includes_cached_bounds=true allocations=0
+update wrap=false objects=1 shape=dense motion=crossing_cells flat_ns_per_object=7.1 indexed_ns_per_object=15.3 includes_cached_bounds=true allocations=0
+update wrap=false objects=1 shape=dense motion=teleport flat_ns_per_object=7.8 indexed_ns_per_object=15.8 includes_cached_bounds=true allocations=0
+lifecycle wrap=false objects=1 shape=dense flat_remove_add_ns_per_object=2.2 indexed_remove_add_ns_per_object=10.8 reserved=true
+storage wrap=false objects=5 shape=dense index_capacity_bytes=1676 flat_equivalent_capacity_bytes=368 live_nodes=9 max_nodes=9
+query wrap=false objects=5 shape=dense scenario=camera_pan path=flat ns_per_4_passes=224.6 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=0.0 hits_per_4=20.0 frames_per_sample=20000
+query wrap=false objects=5 shape=dense scenario=camera_pan path=indexed ns_per_4_passes=163.9 candidates_per_4=20.0 exact_tests_per_4=4.0 node_tests_per_4=8.0 hits_per_4=20.0 frames_per_sample=20000
+query wrap=false objects=5 shape=dense scenario=camera_pan path=selected ns_per_4_passes=221.7 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=0.0 hits_per_4=20.0 frames_per_sample=20000
+query wrap=false objects=5 shape=dense scenario=camera_pan path=cells ns_per_4_passes=165.4 candidates_per_4=20.0 exact_tests_per_4=4.0 node_tests_per_4=8.0 hits_per_4=20.0 frames_per_sample=20000
+query wrap=false objects=5 shape=dense scenario=camera_teleport path=flat ns_per_4_passes=43.6 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=false objects=5 shape=dense scenario=camera_teleport path=indexed ns_per_4_passes=21.6 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=false objects=5 shape=dense scenario=camera_teleport path=selected ns_per_4_passes=43.8 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=false objects=5 shape=dense scenario=camera_teleport path=cells ns_per_4_passes=17.1 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=20000
+update wrap=false objects=5 shape=dense motion=within_cell flat_ns_per_object=6.3 indexed_ns_per_object=23.0 includes_cached_bounds=true allocations=0
+update wrap=false objects=5 shape=dense motion=crossing_cells flat_ns_per_object=6.3 indexed_ns_per_object=58.9 includes_cached_bounds=true allocations=0
+update wrap=false objects=5 shape=dense motion=teleport flat_ns_per_object=6.4 indexed_ns_per_object=54.9 includes_cached_bounds=true allocations=0
+lifecycle wrap=false objects=5 shape=dense flat_remove_add_ns_per_object=4.4 indexed_remove_add_ns_per_object=35.1 reserved=true
+storage wrap=false objects=5 shape=one_cell index_capacity_bytes=1676 flat_equivalent_capacity_bytes=368 live_nodes=9 max_nodes=9
+query wrap=false objects=5 shape=one_cell scenario=camera_pan path=flat ns_per_4_passes=141.7 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=0.0 hits_per_4=7.5 frames_per_sample=20000
+query wrap=false objects=5 shape=one_cell scenario=camera_pan path=indexed ns_per_4_passes=352.0 candidates_per_4=15.5 exact_tests_per_4=15.5 node_tests_per_4=16.0 hits_per_4=7.5 frames_per_sample=20000
+query wrap=false objects=5 shape=one_cell scenario=camera_pan path=selected ns_per_4_passes=142.6 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=0.0 hits_per_4=7.5 frames_per_sample=20000
+query wrap=false objects=5 shape=one_cell scenario=camera_pan path=cells ns_per_4_passes=213.3 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=4.0 hits_per_4=7.5 frames_per_sample=20000
+query wrap=false objects=5 shape=one_cell scenario=camera_teleport path=flat ns_per_4_passes=42.9 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=false objects=5 shape=one_cell scenario=camera_teleport path=indexed ns_per_4_passes=21.0 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=false objects=5 shape=one_cell scenario=camera_teleport path=selected ns_per_4_passes=43.5 candidates_per_4=20.0 exact_tests_per_4=20.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=false objects=5 shape=one_cell scenario=camera_teleport path=cells ns_per_4_passes=17.4 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=20000
+update wrap=false objects=5 shape=one_cell motion=within_cell flat_ns_per_object=6.7 indexed_ns_per_object=24.0 includes_cached_bounds=true allocations=0
+update wrap=false objects=5 shape=one_cell motion=crossing_cells flat_ns_per_object=6.3 indexed_ns_per_object=56.0 includes_cached_bounds=true allocations=0
+update wrap=false objects=5 shape=one_cell motion=teleport flat_ns_per_object=6.5 indexed_ns_per_object=56.9 includes_cached_bounds=true allocations=0
+lifecycle wrap=false objects=5 shape=one_cell flat_remove_add_ns_per_object=4.4 indexed_remove_add_ns_per_object=37.3 reserved=true
+storage wrap=false objects=16 shape=one_cell index_capacity_bytes=4392 flat_equivalent_capacity_bytes=640 live_nodes=31 max_nodes=31
+query wrap=false objects=16 shape=one_cell scenario=camera_pan path=flat ns_per_4_passes=389.0 candidates_per_4=64.0 exact_tests_per_4=64.0 node_tests_per_4=0.0 hits_per_4=19.5 frames_per_sample=20000
+query wrap=false objects=16 shape=one_cell scenario=camera_pan path=indexed ns_per_4_passes=642.5 candidates_per_4=44.0 exact_tests_per_4=37.5 node_tests_per_4=28.0 hits_per_4=19.5 frames_per_sample=20000
+query wrap=false objects=16 shape=one_cell scenario=camera_pan path=selected ns_per_4_passes=385.8 candidates_per_4=64.0 exact_tests_per_4=64.0 node_tests_per_4=0.0 hits_per_4=19.5 frames_per_sample=20000
+query wrap=false objects=16 shape=one_cell scenario=camera_pan path=cells ns_per_4_passes=473.6 candidates_per_4=64.0 exact_tests_per_4=64.0 node_tests_per_4=4.0 hits_per_4=19.5 frames_per_sample=20000
+query wrap=false objects=16 shape=one_cell scenario=camera_teleport path=flat ns_per_4_passes=136.1 candidates_per_4=64.0 exact_tests_per_4=64.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=false objects=16 shape=one_cell scenario=camera_teleport path=indexed ns_per_4_passes=21.0 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=false objects=16 shape=one_cell scenario=camera_teleport path=selected ns_per_4_passes=136.0 candidates_per_4=64.0 exact_tests_per_4=64.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=false objects=16 shape=one_cell scenario=camera_teleport path=cells ns_per_4_passes=16.8 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=20000
+update wrap=false objects=16 shape=one_cell motion=within_cell flat_ns_per_object=6.1 indexed_ns_per_object=26.4 includes_cached_bounds=true allocations=0
+update wrap=false objects=16 shape=one_cell motion=crossing_cells flat_ns_per_object=6.1 indexed_ns_per_object=76.1 includes_cached_bounds=true allocations=0
+update wrap=false objects=16 shape=one_cell motion=teleport flat_ns_per_object=6.1 indexed_ns_per_object=80.4 includes_cached_bounds=true allocations=0
+lifecycle wrap=false objects=16 shape=one_cell flat_remove_add_ns_per_object=2.8 indexed_remove_add_ns_per_object=64.5 reserved=true
+storage wrap=false objects=32 shape=one_cell index_capacity_bytes=8328 flat_equivalent_capacity_bytes=1024 live_nodes=63 max_nodes=63
+query wrap=false objects=32 shape=one_cell scenario=camera_pan path=flat ns_per_4_passes=788.8 candidates_per_4=128.0 exact_tests_per_4=128.0 node_tests_per_4=0.0 hits_per_4=43.5 frames_per_sample=20000
+query wrap=false objects=32 shape=one_cell scenario=camera_pan path=indexed ns_per_4_passes=993.4 candidates_per_4=96.0 exact_tests_per_4=86.3 node_tests_per_4=28.0 hits_per_4=43.5 frames_per_sample=20000
+query wrap=false objects=32 shape=one_cell scenario=camera_pan path=selected ns_per_4_passes=788.6 candidates_per_4=128.0 exact_tests_per_4=128.0 node_tests_per_4=0.0 hits_per_4=43.5 frames_per_sample=20000
+query wrap=false objects=32 shape=one_cell scenario=camera_pan path=cells ns_per_4_passes=904.0 candidates_per_4=128.0 exact_tests_per_4=128.0 node_tests_per_4=4.0 hits_per_4=43.5 frames_per_sample=20000
+query wrap=false objects=32 shape=one_cell scenario=camera_teleport path=flat ns_per_4_passes=271.4 candidates_per_4=128.0 exact_tests_per_4=128.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=false objects=32 shape=one_cell scenario=camera_teleport path=indexed ns_per_4_passes=20.8 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=false objects=32 shape=one_cell scenario=camera_teleport path=selected ns_per_4_passes=271.2 candidates_per_4=128.0 exact_tests_per_4=128.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=20000
+query wrap=false objects=32 shape=one_cell scenario=camera_teleport path=cells ns_per_4_passes=16.9 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=20000
+update wrap=false objects=32 shape=one_cell motion=within_cell flat_ns_per_object=6.0 indexed_ns_per_object=26.8 includes_cached_bounds=true allocations=0
+update wrap=false objects=32 shape=one_cell motion=crossing_cells flat_ns_per_object=6.1 indexed_ns_per_object=86.0 includes_cached_bounds=true allocations=0
+update wrap=false objects=32 shape=one_cell motion=teleport flat_ns_per_object=6.1 indexed_ns_per_object=88.5 includes_cached_bounds=true allocations=0
+lifecycle wrap=false objects=32 shape=one_cell flat_remove_add_ns_per_object=2.8 indexed_remove_add_ns_per_object=73.9 reserved=true
+storage wrap=false objects=64 shape=one_cell index_capacity_bytes=16200 flat_equivalent_capacity_bytes=1792 live_nodes=127 max_nodes=127
+query wrap=false objects=64 shape=one_cell scenario=camera_pan path=flat ns_per_4_passes=1618.0 candidates_per_4=256.0 exact_tests_per_4=256.0 node_tests_per_4=0.0 hits_per_4=88.6 frames_per_sample=15625
+query wrap=false objects=64 shape=one_cell scenario=camera_pan path=indexed ns_per_4_passes=1646.6 candidates_per_4=196.0 exact_tests_per_4=176.5 node_tests_per_4=28.0 hits_per_4=88.6 frames_per_sample=15625
+query wrap=false objects=64 shape=one_cell scenario=camera_pan path=selected ns_per_4_passes=1614.5 candidates_per_4=256.0 exact_tests_per_4=256.0 node_tests_per_4=0.0 hits_per_4=88.6 frames_per_sample=15625
+query wrap=false objects=64 shape=one_cell scenario=camera_pan path=cells ns_per_4_passes=1784.5 candidates_per_4=256.0 exact_tests_per_4=256.0 node_tests_per_4=4.0 hits_per_4=88.6 frames_per_sample=15625
+query wrap=false objects=64 shape=one_cell scenario=camera_teleport path=flat ns_per_4_passes=544.9 candidates_per_4=256.0 exact_tests_per_4=256.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=15625
+query wrap=false objects=64 shape=one_cell scenario=camera_teleport path=indexed ns_per_4_passes=21.2 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=15625
+query wrap=false objects=64 shape=one_cell scenario=camera_teleport path=selected ns_per_4_passes=544.9 candidates_per_4=256.0 exact_tests_per_4=256.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=15625
+query wrap=false objects=64 shape=one_cell scenario=camera_teleport path=cells ns_per_4_passes=16.8 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=15625
+update wrap=false objects=64 shape=one_cell motion=within_cell flat_ns_per_object=6.3 indexed_ns_per_object=27.9 includes_cached_bounds=true allocations=0
+update wrap=false objects=64 shape=one_cell motion=crossing_cells flat_ns_per_object=6.3 indexed_ns_per_object=88.3 includes_cached_bounds=true allocations=0
+update wrap=false objects=64 shape=one_cell motion=teleport flat_ns_per_object=6.3 indexed_ns_per_object=96.4 includes_cached_bounds=true allocations=0
+lifecycle wrap=false objects=64 shape=one_cell flat_remove_add_ns_per_object=2.9 indexed_remove_add_ns_per_object=81.3 reserved=true
+storage wrap=false objects=338 shape=dense index_capacity_bytes=83604 flat_equivalent_capacity_bytes=8368 live_nodes=675 max_nodes=675
+query wrap=false objects=338 shape=dense scenario=camera_pan path=flat ns_per_4_passes=13885.7 candidates_per_4=1352.0 exact_tests_per_4=1352.0 node_tests_per_4=0.0 hits_per_4=1216.5 frames_per_sample=2958
+query wrap=false objects=338 shape=dense scenario=camera_pan path=indexed ns_per_4_passes=5445.0 candidates_per_4=1352.0 exact_tests_per_4=338.0 node_tests_per_4=12.0 hits_per_4=1216.5 frames_per_sample=2958
+query wrap=false objects=338 shape=dense scenario=camera_pan path=selected ns_per_4_passes=5429.0 candidates_per_4=1352.0 exact_tests_per_4=338.0 node_tests_per_4=12.0 hits_per_4=1216.5 frames_per_sample=2958
+query wrap=false objects=338 shape=dense scenario=camera_pan path=cells ns_per_4_passes=5456.1 candidates_per_4=1352.0 exact_tests_per_4=338.0 node_tests_per_4=12.0 hits_per_4=1216.5 frames_per_sample=2958
+query wrap=false objects=338 shape=dense scenario=camera_teleport path=flat ns_per_4_passes=2865.8 candidates_per_4=1352.0 exact_tests_per_4=1352.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=2958
+query wrap=false objects=338 shape=dense scenario=camera_teleport path=indexed ns_per_4_passes=20.5 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=2958
+query wrap=false objects=338 shape=dense scenario=camera_teleport path=selected ns_per_4_passes=20.8 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=2958
+query wrap=false objects=338 shape=dense scenario=camera_teleport path=cells ns_per_4_passes=16.9 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=2958
+update wrap=false objects=338 shape=dense motion=within_cell flat_ns_per_object=6.0 indexed_ns_per_object=24.8 includes_cached_bounds=true allocations=0
+update wrap=false objects=338 shape=dense motion=crossing_cells flat_ns_per_object=6.0 indexed_ns_per_object=92.6 includes_cached_bounds=true allocations=0
+update wrap=false objects=338 shape=dense motion=teleport flat_ns_per_object=6.0 indexed_ns_per_object=87.7 includes_cached_bounds=true allocations=0
+lifecycle wrap=false objects=338 shape=dense flat_remove_add_ns_per_object=3.0 indexed_remove_add_ns_per_object=77.7 reserved=true
+storage wrap=false objects=338 shape=one_cell index_capacity_bytes=83604 flat_equivalent_capacity_bytes=8368 live_nodes=675 max_nodes=675
+query wrap=false objects=338 shape=one_cell scenario=camera_pan path=flat ns_per_4_passes=8985.0 candidates_per_4=1352.0 exact_tests_per_4=1352.0 node_tests_per_4=0.0 hits_per_4=461.6 frames_per_sample=2958
+query wrap=false objects=338 shape=one_cell scenario=camera_pan path=indexed ns_per_4_passes=8132.7 candidates_per_4=1189.3 exact_tests_per_4=1108.3 node_tests_per_4=28.0 hits_per_4=461.6 frames_per_sample=2958
+query wrap=false objects=338 shape=one_cell scenario=camera_pan path=selected ns_per_4_passes=8023.1 candidates_per_4=1189.3 exact_tests_per_4=1108.3 node_tests_per_4=28.0 hits_per_4=461.6 frames_per_sample=2958
+query wrap=false objects=338 shape=one_cell scenario=camera_pan path=cells ns_per_4_passes=9140.3 candidates_per_4=1352.0 exact_tests_per_4=1352.0 node_tests_per_4=4.0 hits_per_4=461.6 frames_per_sample=2958
+query wrap=false objects=338 shape=one_cell scenario=camera_teleport path=flat ns_per_4_passes=2881.7 candidates_per_4=1352.0 exact_tests_per_4=1352.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=2958
+query wrap=false objects=338 shape=one_cell scenario=camera_teleport path=indexed ns_per_4_passes=20.7 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=2958
+query wrap=false objects=338 shape=one_cell scenario=camera_teleport path=selected ns_per_4_passes=21.1 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=2958
+query wrap=false objects=338 shape=one_cell scenario=camera_teleport path=cells ns_per_4_passes=17.0 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=2958
+update wrap=false objects=338 shape=one_cell motion=within_cell flat_ns_per_object=6.0 indexed_ns_per_object=27.2 includes_cached_bounds=true allocations=0
+update wrap=false objects=338 shape=one_cell motion=crossing_cells flat_ns_per_object=6.1 indexed_ns_per_object=96.8 includes_cached_bounds=true allocations=0
+update wrap=false objects=338 shape=one_cell motion=teleport flat_ns_per_object=6.0 indexed_ns_per_object=102.2 includes_cached_bounds=true allocations=0
+lifecycle wrap=false objects=338 shape=one_cell flat_remove_add_ns_per_object=3.0 indexed_remove_add_ns_per_object=92.0 reserved=true
+storage wrap=false objects=16384 shape=sparse index_capacity_bytes=4030920 flat_equivalent_capacity_bytes=393472 live_nodes=32767 max_nodes=32767
+query wrap=false objects=16384 shape=sparse scenario=camera_pan path=flat ns_per_4_passes=214559.4 candidates_per_4=65536.0 exact_tests_per_4=65536.0 node_tests_per_4=0.0 hits_per_4=17.0 frames_per_sample=61
+query wrap=false objects=16384 shape=sparse scenario=camera_pan path=indexed ns_per_4_passes=2784.8 candidates_per_4=30.0 exact_tests_per_4=24.0 node_tests_per_4=238.0 hits_per_4=17.0 frames_per_sample=61
+query wrap=false objects=16384 shape=sparse scenario=camera_pan path=selected ns_per_4_passes=2769.8 candidates_per_4=30.0 exact_tests_per_4=24.0 node_tests_per_4=238.0 hits_per_4=17.0 frames_per_sample=61
+query wrap=false objects=16384 shape=sparse scenario=camera_pan path=cells ns_per_4_passes=2804.0 candidates_per_4=30.0 exact_tests_per_4=24.0 node_tests_per_4=238.0 hits_per_4=17.0 frames_per_sample=61
+query wrap=false objects=16384 shape=sparse scenario=camera_teleport path=flat ns_per_4_passes=139234.3 candidates_per_4=65536.0 exact_tests_per_4=65536.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=false objects=16384 shape=sparse scenario=camera_teleport path=indexed ns_per_4_passes=21.2 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=false objects=16384 shape=sparse scenario=camera_teleport path=selected ns_per_4_passes=21.2 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=false objects=16384 shape=sparse scenario=camera_teleport path=cells ns_per_4_passes=17.1 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+update wrap=false objects=16384 shape=sparse motion=within_cell flat_ns_per_object=6.1 indexed_ns_per_object=26.1 includes_cached_bounds=true allocations=0
+update wrap=false objects=16384 shape=sparse motion=crossing_cells flat_ns_per_object=6.0 indexed_ns_per_object=173.5 includes_cached_bounds=true allocations=0
+update wrap=false objects=16384 shape=sparse motion=teleport flat_ns_per_object=6.1 indexed_ns_per_object=167.9 includes_cached_bounds=true allocations=0
+lifecycle wrap=false objects=16384 shape=sparse flat_remove_add_ns_per_object=3.9 indexed_remove_add_ns_per_object=148.7 reserved=true
+storage wrap=false objects=65536 shape=sparse index_capacity_bytes=16122312 flat_equivalent_capacity_bytes=1573120 live_nodes=131071 max_nodes=131071
+query wrap=false objects=65536 shape=sparse scenario=camera_pan path=flat ns_per_4_passes=869520.8 candidates_per_4=262144.0 exact_tests_per_4=262144.0 node_tests_per_4=0.0 hits_per_4=39.0 frames_per_sample=16
+query wrap=false objects=65536 shape=sparse scenario=camera_pan path=indexed ns_per_4_passes=4723.9 candidates_per_4=70.0 exact_tests_per_4=52.0 node_tests_per_4=358.5 hits_per_4=39.0 frames_per_sample=16
+query wrap=false objects=65536 shape=sparse scenario=camera_pan path=selected ns_per_4_passes=4609.4 candidates_per_4=70.0 exact_tests_per_4=52.0 node_tests_per_4=358.5 hits_per_4=39.0 frames_per_sample=16
+query wrap=false objects=65536 shape=sparse scenario=camera_pan path=cells ns_per_4_passes=4645.9 candidates_per_4=70.0 exact_tests_per_4=52.0 node_tests_per_4=358.5 hits_per_4=39.0 frames_per_sample=16
+query wrap=false objects=65536 shape=sparse scenario=camera_teleport path=flat ns_per_4_passes=560033.8 candidates_per_4=262144.0 exact_tests_per_4=262144.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=16
+query wrap=false objects=65536 shape=sparse scenario=camera_teleport path=indexed ns_per_4_passes=23.4 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=16
+query wrap=false objects=65536 shape=sparse scenario=camera_teleport path=selected ns_per_4_passes=23.4 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=16
+query wrap=false objects=65536 shape=sparse scenario=camera_teleport path=cells ns_per_4_passes=18.3 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=16
+update wrap=false objects=65536 shape=sparse motion=within_cell flat_ns_per_object=6.1 indexed_ns_per_object=26.9 includes_cached_bounds=true allocations=0
+update wrap=false objects=65536 shape=sparse motion=crossing_cells flat_ns_per_object=6.0 indexed_ns_per_object=213.5 includes_cached_bounds=true allocations=0
+update wrap=false objects=65536 shape=sparse motion=teleport flat_ns_per_object=6.0 indexed_ns_per_object=207.3 includes_cached_bounds=true allocations=0
+lifecycle wrap=false objects=65536 shape=sparse flat_remove_add_ns_per_object=5.2 indexed_remove_add_ns_per_object=191.3 reserved=true
+storage wrap=false objects=16384 shape=dense index_capacity_bytes=4030920 flat_equivalent_capacity_bytes=393472 live_nodes=32767 max_nodes=32767
+query wrap=false objects=16384 shape=dense scenario=camera_pan path=flat ns_per_4_passes=554882.5 candidates_per_4=65536.0 exact_tests_per_4=65536.0 node_tests_per_4=0.0 hits_per_4=43522.5 frames_per_sample=61
+query wrap=false objects=16384 shape=dense scenario=camera_pan path=indexed ns_per_4_passes=464270.5 candidates_per_4=51200.0 exact_tests_per_4=21376.0 node_tests_per_4=74.3 hits_per_4=43522.5 frames_per_sample=61
+query wrap=false objects=16384 shape=dense scenario=camera_pan path=selected ns_per_4_passes=460728.1 candidates_per_4=51200.0 exact_tests_per_4=21376.0 node_tests_per_4=74.3 hits_per_4=43522.5 frames_per_sample=61
+query wrap=false objects=16384 shape=dense scenario=camera_pan path=cells ns_per_4_passes=572515.7 candidates_per_4=57344.0 exact_tests_per_4=37376.0 node_tests_per_4=26.0 hits_per_4=43522.5 frames_per_sample=61
+query wrap=false objects=16384 shape=dense scenario=camera_teleport path=flat ns_per_4_passes=139721.3 candidates_per_4=65536.0 exact_tests_per_4=65536.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=false objects=16384 shape=dense scenario=camera_teleport path=indexed ns_per_4_passes=21.2 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=false objects=16384 shape=dense scenario=camera_teleport path=selected ns_per_4_passes=21.9 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=false objects=16384 shape=dense scenario=camera_teleport path=cells ns_per_4_passes=17.8 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+update wrap=false objects=16384 shape=dense motion=within_cell flat_ns_per_object=6.1 indexed_ns_per_object=27.5 includes_cached_bounds=true allocations=0
+update wrap=false objects=16384 shape=dense motion=crossing_cells flat_ns_per_object=6.1 indexed_ns_per_object=152.6 includes_cached_bounds=true allocations=0
+update wrap=false objects=16384 shape=dense motion=teleport flat_ns_per_object=6.1 indexed_ns_per_object=149.9 includes_cached_bounds=true allocations=0
+lifecycle wrap=false objects=16384 shape=dense flat_remove_add_ns_per_object=3.8 indexed_remove_add_ns_per_object=133.7 reserved=true
+storage wrap=false objects=65536 shape=dense index_capacity_bytes=16122312 flat_equivalent_capacity_bytes=1573120 live_nodes=131071 max_nodes=131071
+query wrap=false objects=65536 shape=dense scenario=camera_pan path=flat ns_per_4_passes=1812494.8 candidates_per_4=262144.0 exact_tests_per_4=262144.0 node_tests_per_4=0.0 hits_per_4=126791.9 frames_per_sample=16
+query wrap=false objects=65536 shape=dense scenario=camera_pan path=indexed ns_per_4_passes=1405963.6 candidates_per_4=151808.0 exact_tests_per_4=53376.0 node_tests_per_4=215.5 hits_per_4=126791.9 frames_per_sample=16
+query wrap=false objects=65536 shape=dense scenario=camera_pan path=selected ns_per_4_passes=1350057.3 candidates_per_4=151808.0 exact_tests_per_4=53376.0 node_tests_per_4=215.5 hits_per_4=126791.9 frames_per_sample=16
+query wrap=false objects=65536 shape=dense scenario=camera_pan path=cells ns_per_4_passes=1751419.3 candidates_per_4=184320.0 exact_tests_per_4=102912.0 node_tests_per_4=88.0 hits_per_4=126791.9 frames_per_sample=16
+query wrap=false objects=65536 shape=dense scenario=camera_teleport path=flat ns_per_4_passes=559903.7 candidates_per_4=262144.0 exact_tests_per_4=262144.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=16
+query wrap=false objects=65536 shape=dense scenario=camera_teleport path=indexed ns_per_4_passes=26.0 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=16
+query wrap=false objects=65536 shape=dense scenario=camera_teleport path=selected ns_per_4_passes=23.4 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=16
+query wrap=false objects=65536 shape=dense scenario=camera_teleport path=cells ns_per_4_passes=20.8 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=16
+update wrap=false objects=65536 shape=dense motion=within_cell flat_ns_per_object=6.1 indexed_ns_per_object=27.1 includes_cached_bounds=true allocations=0
+update wrap=false objects=65536 shape=dense motion=crossing_cells flat_ns_per_object=5.9 indexed_ns_per_object=169.1 includes_cached_bounds=true allocations=0
+update wrap=false objects=65536 shape=dense motion=teleport flat_ns_per_object=6.0 indexed_ns_per_object=164.2 includes_cached_bounds=true allocations=0
+lifecycle wrap=false objects=65536 shape=dense flat_remove_add_ns_per_object=5.3 indexed_remove_add_ns_per_object=154.8 reserved=true
+storage wrap=false objects=16384 shape=one_cell index_capacity_bytes=4030920 flat_equivalent_capacity_bytes=393472 live_nodes=32767 max_nodes=32767
+query wrap=false objects=16384 shape=one_cell scenario=camera_pan path=flat ns_per_4_passes=464937.9 candidates_per_4=65536.0 exact_tests_per_4=65536.0 node_tests_per_4=0.0 hits_per_4=22182.5 frames_per_sample=61
+query wrap=false objects=16384 shape=one_cell scenario=camera_pan path=indexed ns_per_4_passes=688005.5 candidates_per_4=60932.0 exact_tests_per_4=58693.3 node_tests_per_4=28.0 hits_per_4=22182.5 frames_per_sample=61
+query wrap=false objects=16384 shape=one_cell scenario=camera_pan path=selected ns_per_4_passes=688094.3 candidates_per_4=60932.0 exact_tests_per_4=58693.3 node_tests_per_4=28.0 hits_per_4=22182.5 frames_per_sample=61
+query wrap=false objects=16384 shape=one_cell scenario=camera_pan path=cells ns_per_4_passes=731073.8 candidates_per_4=65536.0 exact_tests_per_4=65536.0 node_tests_per_4=4.0 hits_per_4=22182.5 frames_per_sample=61
+query wrap=false objects=16384 shape=one_cell scenario=camera_teleport path=flat ns_per_4_passes=141312.2 candidates_per_4=65536.0 exact_tests_per_4=65536.0 node_tests_per_4=0.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=false objects=16384 shape=one_cell scenario=camera_teleport path=indexed ns_per_4_passes=22.5 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=false objects=16384 shape=one_cell scenario=camera_teleport path=selected ns_per_4_passes=22.5 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+query wrap=false objects=16384 shape=one_cell scenario=camera_teleport path=cells ns_per_4_passes=18.4 candidates_per_4=0.0 exact_tests_per_4=0.0 node_tests_per_4=4.0 hits_per_4=0.0 frames_per_sample=61
+update wrap=false objects=16384 shape=one_cell motion=within_cell flat_ns_per_object=6.1 indexed_ns_per_object=37.0 includes_cached_bounds=true allocations=0
+update wrap=false objects=16384 shape=one_cell motion=crossing_cells flat_ns_per_object=6.1 indexed_ns_per_object=163.8 includes_cached_bounds=true allocations=0
+update wrap=false objects=16384 shape=one_cell motion=teleport flat_ns_per_object=6.1 indexed_ns_per_object=178.2 includes_cached_bounds=true allocations=0
+lifecycle wrap=false objects=16384 shape=one_cell flat_remove_add_ns_per_object=3.9 indexed_remove_add_ns_per_object=160.2 reserved=true

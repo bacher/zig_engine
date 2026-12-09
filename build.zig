@@ -619,19 +619,6 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    const space_tree_unit_tests = b.addTest(.{
-        .filters = test_filters,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/engine/space_tree.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "zmath", .module = zmath.module("root") },
-                .{ .name = "debug", .module = debug_module },
-            },
-        }),
-    });
-
     const dynamic_slot_buffer_manager_unit_tests = b.addTest(.{
         .filters = test_filters,
         .root_module = b.createModule(.{
@@ -679,7 +666,6 @@ pub fn build(b: *std.Build) void {
     const run_voxel_exe_unit_tests = b.addRunArtifact(voxel_exe_unit_tests);
     b.step("test-app", "Run voxel client and application integration tests").dependOn(&run_voxel_exe_unit_tests.step);
     const run_engine_utils_unit_tests = b.addRunArtifact(engine_utils_unit_tests);
-    const run_space_tree_unit_tests = b.addRunArtifact(space_tree_unit_tests);
     const run_dynamic_slot_buffer_manager_unit_tests = b.addRunArtifact(dynamic_slot_buffer_manager_unit_tests);
     const run_voxel_utils_unit_tests = b.addRunArtifact(voxel_utils_unit_tests);
     const run_slot_buffer_manager_unit_tests = b.addRunArtifact(slot_buffer_manager_unit_tests);
@@ -772,8 +758,23 @@ pub fn build(b: *std.Build) void {
 
     const gpu_test_step = b.step("test-gpu", "Validate world pipelines and coordinate arithmetic for both compiled wrapping modes with headless Dawn");
     const render_test_step = b.step("test-render", "Run CPU coordinate, scene visibility and hierarchy tests for both wrapping modes");
+    const object_visibility_benchmark_step = b.step("bench-object-visibility", "Compare ReleaseFast flat and sparse ordinary-object visibility for both topologies");
     for (engines) |library| {
         const engine_config = library.root_module.import_table.get("engine_config").?;
+        const object_visibility_benchmark = b.addExecutable(.{
+            .name = b.fmt("object-visibility-{s}", .{library.name}),
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/engine/object_visibility_benchmark.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "engine_config", .module = engine_config },
+                    .{ .name = "zmath", .module = zmath.module("root") },
+                    .{ .name = "debug", .module = debug_module },
+                },
+            }),
+        });
+        object_visibility_benchmark_step.dependOn(&b.addRunArtifact(object_visibility_benchmark).step);
         const render_coordinates_tests = b.addTest(.{
             .filters = test_filters,
             .root_module = b.createModule(.{
@@ -823,7 +824,6 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_exe_unit_tests.step);
     test_step.dependOn(&run_voxel_exe_unit_tests.step);
     test_step.dependOn(&run_engine_utils_unit_tests.step);
-    test_step.dependOn(&run_space_tree_unit_tests.step);
     test_step.dependOn(&run_dynamic_slot_buffer_manager_unit_tests.step);
     test_step.dependOn(&run_voxel_utils_unit_tests.step);
     test_step.dependOn(&run_slot_buffer_manager_unit_tests.step);

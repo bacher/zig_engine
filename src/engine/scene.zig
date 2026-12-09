@@ -16,7 +16,7 @@ const SkyBoxCubemapModel = @import("./model.zig").SkyBoxCubemapModel;
 const PrimitiveModel = @import("./model.zig").PrimitiveModel;
 const Camera = @import("./camera.zig").Camera;
 const Position = @import("world_math.zig").Position;
-const SpaceTree = @import("./naive_space_tree.zig").SpaceTree;
+const VisibilityIndex = @import("./scene_object_visibility.zig").Index;
 const SpectatorCamera = @import("./spectator_camera.zig").SpectatorCamera;
 const light_module = @import("./light.zig");
 const BindGroup = @import("./bind_group.zig").BindGroup;
@@ -42,7 +42,7 @@ pub const Scene = struct {
     /// Configure before drawing. Future point/spot lights will have separate collections.
     directional_light: ?DirectionalLight = null,
     skybox_object: ?*GameObject,
-    space_tree: *SpaceTree(GameObject),
+    space_tree: *VisibilityIndex(GameObject),
     voxel_grid: *VoxelGrid,
     voxel_bind_group: BindGroup,
     packed_renderer: @import("packed_renderer.zig").Renderer,
@@ -86,7 +86,7 @@ pub const Scene = struct {
         const pipelines = try engine.world_pipeline_cache.acquire(&engine.bind_group_layouts, scene.layout);
         errdefer engine.world_pipeline_cache.release(pipelines);
 
-        const space_tree = try SpaceTree(GameObject).init(allocator);
+        const space_tree = try VisibilityIndex(GameObject).init(allocator, layout);
         errdefer space_tree.deinit();
 
         const camera = try allocator.create(Camera);

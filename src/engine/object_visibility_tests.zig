@@ -146,7 +146,7 @@ test "scene visibility per-pass queries conservatively match homogeneous corners
         light.applyCameraFrustum(cascade, &camera);
         matrix.* = cascade.clip_from_chunk;
     }
-    const tree = try @import("naive_space_tree.zig").SpaceTree(Candidate).init(std.testing.allocator);
+    const tree = try @import("flat_object_visibility.zig").Registry(Candidate).init(std.testing.allocator);
     defer tree.deinit();
     var objects: [16 * 12 * 8]Candidate = undefined;
     for (&objects, 0..) |*object, i| {
