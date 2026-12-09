@@ -84,6 +84,8 @@ pub const GameObject = struct {
     visibility_index: ?usize = null,
     /// Null for backgrounds, which bypass finite bounds and never cast shadows.
     visibility_bounds: ?visibility.Bounds = null,
+    /// Scratch for one synchronous collection; reset over its candidates before return.
+    render_transform_collected: bool = false,
     _gc: ?*GameObject,
 
     pub const AnimationContext = struct {

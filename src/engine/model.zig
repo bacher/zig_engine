@@ -1,5 +1,6 @@
 //! Models created through Engine helpers are engine-owned. Scene objects borrow them.
 //! The deinit methods below are for the owning engine and failed-construction rollback.
+const std = @import("std");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
 
@@ -98,6 +99,23 @@ pub const TerrainHeightMapModel = struct {
     bind_group: BindGroup,
     /// textureLoad(...).r / 65535 in terrainVertex; derived from the bound view's format.
     max_height: f32 = 1,
+
+    pub fn maxHeightForView(view: zgpu.TextureViewInfo) error{InvalidTerrainHeightFormat}!f32 {
+        const max_sample: f32 = switch (view.format) {
+            .stencil8 => if (view.aspect == .all or view.aspect == .stencil_only) 255 else return error.InvalidTerrainHeightFormat,
+            .depth24_plus_stencil8, .depth32_float_stencil8 => if (view.aspect == .stencil_only) 255 else return error.InvalidTerrainHeightFormat,
+            else => color: {
+                if (view.aspect != .all) return error.InvalidTerrainHeightFormat;
+                break :color switch (view.format) {
+                    .r8_uint, .rg8_uint, .rgba8_uint => 255,
+                    .r16_uint, .rg16_uint, .rgba16_uint => 65535,
+                    .r32_uint, .rg32_uint, .rgba32_uint => @floatFromInt(std.math.maxInt(u32)),
+                    else => return error.InvalidTerrainHeightFormat,
+                };
+            },
+        };
+        return max_sample / 65535.0;
+    }
 
     // Input textures and the sampler are borrowed; this model owns only its binding.
     pub fn deinit(model: *const TerrainHeightMapModel, gctx: *zgpu.GraphicsContext) void {

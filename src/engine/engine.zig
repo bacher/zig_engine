@@ -609,6 +609,8 @@ pub const Engine = struct {
 
     /// CPU-only collection, also used by visibility/lifecycle regressions. Each
     /// pass gets an independent query; off-camera shadow casters remain eligible.
+    /// Refreshing CPU entries preserves upload-dirty state until preparation
+    /// queues the GPU write, so callers may collect repeatedly before drawing.
     pub fn collectSceneObjects(engine: *Engine) @import("chunk_visibility.zig").InstanceRange {
         const View = @import("chunk_visibility.zig").View;
         var changed: @import("chunk_visibility.zig").InstanceRange = .{};
@@ -624,6 +626,9 @@ pub const Engine = struct {
             const view = View.init(scene.layout, scene.camera.chunk, scene.camera.clip_from_world_chunked);
             engine.collectObjectPass(scene, &view, .camera, &changed);
         }
+        // Only current candidates were marked. Reset them before returning,
+        // while their borrowed pointers are valid, with no total-object sweep.
+        for (engine.temp_buffers.visible_objects_lists.items) |object| object.render_transform_collected = false;
         return changed;
     }
 
@@ -636,10 +641,12 @@ pub const Engine = struct {
     ) void {
         const visible = scene.space_tree.query(view, pass);
         for (visible) |object| {
+            if (object.render_transform_collected) continue;
+            object.render_transform_collected = true;
             if (object.instance_index) |index| {
                 if (scene.instance_buffer.outdated_indices.isSet(index) or object.isBillboard()) {
                     scene.instance_buffer.buffer[index] = object.getRenderTransform(scene.camera);
-                    scene.instance_buffer.outdated_indices.unset(index);
+                    scene.instance_buffer.outdated_indices.set(index);
                     changed.include(index, index + 1);
                 }
             }
@@ -659,6 +666,11 @@ pub const Engine = struct {
                 GPU_InstanceBufferEntry,
                 scene.instance_buffer.buffer[changed.first..changed.end],
             );
+            // The contiguous upload may span stale, fully culled CPU entries.
+            // Only candidates were refreshed, so only those dirty bits clear.
+            for (engine.temp_buffers.visible_objects_lists.items) |object| {
+                if (object.instance_index) |index| scene.instance_buffer.outdated_indices.unset(index);
+            }
             engine.frame_stats.instances_written_count = changed.end - changed.first;
         }
     }
@@ -1548,12 +1560,7 @@ pub const Engine = struct {
         options: CreateTerrainHeightMapDescriptorParams,
     ) !*TerrainHeightMapModel {
         const depth_view = engine.gctx.lookupResourceInfo(options.depth_map_texture.view_handle) orelse return error.TextureIsNotReady;
-        const max_sample: f32 = switch (depth_view.format) {
-            .r8_uint, .rg8_uint, .rgba8_uint => 255,
-            .r16_uint, .rg16_uint, .rgba16_uint => 65535,
-            .r32_uint, .rg32_uint, .rgba32_uint => @floatFromInt(std.math.maxInt(u32)),
-            else => return error.InvalidTerrainHeightFormat,
-        };
+        const max_height = try TerrainHeightMapModel.maxHeightForView(depth_view);
         const terrain_height_map_model = try engine.allocator.create(TerrainHeightMapModel);
         errdefer engine.allocator.destroy(terrain_height_map_model);
 
@@ -1568,7 +1575,7 @@ pub const Engine = struct {
 
         terrain_height_map_model.* = .{
             .bind_group = terrain_height_map_bind_group,
-            .max_height = max_sample / 65535.0,
+            .max_height = max_height,
         };
         errdefer terrain_height_map_bind_group.deinit(engine.gctx);
         try engine.special_models.append(engine.allocator, .{ .terrain = terrain_height_map_model });

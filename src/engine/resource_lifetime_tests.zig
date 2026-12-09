@@ -221,6 +221,7 @@ fn checkHeldDraws(gctx: *zgpu.GraphicsContext, engine: *Engine, held: *const @im
 }
 
 fn checkScenes(engine: *Engine, params: Engine.CreateTerrainHeightMapDescriptorParams) !void {
+    try checkTerrainHeightViews(engine, params);
     const terrain = try engine.createTerrainHeightMapModel(params);
     const loader = try engine.initLoader("man/man.gltf");
     defer loader.deinit();
@@ -254,6 +255,41 @@ fn checkScenes(engine: *Engine, params: Engine.CreateTerrainHeightMapDescriptorP
     try std.testing.expectEqualDeep(baseline, counts(engine.gctx));
 }
 
+fn checkTerrainHeightViews(engine: *Engine, params: Engine.CreateTerrainHeightMapDescriptorParams) !void {
+    const Case = struct { format: wgpu.TextureFormat, aspect: wgpu.TextureAspect, accepted: bool = true };
+    for ([_]Case{
+        .{ .format = .stencil8, .aspect = .all },
+        .{ .format = .stencil8, .aspect = .stencil_only },
+        .{ .format = .depth24_plus_stencil8, .aspect = .stencil_only },
+        .{ .format = .depth24_plus_stencil8, .aspect = .depth_only, .accepted = false },
+    }) |case| {
+        const gctx = engine.gctx;
+        const handle = gctx.createTexture(.{
+            .usage = .{ .texture_binding = true, .render_attachment = true },
+            .size = .{ .width = 1, .height = 1 },
+            .format = case.format,
+        });
+        defer gctx.destroyResource(handle);
+        const view = gctx.createTextureView(handle, .{ .aspect = case.aspect });
+        defer gctx.releaseResource(view);
+        var options = params;
+        options.depth_map_texture = .{ .texture_handle = handle, .texture = gctx.lookupResource(handle).?, .view_handle = view, .view = gctx.lookupResource(view).? };
+        if (case.accepted) {
+            const model = try engine.createTerrainHeightMapModel(options);
+            defer {
+                const owned = engine.special_models.pop().?;
+                std.debug.assert(owned.terrain == model);
+                model.deinit(gctx);
+                engine.allocator.destroy(model);
+            }
+            try std.testing.expectEqual(@as(f32, 255.0 / 65535.0), model.max_height);
+            try std.testing.expect(gctx.isResourceValid(model.bind_group.bind_group_handle));
+        } else {
+            try std.testing.expectError(error.InvalidTerrainHeightFormat, engine.createTerrainHeightMapModel(options));
+        }
+    }
+}
+
 fn checkSceneMutation(engine: *Engine, id: Engine.LoadedModelId) !void {
     const baseline = counts(engine.gctx);
     const model = engine.models_hash.get(id).?;
@@ -264,6 +300,21 @@ fn checkSceneMutation(engine: *Engine, id: Engine.LoadedModelId) !void {
         try scene.addDirectionalLight(.{ .direction = .{ 0.5, 0.5, -1, 0 }, .color = .{ 1, 1, 1, 1 }, .intensity = 1 });
         const first = try scene.addObject(.{ .model_id = id, .position = .{ 0, 4, 0 }, .parent = null });
         engine.prepareSceneObjects();
+        const uploaded = scene.instance_buffer.buffer[0];
+        first.setPosition(.{ 0.125, 4.25, 0.5 });
+        for (0..2) |_| {
+            const changed = engine.collectSceneObjects();
+            try std.testing.expect(changed.first == 0 and changed.end == 1);
+            try std.testing.expect(scene.instance_buffer.outdated_indices.isSet(0));
+            try std.testing.expectEqualDeep(first.getRenderTransform(scene.camera), scene.instance_buffer.buffer[0]);
+            try expectGpuTransformValues(scene, &.{0}, &.{uploaded});
+        }
+        // Draw calls this same preparation path, which must still upload after
+        // a caller has already collected and refreshed the CPU entry.
+        first.setPosition(.{ 0.25, 4.5, 0.25 });
+        engine.prepareSceneObjects();
+        try std.testing.expect(!scene.instance_buffer.outdated_indices.isSet(0));
+        try expectGpuTransforms(scene, &.{0});
         const old_buffer = scene.instance_buffer.handle;
         const old_binding = scene.scene_bind_group.bind_group_handle;
         // Grow past both the initial capacity and the previous hardcoded cap.
@@ -281,6 +332,7 @@ fn checkSceneMutation(engine: *Engine, id: Engine.LoadedModelId) !void {
         for (engine.temp_buffers.visible_objects_lists_chunks.items) |count| try std.testing.expectEqual(@as(usize, 4097), count);
         // The first transform is clean: growing storage must preserve it anyway.
         try expectGpuTransforms(scene, &.{ 0, 4096 });
+        const last = scene.game_objects.items[4096];
         const removed = scene.game_objects.items[2048];
         try scene.removeObject(removed);
         first.setPosition(.{ 0.25, 4.5, 0.125 });
@@ -319,10 +371,17 @@ fn checkSceneMutation(engine: *Engine, id: Engine.LoadedModelId) !void {
         // transform once visible again, including a reused instance slot.
         const previous = scene.instance_buffer.buffer[replacement.instance_index.?];
         replacement.setPosition(.{ 0, 1000000, 1000000 });
+        first.setPosition(first.position + @Vector(3, f64){ 0, 0, 0.125 });
+        last.setPosition(.{ 0.125, 4.5, 0.125 });
+        const spanning = engine.collectSceneObjects();
+        try std.testing.expect(spanning.first < replacement.instance_index.? and spanning.end > replacement.instance_index.?);
         engine.prepareSceneObjects();
         try std.testing.expect(scene.instance_buffer.outdated_indices.isSet(replacement.instance_index.?));
         try std.testing.expectEqualDeep(previous, scene.instance_buffer.buffer[replacement.instance_index.?]);
         replacement.setPosition(.{ 0.125, 4.25, 0.25 });
+        _ = engine.collectSceneObjects();
+        try std.testing.expect(scene.instance_buffer.outdated_indices.isSet(replacement.instance_index.?));
+        try expectGpuTransformValues(scene, &.{2048}, &.{previous});
         engine.prepareSceneObjects();
         try std.testing.expect(objectInPass(engine, 3, replacement));
         try std.testing.expect(!scene.instance_buffer.outdated_indices.isSet(replacement.instance_index.?));
@@ -421,6 +480,10 @@ const MutationMap = struct {
 };
 
 fn expectGpuTransforms(scene: *Scene, indices: []const u32) !void {
+    try expectGpuTransformValues(scene, indices, null);
+}
+
+fn expectGpuTransformValues(scene: *Scene, indices: []const u32, expected: ?[]const @import("scene.zig").GPU_InstanceBufferEntry) !void {
     const GPU_Entry = @import("scene.zig").GPU_InstanceBufferEntry;
     const device = scene.engine.gctx.device;
     const size = indices.len * @sizeOf(GPU_Entry);
@@ -444,8 +507,8 @@ fn expectGpuTransforms(scene: *Scene, indices: []const u32) !void {
     try @import("world_coordinate_readback.zig").waitForCallback(device, &mapping.done);
     try std.testing.expectEqual(wgpu.BufferMapAsyncStatus.success, mapping.status);
     const results = readback.getConstMappedRange(GPU_Entry, 0, indices.len) orelse return error.NoMappedGpuResults;
-    for (indices, results) |index, entry| {
-        try std.testing.expectEqualDeep(scene.instance_buffer.buffer[index], entry);
+    for (indices, results, 0..) |index, entry, i| {
+        try std.testing.expectEqualDeep(if (expected) |values| values[i] else scene.instance_buffer.buffer[index], entry);
     }
 }
 

@@ -213,6 +213,45 @@ fn passContains(fixture: *const SceneFixture, pass: usize, object: *const GameOb
     return std.mem.indexOfScalar(*GameObject, entries, @constCast(object)) != null;
 }
 
+test "scene visibility CPU collection preserves upload dirtiness across repeated collections" {
+    var fixture: SceneFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const object = try fixture.add(null);
+    object.setPosition(.{ 0, 4, 0 });
+    for (0..2) |_| {
+        const changed = fixture.engine.collectSceneObjects();
+        try std.testing.expect(passContains(&fixture, 3, object));
+        try std.testing.expect(changed.first == 0 and changed.end == 1);
+        try std.testing.expect(fixture.scene.instance_buffer.outdated_indices.isSet(0));
+        try std.testing.expect(!object.render_transform_collected);
+        try std.testing.expectEqualDeep(object.getRenderTransform(&fixture.camera), fixture.scene.instance_buffer.buffer[0]);
+    }
+    object.setPosition(.{ 0.125, 4.25, 0.5 });
+    const changed = fixture.engine.collectSceneObjects();
+    try std.testing.expect(changed.first == 0 and changed.end == 1);
+    try std.testing.expect(fixture.scene.instance_buffer.outdated_indices.isSet(0));
+    try std.testing.expectEqualDeep(object.getRenderTransform(&fixture.camera), fixture.scene.instance_buffer.buffer[0]);
+}
+
+test "scene visibility terrain height accepts uint color and stencil views while rejecting depth aspects" {
+    const Terrain = @import("model.zig").TerrainHeightMapModel;
+    const wgpu = @import("zgpu").wgpu;
+    for ([_]wgpu.TextureFormat{ .r8_uint, .rg8_uint, .rgba8_uint, .stencil8 }) |format| {
+        try std.testing.expectEqual(@as(f32, 255.0 / 65535.0), try Terrain.maxHeightForView(.{ .format = format }));
+    }
+    for ([_]wgpu.TextureFormat{ .stencil8, .depth24_plus_stencil8, .depth32_float_stencil8 }) |format| {
+        try std.testing.expectEqual(@as(f32, 255.0 / 65535.0), try Terrain.maxHeightForView(.{ .format = format, .aspect = .stencil_only }));
+        try std.testing.expectError(error.InvalidTerrainHeightFormat, Terrain.maxHeightForView(.{ .format = format, .aspect = .depth_only }));
+    }
+    for ([_]wgpu.TextureFormat{ .depth16_unorm, .depth24_plus, .depth24_plus_stencil8, .depth32_float, .depth32_float_stencil8, .rgba8_unorm, .r32_sint }) |format| {
+        try std.testing.expectError(error.InvalidTerrainHeightFormat, Terrain.maxHeightForView(.{ .format = format }));
+    }
+    try std.testing.expectError(error.InvalidTerrainHeightFormat, Terrain.maxHeightForView(.{ .format = .r16_uint, .aspect = .stencil_only }));
+    try std.testing.expectEqual(@as(f32, 1), try Terrain.maxHeightForView(.{ .format = .r16_uint }));
+    try std.testing.expectEqual(@as(f32, 65537), try Terrain.maxHeightForView(.{ .format = .r32_uint }));
+}
+
 test "scene visibility hierarchy changes refresh cached bounds without allocation or registry churn" {
     var fixture: SceneFixture = undefined;
     try fixture.init();
@@ -228,7 +267,7 @@ test "scene visibility hierarchy changes refresh cached bounds without allocatio
     late.setPosition(.{ 0, 1000000, 1000000 });
     _ = fixture.engine.collectSceneObjects();
     try std.testing.expect(passContains(&fixture, 3, visible));
-    try std.testing.expect(!fixture.scene.instance_buffer.outdated_indices.isSet(visible.instance_index.?));
+    try std.testing.expect(fixture.scene.instance_buffer.outdated_indices.isSet(visible.instance_index.?));
     try std.testing.expect(fixture.scene.instance_buffer.outdated_indices.isSet(late.instance_index.?));
 
     const registration = visible.visibility_index;
@@ -247,7 +286,7 @@ test "scene visibility hierarchy changes refresh cached bounds without allocatio
     try std.testing.expectEqualSlices(*GameObject, registry, fixture.scene.space_tree.objects.items);
     try std.testing.expect(!std.meta.eql(old_bounds, visible.visibility_bounds.?));
     _ = fixture.engine.collectSceneObjects();
-    try std.testing.expect(!fixture.scene.instance_buffer.outdated_indices.isSet(visible.instance_index.?));
+    try std.testing.expect(fixture.scene.instance_buffer.outdated_indices.isSet(visible.instance_index.?));
     try std.testing.expect(fixture.scene.instance_buffer.outdated_indices.isSet(late.instance_index.?));
     try std.testing.expectEqualDeep(old_late_transform, fixture.scene.instance_buffer.buffer[late.instance_index.?]);
 
@@ -257,7 +296,7 @@ test "scene visibility hierarchy changes refresh cached bounds without allocatio
     late.setPosition(.{ 0, 12, 0 });
     const changed = fixture.engine.collectSceneObjects();
     try std.testing.expect(passContains(&fixture, 3, late));
-    try std.testing.expect(!fixture.scene.instance_buffer.outdated_indices.isSet(late.instance_index.?));
+    try std.testing.expect(fixture.scene.instance_buffer.outdated_indices.isSet(late.instance_index.?));
     try std.testing.expect(changed.first <= late.instance_index.? and changed.end > late.instance_index.?);
     try std.testing.expectEqualDeep(late.getRenderTransform(&fixture.camera), fixture.scene.instance_buffer.buffer[late.instance_index.?]);
 }
@@ -291,7 +330,7 @@ test "scene visibility shadow-only dirty objects update before their cascade pas
     try std.testing.expect(passContains(&fixture, 0, object) or passContains(&fixture, 1, object) or passContains(&fixture, 2, object));
     try std.testing.expectEqual(@as(u32, 0), changed.first);
     try std.testing.expectEqual(@as(u32, 1), changed.end);
-    try std.testing.expect(!fixture.scene.instance_buffer.outdated_indices.isSet(0));
+    try std.testing.expect(fixture.scene.instance_buffer.outdated_indices.isSet(0));
     try std.testing.expectEqualDeep(object.getRenderTransform(&fixture.camera), fixture.scene.instance_buffer.buffer[0]);
 }
 
@@ -313,7 +352,10 @@ test "scene visibility billboards refresh for candidates and skinned objects ret
     inline for (0..3) |axis| try std.testing.expect(box.hi[axis] - box.lo[axis] >= radius * 2);
     _ = fixture.engine.collectSceneObjects();
     const previous = fixture.scene.instance_buffer.buffer[0];
-    try std.testing.expect(!fixture.scene.instance_buffer.outdated_indices.isSet(0));
+    try std.testing.expect(fixture.scene.instance_buffer.outdated_indices.isSet(0));
+    // Emulate the completed upload here; the headless regression checks the
+    // actual queue write and dirty-bit clearing. A clean billboard still refreshes.
+    fixture.scene.instance_buffer.outdated_indices.unset(0);
     fixture.camera.updatePosition(.{ 5, 0, 0 });
     const changed = fixture.engine.collectSceneObjects();
     try std.testing.expect(changed.first == 0 and changed.end == 1);
