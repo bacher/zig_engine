@@ -275,10 +275,12 @@ checklist is reproducible but is not recorded as an executed interactive pass.
    added for the one-block quarry, with no remaining incoming promise. Taking stock
    from a larger quarry opens fresh demand. Stop either endpoint after acceptance
    and confirm already accepted cargo still arrives.
-6. Watch a haul in player and spectator modes. Try a vantage point near the middle
-   of the route, with the pickup and warehouse outside the observed area. The cube
-   is visible as it passes the camera. Open Escape during flight, resume, then
-   leave the area and return. The cube follows the current simulation time.
+6. Watch a haul from an unobstructed spot near the middle of the trip in player
+   and spectator modes. Open Escape during flight, resume, then leave the area
+   and return. The cube follows the current simulation time. This nearby setup
+   can keep both endpoints subscribed. The regional construction Game regression
+   separately subscribes a client to only the middle chunk and checks that the
+   cube appears at its current position.
 
 ## Sparse subscribed-interest measurement (2026-12-08)
 

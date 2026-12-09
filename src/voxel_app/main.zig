@@ -12228,8 +12228,15 @@ test "cargo render Game time-only projection respects slowdown menu pause and la
         game.control_mode = mode;
         fixture.engine.real_time = 10;
         const accepted = T.construction();
-        try T.baseline(&fixture, accepted, .{ .time = .{ .milliseconds = 13_000 }, .paused = false, .serial = 1, .rate_per_mille = 500 });
+        game.setOverlay(.menu);
+        try T.baseline(&fixture, accepted, .{ .time = .{ .milliseconds = 12_000 }, .paused = true, .serial = 1, .rate_per_mille = 500 });
         try std.testing.expectEqual(.baseline, game.regional_jobs.jobs.get(accepted.identity).?.first_seen);
+        try T.expectOnlyAt(game, .planks, .{ 113.5, 10.5, 49.5 });
+        fixture.engine.real_time += 20;
+        try T.expectOnlyAt(game, .planks, .{ 113.5, 10.5, 49.5 });
+        game.setOverlay(.none);
+        try T.expectOnlyAt(game, .planks, .{ 113.5, 10.5, 49.5 });
+        try T.timePackage(game, .{ .time = .{ .milliseconds = 13_000 }, .paused = false, .serial = 2, .rate_per_mille = 500 });
         try T.expectOnlyAt(game, .planks, .{ 115.5, 10.5, 49.5 });
         fixture.engine.real_time += 0.4;
         try T.expectOnlyAt(game, .planks, .{ 115.9, 10.5, 49.5 });
@@ -12239,24 +12246,30 @@ test "cargo render Game time-only projection respects slowdown menu pause and la
         try std.testing.expect(fixture.engine.paused);
         fixture.engine.real_time += 20;
         try T.expectOnlyAt(game, .planks, .{ 115.9, 10.5, 49.5 });
-        try T.timePackage(game, .{ .time = .{ .milliseconds = 13_200 }, .paused = true, .serial = 2, .rate_per_mille = 500 });
+        // The server paused before the extrapolated presentation reached its
+        // frozen time. Its late acknowledgement must not move a paused cube.
+        try T.timePackage(game, .{ .time = .{ .milliseconds = 13_100 }, .paused = true, .serial = 3, .rate_per_mille = 500 });
+        try T.expectOnlyAt(game, .planks, .{ 115.9, 10.5, 49.5 });
+        fixture.engine.real_time += 20;
+        try T.expectOnlyAt(game, .planks, .{ 115.9, 10.5, 49.5 });
         game.setOverlay(.none);
         try std.testing.expect(!fixture.engine.paused);
-        try T.timePackage(game, .{ .time = .{ .milliseconds = 13_200 }, .paused = false, .serial = 3, .rate_per_mille = 250 });
+        try T.expectOnlyAt(game, .planks, .{ 115.7, 10.5, 49.5 });
+        try T.timePackage(game, .{ .time = .{ .milliseconds = 13_100 }, .paused = false, .serial = 4, .rate_per_mille = 250 });
         fixture.engine.real_time += 0.4;
-        try T.expectOnlyAt(game, .planks, .{ 116.1, 10.5, 49.5 });
+        try T.expectOnlyAt(game, .planks, .{ 115.9, 10.5, 49.5 });
         game.menu_pauses_game = false;
         game.setOverlay(.menu);
         try std.testing.expect(!fixture.engine.paused);
         fixture.engine.real_time += 0.05;
-        try T.expectOnlyAt(game, .planks, .{ 116.125, 10.5, 49.5 });
+        try T.expectOnlyAt(game, .planks, .{ 115.925, 10.5, 49.5 });
         game.setOverlay(.none);
         fixture.engine.real_time += 20;
         // Extrapolation stops after the bounded wall-time window; a stale
         // heartbeat cannot turn twenty seconds of UI time into job progress.
-        try T.expectOnlyAt(game, .planks, .{ 116.15, 10.5, 49.5 });
+        try T.expectOnlyAt(game, .planks, .{ 115.95, 10.5, 49.5 });
         try game.world.?.insertChunk(RegionalConstructionGameTest.target_coords, WorldChunk.initEmpty());
-        for ([_]u64{ 25_000, 26_500, 27_999, 28_000, 33_000 }, 4..) |milliseconds, serial| {
+        for ([_]u64{ 25_000, 26_500, 27_999, 28_000, 33_000 }, 5..) |milliseconds, serial| {
             try T.timePackage(game, .{ .time = .{ .milliseconds = milliseconds }, .paused = false, .serial = @intCast(serial), .rate_per_mille = 0 });
             try T.expectOnlyAt(game, .planks, T.center(accepted.work.construction.target));
             try std.testing.expectEqualDeep(accepted, game.regional_jobs.jobs.get(accepted.identity).?.record);

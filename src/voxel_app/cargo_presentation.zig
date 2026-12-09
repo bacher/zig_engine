@@ -15,23 +15,27 @@ pub const Clock = struct {
     presented: ?Time = null,
 
     pub fn accept(self: *Clock, reference: stream.TimeReference, real_seconds: f64, locally_paused: bool) void {
+        _ = self.sample(real_seconds, locally_paused);
         if (self.reference) |previous| {
             if ((previous.serial != 0 or reference.serial != 0) and reference.serial <= previous.serial) return;
             if (Time.order(reference.time, previous.time) == .lt) return;
             if (std.meta.eql(reference, previous)) return;
-            _ = self.sample(real_seconds, locally_paused);
         }
         const previous = self.reference;
         self.reference = reference;
         self.last_real_seconds = real_seconds;
         self.elapsed_seconds = 0;
         self.locally_paused = locally_paused;
-        // Explicit authority pause/resume boundaries anchor exactly. During
-        // ordinary delivery jitter retain a monotonic presentation instead of
-        // replaying the extrapolated tail after every clock quantum.
-        if (self.presented == null or reference.paused or (previous != null and previous.?.paused)) {
+        // Preserve the displayed frame during a local pause, even when queued
+        // references advance or correct authority time. The latest reference
+        // is retained above and becomes the exact anchor on local resume.
+        if (self.presented == null) {
             self.presented = reference.time;
-        } else if (!locally_paused) self.presented = Time.max(self.presented.?, reference.time);
+        } else if (locally_paused) {
+            return;
+        } else if (reference.paused or (previous != null and previous.?.paused)) {
+            self.presented = reference.time;
+        } else self.presented = Time.max(self.presented.?, reference.time);
     }
 
     pub fn sample(self: *Clock, real_seconds: f64, locally_paused: bool) ?Time {
@@ -42,11 +46,18 @@ pub const Clock = struct {
         };
         const elapsed = real_seconds - self.last_real_seconds;
         self.last_real_seconds = real_seconds;
-        if (!self.locally_paused and !reference.paused and std.math.isFinite(elapsed) and elapsed > 0) {
+        const resumed = self.locally_paused and !locally_paused;
+        self.locally_paused = locally_paused;
+        if (locally_paused) return self.presented;
+        if (resumed) {
+            self.elapsed_seconds = 0;
+            self.presented = reference.time;
+            return self.presented;
+        }
+        if (!reference.paused and std.math.isFinite(elapsed) and elapsed > 0) {
             self.elapsed_seconds = @min(@as(f64, maximum_extrapolation_ms) / 1000, self.elapsed_seconds + elapsed);
         }
-        self.locally_paused = locally_paused;
-        if (locally_paused or reference.paused) return self.presented;
+        if (reference.paused) return self.presented;
         var estimate = reference.time;
         const nanos: u64 = @intFromFloat(self.elapsed_seconds * @as(f64, @floatFromInt(@min(reference.rate_per_mille, 1000))) * std.time.ns_per_ms);
         estimate.advance(nanos);
@@ -90,7 +101,27 @@ test "cargo presentation clock follows fractional rate freezes locally and bound
     try std.testing.expectEqual(Time{ .milliseconds = 1012, .sub_ms_ns = 500_000 }, clock.sample(200, false).?);
     try std.testing.expectEqual(Time{ .milliseconds = 1012, .sub_ms_ns = 500_000 }, clock.sample(300, false).?);
     clock.accept(.{ .time = .{ .milliseconds = 1005 }, .paused = true, .serial = 2, .rate_per_mille = 25 }, 300, true);
-    try std.testing.expectEqual(Time{ .milliseconds = 1005 }, clock.sample(400, true).?);
+    try std.testing.expectEqual(Time{ .milliseconds = 1012, .sub_ms_ns = 500_000 }, clock.sample(400, true).?);
+    try std.testing.expectEqual(Time{ .milliseconds = 1005 }, clock.sample(400, false).?);
+    try std.testing.expectEqual(Time{ .milliseconds = 1005 }, clock.sample(500, false).?);
+}
+
+test "cargo presentation local pause retains queued authority samples and reanchors only on resume" {
+    var clock: Clock = .{};
+    clock.accept(.{ .time = .{ .milliseconds = 1000 }, .paused = false, .serial = 1 }, 0, false);
+    const frozen = clock.sample(0.1, false).?;
+    _ = clock.sample(0.1, true);
+    clock.accept(.{ .time = .{ .milliseconds = 1050 }, .paused = false, .serial = 2 }, 10, true);
+    try std.testing.expectEqual(frozen, clock.sample(11, true).?);
+    clock.accept(.{ .time = .{ .milliseconds = 1080 }, .paused = true, .serial = 3 }, 12, true);
+    try std.testing.expectEqual(frozen, clock.sample(13, true).?);
+    try std.testing.expectEqual(Time{ .milliseconds = 1080 }, clock.sample(14, false).?);
+    try std.testing.expectEqual(Time{ .milliseconds = 1080 }, clock.sample(100, false).?);
+
+    var initially_paused: Clock = .{};
+    initially_paused.accept(.{ .time = .{ .milliseconds = 5000 }, .paused = true, .serial = 1 }, 0, true);
+    try std.testing.expectEqual(Time{ .milliseconds = 5000 }, initially_paused.sample(100, true).?);
+    try std.testing.expectEqual(Time{ .milliseconds = 5000 }, initially_paused.sample(200, false).?);
 }
 
 test "cargo presentation repeated clock quanta and delayed rate changes never replay an unpaused tail" {
