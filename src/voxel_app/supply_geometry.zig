@@ -32,13 +32,15 @@ fn wrappedDelta(from: i64, to: i64, period: i64) i64 {
 /// Terrain-independent straight flight between storage-cell centers. X takes
 /// the shortest periodic displacement; an exact half-world tie goes positive.
 /// The lifted endpoint may lie outside canonical X, so drawing/interpolation
-/// uses the same short segment on either side of the seam.
+/// uses the same short segment on either side of the seam. As with WorldLayout,
+/// X spans at least two whole chunks.
 pub const Flight = struct {
     start: Center,
     displacement: Center,
     world_width: u32,
 
     pub fn init(world_size: Cell, from: Cell, to: Cell) error{InvalidCell}!Flight {
+        if (world_size[0] < 2 * chunk_size or world_size[0] % chunk_size != 0) return error.InvalidCell;
         for (world_size, from, to) |limit, source, destination| if (limit == 0 or source >= limit or destination >= limit) return error.InvalidCell;
         const start = cellCenter(from);
         const end = cellCenter(to);
@@ -58,9 +60,7 @@ pub const Flight = struct {
         return point;
     }
 
-    /// As with WorldLayout, X must span at least two whole chunks.
     pub fn chunks(self: Flight) FlightChunks {
-        std.debug.assert(self.world_width >= 2 * chunk_size and self.world_width % chunk_size == 0);
         var result: FlightChunks = .{ .x_period = self.world_width / chunk_size };
         for (self.start, self.displacement, 0..) |start, delta, axis| {
             const current = @divFloor(start, 2 * chunk_size);
@@ -266,6 +266,7 @@ test "cargo transit flight cell centers include zero short seam and positive hal
     try expectFlightChunks(.{ 64, 64, 64 }, .{ 32, 0, 0 }, .{ 0, 0, 0 }, &.{ .{ 1, 0, 0 }, .{ 0, 0, 0 } });
     try std.testing.expectError(error.InvalidCell, Flight.init(size, .{ 128, 0, 0 }, .{ 0, 0, 0 }));
     try std.testing.expectError(error.InvalidCell, Flight.init(.{ 128, 0, 128 }, .{ 0, 0, 0 }, .{ 0, 0, 0 }));
+    for ([_]u32{ 0, 1, 31, 32, 33, 63, 65, 127, 129 }) |width| try std.testing.expectError(error.InvalidCell, Flight.init(.{ width, 64, 64 }, .{ 0, 0, 0 }, .{ 0, 0, 0 }));
 }
 
 test "cargo transit flight simultaneous diagonal crossings omit corner-only elbow chunks" {

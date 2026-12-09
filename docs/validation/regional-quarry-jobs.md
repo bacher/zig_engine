@@ -65,8 +65,8 @@ geographic concentration as well as the worldwide job count.
 
 The disposable index maps job IDs to memberships and region keys to stable pages of at most 64 actual jobs, allocated through a vacancy list without relying on job-ID distribution.
 Initial restore/recovery builds it once from accepted delivery records and current
-interests. Ordinary publication reads only an observed region's map/history; it
-never scans the world's jobs for each client. Starts and phase transitions update
+interests. Ordinary publication reads the observed region's page or history and
+looks up the specific job IDs it contains. Starts and phase transitions update
 the index on the executor. Regions without observers keep no change history;
 regions with neither jobs nor observers are removed. There is no per-job frame tick.
 
@@ -151,9 +151,10 @@ extraction places or warehouse handovers.
 
 ## Independent publication bounds
 
-A baseline carries at most 64 records; a delta carries at most 32 changes from one
-page. A publication query examines one directory slot or at most 32 shared history
-entries plus 32 exact active-identity lookups. A task lease contains at most 16 envelopes, including empty page slots.
+A baseline reads one directory slot and looks up at most 64 job IDs to copy their
+current records. A delta examines at most 32 shared history entries and makes up
+to 32 active-identity lookups for the changes on one page. A task lease contains
+at most 16 envelopes, including empty page slots.
 On arm64, a record for either job type is 200 bytes and a change is 216 bytes.
 The 144-byte envelope and 192-byte `ResponsePackage` header retain their previous
 sizes. The maximum native task package, including reserved envelope storage, is
