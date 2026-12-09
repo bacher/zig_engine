@@ -186,8 +186,8 @@ pub const Engine = struct {
         main_pass_time_taken: f32 = 0,
 
         // ---
-        active_space_nodes_count: u32 = 0,
-        find_objects_sub_invocations_count: u32 = 0,
+        /// Sum of the independent camera and three cascade queries.
+        object_visibility: @import("scene_object_visibility.zig").Stats = .{},
         instances_written_count: u32 = 0,
     } = .{},
 
@@ -615,6 +615,7 @@ pub const Engine = struct {
         const View = @import("chunk_visibility.zig").View;
         var changed: @import("chunk_visibility.zig").InstanceRange = .{};
         engine.temp_buffers.resetVisibleObjectsLists();
+        engine.frame_stats.object_visibility = .{};
         if (engine.active_scene) |scene| {
             const light = if (scene.directional_light) |*light| light else @panic("Configure a directional light with Scene.addDirectionalLight before drawing the scene");
             for (&light.cascades, 0..) |*cascade, pass| {
@@ -640,6 +641,10 @@ pub const Engine = struct {
         changed: *@import("chunk_visibility.zig").InstanceRange,
     ) void {
         const visible = scene.space_tree.query(view, pass);
+        const stats = scene.space_tree.last_stats;
+        engine.frame_stats.object_visibility.candidates += stats.candidates;
+        engine.frame_stats.object_visibility.exact_tests += stats.exact_tests;
+        engine.frame_stats.object_visibility.node_tests += stats.node_tests;
         for (visible) |object| {
             if (object.render_transform_collected) continue;
             object.render_transform_collected = true;
@@ -673,6 +678,162 @@ pub const Engine = struct {
             }
             engine.frame_stats.instances_written_count = changed.end - changed.first;
         }
+    }
+
+    /// Encode a scene's forward geometry into the caller's compatible pass.
+    /// Camera candidates must come from the preceding collection/preparation.
+    /// Keeping this shared also permits headless forward-pass readback tests.
+    pub fn drawSceneForward(engine: *Engine, pass: wgpu.RenderPassEncoder, scene: *Scene, camera_objects: []const *GameObject) void {
+        const gctx = engine.gctx;
+        const timer = std.Io.Timestamp.now(engine.io, .awake);
+
+        const clip_from_chunk_uniform = engine.gctx.uniformsAllocate(zmath.Mat, 1);
+        clip_from_chunk_uniform.slice[0] = scene.camera.clip_from_world_chunked;
+        const view_from_chunk_uniform = engine.gctx.uniformsAllocate(zmath.Mat, 1);
+        view_from_chunk_uniform.slice[0] = scene.camera.view_from_world_chunked;
+        const settings_uniform = engine.gctx.uniformsAllocate(GPU_SceneShaderRuntimeSettings, 1);
+        settings_uniform.slice[0] = .{
+            .ssao_enabled = engine.state.ssao_enabled,
+        };
+        const camera_chunk_uniform = engine.gctx.uniformsAllocate([3]i32, 1);
+        camera_chunk_uniform.slice[0] = scene.camera.chunk;
+
+        pass.setBindGroup(0, scene.scene_bind_group.wgpu_bind_group, &.{
+            clip_from_chunk_uniform.offset,
+            view_from_chunk_uniform.offset,
+            settings_uniform.offset,
+            clip_from_chunk_uniform.offset,
+            camera_chunk_uniform.offset,
+        });
+
+        // The dedicated cubemap remains separate and draws first.
+        if (scene.skybox_object) |skybox_object| {
+            engine.drawGameObject(pass, scene, skybox_object);
+        }
+
+        // Foreground fills the front of the reserved rest buffer; backgrounds
+        // borrow its unused tail. Their combined count cannot exceed candidates.
+        const rest_objects = &engine.temp_buffers.rest_objects;
+        std.debug.assert(rest_objects.items.len == 0);
+        std.debug.assert(camera_objects.len <= rest_objects.capacity);
+        const rest_storage = rest_objects.allocatedSlice();
+        var background_start = rest_storage.len;
+        for (camera_objects) |game_object| {
+            switch (game_object.model) {
+                .skybox_model, .skybox_cubemap_model => {
+                    background_start -= 1;
+                    std.debug.assert(rest_objects.items.len <= background_start);
+                    rest_storage[background_start] = game_object;
+                    continue;
+                },
+                else => {},
+            }
+            const target_buffer = switch (game_object.model) {
+                .regular_model => |model| if (model.model_descriptor.has_skin)
+                    &engine.temp_buffers.skinned_objects
+                else
+                    &engine.temp_buffers.regular_objects,
+                else => &engine.temp_buffers.rest_objects,
+            };
+            target_buffer.appendAssumeCapacity(game_object);
+            std.debug.assert(rest_objects.items.len <= background_start);
+
+            if (DEBUG_SHOW_WIREFRAME_OBJECTS) {
+                if (switch (game_object.model) {
+                    .regular_model => true,
+                    .window_box_model => true,
+                    // Don't show bounding box for coordinates (they uses colorized primitives)
+                    // .primitive_colorized => true,
+                    else => false,
+                }) {
+                    engine.temp_buffers.wireframe_objects.appendAssumeCapacity(game_object);
+                }
+            }
+        }
+
+        // Swap-removal can make registry and spatial order disagree even for
+        // skies sharing one cell. Draw every sky in the exact flat-registry order.
+        const backgrounds = rest_storage[background_start..];
+        std.mem.sort(*GameObject, backgrounds, {}, backgroundRegistryOrder);
+        for (backgrounds) |background| engine.drawGameObject(pass, scene, background);
+
+        pass.setPipeline(scene.pipelines.voxel_pipeline.pipeline_gpu);
+        pass.setBindGroup(1, engine.bind_group_minecraft_texture.wgpu_bind_group, &.{});
+
+        const global_light_clip_matrix_array = getGlobalLightClipMatrixArray(gctx, &scene.directional_light.?);
+        pass.setBindGroup(2, engine.bind_group_shadow_map.wgpu_bind_group, &.{
+            global_light_clip_matrix_array.offset,
+        });
+
+        pass.setBindGroup(3, scene.voxel_bind_group.wgpu_bind_group, &.{});
+
+        const chunk_view = @import("chunk_visibility.zig").View.init(scene.layout, scene.camera.chunk, scene.camera.clip_from_world_chunked);
+        const visible_chunks = scene.voxel_grid.visibleChunks(&chunk_view);
+        for (visible_chunks) |slot| {
+            const chunk = &scene.voxel_grid.chunks.items[slot];
+            const info = chunk.gpu_residence_info orelse continue;
+
+            const view_direction = scene.layout.getChunkDelta(chunk.chunk_origin, scene.camera.chunk);
+
+            const dx = view_direction[0];
+            const dy = view_direction[1];
+            const dz = view_direction[2];
+
+            const view_index: ?u3 = if (dx == 0 or dy == 0 or dz == 0) null else @as(u3, @intFromBool(dx < 0)) << 2 |
+                @as(u3, @intFromBool(dy < 0)) << 1 |
+                @as(u3, @intFromBool(dz < 0));
+            info.drawFaces(pass, view_index);
+        }
+
+        pass.setPipeline(scene.pipelines.basic.pipeline_gpu);
+        for (engine.temp_buffers.regular_objects.items) |game_object| {
+            engine.drawGameObject(pass, scene, game_object);
+        }
+
+        if (engine.temp_buffers.skinned_objects.items.len > 0) {
+            pass.setPipeline(scene.pipelines.basic_skinned.pipeline_gpu);
+            for (engine.temp_buffers.skinned_objects.items) |game_object| {
+                engine.drawGameObject(pass, scene, game_object);
+            }
+        }
+
+        for (engine.temp_buffers.rest_objects.items) |game_object| {
+            engine.drawGameObject(pass, scene, game_object);
+        }
+
+        pass.setPipeline(scene.pipelines.custom_blocks.pipeline_gpu);
+        pass.setBindGroup(0, scene.scene_bind_group.wgpu_bind_group, &.{
+            clip_from_chunk_uniform.offset, view_from_chunk_uniform.offset,
+            settings_uniform.offset,        clip_from_chunk_uniform.offset,
+            camera_chunk_uniform.offset,
+        });
+        pass.setBindGroup(1, engine.bind_group_minecraft_texture.wgpu_bind_group, &.{});
+        pass.setBindGroup(2, engine.bind_group_shadow_map.wgpu_bind_group, &.{global_light_clip_matrix_array.offset});
+        pass.setBindGroup(3, scene.voxel_bind_group.wgpu_bind_group, &.{});
+        scene.voxel_grid.drawCustomBlocks(pass, visible_chunks);
+        scene.packed_renderer.draw(gctx, pass, false);
+
+        if (DEBUG_SHOW_WIREFRAME_OBJECTS) {
+            pass.setPipeline(engine.pipelines.lines.pipeline_gpu);
+            for (engine.temp_buffers.wireframe_objects.items) |game_object| {
+                engine.drawCubeWireframe(pass, scene, game_object);
+            }
+        }
+
+        engine.temp_buffers.resetDrawingLists();
+
+        engine.frame_stats.game_objects_drawn_count += @intCast(camera_objects.len);
+
+        const duration = timer.untilNow(engine.io, .awake);
+        engine.frame_stats.main_pass_time_taken = @as(f32, @floatFromInt(duration.nanoseconds)) * 0.000001;
+
+        if (DEBUG_INTERNAL_TEXTURE) {
+            engine.drawTextureDebugScreen(pass);
+        }
+    }
+
+    fn backgroundRegistryOrder(_: void, a: *GameObject, b: *GameObject) bool {
+        return a.visibility_index.? < b.visibility_index.?;
     }
 
     pub fn draw(engine: *Engine) GraphicsContextState {
@@ -860,138 +1021,8 @@ pub const Engine = struct {
                 }
 
                 if (engine.active_scene) |scene| {
-                    const timer = std.Io.Timestamp.now(engine.io, .awake);
-
-                    // debug start
-                    const stats = scene.space_tree.getLastGetObjectsInBoundBoxStats();
-                    engine.frame_stats.active_space_nodes_count = stats.active_space_nodes_count;
-                    engine.frame_stats.find_objects_sub_invocations_count = stats.invocations_count;
-                    // debug end
-
-                    const clip_from_chunk_uniform = engine.gctx.uniformsAllocate(zmath.Mat, 1);
-                    clip_from_chunk_uniform.slice[0] = scene.camera.clip_from_world_chunked;
-                    const view_from_chunk_uniform = engine.gctx.uniformsAllocate(zmath.Mat, 1);
-                    view_from_chunk_uniform.slice[0] = scene.camera.view_from_world_chunked;
-                    const settings_uniform = engine.gctx.uniformsAllocate(GPU_SceneShaderRuntimeSettings, 1);
-                    settings_uniform.slice[0] = .{
-                        .ssao_enabled = engine.state.ssao_enabled,
-                    };
-                    const camera_chunk_uniform = engine.gctx.uniformsAllocate([3]i32, 1);
-                    camera_chunk_uniform.slice[0] = scene.camera.chunk;
-
-                    pass.setBindGroup(0, scene.scene_bind_group.wgpu_bind_group, &.{
-                        clip_from_chunk_uniform.offset,
-                        view_from_chunk_uniform.offset,
-                        settings_uniform.offset,
-                        clip_from_chunk_uniform.offset,
-                        camera_chunk_uniform.offset,
-                    });
-
-                    // TODO: WHY IT DOES NOT WORK HERE, BUT WORKS IF IN SPACE TREE?
-                    if (scene.skybox_object) |skybox_object| {
-                        engine.drawGameObject(pass, scene, skybox_object);
-                    }
-
-                    pass.setPipeline(scene.pipelines.voxel_pipeline.pipeline_gpu);
-                    pass.setBindGroup(1, engine.bind_group_minecraft_texture.wgpu_bind_group, &.{});
-
-                    const global_light_clip_matrix_array = getGlobalLightClipMatrixArray(gctx, &scene.directional_light.?);
-                    pass.setBindGroup(2, engine.bind_group_shadow_map.wgpu_bind_group, &.{
-                        global_light_clip_matrix_array.offset,
-                    });
-
-                    pass.setBindGroup(3, scene.voxel_bind_group.wgpu_bind_group, &.{});
-
-                    const chunk_view = @import("chunk_visibility.zig").View.init(scene.layout, scene.camera.chunk, scene.camera.clip_from_world_chunked);
-                    const visible_chunks = scene.voxel_grid.visibleChunks(&chunk_view);
-                    for (visible_chunks) |slot| {
-                        const chunk = &scene.voxel_grid.chunks.items[slot];
-                        const info = chunk.gpu_residence_info orelse continue;
-
-                        const view_direction = scene.layout.getChunkDelta(chunk.chunk_origin, scene.camera.chunk);
-
-                        const dx = view_direction[0];
-                        const dy = view_direction[1];
-                        const dz = view_direction[2];
-
-                        const view_index: ?u3 = if (dx == 0 or dy == 0 or dz == 0) null else @as(u3, @intFromBool(dx < 0)) << 2 |
-                            @as(u3, @intFromBool(dy < 0)) << 1 |
-                            @as(u3, @intFromBool(dz < 0));
-                        info.drawFaces(pass, view_index);
-                    }
-
-                    const potentially_visible_game_objects_for_camera = engine.temp_buffers.getNextVisibleObjectsChunk();
-
-                    // _ = potentially_visible_game_objects_for_camera;
-                    // for (scene.game_objects.items) |game_object| {
-                    for (potentially_visible_game_objects_for_camera) |game_object| {
-                        const target_buffer = switch (game_object.model) {
-                            .regular_model => |model| if (model.model_descriptor.has_skin)
-                                &engine.temp_buffers.skinned_objects
-                            else
-                                &engine.temp_buffers.regular_objects,
-                            else => &engine.temp_buffers.rest_objects,
-                        };
-                        target_buffer.append(allocator, game_object) catch @panic("Failed to grow draw buffer");
-
-                        if (DEBUG_SHOW_WIREFRAME_OBJECTS) {
-                            if (switch (game_object.model) {
-                                .regular_model => true,
-                                .window_box_model => true,
-                                // Don't show bounding box for coordinates (they uses colorized primitives)
-                                // .primitive_colorized => true,
-                                else => false,
-                            }) {
-                                engine.temp_buffers.wireframe_objects.append(allocator, game_object) catch @panic("Failed to grow draw buffer");
-                            }
-                        }
-                    }
-
-                    pass.setPipeline(scene.pipelines.basic.pipeline_gpu);
-                    for (engine.temp_buffers.regular_objects.items) |game_object| {
-                        engine.drawGameObject(pass, scene, game_object);
-                    }
-
-                    if (engine.temp_buffers.skinned_objects.items.len > 0) {
-                        pass.setPipeline(scene.pipelines.basic_skinned.pipeline_gpu);
-                        for (engine.temp_buffers.skinned_objects.items) |game_object| {
-                            engine.drawGameObject(pass, scene, game_object);
-                        }
-                    }
-
-                    for (engine.temp_buffers.rest_objects.items) |game_object| {
-                        engine.drawGameObject(pass, scene, game_object);
-                    }
-
-                    pass.setPipeline(scene.pipelines.custom_blocks.pipeline_gpu);
-                    pass.setBindGroup(0, scene.scene_bind_group.wgpu_bind_group, &.{
-                        clip_from_chunk_uniform.offset, view_from_chunk_uniform.offset,
-                        settings_uniform.offset,        clip_from_chunk_uniform.offset,
-                        camera_chunk_uniform.offset,
-                    });
-                    pass.setBindGroup(1, engine.bind_group_minecraft_texture.wgpu_bind_group, &.{});
-                    pass.setBindGroup(2, engine.bind_group_shadow_map.wgpu_bind_group, &.{global_light_clip_matrix_array.offset});
-                    pass.setBindGroup(3, scene.voxel_bind_group.wgpu_bind_group, &.{});
-                    scene.voxel_grid.drawCustomBlocks(pass, visible_chunks);
-                    scene.packed_renderer.draw(gctx, pass, false);
-
-                    if (DEBUG_SHOW_WIREFRAME_OBJECTS) {
-                        pass.setPipeline(engine.pipelines.lines.pipeline_gpu);
-                        for (engine.temp_buffers.wireframe_objects.items) |game_object| {
-                            engine.drawCubeWireframe(pass, scene, game_object);
-                        }
-                    }
-
-                    engine.temp_buffers.resetDrawingLists();
-
-                    engine.frame_stats.game_objects_drawn_count += @intCast(potentially_visible_game_objects_for_camera.len);
-
-                    const duration = timer.untilNow(engine.io, .awake);
-                    engine.frame_stats.main_pass_time_taken = @as(f32, @floatFromInt(duration.nanoseconds)) * 0.000001;
-
-                    if (DEBUG_INTERNAL_TEXTURE) {
-                        engine.drawTextureDebugScreen(pass);
-                    }
+                    const camera_objects = engine.temp_buffers.getNextVisibleObjectsChunk();
+                    engine.drawSceneForward(pass, scene, camera_objects);
                 }
             }
 

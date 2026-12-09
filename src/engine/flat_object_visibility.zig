@@ -2,10 +2,18 @@ const std = @import("std");
 const View = @import("chunk_visibility.zig").View;
 const Pass = @import("object_bounds.zig").Pass;
 
-/// Flat reference implementation for scene-object visibility. Registration,
-/// removal, and transform updates do not scan the registry. A future spatial
-/// index must preserve these per-pass results and allocation/lifetime rules.
-pub fn SpaceTree(comptime ElementType: type) type {
+/// Exact flat predicate shared by the small-scene fallback and test/benchmark
+/// oracle. The caller reserves scratch storage before publishing objects.
+pub fn collect(comptime ElementType: type, objects: []const *ElementType, hits: *std.ArrayList(*ElementType), view: *const View, pass: Pass) []const *ElementType {
+    hits.clearRetainingCapacity();
+    for (objects) |object| {
+        if (object.visibleInView(view, pass)) hits.appendAssumeCapacity(object);
+    }
+    return hits.items;
+}
+
+/// Standalone flat reference registry used by the bounds tests.
+pub fn Registry(comptime ElementType: type) type {
     return struct {
         const Self = @This();
         allocator: std.mem.Allocator,
@@ -53,15 +61,7 @@ pub fn SpaceTree(comptime ElementType: type) type {
         /// Transform changes only refresh each object's cache, so queries and
         /// parent propagation never allocate or disturb registry membership.
         pub fn query(self: *Self, view: *const View, pass: Pass) []const *ElementType {
-            self.hits.clearRetainingCapacity();
-            for (self.objects.items) |object| {
-                if (object.visibleInView(view, pass)) self.hits.appendAssumeCapacity(object);
-            }
-            return self.hits.items;
-        }
-
-        pub fn getLastGetObjectsInBoundBoxStats(_: *const Self) struct { invocations_count: u32, active_space_nodes_count: u32 } {
-            return .{ .invocations_count = 1, .active_space_nodes_count = 0 };
+            return collect(ElementType, self.objects.items, &self.hits, view, pass);
         }
     };
 }
@@ -74,7 +74,7 @@ test "flat visibility tracks deduplicated registration and swap-removal handles"
             return self.visible;
         }
     };
-    const tree = try SpaceTree(Object).init(std.testing.allocator);
+    const tree = try Registry(Object).init(std.testing.allocator);
     defer tree.deinit();
     var first: Object = .{};
     var second: Object = .{ .visible = false };

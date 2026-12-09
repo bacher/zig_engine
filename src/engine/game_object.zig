@@ -80,7 +80,7 @@ pub const GameObject = struct {
     parent: ?*GameObjectGroup,
     instance_index: ?u32,
     skip_space_tree: bool,
-    /// Maintained by the visibility registry; transforms never change membership.
+    /// Stable registry handle; transforms relocate its occupied-cell leaf.
     visibility_index: ?usize = null,
     /// Null for backgrounds, which bypass finite bounds and never cast shadows.
     visibility_bounds: ?visibility.Bounds = null,
@@ -300,6 +300,9 @@ pub const GameObject = struct {
         }
 
         game_object.updateVisibilityBounds();
+        if (!game_object.skip_space_tree and game_object.visibility_index != null) {
+            game_object.scene.space_tree.updateObject(game_object);
+        }
 
         if (game_object.instance_index) |instance_index| {
             game_object.scene.updateInstanceBuffer(instance_index);

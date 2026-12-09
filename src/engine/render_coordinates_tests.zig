@@ -10,7 +10,9 @@ const utils = @import("utils.zig");
 const world_math = @import("world_math.zig");
 
 test {
-    _ = @import("naive_space_tree.zig");
+    _ = @import("flat_object_visibility.zig");
+    _ = @import("scene_object_visibility.zig");
+    _ = @import("scene_object_visibility_tests.zig");
     _ = @import("object_visibility_tests.zig");
 }
 

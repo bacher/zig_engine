@@ -63,6 +63,8 @@ fn createEngine(gctx: *zgpu.GraphicsContext) !*Engine {
     engine.content_dir = content_dir;
     engine.aspect_ratio = 1;
     engine.time = 0;
+    engine.state = .{};
+    engine.frame_stats = .{};
     engine.active_scene = null;
     engine.live_scene_count = 0;
     engine.models_hash = .init(allocator);
@@ -163,6 +165,7 @@ pub fn check(device: wgpu.Device) !void {
                 const hands = @import("empty_hands.zig").Renderer.init(&gctx, engine.bind_group_layouts.regular, engine.uv_test_texture, engine.texture_sampler, .rgba8_unorm);
                 defer hands.deinit(&gctx);
                 try checkHeldDraws(&gctx, engine, &held, &hands);
+                try checkRegisteredBackgroundDrawOrder(engine);
                 const params: Engine.CreateTerrainHeightMapDescriptorParams = .{
                     .layers = .{ engine.uv_test_texture, engine.uv_test_texture },
                     .mixing_texture = engine.uv_test_texture,
@@ -217,6 +220,127 @@ fn checkHeldDraws(gctx: *zgpu.GraphicsContext, engine: *Engine, held: *const @im
         const commands = encoder.finish(null);
         defer commands.release();
         gctx.queue.submit(&.{commands});
+    }
+}
+
+/// Use the production forward encoder, skybox/primitive pipelines and readback.
+/// Swap-removal reverses the flat order of two differently colored skies while
+/// their spatial keys keep the original order. Set equality cannot catch this.
+fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
+    const gctx = engine.gctx;
+    const allocator = std.testing.allocator;
+    const loaded_sky = try engine.loadSkyBoxModel("skybox/cubemaps_skybox.png");
+    const blue = texture(gctx, .rgba8_unorm);
+    defer blue.deinit(gctx);
+    gctx.queue.writeTexture(.{ .texture = blue.texture }, .{ .bytes_per_row = 4, .rows_per_image = 1 }, .{ .width = 1, .height = 1 }, [4]u8, &.{.{ 0, 0, 255, 255 }});
+    const green = texture(gctx, .rgba8_unorm);
+    defer green.deinit(gctx);
+    gctx.queue.writeTexture(.{ .texture = green.texture }, .{ .bytes_per_row = 4, .rows_per_image = 1 }, .{ .width = 1, .height = 1 }, [4]u8, &.{.{ 0, 255, 0, 255 }});
+    // Borrow the engine-owned geometry with an unambiguous background color.
+    var sky_model: @import("model.zig").SkyBoxModel = .{
+        .model_descriptor = loaded_sky.model_descriptor,
+        .bind_group = engine.bind_group_layouts.regular_old.createBindGroup(gctx, engine.texture_sampler, blue),
+    };
+    defer sky_model.bind_group.deinit(gctx);
+    var other_sky_model: @import("model.zig").SkyBoxModel = .{
+        .model_descriptor = loaded_sky.model_descriptor,
+        .bind_group = engine.bind_group_layouts.regular_old.createBindGroup(gctx, engine.texture_sampler, green),
+    };
+    defer other_sky_model.bind_group.deinit(gctx);
+    var vertices = [_][3]f32{
+        .{ -1, 0, -1 }, .{ 1, 0, -1 }, .{ 1, 0, 1 },
+        .{ -1, 0, -1 }, .{ 1, 0, 1 },  .{ -1, 0, 1 },
+    };
+    const primitive = try engine.loadPrimitive(.{
+        .data = &vertices,
+        .buffer = std.mem.sliceAsBytes(&vertices),
+        .bounding_box = .{ .min = .{ -1, 0, -1 }, .max = .{ 1, 0, 1 }, .offset = @splat(0), .radius = @sqrt(2.0), .origin_radius = @sqrt(2.0) },
+    });
+    const scene = try engine.createScene(.{ .size_in_chunks = .{ 8, 8, 8 } });
+    defer scene.deinit();
+    engine.active_scene = scene;
+    try scene.addDirectionalLight(.{ .direction = .{ 0.5, 0.5, -1, 0 }, .color = @splat(1), .intensity = 1 });
+    const disposable = try scene.addPrimitiveObject(.{ .model = primitive, .position = .{ 0, 0, -160 } });
+    var foreground = disposable;
+    const sky_a = try scene.addSkyBoxObject(.{ .model = &sky_model });
+    const sky_b = try scene.addSkyBoxObject(.{ .model = &other_sky_model });
+    foreground.debug.color = .{ 1, 0, 0, 1 };
+    try std.testing.expect(foreground.visibility_bounds.?.chunk[2] < 0);
+    scene.camera.updatePosition(.{ 0, -4, -160 });
+
+    const extent: wgpu.Extent3D = .{ .width = 64, .height = 64 };
+    const color = gctx.device.createTexture(.{ .size = extent, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer color.release();
+    const color_view = color.createView(.{});
+    defer color_view.release();
+    const normal = gctx.device.createTexture(.{ .size = extent, .format = .rgb10_a2_unorm, .usage = .{ .render_attachment = true } });
+    defer normal.release();
+    const normal_view = normal.createView(.{});
+    defer normal_view.release();
+    const depth = gctx.device.createTexture(.{ .size = extent, .format = .depth32_float, .usage = .{ .render_attachment = true } });
+    defer depth.release();
+    const depth_view = depth.createView(.{});
+    defer depth_view.release();
+    const readback = gctx.device.createBuffer(.{ .size = 64 * 64 * 4, .usage = .{ .copy_dst = true, .map_read = true } });
+    defer readback.release();
+    const threshold = @import("scene_object_visibility.zig").Index(@import("game_object.zig").GameObject).flat_threshold;
+    for ([_]usize{ 3, 3, threshold, threshold + 1, threshold + 2 }, 0..) |count, step| {
+        if (step == 1) {
+            // B swaps into the disposable's registry slot, leaving B,A.
+            try scene.removeObject(disposable);
+            foreground = try scene.addPrimitiveObject(.{ .model = primitive, .position = .{ 0, 0, -160 } });
+            foreground.debug.color = .{ 1, 0, 0, 1 };
+            try std.testing.expect(sky_b.visibility_index.? < sky_a.visibility_index.?);
+        }
+        if (count == threshold + 2) _ = try scene.addSkyBoxObject(.{ .model = &other_sky_model });
+        while (scene.game_objects.items.len < count) {
+            _ = try scene.addPrimitiveObject(.{ .model = primitive, .position = .{ 0, 1000000, -160 } });
+        }
+        engine.prepareSceneObjects();
+        const chunks = engine.temp_buffers.visible_objects_lists_chunks.items;
+        const camera_start = chunks[0] + chunks[1] + chunks[2];
+        const candidates = engine.temp_buffers.visible_objects_lists.items[camera_start..][0..chunks[3]];
+        const a_index = std.mem.indexOfScalar(*@import("game_object.zig").GameObject, candidates, sky_a).?;
+        const b_index = std.mem.indexOfScalar(*@import("game_object.zig").GameObject, candidates, sky_b).?;
+        try std.testing.expect(std.mem.indexOfScalar(*@import("game_object.zig").GameObject, candidates, foreground) != null);
+        if (step == 0 or count > threshold) try std.testing.expect(a_index < b_index) else try std.testing.expect(b_index < a_index);
+        try std.testing.expectEqual(@as(usize, if (count == threshold + 2) 4 else 3), candidates.len);
+
+        const encoder = gctx.device.createCommandEncoder(null);
+        defer encoder.release();
+        const colors = [_]wgpu.RenderPassColorAttachment{
+            .{ .view = color_view, .load_op = .clear, .store_op = .store },
+            .{ .view = normal_view, .load_op = .clear, .store_op = .store },
+        };
+        const pass = encoder.beginRenderPass(.{
+            .color_attachments = &colors,
+            .color_attachment_count = colors.len,
+            .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .discard, .depth_clear_value = 1 },
+        });
+        defer pass.release();
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+        const saved_allocator = engine.allocator;
+        engine.allocator = failing.allocator();
+        engine.drawSceneForward(pass, scene, candidates);
+        engine.allocator = saved_allocator;
+        try std.testing.expect(!failing.has_induced_failure);
+        pass.end();
+        encoder.copyTextureToBuffer(.{ .texture = color }, .{ .buffer = readback, .layout = .{ .bytes_per_row = 64 * 4, .rows_per_image = 64 } }, extent);
+        const commands = encoder.finish(null);
+        defer commands.release();
+        gctx.submit(&.{commands});
+        var mapping: MutationMap = .{};
+        readback.mapAsync(.{ .read = true }, 0, 64 * 64 * 4, MutationMap.callback, &mapping);
+        defer {
+            readback.unmap();
+            while (!mapping.done) gctx.device.tick();
+        }
+        try @import("world_coordinate_readback.zig").waitForCallback(gctx.device, &mapping.done);
+        try std.testing.expectEqual(wgpu.BufferMapAsyncStatus.success, mapping.status);
+        const pixels = readback.getConstMappedRange([4]u8, 0, 64 * 64) orelse return error.NoMappedGpuResults;
+        try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, pixels[32 * 64 + 32]);
+        const expected_sky: [4]u8 = if (step == 0 or count == threshold + 2) .{ 0, 255, 0, 255 } else .{ 0, 0, 255, 255 };
+        try std.testing.expectEqual(expected_sky, pixels[0]);
     }
 }
 

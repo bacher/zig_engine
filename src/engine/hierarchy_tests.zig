@@ -4,7 +4,7 @@ const zmath = @import("zmath");
 const GameObjectGroup = @import("game_object_group.zig").GameObjectGroup;
 const GameObject = @import("game_object.zig").GameObject;
 const Scene = @import("scene.zig").Scene;
-const SpaceTree = @import("naive_space_tree.zig").SpaceTree;
+const VisibilityIndex = @import("scene_object_visibility.zig").Index;
 const PrimitiveModel = @import("model.zig").PrimitiveModel;
 const GPU_ChunkTransform = @import("chunk_transform.zig").GPU_ChunkTransform;
 const world_math = @import("world_math.zig");
@@ -152,7 +152,7 @@ const SceneFixture = struct {
             .wireframe_objects = .empty,
             .rest_objects = .empty,
         };
-        const tree = try SpaceTree(GameObject).init(allocator);
+        const tree = try VisibilityIndex(GameObject).init(allocator, &layout);
         errdefer tree.deinit();
         const buffer = try allocator.alloc(GPU_ChunkTransform, 8);
         errdefer allocator.free(buffer);
@@ -267,6 +267,8 @@ test "scene visibility hierarchy changes refresh cached bounds without allocatio
     late.setPosition(.{ 0, 1000000, 1000000 });
     _ = fixture.engine.collectSceneObjects();
     try std.testing.expect(passContains(&fixture, 3, visible));
+    try std.testing.expectEqual(@as(usize, 8), fixture.engine.frame_stats.object_visibility.candidates);
+    try std.testing.expectEqual(@as(usize, 8), fixture.engine.frame_stats.object_visibility.exact_tests);
     try std.testing.expect(fixture.scene.instance_buffer.outdated_indices.isSet(visible.instance_index.?));
     try std.testing.expect(fixture.scene.instance_buffer.outdated_indices.isSet(late.instance_index.?));
 
@@ -286,6 +288,7 @@ test "scene visibility hierarchy changes refresh cached bounds without allocatio
     try std.testing.expectEqualSlices(*GameObject, registry, fixture.scene.space_tree.objects.items);
     try std.testing.expect(!std.meta.eql(old_bounds, visible.visibility_bounds.?));
     _ = fixture.engine.collectSceneObjects();
+    try std.testing.expectEqual(@as(usize, 8), fixture.engine.frame_stats.object_visibility.candidates);
     try std.testing.expect(fixture.scene.instance_buffer.outdated_indices.isSet(visible.instance_index.?));
     try std.testing.expect(fixture.scene.instance_buffer.outdated_indices.isSet(late.instance_index.?));
     try std.testing.expectEqualDeep(old_late_transform, fixture.scene.instance_buffer.buffer[late.instance_index.?]);
@@ -388,7 +391,7 @@ fn failedVisibilityRegistration(allocator: std.mem.Allocator) !void {
     try fixture.init();
     defer fixture.deinit();
     const parent = try fixture.scene.addGroup();
-    const tree = try SpaceTree(GameObject).init(allocator);
+    const tree = try VisibilityIndex(GameObject).init(allocator, &layout);
     fixture.scene.space_tree.deinit();
     fixture.scene.space_tree = tree;
     const object = GameObject.init(std.testing.allocator, .{
