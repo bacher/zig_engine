@@ -124,8 +124,8 @@ the blueprint, point at a clear supported spot near the warehouse and press Mous
 to apply it. The warehouse releases one block when the builder claims the target. The
 miniature becomes a solid plank after travel and three simulation seconds of mounting.
 You can leave the area or save and reopen during the trip. On return, the client
-receives the builder's original schedule whenever it observes either endpoint of an
-ongoing delivery. For a quarry-fed site, use a crushed-stone blueprint and have a
+receives the builder's original schedule when it observes any chunk along the flight,
+including both endpoints. For a quarry-fed site, use a crushed-stone blueprint and have a
 nearby quarry supply a crushed-stone warehouse. [Construction delivery rules](docs/simulation-notes.md#automatic-delivery-and-installation-at-a-construction-site)
 
 Ordinary saved and ephemeral gameplay show `Simulation speed: 100%` at

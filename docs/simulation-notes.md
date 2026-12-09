@@ -66,15 +66,13 @@ discovery/publication for selected areas, preserving simulation progress without
 the [implemented regional protocol](validation/regional-quarry-jobs.md) supplies these
 values. Future visual presentation remains under **SIM-19**.
 
-For v1, a task belongs to the chunks containing its original source cell and actual
-warehouse endpoint, deduplicated when those keys coincide. The 2026-12-02 decision
-defers discovery by a chunk crossed only during transport until NPC visualization.
-Membership is a disposable projection: `endpointRegions` is the isolated policy,
-and the index/protocol accepts an arbitrary set of region keys with explicit leaving
-changes. Tests replace five memberships with two without changing the job DTO or
-schedule. Adding traversed chunks or scheduled moving membership later leaves saved
-tasks, identity, cargo custody, accounting and clock rules unchanged. No axis order
-or graphical movement policy is selected.
+A client can discover a delivery from either endpoint or from a chunk along the
+straight flight between their cell centers. X follows the shortest wrapped displacement,
+with positive X for a half-world tie. Quarry hauls and construction deliveries use
+the same rule. A player joining near the middle receives the original job identity
+and schedule even when both endpoints are outside their subscriptions. Overlapping
+chunk subscriptions yield one client task. The regional index derives the route from
+the saved endpoints. Travel time and resource accounting still use the accepted job.
 
 A baseline identifies already-running work; an accepted change identifies a newly
 accepted task. Both carry the original assigned/actual starts and deadlines. A
@@ -259,8 +257,8 @@ timestamps for client observation:
 The cell remains physical air until the installation commits. A player or another
 task may build above or beside it whenever existing physical neighbors support that
 placement. Starting the mounting animation creates no support and imposes no additional
-restriction on neighbors. A client subscribed to the warehouse pickup chunk or the target
-chunk receives the same job identity and schedule. It can distinguish travel from mounting
+restriction on neighbors. A client observing a chunk along the delivery route, including either endpoint,
+receives the same job identity and schedule. It can distinguish travel from mounting
 when it joins mid-job or reopens a save. Reaching the installation deadline never confirms
 success on the client. The authority publishes installation or cancellation after it decides
 the outcome. [Regional construction task data](validation/regional-quarry-jobs.md#construction-deliveries)

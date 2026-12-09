@@ -2,6 +2,7 @@
 const std = @import("std");
 const zones = @import("extraction_zone_state.zig");
 const layout = @import("warehouse_layout.zig");
+const chunk_size = @import("engine").chunk_utils.CHUNK_SIZE;
 pub const Cell = layout.Cell;
 
 /// Twice storage-space metres, preserving all geometric half-cell centers.
@@ -27,6 +28,85 @@ fn wrappedDelta(from: i64, to: i64, period: i64) i64 {
     const positive = @mod(to - from, period);
     return if (positive > @divFloor(period, 2)) positive - period else positive;
 }
+
+/// Terrain-independent straight flight between storage-cell centers. X takes
+/// the shortest periodic displacement; an exact half-world tie goes positive.
+/// The lifted endpoint may lie outside canonical X, so drawing/interpolation
+/// uses the same short segment on either side of the seam. As with WorldLayout,
+/// X spans at least two whole chunks.
+pub const Flight = struct {
+    start: Center,
+    displacement: Center,
+    world_width: u32,
+
+    pub fn init(world_size: Cell, from: Cell, to: Cell) error{InvalidCell}!Flight {
+        if (world_size[0] < 2 * chunk_size or world_size[0] % chunk_size != 0) return error.InvalidCell;
+        for (world_size, from, to) |limit, source, destination| if (limit == 0 or source >= limit or destination >= limit) return error.InvalidCell;
+        const start = cellCenter(from);
+        const end = cellCenter(to);
+        return .{
+            .start = start,
+            .displacement = .{ wrappedDelta(start[0], end[0], 2 * @as(i64, world_size[0])), end[1] - start[1], end[2] - start[2] },
+            .world_width = world_size[0],
+        };
+    }
+
+    /// Storage metres, retaining lifted X. This also handles coincident cells
+    /// without a normalization or division by the flight's length.
+    pub fn pointAt(self: Flight, fraction: f64) [3]f64 {
+        const t = std.math.clamp(fraction, 0, 1);
+        var point: [3]f64 = undefined;
+        for (self.start, self.displacement, 0..) |start, delta, axis| point[axis] = (@as(f64, @floatFromInt(start)) + t * @as(f64, @floatFromInt(delta))) * 0.5;
+        return point;
+    }
+
+    pub fn chunks(self: Flight) FlightChunks {
+        var result: FlightChunks = .{ .x_period = self.world_width / chunk_size };
+        for (self.start, self.displacement, 0..) |start, delta, axis| {
+            const current = @divFloor(start, 2 * chunk_size);
+            result.current[axis] = current;
+            result.end[axis] = @divFloor(start + delta, 2 * chunk_size);
+            result.step[axis] = std.math.sign(delta);
+            result.distance[axis] = @abs(delta);
+            result.crossing[axis] = @intCast(if (delta > 0) (current + 1) * (2 * chunk_size) - start else start - current * (2 * chunk_size));
+        }
+        return result;
+    }
+};
+
+/// Exact grid traversal, including both endpoint chunks. Simultaneous crossings
+/// advance all tied axes together: corner-only contacts add no elbow chunks.
+/// A shortest flight cannot revisit a canonical chunk. Work and storage are
+/// bounded by 1 + the sum of crossed chunk planes, with no distance cutoff.
+pub const FlightChunks = struct {
+    current: [3]i64 = undefined,
+    end: [3]i64 = undefined,
+    step: [3]i64 = undefined,
+    distance: [3]u64 = undefined,
+    crossing: [3]u64 = undefined,
+    x_period: u32,
+    done: bool = false,
+
+    pub fn next(self: *FlightChunks) ?Cell {
+        if (self.done) return null;
+        const result: Cell = .{ @intCast(@mod(self.current[0], self.x_period)), @intCast(self.current[1]), @intCast(self.current[2]) };
+        var first: ?usize = null;
+        for (0..3) |axis| {
+            if (self.current[axis] == self.end[axis]) continue;
+            if (first == null or @as(u128, self.crossing[axis]) * self.distance[first.?] < @as(u128, self.crossing[first.?]) * self.distance[axis]) first = axis;
+        }
+        if (first) |axis| {
+            const numerator = self.crossing[axis];
+            const denominator = self.distance[axis];
+            for (0..3) |candidate| {
+                if (self.current[candidate] == self.end[candidate] or @as(u128, self.crossing[candidate]) * denominator != @as(u128, numerator) * self.distance[candidate]) continue;
+                self.current[candidate] += self.step[candidate];
+                self.crossing[candidate] += 2 * chunk_size;
+            }
+        } else self.done = true;
+        return result;
+    }
+};
 
 /// Quarter square metres. u32 cells widened before subtraction/multiplication
 /// bound this sum below 2^68, including worlds near the coordinate limit.
@@ -157,4 +237,113 @@ test "construction job pickup uses actual warehouse-to-target signed food across
         try std.testing.expectEqual(@as(u64, if (target[2] > 40) 270 else 120), pickup.haul.food);
         try std.testing.expect(pickup.haul.food != reverse.haul.food);
     }
+}
+
+fn expectFlightChunks(world_size: Cell, from: Cell, to: Cell, expected: []const Cell) !void {
+    var chunks = (try Flight.init(world_size, from, to)).chunks();
+    for (expected) |coords| try std.testing.expectEqual(coords, chunks.next().?);
+    try std.testing.expectEqual(null, chunks.next());
+    try std.testing.expectEqual(null, chunks.next());
+}
+
+test "cargo transit flight cell centers include zero short seam and positive half-world ties" {
+    const size: Cell = .{ 128, 128, 128 };
+    try expectFlightChunks(size, .{ 31, 15, 8 }, .{ 31, 15, 8 }, &.{.{ 0, 0, 0 }});
+    const zero = try Flight.init(size, .{ 31, 15, 8 }, .{ 31, 15, 8 });
+    for ([_]f64{ -1, 0, 0.5, 1, 2 }) |fraction| try std.testing.expectEqual([3]f64{ 31.5, 15.5, 8.5 }, zero.pointAt(fraction));
+    try expectFlightChunks(size, .{ 30, 15, 8 }, .{ 31, 15, 8 }, &.{.{ 0, 0, 0 }});
+    try expectFlightChunks(size, .{ 31, 15, 8 }, .{ 32, 15, 8 }, &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 } });
+    try expectFlightChunks(size, .{ 32, 15, 8 }, .{ 31, 15, 8 }, &.{ .{ 1, 0, 0 }, .{ 0, 0, 0 } });
+    try expectFlightChunks(size, .{ 127, 15, 8 }, .{ 0, 15, 8 }, &.{ .{ 3, 0, 0 }, .{ 0, 0, 0 } });
+    try expectFlightChunks(size, .{ 0, 15, 8 }, .{ 127, 15, 8 }, &.{ .{ 0, 0, 0 }, .{ 3, 0, 0 } });
+    const seam = try Flight.init(size, .{ 127, 15, 8 }, .{ 0, 15, 8 });
+    try std.testing.expectEqual([3]f64{ 127.5, 15.5, 8.5 }, seam.pointAt(0));
+    try std.testing.expectEqual([3]f64{ 128, 15.5, 8.5 }, seam.pointAt(0.5));
+    try std.testing.expectEqual([3]f64{ 128.5, 15.5, 8.5 }, seam.pointAt(1));
+    try expectFlightChunks(size, .{ 0, 15, 8 }, .{ 64, 15, 8 }, &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 }, .{ 2, 0, 0 } });
+    try expectFlightChunks(size, .{ 64, 15, 8 }, .{ 0, 15, 8 }, &.{ .{ 2, 0, 0 }, .{ 3, 0, 0 }, .{ 0, 0, 0 } });
+    try expectFlightChunks(.{ 64, 64, 64 }, .{ 0, 0, 0 }, .{ 32, 0, 0 }, &.{ .{ 0, 0, 0 }, .{ 1, 0, 0 } });
+    try expectFlightChunks(.{ 64, 64, 64 }, .{ 32, 0, 0 }, .{ 0, 0, 0 }, &.{ .{ 1, 0, 0 }, .{ 0, 0, 0 } });
+    try std.testing.expectError(error.InvalidCell, Flight.init(size, .{ 128, 0, 0 }, .{ 0, 0, 0 }));
+    try std.testing.expectError(error.InvalidCell, Flight.init(.{ 128, 0, 128 }, .{ 0, 0, 0 }, .{ 0, 0, 0 }));
+    for ([_]u32{ 0, 1, 31, 32, 33, 63, 65, 127, 129 }) |width| try std.testing.expectError(error.InvalidCell, Flight.init(.{ width, 64, 64 }, .{ 0, 0, 0 }, .{ 0, 0, 0 }));
+}
+
+test "cargo transit flight simultaneous diagonal crossings omit corner-only elbow chunks" {
+    try expectFlightChunks(.{ 256, 256, 256 }, .{ 15, 15, 15 }, .{ 112, 112, 112 }, &.{ .{ 0, 0, 0 }, .{ 1, 1, 1 }, .{ 2, 2, 2 }, .{ 3, 3, 3 } });
+    try expectFlightChunks(.{ 256, 256, 256 }, .{ 15, 112, 15 }, .{ 112, 15, 112 }, &.{ .{ 0, 3, 0 }, .{ 1, 2, 1 }, .{ 2, 1, 2 }, .{ 3, 0, 3 } });
+    try expectFlightChunks(.{ 128, 128, 128 }, .{ 112, 16, 16 }, .{ 15, 47, 47 }, &.{ .{ 3, 0, 0 }, .{ 0, 1, 1 } });
+    // Near the largest valid layout, keep exact cell centers and the short seam.
+    try expectFlightChunks(.{ 1 << 31, 64, 64 }, .{ (1 << 31) - 1, 31, 31 }, .{ 0, 32, 32 }, &.{ .{ (1 << 26) - 1, 0, 0 }, .{ 0, 1, 1 } });
+}
+
+const FlightFraction = struct {
+    numerator: i64,
+    denominator: i64,
+
+    fn less(lhs: FlightFraction, rhs: FlightFraction) bool {
+        return @as(i128, lhs.numerator) * rhs.denominator < @as(i128, rhs.numerator) * lhs.denominator;
+    }
+};
+
+/// Independent slab intersection oracle. Strict interval length excludes a
+/// chunk that only touches the segment at a crossing shared by several axes.
+fn flightIntersectsChunk(route: Flight, coords: Cell, x_lift: i64) bool {
+    var lower: FlightFraction = .{ .numerator = 0, .denominator = 1 };
+    var upper: FlightFraction = .{ .numerator = 1, .denominator = 1 };
+    for (coords, route.start, route.displacement, 0..) |coordinate, start, delta, axis| {
+        const minimum = 2 * chunk_size * @as(i64, coordinate) + if (axis == 0) x_lift else @as(i64, 0);
+        const maximum = minimum + 2 * chunk_size;
+        if (delta == 0) {
+            if (start < minimum or start >= maximum) return false;
+            continue;
+        }
+        const entry: FlightFraction = .{ .numerator = if (delta > 0) minimum - start else start - maximum, .denominator = @intCast(@abs(delta)) };
+        const exit: FlightFraction = .{ .numerator = if (delta > 0) maximum - start else start - minimum, .denominator = @intCast(@abs(delta)) };
+        if (lower.less(entry)) lower = entry;
+        if (exit.less(upper)) upper = exit;
+    }
+    return lower.less(upper);
+}
+
+test "cargo transit exact traversal agrees with independent chunk slab intersections" {
+    var random = std.Random.DefaultPrng.init(0xcab601);
+    for (0..256) |_| {
+        var from: Cell = undefined;
+        var to: Cell = undefined;
+        for (&from, &to) |*source, *target| {
+            source.* = random.random().uintLessThan(u32, 128);
+            target.* = random.random().uintLessThan(u32, 128);
+        }
+        const route = try Flight.init(.{ 128, 128, 128 }, from, to);
+        var chunks = route.chunks();
+        var seen: [64]bool = @splat(false);
+        while (chunks.next()) |coords| {
+            const id = coords[0] + 4 * coords[1] + 16 * coords[2];
+            try std.testing.expect(!seen[id]);
+            seen[id] = true;
+        }
+        for (0..64) |id| {
+            const coords: Cell = .{ @intCast(id % 4), @intCast((id / 4) % 4), @intCast(id / 16) };
+            const expected = flightIntersectsChunk(route, coords, -256) or flightIntersectsChunk(route, coords, 0) or flightIntersectsChunk(route, coords, 256);
+            try std.testing.expectEqual(expected, seen[id]);
+        }
+    }
+}
+
+test "cargo transit full world diagonal retains every middle chunk without a distance cutoff" {
+    const world = try @import("engine").WorldLayout.init(@import("consts.zig").WORLD_SETTINGS);
+    const from: Cell = .{ 0, 0, 0 };
+    const to: Cell = .{ world.size_in_blocks[0] / 2, world.size_in_blocks[1] - 1, world.size_in_blocks[2] - 1 };
+    var chunks = (try Flight.init(world.size_in_blocks, from, to)).chunks();
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer seen.deinit(std.testing.allocator);
+    while (chunks.next()) |coords| {
+        const added = try seen.getOrPut(std.testing.allocator, world.encodeChunkCoords(@intCast(@as(@Vector(3, u32), coords))));
+        try std.testing.expect(!added.found_existing);
+    }
+    try std.testing.expectEqual(@as(u32, 2078), seen.count());
+    try std.testing.expect(seen.contains(world.encodeChunkCoords(.{ 0, 0, 0 })));
+    try std.testing.expect(seen.contains(world.encodeChunkCoords(.{ 512, 511, 15 })));
+    try std.testing.expect(seen.contains(world.encodeChunkCoords(.{ 1024, 1023, 31 })));
 }
