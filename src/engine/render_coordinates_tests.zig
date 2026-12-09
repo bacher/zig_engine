@@ -11,6 +11,7 @@ const world_math = @import("world_math.zig");
 
 test {
     _ = @import("naive_space_tree.zig");
+    _ = @import("object_visibility_tests.zig");
 }
 
 fn expectVector(expected: zmath.Vec, actual: zmath.Vec, tolerance: f32) !void {

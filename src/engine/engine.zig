@@ -68,15 +68,6 @@ const DEBUG_SHOW_WIREFRAME_OBJECTS = false;
 
 const GraphicsContextState = @typeInfo(@TypeOf(zgpu.GraphicsContext.present)).@"fn".return_type.?;
 
-const billboard_normalization_matrix = utils.matMul(
-    zmath.matFromQuat(
-        zmath.quatFromNormAxisAngle(.{ 0, 0, 1, 1 }, 1 * math.pi),
-    ),
-    zmath.matFromQuat(
-        zmath.quatFromNormAxisAngle(.{ 1, 0, 0, 1 }, 0.5 * math.pi),
-    ),
-);
-
 const EngineState = struct {
     ssao_enabled: bool = true,
     debug_ssao_enabled: bool = false,
@@ -616,68 +607,59 @@ pub const Engine = struct {
         try engine.temp_buffers.rest_objects.ensureTotalCapacity(engine.allocator, count);
     }
 
-    /// Gather scene visibility and upload transforms before encoding render passes.
-    pub fn prepareSceneObjects(engine: *Engine) void {
-        var outdate_instances_range: struct {
-            min: u32 = std.math.maxInt(u32),
-            max: u32 = 0,
-
-            fn update(self: *@This(), scene: *Scene, game_object: *const GameObject) void {
-                if (game_object.instance_index) |instance_index| {
-                    if (scene.instance_buffer.outdated_indices.isSet(instance_index) or isBillboard(game_object)) {
-                        scene.instance_buffer.outdated_indices.unset(instance_index);
-
-                        self.min = @min(self.min, instance_index);
-                        self.max = @max(self.max, instance_index);
-
-                        scene.instance_buffer.buffer[instance_index] = getRenderTransform(game_object, scene.camera);
-                    }
-                }
-            }
-        } = .{};
-
+    /// CPU-only collection, also used by visibility/lifecycle regressions. Each
+    /// pass gets an independent query; off-camera shadow casters remain eligible.
+    pub fn collectSceneObjects(engine: *Engine) @import("chunk_visibility.zig").InstanceRange {
+        const View = @import("chunk_visibility.zig").View;
+        var changed: @import("chunk_visibility.zig").InstanceRange = .{};
         engine.temp_buffers.resetVisibleObjectsLists();
-
         if (engine.active_scene) |scene| {
             const light = if (scene.directional_light) |*light| light else @panic("Configure a directional light with Scene.addDirectionalLight before drawing the scene");
-            for (&light.cascades) |*cascade| {
+            for (&light.cascades, 0..) |*cascade, pass| {
                 light.applyCameraFrustum(cascade, scene.camera);
+                const view = View.init(scene.layout, cascade.chunk, cascade.clip_from_chunk);
+                engine.collectObjectPass(scene, &view, .shadow, &changed);
+                std.debug.assert(engine.temp_buffers.visible_objects_lists_chunks.items.len == pass + 1);
+            }
+            const view = View.init(scene.layout, scene.camera.chunk, scene.camera.clip_from_world_chunked);
+            engine.collectObjectPass(scene, &view, .camera, &changed);
+        }
+        return changed;
+    }
 
-                const cascade_view_bound_box = cascade.getLightViewBoundBox();
-                const visible_objects = scene.space_tree.getObjectsInBoundBox(
-                    cascade_view_bound_box,
-                );
-
-                for (visible_objects) |game_object| {
-                    outdate_instances_range.update(scene, game_object);
+    fn collectObjectPass(
+        engine: *Engine,
+        scene: *Scene,
+        view: *const @import("chunk_visibility.zig").View,
+        pass: @import("object_bounds.zig").Pass,
+        changed: *@import("chunk_visibility.zig").InstanceRange,
+    ) void {
+        const visible = scene.space_tree.query(view, pass);
+        for (visible) |object| {
+            if (object.instance_index) |index| {
+                if (scene.instance_buffer.outdated_indices.isSet(index) or object.isBillboard()) {
+                    scene.instance_buffer.buffer[index] = object.getRenderTransform(scene.camera);
+                    scene.instance_buffer.outdated_indices.unset(index);
+                    changed.include(index, index + 1);
                 }
-
-                engine.temp_buffers.writeVisibleObjectsList(visible_objects);
             }
+        }
+        // Copy before the next pass reuses the index's query scratch storage.
+        engine.temp_buffers.writeVisibleObjectsList(visible);
+    }
 
-            const camera_view_bound_box = scene.camera.getChunkFrustumPoints(.{}).getBoundingBox();
-            const visible_objects = scene.space_tree.getObjectsInBoundBox(
-                camera_view_bound_box,
+    /// Gather scene visibility and upload transforms before encoding render passes.
+    pub fn prepareSceneObjects(engine: *Engine) void {
+        const changed = engine.collectSceneObjects();
+        if (changed.first < changed.end) {
+            const scene = engine.active_scene.?;
+            scene.engine.gctx.queue.writeBuffer(
+                scene.instance_buffer.gpu_buffer,
+                @as(usize, changed.first) * @sizeOf(GPU_InstanceBufferEntry),
+                GPU_InstanceBufferEntry,
+                scene.instance_buffer.buffer[changed.first..changed.end],
             );
-
-            for (visible_objects) |game_object| {
-                outdate_instances_range.update(scene, game_object);
-            }
-
-            engine.temp_buffers.writeVisibleObjectsList(visible_objects);
-
-            // Instance buffer update (if needed)
-
-            if (outdate_instances_range.min <= outdate_instances_range.max) {
-                scene.engine.gctx.queue.writeBuffer(
-                    scene.instance_buffer.gpu_buffer,
-                    @as(usize, outdate_instances_range.min) * @sizeOf(GPU_InstanceBufferEntry),
-                    GPU_InstanceBufferEntry,
-                    scene.instance_buffer.buffer[outdate_instances_range.min .. outdate_instances_range.max + 1],
-                );
-
-                engine.frame_stats.instances_written_count = outdate_instances_range.max - outdate_instances_range.min + 1;
-            }
+            engine.frame_stats.instances_written_count = changed.end - changed.first;
         }
     }
 
@@ -1565,6 +1547,13 @@ pub const Engine = struct {
         engine: *Engine,
         options: CreateTerrainHeightMapDescriptorParams,
     ) !*TerrainHeightMapModel {
+        const depth_view = engine.gctx.lookupResourceInfo(options.depth_map_texture.view_handle) orelse return error.TextureIsNotReady;
+        const max_sample: f32 = switch (depth_view.format) {
+            .r8_uint, .rg8_uint, .rgba8_uint => 255,
+            .r16_uint, .rg16_uint, .rgba16_uint => 65535,
+            .r32_uint, .rg32_uint, .rgba32_uint => @floatFromInt(std.math.maxInt(u32)),
+            else => return error.InvalidTerrainHeightFormat,
+        };
         const terrain_height_map_model = try engine.allocator.create(TerrainHeightMapModel);
         errdefer engine.allocator.destroy(terrain_height_map_model);
 
@@ -1579,6 +1568,7 @@ pub const Engine = struct {
 
         terrain_height_map_model.* = .{
             .bind_group = terrain_height_map_bind_group,
+            .max_height = max_sample / 65535.0,
         };
         errdefer terrain_height_map_bind_group.deinit(engine.gctx);
         try engine.special_models.append(engine.allocator, .{ .terrain = terrain_height_map_model });
@@ -2032,69 +2022,8 @@ test "visibility scratch storage grows beyond u16 object counts across all four 
     }
 }
 
-fn isBillboard(game_object: *const GameObject) bool {
-    return switch (game_object.model) {
-        .regular_model => |model| model.model_descriptor.options.billboard_mode != .none,
-        else => false,
-    };
-}
-
 fn getRenderTransform(game_object: *const GameObject, camera: *const @import("camera.zig").Camera) GPU_ChunkTransform {
-    const billboard_mode = switch (game_object.model) {
-        .regular_model => |model| model.model_descriptor.options.billboard_mode,
-        else => .none,
-    };
-
-    var transform = GPU_ChunkTransform.init(camera.layout, game_object.aggregated_matrix);
-    var chunk_from_model = transform.chunk_from_model;
-
-    if (billboard_mode != .none) {
-        const scale_vec = zmath.util.getScaleVec(transform.chunk_from_model);
-        const position = transform.chunk_from_model[3];
-        const direction = camera.getLocalPosition() - transform.relativeTo(camera.layout, camera.chunk)[3];
-
-        const billboard_rotation_matrix = if (billboard_mode == .spherical) utils.matMul(
-            // inverse is needed because lookAtRh returns matrix which rotates world to camera,
-            // but we need to rotate the object in the world space.
-            zmath.inverse(
-                zmath.lookAtRh(
-                    .{ 0, 0, 0, 1 },
-                    direction,
-                    .{ 0, 0, 1, 0 },
-                ),
-            ),
-            billboard_normalization_matrix,
-        ) else cylindric_rotation_matrix: {
-            const angle = math.atan2(direction[1], direction[0]);
-
-            break :cylindric_rotation_matrix zmath.matFromNormAxisAngle(
-                .{ 0, 0, 1, 1 },
-                angle + 0.5 * math.pi,
-            );
-        };
-
-        chunk_from_model = utils.matMul(
-            zmath.translationV(position),
-            utils.matMul(
-                // instead of inner rotate, we apply billboard rotation matrix
-                billboard_rotation_matrix,
-                zmath.scalingV(scale_vec),
-            ),
-        );
-    }
-
-    const flip_yz = switch (game_object.model) {
-        .regular_model => |model| model.model_descriptor.options.mesh_y_up,
-        else => false,
-    };
-    if (flip_yz) {
-        // NOTE: converting from Y-up to Z-up coordinate system,
-        // should be done only for models which is made with Y-up logic.
-        chunk_from_model = utils.matMul(chunk_from_model, xRotate);
-    }
-
-    transform.chunk_from_model = chunk_from_model;
-    return transform;
+    return game_object.getRenderTransform(camera);
 }
 
 fn getLightClipMatrixArray(

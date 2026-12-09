@@ -44,7 +44,8 @@ test "objects supplied a parent receive updates and retain sub-f32-world offsets
     const child = try root.addGroup();
     root.setPosition(.{ 1e9, -1e9, 1e9 });
     child.setPosition(.{ 0.125, 0.25, 0.5 });
-    var model: PrimitiveModel = undefined; // No geometry or GPU is needed for transforms.
+    var model: PrimitiveModel = undefined;
+    model.model_descriptor.geometry_bounds = .unit_geometry_bounds;
     const object = try GameObject.init(allocator, .{
         .scene = scene,
         .position = .{ 0.015625, 0.03125, 0.0625 },
@@ -102,6 +103,7 @@ test "object destruction borrows a terrain model shared by other objects" {
     const scene = &fixture.scene;
     const group = try scene.addGroup();
     var terrain: @import("model.zig").TerrainHeightMapModel = undefined;
+    terrain.max_height = 1;
     const first = try GameObject.init(allocator, .{
         .scene = scene,
         .model = .{ .terrain_height_map_model = &terrain },
@@ -131,12 +133,17 @@ const SceneFixture = struct {
     engine: @import("engine.zig").Engine,
     scene: Scene,
     model: PrimitiveModel = undefined,
+    camera: @import("camera.zig").Camera,
 
     fn init(self: *SceneFixture) !void {
         const allocator = std.testing.allocator;
         self.engine = undefined;
         self.engine.allocator = allocator;
         self.engine.gctx = undefined;
+        self.engine.models_hash = .init(allocator);
+        self.engine.active_scene = &self.scene;
+        self.model.model_descriptor.geometry_bounds = .unit_geometry_bounds;
+        self.camera = .init(&layout, 1.5);
         self.engine.temp_buffers = .{
             .visible_objects_lists = .empty,
             .visible_objects_lists_chunks = .empty,
@@ -155,9 +162,12 @@ const SceneFixture = struct {
         const free = try std.ArrayList(u32).initCapacity(allocator, 8);
         self.scene = undefined;
         self.scene.layout = &layout;
+        self.scene.camera = &self.camera;
+        self.scene.directional_light = .init(.{ .direction = .{ 0.5, 0.5, -1, 0 }, .color = @splat(1), .intensity = 1 });
         self.scene.engine = &self.engine;
         self.scene.allocator = allocator;
         self.scene.is_drawing = false;
+        self.scene.skybox_object = null;
         self.scene.groups = .empty;
         self.scene.game_objects = .empty;
         self.scene.space_tree = tree;
@@ -179,6 +189,7 @@ const SceneFixture = struct {
 
     fn deinit(self: *SceneFixture) void {
         const allocator = std.testing.allocator;
+        if (self.scene.skybox_object) |object| object.deinit(undefined);
         for (self.scene.game_objects.items) |object| object.deinit(undefined);
         self.scene.game_objects.deinit(allocator);
         while (self.scene.groups.pop()) |group| group.deinit();
@@ -187,11 +198,177 @@ const SceneFixture = struct {
         self.scene.instance_buffer.outdated_indices.deinit(allocator);
         self.scene.instance_buffer.free_indices.deinit(allocator);
         allocator.free(self.scene.instance_buffer.buffer);
+        self.engine.models_hash.deinit();
         inline for (.{ "visible_objects_lists", "visible_objects_lists_chunks", "regular_objects", "skinned_objects", "wireframe_objects", "rest_objects" }) |name| {
             @field(self.engine.temp_buffers, name).deinit(allocator);
         }
     }
 };
+
+fn passContains(fixture: *const SceneFixture, pass: usize, object: *const GameObject) bool {
+    const buffers = &fixture.engine.temp_buffers;
+    var start: usize = 0;
+    for (buffers.visible_objects_lists_chunks.items[0..pass]) |count| start += count;
+    const entries = buffers.visible_objects_lists.items[start .. start + buffers.visible_objects_lists_chunks.items[pass]];
+    return std.mem.indexOfScalar(*GameObject, entries, @constCast(object)) != null;
+}
+
+test "scene visibility hierarchy changes refresh cached bounds without allocation or registry churn" {
+    var fixture: SceneFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const root = try fixture.scene.addGroup();
+    const child = try root.addGroup();
+    root.setPosition(.{ 1e9, -1e9, 1e9 });
+    child.setPosition(.{ 0, 10, 0 });
+    fixture.camera.updatePosition(root.position);
+    const visible = try fixture.add(child);
+    visible.setPosition(.{ 0, 10, 0 });
+    const late = try fixture.add(root);
+    late.setPosition(.{ 0, 1000000, 1000000 });
+    _ = fixture.engine.collectSceneObjects();
+    try std.testing.expect(passContains(&fixture, 3, visible));
+    try std.testing.expect(!fixture.scene.instance_buffer.outdated_indices.isSet(visible.instance_index.?));
+    try std.testing.expect(fixture.scene.instance_buffer.outdated_indices.isSet(late.instance_index.?));
+
+    const registration = visible.visibility_index;
+    const registry = try std.testing.allocator.dupe(*GameObject, fixture.scene.space_tree.objects.items);
+    defer std.testing.allocator.free(registry);
+    const old_bounds = visible.visibility_bounds.?;
+    const old_late_transform = fixture.scene.instance_buffer.buffer[late.instance_index.?];
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    fixture.scene.space_tree.allocator = failing.allocator();
+    defer fixture.scene.space_tree.allocator = std.testing.allocator;
+    root.setScale(1.25);
+    child.setRotation(zmath.quatFromNormAxisAngle(.{ 0, 0, 1, 0 }, 0.1));
+    visible.setScale(-0.5);
+    try std.testing.expect(!failing.has_induced_failure);
+    try std.testing.expectEqual(registration, visible.visibility_index);
+    try std.testing.expectEqualSlices(*GameObject, registry, fixture.scene.space_tree.objects.items);
+    try std.testing.expect(!std.meta.eql(old_bounds, visible.visibility_bounds.?));
+    _ = fixture.engine.collectSceneObjects();
+    try std.testing.expect(!fixture.scene.instance_buffer.outdated_indices.isSet(visible.instance_index.?));
+    try std.testing.expect(fixture.scene.instance_buffer.outdated_indices.isSet(late.instance_index.?));
+    try std.testing.expectEqualDeep(old_late_transform, fixture.scene.instance_buffer.buffer[late.instance_index.?]);
+
+    // A culled dirty instance receives its latest aggregate transform when a
+    // parent change moves it into view, even after several missed frames.
+    late.setParent(child);
+    late.setPosition(.{ 0, 12, 0 });
+    const changed = fixture.engine.collectSceneObjects();
+    try std.testing.expect(passContains(&fixture, 3, late));
+    try std.testing.expect(!fixture.scene.instance_buffer.outdated_indices.isSet(late.instance_index.?));
+    try std.testing.expect(changed.first <= late.instance_index.? and changed.end > late.instance_index.?);
+    try std.testing.expectEqualDeep(late.getRenderTransform(&fixture.camera), fixture.scene.instance_buffer.buffer[late.instance_index.?]);
+}
+
+test "scene visibility shadow-only dirty objects update before their cascade pass" {
+    var fixture: SceneFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const object = try fixture.add(null);
+    const light = &fixture.scene.directional_light.?;
+    for (&light.cascades) |*cascade| light.applyCameraFrustum(cascade, &fixture.camera);
+    const View = @import("chunk_visibility.zig").View;
+    const camera_view = View.init(&layout, fixture.camera.chunk, fixture.camera.clip_from_world_chunked);
+    var found = false;
+    search: for (1..9) |height| {
+        for (0..9) |x| {
+            object.setPosition(.{ (@as(f64, @floatFromInt(x)) - 4) * 20, 20, @as(f64, @floatFromInt(height)) * 20 });
+            if (object.visibleInView(&camera_view, .camera)) continue;
+            for (light.cascades) |cascade| {
+                const view = View.init(&layout, cascade.chunk, cascade.clip_from_chunk);
+                if (object.visibleInView(&view, .shadow)) {
+                    found = true;
+                    break :search;
+                }
+            }
+        }
+    }
+    try std.testing.expect(found);
+    const changed = fixture.engine.collectSceneObjects();
+    try std.testing.expect(!passContains(&fixture, 3, object));
+    try std.testing.expect(passContains(&fixture, 0, object) or passContains(&fixture, 1, object) or passContains(&fixture, 2, object));
+    try std.testing.expectEqual(@as(u32, 0), changed.first);
+    try std.testing.expectEqual(@as(u32, 1), changed.end);
+    try std.testing.expect(!fixture.scene.instance_buffer.outdated_indices.isSet(0));
+    try std.testing.expectEqualDeep(object.getRenderTransform(&fixture.camera), fixture.scene.instance_buffer.buffer[0]);
+}
+
+test "scene visibility billboards refresh for candidates and skinned objects retain their envelope while stopped" {
+    var fixture: SceneFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var model: @import("model.zig").Model = undefined;
+    model.model_descriptor.geometry_bounds = .unit_geometry_bounds;
+    model.model_descriptor.options = .{ .billboard_mode = .spherical, .mesh_y_up = true };
+    model.model_descriptor.has_skin = true;
+    model.skeletal_animation_data = null;
+    const id: @import("engine.zig").Engine.LoadedModelId = @enumFromInt(1);
+    try fixture.engine.models_hash.put(id, &model);
+    const object = try fixture.scene.addObject(.{ .model_id = id, .position = .{ 0, 20, 0 }, .parent = null });
+    try std.testing.expect(object.animation == null);
+    const radius: f32 = @sqrt(@as(f32, 3)) * 1.5;
+    const box = object.visibility_bounds.?;
+    inline for (0..3) |axis| try std.testing.expect(box.hi[axis] - box.lo[axis] >= radius * 2);
+    _ = fixture.engine.collectSceneObjects();
+    const previous = fixture.scene.instance_buffer.buffer[0];
+    try std.testing.expect(!fixture.scene.instance_buffer.outdated_indices.isSet(0));
+    fixture.camera.updatePosition(.{ 5, 0, 0 });
+    const changed = fixture.engine.collectSceneObjects();
+    try std.testing.expect(changed.first == 0 and changed.end == 1);
+    try std.testing.expect(!std.meta.eql(previous, fixture.scene.instance_buffer.buffer[0]));
+    try std.testing.expectEqualDeep(object.getRenderTransform(&fixture.camera), fixture.scene.instance_buffer.buffer[0]);
+    // Playback state cannot shrink the cached author-supplied animation envelope.
+    object.stopAnimation(undefined);
+    try std.testing.expectEqualDeep(box, object.visibility_bounds.?);
+}
+
+test "scene visibility skyboxes bypass finite bounds and never enter cascade lists" {
+    var fixture: SceneFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var model: @import("model.zig").SkyBoxModel = undefined;
+    const sky = try fixture.scene.addSkyBoxObject(.{ .model = &model });
+    var cubemap: @import("model.zig").SkyBoxCubemapModel = undefined;
+    const cube = try fixture.scene.setSkyBoxCubemapObject(.{ .model = &cubemap });
+    fixture.camera.updatePosition(.{ 1e9, -1e9, 1e9 });
+    _ = fixture.engine.collectSceneObjects();
+    try std.testing.expect(passContains(&fixture, 3, sky));
+    for (0..3) |pass| try std.testing.expect(!passContains(&fixture, pass, sky));
+    try std.testing.expectEqual(@as(usize, 1), fixture.scene.space_tree.objects.items.len);
+    try std.testing.expectEqual(cube, fixture.scene.skybox_object.?);
+    try std.testing.expect(cube.visibility_index == null);
+}
+
+fn failedVisibilityRegistration(allocator: std.mem.Allocator) !void {
+    var fixture: SceneFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const parent = try fixture.scene.addGroup();
+    const tree = try SpaceTree(GameObject).init(allocator);
+    fixture.scene.space_tree.deinit();
+    fixture.scene.space_tree = tree;
+    const object = GameObject.init(std.testing.allocator, .{
+        .scene = &fixture.scene,
+        .model = .{ .primitive_colorized = &fixture.model },
+        .position = .{ 1e9 + 0.125, -1e9 + 0.25, 20 },
+        .parent = parent,
+        .instance_index = null,
+    }) catch |err| {
+        try std.testing.expectEqual(@as(usize, 0), parent.children.items.len);
+        try std.testing.expectEqual(@as(usize, 0), fixture.scene.space_tree.objects.items.len);
+        return err;
+    };
+    defer object.deinit(undefined);
+    try std.testing.expectEqual(@as(?usize, 0), object.visibility_index);
+    try std.testing.expect(object.visibility_bounds != null);
+    try expectPosition(object.position, object.aggregated_matrix);
+}
+
+test "scene visibility registration allocation failures roll back the object and parent" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, failedVisibilityRegistration, .{});
+}
 
 test "gameplay removal reuses slots indefinitely and detaches scene and visibility entries" {
     var fixture: SceneFixture = undefined;

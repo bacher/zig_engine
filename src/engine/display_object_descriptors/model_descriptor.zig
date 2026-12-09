@@ -10,11 +10,7 @@ const types = @import("../types.zig");
 const load_buffer = @import("../load_buffer.zig");
 const load_texture = @import("../load_texture.zig");
 
-pub const BillboardMode = enum(u8) {
-    none = 0,
-    spherical = 1,
-    cylindrical = 2,
-};
+pub const BillboardMode = @import("../object_render_transform.zig").BillboardMode;
 
 pub const ModelDescriptorOptions = struct {
     mesh_y_up: bool = false,

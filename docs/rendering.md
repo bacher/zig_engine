@@ -4,7 +4,9 @@ The engine has a fixed sequence of WebGPU passes assembled in `Engine.draw`. It 
 
 ## Frame data and pass order
 
-Before encoding passes, the engine fits directional-light cascades, collects object candidates for every cascade and the camera, refreshes dirty/billboard instance transforms, and uploads the changed instance range. The scene-object index returns every registered GameObject for each query. Chunk-owned geometry has a separate spatial index.
+Before encoding passes, the engine fits directional-light cascades and queries cached object bounds against each cascade's frustum and the camera frustum independently. The scene-object index scans a flat registry using the shared chunk-relative `View` and `Frustum` classifier. A caster can enter a cascade list while remaining outside the camera list. Background skyboxes bypass finite bounds and never enter cascade lists. Chunk-owned geometry has a separate spatial index.
+
+Dirty transforms are refreshed for the union of those candidates before the engine uploads the changed instance range. Culled objects keep their dirty flag until a pass needs them. Billboards refresh whenever they are candidates because their render orientation follows the camera. Their cached bounds enclose every orientation about the object origin, so candidate selection does not depend on a stale billboard rotation. See [scene visibility and the skinned-asset authoring contract](scenes.md#visibility-behavior).
 
 ```mermaid
 flowchart LR

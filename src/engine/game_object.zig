@@ -1,5 +1,4 @@
 const std = @import("std");
-const math = std.math;
 const zmath = @import("zmath");
 const zgpu = @import("zgpu");
 
@@ -17,8 +16,10 @@ const GameObjectGroup = @import("./game_object_group.zig").GameObjectGroup;
 const BindGroup = @import("./bind_group.zig").BindGroup;
 const bind_group_layouts = @import("./bind_group_layouts.zig");
 const SkeletalAnimation = @import("./skeletal_animation.zig");
+const visibility = @import("object_bounds.zig");
+const render_transform = @import("object_render_transform.zig");
 
-pub const xRotate = zmath.rotationX(0.5 * math.pi);
+pub const xRotate = render_transform.xRotate;
 
 const ModelUnion = union(enum) {
     regular_model: *const Model,
@@ -79,6 +80,10 @@ pub const GameObject = struct {
     parent: ?*GameObjectGroup,
     instance_index: ?u32,
     skip_space_tree: bool,
+    /// Maintained by the visibility registry; transforms never change membership.
+    visibility_index: ?usize = null,
+    /// Null for backgrounds, which bypass finite bounds and never cast shadows.
+    visibility_bounds: ?visibility.Bounds = null,
     _gc: ?*GameObject,
 
     pub const AnimationContext = struct {
@@ -110,13 +115,10 @@ pub const GameObject = struct {
 
         if (params.parent) |parent| try parent.attachChild(.{ .game_object = game_object });
         errdefer if (params.parent) |parent| parent.detachChild(.{ .game_object = game_object });
-        // Registration failure must roll back construction, rather than silently
-        // leaving an allocated object outside the renderer's visibility index.
+        // Fully initialize transforms and bounds before publishing the pointer.
+        game_object.updateAggregatedMatrix();
+        // Registration failure rolls back the object and its parent attachment.
         if (!params.skip_space_tree) try params.scene.space_tree.addObject(game_object);
-
-        game_object.updateAggregatedMatrix(.{
-            .is_initial = true,
-        });
 
         return game_object;
     }
@@ -125,7 +127,7 @@ pub const GameObject = struct {
     /// Applications remove ordinary objects through Scene.removeObject.
     pub fn deinit(game_object: *GameObject, gctx: *zgpu.GraphicsContext) void {
         if (game_object.parent) |parent| parent.detachChild(.{ .game_object = game_object });
-        if (!game_object.skip_space_tree) game_object.scene.space_tree.removeObject(game_object) catch {};
+        if (!game_object.skip_space_tree) game_object.scene.space_tree.removeObject(game_object);
         game_object.stopAnimation(gctx);
 
         if (game_object._gc) |pointer| {
@@ -144,6 +146,57 @@ pub const GameObject = struct {
             return world_math.matMul(game_object.aggregated_matrix, world_math.fromFloat32(xRotate));
         }
         return game_object.aggregated_matrix;
+    }
+
+    pub fn isBillboard(game_object: *const GameObject) bool {
+        return game_object.renderOptions().billboard_mode != .none;
+    }
+
+    fn renderOptions(game_object: *const GameObject) render_transform.Options {
+        return switch (game_object.model) {
+            .regular_model => |model| .{
+                .billboard_mode = model.model_descriptor.options.billboard_mode,
+                .mesh_y_up = model.model_descriptor.options.mesh_y_up,
+            },
+            else => .{},
+        };
+    }
+
+    pub fn getRenderTransform(game_object: *const GameObject, camera: *const @import("camera.zig").Camera) @import("chunk_transform.zig").GPU_ChunkTransform {
+        return render_transform.init(game_object.scene.layout, game_object.aggregated_matrix, game_object.renderOptions(), camera);
+    }
+
+    pub fn visibleInView(game_object: *const GameObject, view: *const @import("chunk_visibility.zig").View, pass: visibility.Pass) bool {
+        const bounds = game_object.visibility_bounds orelse return pass == .camera;
+        return bounds.visible(view);
+    }
+
+    fn updateVisibilityBounds(game_object: *GameObject) void {
+        switch (game_object.model) {
+            .skybox_model, .skybox_cubemap_model => {
+                game_object.visibility_bounds = null;
+                return;
+            },
+            else => {},
+        }
+        const local: visibility.Local = switch (game_object.model) {
+            .terrain_height_map_model => |terrain| .{ .min = .{ -1, -1, 0 }, .max = .{ 1, 1, terrain.max_height } },
+            else => .{ .min = game_object.model.getBounds().min, .max = game_object.model.getBounds().max },
+        };
+        const options = game_object.renderOptions();
+        game_object.visibility_bounds = visibility.Bounds.init(
+            render_transform.boundsBasis(game_object.scene.layout, game_object.aggregated_matrix, options),
+            local,
+            .{
+                // Apply the authoring contract even while playback is stopped
+                // or has not yet been started. No animation sampling is needed.
+                .animated = switch (game_object.model) {
+                    .regular_model => |model| model.model_descriptor.has_skin or model.skeletal_animation_data != null,
+                    else => false,
+                },
+                .billboard = options.billboard_mode != .none,
+            },
+        );
     }
 
     pub fn playAnimation(
@@ -201,17 +254,17 @@ pub const GameObject = struct {
 
     pub fn setScale(game_object: *GameObject, scale: f32) void {
         game_object.scale = scale;
-        game_object.updateAggregatedMatrix(.{});
+        game_object.updateAggregatedMatrix();
     }
 
     pub fn setRotation(game_object: *GameObject, rotation: zmath.Quat) void {
         game_object.rotation = rotation;
-        game_object.updateAggregatedMatrix(.{});
+        game_object.updateAggregatedMatrix();
     }
 
     pub fn setPosition(game_object: *GameObject, position: world_math.Position) void {
         game_object.position = position;
-        game_object.updateAggregatedMatrix(.{});
+        game_object.updateAggregatedMatrix();
     }
 
     pub fn setParent(game_object: *GameObject, parent: ?*GameObjectGroup) void {
@@ -225,24 +278,14 @@ pub const GameObject = struct {
             if (game_object.parent) |old_parent| old_parent.detachChild(.{ .game_object = game_object });
             game_object.parent = parent;
         }
-        game_object.updateAggregatedMatrix(.{});
+        game_object.updateAggregatedMatrix();
     }
 
     pub fn onParentUpdated(game_object: *GameObject) void {
-        game_object.updateAggregatedMatrix(.{});
+        game_object.updateAggregatedMatrix();
     }
 
-    fn updateAggregatedMatrix(game_object: *GameObject, options: struct {
-        is_initial: bool = false,
-    }) void {
-        const space_tree = game_object.scene.space_tree;
-
-        if (!options.is_initial and !game_object.skip_space_tree) {
-            space_tree.removeObject(game_object) catch {
-                std.debug.print("failed to remove object from space tree\n", .{});
-            };
-        }
-
+    fn updateAggregatedMatrix(game_object: *GameObject) void {
         game_object.aggregated_matrix = world_math.fromSRT(game_object.position, game_object.rotation, game_object.scale);
 
         // if game object has parent, multiply its aggregated matrix by parent's
@@ -254,11 +297,7 @@ pub const GameObject = struct {
             );
         }
 
-        if (!game_object.skip_space_tree) {
-            space_tree.addObject(game_object) catch {
-                std.debug.print("failed to add object to space tree\n", .{});
-            };
-        }
+        game_object.updateVisibilityBounds();
 
         if (game_object.instance_index) |instance_index| {
             game_object.scene.updateInstanceBuffer(instance_index);

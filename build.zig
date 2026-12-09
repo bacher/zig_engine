@@ -771,9 +771,11 @@ pub fn build(b: *std.Build) void {
     b.step("bench-blueprint-visual-gpu", "Measure offscreen miniature packing, uploads, encoding and serialized completion waits").dependOn(&run_blueprint_visual_benchmark.step);
 
     const gpu_test_step = b.step("test-gpu", "Validate world pipelines and coordinate arithmetic for both compiled wrapping modes with headless Dawn");
+    const render_test_step = b.step("test-render", "Run CPU coordinate, scene visibility and hierarchy tests for both wrapping modes");
     for (engines) |library| {
         const engine_config = library.root_module.import_table.get("engine_config").?;
         const render_coordinates_tests = b.addTest(.{
+            .filters = test_filters,
             .root_module = b.createModule(.{
                 .root_source_file = b.path("src/engine/render_coordinates_tests.zig"),
                 .target = target,
@@ -785,9 +787,13 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
-        test_step.dependOn(&b.addRunArtifact(render_coordinates_tests).step);
+        const run_render_coordinates_tests = b.addRunArtifact(render_coordinates_tests);
+        test_step.dependOn(&run_render_coordinates_tests.step);
+        render_test_step.dependOn(&run_render_coordinates_tests.step);
         const hierarchy_tests = b.addTest(.{ .filters = test_filters, .root_module = library.root_module });
-        test_step.dependOn(&b.addRunArtifact(hierarchy_tests).step);
+        const run_hierarchy_tests = b.addRunArtifact(hierarchy_tests);
+        test_step.dependOn(&run_hierarchy_tests.step);
+        render_test_step.dependOn(&run_hierarchy_tests.step);
 
         // GPU checks are explicit so CPU tests work without a graphics adapter.
         const world_shader_tests = b.addTest(.{

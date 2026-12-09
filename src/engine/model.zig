@@ -96,6 +96,8 @@ pub const CubeWireframeModel = struct {
 
 pub const TerrainHeightMapModel = struct {
     bind_group: BindGroup,
+    /// textureLoad(...).r / 65535 in terrainVertex; derived from the bound view's format.
+    max_height: f32 = 1,
 
     // Input textures and the sampler are borrowed; this model owns only its binding.
     pub fn deinit(model: *const TerrainHeightMapModel, gctx: *zgpu.GraphicsContext) void {

@@ -69,7 +69,7 @@ aggregated_matrix = parent.aggregated_matrix * local
 
 CPU positions and accumulated matrices use `f64`; quaternion and scale inputs use `f32`. The engine derives chunk-local GPU transforms from the accumulated matrix. See [coordinates](coordinates.md) for the exact conversion rules.
 
-Groups can contain objects and other groups. Creating a child group attaches it immediately. Creating an object with a parent registers it for that parent's updates. Setters rebuild accumulated transforms, propagate group changes through descendants, refresh object visibility registration, and mark affected instance entries dirty.
+Groups can contain objects and other groups. Creating a child group attaches it immediately. Creating an object with a parent registers it for that parent's updates. Setters rebuild accumulated transforms, propagate group changes through descendants, refresh cached object bounds, and mark affected instance entries dirty. Visibility registration remains in place throughout a transform change.
 
 Reparenting preserves the local transform. Consequently, world position may change. It does not implement a keep-world-position operation. Repeated attachment is deduplicated, and group reparenting asserts that the parent chain would not introduce a cycle.
 
@@ -79,7 +79,7 @@ Use setters for changes. Assigning `position`, `rotation`, or `scale` directly b
 
 ## GPU transform updates
 
-Object creation writes the CPU instance entry and marks it dirty. `prepareForRendering` uploads the initial populated range before the loop. During drawing, queried objects have their dirty entries recomputed; billboards are recomputed regardless of the dirty flag because their orientation depends on the camera.
+Object creation writes the CPU instance entry and marks it dirty. `prepareForRendering` uploads the initial populated range before the loop. Before drawing, objects returned by any camera or cascade query have their dirty entries recomputed. A shadow-only caster therefore receives its current transform. Objects outside every pass keep their dirty flag until a later query needs them. Billboards are recomputed for each suitable candidate regardless of the dirty flag because their orientation depends on the camera.
 
 The engine uploads one contiguous range from the lowest updated index to the highest. This can include unchanged entries between dirty objects. The `instances_written_count` statistic counts that range, not just changed objects.
 
@@ -87,11 +87,19 @@ Regular objects can request spherical or cylindrical billboarding. Rendering rep
 
 ## Visibility behavior
 
-The active scene imports `naive_space_tree.zig`. It is an ArrayList of object pointers: add is deduplicated, removal uses swap removal, and every bounding-box query returns every registered object. Camera and shadow queries therefore perform no spatial culling.
+The active scene imports `naive_space_tree.zig`, a flat ArrayList reference implementation. Each camera and directional-light cascade query scans the registered objects and classifies their cached conservative bounds using the shared `View`/`Frustum`. Queries use their own pass origin and clip matrix; camera visibility does not restrict shadow casters. Tangent bounds remain candidates. The index reserves result storage during fallible object creation, so queries and transform propagation do not allocate.
 
-The original `space_tree.zig` remains in the repository and has a separate test target. It is not the active implementation. It still uses assumptions from the older float coordinate path and needs migration before replacing the temporary index.
+Construction computes the complete accumulated transform and bounds before registration. An object stores its registry index for deduplication and swap removal. Transform setters refresh only its bounds and GPU dirty state, without removing/re-adding it or searching the registry. Failed registration or animation construction rolls back parent attachment, visibility membership, and instance ownership.
 
-Voxels use a separate residency loop and directional face selection. The absence of ordinary-object spatial culling does not mean that hidden voxel faces are generated.
+Bounds use raw mesh-space `min`/`max`, preserving off-center geometry. Static bounds enclose the full accumulated linear transform, including reflections, nonuniform scale or shear inherited through parents, and the render path's optional `mesh_y_up` conversion. Cached intervals live in the object's origin chunk. Each query adds the origin chunk's nearest wrapped delta to the pass origin, matching the shader even when a bound's center crosses the world antipode. Absolute world coordinates never pass through f32.
+
+**Skinned-asset authoring contract:** derive a mesh-space sphere from the static initial/rest-pose position bounds: `center = (min + max) / 2`, `radius = length((max - min) / 2)`. Keep that center unchanged and multiply only the radius by **exactly 1.5**. The asset author guarantees that every fully skinned vertex in every animation, including interpolation and transitions, stays inside that expanded sphere in mesh space, before `mesh_y_up` and scene transforms. The engine uses this envelope whenever a model has skin or loaded skeletal-animation data, including before playback starts and after it stops. It never samples animations to build bounds. Assets that violate this contract can disappear from camera or shadow passes and must be corrected by their author. The transformed sphere is conservatively enclosed in the cached interval, including under shear.
+
+Spherical and cylindrical billboard bounds enclose all camera-dependent rotations about the object's origin, including off-center geometry and the skinned sphere when applicable. Their scale extraction and `mesh_y_up` basis are shared with render-transform preparation. Height-map terrain bounds enclose every procedurally generated strip vertex: x/y are in `[-1, 1]`, and z ranges from zero to the bound uint texture format's maximum sample divided by 65535. For the usual `r16_uint` height map this is `[0, 1]`; uint8 and uint32 views retain their corresponding ranges. Input textures remain borrowed. Skyboxes follow camera rotation and bypass finite bounds; the dedicated cubemap object stays outside the ordinary registry, and neither skybox kind casts shadows.
+
+The original `space_tree.zig` remains in the repository and has a separate test target. It is not the active implementation and retains assumptions from the older float coordinate path. The flat query is the correctness reference for a future sparse spatial index; this implementation adds no sparse grid.
+
+Voxels use a separate residency loop, chunk visibility index, and directional face selection.
 
 ## Input and camera controls
 
@@ -169,4 +177,4 @@ Models survive scene destruction and are released at engine teardown. For indivi
 - [`resource_lifetime_tests.zig`](../src/engine/resource_lifetime_tests.zig): headless shared-model and scene/engine resource lifetime checks, including allocation failures.
 - [`hierarchy_tests.zig`](../src/engine/hierarchy_tests.zig): nested transforms, parent updates, reparenting, ownership, and dirty instances at large positions.
 - [`render_coordinates_tests.zig`](../src/engine/render_coordinates_tests.zig): camera precision and rendering-frame invariance.
-- [`naive_space_tree.zig`](../src/engine/naive_space_tree.zig): query, deduplication, and removal test for the active visibility index.
+- [`naive_space_tree.zig`](../src/engine/naive_space_tree.zig), [`object_visibility_tests.zig`](../src/engine/object_visibility_tests.zig): registry handles, per-pass reference clipping, conservative bounds, animation envelope, billboards, wrapping, and procedural terrain. `zig build test-render` runs these and the coordinate/hierarchy tests for both topologies.

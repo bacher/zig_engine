@@ -262,13 +262,15 @@ fn checkSceneMutation(engine: *Engine, id: Engine.LoadedModelId) !void {
         defer scene.deinit();
         engine.active_scene = scene;
         try scene.addDirectionalLight(.{ .direction = .{ 0.5, 0.5, -1, 0 }, .color = .{ 1, 1, 1, 1 }, .intensity = 1 });
-        const first = try scene.addObject(.{ .model_id = id, .position = .{ 10, 20, 30 }, .parent = null });
+        const first = try scene.addObject(.{ .model_id = id, .position = .{ 0, 4, 0 }, .parent = null });
         engine.prepareSceneObjects();
         const old_buffer = scene.instance_buffer.handle;
         const old_binding = scene.scene_bind_group.bind_group_handle;
         // Grow past both the initial capacity and the previous hardcoded cap.
         for (1..4097) |i| {
-            _ = try scene.addObject(.{ .model_id = id, .position = .{ @floatFromInt(i), 0, 0 }, .parent = null });
+            // All growth/readback fixtures lie inside the camera and each
+            // cascade. Culling must not weaken the clean-entry growth check.
+            _ = try scene.addObject(.{ .model_id = id, .position = .{ @as(f64, @floatFromInt(i)) / 32768, 4, 0 }, .parent = null });
         }
         try std.testing.expect(scene.instance_buffer.buffer.len >= 4097);
         try std.testing.expect(!engine.gctx.isResourceValid(old_buffer));
@@ -281,12 +283,50 @@ fn checkSceneMutation(engine: *Engine, id: Engine.LoadedModelId) !void {
         try expectGpuTransforms(scene, &.{ 0, 4096 });
         const removed = scene.game_objects.items[2048];
         try scene.removeObject(removed);
-        first.setPosition(.{ 17, 18, 19 });
-        const replacement = try scene.addObject(.{ .model_id = id, .position = .{ -100, 2, 3 }, .parent = null });
+        first.setPosition(.{ 0.25, 4.5, 0.125 });
+        const replacement = try scene.addObject(.{ .model_id = id, .position = .{ -0.25, 5, 0.25 }, .parent = null });
         try std.testing.expectEqual(@as(u32, 2048), replacement.instance_index.?);
         engine.prepareSceneObjects();
         try expectGpuTransforms(scene, &.{ 0, 2048, 4096 });
         try std.testing.expectEqual(@as(usize, 4097), scene.space_tree.objects.items.len);
+
+        // A dirty off-camera caster must still reach the instance buffer before
+        // its shadow pass. Find one against the fitted real model bounds.
+        const View = @import("chunk_visibility.zig").View;
+        const camera_view = View.init(scene.layout, scene.camera.chunk, scene.camera.clip_from_world_chunked);
+        var shadow_only = false;
+        search: for (1..10) |height| {
+            for (0..9) |x| {
+                first.setPosition(.{ (@as(f64, @floatFromInt(x)) - 4) * 20, 20, @as(f64, @floatFromInt(height)) * 20 });
+                if (first.visibleInView(&camera_view, .camera)) continue;
+                for (scene.directional_light.?.cascades) |cascade| {
+                    const view = View.init(scene.layout, cascade.chunk, cascade.clip_from_chunk);
+                    if (first.visibleInView(&view, .shadow)) {
+                        shadow_only = true;
+                        break :search;
+                    }
+                }
+            }
+        }
+        try std.testing.expect(shadow_only);
+        engine.prepareSceneObjects();
+        try std.testing.expect(!objectInPass(engine, 3, first));
+        try std.testing.expect(objectInPass(engine, 0, first) or objectInPass(engine, 1, first) or objectInPass(engine, 2, first));
+        try std.testing.expect(!scene.instance_buffer.outdated_indices.isSet(0));
+        try expectGpuTransforms(scene, &.{0});
+
+        // A fully culled dirty entry stays pending and uploads the latest
+        // transform once visible again, including a reused instance slot.
+        const previous = scene.instance_buffer.buffer[replacement.instance_index.?];
+        replacement.setPosition(.{ 0, 1000000, 1000000 });
+        engine.prepareSceneObjects();
+        try std.testing.expect(scene.instance_buffer.outdated_indices.isSet(replacement.instance_index.?));
+        try std.testing.expectEqualDeep(previous, scene.instance_buffer.buffer[replacement.instance_index.?]);
+        replacement.setPosition(.{ 0.125, 4.25, 0.25 });
+        engine.prepareSceneObjects();
+        try std.testing.expect(objectInPass(engine, 3, replacement));
+        try std.testing.expect(!scene.instance_buffer.outdated_indices.isSet(replacement.instance_index.?));
+        try expectGpuTransforms(scene, &.{2048});
 
         // Failed animation construction rolls back hierarchy, visibility and slot state.
         const group = try scene.addGroup();
@@ -309,6 +349,14 @@ fn checkSceneMutation(engine: *Engine, id: Engine.LoadedModelId) !void {
         try std.testing.expect(engine.gctx.isResourceValid(model.model_descriptor.position.handle));
     }
     try std.testing.expectEqualDeep(baseline, counts(engine.gctx));
+}
+
+fn objectInPass(engine: *const Engine, pass: usize, object: *const @import("game_object.zig").GameObject) bool {
+    const buffers = &engine.temp_buffers;
+    var start: usize = 0;
+    for (buffers.visible_objects_lists_chunks.items[0..pass]) |count| start += count;
+    const entries = buffers.visible_objects_lists.items[start .. start + buffers.visible_objects_lists_chunks.items[pass]];
+    return std.mem.indexOfScalar(*@import("game_object.zig").GameObject, entries, @constCast(object)) != null;
 }
 
 /// Inject failures into both scene storage and the engine's draw scratch lists.

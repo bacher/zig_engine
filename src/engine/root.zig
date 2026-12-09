@@ -41,6 +41,7 @@ test {
     _ = @import("spectator_camera.zig");
     _ = @import("input_controller.zig");
     _ = @import("hierarchy_tests.zig");
+    _ = @import("object_visibility_tests.zig");
     _ = @import("lighting_tests.zig");
 }
 
