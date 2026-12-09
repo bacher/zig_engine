@@ -5,6 +5,7 @@ const zm = @import("zmath");
 const WorldLayout = @import("world_layout.zig").WorldLayout;
 const Coord = @import("world_math.zig").ChunkCoords;
 const size = @import("chunk_utils.zig").CHUNK_SIZE;
+const Frustum = @import("frustum.zig").Frustum;
 
 pub const InstanceRange = struct {
     first: u32 = std.math.maxInt(u32),
@@ -17,42 +18,19 @@ pub const InstanceRange = struct {
     }
 };
 
-pub const Relation = enum { outside, intersecting, inside };
+pub const Relation = @import("frustum.zig").Relation;
 
 pub const View = struct {
     layout: *const WorldLayout,
     origin: Coord,
-    planes: [6]Plane,
-
-    const Plane = struct {
-        equation: zm.Vec,
-        roundoff: zm.Vec,
-
-        fn init(a: zm.Vec, b: zm.Vec) Plane {
-            // The GPU evaluates two separate clip coordinates before comparing
-            // them. Preserve their rounding allowance, especially for w-z.
-            return .{ .equation = a + b, .roundoff = (@abs(a) + @abs(b)) * @as(zm.Vec, @splat(8 * std.math.floatEps(f32))) };
-        }
-    };
+    frustum: Frustum,
 
     pub fn init(layout: *const WorldLayout, origin: Coord, clip: zm.Mat) View {
-        const x, const y, const z, const w = zm.transpose(clip);
-        // WebGPU clip volume: -w <= x,y <= w and 0 <= z <= w.
-        return .{ .layout = layout, .origin = origin, .planes = .{
-            Plane.init(w, x), Plane.init(w, -x), Plane.init(w, y), Plane.init(w, -y), Plane.init(z, @splat(0)), Plane.init(w, -z),
-        } };
+        return .{ .layout = layout, .origin = origin, .frustum = Frustum.init(clip) };
     }
 
     pub fn classify(self: *const View, lo: zm.Vec, hi: zm.Vec) Relation {
-        var relation: Relation = .inside;
-        const magnitude = @max(@abs(lo), @abs(hi));
-        for (self.planes) |plane| {
-            const positive = plane.equation >= @as(zm.Vec, @splat(0));
-            const allowance = @reduce(.Add, plane.roundoff * magnitude);
-            if (@reduce(.Add, plane.equation * @select(f32, positive, hi, lo)) < -allowance) return .outside;
-            if (@reduce(.Add, plane.equation * @select(f32, positive, lo, hi)) <= allowance) relation = .intersecting;
-        }
-        return relation;
+        return self.frustum.classify(lo, hi);
     }
 
     pub fn chunkOffset(self: *const View, chunk: Coord) zm.Vec {

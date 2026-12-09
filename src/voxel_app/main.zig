@@ -1219,14 +1219,14 @@ const Game = struct {
         if (game.world == null) return;
         if (game.regional_jobs.time_reference) |reference| game.cargo_clock.accept(reference, game.engine.real_time, game.engine.paused);
         const time = game.cargo_clock.sample(game.engine.real_time, game.engine.paused) orelse return;
-        const frustum_planes = cargo_renderer.frustumPlanes(scene.camera);
+        const frustum = @import("engine").frustum.Frustum.init(scene.camera.clip_from_world_chunked);
         // Aggregate cache entries already deduplicate overlapping subscriptions.
         // Iterate only that locally observed set; the authority owns all routes.
         var jobs = game.regional_jobs.jobs.valueIterator();
         while (jobs.next()) |entry| {
             const center = cargo_presentation.positionAt(entry.record, game.layout().size_in_blocks, time) orelse continue;
             const instance = cargo_renderer.cubeInstance(scene.camera, center, entry.record.material);
-            if (!cargo_renderer.visibleInFrustum(frustum_planes, instance)) continue;
+            if (!cargo_renderer.visibleInFrustum(&frustum, instance)) continue;
             list.append(game.allocator, instance) catch {
                 list.clearRetainingCapacity();
                 game.cargoRenderLimit();

@@ -4,6 +4,7 @@ const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
 const zmath = @import("zmath");
 const Camera = @import("camera.zig").Camera;
+const Frustum = @import("frustum.zig").Frustum;
 const BlockType = @import("voxel/voxel_chunk.zig").BlockType;
 const chunks = @import("chunk_utils.zig");
 
@@ -39,24 +40,15 @@ pub fn cubeInstance(camera: *const Camera, center: [3]f64, material: BlockType) 
     return result;
 }
 
-pub fn frustumPlanes(camera: *const Camera) [6]zmath.Vec {
-    const rows = zmath.transpose(camera.clip_from_world_chunked);
-    return .{ rows[3] + rows[0], rows[3] - rows[0], rows[3] + rows[1], rows[3] - rows[1], rows[2], rows[3] - rows[2] };
-}
-
 /// Conservative world-frustum AABB test. No terrain or world cache is read.
-pub fn visibleInFrustum(planes: [6]zmath.Vec, instance: GPU_Instance) bool {
+pub fn visibleInFrustum(frustum: *const Frustum, instance: GPU_Instance) bool {
     const center: zmath.Vec = .{ instance.center[0], instance.center[1], instance.center[2], 1 };
-    for (planes) |plane| {
-        const distance = @reduce(.Add, plane * center);
-        const radius = (side / 2) * (@abs(plane[0]) + @abs(plane[1]) + @abs(plane[2]));
-        if (distance + radius < 0) return false;
-    }
-    return true;
+    const half: zmath.Vec = .{ side / 2, side / 2, side / 2, 0 };
+    return frustum.classify(center - half, center + half) != .outside;
 }
 
 pub fn visible(camera: *const Camera, instance: GPU_Instance) bool {
-    return visibleInFrustum(frustumPlanes(camera), instance);
+    return visibleInFrustum(&Frustum.init(camera.clip_from_world_chunked), instance);
 }
 
 pub const Renderer = struct {
@@ -158,4 +150,19 @@ test "cargo cubes use the ordinary world frustum including far and behind-camera
     try std.testing.expect(!visible(&camera, cubeInstance(&camera, .{ 64, 56, 64 }, .planks)));
     try std.testing.expect(!visible(&camera, cubeInstance(&camera, .{ 64, 364, 64 }, .planks)));
     try std.testing.expect(!visible(&camera, cubeInstance(&camera, .{ 74, 72, 64 }, .planks)));
+}
+
+test "cargo frustum retains the far face accepted by shader clip rounding" {
+    const layout = try @import("world_layout.zig").WorldLayout.init(.{ .size_in_chunks = .{ 64, 64, 32 } });
+    var camera = Camera.init(&layout, 1);
+    camera.updatePosition(.{ 0, 0, 0 });
+    // The old unpadded center/radius test rejected this cube even though its
+    // closest face rounds to z == w in the shader's clip transform.
+    const instance: GPU_Instance = .{ .center = .{ 0, 200.46550, 0 }, .material = @intFromEnum(BlockType.planks) };
+    const closest_corner = zmath.mul(zmath.Vec{ -side / 2, instance.center[1] - side / 2, -side / 2, 1 }, camera.clip_from_world_chunked);
+    try std.testing.expectEqual(closest_corner[3], closest_corner[2]);
+    try std.testing.expect(@abs(closest_corner[0]) <= closest_corner[3] and @abs(closest_corner[1]) <= closest_corner[3] and closest_corner[2] >= 0);
+    const frustum = Frustum.init(camera.clip_from_world_chunked);
+    try std.testing.expect(visibleInFrustum(&frustum, instance));
+    try std.testing.expect(!visibleInFrustum(&frustum, .{ .center = .{ 0, 300, 0 }, .material = instance.material }));
 }

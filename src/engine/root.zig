@@ -27,6 +27,7 @@ pub const WorldSettings = @import("world_layout.zig").WorldSettings;
 pub const WorldLayout = @import("world_layout.zig").WorldLayout;
 pub const chunk_utils = @import("./chunk_utils.zig");
 pub const world_math = @import("./world_math.zig");
+pub const frustum = @import("./frustum.zig");
 pub const ChunkCoords = world_math.ChunkCoords;
 pub const zgui_utils = @import("./zgui_utils.zig");
 
