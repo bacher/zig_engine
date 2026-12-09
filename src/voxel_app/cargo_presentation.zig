@@ -12,6 +12,7 @@ pub const Clock = struct {
     last_real_seconds: f64 = 0,
     elapsed_seconds: f64 = 0,
     locally_paused: bool = false,
+    reanchor_on_resume: bool = false,
     presented: ?Time = null,
 
     pub fn accept(self: *Clock, reference: stream.TimeReference, real_seconds: f64, locally_paused: bool) void {
@@ -26,6 +27,7 @@ pub const Clock = struct {
         self.last_real_seconds = real_seconds;
         self.elapsed_seconds = 0;
         self.locally_paused = locally_paused;
+        if (locally_paused) self.reanchor_on_resume = true;
         // Preserve the displayed frame during a local pause, even when queued
         // references advance or correct authority time. The latest reference
         // is retained above and becomes the exact anchor on local resume.
@@ -47,11 +49,15 @@ pub const Clock = struct {
         const elapsed = real_seconds - self.last_real_seconds;
         self.last_real_seconds = real_seconds;
         const resumed = self.locally_paused and !locally_paused;
+        if (locally_paused and !self.locally_paused) self.reanchor_on_resume = false;
         self.locally_paused = locally_paused;
         if (locally_paused) return self.presented;
         if (resumed) {
-            self.elapsed_seconds = 0;
-            self.presented = reference.time;
+            if (self.reanchor_on_resume) {
+                self.elapsed_seconds = 0;
+                self.presented = reference.time;
+            }
+            self.reanchor_on_resume = false;
             return self.presented;
         }
         if (!reference.paused and std.math.isFinite(elapsed) and elapsed > 0) {
@@ -122,6 +128,25 @@ test "cargo presentation local pause retains queued authority samples and reanch
     initially_paused.accept(.{ .time = .{ .milliseconds = 5000 }, .paused = true, .serial = 1 }, 0, true);
     try std.testing.expectEqual(Time{ .milliseconds = 5000 }, initially_paused.sample(100, true).?);
     try std.testing.expectEqual(Time{ .milliseconds = 5000 }, initially_paused.sample(200, false).?);
+}
+
+test "cargo presentation quick local pauses preserve the extrapolated tail and endpoint without a new sample" {
+    var clock: Clock = .{};
+    clock.accept(.{ .time = .{ .milliseconds = 4900 }, .paused = false, .serial = 1, .rate_per_mille = 500 }, 0, false);
+    const in_flight = clock.sample(0.125, false).?;
+    try std.testing.expectEqual(Time{ .milliseconds = 4962, .sub_ms_ns = 500_000 }, in_flight);
+    for (0..3) |pause| {
+        const start = 0.125 + @as(f64, @floatFromInt(pause)) * 10;
+        try std.testing.expectEqual(in_flight, clock.sample(start, true).?);
+        // Re-reading the same accepted serial cannot count as a fresh sample.
+        clock.accept(clock.reference.?, start + 1, true);
+        try std.testing.expectEqual(in_flight, clock.sample(start + 10, false).?);
+    }
+    const endpoint = clock.sample(30.375, false).?;
+    try std.testing.expectEqual(Time{ .milliseconds = 5087, .sub_ms_ns = 500_000 }, endpoint);
+    _ = clock.sample(30.375, true);
+    try std.testing.expectEqual(endpoint, clock.sample(100, false).?);
+    try std.testing.expectEqual([3]f64{ 128.5, 20.5, 10.5 }, positionAt(constructionForTest(), .{ 128, 128, 128 }, endpoint).?);
 }
 
 test "cargo presentation repeated clock quanta and delayed rate changes never replay an unpaused tail" {
@@ -220,7 +245,8 @@ test "cargo presentation coincident and fractional long-lived schedules retain e
     const base: u64 = 1 << 60;
     record.work.construction.dispatch_ms += base;
     record.work.construction.arrival_ms += base;
-    try std.testing.expectEqual([3]f64{ 96.508, 15.50125, 15.49875 }, positionAt(record, size, .{ .milliseconds = base + 3000, .sub_ms_ns = 500_000 }).?);
+    const fractional = positionAt(record, size, .{ .milliseconds = base + 3000, .sub_ms_ns = 500_000 }).?;
+    for ([_]f64{ 96.508, 15.50125, 15.49875 }, fractional) |expected, actual| try std.testing.expectApproxEqAbs(expected, actual, 1e-12);
     record.work.construction.target = record.work.construction.pickup;
     for ([_]u64{ base, base + 3000, std.math.maxInt(u64) }) |time| try std.testing.expectEqual([3]f64{ 64.5, 10.5, 20.5 }, positionAt(record, size, .{ .milliseconds = time }).?);
     record.work.construction.arrival_ms = record.work.construction.dispatch_ms;

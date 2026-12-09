@@ -12240,18 +12240,28 @@ test "cargo render Game time-only projection respects slowdown menu pause and la
         try T.expectOnlyAt(game, .planks, .{ 115.5, 10.5, 49.5 });
         fixture.engine.real_time += 0.4;
         try T.expectOnlyAt(game, .planks, .{ 115.9, 10.5, 49.5 });
+        // A quick menu round trip receives no newer authority sample. Keep
+        // the extrapolated position and resume from its prior running age.
+        game.setOverlay(.menu);
+        fixture.engine.real_time += 0.05;
+        try T.expectOnlyAt(game, .planks, .{ 115.9, 10.5, 49.5 });
+        game.setOverlay(.none);
+        try T.expectOnlyAt(game, .planks, .{ 115.9, 10.5, 49.5 });
+        fixture.engine.real_time += 0.05;
+        try T.expectOnlyAt(game, .planks, .{ 115.95, 10.5, 49.5 });
+        try std.testing.expectEqual(@as(u64, 2), game.regional_jobs.time_reference.?.serial);
         // The production menu callback freezes cargo immediately, before a
         // paused authoritative sample can make its way back to the client.
         game.setOverlay(.menu);
         try std.testing.expect(fixture.engine.paused);
         fixture.engine.real_time += 20;
-        try T.expectOnlyAt(game, .planks, .{ 115.9, 10.5, 49.5 });
+        try T.expectOnlyAt(game, .planks, .{ 115.95, 10.5, 49.5 });
         // The server paused before the extrapolated presentation reached its
         // frozen time. Its late acknowledgement must not move a paused cube.
         try T.timePackage(game, .{ .time = .{ .milliseconds = 13_100 }, .paused = true, .serial = 3, .rate_per_mille = 500 });
-        try T.expectOnlyAt(game, .planks, .{ 115.9, 10.5, 49.5 });
+        try T.expectOnlyAt(game, .planks, .{ 115.95, 10.5, 49.5 });
         fixture.engine.real_time += 20;
-        try T.expectOnlyAt(game, .planks, .{ 115.9, 10.5, 49.5 });
+        try T.expectOnlyAt(game, .planks, .{ 115.95, 10.5, 49.5 });
         game.setOverlay(.none);
         try std.testing.expect(!fixture.engine.paused);
         try T.expectOnlyAt(game, .planks, .{ 115.7, 10.5, 49.5 });
@@ -12268,8 +12278,20 @@ test "cargo render Game time-only projection respects slowdown menu pause and la
         // Extrapolation stops after the bounded wall-time window; a stale
         // heartbeat cannot turn twenty seconds of UI time into job progress.
         try T.expectOnlyAt(game, .planks, .{ 115.95, 10.5, 49.5 });
+        try T.timePackage(game, .{ .time = .{ .milliseconds = 24_900 }, .paused = false, .serial = 5, .rate_per_mille = 1_000 });
+        try T.expectOnlyAt(game, .planks, .{ 139.3, 10.5, 49.5 });
+        fixture.engine.real_time += 0.2;
+        try T.expectOnlyAt(game, .planks, T.center(accepted.work.construction.target));
+        // Resuming without a newer sample must also keep cargo that reached
+        // its endpoint from jumping back into the final part of its flight.
+        game.menu_pauses_game = true;
+        game.setOverlay(.menu);
+        fixture.engine.real_time += 0.05;
+        game.setOverlay(.none);
+        try T.expectOnlyAt(game, .planks, T.center(accepted.work.construction.target));
+        try std.testing.expectEqual(@as(u64, 5), game.regional_jobs.time_reference.?.serial);
         try game.world.?.insertChunk(RegionalConstructionGameTest.target_coords, WorldChunk.initEmpty());
-        for ([_]u64{ 25_000, 26_500, 27_999, 28_000, 33_000 }, 5..) |milliseconds, serial| {
+        for ([_]u64{ 25_000, 26_500, 27_999, 28_000, 33_000 }, 6..) |milliseconds, serial| {
             try T.timePackage(game, .{ .time = .{ .milliseconds = milliseconds }, .paused = false, .serial = @intCast(serial), .rate_per_mille = 0 });
             try T.expectOnlyAt(game, .planks, T.center(accepted.work.construction.target));
             try std.testing.expectEqualDeep(accepted, game.regional_jobs.jobs.get(accepted.identity).?.record);
