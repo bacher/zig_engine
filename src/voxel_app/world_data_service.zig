@@ -1261,6 +1261,7 @@ pub const WorldDataService = struct {
     clock_worker: ?Io.Future(void) = null,
     clock_overload: world_clock.Overload = .{}, // guarded by clock_mutex
     clock_view: std.atomic.Value(u16) = .init(@bitCast(world_clock.View{})),
+    clock_presentation_rate: std.atomic.Value(u16) = .init(0),
     clock_feedback: world_clock.Feedback = .{}, // guarded by requests.mutex
     clock_feedback_sample_ns: i96 = 0, // latest producer stamp, guarded by requests.mutex
     clock_feedback_reset: bool = false, // consumed by the producer, guarded by requests.mutex
@@ -1440,6 +1441,7 @@ pub const WorldDataService = struct {
             .clock_mode = clock_mode,
             .clock_driver = .{ .paused = clock_mode == .realtime },
             .clock_view = .init(@bitCast(world_clock.View{ .state = if (clock_mode == .realtime) .paused else .controlled })),
+            .clock_presentation_rate = .init(if (clock_mode == .realtime) 1000 else 0),
             .starts_paused = .init(clock_mode == .realtime),
             .quarry_scheduling = quarry_scheduling,
         };
@@ -1697,6 +1699,7 @@ pub const WorldDataService = struct {
     /// Called under clock_mutex at existing producer/pause boundaries only.
     fn publishClockView(self: *WorldDataService) void {
         self.clock_view.store(@bitCast(self.clockViewLocked()), .monotonic);
+        self.clock_presentation_rate.store(if (self.clock_mode == .realtime) self.clock_driver.rate_per_mille else 0, .monotonic);
     }
 
     /// Derive the view from this same locked cut, not a later atomic publication.
@@ -4003,9 +4006,10 @@ pub const WorldDataService = struct {
             .time = self.worker_state.time,
             .paused = self.starts_paused.load(.acquire) or self.simulation_paused.load(.acquire),
             .serial = self.next_regional_time_sample,
+            .rate_per_mille = self.clock_presentation_rate.load(.monotonic),
         };
         const refresh = if (client.regional_time_sent) |sent|
-            reference.time.milliseconds -| sent.time.milliseconds >= regional_job_stream.refresh_ms or reference.paused != sent.paused
+            reference.time.milliseconds -| sent.time.milliseconds >= regional_job_stream.refresh_ms or reference.paused != sent.paused or reference.rate_per_mille != sent.rate_per_mille
         else
             true;
         const check_due = (if (client.regional_check_time_ms) |sent| reference.time.milliseconds -| sent >= regional_job_stream.refresh_ms else true) or

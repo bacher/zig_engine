@@ -48,6 +48,8 @@ const blueprint = @import("blueprint.zig");
 const blueprint_capture = @import("blueprint_capture.zig");
 const BlueprintTool = @import("blueprint_tool.zig").BlueprintTool;
 const blueprint_renderer = @import("engine").blueprint_renderer;
+const cargo_renderer = @import("engine").cargo_renderer;
+const cargo_presentation = @import("cargo_presentation.zig");
 const ExtractionDraft = @import("extraction_tool.zig").Draft;
 const extraction_zone = @import("extraction_zone.zig");
 const extraction_commands = @import("extraction_zone_commands.zig");
@@ -146,9 +148,13 @@ const Game = struct {
     quarry_management_open: bool = false,
     quarry_mode_pending: ?struct { request_id: u64, id: u64 } = null,
     construction_cache: construction_client.Cache = .{},
-    /// Regional task data for future presentation; terrain interest owns its
+    /// Regional task data for cargo presentation; terrain interest owns its
     /// lifetime; accepted schedules and committed outcomes remain value replicas.
     regional_jobs: regional_job_client.Cache = .{},
+    cargo_clock: cargo_presentation.Clock = .{},
+    cargo_renderer: ?cargo_renderer.Renderer = null,
+    cargo_render_instances: std.ArrayList(cargo_renderer.GPU_Instance) = .empty,
+    cargo_render_warning: bool = false,
     warehouse_tool: warehouse_tool_module.Tool = .{},
     warehouse_subscriptions_dirty: bool = false,
     packed_cache: packed_geometry.Cache = .{},
@@ -1206,6 +1212,35 @@ const Game = struct {
         }
     }
 
+    fn buildCargoRenderInstances(game: *Game) void {
+        const list = &game.cargo_render_instances;
+        list.clearRetainingCapacity();
+        const scene = game.engine.active_scene orelse return;
+        if (game.world == null) return;
+        if (game.regional_jobs.time_reference) |reference| game.cargo_clock.accept(reference, game.engine.real_time, game.engine.paused);
+        const time = game.cargo_clock.sample(game.engine.real_time, game.engine.paused) orelse return;
+        const frustum_planes = cargo_renderer.frustumPlanes(scene.camera);
+        // Aggregate cache entries already deduplicate overlapping subscriptions.
+        // Iterate only that locally observed set; the authority owns all routes.
+        var jobs = game.regional_jobs.jobs.valueIterator();
+        while (jobs.next()) |entry| {
+            const center = cargo_presentation.positionAt(entry.record, game.layout().size_in_blocks, time) orelse continue;
+            const instance = cargo_renderer.cubeInstance(scene.camera, center, entry.record.material);
+            if (!cargo_renderer.visibleInFrustum(frustum_planes, instance)) continue;
+            list.append(game.allocator, instance) catch {
+                list.clearRetainingCapacity();
+                game.cargoRenderLimit();
+                return;
+            };
+        }
+    }
+
+    fn cargoRenderLimit(game: *Game) void {
+        if (game.cargo_render_warning) return;
+        game.cargo_render_warning = true;
+        std.debug.print("Could not allocate the visible cargo cube batch.\n", .{});
+    }
+
     fn buildBlueprintRenderInstances(game: *Game) void {
         game.blueprint_selection_frame_start = null;
         game.blueprint_render_preview = null;
@@ -1476,6 +1511,7 @@ const Game = struct {
         game.blueprint_render_instances.deinit(game.allocator);
         game.deinitMiniatureState();
         if (game.blueprint_renderer) |renderer| renderer.deinit(game.engine.gctx);
+        if (game.cargo_renderer) |renderer| renderer.deinit(game.engine.gctx);
         if (game.player) |*player| player.deinit();
         game.chunk_subscriptions.deinit(game.allocator);
         game.block_snapshot_tokens.deinit(game.allocator);
@@ -1505,6 +1541,7 @@ const Game = struct {
             return;
         }
         defer game.buildBlueprintRenderInstances();
+        defer game.buildCargoRenderInstances();
         defer game.retireConstructionSources();
 
         game.flushBlockOperations();
@@ -1862,7 +1899,10 @@ const Game = struct {
         }
         package.warehouse_updates.deinit(game.allocator);
         package.warehouse_updates = .empty;
-        if (package.regional_time) |reference| game.regional_jobs.acceptTime(reference);
+        if (package.regional_time) |reference| {
+            game.regional_jobs.acceptTime(reference);
+            if (game.regional_jobs.time_reference) |accepted| game.cargo_clock.accept(accepted, game.engine.real_time, game.engine.paused);
+        }
         for (package.regional_jobs.items) |update| {
             const current = game.chunk_subscriptions.get(update.region) orelse continue;
             if (current != update.subscription_id) continue;
@@ -2973,6 +3013,7 @@ const Game = struct {
         game.packed_extra_pallets.deinit(game.allocator);
         game.construction_cache.deinit(game.allocator);
         game.regional_jobs.deinit(game.allocator);
+        game.cargo_render_instances.deinit(game.allocator);
         game.blueprint_visible_chunks.deinit(game.allocator);
         game.miniature_cells.deinit(game.allocator);
         game.miniature_dirty_chunks.deinit(game.allocator);
@@ -3239,6 +3280,7 @@ pub fn main(init: std.process.Init) !void {
     );
     game.engine = engine;
     game.blueprint_renderer = blueprint_renderer.Renderer.init(engine.gctx, engine.bind_group_layouts.regular.bind_group_layout_handle, engine.gctx.swapchain_descriptor.format);
+    game.cargo_renderer = cargo_renderer.Renderer.init(engine.gctx, engine.bind_group_layouts.regular.bind_group_layout_handle, engine.gctx.swapchain_descriptor.format);
     game.held_block_renderer = held_block.Renderer.init(
         engine.gctx,
         engine.bind_group_layouts.regular.bind_group_layout_handle,
@@ -3422,6 +3464,7 @@ fn onGameplayInputChanged(engine: *Engine, game_opaque: *anyopaque) void {
 
 fn onPauseChanged(engine: *Engine, game_opaque: *anyopaque) void {
     const game: *Game = @ptrCast(@alignCast(game_opaque));
+    _ = game.cargo_clock.sample(engine.real_time, engine.paused);
     if (game.world_data) |service| service.setClockPaused(!game.world_clock_ready or engine.paused or game.exit_requested);
 }
 
@@ -3639,6 +3682,9 @@ fn handleMouseButtonPress(game: *Game, params: MouseButtonParams) void {
 
 fn onRenderWorldOverlay3D(engine: *Engine, pass: wgpu.RenderPassEncoder, game_opaque: *anyopaque) void {
     const game: *Game = @ptrCast(@alignCast(game_opaque));
+    if (game.cargo_renderer) |*renderer| if (engine.active_scene) |scene| {
+        renderer.draw(engine.gctx, pass, engine.bind_group_minecraft_texture.wgpu_bind_group, scene.camera, game.cargo_render_instances.items) catch game.cargoRenderLimit();
+    };
     if (game.blueprint_renderer) |*renderer| if (engine.active_scene) |scene| {
         renderer.drawWithPreview(engine.gctx, pass, engine.bind_group_minecraft_texture.wgpu_bind_group, scene.camera, game.blueprint_render_instances.items, game.blueprint_selection_frame_start, game.allocator, game.blueprint_render_preview) catch game.blueprintRenderLimit();
         const preview_count = if (game.blueprint_render_preview) |preview| (if (preview.origin != null) preview.target_count else @as(u32, 0)) else @as(u32, 0);
@@ -11691,6 +11737,8 @@ test "regional quarry ordinary Game designation and warehouse client observe aut
     try std.testing.expectEqual(voxel_chunk_module.BlockType.crushed_stone, initial.record.material);
     try std.testing.expectEqual(@as(u16, 1), initial.record.cargo);
     try std.testing.expectEqual(voxel_chunk_module.BlockType.none, game.world.?.physicalBlock(source).?);
+    game.buildCargoRenderInstances();
+    try std.testing.expectEqual(@as(usize, 0), game.cargo_render_instances.items.len);
     // Superseding the view invalidates its old job membership immediately. An
     // old-token package arriving later must not recreate it in Game.applyPackage.
     token = game.world_client.?.requestChunksInMode(.{ 0, 0 }, 1, 2, .surface);
@@ -11703,8 +11751,21 @@ test "regional quarry ordinary Game designation and warehouse client observe aut
     try std.testing.expectEqual(@as(u32, 0), game.regional_jobs.jobs.count());
     try Wait.phase(game, .extracting);
     try std.testing.expectEqual(.baseline, game.regional_jobs.jobs.get(initial.record.identity).?.first_seen);
+    game.buildCargoRenderInstances();
+    try std.testing.expectEqual(@as(usize, 0), game.cargo_render_instances.items.len);
     try service.advanceTo(.{ .milliseconds = initial.record.work.quarry.extraction_due_ms });
     try Wait.phase(game, .hauling);
+    // A freshly hauled cube uses the produced material, not its stone source.
+    try CargoGameTest.expectOnlyAt(game, .crushed_stone, CargoGameTest.center(source));
+    const haul = initial.record.work.quarry;
+    const halfway = haul.extraction_due_ms + (haul.arrival_due_ms - haul.extraction_due_ms) / 2;
+    try service.advanceTo(.{ .milliseconds = halfway });
+    try RegionalConstructionGameTest.time(game, halfway);
+    const from = CargoGameTest.center(source);
+    const to = CargoGameTest.center(haul.endpoint);
+    var middle: [3]f64 = undefined;
+    inline for (0..3) |axis| middle[axis] = (from[axis] + to[axis]) / 2;
+    try CargoGameTest.expectOnlyAt(game, .crushed_stone, middle);
     try service.advanceTo(.{ .milliseconds = initial.record.work.quarry.arrival_due_ms });
     for (0..5000) |_| {
         Wait.pump(game);
@@ -11718,15 +11779,17 @@ test "regional quarry ordinary Game designation and warehouse client observe aut
     try std.testing.expectEqual(@as(u16, 0), destination.incoming);
     try std.testing.expectEqual(.completed, game.regional_jobs.departureAt(game.regional_jobs.departure_count - 1).reason);
     try std.testing.expect(game.regional_jobs.time_reference.?.time.milliseconds >= initial.record.work.quarry.arrival_due_ms);
+    game.buildCargoRenderInstances();
+    try std.testing.expectEqual(@as(usize, 0), game.cargo_render_instances.items.len);
 }
 
 const RegionalConstructionGameTest = struct {
     const stream = @import("regional_job_stream.zig");
     const WarehouseRecord = @import("warehouse_state.zig").Record;
-    const source_cell: [3]u32 = .{ 50, 10, 49 };
+    const source_cell: [3]u32 = .{ 90, 10, 49 };
     const origin: [3]u32 = .{ 10, 10, 49 };
     const target: [3]u32 = .{ 11, 10, 49 };
-    const source_coords: ChunkCoords = .{ 1, 0, 1 };
+    const source_coords: ChunkCoords = .{ 2, 0, 1 };
     const target_coords: ChunkCoords = .{ 0, 0, 1 };
 
     fn pump(game: *Game) void {
@@ -11891,11 +11954,12 @@ test "regional construction ordinary Game observes automatic endpoints overlap m
         try std.testing.expectEqual(seeded.source.identity, work.warehouse);
         try std.testing.expectEqual(warehouse_commands.Identity{ .world_session = service.world_session, .kind = .construction, .id = seeded.site, .lifetime = seeded.site }, work.site);
         try std.testing.expectEqual(@as(u32, 1), work.target_index);
-        try std.testing.expectEqual([3]u32{ 49, 10, 49 }, work.pickup);
+        try std.testing.expectEqual([3]u32{ 91, 10, 49 }, work.pickup);
         try std.testing.expectEqual(T.target, work.target);
         try std.testing.expectEqual(work.arrival_ms + 3000, work.finish_ms);
         try std.testing.expectEqual(@as(?u64, null), work.resolved_ms);
         try std.testing.expectEqual(@as(u64, 1), service.constructionSchedulingStats().starts);
+        try CargoGameTest.expectOnlyAt(game, .planks, CargoGameTest.center(work.pickup));
         const carrying = try T.stock(game, work.warehouse, 0, 1);
         try std.testing.expectEqual(@as(u32, 1), carrying.obligations);
         // Each endpoint independently discovers the same accepted delivery.
@@ -11903,17 +11967,47 @@ test "regional construction ordinary Game observes automatic endpoints overlap m
         game.requestChunkMode(T.target_coords, .blocks);
         try std.testing.expectEqualDeep(initial, try T.job(game, initial.identity, 2));
         try std.testing.expectEqual(@as(u32, 1), game.regional_jobs.jobs.count());
+        try CargoGameTest.expectOnlyAt(game, .planks, CargoGameTest.center(work.pickup));
+        try T.physical(game, .none, seeded.site, false);
+        const middle_coords: ChunkCoords = .{ 3, 0, 1 };
+        const halfway = work.dispatch_ms + (work.arrival_ms - work.dispatch_ms) / 2;
+        try service.advanceTo(.{ .milliseconds = halfway });
+        try T.time(game, halfway);
+        // Pickup 91 to target 11 crosses X=128 on the 48m shortest route.
+        const middle: [3]f64 = .{ 115.5, 10.5, 49.5 };
+        try CargoGameTest.expectOnlyAt(game, .planks, middle);
+        var late: StreamingTest = .{};
+        late.initWithLayout(&layout);
+        defer late.deinit();
+        late.game.control_mode = .spectator;
+        late.game.world_client = try service.createClient();
+        late.game.requestChunkMode(middle_coords, .surface);
+        try std.testing.expectEqualDeep(initial, try T.job(&late.game, initial.identity, 1));
+        try std.testing.expectEqual(.baseline, late.game.regional_jobs.jobs.get(initial.identity).?.first_seen);
+        try std.testing.expectEqual(@as(u32, 1), late.game.chunk_subscriptions.count());
+        try std.testing.expect(!late.game.chunk_subscriptions.contains(layout.encodeChunkCoords(T.source_coords)));
+        try std.testing.expect(!late.game.chunk_subscriptions.contains(layout.encodeChunkCoords(T.target_coords)));
+        try CargoGameTest.expectOnlyAt(&late.game, .planks, middle);
+        try service.advanceTo(.{ .milliseconds = work.arrival_ms - 1 });
+        try T.time(game, work.arrival_ms - 1);
+        try CargoGameTest.expectOnlyAt(game, .planks, .{ 139.5 - 48.0 / @as(f64, @floatFromInt(work.arrival_ms - work.dispatch_ms)), 10.5, 49.5 });
+        try T.physical(game, .none, seeded.site, false);
+        try service.advanceTo(.{ .milliseconds = work.arrival_ms });
+        try T.time(game, work.arrival_ms);
+        try CargoGameTest.expectOnlyAt(game, .planks, CargoGameTest.center(work.target));
         try T.physical(game, .none, seeded.site, false);
         try service.advanceTo(.{ .milliseconds = work.arrival_ms + 1500 });
         try T.time(game, work.arrival_ms + 1500);
         try std.testing.expectEqualDeep(initial, game.regional_jobs.jobs.get(initial.identity).?.record);
         try std.testing.expectEqual(.mounting, initial.phaseAt(game.regional_jobs.time_reference.?.time.milliseconds));
+        try CargoGameTest.expectOnlyAt(game, .planks, CargoGameTest.center(work.target));
         try T.physical(game, .none, seeded.site, false);
         fixture.camera.updatePosition(T.view(&layout, T.target));
         game.render_radius = 0;
         game.updateChunksAroundCamera(false);
         try std.testing.expectEqualDeep(initial, try T.job(game, initial.identity, 1));
         try std.testing.expectEqual(@as(usize, 0), game.regional_jobs.departure_count);
+        try CargoGameTest.expectOnlyAt(game, .planks, CargoGameTest.center(work.target));
         const intent = service.requestSave(true);
         var saved = false;
         for (0..5000) |_| {
@@ -11948,11 +12042,13 @@ test "regional construction ordinary Game observes automatic endpoints overlap m
     try std.testing.expectEqual(initial.work.construction.site.lifetime, restored.work.construction.site.lifetime);
     try std.testing.expectEqual(initial.work.construction.warehouse.lifetime, restored.work.construction.warehouse.lifetime);
     try std.testing.expectEqual(.mounting, restored.phaseAt(game.regional_jobs.time_reference.?.time.milliseconds));
+    try CargoGameTest.expectOnlyAt(game, .planks, CargoGameTest.center(restored.work.construction.target));
     try T.physical(game, .none, restored.work.construction.site.id, false);
     try service.advanceTo(.{ .milliseconds = restored.work.construction.finish_ms - 1 });
     try T.time(game, restored.work.construction.finish_ms - 1);
     try T.physical(game, .none, restored.work.construction.site.id, false);
     try std.testing.expectEqual(@as(u32, 1), game.regional_jobs.jobs.count());
+    try CargoGameTest.expectOnlyAt(game, .planks, CargoGameTest.center(restored.work.construction.target));
     try service.advanceTo(.{ .milliseconds = restored.work.construction.finish_ms });
     const terminal = try T.departure(game, restored.identity);
     try std.testing.expectEqual(.completed, terminal.reason);
@@ -11960,6 +12056,8 @@ test "regional construction ordinary Game observes automatic endpoints overlap m
     try std.testing.expectEqual(@as(u16, 0), terminal.record.cargo);
     try std.testing.expect(terminal.record.work.construction.resolved_ms.? >= restored.work.construction.finish_ms);
     try std.testing.expectEqual(null, terminal.record.work.construction.refund);
+    game.buildCargoRenderInstances();
+    try std.testing.expectEqual(@as(usize, 0), game.cargo_render_instances.items.len);
     try T.physical(game, .planks, restored.work.construction.site.id, true);
     game.requestChunkMode(T.source_coords, .blocks);
     const finished = try T.stock(game, restored.work.construction.warehouse, 0, 0);
@@ -11992,6 +12090,8 @@ test "regional construction Game distinguishes leaving interest from support can
     service.setClockPaused(false);
     const accepted = try T.job(game, .{ .world_session = service.world_session, .id = 1 }, 1);
     try std.testing.expectEqualDeep(accepted, try T.job(leaving, accepted.identity, 1));
+    try CargoGameTest.expectOnlyAt(game, .planks, CargoGameTest.center(accepted.work.construction.pickup));
+    try CargoGameTest.expectOnlyAt(leaving, .planks, CargoGameTest.center(accepted.work.construction.pickup));
     try T.physical(leaving, .none, seeded.site, false);
     _ = try T.warehouseCommand(editor, .{ .configure = .{ .identity = seeded.source.identity, .active_columns = 0 } });
     _ = try T.warehouseCommand(editor, .{ .stop = seeded.source.identity });
@@ -12004,10 +12104,15 @@ test "regional construction Game distinguishes leaving interest from support can
     const left = try T.departure(leaving, accepted.identity);
     try std.testing.expectEqual(.left_interest, left.reason);
     try std.testing.expectEqual(.accepted, left.record.status);
+    leaving.buildCargoRenderInstances();
+    try std.testing.expectEqual(@as(usize, 0), leaving.cargo_render_instances.items.len);
     try std.testing.expectEqualDeep(accepted, try T.job(game, accepted.identity, 1));
     _ = try T.stock(game, seeded.source.identity, 0, 1);
     // The final physical support can be removed while the paid target is air.
     try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(editor, .{ .block = .{ T.target[0], T.target[1], T.target[2] - 1 }, .action = .remove })).status);
+    try service.advanceTo(.{ .milliseconds = accepted.work.construction.finish_ms - 1 });
+    try T.time(game, accepted.work.construction.finish_ms - 1);
+    try CargoGameTest.expectOnlyAt(game, .planks, CargoGameTest.center(accepted.work.construction.target));
     try service.advanceTo(.{ .milliseconds = accepted.work.construction.finish_ms });
     const cancelled = try T.departure(game, accepted.identity);
     try std.testing.expectEqual(.cancelled, cancelled.reason);
@@ -12015,6 +12120,8 @@ test "regional construction Game distinguishes leaving interest from support can
     try std.testing.expectEqual(.returned_to_source, cancelled.record.work.construction.refund.?);
     try std.testing.expectEqual(@as(u16, 0), cancelled.record.cargo);
     try std.testing.expect(cancelled.record.work.construction.resolved_ms.? >= accepted.work.construction.finish_ms);
+    game.buildCargoRenderInstances();
+    try std.testing.expectEqual(@as(usize, 0), game.cargo_render_instances.items.len);
     const refunded = try T.stock(game, seeded.source.identity, 1, 0);
     try std.testing.expectEqual(@as(u32, 0), refunded.obligations);
     try std.testing.expectEqual(@as(u8, 0), refunded.active);
@@ -12027,4 +12134,170 @@ test "regional construction Game distinguishes leaving interest from support can
     try T.ready(leaving, T.target_coords);
     try T.physical(leaving, .none, seeded.site, false);
     try std.testing.expectEqual(@as(u32, 0), leaving.regional_jobs.jobs.count());
+    leaving.buildCargoRenderInstances();
+    try std.testing.expectEqual(@as(usize, 0), leaving.cargo_render_instances.items.len);
+}
+
+const CargoGameTest = struct {
+    const stream = world_data_service.regional_job_stream;
+
+    fn center(cell: [3]u32) [3]f64 {
+        var result: [3]f64 = undefined;
+        inline for (0..3) |axis| result[axis] = @as(f64, @floatFromInt(cell[axis])) + 0.5;
+        return result;
+    }
+
+    /// Observe the actual culled draw list with the expected cube eight metres
+    /// ahead of the active camera. Expected positions stay in storage metres;
+    /// the assertion independently removes the camera's storage-chunk origin.
+    fn expectOnlyAt(game: *Game, material: voxel_chunk_module.BlockType, storage: [3]f64) !void {
+        const camera = game.engine.active_scene.?.camera;
+        var viewpoint: Position = undefined;
+        inline for (0..3) |axis| viewpoint[axis] = storage[axis] - @as(f64, @floatFromInt(game.layout().origin_chunk[axis] * consts.CHUNK_SIZE));
+        viewpoint[1] -= 8;
+        camera.updatePosition(viewpoint);
+        camera.updateView(zmath.identity());
+        game.buildCargoRenderInstances();
+        try std.testing.expectEqual(@as(usize, 1), game.cargo_render_instances.items.len);
+        const instance = game.cargo_render_instances.items[0];
+        try std.testing.expectEqual(@as(u32, @intFromEnum(material)), instance.material);
+        inline for (0..3) |axis| {
+            var relative = storage[axis] - @as(f64, @floatFromInt(camera.chunk[axis] * consts.CHUNK_SIZE));
+            if (axis == 0 and WorldLayout.wrap_x) {
+                const width: f64 = @floatFromInt(game.layout().size_in_blocks[0]);
+                relative -= @floor((relative + width / 2) / width) * width;
+            }
+            try std.testing.expectApproxEqAbs(@as(f32, @floatCast(relative)), instance.center[axis], 0.0001);
+        }
+    }
+
+    fn construction() stream.Record {
+        return .{
+            .identity = .{ .world_session = 71, .id = 1 },
+            .material = .planks,
+            .quantity = 1,
+            .cargo = 1,
+            .status = .accepted,
+            .work = .{ .construction = .{
+                .warehouse = .{ .world_session = 71, .kind = .warehouse, .id = 2, .lifetime = 2 },
+                .site = .{ .world_session = 71, .kind = .construction, .id = 3, .lifetime = 3 },
+                .target_index = 1,
+                .pickup = .{ 91, 10, 49 },
+                .target = .{ 11, 10, 49 },
+                .dispatch_ms = 1_000,
+                .arrival_ms = 25_000,
+                .finish_ms = 28_000,
+            } },
+        };
+    }
+
+    fn baseline(fixture: *StreamingTest, record: stream.Record, reference: stream.TimeReference) !void {
+        const game = &fixture.game;
+        const coords: ChunkCoords = .{ 3, 0, 1 };
+        const key = game.layout().encodeChunkCoords(coords);
+        try fixture.subscribe(coords, 1, .surface);
+        var package: world_data_service.ResponsePackage = .{ .world_session = record.identity.world_session, .regional_time = reference };
+        defer package.deinit(game.allocator);
+        try package.regional_jobs.append(game.allocator, .{
+            .region = key,
+            .subscription_id = 1,
+            .epoch = 1,
+            .revision = 1,
+            .page_revision = 1,
+            .cursor = .{ .epoch = 1, .sequence = 1, .revision = 1, .sweep_revision = 1, .sweep_id = 1, .next_page = 1, .end_page = 1 },
+            .data = .{ .baseline = try game.allocator.dupe(stream.Record, &.{record}) },
+        });
+        try std.testing.expect(game.applyPackage(&package));
+    }
+
+    fn timePackage(game: *Game, reference: stream.TimeReference) !void {
+        var package: world_data_service.ResponsePackage = .{ .world_session = game.regional_jobs.world_session, .regional_time = reference };
+        defer package.deinit(game.allocator);
+        try std.testing.expect(game.applyPackage(&package));
+    }
+};
+
+test "cargo render Game time-only projection respects slowdown menu pause and late mounting in both control modes" {
+    const T = CargoGameTest;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    for ([_]@FieldType(Game, "control_mode"){ .player, .spectator }) |mode| {
+        var fixture: StreamingTest = .{};
+        fixture.initWithLayout(&layout);
+        defer fixture.deinit();
+        const game = &fixture.game;
+        game.control_mode = mode;
+        fixture.engine.real_time = 10;
+        const accepted = T.construction();
+        game.setOverlay(.menu);
+        try T.baseline(&fixture, accepted, .{ .time = .{ .milliseconds = 12_000 }, .paused = true, .serial = 1, .rate_per_mille = 500 });
+        try std.testing.expectEqual(.baseline, game.regional_jobs.jobs.get(accepted.identity).?.first_seen);
+        try T.expectOnlyAt(game, .planks, .{ 113.5, 10.5, 49.5 });
+        fixture.engine.real_time += 20;
+        try T.expectOnlyAt(game, .planks, .{ 113.5, 10.5, 49.5 });
+        game.setOverlay(.none);
+        try T.expectOnlyAt(game, .planks, .{ 113.5, 10.5, 49.5 });
+        try T.timePackage(game, .{ .time = .{ .milliseconds = 13_000 }, .paused = false, .serial = 2, .rate_per_mille = 500 });
+        try T.expectOnlyAt(game, .planks, .{ 115.5, 10.5, 49.5 });
+        fixture.engine.real_time += 0.4;
+        try T.expectOnlyAt(game, .planks, .{ 115.9, 10.5, 49.5 });
+        // A quick menu round trip receives no newer authority sample. Keep
+        // the extrapolated position and resume from its prior running age.
+        game.setOverlay(.menu);
+        fixture.engine.real_time += 0.05;
+        try T.expectOnlyAt(game, .planks, .{ 115.9, 10.5, 49.5 });
+        game.setOverlay(.none);
+        try T.expectOnlyAt(game, .planks, .{ 115.9, 10.5, 49.5 });
+        fixture.engine.real_time += 0.05;
+        try T.expectOnlyAt(game, .planks, .{ 115.95, 10.5, 49.5 });
+        try std.testing.expectEqual(@as(u64, 2), game.regional_jobs.time_reference.?.serial);
+        // The production menu callback freezes cargo immediately, before a
+        // paused authoritative sample can make its way back to the client.
+        game.setOverlay(.menu);
+        try std.testing.expect(fixture.engine.paused);
+        fixture.engine.real_time += 20;
+        try T.expectOnlyAt(game, .planks, .{ 115.95, 10.5, 49.5 });
+        // The server paused before the extrapolated presentation reached its
+        // frozen time. Its late acknowledgement must not move a paused cube.
+        try T.timePackage(game, .{ .time = .{ .milliseconds = 13_100 }, .paused = true, .serial = 3, .rate_per_mille = 500 });
+        try T.expectOnlyAt(game, .planks, .{ 115.95, 10.5, 49.5 });
+        fixture.engine.real_time += 20;
+        try T.expectOnlyAt(game, .planks, .{ 115.95, 10.5, 49.5 });
+        game.setOverlay(.none);
+        try std.testing.expect(!fixture.engine.paused);
+        try T.expectOnlyAt(game, .planks, .{ 115.7, 10.5, 49.5 });
+        try T.timePackage(game, .{ .time = .{ .milliseconds = 13_100 }, .paused = false, .serial = 4, .rate_per_mille = 250 });
+        fixture.engine.real_time += 0.4;
+        try T.expectOnlyAt(game, .planks, .{ 115.9, 10.5, 49.5 });
+        game.menu_pauses_game = false;
+        game.setOverlay(.menu);
+        try std.testing.expect(!fixture.engine.paused);
+        fixture.engine.real_time += 0.05;
+        try T.expectOnlyAt(game, .planks, .{ 115.925, 10.5, 49.5 });
+        game.setOverlay(.none);
+        fixture.engine.real_time += 20;
+        // Extrapolation stops after the bounded wall-time window; a stale
+        // heartbeat cannot turn twenty seconds of UI time into job progress.
+        try T.expectOnlyAt(game, .planks, .{ 115.95, 10.5, 49.5 });
+        try T.timePackage(game, .{ .time = .{ .milliseconds = 24_900 }, .paused = false, .serial = 5, .rate_per_mille = 1_000 });
+        try T.expectOnlyAt(game, .planks, .{ 139.3, 10.5, 49.5 });
+        fixture.engine.real_time += 0.2;
+        try T.expectOnlyAt(game, .planks, T.center(accepted.work.construction.target));
+        // Resuming without a newer sample must also keep cargo that reached
+        // its endpoint from jumping back into the final part of its flight.
+        game.menu_pauses_game = true;
+        game.setOverlay(.menu);
+        fixture.engine.real_time += 0.05;
+        game.setOverlay(.none);
+        try T.expectOnlyAt(game, .planks, T.center(accepted.work.construction.target));
+        try std.testing.expectEqual(@as(u64, 5), game.regional_jobs.time_reference.?.serial);
+        try game.world.?.insertChunk(RegionalConstructionGameTest.target_coords, WorldChunk.initEmpty());
+        for ([_]u64{ 25_000, 26_500, 27_999, 28_000, 33_000 }, 6..) |milliseconds, serial| {
+            try T.timePackage(game, .{ .time = .{ .milliseconds = milliseconds }, .paused = false, .serial = @intCast(serial), .rate_per_mille = 0 });
+            try T.expectOnlyAt(game, .planks, T.center(accepted.work.construction.target));
+            try std.testing.expectEqualDeep(accepted, game.regional_jobs.jobs.get(accepted.identity).?.record);
+            try std.testing.expectEqual(voxel_chunk_module.BlockType.none, game.world.?.physicalBlock(accepted.work.construction.target).?);
+        }
+        try std.testing.expectEqual(.awaiting_authority, accepted.phaseAt(game.regional_jobs.time_reference.?.time.milliseconds));
+        try std.testing.expectEqual(@as(usize, 0), game.regional_jobs.departure_count);
+    }
 }

@@ -49,22 +49,17 @@ creating a second yield, reserving twice, or adding offline progress. Resume act
 without scanning the whole world. Concrete records, indexes, and recovery mechanisms remain
 under **SIM-13** and **SIM-08**.
 
-The prototype omits NPC models, work animations, and temporary visual-block colliders.
-It must already deliver a usable task view to the client for later visualization. That view
-must identify the task and its authoritative phase/status and provide enough information for:
-
-- Locating the quarry/source cell and destination warehouse registration, including its location.
-- Identifying the original source material and the cargo type and quantity.
-- Reconstructing extraction and travel progress from assigned/actual start times, phase timing,
-  and the simulation-time reference, preserving the distinction for compensated starts.
+Each quarry task identifies the source cell, original material, cargo type and
+quantity, destination warehouse and exact delivery cell. Its authoritative phase,
+assigned and actual start times, deadlines and simulation-time reference let the
+client distinguish extraction from hauling and recover the current travel position.
 
 Clients must receive current task state when observing already-running work, including
 after loading, and learn when work has authoritatively completed or left their observed set.
 An elapsed deadline alone does not prove completion or warehouse handover. Task data must
-be available through the real client boundary even while no models are rendered. Use bounded
-discovery/publication for selected areas, preserving simulation progress without observers;
-the [implemented regional protocol](validation/regional-quarry-jobs.md) supplies these
-values. Future visual presentation remains under **SIM-19**.
+be available through the real client boundary. The regional protocol bounds discovery
+and publication in observed areas while simulation advances worldwide.
+[Regional protocol](validation/regional-quarry-jobs.md)
 
 A client can discover a delivery from either endpoint or from a chunk along the
 straight flight between their cell centers. X follows the shortest wrapped displacement,
@@ -73,6 +68,14 @@ the same rule. A player joining near the middle receives the original job identi
 and schedule even when both endpoints are outside their subscriptions. Overlapping
 chunk subscriptions yield one client task. The regional index derives the route from
 the saved endpoints. Travel time and resource accounting still use the accepted job.
+
+During hauling, the client draws one textured cube per visible delivery. Its side is
+half a block. Its center interpolates along the straight segment on the common
+simulation clock, at the same speed in player and spectator modes. Terrain can hide
+the cube during part of its flight. The cube has no collision, targeting or support.
+On arrival it stays at the endpoint until handover, installation or cancellation.
+Cancellation removes it immediately, including when the cargo is refunded.
+Reopening the world or joining mid-flight shows the current phase and position.
 
 A baseline identifies already-running work; an accepted change identifies a newly
 accepted task. Both carry the original assigned/actual starts and deadlines. A
@@ -761,7 +764,12 @@ Current-format saves restore without reapplying structural admission. Decoding v
 
 Starting a task removes the source block. Acceptance checks the current source identity and ownership, supported outcome, allowed layer, and admission guarantee alongside payment and the destination reservation. On success the source cell immediately becomes protected air in the zone, supplies no support, and cannot yield a second block.
 
-When visualization is added, clients show the same NPC mining the block and then carrying its yield. While the mining animation plays, a client may keep the block visible and solid for local player movement. A client-side queue can track these temporary colliders until the mining phase ends. Support checks and extraction eligibility read the authoritative world, where that cell is already empty. Later terrain-aware routing must also use that authoritative state; first-version quarry transport requires no terrain queries along the delivery path. The first prototype implements client task data without this rendering or temporary-collider layer.
+The first cargo visualization leaves the extracted cell visibly empty from acceptance.
+The flying cube appears once the simulation confirms hauling and uses the mining yield,
+such as crushed stone for natural stone. A future NPC animation could show the same
+worker mining and carrying the yield. Any temporary mining model or local collision
+would belong to that future presentation. Support checks and extraction eligibility
+always read the authoritative world.
 
 ### Extraction duration, travel, and food
 
