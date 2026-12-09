@@ -224,8 +224,8 @@ fn checkHeldDraws(gctx: *zgpu.GraphicsContext, engine: *Engine, held: *const @im
 }
 
 /// Use the production forward encoder, skybox/primitive pipelines and readback.
-/// A negative-Z foreground key precedes the background's zero-cell key only
-/// after crossing the small-scene threshold: set equality cannot catch this.
+/// Swap-removal reverses the flat order of two differently colored skies while
+/// their spatial keys keep the original order. Set equality cannot catch this.
 fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
     const gctx = engine.gctx;
     const allocator = std.testing.allocator;
@@ -233,12 +233,20 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
     const blue = texture(gctx, .rgba8_unorm);
     defer blue.deinit(gctx);
     gctx.queue.writeTexture(.{ .texture = blue.texture }, .{ .bytes_per_row = 4, .rows_per_image = 1 }, .{ .width = 1, .height = 1 }, [4]u8, &.{.{ 0, 0, 255, 255 }});
+    const green = texture(gctx, .rgba8_unorm);
+    defer green.deinit(gctx);
+    gctx.queue.writeTexture(.{ .texture = green.texture }, .{ .bytes_per_row = 4, .rows_per_image = 1 }, .{ .width = 1, .height = 1 }, [4]u8, &.{.{ 0, 255, 0, 255 }});
     // Borrow the engine-owned geometry with an unambiguous background color.
     var sky_model: @import("model.zig").SkyBoxModel = .{
         .model_descriptor = loaded_sky.model_descriptor,
         .bind_group = engine.bind_group_layouts.regular_old.createBindGroup(gctx, engine.texture_sampler, blue),
     };
     defer sky_model.bind_group.deinit(gctx);
+    var other_sky_model: @import("model.zig").SkyBoxModel = .{
+        .model_descriptor = loaded_sky.model_descriptor,
+        .bind_group = engine.bind_group_layouts.regular_old.createBindGroup(gctx, engine.texture_sampler, green),
+    };
+    defer other_sky_model.bind_group.deinit(gctx);
     var vertices = [_][3]f32{
         .{ -1, 0, -1 }, .{ 1, 0, -1 }, .{ 1, 0, 1 },
         .{ -1, 0, -1 }, .{ 1, 0, 1 },  .{ -1, 0, 1 },
@@ -252,8 +260,10 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
     defer scene.deinit();
     engine.active_scene = scene;
     try scene.addDirectionalLight(.{ .direction = .{ 0.5, 0.5, -1, 0 }, .color = @splat(1), .intensity = 1 });
-    const sky = try scene.addSkyBoxObject(.{ .model = &sky_model });
-    const foreground = try scene.addPrimitiveObject(.{ .model = primitive, .position = .{ 0, 0, -160 } });
+    const disposable = try scene.addPrimitiveObject(.{ .model = primitive, .position = .{ 0, 0, -160 } });
+    var foreground = disposable;
+    const sky_a = try scene.addSkyBoxObject(.{ .model = &sky_model });
+    const sky_b = try scene.addSkyBoxObject(.{ .model = &other_sky_model });
     foreground.debug.color = .{ 1, 0, 0, 1 };
     try std.testing.expect(foreground.visibility_bounds.?.chunk[2] < 0);
     scene.camera.updatePosition(.{ 0, -4, -160 });
@@ -274,8 +284,15 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
     const readback = gctx.device.createBuffer(.{ .size = 64 * 64 * 4, .usage = .{ .copy_dst = true, .map_read = true } });
     defer readback.release();
     const threshold = @import("scene_object_visibility.zig").Index(@import("game_object.zig").GameObject).flat_threshold;
-    for ([_]usize{ 2, threshold, threshold + 1, threshold + 2 }) |count| {
-        if (count == threshold + 2) _ = try scene.addSkyBoxObject(.{ .model = &sky_model });
+    for ([_]usize{ 3, 3, threshold, threshold + 1, threshold + 2 }, 0..) |count, step| {
+        if (step == 1) {
+            // B swaps into the disposable's registry slot, leaving B,A.
+            try scene.removeObject(disposable);
+            foreground = try scene.addPrimitiveObject(.{ .model = primitive, .position = .{ 0, 0, -160 } });
+            foreground.debug.color = .{ 1, 0, 0, 1 };
+            try std.testing.expect(sky_b.visibility_index.? < sky_a.visibility_index.?);
+        }
+        if (count == threshold + 2) _ = try scene.addSkyBoxObject(.{ .model = &other_sky_model });
         while (scene.game_objects.items.len < count) {
             _ = try scene.addPrimitiveObject(.{ .model = primitive, .position = .{ 0, 1000000, -160 } });
         }
@@ -283,10 +300,11 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
         const chunks = engine.temp_buffers.visible_objects_lists_chunks.items;
         const camera_start = chunks[0] + chunks[1] + chunks[2];
         const candidates = engine.temp_buffers.visible_objects_lists.items[camera_start..][0..chunks[3]];
-        const sky_index = std.mem.indexOfScalar(*@import("game_object.zig").GameObject, candidates, sky).?;
-        const foreground_index = std.mem.indexOfScalar(*@import("game_object.zig").GameObject, candidates, foreground).?;
-        if (count <= threshold) try std.testing.expect(sky_index < foreground_index) else try std.testing.expect(foreground_index < sky_index);
-        try std.testing.expectEqual(@as(usize, if (count == threshold + 2) 3 else 2), candidates.len);
+        const a_index = std.mem.indexOfScalar(*@import("game_object.zig").GameObject, candidates, sky_a).?;
+        const b_index = std.mem.indexOfScalar(*@import("game_object.zig").GameObject, candidates, sky_b).?;
+        try std.testing.expect(std.mem.indexOfScalar(*@import("game_object.zig").GameObject, candidates, foreground) != null);
+        if (step == 0 or count > threshold) try std.testing.expect(a_index < b_index) else try std.testing.expect(b_index < a_index);
+        try std.testing.expectEqual(@as(usize, if (count == threshold + 2) 4 else 3), candidates.len);
 
         const encoder = gctx.device.createCommandEncoder(null);
         defer encoder.release();
@@ -321,7 +339,8 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
         try std.testing.expectEqual(wgpu.BufferMapAsyncStatus.success, mapping.status);
         const pixels = readback.getConstMappedRange([4]u8, 0, 64 * 64) orelse return error.NoMappedGpuResults;
         try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, pixels[32 * 64 + 32]);
-        try std.testing.expectEqual([4]u8{ 0, 0, 255, 255 }, pixels[0]);
+        const expected_sky: [4]u8 = if (step == 0 or count == threshold + 2) .{ 0, 255, 0, 255 } else .{ 0, 0, 255, 255 };
+        try std.testing.expectEqual(expected_sky, pixels[0]);
     }
 }
 

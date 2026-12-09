@@ -711,12 +711,19 @@ pub const Engine = struct {
             engine.drawGameObject(pass, scene, skybox_object);
         }
 
-        // Backgrounds draw while foreground objects are grouped. This reuses
-        // the camera candidates once and makes spatial result order irrelevant.
+        // Foreground fills the front of the reserved rest buffer; backgrounds
+        // borrow its unused tail. Their combined count cannot exceed candidates.
+        const rest_objects = &engine.temp_buffers.rest_objects;
+        std.debug.assert(rest_objects.items.len == 0);
+        std.debug.assert(camera_objects.len <= rest_objects.capacity);
+        const rest_storage = rest_objects.allocatedSlice();
+        var background_start = rest_storage.len;
         for (camera_objects) |game_object| {
             switch (game_object.model) {
                 .skybox_model, .skybox_cubemap_model => {
-                    engine.drawGameObject(pass, scene, game_object);
+                    background_start -= 1;
+                    std.debug.assert(rest_objects.items.len <= background_start);
+                    rest_storage[background_start] = game_object;
                     continue;
                 },
                 else => {},
@@ -729,6 +736,7 @@ pub const Engine = struct {
                 else => &engine.temp_buffers.rest_objects,
             };
             target_buffer.appendAssumeCapacity(game_object);
+            std.debug.assert(rest_objects.items.len <= background_start);
 
             if (DEBUG_SHOW_WIREFRAME_OBJECTS) {
                 if (switch (game_object.model) {
@@ -742,6 +750,12 @@ pub const Engine = struct {
                 }
             }
         }
+
+        // Swap-removal can make registry and spatial order disagree even for
+        // skies sharing one cell. Draw every sky in the exact flat-registry order.
+        const backgrounds = rest_storage[background_start..];
+        std.mem.sort(*GameObject, backgrounds, {}, backgroundRegistryOrder);
+        for (backgrounds) |background| engine.drawGameObject(pass, scene, background);
 
         pass.setPipeline(scene.pipelines.voxel_pipeline.pipeline_gpu);
         pass.setBindGroup(1, engine.bind_group_minecraft_texture.wgpu_bind_group, &.{});
@@ -816,6 +830,10 @@ pub const Engine = struct {
         if (DEBUG_INTERNAL_TEXTURE) {
             engine.drawTextureDebugScreen(pass);
         }
+    }
+
+    fn backgroundRegistryOrder(_: void, a: *GameObject, b: *GameObject) bool {
+        return a.visibility_index.? < b.visibility_index.?;
     }
 
     pub fn draw(engine: *Engine) GraphicsContextState {
