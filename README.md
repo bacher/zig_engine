@@ -13,6 +13,7 @@ zig build run_voxel -- --create-world saves/my-world # Create a saved voxel worl
 zig build run_voxel -- --world saves/my-world        # Reopen it
 zig build run_voxel -- --ephemeral                   # Run without saving
 zig build test        # Run registered unit/regression tests
+zig build test-render # Run CPU scene visibility, coordinate and hierarchy tests
 zig build test-persistence # Run CPU persistence format/storage tests
 zig build test-world-service # Run world authority, construction and command protocol tests
 zig build test-construction-client test-construction-geometry # Run construction streaming and surface extraction tests
@@ -157,7 +158,7 @@ See [voxel world, streaming, and editing](docs/voxel-world.md) for the full prot
 
 CPU positions and accumulated parent/child transforms use f64. GPU transforms remove a chunk origin before narrowing translation to f32. Camera and directional-shadow matrices use the same local frame. Applications choose immutable world dimensions per scene and optional x wrapping at compile time; the voxel app always wraps x. Skyboxes use camera rotation only.
 
-The active scene visibility index currently returns every registered object, without spatial culling. Voxel shadows include only resident GPU geometry. See [coordinates](docs/coordinates.md), [scenes](docs/scenes.md#visibility-behavior), and [rendering](docs/rendering.md).
+Scene objects use cached conservative bounds and a flat frustum query for the camera and each shadow cascade. Skinned assets must keep every animated vertex inside their static bounds' sphere with a 1.5× radius and unchanged center. Voxel shadows include only resident GPU geometry. See [coordinates](docs/coordinates.md), [scenes](docs/scenes.md#visibility-behavior), and [rendering](docs/rendering.md).
 
 ## Versions
 

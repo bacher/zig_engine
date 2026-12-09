@@ -281,7 +281,7 @@ pub const Scene = struct {
         }
         if (scene.instance_buffer.free_indices.items.len == 0 and scene.instance_buffer.next_index == scene.instance_buffer.max_capacity) return error.SceneCapacityReached;
         try scene.game_objects.ensureUnusedCapacity(scene.allocator, 1);
-        try scene.space_tree.objects.ensureUnusedCapacity(scene.allocator, 1);
+        try scene.space_tree.reserve(scene.game_objects.items.len + 1);
         // Draw preparation must not encounter a fixed capacity or allocate midway
         // through a frame. Reserve space for all three shadow lists and the camera.
         try scene.engine.reserveObjectDrawCapacity(scene.game_objects.items.len + 1);
