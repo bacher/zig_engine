@@ -3959,8 +3959,7 @@ pub const WorldDataService = struct {
     fn observeDelivery(self: *WorldDataService, delivery: @import("warehouse_deliveries.zig").Delivery) void {
         if (!self.worker_state.regional_observation.valid) return;
         const value = self.regionalObservationRecord(delivery) orelse return;
-        var keys: [2]ChunkId = undefined;
-        self.worker_state.regional_observation.upsert(self.allocator, value, regional_job_stream.endpointRegions(self.layout, value, &keys)) catch {};
+        self.worker_state.regional_observation.upsertFlight(self.allocator, self.layout, value) catch {};
     }
 
     /// Restore or retry one whole derived cut. Ordinary publications query the
@@ -3974,8 +3973,7 @@ pub const WorldDataService = struct {
         var deliveries = self.worker_state.warehouses.delivery_state.records.valueIterator();
         while (deliveries.next()) |delivery| {
             const value = self.regionalObservationRecord(delivery.*) orelse continue;
-            var keys: [2]ChunkId = undefined;
-            try replacement.upsert(self.allocator, value, regional_job_stream.endpointRegions(self.layout, value, &keys));
+            try replacement.upsertFlight(self.allocator, self.layout, value);
         }
         for (self.clients.items) |client| {
             var subscriptions = client.subscriptions.keyIterator();
@@ -24582,6 +24580,10 @@ test "regional quarry projection failure after acceptance and through handover r
     try std.testing.expectEqual(.applied, try service.tryStartQuarryJob(.{ .id = 1, .quarry = 1, .cell = QuarryJobAuthorityTest.cell }));
     const delivery = service.worker_state.warehouses.delivery_state.records.get(1).?;
     const epoch = service.worker_state.regional_observation.epoch;
+    // Immutable routes reuse their memberships. Watch the next transition so
+    // this fixture fails its first history allocation after the paid start.
+    const key = test_layout.encodeChunkCoords(world_module.splitBlockCoords(delivery.work.quarry.source_cell)[0]);
+    try service.worker_state.regional_observation.watch(a, key);
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     service.allocator = failing.allocator();
     service.observeDelivery(delivery); // The exact post-commit observation path.
@@ -26062,4 +26064,239 @@ test "regional construction terminal projection OOM cannot roll back committed c
     try std.testing.expectEqual(@as(usize, 1), observer.cache.departure_count);
     try std.testing.expectEqual(.resync, observer.cache.departureAt(0).reason);
     try state.warehouses.validate(a);
+}
+
+test "cargo transit ordinary quarry middle subscriptions use positive half X overlap and restore mid haul" {
+    const a = std.testing.allocator;
+    const A = AutomaticQuarryTest;
+    const R = RegionalJobTest;
+    const f = try PersistenceFixture.initAutomatic(.{});
+    defer f.deinit();
+    f.service.setClockPaused(true);
+    const editor = try f.service.createClient();
+    const source: [3]u32 = .{ 64, 10, 47 };
+    const pallet: [3]u32 = .{ 0, 12, 49 };
+    _ = try A.warehouse(editor, pallet, .crushed_stone);
+    try PersistenceFixture.registerZone(editor, .{ .bounds = .{ .min = source, .size = .{ 1, 1, 1 } } });
+
+    const middle: ChunkCoords = .{ 3, 0, 1 };
+    const opposite: ChunkCoords = .{ 1, 0, 1 };
+    var client = try f.service.createClient();
+    var observer: R = .{};
+    defer observer.deinit();
+    const middle_token = try observer.subscribe(client, middle, .surface);
+    try observer.wait(client, null);
+    const remote_client = try f.service.createClient();
+    var remote: R = .{};
+    defer remote.deinit();
+    _ = try remote.subscribe(remote_client, opposite, .blocks);
+    try remote.wait(remote_client, null);
+
+    f.service.setClockPaused(false);
+    try A.waitStarts(f.service, 1);
+    try observer.wait(client, .extracting);
+    const identity: regional_job_stream.Identity = .{ .world_session = f.service.world_session, .id = 1 };
+    const initial = observer.cache.jobs.get(identity).?;
+    const job = initial.record.work.quarry;
+    try std.testing.expectEqual(.accepted_change, initial.first_seen);
+    try std.testing.expectEqual(source, job.source_cell);
+    // These endpoints are exactly half a world apart in X. The positive
+    // alternative crosses chunk 3; the equally short negative one crosses 1.
+    try std.testing.expectEqual([3]u32{ 0, 11, 49 }, job.endpoint);
+    try std.testing.expectEqual(@as(usize, 1), initial.references);
+    const source_coords = world_module.splitBlockCoords(job.source_cell)[0];
+    const destination_coords = world_module.splitBlockCoords(job.endpoint)[0];
+    try std.testing.expect(!std.meta.eql(middle, source_coords));
+    try std.testing.expect(!std.meta.eql(middle, destination_coords));
+    const source_token = try observer.subscribe(client, source_coords, .blocks);
+    try observer.wait(client, .extracting);
+    try std.testing.expectEqual(@as(usize, 2), observer.cache.jobs.get(identity).?.references);
+    const destination_token = try observer.subscribe(client, destination_coords, .surface);
+    try observer.wait(client, .extracting);
+    try std.testing.expectEqual(@as(usize, 3), observer.cache.jobs.get(identity).?.references);
+    try std.testing.expectEqual(@as(u32, 1), observer.cache.jobs.count());
+
+    client.evictChunk(f.layout.encodeChunkCoords(source_coords), source_token);
+    observer.cache.leave(a, f.layout.encodeChunkCoords(source_coords), source_token);
+    client.evictChunk(f.layout.encodeChunkCoords(destination_coords), destination_token);
+    observer.cache.leave(a, f.layout.encodeChunkCoords(destination_coords), destination_token);
+    try std.testing.expectEqual(@as(usize, 1), observer.cache.jobs.get(identity).?.references);
+    try std.testing.expectEqual(@as(usize, 0), observer.cache.departure_count);
+    client.evictChunk(f.layout.encodeChunkCoords(middle), middle_token);
+    observer.cache.leave(a, f.layout.encodeChunkCoords(middle), middle_token);
+    try std.testing.expectEqual(@as(u32, 0), observer.cache.jobs.count());
+    try std.testing.expectEqual(@as(usize, 1), observer.cache.departure_count);
+    try std.testing.expectEqual(.left_interest, observer.cache.departureAt(0).reason);
+    observer.cache.clearDepartures();
+
+    const mid_haul = job.extraction_due_ms + (job.arrival_due_ms - job.extraction_due_ms) / 2;
+    try f.service.advanceTo(.{ .milliseconds = mid_haul });
+    _ = try observer.subscribe(client, middle, .blocks);
+    try observer.wait(client, .hauling);
+    const joined = observer.cache.jobs.get(identity).?;
+    try std.testing.expectEqual(.baseline, joined.first_seen);
+    try std.testing.expectEqual(@as(usize, 1), joined.references);
+    try std.testing.expectEqualDeep(job, joined.record.work.quarry);
+    try remote.wait(remote_client, null);
+    try std.testing.expectEqual(@as(u32, 0), remote.cache.jobs.count());
+    try std.testing.expectEqual(@as(usize, 0), remote.cache.departure_count);
+
+    try QuarryJobAuthorityTest.save(f);
+    try f.reopen();
+    observer.deinit();
+    client = try f.service.createClient();
+    _ = try observer.subscribe(client, middle, .surface);
+    try observer.wait(client, .hauling);
+    var restored_jobs = observer.cache.jobs.valueIterator();
+    const restored = restored_jobs.next().?.*;
+    try std.testing.expectEqual(.baseline, restored.first_seen);
+    try std.testing.expectEqual(@as(usize, 1), restored.references);
+    try std.testing.expectEqual(identity.id, restored.record.identity.id);
+    try std.testing.expect(identity.world_session != restored.record.identity.world_session);
+    try std.testing.expectEqual(job.extraction_due_ms, restored.record.work.quarry.extraction_due_ms);
+    try std.testing.expectEqual(job.arrival_due_ms, restored.record.work.quarry.arrival_due_ms);
+    try std.testing.expectEqual(source, restored.record.work.quarry.source_cell);
+    try std.testing.expectEqual(job.endpoint, restored.record.work.quarry.endpoint);
+    try f.service.advanceTo(.{ .milliseconds = job.arrival_due_ms });
+    try observer.wait(client, null);
+    try std.testing.expectEqual(@as(usize, 1), observer.cache.departure_count);
+    const terminal = observer.cache.departureAt(0).*;
+    try std.testing.expectEqual(restored.record.identity, terminal.identity);
+    try std.testing.expectEqual(.completed, terminal.reason);
+    try std.testing.expectEqual(@as(u16, 0), terminal.record.cargo);
+    try QuarryJobAuthorityTest.save(f);
+    var saved = try warehouse_wire.decodeState(a, f.store.warehouses, f.layout.size_in_blocks, 99, .{});
+    defer saved.deinit(a);
+    try std.testing.expectEqual(@as(u16, 1), saved.records.get(1).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), saved.records.get(1).?.incoming);
+    try std.testing.expectEqual(@as(u32, 0), saved.delivery_state.records.count());
+    try saved.validate(a);
+}
+
+test "cargo transit ordinary construction middle observers join shortest wrap and receive restored success or cancellation" {
+    const a = std.testing.allocator;
+    const A = AutomaticConstructionTest;
+    const W = AutomaticQuarryTest;
+    const R = RegionalJobTest;
+    for ([_]bool{ false, true }) |cancel| {
+        const f = try PersistenceFixture.initAutomatic(.{});
+        defer f.deinit();
+        f.service.setClockPaused(true);
+        const editor = try f.service.createClient();
+        const source = try W.warehouse(editor, .{ 90, 10, 49 }, .planks);
+        try W.put(editor, source, 1);
+        const origin: [3]u32 = .{ 10, 10, 49 };
+        try A.foundation(editor, origin, .{ 3, 1 });
+        const definition = try A.definition(editor, .{ 3, 1, 1 }, &.{ .rebar, .planks, .planks });
+        const site = try A.apply(editor, definition, origin);
+        const middle: ChunkCoords = .{ 3, 0, 1 };
+        const opposite: ChunkCoords = .{ 1, 0, 1 };
+        const client = try f.service.createClient();
+        var observer: R = .{};
+        defer observer.deinit();
+        const middle_token = try observer.subscribe(client, middle, .surface);
+        try observer.wait(client, null);
+        const remote_client = try f.service.createClient();
+        var remote: R = .{};
+        defer remote.deinit();
+        _ = try remote.subscribe(remote_client, opposite, .blocks);
+        try remote.wait(remote_client, null);
+
+        f.service.setClockPaused(false);
+        try A.waitStarts(f.service, 1);
+        try observer.wait(client, .accepted);
+        const identity: regional_job_stream.Identity = .{ .world_session = f.service.world_session, .id = 1 };
+        const initial = observer.cache.jobs.get(identity).?;
+        const job = initial.record.work.construction;
+        try std.testing.expectEqual(.accepted_change, initial.first_seen);
+        try std.testing.expectEqual(@as(usize, 1), initial.references);
+        try std.testing.expectEqual([3]u32{ 91, 10, 49 }, job.pickup);
+        try std.testing.expectEqual([3]u32{ 11, 10, 49 }, job.target);
+        try std.testing.expectEqual(@as(u32, 1), job.target_index);
+        try std.testing.expectEqual(@as(u64, 24_000), job.arrival_ms - job.dispatch_ms);
+        const source_coords = world_module.splitBlockCoords(job.pickup)[0];
+        const destination_coords = world_module.splitBlockCoords(job.target)[0];
+        try std.testing.expect(!std.meta.eql(middle, source_coords));
+        try std.testing.expect(!std.meta.eql(middle, destination_coords));
+        const source_token = try observer.subscribe(client, source_coords, .blocks);
+        try observer.wait(client, .accepted);
+        try std.testing.expectEqual(@as(usize, 2), observer.cache.jobs.get(identity).?.references);
+        const destination_token = try observer.subscribe(client, destination_coords, .surface);
+        try observer.wait(client, .accepted);
+        try std.testing.expectEqual(@as(usize, 3), observer.cache.jobs.get(identity).?.references);
+        try std.testing.expectEqual(@as(u32, 1), observer.cache.jobs.count());
+        _ = try W.command(editor, source.geometry.origin, .{ .stop = source.identity });
+
+        try f.service.advanceTo(.{ .milliseconds = job.dispatch_ms + (job.arrival_ms - job.dispatch_ms) / 2 });
+        var late_client = try f.service.createClient();
+        var late: R = .{};
+        defer late.deinit();
+        _ = try late.subscribe(late_client, middle, .blocks);
+        try late.wait(late_client, .accepted);
+        const joined = late.cache.jobs.get(identity).?;
+        try std.testing.expectEqual(.baseline, joined.first_seen);
+        try std.testing.expectEqual(@as(usize, 1), joined.references);
+        try std.testing.expectEqualDeep(initial.record, joined.record);
+        try std.testing.expectEqual(.traveling, joined.record.phaseAt(late.cache.time_reference.?.time.milliseconds));
+        try remote.wait(remote_client, null);
+        try std.testing.expectEqual(@as(u32, 0), remote.cache.jobs.count());
+        try std.testing.expectEqual(@as(usize, 0), remote.cache.departure_count);
+
+        client.evictChunk(f.layout.encodeChunkCoords(source_coords), source_token);
+        observer.cache.leave(a, f.layout.encodeChunkCoords(source_coords), source_token);
+        client.evictChunk(f.layout.encodeChunkCoords(destination_coords), destination_token);
+        observer.cache.leave(a, f.layout.encodeChunkCoords(destination_coords), destination_token);
+        try std.testing.expectEqual(@as(usize, 1), observer.cache.jobs.get(identity).?.references);
+        try std.testing.expectEqual(@as(usize, 0), observer.cache.departure_count);
+        client.evictChunk(f.layout.encodeChunkCoords(middle), middle_token);
+        observer.cache.leave(a, f.layout.encodeChunkCoords(middle), middle_token);
+        try std.testing.expectEqual(@as(u32, 0), observer.cache.jobs.count());
+        try std.testing.expectEqual(@as(usize, 1), observer.cache.departure_count);
+        try std.testing.expectEqual(.left_interest, observer.cache.departureAt(0).reason);
+        if (cancel) {
+            // The unpaid neighbor preserves the planned design, but supplies
+            // no physical support when this paid plank tries to mount.
+            try std.testing.expectEqual(.success, try PersistenceFixture.operation(editor, .{ .block = .{ job.target[0], job.target[1], job.target[2] - 1 }, .action = .remove }));
+        }
+        try f.service.advanceTo(.{ .milliseconds = job.arrival_ms + 1500 });
+        try late.wait(late_client, .accepted);
+        try std.testing.expectEqual(.mounting, late.cache.jobs.get(identity).?.record.phaseAt(late.cache.time_reference.?.time.milliseconds));
+        try std.testing.expectEqualDeep(initial.record, late.cache.jobs.get(identity).?.record);
+
+        try QuarryJobAuthorityTest.save(f);
+        try f.reopen();
+        late.deinit();
+        late_client = try f.service.createClient();
+        _ = try late.subscribe(late_client, middle, .surface);
+        try late.wait(late_client, .accepted);
+        var restored_jobs = late.cache.jobs.valueIterator();
+        const restored = restored_jobs.next().?.*;
+        try std.testing.expectEqual(.baseline, restored.first_seen);
+        try std.testing.expectEqual(@as(usize, 1), restored.references);
+        try std.testing.expectEqual(identity.id, restored.record.identity.id);
+        try std.testing.expect(identity.world_session != restored.record.identity.world_session);
+        try std.testing.expectEqual(.mounting, restored.record.phaseAt(late.cache.time_reference.?.time.milliseconds));
+        try std.testing.expectEqual(job.pickup, restored.record.work.construction.pickup);
+        try std.testing.expectEqual(job.target, restored.record.work.construction.target);
+        try std.testing.expectEqual(job.finish_ms, restored.record.work.construction.finish_ms);
+        try f.service.advanceTo(.{ .milliseconds = job.finish_ms });
+        try late.wait(late_client, null);
+        try std.testing.expectEqual(@as(usize, 1), late.cache.departure_count);
+        const terminal = late.cache.departureAt(0).*;
+        try std.testing.expectEqual(restored.record.identity, terminal.identity);
+        try std.testing.expectEqual(if (cancel) @FieldType(@import("regional_job_client.zig").Departure, "reason").cancelled else .completed, terminal.reason);
+        try std.testing.expectEqual(if (cancel) regional_job_stream.Status.cancelled else .completed, terminal.record.status);
+        try std.testing.expectEqual(@as(u16, 0), terminal.record.cargo);
+        try std.testing.expectEqual(@as(?regional_job_stream.CancellationRefund, if (cancel) .returned_to_source else null), terminal.record.work.construction.refund);
+        try std.testing.expect(terminal.record.work.construction.resolved_ms.? >= job.finish_ms);
+        try QuarryJobAuthorityTest.save(f);
+        var saved = try warehouse_wire.decodeState(a, f.store.warehouses, f.layout.size_in_blocks, 99, .{});
+        defer saved.deinit(a);
+        try std.testing.expectEqual(@as(u16, @intFromBool(cancel)), saved.records.get(source.identity.id).?.stock);
+        try std.testing.expectEqual(@as(u16, 0), saved.records.get(source.identity.id).?.refund_slots);
+        try std.testing.expectEqual(@as(u32, 0), saved.records.get(source.identity.id).?.obligations);
+        try std.testing.expectEqual(@as(u32, 0), saved.delivery_state.records.count());
+        try std.testing.expectEqual(!cancel, f.store.blueprints.instances.get(site).?.isFulfilled(job.target_index));
+        try saved.validate(a);
+    }
 }

@@ -1396,3 +1396,164 @@ test "regional job departure ring keeps ordered last64 mixed outcomes through re
     try std.testing.expect(!cache.departures_overflowed);
     try std.testing.expectEqual(@as(usize, 1), cache.last_work.notification_copies);
 }
+
+test "cargo transit regional flight references deduplicate both job kinds and retain all active phase memberships" {
+    const a = std.testing.allocator;
+    const world = try @import("engine").WorldLayout.init(.{ .size_in_chunks = .{ 8, 8, 4 } });
+    for ([_]bool{ false, true }) |construction| {
+        var index: stream.Index = .{};
+        defer index.deinit(a);
+        var cache: Cache = .{};
+        defer cache.deinit(a);
+        _ = cache.acceptSession(7);
+        var record = if (construction) constructionTestRecord(1) else testRecord(1);
+        switch (record.work) {
+            .quarry => |*job| {
+                job.source_cell = .{ 0, 8, 40 };
+                job.endpoint = .{ 112, 72, 64 };
+            },
+            .construction => |*job| {
+                job.pickup = .{ 0, 8, 40 };
+                job.target = .{ 112, 72, 64 };
+            },
+        }
+        var keys: std.ArrayList(stream.RegionId) = .empty;
+        defer keys.deinit(a);
+        var chunks = (try record.flight(world.size_in_blocks)).chunks();
+        while (chunks.next()) |coords| try keys.append(a, world.encodeChunkCoords(@intCast(@as(@Vector(3, u32), coords))));
+        try std.testing.expect(keys.items.len >= 5);
+        const middle = keys.items[keys.items.len / 2];
+        for (keys.items) |key| {
+            if (key == middle) continue;
+            try index.watch(a, key);
+            try cache.subscribe(a, key, 1);
+            try applyCurrent(&cache, &index, key);
+        }
+        try index.upsertFlight(a, &world, record);
+        for (keys.items) |key| if (key != middle) try applyCurrent(&cache, &index, key);
+        try std.testing.expectEqual(@as(u32, 1), cache.jobs.count());
+        try std.testing.expectEqual(keys.items.len - 1, cache.jobs.get(record.identity).?.references);
+        try std.testing.expectEqual(.accepted_change, cache.jobs.get(record.identity).?.first_seen);
+
+        // A phase revision uses the immutable membership array without any
+        // allocation, even when the flight traverses unwatched middle regions.
+        if (construction) record.work.construction.finish_ms += 1 else record.status = .hauling;
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        const memberships = index.jobs.get(1).?.regions.ptr;
+        try index.upsertFlight(failing.allocator(), &world, record);
+        try std.testing.expect(!failing.has_induced_failure);
+        try std.testing.expectEqual(memberships, index.jobs.get(1).?.regions.ptr);
+        for (keys.items) |key| if (key != middle) try applyCurrent(&cache, &index, key);
+        try index.watch(a, middle);
+        try cache.subscribe(a, middle, 1);
+        try applyCurrent(&cache, &index, middle);
+        try std.testing.expectEqual(keys.items.len, cache.jobs.get(record.identity).?.references);
+        var late: Cache = .{};
+        defer late.deinit(a);
+        _ = late.acceptSession(7);
+        try late.subscribe(a, middle, 2);
+        try applyCurrent(&late, &index, middle);
+        try std.testing.expectEqualDeep(record, late.jobs.get(record.identity).?.record);
+        try std.testing.expectEqual(.baseline, late.jobs.get(record.identity).?.first_seen);
+        if (construction) {
+            const cut = index.cut;
+            for ([_]u64{ 1000, 2000, 5001, 10000 }) |milliseconds| {
+                cache.acceptTime(.{ .time = .{ .milliseconds = milliseconds }, .paused = milliseconds == 10000, .serial = milliseconds });
+                try std.testing.expectEqual(keys.items.len, cache.jobs.get(record.identity).?.references);
+                try std.testing.expectEqual(cut, index.cut);
+            }
+            try std.testing.expectEqual(.awaiting_authority, cache.jobs.get(record.identity).?.record.phaseAt(10000));
+        }
+        cache.leave(a, middle, 1);
+        index.unwatch(a, middle);
+        try std.testing.expectEqual(keys.items.len - 1, cache.jobs.get(record.identity).?.references);
+        try std.testing.expectEqual(@as(usize, 0), cache.departure_count);
+        try index.watch(a, middle);
+        try cache.subscribe(a, middle, 3);
+        try applyCurrent(&cache, &index, middle);
+        try std.testing.expectEqual(keys.items.len, cache.jobs.get(record.identity).?.references);
+        if (construction) try index.resolveConstruction(a, 1, .{ .resolved_ms = 10000, .cancellation = .returned_to_source }) else try index.complete(a, 1);
+        var i = keys.items.len;
+        while (i != 0) {
+            i -= 1;
+            try applyCurrent(&cache, &index, keys.items[i]);
+        }
+        try applyCurrent(&late, &index, middle);
+        try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
+        try std.testing.expectEqual(@as(usize, 1), cache.departure_count);
+        const reason: @FieldType(Departure, "reason") = if (construction) .cancelled else .completed;
+        try std.testing.expectEqual(reason, cache.departureAt(0).reason);
+        try std.testing.expectEqual(@as(usize, 1), late.departure_count);
+        try std.testing.expectEqual(@as(u16, 0), late.departureAt(0).record.cargo);
+    }
+}
+
+test "cargo transit route allocation and watched phase failures invalidate and recover the whole derived cut" {
+    const a = std.testing.allocator;
+    const world = try @import("engine").WorldLayout.init(.{ .size_in_chunks = .{ 8, 8, 4 } });
+    var record = testRecord(1);
+    record.work.quarry.source_cell = .{ 0, 8, 40 };
+    record.work.quarry.endpoint = .{ 112, 72, 64 };
+    const middle = world.encodeChunkCoords(.{ 2, 1, 1 });
+    var successful = false;
+    for (0..128) |fail_at| {
+        var index: stream.Index = .{};
+        defer index.deinit(a);
+        try index.watch(a, middle);
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_at });
+        index.upsertFlight(failing.allocator(), &world, record) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(!index.valid);
+            try std.testing.expectEqual(@as(u32, 0), index.jobs.count());
+            try std.testing.expectEqual(@as(u32, 0), index.regions.count());
+            continue;
+        };
+        successful = true;
+        break;
+    }
+    try std.testing.expect(successful);
+    var index: stream.Index = .{};
+    defer index.deinit(a);
+    try index.upsertFlight(a, &world, record);
+    try index.watch(a, middle);
+    const epoch = index.epoch;
+    record.status = .hauling;
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, index.upsertFlight(failing.allocator(), &world, record));
+    try std.testing.expect(!index.valid);
+    try std.testing.expect(index.epoch > epoch);
+    var restored: stream.Index = .{ .epoch = index.epoch + 1, .cut = index.cut + 1 };
+    errdefer restored.deinit(a);
+    try restored.upsertFlight(a, &world, record);
+    try restored.watch(a, middle);
+    index.deinit(a);
+    index = restored;
+    restored = .{};
+    var cache: Cache = .{};
+    defer cache.deinit(a);
+    _ = cache.acceptSession(7);
+    try cache.subscribe(a, middle, 1);
+    try applyCurrent(&cache, &index, middle);
+    try std.testing.expectEqualDeep(record, cache.jobs.get(record.identity).?.record);
+    try std.testing.expectEqual(.baseline, cache.jobs.get(record.identity).?.first_seen);
+    try index.complete(a, 1);
+    try applyCurrent(&cache, &index, middle);
+    try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
+    try std.testing.expectEqual(.completed, cache.departureAt(0).reason);
+}
+
+test "cargo transit arbitrary unsorted memberships merge and reject repeated keys" {
+    const a = std.testing.allocator;
+    var index: stream.Index = .{};
+    defer index.deinit(a);
+    try index.upsert(a, testRecord(1), &.{ 9, 3, 7, 1 });
+    try index.upsert(a, testRecord(1), &.{ 5, 7, 1 });
+    try std.testing.expectEqual(@as(usize, 3), index.jobs.get(1).?.regions.len);
+    try std.testing.expectEqual(@as(u32, 3), index.regions.count());
+    try std.testing.expectEqual(@as(u32, 1), index.jobs.get(1).?.regions[0].region);
+    try std.testing.expectEqual(@as(u32, 5), index.jobs.get(1).?.regions[1].region);
+    try std.testing.expectEqual(@as(u32, 7), index.jobs.get(1).?.regions[2].region);
+    try std.testing.expectError(error.DuplicateJobRegion, index.upsert(a, testRecord(1), &.{ 7, 1, 7 }));
+    try std.testing.expect(!index.valid);
+    try std.testing.expectEqual(@as(u32, 0), index.jobs.count());
+}

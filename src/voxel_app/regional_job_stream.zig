@@ -5,6 +5,7 @@ const layout_module = @import("engine");
 const zones = @import("extraction_zone_state.zig");
 const deliveries = @import("warehouse_deliveries.zig");
 const warehouse_layout = @import("warehouse_layout.zig");
+const supply_geometry = @import("supply_geometry.zig");
 pub const RegionId = @import("consts.zig").ChunkId;
 pub const ObjectIdentity = deliveries.Identity;
 pub const Identity = struct { world_session: u64, id: u64 };
@@ -95,6 +96,18 @@ pub const Record = struct {
 
     pub fn terminal(self: Record) bool {
         return self.status == .completed or self.status == .cancelled;
+    }
+
+    pub fn endpoints(self: Record) [2]zones.Cell {
+        return switch (self.work) {
+            .quarry => |job| .{ job.source_cell, job.endpoint },
+            .construction => |job| .{ job.pickup, job.target },
+        };
+    }
+
+    pub fn flight(self: Record, world_size: zones.Cell) error{InvalidCell}!supply_geometry.Flight {
+        const cells = self.endpoints();
+        return supply_geometry.Flight.init(world_size, cells[0], cells[1]);
     }
 
     /// Clock samples may change presentation, but never fulfill a target or
@@ -210,13 +223,10 @@ pub const regions_per_package = 16;
 pub const refresh_ms = 250;
 pub const maximum_payload_bytes = regions_per_package * (@sizeOf(Update) + @max(page_size * @sizeOf(Record), history_limit * @sizeOf(Change)));
 
-/// All mapping policy lives here. The index accepts any number of region keys;
-/// later transit/movement mapping can use the same upsert/left protocol.
+/// Endpoint-only mapping for callers that need the two attachment regions.
+/// Active observation uses Index.upsertFlight for the entire straight flight.
 pub fn endpointRegions(layout: *const layout_module.WorldLayout, value: Record, keys: *[2]RegionId) []const RegionId {
-    const source, const destination = switch (value.work) {
-        .quarry => |job| .{ job.source_cell, job.endpoint },
-        .construction => |job| .{ job.pickup, job.target },
-    };
+    const source, const destination = value.endpoints();
     keys[0] = layout.encodeChunkCoords(@intCast(@as(@Vector(3, u32), source) / @as(@Vector(3, u32), @splat(32))));
     keys[1] = layout.encodeChunkCoords(@intCast(@as(@Vector(3, u32), destination) / @as(@Vector(3, u32), @splat(32))));
     return keys[0..if (keys[0] == keys[1]) @as(usize, 1) else 2];
@@ -225,7 +235,8 @@ pub fn endpointRegions(layout: *const layout_module.WorldLayout, value: Record, 
 const Logged = struct { revision: u64, page: u32, page_revision: u64, change: Change };
 pub const Page = struct {
     revision: u64 = 0,
-    records: std.ArrayList(Record) = .empty,
+    /// Lightweight references into Index.jobs; the DTO is retained once per job.
+    records: std.ArrayList(u64) = .empty,
     next_free: ?u32 = null,
 };
 pub const Region = struct {
@@ -266,7 +277,7 @@ pub const Region = struct {
         if (page.records.items.len == page.records.capacity) {
             try page.records.ensureTotalCapacityPrecise(a, @min(page_size, @max(8, page.records.capacity * 2)));
         }
-        page.records.appendAssumeCapacity(value);
+        page.records.appendAssumeCapacity(value.identity.id);
         self.record_count += 1;
         if (page.records.items.len == page_size) {
             self.free_page = page.next_free;
@@ -277,17 +288,13 @@ pub const Region = struct {
     }
 
     fn replace(self: *Region, a: std.mem.Allocator, slot: u32, value: Record) !void {
-        for (self.pages.items[slot].records.items) |*record| if (record.identity.id == value.identity.id) {
-            record.* = value;
-            try self.change(a, slot, .{ .phase = value });
-            return;
-        };
-        unreachable;
+        std.debug.assert(std.mem.indexOfScalar(u64, self.pages.items[slot].records.items, value.identity.id) != null);
+        try self.change(a, slot, .{ .phase = value });
     }
 
     fn remove(self: *Region, a: std.mem.Allocator, slot: u32, id: u64, value: Change) !void {
         const page = &self.pages.items[slot];
-        for (page.records.items, 0..) |record, i| if (record.identity.id == id) {
+        for (page.records.items, 0..) |record, i| if (record == id) {
             if (page.records.items.len == page_size) {
                 page.next_free = self.free_page;
                 self.free_page = slot;
@@ -305,7 +312,7 @@ pub const Region = struct {
     }
 };
 const Membership = struct { region: RegionId, page: u32 };
-const Entry = struct { record: Record, regions: []Membership };
+const Entry = struct { record: Record, regions: []Membership, flight_memberships: bool };
 
 pub const Index = struct {
     epoch: u64 = 1,
@@ -364,39 +371,76 @@ pub const Index = struct {
         removed.deinit(a);
     }
 
-    fn contains(keys: []const RegionId, key: RegionId) bool {
-        return std.mem.indexOfScalar(RegionId, keys, key) != null;
-    }
-
-    fn membership(previous: ?Entry, key: RegionId) ?u32 {
-        if (previous) |entry| for (entry.regions) |item| if (item.region == key) return item.page;
-        return null;
-    }
-
     pub fn upsert(self: *Index, a: std.mem.Allocator, value: Record, keys: []const RegionId) !void {
         if (!self.valid) return;
         errdefer self.invalidate(a);
-        for (keys, 0..) |key, i| if (contains(keys[0..i], key)) return error.DuplicateJobRegion;
         const copied = try a.alloc(Membership, keys.len);
         errdefer a.free(copied);
+        for (keys, copied) |key, *item| item.* = .{ .region = key, .page = undefined };
+        try self.install(a, value, copied, false);
+    }
+
+    /// Both endpoints and every positive-length transit chunk remain members
+    /// throughout all active phases. No clock tick moves or reindexes a job.
+    /// A two-pass iterator allocates exactly one compact membership array.
+    pub fn upsertFlight(self: *Index, a: std.mem.Allocator, world: *const layout_module.WorldLayout, value: Record) !void {
+        if (!self.valid) return;
+        errdefer self.invalidate(a);
+        const route = try value.flight(world.size_in_blocks);
+        if (self.jobs.getPtr(value.identity.id)) |entry| {
+            if (entry.flight_memberships and std.meta.eql(entry.record.endpoints(), value.endpoints())) {
+                self.cut += 1;
+                for (entry.regions) |item| try self.regions.getPtr(item.region).?.replace(a, item.page, value);
+                // Pages hold IDs, including unwatched transit regions; a late
+                // baseline resolves this latest phase from the single record.
+                entry.record = value;
+                return;
+            }
+        }
+        var chunks = route.chunks();
+        var count: usize = 0;
+        while (chunks.next() != null) count += 1;
+        const copied = try a.alloc(Membership, count);
+        errdefer a.free(copied);
+        chunks = route.chunks();
+        for (copied) |*item| item.* = .{ .region = world.encodeChunkCoords(@intCast(@as(@Vector(3, u32), chunks.next().?))), .page = undefined };
+        try self.install(a, value, copied, true);
+    }
+
+    fn membershipLess(_: void, lhs: Membership, rhs: Membership) bool {
+        return lhs.region < rhs.region;
+    }
+
+    /// Sorting once and merging old/new memberships avoids quadratic discovery
+    /// and replacement work for flights crossing thousands of chunk planes.
+    fn install(self: *Index, a: std.mem.Allocator, value: Record, copied: []Membership, flight_memberships: bool) !void {
+        std.mem.sort(Membership, copied, {}, membershipLess);
+        for (copied, 0..) |item, i| if (i != 0 and copied[i - 1].region == item.region) return error.DuplicateJobRegion;
         self.cut += 1;
         const old = self.jobs.get(value.identity.id);
-        try self.jobs.ensureUnusedCapacity(a, 1);
-        if (old) |previous| for (previous.regions) |item| {
-            if (contains(keys, item.region)) continue;
-            try self.regions.getPtr(item.region).?.remove(a, item.page, value.identity.id, .{ .left = value.identity });
-            self.prune(a, item.region);
-        };
-        for (keys, copied) |key, *item| {
-            const region = try self.ensureRegion(a, key);
-            const slot = if (membership(old, key)) |slot| blk: {
+        if (old == null) try self.jobs.ensureUnusedCapacity(a, 1);
+        const previous: []const Membership = if (old) |entry| entry.regions else &.{};
+        var before: usize = 0;
+        for (copied) |*item| {
+            while (before < previous.len and previous[before].region < item.region) : (before += 1) {
+                const departed = previous[before];
+                try self.regions.getPtr(departed.region).?.remove(a, departed.page, value.identity.id, .{ .left = value.identity });
+                self.prune(a, departed.region);
+            }
+            const region = try self.ensureRegion(a, item.region);
+            item.page = if (before < previous.len and previous[before].region == item.region) blk: {
+                const slot = previous[before].page;
+                before += 1;
                 try region.replace(a, slot, value);
                 break :blk slot;
             } else try region.add(a, value, old == null);
-            item.* = .{ .region = key, .page = slot };
         }
-        self.jobs.putAssumeCapacity(value.identity.id, .{ .record = value, .regions = copied });
-        if (old) |previous| a.free(previous.regions);
+        for (previous[before..]) |item| {
+            try self.regions.getPtr(item.region).?.remove(a, item.page, value.identity.id, .{ .left = value.identity });
+            self.prune(a, item.region);
+        }
+        self.jobs.putAssumeCapacity(value.identity.id, .{ .record = value, .regions = copied, .flight_memberships = flight_memberships });
+        if (old) |entry| a.free(entry.regions);
     }
 
     /// Quarry handover is already committed when this disposable projection runs.
@@ -509,7 +553,10 @@ pub const Index = struct {
             result.page = cursor.next_page;
             const page: ?*const Page = if (region != null and result.page < region.?.pages.items.len) &region.?.pages.items[result.page] else null;
             result.page_revision = if (page) |value| value.revision else 0;
-            result.data = .{ .baseline = try a.dupe(Record, if (page) |value| value.records.items else &.{}) };
+            const references: []const u64 = if (page) |value| value.records.items else &.{};
+            const records = try a.alloc(Record, references.len);
+            for (references, records) |id, *value| value.* = self.jobs.getPtr(id).?.record;
+            result.data = .{ .baseline = records };
             result.work = .{ .pages = 1, .records = @intCast(result.data.baseline.len) };
             cursor.next_page += 1;
             if (cursor.next_page == cursor.end_page) cursor.revision = cursor.sweep_revision;

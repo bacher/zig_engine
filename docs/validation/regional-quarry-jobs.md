@@ -14,10 +14,10 @@ pathfinding, axis order and finite food remain future work.
 Applying a blueprint in range of a stocked warehouse also produces observable work.
 Each accepted builder carries one block from a specific warehouse pickup cell to a
 reserved blueprint cell. Its record includes the warehouse and site registration
-identities, target index, material, quantity and both endpoint coordinates. The pickup
-and target chunks publish the same job identity.
-A client watching both sees one job. A client watching only the middle of the route
-receives it when an endpoint enters its subscribed area.
+identities, target index, material, quantity and both endpoint coordinates. Every chunk
+crossed by the flight can publish the job, including pickup and target. A client watching only
+the middle of the route can discover it. Watching several of those chunks yields one
+client job identity.
 
 The builder's schedule records dispatch, arrival and the installation deadline on the
 common simulation clock. Before arrival the cargo is in transit. From arrival until
@@ -42,14 +42,26 @@ quantity, current cargo, authoritative status, actual/assigned starts, extractio
 end and arrival deadline. The destination geometry retains its registration origin.
 Completion carries the same identity, original quantity and zero current cargo.
 
-V1 membership is the deduplicated source-cell and actual destination-endpoint chunk
-set. On 2026-12-02 the user deferred discovery by transit-only chunks until NPC
-visualization. `endpointRegions` is the isolated policy. `Index.upsert` accepts any
-number of region keys; moving membership emits explicit `left` changes. The
-five-region test changes membership to two keys using the same task data and
-schedule. Future traversed chunks or scheduled movement can call that API without
-changing saved tasks, the DTO, job lifetime, cargo custody, resource accounting or
-clock rules. This change does not choose an axis order or a graphical route.
+Quarry and construction deliveries follow the straight segment from the center of the
+pickup cell to the center of the delivery cell. The shortest wrapped X displacement
+chooses positive X at a half-world tie. Both endpoints and every chunk containing a
+positive-length part of the centerline support discovery. A stationary delivery belongs
+to its single chunk. The same regional subscriptions serve players who arrive during
+a delivery and clients reopening a save. Their task records carry the original schedule.
+
+Each job has one active record. A traversed chunk stores an eight-byte job ID in its
+page, and the job retains the region and page needed for retirement. Quarry phase
+changes reuse the accepted route. Publication resolves the IDs on the requested page.
+
+`zig build bench-cargo-transit -Doptimize=ReleaseFast` measures the derived index
+separately from the simulation and clients. On arm64 macOS, 100,000 synthetic local
+flights crossed five to seven chunks each, giving 575,000 memberships across 499,339
+distinct chunks. The filled index used 236,120,720 bytes and peaked at 262,049,464
+bytes during construction. In a separate long-route fixture, 1,024 flights crossed
+2,078 chunks each. With 100,000 simultaneous routes of that extreme length, the
+eight-byte job IDs and eight-byte reverse memberships alone would require about
+3.32 GB. This last figure is an extrapolation. Memory depends on route length and
+geographic concentration as well as the worldwide job count.
 
 The disposable index maps job IDs to memberships and region keys to stable pages of at most 64 actual jobs, allocated through a vacancy list without relying on job-ID distribution.
 Initial restore/recovery builds it once from accepted delivery records and current
@@ -160,8 +172,8 @@ On 2026-12-08, `zig build bench-quarry-publication -Doptimize=ReleaseFast`
 exercised the shared record with 100,000 synthetic quarry jobs concentrated in two
 subscribed endpoint chunks. Joining both took 196 packages. The largest carried
 1,024 rows in 16 envelopes and occupied 207,296 bytes. The client deduplicated
-the two memberships. A one-row update occupied 360 bytes. Normal gameplay observes
-only the endpoint chunks subscribed by each client.
+the two memberships. A one-row update occupied 360 bytes. In normal gameplay each
+client subscribes to its local terrain chunks.
 
 The client clones and replaces at most one 64-row page, plus one old-epoch page
 cleanup, per envelope. Provenance, terminal retirement and the existing bounded

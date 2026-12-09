@@ -342,6 +342,21 @@ pub fn build(b: *std.Build) void {
     run_quarry_publication_benchmark.has_side_effects = true; // Timings must execute on every invocation.
     b.step("bench-quarry-publication", "Measure bounded dense regional joins, holes and client deltas (ReleaseFast; synthetic)").dependOn(&run_quarry_publication_benchmark.step);
 
+    const cargo_transit_benchmark = b.addTest(.{
+        .filters = &.{"cargo transit index scale benchmark"},
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/voxel_app/cargo_transit_benchmark.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    cargo_transit_benchmark.root_module.linkLibrary(voxel_engine_lib);
+    cargo_transit_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    const run_cargo_transit_benchmark = b.addRunArtifact(cargo_transit_benchmark);
+    run_cargo_transit_benchmark.has_side_effects = true;
+    b.step("bench-cargo-transit", "Measure straight-flight regional indexing and 100k worldwide operations (ReleaseFast; synthetic)").dependOn(&run_cargo_transit_benchmark.step);
+
     const packed_geometry_tests = b.addTest(.{
         .filters = test_filters,
         .root_module = b.createModule(.{
