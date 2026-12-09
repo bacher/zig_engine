@@ -17,7 +17,8 @@ flowchart LR
     Color --> Final[Final composite]
     SSAO --> Final
     Final --> Focus[Block outlines and translucent cell hints]
-    Focus --> Held[Camera-space 3D overlay]
+    Focus --> WorldOverlay[Blueprints and cargo against scene depth]
+    WorldOverlay --> Held[Camera-space 3D overlay]
     Held --> Overlay[Application and GUI overlay]
     Overlay --> Present[Submit and present]
 ```
@@ -29,6 +30,7 @@ flowchart LR
 | SSAO | Full-screen pass reconstructs view-space positions from depth and uses the normal texture to estimate occlusion; output is `r16_float`. |
 | Final composite | Full-screen pass copies scene color or multiplies it by SSAO. Optional blur/debug display are applied here. |
 | Block outlines | Loads swapchain color and scene depth. Draws green focus edges and colored translucent cell hints as three-pixel-wide triangle pairs, with faint occluded hints and no depth writes. |
+| World-space overlay | Loads swapchain color and scene depth for blueprint previews, target miniatures and flying cargo cubes. Opaque terrain hides cargo behind it. |
 | 3D overlay | If `onRenderOverlay3D` exists, loads swapchain color and clears the reused scene depth attachment for camera-space geometry, including held blocks and empty hands. |
 | Overlay | If `onRender` exists, loads the swapchain color without a depth attachment, invokes the application callback, and renders GUI when enabled. |
 

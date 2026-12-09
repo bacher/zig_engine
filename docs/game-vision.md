@@ -370,11 +370,12 @@ The initial performance target is 100,000 simultaneous work and delivery tasks, 
 
 ### Persistent work independent of observation
 
-The planned [first simulation prototype](simulation-notes.md#first-simulation-prototype) covers
+The [first simulation prototype](simulation-notes.md#first-simulation-prototype) covers
 automated quarry extraction and delivery to storage with save/recovery partway through
 either phase. Food is temporarily unlimited and transport ignores terrain under the agreed
-timing rules. NPC models and work animations are deferred; the client must already receive task
-state sufficient for its later implementation.
+timing rules. Players can watch material cubes fly to warehouses and construction
+sites, including after reopening a world mid-delivery. NPC models and worker
+animations remain future work.
 
 The planned [strict quarry admission](../specs/features/resource-extraction-zones.md#planned-quarry-support-rules)
 rejects selections that cannot be fully extracted safely, including allowed intermediate

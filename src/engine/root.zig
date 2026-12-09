@@ -34,6 +34,7 @@ test {
     _ = @import("zgui_utils.zig");
     _ = @import("block_outline.zig");
     _ = @import("held_block.zig");
+    _ = @import("cargo_renderer.zig");
     _ = @import("empty_hands.zig");
     _ = @import("held_item_motion_tests.zig");
     _ = @import("spectator_camera.zig");
@@ -43,4 +44,5 @@ test {
 }
 
 pub const blueprint_renderer = @import("blueprint_renderer.zig");
+pub const cargo_renderer = @import("cargo_renderer.zig");
 pub const packed_renderer = @import("packed_renderer.zig");

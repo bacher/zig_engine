@@ -216,6 +216,9 @@ pub const TimeReference = struct {
     time: @import("world_clock.zig").Time,
     paused: bool,
     serial: u64 = 0,
+    /// Selected live simulation rate. Controlled clocks publish zero so wall
+    /// time cannot move a presentation ahead of an explicit controlled step.
+    rate_per_mille: u16 = 1000,
 };
 pub const history_limit = 32;
 pub const page_size = 64;

@@ -109,23 +109,25 @@ Return to player mode with Q and right-click it to register an enabled warehouse
 quarry's yield: crushed stone for natural stone, or dirt for soil. Leave at least one active
 column and stock below its replenishment target of four items per active column. Press G to
 designate an eligible nearby quarry beside the warehouse, keeping its floor outside the
-quarry. Supply range is 100 m after whole-box compensation. The source disappears at job
-acceptance; warehouse stock appears after extraction and haul. Taking stock reopens demand.
-Shift+G manages Stop/Enable, and Escape pauses both new starts and time. Job animation and
-client task panels come later. The [automatic scheduling report](docs/validation/automatic-quarry-scheduling.md)
-links the same normal-mode headless flow. [Regional task data](docs/validation/regional-quarry-jobs.md)
-already reaches the game client through ordinary chunk subscriptions, including ongoing
-work after reopen and authoritative completion.
+quarry. Supply range is 100 m after whole-box compensation. The source disappears when
+the job starts. Once extraction finishes, a half-size cube of the yielded material flies
+straight to the warehouse. The cube can pass through terrain and disappears from view
+behind solid blocks. You can watch it from the middle of the route in player or spectator
+mode, even with both endpoints out of view. Taking stock reopens demand. Shift+G manages
+Stop/Enable, and Escape pauses both the simulation and the flight.
+[Automatic scheduling](docs/validation/automatic-quarry-scheduling.md) ·
+[Regional task data](docs/validation/regional-quarry-jobs.md)
 
 To try automatic construction, put a block of planks in an enabled warehouse that stores
 planks. With empty hands, press Z and select a box around a separate plank on a supported
 floor. After validation, press Enter, name the blueprint and confirm. Press B, select
 the blueprint, point at a clear supported spot near the warehouse and press Mouse1 or E
-to apply it. The warehouse releases one block when the builder claims the target. The
-miniature becomes a solid plank after travel and three simulation seconds of mounting.
-You can leave the area or save and reopen during the trip. On return, the client
-receives the builder's original schedule when it observes any chunk along the flight,
-including both endpoints. For a quarry-fed site, use a crushed-stone blueprint and have a
+to apply it. The warehouse releases one block when the builder claims the target.
+Watch the plank cube fly to that cell and stay there through three simulation seconds
+of mounting. Successful installation puts a full block in the world. If the target
+loses its support and installation is cancelled, the cube disappears. Leaving the
+area and returning, or saving and reopening mid-trip, shows the current position.
+For a quarry-fed site, use a crushed-stone blueprint and have a
 nearby quarry supply a crushed-stone warehouse. [Construction delivery rules](docs/simulation-notes.md#automatic-delivery-and-installation-at-a-construction-site)
 
 Ordinary saved and ephemeral gameplay show `Simulation speed: 100%` at

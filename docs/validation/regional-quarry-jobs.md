@@ -29,8 +29,8 @@ from discarded cargo when that registration is gone. An observer that leaves the
 area or resynchronizes can forget a task without receiving its terminal outcome.
 
 Reopening a save during travel or mounting reconstructs the regional view from the
-active delivery. Reconnecting observers receive the original timestamps. This lets a
-future renderer resume the correct phase without a stream of position updates.
+active delivery. Reconnecting observers receive the original timestamps and can see
+the cube at its current position during travel or mounting.
 
 ## Authority and membership
 
@@ -143,7 +143,10 @@ available for due quiet checks before otherwise unused slots take more pages;
 successive pages of a single dense interest can fill the 16-envelope package.
 Checks run at a 250 ms simulation-time cadence or paused-world wall watchdog, and
 detect even a dropped final publication in a region that never changes again.
-Common time has a separate session-local serial and does not resend job rows.
+Each common-time sample has a session-local serial, a pause flag and the current
+simulation rate. The client advances its display between samples at that rate
+for up to 500 ms of wall time. The local pause menu freezes the display immediately.
+Controlled clocks advance the display on explicit steps.
 Holding a packet returns before scanning subscriptions. Failed envelope or page
 allocation uses the existing 100 ms retry deadline even with an overdue heartbeat;
 it cannot arm a synchronous release wake. Observation failures never hold cargo,
@@ -203,6 +206,8 @@ Run the feature regressions through the normal registered build:
 ```sh
 zig build test -Dtest-filter='regional quarry'
 zig build test-world-service test-quarry-scheduler -Dtest-filter='automatic quarry'
+zig build test-app -Dtest-filter='cargo render Game'
+zig build test-gpu -Doptimize=ReleaseSafe -Dtest-filter='flying cargo'
 zig build
 zig build test
 ```
@@ -270,12 +275,10 @@ checklist is reproducible but is not recorded as an executed interactive pass.
    added for the one-block quarry, with no remaining incoming promise. Taking stock
    from a larger quarry opens fresh demand. Stop either endpoint after acceptance
    and confirm already accepted cargo still arrives.
-6. Move away from source and destination, then return during either phase. Where
-   their endpoint chunks differ, retaining either one continues observation. NPCs
-   and per-task panels are absent; the automated Game test checks task identity,
-   phase, timing and completion directly in the normal client cache. Use the loss,
-   overlap and slow-client regressions above for fault injection rather than adding
-   a visible debugging UI.
+6. Watch a haul in player and spectator modes. Try a vantage point near the middle
+   of the route, with the pickup and warehouse outside the observed area. The cube
+   is visible as it passes the camera. Open Escape during flight, resume, then
+   leave the area and return. The cube follows the current simulation time.
 
 ## Sparse subscribed-interest measurement (2026-12-08)
 

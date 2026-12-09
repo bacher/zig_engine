@@ -1,0 +1,161 @@
+//! Ordinary depth-tested cargo cubes, independent of gameplay and blueprints.
+const std = @import("std");
+const zgpu = @import("zgpu");
+const wgpu = zgpu.wgpu;
+const zmath = @import("zmath");
+const Camera = @import("camera.zig").Camera;
+const BlockType = @import("voxel/voxel_chunk.zig").BlockType;
+const chunks = @import("chunk_utils.zig");
+
+pub const side: f32 = 0.5;
+pub const vertex_count: u32 = 36;
+pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/cargo.wgsl");
+
+pub const GPU_Instance = extern struct {
+    center: [3]f32,
+    material: u32,
+};
+pub const GPU_Transform = extern struct { clip_from_chunk: zmath.Mat };
+
+comptime {
+    std.debug.assert(@sizeOf(GPU_Instance) == 16);
+    std.debug.assert(@offsetOf(GPU_Instance, "material") == 12);
+    std.debug.assert(@sizeOf(GPU_Transform) == 64);
+}
+
+/// Storage-space center, including lifted X from the shared flight segment.
+/// Reduce to a camera-relative chunk before any narrowing conversion.
+pub fn cubeInstance(camera: *const Camera, center: [3]f64, material: BlockType) GPU_Instance {
+    var chunk: @Vector(3, i32) = undefined;
+    var local: [3]f64 = undefined;
+    inline for (0..3) |axis| {
+        const coordinate = @floor(center[axis] / chunks.CHUNK_SIZE);
+        chunk[axis] = @intFromFloat(coordinate);
+        local[axis] = center[axis] - coordinate * chunks.CHUNK_SIZE;
+    }
+    const delta = camera.layout.getChunkDelta(chunk, camera.chunk);
+    var result: GPU_Instance = .{ .center = undefined, .material = @intFromEnum(material) };
+    inline for (0..3) |axis| result.center[axis] = @floatCast(@as(f64, @floatFromInt(delta[axis])) * chunks.CHUNK_SIZE + local[axis]);
+    return result;
+}
+
+pub fn frustumPlanes(camera: *const Camera) [6]zmath.Vec {
+    const rows = zmath.transpose(camera.clip_from_world_chunked);
+    return .{ rows[3] + rows[0], rows[3] - rows[0], rows[3] + rows[1], rows[3] - rows[1], rows[2], rows[3] - rows[2] };
+}
+
+/// Conservative world-frustum AABB test. No terrain or world cache is read.
+pub fn visibleInFrustum(planes: [6]zmath.Vec, instance: GPU_Instance) bool {
+    const center: zmath.Vec = .{ instance.center[0], instance.center[1], instance.center[2], 1 };
+    for (planes) |plane| {
+        const distance = @reduce(.Add, plane * center);
+        const radius = (side / 2) * (@abs(plane[0]) + @abs(plane[1]) + @abs(plane[2]));
+        if (distance + radius < 0) return false;
+    }
+    return true;
+}
+
+pub fn visible(camera: *const Camera, instance: GPU_Instance) bool {
+    return visibleInFrustum(frustumPlanes(camera), instance);
+}
+
+pub const Renderer = struct {
+    layout: zgpu.BindGroupLayoutHandle,
+    uniform: zgpu.BufferHandle,
+    instances: zgpu.BufferHandle,
+    binding: zgpu.BindGroupHandle,
+    pipeline: zgpu.RenderPipelineHandle,
+    allocated_capacity: usize = 1,
+
+    pub fn init(gctx: *zgpu.GraphicsContext, atlas_layout: zgpu.BindGroupLayoutHandle, format: wgpu.TextureFormat) Renderer {
+        const layout = gctx.createBindGroupLayout(&.{
+            zgpu.bufferEntry(0, .{ .vertex = true }, .uniform, false, @sizeOf(GPU_Transform)),
+            zgpu.bufferEntry(1, .{ .vertex = true }, .read_only_storage, false, @sizeOf(GPU_Instance)),
+        });
+        const uniform = gctx.createBuffer(.{ .label = "cargo camera", .usage = .{ .uniform = true, .copy_dst = true }, .size = @sizeOf(GPU_Transform) });
+        const instances = gctx.createBuffer(.{ .label = "visible cargo cubes", .usage = .{ .storage = true, .copy_dst = true }, .size = @sizeOf(GPU_Instance) });
+        const binding = gctx.createBindGroup(layout, &.{
+            .{ .binding = 0, .buffer_handle = uniform, .size = @sizeOf(GPU_Transform) },
+            .{ .binding = 1, .buffer_handle = instances, .size = @sizeOf(GPU_Instance) },
+        });
+        const pipeline_layout = gctx.createPipelineLayout(&.{ layout, atlas_layout });
+        defer gctx.releaseResource(pipeline_layout);
+        const module = zgpu.createWgslShaderModule(gctx.device, shader, "cargo cubes");
+        defer module.release();
+        const targets = [_]wgpu.ColorTargetState{.{ .format = format }};
+        const pipeline = gctx.createRenderPipeline(pipeline_layout, .{
+            .label = "cargo cubes",
+            .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .back },
+            .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .less_equal },
+            .vertex = .{ .module = module, .entry_point = "vs" },
+            .fragment = &.{ .module = module, .entry_point = "fs", .targets = &targets, .target_count = targets.len },
+        });
+        return .{ .layout = layout, .uniform = uniform, .instances = instances, .binding = binding, .pipeline = pipeline };
+    }
+
+    pub fn deinit(self: Renderer, gctx: *zgpu.GraphicsContext) void {
+        gctx.releaseResource(self.pipeline);
+        gctx.releaseResource(self.binding);
+        gctx.releaseResource(self.instances);
+        gctx.releaseResource(self.uniform);
+        gctx.releaseResource(self.layout);
+    }
+
+    /// One upload and draw on the existing world-depth pass. The buffer belongs
+    /// only to cargo, so simultaneous blueprint uploads cannot overwrite it.
+    pub fn draw(self: *Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, atlas: wgpu.BindGroup, camera: *const Camera, values: []const GPU_Instance) !void {
+        if (values.len == 0) return;
+        if (values.len > self.allocated_capacity) {
+            var limits: wgpu.SupportedLimits = .{};
+            if (!gctx.device.getLimits(&limits)) return error.DeviceLimitsUnavailable;
+            const maximum: usize = @intCast(@min(limits.limits.max_buffer_size, limits.limits.max_storage_buffer_binding_size) / @sizeOf(GPU_Instance));
+            if (values.len > maximum or values.len > std.math.maxInt(u32)) return error.CargoCapacityExceeded;
+            const capacity = @min(maximum, std.math.ceilPowerOfTwoAssert(usize, values.len));
+            const instances = gctx.createBuffer(.{ .label = "visible cargo cubes", .usage = .{ .storage = true, .copy_dst = true }, .size = @sizeOf(GPU_Instance) * capacity });
+            const binding = gctx.createBindGroup(self.layout, &.{
+                .{ .binding = 0, .buffer_handle = self.uniform, .size = @sizeOf(GPU_Transform) },
+                .{ .binding = 1, .buffer_handle = instances, .size = @sizeOf(GPU_Instance) * capacity },
+            });
+            gctx.releaseResource(self.binding);
+            gctx.releaseResource(self.instances);
+            self.instances = instances;
+            self.binding = binding;
+            self.allocated_capacity = capacity;
+        }
+        const transform: GPU_Transform = .{ .clip_from_chunk = camera.clip_from_world_chunked };
+        gctx.queue.writeBuffer(gctx.lookupResource(self.uniform).?, 0, GPU_Transform, &.{transform});
+        gctx.queue.writeBuffer(gctx.lookupResource(self.instances).?, 0, GPU_Instance, values);
+        pass.setPipeline(gctx.lookupResource(self.pipeline).?);
+        pass.setBindGroup(0, gctx.lookupResource(self.binding).?, null);
+        pass.setBindGroup(1, atlas, null);
+        pass.draw(vertex_count, @intCast(values.len), 0, 0);
+    }
+};
+
+test "cargo cubes retain fractional storage centers near large coordinates and the wrapped seam" {
+    const WorldLayout = @import("world_layout.zig").WorldLayout;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 1 << 24, 4, 4 } });
+    var camera = Camera.init(&layout, 1);
+    for ([_]f64{ 0, 1 << 25, -(1 << 25) }) |offset| {
+        camera.updatePosition(.{ offset + 0.125, 0.25, 0.5 });
+        const center: [3]f64 = .{ offset + @as(f64, @floatFromInt(layout.origin_chunk[0])) * 32 + 0.625, 64.75, 64.875 };
+        const instance = cubeInstance(&camera, center, .crushed_stone);
+        try std.testing.expectEqual([3]f32{ 0.625, 0.75, 0.875 }, instance.center);
+        try std.testing.expectEqual(@intFromEnum(BlockType.crushed_stone), instance.material);
+    }
+    if (comptime WorldLayout.wrap_x) {
+        camera.updatePosition(.{ -@as(f64, @floatFromInt(layout.size_in_blocks[0])) / 2 + 0.125, 0, 0 });
+        const instance = cubeInstance(&camera, .{ @as(f64, @floatFromInt(layout.size_in_blocks[0])) + 0.625, 64.75, 64.875 }, .planks);
+        try std.testing.expectEqual([3]f32{ 0.625, 0.75, 0.875 }, instance.center);
+    }
+}
+
+test "cargo cubes use the ordinary world frustum including far and behind-camera clipping" {
+    const layout = try @import("world_layout.zig").WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    var camera = Camera.init(&layout, 1);
+    camera.updatePosition(.{ 0, 0, 0 });
+    try std.testing.expect(visible(&camera, cubeInstance(&camera, .{ 64, 72, 64 }, .planks)));
+    try std.testing.expect(!visible(&camera, cubeInstance(&camera, .{ 64, 56, 64 }, .planks)));
+    try std.testing.expect(!visible(&camera, cubeInstance(&camera, .{ 64, 364, 64 }, .planks)));
+    try std.testing.expect(!visible(&camera, cubeInstance(&camera, .{ 74, 72, 64 }, .planks)));
+}
