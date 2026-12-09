@@ -34,6 +34,7 @@ pub const Frustum = struct {
     /// Pass homogeneous bounds with w = 1. A box touching a plane or its
     /// rounding allowance remains intersecting, so it cannot be culled.
     pub fn classify(self: *const Frustum, lo: zmath.Vec, hi: zmath.Vec) Relation {
+        std.debug.assert(lo[3] == 1 and hi[3] == 1);
         var relation: Relation = .inside;
         const magnitude = @max(@abs(lo), @abs(hi));
         for (self.planes) |plane| {
