@@ -112,13 +112,18 @@ fn checkQueries(allocator: std.mem.Allocator, tree: *Tree, views: *const Views) 
     for (views) |*set| for (set, 0..) |*view, pass_index| {
         const pass: bounds.Pass = if (pass_index == 0) .camera else .shadow;
         expected.unsetAll();
-        actual.unsetAll();
-        for (tree.queryFlat(view, pass)) |object| expected.set(object.id);
-        for (tree.queryIndexed(view, pass)) |object| {
-            if (actual.isSet(object.id)) return error.DuplicateObject;
-            actual.set(object.id);
+        for (tree.queryFlat(view, pass)) |object| {
+            if (expected.isSet(object.id)) return error.DuplicateObject;
+            expected.set(object.id);
         }
-        if (!expected.eql(actual)) return error.VisibilityMismatch;
+        for ([_]Query{ .indexed, .selected, .cells }) |mode| {
+            actual.unsetAll();
+            for (query(tree, view, pass, mode)) |object| {
+                if (actual.isSet(object.id)) return error.DuplicateObject;
+                actual.set(object.id);
+            }
+            if (!expected.eql(actual)) return error.VisibilityMismatch;
+        }
     };
 }
 
