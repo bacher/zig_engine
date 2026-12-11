@@ -805,8 +805,22 @@ const Game = struct {
             return;
         };
         if (!game.warehouseWithinReach(current, null, 0, 0) or !game.warehousePreviewValid(current)) return;
-        const submission = game.submitWarehouseAction(.{ .register = .{ .aim_cell = candidate.aim_cell, .material = game.warehouse_tool.selected_material } }) orelse return;
+        const submission = game.submitWarehouseAction(.{ .register = .{ .aim_cell = candidate.aim_cell, .material = game.warehouse_tool.selected_material, .role = candidate.role } }) orelse return;
         game.warehouse_tool.pending_dialog = submission.request_id;
+    }
+
+    fn changeWarehouseRole(game: *Game, role: @import("warehouse_state.zig").Role) void {
+        const dialog = game.warehouse_tool.dialog orelse return;
+        if (dialog != .management or game.warehouse_tool.pending_dialog != null) return;
+        const world = if (game.world) |*world| world else return;
+        const record = world.warehouses.record(dialog.management) orelse return;
+        if (record.role == role) return;
+        const order = &world.warehouses.objects.getPtr(record.identity).?.derived_layout;
+        if (!game.warehouseWithinReach(record.geometry, order, record.stock, record.active)) return;
+        const submission = game.submitWarehouseAction(.{ .set_role = .{ .identity = record.identity, .role = role } }) orelse return;
+        game.warehouse_tool.pending_dialog = submission.request_id;
+        game.warehouse_tool.pending_role_change = record.identity;
+        game.warehouse_tool.error_message = null;
     }
 
     fn beginWarehouseTransfer(game: *Game, record: @import("warehouse_state.zig").Record, cell: [3]u32, putting: bool, material: voxel_chunk_module.BlockType, player: bool) bool {
@@ -931,10 +945,17 @@ const Game = struct {
             _ = game.warehouse_tool.acknowledgePlayer(result, game.player_id, &game.block_interaction);
             if (game.warehouse_tool.pending_dialog == result.request_id) {
                 const dialog_active = game.warehouse_tool.dialog != null and !game.warehouse_tool.pending_dialog_closed;
+                const preserve_drafts = if (game.warehouse_tool.pending_role_change) |identity| preserve: {
+                    if (!dialog_active or result.retired != null) break :preserve false;
+                    const dialog = game.warehouse_tool.dialog.?;
+                    const record = result.warehouse orelse break :preserve false;
+                    break :preserve dialog == .management and std.meta.eql(dialog.management, identity) and std.meta.eql(record.identity, identity);
+                } else false;
                 game.warehouse_tool.pending_dialog = null;
+                game.warehouse_tool.pending_role_change = null;
                 game.warehouse_tool.pending_dialog_closed = false;
                 if (result.status == .success and dialog_active) {
-                    game.closeWarehouseDialog();
+                    if (!preserve_drafts) game.closeWarehouseDialog();
                     if (result.retired) |identity| if (cache.objects.getPtr(identity)) |entry| {
                         entry.retired = true;
                         entry.record = null;
@@ -947,11 +968,13 @@ const Game = struct {
                         _ = cache.ensure(game.allocator, .{ .identity = record.identity, .geometry = record.geometry }) catch continue;
                         logical_changed = cache.acceptResultRecord(record, result.resolved_sequence) or logical_changed;
                         const current = cache.record(record.identity) orelse continue;
-                        game.warehouse_tool.dialog = .{ .management = record.identity };
-                        game.warehouse_tool.selected_material = current.material;
-                        game.warehouse_tool.active_columns = current.active;
-                        cache.pin(record.identity, .dialog, true);
-                        game.updateBlueprintInputBlock();
+                        if (!preserve_drafts) {
+                            game.warehouse_tool.dialog = .{ .management = record.identity };
+                            game.warehouse_tool.selected_material = current.material;
+                            game.warehouse_tool.active_columns = current.active;
+                            cache.pin(record.identity, .dialog, true);
+                            game.updateBlueprintInputBlock();
+                        }
                     }
                 }
             }
@@ -974,8 +997,12 @@ const Game = struct {
         switch (dialog) {
             .creation => |candidate| {
                 zgui.text("Pallet base: {d} by {d}", .{ candidate.geometry.bounds.width(), candidate.geometry.bounds.height() });
-                zgui.textUnformatted("Choose the material to store:");
                 zgui.beginDisabled(.{ .disabled = busy });
+                zgui.textUnformatted("Warehouse role:");
+                for (warehouse_tool_module.roles) |role| {
+                    if (zgui.radioButton(warehouse_tool_module.roleLabel(role), .{ .active = candidate.role == role })) game.warehouse_tool.dialog.?.creation.role = role;
+                }
+                zgui.textUnformatted("Choose the material to store:");
                 for (warehouse_tool_module.materials) |material| {
                     if (zgui.radioButton(@tagName(material), .{ .active = game.warehouse_tool.selected_material == material })) game.warehouse_tool.selected_material = material;
                 }
@@ -995,6 +1022,10 @@ const Game = struct {
                     const order = &game.world.?.warehouses.objects.getPtr(identity).?.derived_layout;
                     const nearby = game.warehouseWithinReach(record.geometry, order, record.stock, record.active);
                     zgui.beginDisabled(.{ .disabled = busy or !nearby });
+                    zgui.textUnformatted("Warehouse role (applies immediately):");
+                    for (warehouse_tool_module.roles) |role| {
+                        if (zgui.radioButton(warehouse_tool_module.roleLabel(role), .{ .active = record.role == role })) game.changeWarehouseRole(role);
+                    }
                     if (zgui.button(if (record.enabled) "Stop automatic work" else "Enable automatic work", .{})) {
                         if (game.submitWarehouseAction(if (record.enabled) .{ .stop = identity } else .{ .enable = identity })) |submission| game.warehouse_tool.pending_dialog = submission.request_id;
                     }
@@ -10800,6 +10831,72 @@ test "warehouse creation preview allows shared unknown halos but rejects body co
     try std.testing.expect(!game.warehousePreviewValid(candidate));
 }
 
+test "warehouse creation defaults each candidate to Normal and submits the chosen material and role" {
+    const a = std.testing.allocator;
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const world = &game.world.?;
+    const pallet: [3]u32 = .{ 40, 40, 40 };
+    try world.insertChunk(.{ 1, 1, 1 }, WorldChunk.initEmpty());
+    world.setBlockUnchecked(.{ 40, 40, 39 }, .stone);
+    world.setBlockUnchecked(pallet, .pallet);
+    world.pending_operations.clearRetainingCapacity();
+    var viewpoint: Position = undefined;
+    inline for (0..3) |axis| viewpoint[axis] = @as(f64, @floatFromInt(pallet[axis])) - @as(f64, @floatFromInt(game.layout().origin_chunk[axis] * consts.CHUNK_SIZE)) + 0.5;
+    viewpoint[1] -= 3;
+    viewpoint[2] -= 0.4;
+    fixture.camera.updatePosition(viewpoint);
+    var service: WorldDataService = .{ .world_session = 91, .layout = &test_layout, .io = std.testing.io, .allocator = a, .worker = undefined, .worker_state = undefined };
+    defer service.requests.items.deinit(a);
+    var client: world_data_service.Client = .{ .service = &service, .client_session = 12 };
+    defer client.command_ledger.deinit(a, &service.command_budget);
+    defer client.warehouse_results.items.deinit(a);
+    game.world_client = &client;
+
+    try std.testing.expect(game.warehouseHit() != null);
+    try std.testing.expectEqualDeep(pallet, game.warehouseHit().?.block);
+    try std.testing.expect(game.warehousePreviewValid(try warehouse_layout.Geometry.fromMinimum(game.layout().size_in_blocks, pallet, .{ 1, 1 })));
+    game.openWarehouseInView();
+    try std.testing.expectEqual(.normal, game.warehouse_tool.dialog.?.creation.role);
+    game.warehouse_tool.dialog.?.creation.role = .requesting;
+    game.closeWarehouseDialog();
+    game.confirmWarehouseCreation();
+    try std.testing.expectEqual(@as(usize, 0), service.requests.items.items.len);
+    try std.testing.expectEqual(@as(u32, 0), world.warehouses.objects.count());
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.pallet, world.physicalBlock(pallet).?);
+    try std.testing.expectEqual(@as(usize, 0), world.pending_operations.items.len);
+
+    game.openWarehouseInView();
+    try std.testing.expectEqual(.normal, game.warehouse_tool.dialog.?.creation.role);
+    game.warehouse_tool.selected_material = .clay;
+    game.warehouse_tool.dialog.?.creation.role = .providing;
+    game.confirmWarehouseCreation();
+    try std.testing.expectEqual(@as(usize, 1), service.requests.items.items.len);
+    const request = service.requests.items.items[0].warehouse;
+    try std.testing.expectEqualDeep(pallet, request.payload.action.register.aim_cell);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.clay, request.payload.action.register.material);
+    try std.testing.expectEqual(.providing, request.payload.action.register.role);
+    try std.testing.expectEqual(request.request_id, game.warehouse_tool.pending_dialog.?);
+    game.confirmWarehouseCreation();
+    try std.testing.expectEqual(@as(usize, 1), service.requests.items.items.len);
+    const created: @import("warehouse_state.zig").Record = .{
+        .identity = .{ .kind = .warehouse, .world_session = 91, .id = 1, .lifetime = 1 },
+        .geometry = game.warehouse_tool.dialog.?.creation.geometry,
+        .material = .clay,
+        .role = .providing,
+        .active = 1,
+        .revision = 1,
+    };
+    try std.testing.expect(world.warehouses.acceptSession(91));
+    try client.warehouse_results.items.append(a, .{ .request_id = request.request_id, .resolved_sequence = 1, .status = .success, .warehouse = created });
+    game.receiveWarehouseResults();
+    try std.testing.expect(game.warehouse_tool.pending_dialog == null);
+    try std.testing.expectEqual(created.identity, game.warehouse_tool.dialog.?.management);
+    try std.testing.expectEqualDeep(created, world.warehouses.record(created.identity).?);
+}
+
 test "warehouse quarry support confirmation submits only with current known floors" {
     const a = std.testing.allocator;
     const Floor = enum { valid, missing, quarry, invalidated };
@@ -10883,6 +10980,138 @@ test "warehouse quarry support confirmation submits only with current known floo
         try std.testing.expectEqual(voxel_chunk_module.BlockType.pallet, world.physicalBlock(minimum).?);
         try std.testing.expectEqual(@as(usize, 0), world.pending_operations.items.len);
         try std.testing.expectEqual(@as(u32, 0), world.warehouses.objects.count());
+    }
+}
+
+test "warehouse role acknowledgement preserves unapplied management drafts" {
+    const a = std.testing.allocator;
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    fixture.camera.updatePosition(.{ 0.5, 0.5, 0.5 });
+    var service: WorldDataService = .{ .world_session = 91, .layout = &test_layout, .io = std.testing.io, .allocator = a, .worker = undefined, .worker_state = undefined };
+    defer service.requests.items.deinit(a);
+    var client: world_data_service.Client = .{ .service = &service, .client_session = 12 };
+    defer client.command_ledger.deinit(a, &service.command_budget);
+    defer client.warehouse_results.items.deinit(a);
+    game.world_client = &client;
+    var record: @import("warehouse_state.zig").Record = .{
+        .identity = .{ .kind = .warehouse, .world_session = 91, .id = 1, .lifetime = 1 },
+        .geometry = try warehouse_layout.Geometry.fromMinimum(game.layout().size_in_blocks, StreamingTest.toolTarget(), .{ 2, 1 }),
+        .material = .clay,
+        .active = 2,
+        .enabled = false,
+        .revision = 1,
+    };
+    const cache = &game.world.?.warehouses;
+    try std.testing.expect(cache.acceptSession(91));
+    _ = try cache.ensure(a, .{ .identity = record.identity, .geometry = record.geometry });
+    cache.subscribed(record.identity, 7);
+    try std.testing.expect(cache.apply(.{ .snapshot = .{ .identity = record.identity, .record = record, .subscription_id = 7 } }));
+    game.warehouse_tool.dialog = .{ .management = record.identity };
+    cache.pin(record.identity, .dialog, true);
+    game.updateBlueprintInputBlock();
+    game.warehouse_tool.active_columns = 0;
+    game.warehouse_tool.selected_material = .coal;
+
+    game.changeWarehouseRole(.providing);
+    const request_id = game.warehouse_tool.pending_dialog.?;
+    record.role = .providing;
+    record.revision = 2;
+    try client.warehouse_results.items.append(a, .{ .request_id = request_id, .resolved_sequence = 1, .status = .success, .warehouse = record });
+    game.receiveWarehouseResults();
+
+    try std.testing.expectEqual(record.identity, game.warehouse_tool.dialog.?.management);
+    try std.testing.expectEqualDeep(record, cache.record(record.identity).?);
+    try std.testing.expectEqual(@as(i32, 0), game.warehouse_tool.active_columns);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.coal, game.warehouse_tool.selected_material);
+    try std.testing.expect(game.warehouse_tool.pending_dialog == null);
+    try std.testing.expect(game.warehouse_tool.pending_role_change == null);
+    try std.testing.expect(fixture.engine.gameplay_input_blocked);
+}
+
+test "warehouse role changes apply immediately while running or stopped and follow live authority" {
+    const a = std.testing.allocator;
+    for ([_]bool{ true, false }) |enabled| {
+        var fixture: StreamingTest = .{};
+        fixture.init();
+        defer fixture.deinit();
+        const game = &fixture.game;
+        fixture.camera.updatePosition(.{ 0.5, 0.5, 0.5 });
+        var service: WorldDataService = .{ .world_session = 91, .layout = &test_layout, .io = std.testing.io, .allocator = a, .worker = undefined, .worker_state = undefined };
+        defer service.requests.items.deinit(a);
+        var client: world_data_service.Client = .{ .service = &service, .client_session = 12 };
+        defer client.command_ledger.deinit(a, &service.command_budget);
+        defer client.warehouse_results.items.deinit(a);
+        game.world_client = &client;
+        var record: @import("warehouse_state.zig").Record = .{
+            .identity = .{ .kind = .warehouse, .world_session = 91, .id = 1, .lifetime = 1 },
+            .geometry = try warehouse_layout.Geometry.fromMinimum(game.layout().size_in_blocks, StreamingTest.toolTarget(), .{ 1, 1 }),
+            .material = .clay,
+            .active = 1,
+            .stock = 1,
+            .incoming = 1,
+            .obligations = 2,
+            .enabled = enabled,
+            .revision = 1,
+        };
+        const cache = &game.world.?.warehouses;
+        try std.testing.expect(cache.acceptSession(91));
+        _ = try cache.ensure(a, .{ .identity = record.identity, .geometry = record.geometry });
+        cache.subscribed(record.identity, 7);
+        try std.testing.expect(cache.apply(.{ .snapshot = .{ .identity = record.identity, .record = record, .subscription_id = 7 } }));
+        game.warehouse_tool.dialog = .{ .management = record.identity };
+        game.warehouse_tool.selected_material = record.material;
+        game.warehouse_tool.active_columns = record.active;
+        try std.testing.expect(!record.canManage());
+        game.changeWarehouseRole(.providing);
+        try std.testing.expectEqual(@as(usize, 1), service.requests.items.items.len);
+        const request = service.requests.items.items[0].warehouse;
+        try std.testing.expectEqual(record.identity, request.payload.action.set_role.identity);
+        try std.testing.expectEqual(.providing, request.payload.action.set_role.role);
+        try std.testing.expectEqual(request.request_id, game.warehouse_tool.pending_dialog.?);
+        try std.testing.expectEqualDeep(record, cache.record(record.identity).?);
+        game.changeWarehouseRole(.requesting);
+        try std.testing.expectEqual(@as(usize, 1), service.requests.items.items.len);
+
+        // A newer external change wins over this command's older success cut.
+        record.role = .requesting;
+        record.revision = 3;
+        try std.testing.expect(cache.apply(.{ .snapshot = .{ .identity = record.identity, .record = record, .subscription_id = 7, .resolved_sequence = 1 } }));
+        var earlier = record;
+        earlier.role = .providing;
+        earlier.revision = 2;
+        try client.warehouse_results.items.append(a, .{ .request_id = request.request_id, .resolved_sequence = 1, .status = .success, .warehouse = earlier });
+        game.receiveWarehouseResults();
+        try std.testing.expect(game.warehouse_tool.pending_dialog == null);
+        try std.testing.expect(game.warehouse_tool.pending_role_change == null);
+        try std.testing.expectEqual(record.identity, game.warehouse_tool.dialog.?.management);
+        try std.testing.expectEqualDeep(record, cache.record(record.identity).?);
+        try std.testing.expectEqual(voxel_chunk_module.BlockType.clay, game.warehouse_tool.selected_material);
+        game.changeWarehouseRole(.requesting);
+        try std.testing.expectEqual(@as(usize, 1), service.requests.items.items.len);
+
+        game.changeWarehouseRole(.normal);
+        const rejected = game.warehouse_tool.pending_dialog.?;
+        try client.warehouse_results.items.append(a, .{ .request_id = rejected, .resolved_sequence = 2, .status = .rejected, .rejection = .busy });
+        game.receiveWarehouseResults();
+        try std.testing.expect(game.warehouse_tool.pending_dialog == null);
+        try std.testing.expect(game.warehouse_tool.pending_role_change == null);
+        try std.testing.expectEqual(record.identity, game.warehouse_tool.dialog.?.management);
+        try std.testing.expectEqualDeep(record, cache.record(record.identity).?);
+        try std.testing.expectEqualStrings(warehouse_tool_module.message(.busy), game.warehouse_tool.error_message.?);
+        game.changeWarehouseRole(.normal);
+        try std.testing.expectEqual(@as(usize, 3), service.requests.items.items.len);
+        try std.testing.expect(game.warehouse_tool.error_message == null);
+        game.closeWarehouseDialog();
+        record.role = .normal;
+        record.revision = 4;
+        try client.warehouse_results.items.append(a, .{ .request_id = game.warehouse_tool.pending_dialog.?, .resolved_sequence = 3, .status = .success, .warehouse = record });
+        game.receiveWarehouseResults();
+        try std.testing.expect(game.warehouse_tool.dialog == null);
+        try std.testing.expect(game.warehouse_tool.pending_dialog == null);
+        try std.testing.expect(game.warehouse_tool.pending_role_change == null);
     }
 }
 

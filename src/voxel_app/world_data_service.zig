@@ -3670,6 +3670,7 @@ pub const WorldDataService = struct {
     fn warehouseRejection(err: anyerror) warehouse_commands.Rejection {
         return switch (err) {
             error.InvalidMaterial => .invalid_material,
+            error.InvalidRole => .invalid_role,
             error.InvalidActiveCount => .invalid_capacity,
             error.EmptyStock => .empty,
             error.CapacityExceeded => .full,
@@ -3696,7 +3697,8 @@ pub const WorldDataService = struct {
         if (payload.action == .register) {
             const candidate = geometry orelse return error.InvalidGeometry;
             if (self.worker_state.zones.intersects(warehouseEnvelope(self.layout.size_in_blocks, candidate))) return error.ConflictingClaim;
-            const record = try state.register(self.allocator, candidate, payload.action.register.material);
+            const registration = payload.action.register;
+            const record = try state.registerWithRole(self.allocator, candidate, registration.material, registration.role);
             self.quarry_opportunities.warehouseChanged(record);
             self.construction_opportunities.warehouseChanged(record);
             self.warehouseDiscoveryChanged(record.geometry);
@@ -3740,6 +3742,9 @@ pub const WorldDataService = struct {
             .material => |change| {
                 if (!record.canManage()) return if (record.enabled) error.NotStopped else if (record.stock != 0) error.NotEmpty else error.Obligations;
                 _ = try record.changeMaterial(change.material);
+            },
+            .set_role => |change| {
+                _ = try record.setRole(change.role);
             },
             .unregister => {
                 if (!record.canManage()) return if (record.enabled) error.NotStopped else if (record.stock != 0) error.NotEmpty else error.Obligations;
@@ -20731,6 +20736,78 @@ test "warehouse authority manual transfer preserves player stock and accepted in
     try state.validate(a);
 }
 
+test "warehouse role commands atomically register edit stopped obligations and replay outcomes" {
+    const a = std.testing.allocator;
+    const T = struct {
+        fn send(f: *WarehouseAuthorityFixture, payload: warehouse_commands.Payload) !warehouse_commands.Result {
+            const command = f.client.nextExternalCommand();
+            _ = try f.client.tryWarehouseCommand(command, payload);
+            f.drainRequests();
+            const replay = try f.client.tryWarehouseCommand(command, payload);
+            try std.testing.expectEqual(.replayed, replay.disposition);
+            const outcome = replay.outcome.?.warehouse;
+            try std.testing.expectEqualDeep(outcome, (try f.client.tryWarehouseCommand(command, payload)).outcome.?.warehouse);
+            try std.testing.expect(f.client.acknowledgeExternalCommand(command));
+            return outcome;
+        }
+    };
+    var fixture: WarehouseAuthorityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const state = &fixture.service.worker_state.warehouses;
+    const cell: [3]u32 = .{ 10, 10, 70 };
+    _ = try fixture.base(cell, .{ 1, 1 });
+    var payload: warehouse_commands.Payload = .{ .actor = .{ .player_id = 1, .viewpoint = WarehouseAuthorityFixture.view(cell) }, .action = .{ .register = .{ .aim_cell = cell, .material = .clay, .role = @enumFromInt(255) } } };
+    const invalid_registration = try T.send(&fixture, payload);
+    try std.testing.expectEqual(.rejected, invalid_registration.status);
+    try std.testing.expectEqual(warehouse_commands.Rejection.invalid_role, invalid_registration.rejection.?);
+    try std.testing.expectEqual(@as(u64, 1), state.next_id);
+    try std.testing.expectEqual(@as(u64, 0), state.revision);
+    payload.action.register.role = .providing;
+    const registered = try T.send(&fixture, payload);
+    try std.testing.expectEqual(.success, registered.status);
+    try std.testing.expectEqual(warehouse_state.Role.providing, registered.warehouse.?.role);
+    try std.testing.expectEqual(rules.BlockType.clay, registered.warehouse.?.material);
+    const identity = registered.warehouse.?.identity;
+    const other = try state.register(a, try warehouse_layout.Geometry.fromMinimum(test_layout.size_in_blocks, .{ 20, 10, 70 }, .{ 1, 1 }), .clay);
+    try state.getPtr(identity).?.put(.clay, 2);
+    try state.getPtr(other.identity).?.put(.clay, 2);
+    _ = try state.startDelivery(a, 1, identity, other.identity, .clay, 1);
+    _ = try state.startDelivery(a, 2, other.identity, identity, .clay, 1);
+    const before = state.get(identity).?;
+    const revision = state.revision;
+    payload.action = .{ .set_role = .{ .identity = identity, .role = .requesting } };
+    const changed = try T.send(&fixture, payload);
+    var expected = before;
+    expected.role = .requesting;
+    expected.revision += 1;
+    try std.testing.expectEqualDeep(expected, changed.warehouse.?);
+    try std.testing.expectEqual(revision + 1, state.revision);
+    _ = try T.send(&fixture, payload);
+    try std.testing.expectEqual(revision + 1, state.revision);
+    payload.action.set_role.role = @enumFromInt(3);
+    const invalid_edit = try T.send(&fixture, payload);
+    try std.testing.expectEqual(warehouse_commands.Rejection.invalid_role, invalid_edit.rejection.?);
+    try std.testing.expectEqualDeep(expected, state.get(identity).?);
+    payload.action = .{ .stop = identity };
+    try std.testing.expectEqual(.success, (try T.send(&fixture, payload)).status);
+    payload.action = .{ .set_role = .{ .identity = identity, .role = .providing } };
+    const stopped = try T.send(&fixture, payload);
+    try std.testing.expectEqual(.success, stopped.status);
+    try std.testing.expect(!stopped.warehouse.?.enabled);
+    try std.testing.expectEqual(warehouse_state.Role.providing, stopped.warehouse.?.role);
+    try std.testing.expectEqual(before.stock, stopped.warehouse.?.stock);
+    try std.testing.expectEqual(before.incoming, stopped.warehouse.?.incoming);
+    try std.testing.expectEqual(before.obligations, stopped.warehouse.?.obligations);
+    payload.action = .{ .material = .{ .identity = identity, .material = .dirt } };
+    try std.testing.expectEqual(warehouse_commands.Rejection.not_empty, (try T.send(&fixture, payload)).rejection.?);
+    _ = try state.handover(1);
+    _ = try state.handover(2);
+    try std.testing.expectEqual(@as(u16, 2), state.get(identity).?.stock);
+    try std.testing.expectEqual(@as(u32, 0), state.get(identity).?.obligations);
+    try state.validate(a);
+}
+
 test "warehouse authority subscriptions outlive the pending command queue limit" {
     const a = std.testing.allocator;
     var fixture: WarehouseAuthorityFixture = undefined;
@@ -22957,12 +23034,21 @@ test "durable quarry job real executor recovers each phase and hands over once t
     try f.reopen();
     const manager = try f.service.createClient();
     const destination = f.service.worker_state.warehouses.records.get(1).?;
-    for ([_]warehouse_commands.Action{ .{ .stop = destination.identity }, .{ .configure = .{ .identity = destination.identity, .active_columns = 0 } } }) |action| {
+    for ([_]warehouse_commands.Action{ .{ .stop = destination.identity }, .{ .configure = .{ .identity = destination.identity, .active_columns = 0 } }, .{ .set_role = .{ .identity = destination.identity, .role = .providing } } }) |action| {
         const payload: warehouse_commands.Payload = .{ .actor = .{ .viewpoint = T.view(&f.layout, T.pallet) }, .action = action };
         try std.testing.expectEqual(.success, (try waitWarehouseCommand(manager, try manager.trySubmitWarehouse(payload), payload)).status);
     }
     try T.save(f);
     try f.reopen();
+    const restored_destination = f.service.worker_state.warehouses.records.get(1).?;
+    try std.testing.expectEqual(warehouse_state.Role.providing, restored_destination.role);
+    try std.testing.expect(!restored_destination.enabled);
+    try std.testing.expectEqual(destination.material, restored_destination.material);
+    try std.testing.expectEqual(@as(u16, 1), restored_destination.incoming);
+    try std.testing.expectEqual(@as(u32, 1), restored_destination.obligations);
+    var expected_job = job;
+    expected_job.phase = .hauling;
+    try std.testing.expectEqualDeep(expected_job, f.service.worker_state.warehouses.delivery_state.records.get(1).?.work.quarry);
     try std.testing.expectEqual(@as(usize, 0), f.service.clients.items.len);
     try f.service.advanceTo(.{ .milliseconds = job.arrival_due_ms + 50000 });
     try T.save(f);

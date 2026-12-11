@@ -10,13 +10,14 @@ pub const Actor = struct {
     viewpoint: [3]f64,
 };
 pub const Action = union(enum) {
-    register: struct { aim_cell: [3]u32, material: rules.BlockType },
+    register: struct { aim_cell: [3]u32, material: rules.BlockType, role: state.Role = .normal },
     transfer: struct { identity: Identity, aim_cell: [3]u32, material: rules.BlockType, direction: enum { put, take } },
     configure: struct { identity: Identity, active_columns: u8 },
     stop: Identity,
     enable: Identity,
     unregister: Identity,
     material: struct { identity: Identity, material: rules.BlockType },
+    set_role: struct { identity: Identity, role: state.Role },
 
     pub fn target(self: Action) ?Identity {
         return switch (self) {
@@ -24,6 +25,7 @@ pub const Action = union(enum) {
             .transfer => |v| v.identity,
             .configure => |v| v.identity,
             .material => |v| v.identity,
+            .set_role => |v| v.identity,
             .stop, .enable, .unregister => |v| v,
         };
     }
@@ -32,6 +34,7 @@ pub const Payload = struct { actor: Actor, action: Action };
 pub const Rejection = enum {
     invalid_registration,
     invalid_material,
+    invalid_role,
     wrong_material,
     empty,
     full,

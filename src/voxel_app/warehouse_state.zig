@@ -11,7 +11,22 @@ pub const BlockType = @import("engine").voxel_chunk.BlockType;
 pub const Cell = layout.Cell;
 pub const Geometry = layout.Geometry;
 pub const Transition = deliveries.Transition;
-pub const Error = error{ InvalidIdentity, InvalidMaterial, InvalidQuantity, InvalidStock, InvalidActiveCount, CapacityExceeded, EmptyStock, Stopped, Busy, NotStopped, MissingWarehouse, ConflictingClaim, IdentityExhausted, RevisionExhausted, SameWarehouse, InvalidObligations, InvalidJobSchedule, Overflow, QuarryTimingRequired, ConstructionTimingRequired, TargetClaimed, NotDue } || layout.Error || deliveries.Error || std.mem.Allocator.Error;
+pub const Error = error{ InvalidIdentity, InvalidMaterial, InvalidRole, InvalidQuantity, InvalidStock, InvalidActiveCount, CapacityExceeded, EmptyStock, Stopped, Busy, NotStopped, MissingWarehouse, ConflictingClaim, IdentityExhausted, RevisionExhausted, SameWarehouse, InvalidObligations, InvalidJobSchedule, Overflow, QuarryTimingRequired, ConstructionTimingRequired, TargetClaimed, NotDue } || layout.Error || deliveries.Error || std.mem.Allocator.Error;
+/// A warehouse's redistribution policy. Quarry and construction admissions do
+/// not depend on this role. Unknown external values are rejected before mutation.
+pub const Role = enum(u8) {
+    normal = 0,
+    requesting = 1,
+    providing = 2,
+    _,
+
+    pub fn isValid(self: Role) bool {
+        return switch (self) {
+            .normal, .requesting, .providing => true,
+            else => false,
+        };
+    }
+};
 const Accounting = struct { incoming: u32 = 0, obligations: u32 = 0, refund_slots: u32 = 0 };
 
 /// validate() creates one empty accounting table and reserves it once. Four
@@ -26,6 +41,7 @@ pub const Record = struct {
     identity: Identity,
     geometry: Geometry,
     material: BlockType,
+    role: Role = .normal,
     stock: u16 = 0,
     incoming: u16 = 0,
     /// Rebuilt from accepted outgoing construction cargo. This holds only
@@ -37,8 +53,12 @@ pub const Record = struct {
     revision: u64 = 0,
 
     pub fn init(identity: Identity, geometry: Geometry, material: BlockType) Error!Record {
+        return initWithRole(identity, geometry, material, .normal);
+    }
+
+    pub fn initWithRole(identity: Identity, geometry: Geometry, material: BlockType, role: Role) Error!Record {
         try geometry.bounds.validate();
-        const result: Record = .{ .identity = identity, .geometry = geometry, .material = material, .active = geometry.bounds.count() };
+        const result: Record = .{ .identity = identity, .geometry = geometry, .material = material, .role = role, .active = geometry.bounds.count() };
         try result.validate();
         return result;
     }
@@ -47,6 +67,7 @@ pub const Record = struct {
         if (self.identity.kind != .warehouse or self.identity.id == 0 or self.identity.lifetime == 0) return error.InvalidIdentity;
         try self.geometry.bounds.validate();
         if (!self.material.canStoreInWarehouse()) return error.InvalidMaterial;
+        if (!self.role.isValid()) return error.InvalidRole;
         if (self.active > self.geometry.bounds.count()) return error.InvalidActiveCount;
         if (@as(u32, self.stock) + self.incoming + self.refund_slots > self.physicalCapacity()) return error.InvalidStock;
     }
@@ -120,6 +141,16 @@ pub const Record = struct {
         if (self.material == material) return false;
         try self.ensureRevision();
         self.material = material;
+        self.revision += 1;
+        return true;
+    }
+
+    /// Role edits are independent of Stop, stock and accepted obligations.
+    pub fn setRole(self: *Record, role: Role) Error!bool {
+        if (!role.isValid()) return error.InvalidRole;
+        if (self.role == role) return false;
+        try self.ensureRevision();
+        self.role = role;
         self.revision += 1;
         return true;
     }
@@ -238,6 +269,10 @@ pub const State = struct {
     /// Terrain members, support, reach and blueprint-target checks must already
     /// be established by the service in the same serialized confirmation.
     pub fn register(self: *State, allocator: std.mem.Allocator, geometry: Geometry, material: BlockType) Error!Record {
+        return self.registerWithRole(allocator, geometry, material, .normal);
+    }
+
+    pub fn registerWithRole(self: *State, allocator: std.mem.Allocator, geometry: Geometry, material: BlockType, role: Role) Error!Record {
         try geometry.validate(self.world_size);
         try self.ensureRevision();
         try self.ensureGeometryRevision();
@@ -245,7 +280,7 @@ pub const State = struct {
         if (self.next_id == std.math.maxInt(u64)) return error.IdentityExhausted;
         if (!try self.claims.canInsert(self.world_size, geometry)) return error.ConflictingClaim;
         const identity: Identity = .{ .world_session = self.world_session, .kind = .warehouse, .id = self.next_id, .lifetime = self.next_id };
-        const record = try Record.init(identity, geometry, material);
+        const record = try Record.initWithRole(identity, geometry, material, role);
         try self.records.ensureUnusedCapacity(allocator, 1);
         try self.layouts.ensureUnusedCapacity(allocator, 1);
         self.claims.insert(allocator, self.world_size, .{ .identity = identity, .geometry = geometry }) catch |err| switch (err) {
@@ -766,6 +801,8 @@ test "warehouse revision exhaustion refuses changes before resource mutation" {
     const record = state.getPtr(source.identity).?;
     record.revision = std.math.maxInt(u64);
     try std.testing.expectError(error.RevisionExhausted, record.put(.dirt, 1));
+    try std.testing.expectError(error.RevisionExhausted, record.setRole(.providing));
+    try std.testing.expectEqual(Role.normal, record.role);
     try std.testing.expectEqual(@as(u16, 0), record.stock);
     record.revision = 0;
     try record.put(.dirt, 4);
@@ -774,6 +811,56 @@ test "warehouse revision exhaustion refuses changes before resource mutation" {
     try std.testing.expectEqual(@as(u16, 4), state.get(source.identity).?.stock);
     try std.testing.expectEqual(@as(u16, 0), state.get(destination.identity).?.incoming);
     try std.testing.expectEqual(@as(u64, 1), state.delivery_state.next_id);
+}
+
+test "warehouse roles validate before registration and preserve live configuration" {
+    const a = std.testing.allocator;
+    var state = testState();
+    defer state.deinit(a);
+    const geometry = try Geometry.fromMinimum(state.world_size, .{ 10, 10, 10 }, .{ 1, 1 });
+    try std.testing.expectError(error.InvalidRole, state.registerWithRole(a, geometry, .clay, @enumFromInt(255)));
+    try std.testing.expectEqual(@as(u64, 1), state.next_id);
+    try std.testing.expectEqual(@as(u64, 0), state.revision);
+    try std.testing.expectEqual(@as(u32, 0), state.records.count());
+    const source = try state.registerWithRole(a, geometry, .clay, .providing);
+    const record = state.getPtr(source.identity).?;
+    try record.put(.clay, 2);
+    _ = try record.setEnabled(false);
+    const before = record.*;
+    try std.testing.expect(try record.setRole(.requesting));
+    var expected = before;
+    expected.role = .requesting;
+    expected.revision += 1;
+    try std.testing.expectEqualDeep(expected, record.*);
+    try std.testing.expect(!try record.setRole(.requesting));
+    try std.testing.expectError(error.InvalidRole, record.setRole(@enumFromInt(3)));
+    try std.testing.expectEqualDeep(expected, record.*);
+    try std.testing.expectError(error.Busy, record.changeMaterial(.dirt));
+    record.role = @enumFromInt(254);
+    try std.testing.expectError(error.InvalidRole, record.validate());
+}
+
+test "warehouse all roles independently admit quarry and construction work" {
+    const a = std.testing.allocator;
+    for ([_]Role{ .normal, .requesting, .providing }) |role| {
+        var state = State.init(7, .{ 128, 128, 128 });
+        defer state.deinit(a);
+        const source = try state.registerWithRole(a, try Geometry.fromMinimum(state.world_size, .{ 10, 10, 20 }, .{ 1, 1 }), .crushed_stone, role);
+        try state.getPtr(source.identity).?.put(.crushed_stone, 1);
+        const quarry: Identity = .{ .world_session = 7, .kind = .quarry, .id = 1, .lifetime = 1 };
+        const extraction = quarry_jobs.extractionMilliseconds(.stone).?;
+        state.commitQuarryDelivery(try state.prepareQuarryDelivery(a, 1, quarry, source.identity, .crushed_stone, .{ .source_cell = .{ 5, 10, 20 }, .source_material = .stone, .endpoint = .{ 9, 10, 20 }, .actual_start_ms = 0, .assigned_start_ms = 0, .extraction_due_ms = extraction, .arrival_due_ms = extraction + 2000, .haul_ms = 2000, .food_cost = 40 }));
+        const site: Identity = .{ .world_session = 7, .kind = .construction, .id = 1, .lifetime = 1 };
+        const travel = try @import("supply_geometry.zig").haul(state.world_size, .{ 11, 10, 20 }, .{ 20, 10, 20 });
+        state.commitConstructionDelivery(a, try state.prepareConstructionDelivery(a, 2, source.identity, site, .crushed_stone, .{ .target_cell = .{ 20, 10, 20 }, .cell_index = 0, .pickup = .{ 11, 10, 20 }, .dispatch_ms = 0, .arrival_ms = travel.milliseconds, .finish_ms = travel.milliseconds + 3000, .food_cost = travel.food }));
+        const record = state.get(source.identity).?;
+        try std.testing.expectEqual(role, record.role);
+        try std.testing.expectEqual(@as(u16, 0), record.stock);
+        try std.testing.expectEqual(@as(u16, 1), record.incoming);
+        try std.testing.expectEqual(@as(u16, 1), record.refund_slots);
+        try std.testing.expectEqual(@as(u32, 2), record.obligations);
+        try state.validate(a);
+    }
 }
 
 test "warehouse geometry generation refuses exhaustion before claims change" {

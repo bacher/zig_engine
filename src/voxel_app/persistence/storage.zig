@@ -52,6 +52,9 @@ pub const Store = struct {
     digest: Digest,
     base: io.File,
     base_sequence: u64,
+    /// Sequence zero's digest includes its creation version. Until a snapshot
+    /// establishes a new identity, compaction must preserve that version too.
+    initial_version: u32 = format.current_write_version,
     index: std.AutoHashMap(u32, Location),
     segments: std.ArrayList(Segment) = .empty,
     active: ?usize = null,
@@ -230,6 +233,7 @@ pub const Store = struct {
         errdefer if (!owned) a.free(players);
         try format.validatePlayers(players, player_count);
         var self: Store = .{ .allocator = a, .directory = dir, .limits = limits, .world_uuid = header[24..40].*, .dimensions = desc.dimensions, .descriptor = descriptor, .global = global, .players = players, .player_count = player_count, .sequence = get(u64, &header, 40), .digest = header[48..80].*, .base = base, .base_sequence = get(u64, &header, 40), .index = std.AutoHashMap(u32, Location).init(a) };
+        self.initial_version = version;
         owned = true;
         errdefer self.deinit();
         const blueprint_bytes = try readAlloc(a, base, blueprint_start + 8, blueprint_len);
@@ -605,6 +609,7 @@ pub const Store = struct {
         var zones = try self.zones.clone(a);
         errdefer zones.deinit();
         var frozen: Store = .{ .allocator = a, .directory = dir, .limits = self.limits, .world_uuid = self.world_uuid, .dimensions = self.dimensions, .descriptor = descriptor, .global = global, .players = players, .player_count = self.player_count, .sequence = self.sequence, .digest = self.digest, .base = base, .base_sequence = self.base_sequence, .index = std.AutoHashMap(u32, Location).init(a) };
+        frozen.initial_version = self.initial_version;
         frozen.pending_work = pending_work;
         frozen.warehouses = warehouses;
         frozen.zones = zones;
@@ -1116,7 +1121,7 @@ pub const Store = struct {
         }
         var header: [120]u8 = @splat(0);
         @memcpy(header[0..8], "ZGWORLD\x00");
-        put(u32, &header, 8, format.current_write_version);
+        put(u32, &header, 8, if (self.sequence == 0) self.initial_version else format.current_write_version);
         put(u32, &header, 12, 120);
         put(u64, &header, 16, try add(cursor, 32));
         @memcpy(header[24..40], &self.world_uuid);
@@ -1400,6 +1405,107 @@ test "warehouse persistence commits stock cargo promises and player state at one
     _ = try f.store.commitSnapshot();
     try f.reopen();
     try std.testing.expectEqualSlices(u8, arrived, f.store.warehouses);
+}
+
+test "warehouse legacy version sixteen survives retained images newer WAL and role rewrite" {
+    const a = std.testing.allocator;
+    const warehouse = @import("../warehouse_state.zig");
+    var model = io.Model.init(a);
+    defer model.deinit();
+    io.test_model = &model;
+    defer io.test_model = null;
+    var f = try Fixture.init();
+    defer f.deinit();
+    var state = warehouse.State.init(1, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    const record = try state.register(a, try warehouse.Geometry.fromMinimum(state.world_size, .{ 10, 10, 70 }, .{ 1, 1 }), .clay);
+    const current = try warehouse_records.encodeState(a, &state, .{});
+    defer a.free(current);
+    const legacy = try a.dupe(u8, current[0 .. current.len - 1]);
+    defer a.free(legacy);
+    @memcpy(legacy[0..8], "ZGWARE04");
+    try f.store.beginSnapshotWithSimulation(1, f.store.global, &.{}, 0, 0, &.{}, &.{}, legacy);
+    _ = try f.store.commitSnapshot();
+    try f.store.compact();
+    // All other component encodings are shared by versions 16 and 17.
+    var version_bytes: [4]u8 = undefined;
+    std.mem.writeInt(u32, &version_bytes, 16, .little);
+    try f.store.base.write(&version_bytes, 8);
+    const size = try f.store.base.size();
+    const digest = try hashFile(f.store.base, size - 32, "ZGW-BASE-1\x00", null);
+    try f.store.base.write(&digest, size - 32);
+    try f.store.base.sync();
+    try f.store.newSegment();
+    const old_wal = &f.store.segments.items[f.store.active.?];
+    put(u32, &old_wal.header, 8, 16);
+    var wal_hash = hasher("ZGW-WALHDR-1\x00");
+    wal_hash.update(old_wal.header[0..88]);
+    wal_hash.final(old_wal.header[88..120]);
+    try old_wal.file.write(&old_wal.header, 0);
+    try old_wal.file.sync();
+    try f.reopen();
+    try std.testing.expectEqualSlices(u8, legacy, f.store.warehouses);
+    const active = f.store.segments.items[f.store.active.?];
+    try std.testing.expectEqual(format.current_write_version, get(u32, &active.header, 8));
+    try f.store.beginSnapshot(2, f.store.global, &.{}, 0, 0);
+    _ = try f.store.commitSnapshot();
+    try f.reopen();
+    try std.testing.expectEqualSlices(u8, legacy, f.store.warehouses);
+    var restored = try warehouse_records.decodeState(a, f.store.warehouses, state.world_size, 2, .{});
+    defer restored.deinit(a);
+    const changed = restored.records.getPtr(record.identity.id).?;
+    try std.testing.expectEqual(warehouse.Role.normal, changed.role);
+    _ = try changed.setRole(.providing);
+    const upgraded = try warehouse_records.encodeState(a, &restored, .{});
+    defer a.free(upgraded);
+    try f.store.beginSnapshotWithSimulation(3, f.store.global, &.{}, 0, 0, &.{}, &.{}, upgraded);
+    _ = try f.store.commitSnapshot();
+    try f.reopen();
+    var final = try warehouse_records.decodeState(a, f.store.warehouses, state.world_size, 3, .{});
+    defer final.deinit(a);
+    try std.testing.expectEqual(warehouse.Role.providing, final.records.get(record.identity.id).?.role);
+    var header: [120]u8 = undefined;
+    try f.store.base.read(&header, 0);
+    try std.testing.expectEqual(format.current_write_version, get(u32, &header, 8));
+}
+
+test "version sixteen initial anchor survives repeated reopen and detached compaction" {
+    const a = std.testing.allocator;
+    var model = io.Model.init(a);
+    defer model.deinit();
+    io.test_model = &model;
+    defer io.test_model = null;
+    var f = try Fixture.init();
+    defer f.deinit();
+    var anchor = hasher("ZGW-INIT-1\x00");
+    anchor.update(&f.store.world_uuid);
+    hashInt(&anchor, u32, 16);
+    hashInt(&anchor, u64, 0);
+    hashInt(&anchor, u32, @intCast(f.store.descriptor.len));
+    anchor.update(f.store.descriptor);
+    hashInt(&anchor, u32, @intCast(f.store.global.len));
+    anchor.update(f.store.global);
+    // No players, blueprints, pending work, warehouses, zones or chunks.
+    for (0..7) |_| hashInt(&anchor, u64, 0);
+    anchor.final(&f.store.digest);
+    f.store.initial_version = 16;
+    try f.store.compact();
+    for (0..2) |_| try f.reopen();
+    {
+        var compaction = try f.store.prepareCompaction();
+        defer compaction.deinit();
+        try compaction.run();
+        try f.store.installCompaction(&compaction);
+    }
+    try f.reopen();
+    var header: [120]u8 = undefined;
+    try f.store.base.read(&header, 0);
+    try std.testing.expectEqual(@as(u32, 16), get(u32, &header, 8));
+    try f.store.beginSnapshot(1, f.store.global, &.{}, 0, 0);
+    _ = try f.store.commitSnapshot();
+    try f.reopen();
+    try f.store.base.read(&header, 0);
+    try std.testing.expectEqual(format.current_write_version, get(u32, &header, 8));
 }
 
 test "construction persistence recovers accepted cargo refund room and deadlines across torn WAL and compaction" {
