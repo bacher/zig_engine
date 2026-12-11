@@ -41,8 +41,12 @@ pub fn validateWarehouseHaulSchedule(world_size: Cell, source_geometry: Geometry
     try schedule.validate(world_size);
     if (!supply_geometry.inWarehouseRange(world_size, source_geometry, destination_geometry)) return error.SourceOutOfRange;
     const pair = supply_geometry.bestWarehousePair(world_size, source_geometry, destination_geometry) catch return error.InvalidJobSchedule;
+    // The cooldown also represents the latest dispatch after that delivery has
+    // retired. A still-live predecessor must respect its departure interval.
+    const accepted_next = try std.math.add(u64, schedule.dispatch_ms, warehouse_haul_jobs.dispatch_interval_ms);
     if (!std.meta.eql(pair.pickup, schedule.pickup) or !std.meta.eql(pair.dropoff, schedule.dropoff) or
-        next_dispatch_ms < try std.math.add(u64, schedule.dispatch_ms, warehouse_haul_jobs.dispatch_interval_ms)) return error.InvalidJobSchedule;
+        next_dispatch_ms < accepted_next or (next_dispatch_ms != accepted_next and
+        next_dispatch_ms - accepted_next < warehouse_haul_jobs.dispatch_interval_ms)) return error.InvalidJobSchedule;
 }
 
 /// validate() creates one empty accounting table and reserves it once. Four
@@ -87,6 +91,7 @@ pub const Record = struct {
         try self.geometry.bounds.validate();
         if (!self.material.canStoreInWarehouse()) return error.InvalidMaterial;
         if (!self.role.isValid()) return error.InvalidRole;
+        if (self.next_warehouse_dispatch_ms != 0 and self.next_warehouse_dispatch_ms < warehouse_haul_jobs.dispatch_interval_ms) return error.InvalidJobSchedule;
         if (self.active > self.geometry.bounds.count()) return error.InvalidActiveCount;
         if (@as(u32, self.stock) + self.incoming + self.refund_slots > self.physicalCapacity()) return error.InvalidStock;
     }
@@ -437,7 +442,6 @@ pub const State = struct {
         if (source_id.eql(destination_id)) return error.SameWarehouse;
         const source = self.get(source_id) orelse return error.MissingWarehouse;
         const destination = self.get(destination_id) orelse return error.MissingWarehouse;
-        if (source.identity.lifetime != source.identity.id or destination.identity.lifetime != destination.identity.id) return error.InvalidIdentity;
         if (!source.enabled or !destination.enabled) return error.Stopped;
         if (material != source.material or material != destination.material or !material.canStoreInWarehouse()) return error.InvalidMaterial;
         if (!warehouseDirectionAllowed(source.role, destination.role)) return error.InvalidRole;
@@ -1115,6 +1119,74 @@ test "warehouse haul survives Stop role capacity edits and cloned arrival exactl
     try std.testing.expect(reopened.haul_work.peek() == null);
     try reopened.validate(a);
     try std.testing.expectEqualDeep(accepted, state.delivery_state.records.get(1).?);
+}
+
+test "warehouse haul accepts replacement registration lifetimes and rejects stale identities" {
+    const a = std.testing.allocator;
+    var state = testState();
+    defer state.deinit(a);
+    const old_source = try testRegister(&state, .{ 10, 10, 20 }, .{ 1, 1 });
+    const old_destination = try testRegister(&state, .{ 30, 10, 20 }, .{ 1, 1 });
+    var source = old_source.identity;
+    var destination = old_destination.identity;
+    source.lifetime = 101;
+    destination.lifetime = 202;
+    state.records.getPtr(source.id).?.identity = source;
+    state.records.getPtr(destination.id).?.identity = destination;
+    try state.rebuildClaims(a);
+    try state.getPtr(source).?.put(.dirt, 2);
+    const before = state.get(source).?;
+    try std.testing.expectError(error.MissingWarehouse, state.startWarehouseHaulDelivery(a, 1, old_source.identity, destination, .dirt, 0));
+    try std.testing.expectError(error.MissingWarehouse, state.startWarehouseHaulDelivery(a, 1, source, old_destination.identity, .dirt, 0));
+    try std.testing.expectEqualDeep(before, state.get(source).?);
+    _ = try state.startWarehouseHaulDelivery(a, 1, source, destination, .dirt, 0);
+    try std.testing.expectEqual(Transition.replayed, try state.startWarehouseHaulDelivery(a, 1, source, destination, .dirt, 0));
+    try std.testing.expectError(error.ConflictingDelivery, state.startWarehouseHaulDelivery(a, 1, old_source.identity, destination, .dirt, 0));
+    try std.testing.expectError(error.ConflictingDelivery, state.startWarehouseHaulDelivery(a, 1, source, old_destination.identity, .dirt, 0));
+    try state.validate(a);
+    var reopened = try state.clone(a);
+    defer reopened.deinit(a);
+    const event = reopened.haul_work.peek().?;
+    _ = try reopened.advanceWarehouseHaulEvent(event, event.at);
+    reopened.haul_work.pop();
+    try std.testing.expectEqual(Transition.replayed, try reopened.advanceWarehouseHaulEvent(event, event.at));
+    try std.testing.expectEqual(@as(u16, 1), reopened.get(source).?.stock);
+    try std.testing.expectEqual(@as(u16, 1), reopened.get(destination).?.stock);
+    try std.testing.expect(reopened.get(old_source.identity) == null);
+    try std.testing.expect(reopened.get(old_destination.identity) == null);
+    try reopened.validate(a);
+}
+
+test "warehouse haul validates durable cooldown against retired latest dispatch and live predecessor" {
+    const a = std.testing.allocator;
+    var state = testState();
+    defer state.deinit(a);
+    const source = try testRegister(&state, .{ 10, 10, 20 }, .{ 1, 1 });
+    const near = try testRegister(&state, .{ 12, 10, 20 }, .{ 1, 1 });
+    const far = try testRegister(&state, .{ 30, 10, 20 }, .{ 1, 1 });
+    for ([_]u64{ 1, 999 }) |invalid| {
+        state.getPtr(source.identity).?.next_warehouse_dispatch_ms = invalid;
+        try std.testing.expectError(error.InvalidJobSchedule, state.validate(a));
+    }
+    state.getPtr(source.identity).?.next_warehouse_dispatch_ms = 0;
+    try state.getPtr(source.identity).?.put(.dirt, 2);
+    _ = try state.startWarehouseHaulDelivery(a, 1, source.identity, far.identity, .dirt, 0);
+    _ = try state.startWarehouseHaulDelivery(a, 2, source.identity, near.identity, .dirt, 1000);
+    const latest = state.haul_work.peek().?;
+    try std.testing.expectEqual(@as(u64, 2), latest.id);
+    _ = try state.advanceWarehouseHaulEvent(latest, 1000);
+    state.haul_work.pop();
+    try std.testing.expect(!state.delivery_state.records.contains(2));
+    try std.testing.expect(state.delivery_state.records.contains(1));
+    try state.validate(a);
+    for ([_]u64{ 1001, 1500, 1999 }) |invalid| {
+        state.getPtr(source.identity).?.next_warehouse_dispatch_ms = invalid;
+        try std.testing.expectError(error.InvalidJobSchedule, state.validate(a));
+    }
+    for ([_]u64{ 1000, 2000, 2500 }) |valid| {
+        state.getPtr(source.identity).?.next_warehouse_dispatch_ms = valid;
+        try state.validate(a);
+    }
 }
 
 test "warehouse haul shared side cell is due at dispatch and retains cooldown without live cargo" {

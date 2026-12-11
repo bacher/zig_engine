@@ -537,7 +537,8 @@ Warehouse records follow in strictly increasing ID order, each exactly 60 bytes
 Unknown role values are rejected. A `ZGWARE04` record has the Normal role. Role
 edits preserve material, enabled state, stock, incoming promises, refund places and
 accepted obligations; quarry and construction admissions are independent of role.
-Both older warehouse encodings restore zero dispatch cooldown. An accepted legacy
+Cooldown is zero or at least 1,000 ms; a smaller nonzero value cannot follow a
+valid departure. Both older warehouse encodings restore zero dispatch cooldown. An accepted legacy
 kind-0 transfer remains an unscheduled transfer; restore does not start its timer.
 
 Active delivery records follow in strictly increasing ID order, each exactly 122 bytes:
@@ -582,8 +583,10 @@ A timed warehouse haul (`ZGWARE06` only) stores pickup X/Y/Z and dropoff X/Y/Z
 endpoints must identify existing warehouses with the cargo material. Coordinates,
 directional travel cost, arrival arithmetic, static center range and the canonical
 minimum-time endpoint pair are validated. The source's next dispatch time must be
-at least dispatch plus 1,000 ms, with checked arithmetic. Live dispatches from
-the same source must be at least 1,000 ms apart. Mutable roles and Stop
+at least dispatch plus 1,000 ms, with checked arithmetic. Subtracting 1,000 ms
+from that cooldown identifies the latest accepted departure, which must equal a
+live job's dispatch or be at least 1,000 ms later, including when the latest job
+has retired. Live dispatches from the same source must be at least 1,000 ms apart. Mutable roles and Stop
 do not invalidate already accepted work. Restore rebuilds one arrival deadline
 per live haul, preserving its original dispatch, arrival and paid food. Handover
 retires the task and leaves the source cooldown durable even when no task remains.
@@ -598,6 +601,8 @@ allocation. Cargo materials are IDs 2, 5, 6, 8–14, 16–19, and 23. The image 
 its enclosing base physical checksum, initial anchor or WAL digest covers all its bytes.
 
 IDs/lifetimes are nonzero; warehouse endpoint IDs lie below the next warehouse ID.
+Warehouse registration lifetimes are independent of their numeric IDs; task
+endpoints must match each registration's exact ID and lifetime.
 A quarry source has its permanent zone ID as its lifetime. World-session identities
 and endpoint kinds are reconstructed for the newly opened session. Geometry must form a
 legal at-most-5-by-5 footprint with valid full six-level bounds.

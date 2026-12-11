@@ -57,8 +57,7 @@ pub const Delivery = struct {
         }
         if (self.work == .construction and self.intent.quantity != 1) return error.InvalidDeliveryState;
         if (self.work == .warehouse_haul and (self.intent.quantity != 1 or
-            self.intent.source.kind != .warehouse or self.intent.destination.kind != .warehouse or
-            self.intent.source.lifetime != self.intent.source.id or self.intent.destination.lifetime != self.intent.destination.id)) return error.InvalidDeliveryState;
+            self.intent.source.kind != .warehouse or self.intent.destination.kind != .warehouse)) return error.InvalidDeliveryState;
         if (self.cargo != self.intent.quantity or self.remaining_promise != (if (self.work == .construction) @as(u16, 0) else self.intent.quantity)) return error.InvalidDeliveryState;
     }
 };

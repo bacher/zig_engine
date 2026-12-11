@@ -10,7 +10,7 @@ original implementation stages; this documentation update does not rerun them.
 ## Format 18 warehouse haul verification
 
 `zig build test-persistence -Doptimize=ReleaseSafe --global-cache-dir /private/tmp/zig-engine-global-cache --summary all`
-passed all 339 tests in 14 build steps on 2026-12-11.
+passed 345 tests with one ReleaseFast-only benchmark skipped in 14 build steps on 2026-12-11.
 
 The warehouse codec tests cover live cargo and arrival-heap reconstruction under a
 fresh session, Stop and role changes after dispatch, exactly-once arrival, and
@@ -18,10 +18,13 @@ cooldown-only snapshots after a short trip finishes. Reopen rejects departures
 before the saved source cooldown and admits one at its exact boundary. Legacy
 `ZGWARE04`/`ZGWARE05` images keep unscheduled transfers and restore zero cooldown;
 format-16 and format-17 bases/WAL files survive retained images and a later rewrite.
+Source and destination lifetimes that differ from their numeric IDs retain live
+cargo, exact endpoint identities and exactly-once handover across reopen.
 
 Malformed-image checks cover cargo and promises, coordinates, canonical route,
 directional travel cost, timestamp overflow, cooldown bounds, source departure
-spacing, and all 26 haul padding bytes. Streaming validation agrees with live
+spacing, impossible nonzero cooldowns below 1,000 ms, inferred latest departures
+that violate pacing after retirement, and all 26 haul padding bytes. Streaming validation agrees with live
 restore across mixed transfer, quarry, construction and warehouse-haul images,
 including byte mutations and truncations. Exact compact scratch limits and
 injected allocation failures verify cleanup without rebuilding runtime indexes.

@@ -52,7 +52,7 @@ pub const Parked = struct { event: Event, revision: u64 };
 pub const Index = struct {
     deadlines: std.ArrayList(Event) = .empty,
     /// Failed arrivals retain their cargo while unrelated due jobs continue.
-    /// Retry cohorts are chosen by the service when their prerequisites change.
+    /// Explicit recovery rebuilds deadlines from the accepted deliveries.
     parked: std.Deque(Parked) = .empty,
 
     pub fn deinit(self: *Index, a: std.mem.Allocator) void {

@@ -531,7 +531,7 @@ test "warehouse legacy role images retain unscheduled cargo and restore no dispa
     const destination = try state.registerWithRole(a, try model.Geometry.fromMinimum(state.world_size, .{ 20, 10, 20 }, .{ 1, 1 }), .clay, .requesting);
     try state.getPtr(source.identity).?.put(.clay, 2);
     _ = try state.startDelivery(a, 1, source.identity, destination.identity, .clay, 1);
-    state.getPtr(source.identity).?.next_warehouse_dispatch_ms = 555;
+    state.getPtr(source.identity).?.next_warehouse_dispatch_ms = 1555;
     const current = try encodeState(a, &state, .{});
     defer a.free(current);
     for ([_]usize{ legacy_record_size, role_record_size }) |warehouse_size| {
@@ -624,6 +624,96 @@ fn warehouseHaulRoundtrip(a: std.mem.Allocator) !void {
 test "warehouse haul codec restores in-flight promises and post-handover cooldown exactly once under allocation failure" {
     try warehouseHaulRoundtrip(std.testing.allocator);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, warehouseHaulRoundtrip, .{});
+}
+
+test "warehouse haul codec preserves independent registration lifetimes and restored handover" {
+    const a = std.testing.allocator;
+    var state = model.State.init(7, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    const original_source = try state.registerWithRole(a, try model.Geometry.fromMinimum(state.world_size, .{ 10, 10, 20 }, .{ 1, 1 }), .dirt, .providing);
+    const original_destination = try state.registerWithRole(a, try model.Geometry.fromMinimum(state.world_size, .{ 13, 10, 20 }, .{ 1, 1 }), .dirt, .requesting);
+    try state.getPtr(original_source.identity).?.put(.dirt, 4);
+    state.records.getPtr(original_source.identity.id).?.identity.lifetime = 101;
+    state.records.getPtr(original_destination.identity.id).?.identity.lifetime = 202;
+    try state.rebuildClaims(a);
+    const source = state.records.get(original_source.identity.id).?.identity;
+    const destination = state.records.get(original_destination.identity.id).?.identity;
+    try std.testing.expectError(error.MissingWarehouse, state.startWarehouseHaulDelivery(a, 1, original_source.identity, destination, .dirt, 100));
+    try std.testing.expectError(error.MissingWarehouse, state.startWarehouseHaulDelivery(a, 1, source, original_destination.identity, .dirt, 100));
+    _ = try state.startWarehouseHaulDelivery(a, 1, source, destination, .dirt, 100);
+    const bytes = try encodeState(a, &state, .{});
+    defer a.free(bytes);
+    try validate(a, bytes, state.world_size, .{});
+    var restored = try decodeState(a, bytes, state.world_size, 8, .{});
+    defer restored.deinit(a);
+    const delivery = restored.delivery_state.records.get(1).?;
+    try std.testing.expectEqual(@as(u64, 101), delivery.intent.source.lifetime);
+    try std.testing.expectEqual(@as(u64, 202), delivery.intent.destination.lifetime);
+    try std.testing.expect(restored.records.get(source.id).?.identity.eql(delivery.intent.source));
+    try std.testing.expect(restored.records.get(destination.id).?.identity.eql(delivery.intent.destination));
+    try std.testing.expectEqual(@as(u16, 3), restored.records.get(source.id).?.stock);
+    try std.testing.expectEqual(@as(u16, 1), restored.records.get(destination.id).?.incoming);
+    const roundtrip = try encodeState(a, &restored, .{});
+    defer a.free(roundtrip);
+    try std.testing.expectEqualSlices(u8, bytes, roundtrip);
+    const event = restored.haul_work.peek().?;
+    _ = try restored.advanceWarehouseHaulEvent(event, event.at);
+    restored.haul_work.pop();
+    _ = try restored.advanceWarehouseHaulEvent(event, event.at);
+    try std.testing.expectEqual(@as(u16, 1), restored.records.get(destination.id).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), restored.records.get(destination.id).?.incoming);
+    try std.testing.expectEqual(@as(u64, 101), restored.records.get(source.id).?.identity.lifetime);
+    try std.testing.expectEqual(@as(u64, 202), restored.records.get(destination.id).?.identity.lifetime);
+    try restored.validate(a);
+}
+
+test "warehouse haul codec rejects impossible cooldowns with live cargo and after retirement" {
+    const a = std.testing.allocator;
+    var state = try warehouseHaulFixture(a);
+    defer state.deinit(a);
+    for ([_]bool{ false, true }) |retired| {
+        if (retired) {
+            const event = state.haul_work.peek().?;
+            _ = try state.advanceWarehouseHaulEvent(event, event.at);
+            state.haul_work.pop();
+        }
+        const bytes = try encodeState(a, &state, .{});
+        defer a.free(bytes);
+        const changed = try a.dupe(u8, bytes);
+        defer a.free(changed);
+        for ([_]usize{ 0, 1 }) |warehouse| for ([_]u64{ 1, 999 }) |cooldown| {
+            @memcpy(changed, bytes);
+            var pos = header_size + warehouse * record_size + role_record_size;
+            format.put(u64, changed, &pos, cooldown);
+            try expectImageError(error.InvalidJobSchedule, changed, state.world_size);
+        };
+    }
+}
+
+test "warehouse haul codec validates source pacing inferred from a retired latest dispatch" {
+    const a = std.testing.allocator;
+    var state = try warehouseHaulFixture(a);
+    defer state.deinit(a);
+    const source = state.records.get(1).?.identity;
+    const destination = state.records.get(2).?.identity;
+    _ = try state.startWarehouseHaulDelivery(a, 2, source, destination, .dirt, 1100);
+    const latest = state.delivery_state.records.get(2).?.warehouseHaulSchedule().?;
+    _ = try state.advanceWarehouseHaulEvent(.{ .id = 2, .at = latest.arrival_ms }, latest.arrival_ms);
+    try state.rebuildHaulWork(a);
+    try std.testing.expectEqual(@as(u64, 1), state.delivery_state.retired_count);
+    try std.testing.expectEqual(@as(u32, 1), state.delivery_state.records.count());
+    try std.testing.expectEqual(@as(u64, 2100), state.records.get(1).?.next_warehouse_dispatch_ms);
+    const bytes = try encodeState(a, &state, .{});
+    defer a.free(bytes);
+    try validate(a, bytes, state.world_size, .{});
+    const changed = try a.dupe(u8, bytes);
+    defer a.free(changed);
+    for ([_]u64{ 1101, 1600, 2099 }) |cooldown| {
+        @memcpy(changed, bytes);
+        var pos: usize = header_size + role_record_size;
+        format.put(u64, changed, &pos, cooldown);
+        try expectImageError(error.InvalidJobSchedule, changed, state.world_size);
+    }
 }
 
 test "warehouse haul codec rejects malformed custody coordinates travel cooldown and every padding byte" {

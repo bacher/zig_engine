@@ -1831,9 +1831,6 @@ pub const WorldDataService = struct {
         };
         var next_due: ?u64 = if (quarry_next) |event| (if (construction_due) |at| @min(event.at, at) else event.at) else construction_due;
         if (state.haul_work.peek()) |event| next_due = if (next_due) |at| @min(at, event.at) else event.at;
-        if (state.haul_work.nextParked()) |parked| if (parked.revision != state.revision) {
-            next_due = if (next_due) |at| @min(at, parked.event.at) else parked.event.at;
-        };
         var feedback: world_clock.Feedback = .{
             .sampled_ns = self.clock_feedback_published.sampled_ns,
             .next_due_ms = next_due,
@@ -4379,36 +4376,27 @@ pub const WorldDataService = struct {
             self.source_holds.count() != 0) return false;
         if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| if (capacity.events_left == 0) return false;
         const state = &self.worker_state.warehouses;
-        if (state.haul_work.peek()) |event| if (event.at <= self.worker_state.time.milliseconds) return true;
-        return self.warehouseHaulRetryReady();
-    }
-
-    fn warehouseHaulRetryReady(self: *const WorldDataService) bool {
-        const state = &self.worker_state.warehouses;
-        const parked = state.haul_work.nextParked() orelse return false;
-        // The FIFO is ordered by the revision of its last failed attempt.
-        // Clock ticks alone cannot make a permanent failure runnable again.
-        return parked.revision != state.revision and parked.event.at <= self.worker_state.time.milliseconds;
+        const event = state.haul_work.peek() orelse return false;
+        return event.at <= self.worker_state.time.milliseconds;
     }
 
     fn processWarehouseHaulDeadlines(self: *WorldDataService) void {
         defer self.publishClockFeedback();
         const state = &self.worker_state.warehouses;
-        for (0..128) |index| {
+        for (0..128) |_| {
             if (!self.warehouseHaulDeadlinesReady()) return;
-            const due = if (state.haul_work.peek()) |event| event.at <= self.worker_state.time.milliseconds else false;
-            const retry = self.warehouseHaulRetryReady() and (!due or index % 4 == 0);
-            const event = if (retry) state.haul_work.nextParked().?.event else state.haul_work.peek().?;
+            const event = state.haul_work.peek().?;
             const delivery = state.delivery_state.records.get(event.id);
             const retained = state.delivery_state.records.count();
-            if (retry) state.haul_work.popParked() else state.haul_work.pop();
+            state.haul_work.pop();
             if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
                 capacity.events_left -= 1;
             };
             const changed = state.advanceWarehouseHaulEvent(event, self.worker_state.time.milliseconds) catch |err| {
-                // Handover is allocation-free. Its permanent authority errors
-                // retain payment and the deadline, while unrelated due cargo
-                // can complete. A changed revision revives a bounded FIFO retry.
+                // Handover is allocation-free. Exhausted revisions or broken
+                // accounting cannot recover through gameplay edits. Preserve
+                // the paid job until explicit index recovery/reopen, while
+                // unrelated due cargo continues without retrying parked work.
                 state.haul_work.park(event, state.revision);
                 self.warehouse_haul_error = err;
                 self.refreshDeferredWorkError();
@@ -26719,7 +26707,7 @@ test "warehouse haul deadline passes bound completions and remain runnable for t
     try state.validate(std.testing.allocator);
 }
 
-test "warehouse haul permanent arrival failure preserves payment without starving unrelated due cargo or polling time" {
+test "warehouse haul permanent arrival failure preserves payment and healthy arrivals without retrying on unrelated edits" {
     const a = std.testing.allocator;
     const T = WarehouseHaulJobAuthorityTest;
     var f: WarehouseAuthorityFixture = undefined;
@@ -26736,6 +26724,7 @@ test "warehouse haul permanent arrival failure preserves payment without starvin
     const schedule = state.delivery_state.records.get(1).?.work.warehouse_haul;
     const revision = state.records.get(2).?.revision;
     state.records.getPtr(2).?.revision = std.math.maxInt(u64);
+    service.test_runnable_capacity = .{ .until_ns = std.math.maxInt(i96), .starts_per_heartbeat = 1, .events_per_heartbeat = 128, .starts_left = 1, .events_left = 128 };
     service.worker_state.time.milliseconds = schedule.arrival_ms;
     service.processWarehouseHaulDeadlines();
     try std.testing.expectEqualDeep(schedule, state.delivery_state.records.get(1).?.work.warehouse_haul);
@@ -26745,12 +26734,28 @@ test "warehouse haul permanent arrival failure preserves payment without starvin
     try std.testing.expectEqual(@as(u16, 0), state.records.get(2).?.stock);
     try std.testing.expectEqual(@as(u32, 1), state.records.get(1).?.obligations);
     try std.testing.expect(!service.warehouseHaulDeadlinesReady());
+    try std.testing.expectEqual(@as(u32, 126), service.test_runnable_capacity.?.events_left);
     const parked = state.haul_work.nextParked().?;
     service.worker_state.time.milliseconds += 100000;
     service.processWarehouseHaulDeadlines();
     try std.testing.expectEqualDeep(parked, state.haul_work.nextParked().?);
+    const unrelated_edit: WarehouseRequest = .{ .client = &f.client, .request_id = 1, .payload = .{ .actor = .{ .viewpoint = WarehouseAuthorityFixture.view(other_destination.geometry.origin) }, .action = .{ .set_role = .{ .identity = other_destination.identity, .role = .providing } } } };
+    try std.testing.expectEqual(.success, (try service.tryWarehouseAction(unrelated_edit, null)).status);
+    try std.testing.expect(state.revision > parked.revision);
+    service.processWarehouseHaulDeadlines();
+    try std.testing.expectEqualDeep(parked, state.haul_work.nextParked().?);
+    try std.testing.expectEqual(@as(u32, 126), service.test_runnable_capacity.?.events_left);
+    try std.testing.expect(!service.warehouseHaulDeadlinesReady());
+    service.clock_mode = .realtime;
+    service.publishClockFeedback();
+    try std.testing.expectEqual(@as(?u64, null), service.clock_feedback.next_due_ms);
+    service.clock_mode = .controlled;
+    // Test-only repair of an exhausted endpoint still requires explicit index
+    // recovery, the same rebuild used after validation on reopen.
     state.records.getPtr(2).?.revision = revision;
-    state.revision += 1;
+    try state.touch();
+    try std.testing.expect(!service.warehouseHaulDeadlinesReady());
+    try state.rebuildHaulWork(a);
     try std.testing.expect(service.warehouseHaulDeadlinesReady());
     service.processWarehouseHaulDeadlines();
     try std.testing.expectEqual(@as(u16, 1), state.records.get(2).?.stock);
