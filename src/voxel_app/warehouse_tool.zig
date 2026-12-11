@@ -1,14 +1,16 @@
 //! Warehouse dialog and input lifetimes. The modal never owns the world clock.
 const std = @import("std");
 const commands = @import("warehouse_commands.zig");
+const state = @import("warehouse_state.zig");
 const layout = @import("warehouse_layout.zig");
 const interaction = @import("player_interaction.zig");
 const BlockType = @import("engine").voxel_chunk.BlockType;
 pub const transfer_seconds: f64 = 0.1;
 pub const materials = [_]BlockType{ .dirt, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet, .metal_ore, .limestone, .clay, .coal };
+pub const roles = [_]state.Role{ .normal, .requesting, .providing };
 pub const Tool = struct {
     pub const Dialog = union(enum) {
-        creation: struct { aim_cell: layout.Cell, geometry: layout.Geometry, material: BlockType = .dirt },
+        creation: struct { aim_cell: layout.Cell, geometry: layout.Geometry, material: BlockType = .dirt, role: state.Role = .normal },
         management: commands.Identity,
     };
     pub const Hold = struct {
@@ -75,6 +77,15 @@ pub const Tool = struct {
     }
 };
 
+pub fn roleLabel(role: state.Role) [:0]const u8 {
+    return switch (role) {
+        .normal => "Normal",
+        .requesting => "Requesting",
+        .providing => "Providing",
+        else => "Unknown",
+    };
+}
+
 pub fn message(reason: commands.Rejection) []const u8 {
     return switch (reason) {
         .wrong_material, .inventory_mismatch => "The held material does not match this warehouse.",
@@ -84,6 +95,7 @@ pub fn message(reason: commands.Rejection) []const u8 {
         .missing_data => "Waiting for warehouse or terrain data.",
         .invalid_registration => "This warehouse registration is no longer available.",
         .invalid_material => "This material cannot be stored in a warehouse.",
+        .invalid_role => "Choose a valid warehouse role.",
         .invalid_base => "Warehouses require a complete rectangular pallet base, up to 5 by 5.",
         .invalid_support => "Every pallet requires a supported solid floor.",
         .obstructed => "The warehouse needs a clear one-cell border and six cargo levels.",

@@ -425,6 +425,26 @@ test "warehouse result before snapshot preserves later accepted stock and token 
     try std.testing.expect(!cache.apply(.{ .snapshot = .{ .identity = identity, .record = result, .subscription_id = 8 } }));
 }
 
+test "warehouse client installs authoritative roles and rejects unknown role snapshots" {
+    const a = std.testing.allocator;
+    var cache = try testCache(a);
+    defer cache.deinit(a);
+    var value = testRecord();
+    try std.testing.expectEqual(state.Role.normal, cache.record(value.identity).?.role);
+    value.role = .providing;
+    value.revision += 1;
+    try std.testing.expect(cache.acceptResultRecord(value, 1));
+    try std.testing.expectEqual(state.Role.providing, cache.record(value.identity).?.role);
+    value.role = .requesting;
+    value.revision += 1;
+    try std.testing.expect(cache.apply(.{ .snapshot = .{ .identity = value.identity, .record = value, .subscription_id = 7, .resolved_sequence = 2 } }));
+    try std.testing.expectEqual(state.Role.requesting, cache.record(value.identity).?.role);
+    value.role = @enumFromInt(255);
+    value.revision += 1;
+    try std.testing.expect(!cache.apply(.{ .snapshot = .{ .identity = value.identity, .record = value, .subscription_id = 7, .resolved_sequence = 3 } }));
+    try std.testing.expectEqual(state.Role.requesting, cache.record(value.identity).?.role);
+}
+
 test "warehouse discovery guards body unknown while halo stays traversable and claimed" {
     const a = std.testing.allocator;
     var cache = try testCache(a);

@@ -9,18 +9,23 @@ const construction_jobs = @import("../construction_jobs.zig");
 pub const Limits = struct {
     max_warehouses: usize = 4096,
     max_deliveries: usize = deliveries.default_active_limit,
-    // Format 16 needs 16,199,728 bytes at both full count limits. This leaves
-    // 577,488 bytes of wire headroom without changing the 64 MiB save budget.
+    // Format 17 needs 16,203,824 bytes at both full count limits. This leaves
+    // 573,392 bytes of wire headroom without changing the 64 MiB save budget.
     max_bytes: usize = 16 * 1024 * 1024,
 };
 const header_size = 48;
-const record_size = 51;
+const legacy_record_size = 51;
+const record_size = 52;
 const payload_size = 74;
 const construction_size = 60;
 const delivery_size = 48 + payload_size;
 
 pub fn encodedSize(warehouse_count: usize, delivery_count: usize) !usize {
-    return std.math.add(usize, header_size, try std.math.add(usize, try std.math.mul(usize, record_size, warehouse_count), try std.math.mul(usize, delivery_size, delivery_count)));
+    return encodedSizeFor(warehouse_count, delivery_count, true);
+}
+
+fn encodedSizeFor(warehouse_count: usize, delivery_count: usize, has_roles: bool) !usize {
+    return std.math.add(usize, header_size, try std.math.add(usize, try std.math.mul(usize, if (has_roles) record_size else legacy_record_size, warehouse_count), try std.math.mul(usize, delivery_size, delivery_count)));
 }
 
 fn putIdentity(bytes: []u8, pos: *usize, identity: model.Identity) void {
@@ -52,7 +57,7 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
     defer a.free(tasks);
     const bytes = try a.alloc(u8, size);
     errdefer a.free(bytes);
-    @memcpy(bytes[0..8], "ZGWARE04");
+    @memcpy(bytes[0..8], "ZGWARE05");
     var pos: usize = 8;
     format.put(u64, bytes, &pos, state.next_id);
     format.put(u64, bytes, &pos, state.revision);
@@ -72,6 +77,7 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
         format.put(u8, bytes, &pos, @intFromBool(record.enabled));
         format.put(u32, bytes, &pos, record.obligations);
         format.put(u64, bytes, &pos, record.revision);
+        format.put(u8, bytes, &pos, @intFromEnum(record.role));
     }
     for (tasks) |id| {
         const task = state.delivery_state.records.get(id).?;
@@ -121,6 +127,7 @@ fn readBool(reader: *format.Reader) !bool {
 }
 
 const Header = struct {
+    has_roles: bool,
     next_id: u64,
     revision: u64,
     delivery_next_id: u64,
@@ -130,8 +137,10 @@ const Header = struct {
 
     fn read(reader: *format.Reader, limits: Limits) !Header {
         if (reader.bytes.len > limits.max_bytes) return error.Capacity;
-        if (!std.mem.eql(u8, try reader.take(8), "ZGWARE04")) return error.InvalidWarehouse;
+        const magic = try reader.take(8);
+        const has_roles = if (std.mem.eql(u8, magic, "ZGWARE05")) true else if (std.mem.eql(u8, magic, "ZGWARE04")) false else return error.InvalidWarehouse;
         const self: Header = .{
+            .has_roles = has_roles,
             .next_id = try reader.int(u64),
             .revision = try reader.int(u64),
             .delivery_next_id = try reader.int(u64),
@@ -140,12 +149,12 @@ const Header = struct {
             .delivery_count = try reader.int(u32),
         };
         if (self.warehouse_count > limits.max_warehouses or self.delivery_count > limits.max_deliveries or
-            reader.bytes.len != try encodedSize(self.warehouse_count, self.delivery_count)) return error.InvalidWarehouse;
+            reader.bytes.len != try encodedSizeFor(self.warehouse_count, self.delivery_count, has_roles)) return error.InvalidWarehouse;
         return self;
     }
 };
 
-fn readWarehouse(reader: *format.Reader, session: u64) !model.Record {
+fn readWarehouse(reader: *format.Reader, session: u64, has_roles: bool) !model.Record {
     var record: model.Record = .{ .identity = try readIdentity(reader, session), .geometry = undefined, .material = undefined, .active = undefined };
     for (&record.geometry.origin) |*coordinate| coordinate.* = try reader.int(u32);
     inline for (.{ "xmin", "xmax", "ymin", "ymax" }) |field| @field(record.geometry.bounds, field) = try reader.int(i8);
@@ -156,6 +165,10 @@ fn readWarehouse(reader: *format.Reader, session: u64) !model.Record {
     record.enabled = try readBool(reader);
     record.obligations = try reader.int(u32);
     record.revision = try reader.int(u64);
+    if (has_roles) {
+        record.role = @enumFromInt(try reader.int(u8));
+        if (!record.role.isValid()) return error.InvalidRole;
+    }
     return record;
 }
 
@@ -214,7 +227,7 @@ pub fn decodeState(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32, 
     try state.records.ensureTotalCapacity(a, header.warehouse_count);
     var previous: u64 = 0;
     for (0..header.warehouse_count) |_| {
-        const record = try readWarehouse(&reader, session);
+        const record = try readWarehouse(&reader, session, header.has_roles);
         if (record.identity.id <= previous) return error.InvalidWarehouse;
         previous = record.identity.id;
         state.records.putAssumeCapacityNoClobber(record.identity.id, record);
@@ -310,7 +323,7 @@ pub fn validate(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cell,
     defer a.free(records);
     var previous: u64 = 0;
     for (records) |*entry| {
-        entry.* = .{ .record = try readWarehouse(&reader, 0) };
+        entry.* = .{ .record = try readWarehouse(&reader, 0, header.has_roles) };
         const record = entry.record;
         if (record.identity.id <= previous) return error.InvalidWarehouse;
         previous = record.identity.id;
@@ -401,6 +414,79 @@ test "warehouse codec restores one cargo promise cut under a fresh session" {
     try std.testing.expectEqual(@as(u64, 1), final.delivery_state.retired_count);
 }
 
+test "warehouse role changes preserve incoming outgoing and stopped promises across reopen" {
+    const a = std.testing.allocator;
+    var state = model.State.init(7, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    var warehouses: [3]model.Record = undefined;
+    for (&warehouses, 0..) |*record, index| {
+        record.* = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ @intCast(10 + index * 10), 10, 31 }, .{ 1, 1 }), .clay);
+        try state.getPtr(record.identity).?.put(.clay, 2);
+    }
+    _ = try state.startDelivery(a, 1, warehouses[0].identity, warehouses[1].identity, .clay, 1);
+    _ = try state.startDelivery(a, 2, warehouses[1].identity, warehouses[2].identity, .clay, 1);
+    const record = state.getPtr(warehouses[1].identity).?;
+    const before = record.*;
+    _ = try record.setRole(.requesting);
+    _ = try record.setEnabled(false);
+    var expected = before;
+    expected.role = .requesting;
+    expected.enabled = false;
+    expected.revision += 2;
+    try std.testing.expectEqualDeep(expected, record.*);
+    const bytes = try encodeState(a, &state, .{});
+    defer a.free(bytes);
+    try validate(a, bytes, state.world_size, .{});
+    var restored = try decodeState(a, bytes, state.world_size, 8, .{});
+    defer restored.deinit(a);
+    expected.identity.world_session = 8;
+    try std.testing.expectEqualDeep(expected, restored.records.get(expected.identity.id).?);
+    for ([_]u64{ 1, 2, 2, 1 }) |id| _ = try restored.handover(id);
+    const final = restored.records.get(expected.identity.id).?;
+    try std.testing.expectEqual(model.Role.requesting, final.role);
+    try std.testing.expect(!final.enabled);
+    try std.testing.expectEqual(@as(u16, 2), final.stock);
+    try std.testing.expectEqual(@as(u16, 0), final.incoming);
+    try std.testing.expectEqual(@as(u32, 0), final.obligations);
+    try std.testing.expectEqual(@as(u16, 3), restored.records.get(warehouses[2].identity.id).?.stock);
+    try restored.validate(a);
+}
+
+test "warehouse role codec reads legacy Normal and rejects unknown role bytes" {
+    const a = std.testing.allocator;
+    var state = model.State.init(7, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    const first = try state.registerWithRole(a, try model.Geometry.fromMinimum(state.world_size, .{ 10, 10, 31 }, .{ 1, 1 }), .clay, .providing);
+    const second = try state.registerWithRole(a, try model.Geometry.fromMinimum(state.world_size, .{ 20, 10, 31 }, .{ 1, 1 }), .clay, .requesting);
+    try state.getPtr(first.identity).?.put(.clay, 2);
+    _ = try state.startDelivery(a, 1, first.identity, second.identity, .clay, 1);
+    const bytes = try encodeState(a, &state, .{});
+    defer a.free(bytes);
+    for ([_]u8{ 3, 127, 255 }) |raw| {
+        bytes[header_size + legacy_record_size] = raw;
+        try std.testing.expectError(error.InvalidRole, decodeState(a, bytes, state.world_size, 8, .{}));
+        try std.testing.expectError(error.InvalidRole, validate(a, bytes, state.world_size, .{}));
+    }
+    const legacy = try a.alloc(u8, bytes.len - 2);
+    defer a.free(legacy);
+    @memcpy(legacy[0..header_size], bytes[0..header_size]);
+    @memcpy(legacy[0..8], "ZGWARE04");
+    for (0..2) |index| @memcpy(legacy[header_size + index * legacy_record_size ..][0..legacy_record_size], bytes[header_size + index * record_size ..][0..legacy_record_size]);
+    @memcpy(legacy[header_size + 2 * legacy_record_size ..], bytes[header_size + 2 * record_size ..]);
+    try validate(a, legacy, state.world_size, .{});
+    var restored = try decodeState(a, legacy, state.world_size, 8, .{});
+    defer restored.deinit(a);
+    try std.testing.expectEqual(model.Role.normal, restored.records.get(first.identity.id).?.role);
+    try std.testing.expectEqual(model.Role.normal, restored.records.get(second.identity.id).?.role);
+    const upgraded = try encodeState(a, &restored, .{});
+    defer a.free(upgraded);
+    try std.testing.expectEqualSlices(u8, "ZGWARE05", upgraded[0..8]);
+    var reopened = try decodeState(a, upgraded, state.world_size, 9, .{});
+    defer reopened.deinit(a);
+    _ = try reopened.handover(1);
+    try std.testing.expectEqual(@as(u16, 1), reopened.records.get(second.identity.id).?.stock);
+}
+
 fn quarryRoundtrip(a: std.mem.Allocator, malformed_checks: bool) !void {
     var state = model.State.init(7, .{ 128, 128, 128 });
     defer state.deinit(a);
@@ -487,7 +573,7 @@ fn constructionRoundtrip(a: std.mem.Allocator) !void {
     const bytes = try encodeState(a, &state, .{});
     defer a.free(bytes);
     try std.testing.expectEqual(header_size + record_size + delivery_size, bytes.len);
-    try std.testing.expectEqualSlices(u8, "ZGWARE04", bytes[0..8]);
+    try std.testing.expectEqualSlices(u8, "ZGWARE05", bytes[0..8]);
     try std.testing.expectEqual(@as(u8, 2), bytes[header_size + record_size + 8]);
     try std.testing.expect(std.mem.allEqual(u8, bytes[bytes.len - 14 ..], 0));
     try validate(a, bytes, state.world_size, .{});
@@ -1033,16 +1119,18 @@ test "warehouse streamed validation releases its arrays on allocation failure an
 /// deadline heap is reconstructed for image validation.
 pub fn preparationMemoryBound(bytes: []const u8, limits: Limits) !usize {
     if (bytes.len == 0) return 0;
-    if (bytes.len < header_size or bytes.len > limits.max_bytes) return error.InvalidWarehouse;
-    const warehouses = std.mem.readInt(u32, bytes[40..44], .little);
-    const tasks = std.mem.readInt(u32, bytes[44..48], .little);
-    if (warehouses > limits.max_warehouses or tasks > limits.max_deliveries or bytes.len != try encodedSize(warehouses, tasks)) return error.Capacity;
-    return preparationMemoryBoundCounts(warehouses, tasks, limits);
+    var reader: format.Reader = .{ .bytes = bytes };
+    const header = try Header.read(&reader, limits);
+    return preparationScratchBound(header.warehouse_count, header.delivery_count);
 }
 
 /// Count-only form admits capture before its encoded snapshot is allocated.
 pub fn preparationMemoryBoundCounts(warehouses: usize, tasks: usize, limits: Limits) !usize {
     if (warehouses > limits.max_warehouses or tasks > limits.max_deliveries or try encodedSize(warehouses, tasks) > limits.max_bytes) return error.Capacity;
+    return preparationScratchBound(warehouses, tasks);
+}
+
+fn preparationScratchBound(warehouses: usize, tasks: usize) !usize {
     const aggregate = try std.math.add(usize, try model.validationMemoryBound(warehouses), try std.math.mul(usize, tasks, @sizeOf(construction_jobs.Target)));
     const sorted_ids = try std.math.mul(usize, try std.math.add(usize, warehouses, tasks), @sizeOf(u64));
     const warehouse_aggregates = try std.math.mul(usize, warehouses, @sizeOf(ValidationWarehouse));
@@ -1084,7 +1172,7 @@ test "warehouse historical 4096 capture and validation stay within their transie
         const transient = meter.stats().peak - retained;
         const admitted = 2 * encoded.len + try preparationMemoryBound(encoded, limits);
         try std.testing.expect(transient <= admitted);
-        try std.testing.expectEqual(@as(usize, 708656), encoded.len);
+        try std.testing.expectEqual(@as(usize, 712752), encoded.len);
         std.debug.print("\nwarehouse capture capacity retained_bytes={d} encoded_bytes={d} encoding_peak_extra_bytes={d} validation_peak_extra_bytes={d} admitted_extra_bytes={d}\n", .{ retained, encoded.len, encoding_peak, transient, admitted });
     }
     try std.testing.expectEqual(@as(usize, 0), meter.stats().used);
@@ -1097,8 +1185,8 @@ test "warehouse production worldwide capacity admits exactly and restores within
     const world_size: [3]u32 = .{ 2048, 2048, 2048 };
     try std.testing.expectEqual(@as(usize, 4096), limits.max_warehouses);
     try std.testing.expectEqual(@as(usize, 131_072), limits.max_deliveries);
-    try std.testing.expectEqual(@as(usize, 16_199_728), try encodedSize(limits.max_warehouses, limits.max_deliveries));
-    try std.testing.expectEqual(@as(usize, 577_488), limits.max_bytes - try encodedSize(limits.max_warehouses, limits.max_deliveries));
+    try std.testing.expectEqual(@as(usize, 16_203_824), try encodedSize(limits.max_warehouses, limits.max_deliveries));
+    try std.testing.expectEqual(@as(usize, 573_392), limits.max_bytes - try encodedSize(limits.max_warehouses, limits.max_deliveries));
     // This is an allocation meter for the test, not a production budget change.
     var meter = Budget.init(std.testing.allocator, 128 * 1024 * 1024);
     const a = meter.allocator();

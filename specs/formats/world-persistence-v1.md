@@ -3,7 +3,8 @@
 This is the normative format reference for the
 [world-persistence feature spec](../features/world-persistence.md). It contains the existing
 binary layouts, encoding rules, compatibility policy, checksums, and metadata bounds
-for current format 16. Formats 1–15 are rejected as incompatible development worlds.
+for current format 17. Format 16 remains readable; formats 1–15 are rejected as
+incompatible development worlds.
 Version 16 adds timed warehouse-to-construction deliveries in the warehouse image.
 Version 15 replaces the contiguous completed-delivery frontier with a sparse active
 ledger, monotonic next ID and cumulative retired count, and removes the terminal flag.
@@ -70,7 +71,7 @@ range, with actual decoding support for every accepted version. These are distin
 snapshot sequences, world ticks, and generator versions. The minimum is an engine support
 policy; a second per-file version field is not required for this initial design.
 
-The current writer and minimum reader both use version 16. Development formats 1–15
+The current writer uses version 17 and the minimum reader uses version 16. Development formats 1–15
 are rejected before their gameplay records are interpreted. A version bump alone does
 not implement compatibility: incompatible changes must also raise the minimum unless
 the engine supplies every required older decoding path. Pre-release development saves
@@ -234,6 +235,11 @@ modes and their metadata revisions to base records and incremental updates.
 Version 15 replaces `ZGWARE02` with `ZGWARE03`: only active delivery records remain,
 the completed frontier becomes a cumulative retired count, and the completion byte is removed.
 Version 16 introduces task kind 2 in `ZGWARE04` for warehouse-to-construction work.
+Version 17 appends each warehouse's role in `ZGWARE05`. The reader also accepts
+`ZGWARE04`, assigning Normal to every registration. Unchanged older warehouse images
+may be retained in newer base/WAL files. The initial sequence-zero digest includes
+its creation version, so compaction preserves that base version until the first
+committed snapshot establishes a new identity; new WAL segments use the current version.
 The base and every WAL segment must pass this
 whole-world version gate before their gameplay data is published. No migration or
 historical ruleset dispatch is provided. Fixed base/WAL header sizes remain unchanged.
@@ -501,7 +507,7 @@ empty initial state. A nonempty image starts with this exact 48-byte header:
 
 | Field, in order | Encoding |
 | --- | --- |
-| Magic `ZGWARE04` | 8 bytes |
+| Magic `ZGWARE05` (`ZGWARE04` also readable) | 8 bytes |
 | Next warehouse ID | u64 |
 | Warehouse domain generation | u64 |
 | Next delivery ID | u64 |
@@ -509,7 +515,8 @@ empty initial state. A nonempty image starts with this exact 48-byte header:
 | Warehouse record count | u32 |
 | Active delivery record count | u32 |
 
-Warehouse records follow in strictly increasing ID order, each exactly 51 bytes:
+Warehouse records follow in strictly increasing ID order, each exactly 52 bytes
+(51 bytes in `ZGWARE04`):
 
 | Field, in order | Encoding |
 | --- | --- |
@@ -522,6 +529,11 @@ Warehouse records follow in strictly increasing ID order, each exactly 51 bytes:
 | Enabled | u8 boolean, 0 or 1 |
 | Accepted task obligation count | u32 |
 | Record revision | u64 |
+| Role (`ZGWARE05` only): Normal = 0, Requesting = 1, Providing = 2 | u8 |
+
+Unknown role values are rejected. A `ZGWARE04` record has the Normal role. Role
+edits preserve material, enabled state, stock, incoming promises, refund places and
+accepted obligations; quarry and construction admissions are independent of role.
 
 Active delivery records follow in strictly increasing ID order, each exactly 122 bytes:
 
@@ -559,10 +571,11 @@ target, occupies one site place until completion, and holds one physical place f
 possible refund at the original warehouse. A missing source registration owns no
 refund place. Installation may still succeed using the job's cargo.
 
-Nonempty image length must equal `48 + 51*warehouse_count + 122*delivery_count` exactly.
+Nonempty image length must equal `48 + 52*warehouse_count + 122*delivery_count` exactly
+for `ZGWARE05`, or `48 + 51*warehouse_count + 122*delivery_count` for `ZGWARE04`.
 The current limits are 4,096 warehouses, 131,072 simultaneously active tasks worldwide and
-16 MiB image bytes. A full record-cap image is 16,199,728 bytes, with 577,488 bytes of wire
-headroom. This is a capacity policy change within format 15. Counts, multiplication and bounds are checked before
+16 MiB image bytes. A full record-cap `ZGWARE05` image is 16,203,824 bytes, with
+573,392 bytes of wire headroom. Counts, multiplication and bounds are checked before
 allocation. Cargo materials are IDs 2, 5, 6, 8–14, 16–19, and 23. The image has no separate checksum:
 its enclosing base physical checksum, initial anchor or WAL digest covers all its bytes.
 
