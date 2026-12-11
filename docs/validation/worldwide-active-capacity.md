@@ -1,5 +1,11 @@
 # Production worldwide active-job capacity
 
+The measurements below describe the format-15 capacity campaign. Current format 19
+preserves the 131,072-task and 4,096-warehouse limits, adds durable pair directions,
+and permits an 18 MiB warehouse image within the same 64 MiB save working limit.
+See [current persistence measurements](../persistence-validation.md#format-19-normal-pair-verification)
+for the full timed-task and all-participating-endpoint fixtures.
+
 The production delivery ledger now admits **131,072 simultaneously active jobs**
 and its canonical image permits **16 MiB**, using the existing format **15**.
 The normal live service sustained at least **129,660 global active quarry jobs**

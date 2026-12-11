@@ -34,7 +34,7 @@ versions only, not intermediate development builds, including builds between rel
 
 The game runs one current gameplay/construction logic. It does not select historical rules
 from a world or blueprint. Compatibility with older file encodings is separate: the current
-implementation writes format 18 and reads formats 16–18. Formats 1–15 are incompatible development
+implementation writes format 19 and reads formats 16–19. Formats 1–15 are incompatible development
 saves and are rejected as whole worlds. The base and WAL readers enforce the supported inclusive
 range through `minimum_readable_version` and `current_write_version`.
 
@@ -50,6 +50,15 @@ Metal ore, limestone, clay, and coal use their existing IDs 16–19 in the one-s
 inventory, warehouse stock, and accepted delivery cargo. This extends the allowed material
 values without changing inventory schema 1. The extension originally landed in format 9;
 format 15 keeps those IDs and their ordinary placement/support rules.
+
+Version 19 uses `ZGWARE07` to retain active Normal-pair directions after cargo
+arrives. A reopened pair whose fill gap remains above five and at most ten percentage
+points continues its active direction; absent pairs and format-16–18 images begin
+idle. Pair references bind current warehouse IDs and lifetimes through the sorted
+registration table. Sparse saves store only actual active pairs; a two-bit dense
+fallback bounds exceptionally dense state. The image cap is 18 MiB; the save
+working/output maxima stay 64/32 MiB. Full tasks plus every modeled pair need
+18,333,237 encoded bytes and 42,253,930 admitted capture bytes.
 
 Version 18 uses `ZGWARE06` to save timed warehouse hauls with fixed pickup, dropoff,
 dispatch, arrival and paid travel cost, plus each source's next dispatch time.
@@ -219,8 +228,9 @@ that generation; only its durable commit acknowledges it. Later mutations remain
 an older writer finishes, and preparation/write failure leaves the changed generation dirty.
 Capture admits the encoded snapshot and conservative validation/replacement memory before
 allocating it. Defaults bound records to 4,096 warehouses, 131,072 simultaneously active delivery tasks
-worldwide and 16 MiB encoded bytes; these limits are separate from terrain manifests and native state.
-The full-count format-18 image is 16,236,592 bytes. The save working/output maxima remain
+worldwide and 18 MiB encoded bytes; these limits are separate from terrain manifests and native state.
+The full-count format-19 image is 16,236,597 bytes without pair directions; its
+conservative all-pair bound is 18,333,237 bytes. The save working/output maxima remain
 64/32 MiB; capture can reduce its output queue within those existing bounds. See
 [production capacity and measurement](validation/worldwide-active-capacity.md).
 

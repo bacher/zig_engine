@@ -3,7 +3,7 @@
 This is the normative format reference for the
 [world-persistence feature spec](../features/world-persistence.md). It contains the existing
 binary layouts, encoding rules, compatibility policy, checksums, and metadata bounds
-for current format 18. Formats 16–17 remain readable; formats 1–15 are rejected as
+for current format 19. Formats 16–18 remain readable; formats 1–15 are rejected as
 incompatible development worlds.
 Version 16 adds timed warehouse-to-construction deliveries in the warehouse image.
 Version 15 replaces the contiguous completed-delivery frontier with a sparse active
@@ -71,7 +71,7 @@ range, with actual decoding support for every accepted version. These are distin
 snapshot sequences, world ticks, and generator versions. The minimum is an engine support
 policy; a second per-file version field is not required for this initial design.
 
-The current writer uses version 18 and the minimum reader uses version 16. Development formats 1–15
+The current writer uses version 19 and the minimum reader uses version 16. Development formats 1–15
 are rejected before their gameplay records are interpreted. A version bump alone does
 not implement compatibility: incompatible changes must also raise the minimum unless
 the engine supplies every required older decoding path. Pre-release development saves
@@ -237,6 +237,7 @@ the completed frontier becomes a cumulative retired count, and the completion by
 Version 16 introduces task kind 2 in `ZGWARE04` for warehouse-to-construction work.
 Version 17 appends each warehouse's role in `ZGWARE05`.
 Version 18 adds timed warehouse hauls and per-source dispatch cooldowns in `ZGWARE06`.
+Version 19 adds durable normal-pair directions in `ZGWARE07`.
 The reader also accepts `ZGWARE04`, assigning Normal to every registration, and
 `ZGWARE05`; both restore zero cooldown. Unchanged older warehouse images
 may be retained in newer base/WAL files. The initial sequence-zero digest includes
@@ -505,17 +506,20 @@ See [persisted unfinished world work](../features/deferred-world-work.md).
 ### Warehouse registrations and accepted cargo
 
 `persistence/warehouses.zig` defines one complete compact snapshot. A zero-byte image is the
-empty initial state. A nonempty image starts with this exact 48-byte header:
+empty initial state. A current nonempty image starts with this exact 53-byte header
+(older readable images retain their 48-byte header):
 
 | Field, in order | Encoding |
 | --- | --- |
-| Magic `ZGWARE06` (`ZGWARE04` and `ZGWARE05` also readable) | 8 bytes |
+| Magic `ZGWARE07` (`ZGWARE04`–`ZGWARE06` also readable) | 8 bytes |
 | Next warehouse ID | u64 |
 | Warehouse domain generation | u64 |
 | Next delivery ID | u64 |
 | Cumulative retired-delivery count | u64 |
 | Warehouse record count | u32 |
 | Active delivery record count | u32 |
+| Pair encoding (`ZGWARE07` only): sparse = 0, dense = 1 | u8 |
+| Active normal-pair count (`ZGWARE07` only) | u32 |
 
 Warehouse records follow in strictly increasing ID order, each exactly 60 bytes
 (52 bytes in `ZGWARE05`, 51 bytes in `ZGWARE04`):
@@ -531,8 +535,8 @@ Warehouse records follow in strictly increasing ID order, each exactly 60 bytes
 | Enabled | u8 boolean, 0 or 1 |
 | Accepted task obligation count | u32 |
 | Record revision | u64 |
-| Role (`ZGWARE05` and `ZGWARE06`): Normal = 0, Requesting = 1, Providing = 2 | u8 |
-| Earliest next warehouse dispatch in simulation milliseconds (`ZGWARE06` only) | u64 |
+| Role (`ZGWARE05`–`ZGWARE07`): Normal = 0, Requesting = 1, Providing = 2 | u8 |
+| Earliest next warehouse dispatch in simulation milliseconds (`ZGWARE06` and `ZGWARE07`) | u64 |
 
 Unknown role values are rejected. A `ZGWARE04` record has the Normal role. Role
 edits preserve material, enabled state, stock, incoming promises, refund places and
@@ -577,7 +581,7 @@ target, occupies one site place until completion, and holds one physical place f
 possible refund at the original warehouse. A missing source registration owns no
 refund place. Installation may still succeed using the job's cargo.
 
-A timed warehouse haul (`ZGWARE06` only) stores pickup X/Y/Z and dropoff X/Y/Z
+A timed warehouse haul (`ZGWARE06` and `ZGWARE07`) stores pickup X/Y/Z and dropoff X/Y/Z
 (six `u32`, bytes 0–23), dispatch time, arrival time and fixed travel food cost
 (three `u64`, bytes 24–47), then 26 zero bytes. Quantity is exactly one. Both
 endpoints must identify existing warehouses with the cargo material. Coordinates,
@@ -591,13 +595,45 @@ do not invalidate already accepted work. Restore rebuilds one arrival deadline
 per live haul, preserving its original dispatch, arrival and paid food. Handover
 retires the task and leaves the source cooldown durable even when no task remains.
 
-Nonempty image length must equal `48 + 60*warehouse_count + 122*delivery_count` exactly
-for `ZGWARE06`, `48 + 52*warehouse_count + 122*delivery_count` for `ZGWARE05`,
-or `48 + 51*warehouse_count + 122*delivery_count` for `ZGWARE04`.
-The current limits are 4,096 warehouses, 131,072 simultaneously active tasks worldwide and
-16 MiB image bytes. A full record-cap `ZGWARE06` image is 16,236,592 bytes, with
-540,624 bytes of wire headroom. Counts, multiplication and bounds are checked before
-allocation. Cargo materials are IDs 2, 5, 6, 8–14, 16–19, and 23. The image has no separate checksum:
+Normal-pair directions follow the delivery records. Each reference is a zero-based
+ordinal into this image's sorted warehouse table, so it binds the complete current ID
+and lifetime without repeating either. Ordinals must identify two distinct current
+registrations, with the lower ordinal first. Sparse records are sorted `u32` values:
+first ordinal in bits 13–24, second in bits 1–12, direction in bit 0 (0 = first to
+second, 1 = second to first); bits 25–31 are zero. Duplicate pairs, including opposite
+directions, are rejected.
+
+For `N` warehouses there are `M=N*(N-1)/2` unordered pairs. Dense encoding uses
+`ceil(M/4)` bytes, with two low-to-high bits per pair in lexicographic ordinal order:
+0 = idle, 1 = first to second, 2 = second to first, 3 = invalid. Unused high bits in
+the last byte are zero. The nonzero count must match the header. Dense encoding is
+required exactly when it is smaller than `4*active_pair_count`; ties use sparse.
+Ordinary sparse saves allocate and sort only their actual active pairs.
+
+Only eligible same-material enabled Normal registrations with positive active
+columns may retain a direction. Recovery validates the strict five-point stop gap
+using stock plus incoming and validates the full eligible-relay neighbor rule with
+a bounded three-axis index. A direction survives after its last cargo arrives,
+including a gap above five and at most ten points. Missing pairs and all older
+images mean idle. Runtime configuration generations are rebound on restore;
+role, Stop, material, active-column and relevant topology edits clear affected
+history before a later save. A pair cannot attach to another registration lifetime.
+All image pairs are validated before recovery allocates durable pair rows.
+
+Nonempty image length is exactly `53 + 60*N + 122*delivery_count + pair_bytes`
+for `ZGWARE07`, `48 + 60*N + 122*delivery_count` for `ZGWARE06`,
+`48 + 52*N + 122*delivery_count` for `ZGWARE05`, or
+`48 + 51*N + 122*delivery_count` for `ZGWARE04`.
+The current limits are 4,096 warehouses, 131,072 simultaneously active tasks worldwide
+and 18 MiB image bytes. The full task-cap image without pairs is 16,236,597 bytes.
+Conservatively modeling every one of the 8,386,560 unordered pairs adds 2,096,640
+bytes, for 18,333,237 bytes with 541,131 bytes of image headroom. This bound does not
+assert that every pair can satisfy the geometry and gap rules simultaneously.
+Two such images plus admitted preparation scratch require 42,253,930 bytes, below
+the unchanged 64 MiB save working limit. Runtime pair rows are separately bounded
+by participating registrations, not pair count: at most 4 MiB of direction bits
+plus the bounded identity-slot table and endpoint metadata. Counts, multiplication,
+mode, exact byte length and bounds are checked before allocation. Cargo materials are IDs 2, 5, 6, 8–14, 16–19, and 23. The image has no separate checksum:
 its enclosing base physical checksum, initial anchor or WAL digest covers all its bytes.
 
 IDs/lifetimes are nonzero; warehouse endpoint IDs lie below the next warehouse ID.

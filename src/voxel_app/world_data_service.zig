@@ -3722,6 +3722,7 @@ pub const WorldDataService = struct {
         const record = state.getPtr(identity) orelse return error.MissingWarehouse;
         try state.ensureRevision();
         const before = record.revision;
+        const before_record = record.*;
         switch (payload.action) {
             .register => unreachable,
             .transfer => |transfer| {
@@ -3772,6 +3773,7 @@ pub const WorldDataService = struct {
             },
         }
         if (record.revision != before) state.commitChanged();
+        state.warehouseChanged(before_record);
         self.quarry_opportunities.warehouseChanged(record.*);
         self.construction_opportunities.warehouseChanged(record.*);
         result.warehouse = record.*;
@@ -4171,7 +4173,7 @@ pub const WorldDataService = struct {
         request.completion.result = (switch (kind) {
             .quarry_start => self.tryStartQuarryJob(request.start),
             .construction_start => self.tryStartConstructionJob(request.start),
-            .warehouse_haul_start => self.tryStartWarehouseHaulJob(request.start),
+            .warehouse_haul_start => self.tryStartBalancedWarehouseHaulJob(request.start),
             else => unreachable,
         }) catch |err| {
             const failed_dependency = err == error.DependencyPending and self.terminal_read_failure;
@@ -4229,7 +4231,7 @@ pub const WorldDataService = struct {
         if (self.store) |store| {
             const limits = store.limits.warehouses;
             if (deliveries.records.count() >= limits.max_deliveries or
-                try warehouse_wire.encodedSize(state.warehouses.records.count(), deliveries.records.count() + 1) > limits.max_bytes) return error.QuarryDeliveryCapacity;
+                try warehouse_wire.encodedSizeWithBalance(state.warehouses.records.count(), deliveries.records.count() + 1, state.warehouses.balance_state.count()) > limits.max_bytes) return error.QuarryDeliveryCapacity;
         }
         const operation: BlockOperation = .{ .block = start.cell, .action = .remove };
         self.run_gate_failure = null;
@@ -4310,7 +4312,7 @@ pub const WorldDataService = struct {
             else => error.InvalidConstructionTarget,
         };
         if (self.store) |saved| if (deliveries.records.count() >= saved.limits.warehouses.max_deliveries or
-            try warehouse_wire.encodedSize(storage_state.records.count(), deliveries.records.count() + 1) > saved.limits.warehouses.max_bytes) return error.Busy;
+            try warehouse_wire.encodedSizeWithBalance(storage_state.records.count(), deliveries.records.count() + 1, storage_state.balance_state.count()) > saved.limits.warehouses.max_bytes) return error.Busy;
         const dispatch = state.time.milliseconds;
         const arrival = try std.math.add(u64, dispatch, pickup.haul.milliseconds);
         const delivery = try storage_state.prepareConstructionDelivery(self.allocator, start.id, start.source, start.site, target.material, .{
@@ -4341,9 +4343,17 @@ pub const WorldDataService = struct {
         return event.at <= self.worker_state.time.milliseconds;
     }
 
-    /// One explicitly selected pair, admitted against current authority. The
-    /// automatic warehouse matcher will call this same transaction later.
+    /// Low-level selected-pair fixture. Production requests and the future
+    /// automatic matcher enter tryStartBalancedWarehouseHaulJob below.
     fn tryStartWarehouseHaulJob(self: *WorldDataService, start: warehouse_haul_jobs.Start) !warehouse_state.Transition {
+        return self.tryStartWarehouseHaulJobWithPolicy(start, false);
+    }
+
+    fn tryStartBalancedWarehouseHaulJob(self: *WorldDataService, start: warehouse_haul_jobs.Start) !warehouse_state.Transition {
+        return self.tryStartWarehouseHaulJobWithPolicy(start, true);
+    }
+
+    fn tryStartWarehouseHaulJobWithPolicy(self: *WorldDataService, start: warehouse_haul_jobs.Start, balancing: bool) !warehouse_state.Transition {
         if (self.is_shutting_down.load(.acquire)) return error.ServiceStopped;
         const state = &self.worker_state.warehouses;
         const deliveries = &state.delivery_state;
@@ -4358,9 +4368,12 @@ pub const WorldDataService = struct {
         if (self.blueprint_task != null or self.source_holds.count() != 0) return error.CapturePending;
         const source = state.get(start.source) orelse return error.MissingWarehouse;
         if (self.store) |saved| if (deliveries.records.count() >= saved.limits.warehouses.max_deliveries or
-            try warehouse_wire.encodedSize(state.records.count(), deliveries.records.count() + 1) > saved.limits.warehouses.max_bytes) return error.Busy;
-        const delivery = try state.prepareWarehouseHaulDelivery(self.allocator, start.id, start.source, start.destination, source.material, self.worker_state.time.milliseconds);
-        state.commitWarehouseHaulDelivery(delivery);
+            try warehouse_wire.encodedSizeWithBalance(state.records.count(), deliveries.records.count() + 1, if (balancing) state.balancePairAdmissionBound(start.source, start.destination) else state.balance_state.count()) > saved.limits.warehouses.max_bytes) return error.Busy;
+        const delivery = if (balancing)
+            try state.prepareBalancedWarehouseHaulDelivery(self.allocator, start.id, start.source, start.destination, source.material, self.worker_state.time.milliseconds)
+        else
+            try state.prepareWarehouseHaulDelivery(self.allocator, start.id, start.source, start.destination, source.material, self.worker_state.time.milliseconds);
+        if (balancing) state.commitBalancedWarehouseHaulDelivery(delivery) else state.commitWarehouseHaulDelivery(delivery);
         // These are authoritative inventory changes even without task observers.
         for ([_]warehouse_state.Identity{ start.source, start.destination }) |identity| {
             const record = state.get(identity).?;
@@ -6838,8 +6851,8 @@ pub const WorldDataService = struct {
         if (self.worker_state.warehouses.revision != self.durable_warehouse_revision) {
             const warehouses = self.worker_state.warehouses.records.count();
             const deliveries = self.worker_state.warehouses.delivery_state.records.count();
-            required = try std.math.add(usize, required, try std.math.mul(usize, 2, try warehouse_wire.encodedSize(warehouses, deliveries)));
-            required = try std.math.add(usize, required, try warehouse_wire.preparationMemoryBoundCounts(warehouses, deliveries, store.limits.warehouses));
+            required = try std.math.add(usize, required, try std.math.mul(usize, 2, try warehouse_wire.encodedSizeWithBalance(warehouses, deliveries, self.worker_state.warehouses.balance_state.count())));
+            required = try std.math.add(usize, required, try warehouse_wire.preparationMemoryBoundCountsWithBalance(warehouses, deliveries, self.worker_state.warehouses.balance_state.count(), store.limits.warehouses));
         }
         required = try std.math.add(usize, required, try std.math.mul(usize, 2, zone.changes_size));
         required = try std.math.add(usize, required, zone.scratch);
@@ -6864,8 +6877,8 @@ pub const WorldDataService = struct {
         const blueprint_prepare_bytes = try blueprint_wire.prepareMemoryBound(blueprint_summary, store.limits.blueprints);
         const journal_capacity_bytes = try std.math.mul(usize, self.blueprint_journal.capacity, @sizeOf(blueprint_wire.Op));
         const warehouse_changed = self.worker_state.warehouses.revision != self.durable_warehouse_revision;
-        const warehouse_snapshot_bytes = if (warehouse_changed) try warehouse_wire.encodedSize(self.worker_state.warehouses.records.count(), self.worker_state.warehouses.delivery_state.records.count()) else 0;
-        const warehouse_prepare_bytes = if (warehouse_changed) try warehouse_wire.preparationMemoryBoundCounts(self.worker_state.warehouses.records.count(), self.worker_state.warehouses.delivery_state.records.count(), store.limits.warehouses) else 0;
+        const warehouse_snapshot_bytes = if (warehouse_changed) try warehouse_wire.encodedSizeWithBalance(self.worker_state.warehouses.records.count(), self.worker_state.warehouses.delivery_state.records.count(), self.worker_state.warehouses.balance_state.count()) else 0;
+        const warehouse_prepare_bytes = if (warehouse_changed) try warehouse_wire.preparationMemoryBoundCountsWithBalance(self.worker_state.warehouses.records.count(), self.worker_state.warehouses.delivery_state.records.count(), self.worker_state.warehouses.balance_state.count(), store.limits.warehouses) else 0;
         const warehouse_capture_bytes = try std.math.add(usize, try std.math.mul(usize, warehouse_snapshot_bytes, 2), warehouse_prepare_bytes);
         const zone_changed = self.worker_state.zones.revision != self.durable_zone_revision;
         const zone_plan = if (zone_changed) try zone_wire.CapturePlan.init(&self.worker_state.zones, store.limits.zones) else null;
@@ -20889,6 +20902,7 @@ test "warehouse role commands atomically register edit stopped obligations and r
     var expected = before;
     expected.role = .requesting;
     expected.revision += 1;
+    expected.balance_configuration_revision += 1;
     try std.testing.expectEqualDeep(expected, changed.warehouse.?);
     try std.testing.expectEqual(revision + 1, state.revision);
     _ = try T.send(&fixture, payload);
@@ -26563,6 +26577,44 @@ const WarehouseHaulJobAuthorityTest = struct {
         _ = try state.register(std.testing.allocator, try f.base(destination, size), .planks);
     }
 };
+
+test "warehouse balance authority enforces normal policy and management resets before retry" {
+    const T = WarehouseHaulJobAuthorityTest;
+    var f: WarehouseAuthorityFixture = undefined;
+    try T.direct(&f, .{ 30, 10, 70 }, .{ 5, 5 });
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state.warehouses;
+    const start = T.request(service, 1);
+    try state.getPtr(start.source).?.put(.planks, 51);
+    try state.getPtr(start.destination).?.put(.planks, 40);
+    var completion: JobStartCompletion = .{};
+    service.processJobStart(.warehouse_haul_start, .{ .start = start, .completion = &completion });
+    try std.testing.expectEqual(.applied, try completion.result);
+    try std.testing.expectEqual(@as(usize, 1), state.balance_state.count());
+    const deadline = state.get(start.source).?.next_warehouse_dispatch_ms;
+    const paid = state.delivery_state.records.get(1).?;
+    for ([_]warehouse_state.Role{ .requesting, .normal }) |role| {
+        const payload: warehouse_commands.Payload = .{
+            .actor = .{ .viewpoint = WarehouseAuthorityFixture.view(.{ 10, 10, 70 }) },
+            .action = .{ .set_role = .{ .identity = start.source, .role = role } },
+        };
+        try std.testing.expectEqual(.success, (try service.tryWarehouseAction(.{ .client = &f.client, .request_id = 1, .payload = payload }, null)).status);
+    }
+    try std.testing.expectEqual(@as(usize, 0), state.balance_state.count());
+    try std.testing.expectEqual(deadline, state.get(start.source).?.next_warehouse_dispatch_ms);
+    try std.testing.expectEqualDeep(paid, state.delivery_state.records.get(1).?);
+    service.worker_state.time.milliseconds = deadline;
+    completion = .{};
+    var retry = start;
+    retry.id = 2;
+    service.processJobStart(.warehouse_haul_start, .{ .start = retry, .completion = &completion });
+    try std.testing.expectError(error.BalanceNotReady, completion.result);
+    try std.testing.expectEqual(@as(u64, 2), state.delivery_state.next_id);
+    try std.testing.expectEqual(@as(u16, 50), state.get(start.source).?.stock);
+    try std.testing.expectEqual(@as(u16, 1), state.get(start.destination).?.incoming);
+    try state.validate(std.testing.allocator);
+}
 
 test "warehouse haul real executor saves pause and midway restart and preserves paid Stop role edits without observers" {
     const T = WarehouseHaulJobAuthorityTest;

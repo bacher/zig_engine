@@ -7,32 +7,22 @@ pub const deliveries = @import("warehouse_deliveries.zig");
 pub const quarry_jobs = @import("quarry_jobs.zig");
 pub const construction_jobs = @import("construction_jobs.zig");
 pub const warehouse_haul_jobs = @import("warehouse_haul_jobs.zig");
+pub const balance = @import("warehouse_balance.zig");
+pub const balance_pairs = @import("warehouse_balance_state.zig");
 const supply_geometry = @import("supply_geometry.zig");
 pub const Identity = @import("construction_state.zig").Identity;
 pub const BlockType = @import("engine").voxel_chunk.BlockType;
 pub const Cell = layout.Cell;
 pub const Geometry = layout.Geometry;
 pub const Transition = deliveries.Transition;
-pub const Error = error{ InvalidIdentity, InvalidMaterial, InvalidRole, InvalidQuantity, InvalidStock, InvalidActiveCount, CapacityExceeded, EmptyStock, Stopped, Busy, NotStopped, MissingWarehouse, ConflictingClaim, IdentityExhausted, RevisionExhausted, SameWarehouse, InvalidObligations, InvalidJobSchedule, Overflow, QuarryTimingRequired, ConstructionTimingRequired, WarehouseHaulTimingRequired, DispatchCooldown, SourceOutOfRange, TargetClaimed, NotDue } || layout.Error || deliveries.Error || std.mem.Allocator.Error;
+pub const Error = error{ InvalidIdentity, InvalidMaterial, InvalidRole, InvalidQuantity, InvalidStock, InvalidActiveCount, CapacityExceeded, EmptyStock, Stopped, Busy, NotStopped, MissingWarehouse, ConflictingClaim, IdentityExhausted, RevisionExhausted, SameWarehouse, InvalidObligations, InvalidJobSchedule, InvalidBalanceState, BalanceNotReady, Overflow, QuarryTimingRequired, ConstructionTimingRequired, WarehouseHaulTimingRequired, DispatchCooldown, SourceOutOfRange, TargetClaimed, NotDue } || layout.Error || deliveries.Error || std.mem.Allocator.Error;
 /// A warehouse's redistribution policy. Quarry and construction admissions do
 /// not depend on this role. Unknown external values are rejected before mutation.
-pub const Role = enum(u8) {
-    normal = 0,
-    requesting = 1,
-    providing = 2,
-    _,
-
-    pub fn isValid(self: Role) bool {
-        return switch (self) {
-            .normal, .requesting, .providing => true,
-            else => false,
-        };
-    }
-};
+pub const Role = balance.Role;
 const Accounting = struct { incoming: u32 = 0, obligations: u32 = 0, refund_slots: u32 = 0 };
 
 pub fn warehouseDirectionAllowed(source: Role, destination: Role) bool {
-    return (source == .normal or source == .providing) and (destination == .normal or destination == .requesting);
+    return balance.directionAllowed(source, destination);
 }
 
 /// Recovery validates only immutable route facts and the durable source clock.
@@ -74,6 +64,9 @@ pub const Record = struct {
     /// Earliest next warehouse dispatch. Idle time grants no extra departures;
     /// this is preserved across management edits and even with no live cargo.
     next_warehouse_dispatch_ms: u64 = 0,
+    /// Transient mutation generation. Retained directions bind this generation;
+    /// codec restore rebinds validated directions to the restored configuration.
+    balance_configuration_revision: u64 = 0,
 
     pub fn init(identity: Identity, geometry: Geometry, material: BlockType) Error!Record {
         return initWithRole(identity, geometry, material, .normal);
@@ -146,7 +139,9 @@ pub const Record = struct {
         if (active > self.geometry.bounds.count()) return error.InvalidActiveCount;
         if (self.active == active) return false;
         try self.ensureRevision();
+        if (self.balance_configuration_revision == std.math.maxInt(u64)) return error.RevisionExhausted;
         self.active = active;
+        self.balance_configuration_revision += 1;
         self.revision += 1;
         return true;
     }
@@ -154,7 +149,9 @@ pub const Record = struct {
     pub fn setEnabled(self: *Record, enabled: bool) Error!bool {
         if (self.enabled == enabled) return false;
         try self.ensureRevision();
+        if (self.balance_configuration_revision == std.math.maxInt(u64)) return error.RevisionExhausted;
         self.enabled = enabled;
+        self.balance_configuration_revision += 1;
         self.revision += 1;
         return true;
     }
@@ -164,7 +161,9 @@ pub const Record = struct {
         if (!self.canManage()) return if (self.enabled) error.NotStopped else error.Busy;
         if (self.material == material) return false;
         try self.ensureRevision();
+        if (self.balance_configuration_revision == std.math.maxInt(u64)) return error.RevisionExhausted;
         self.material = material;
+        self.balance_configuration_revision += 1;
         self.revision += 1;
         return true;
     }
@@ -174,7 +173,9 @@ pub const Record = struct {
         if (!role.isValid()) return error.InvalidRole;
         if (self.role == role) return false;
         try self.ensureRevision();
+        if (self.balance_configuration_revision == std.math.maxInt(u64)) return error.RevisionExhausted;
         self.role = role;
+        self.balance_configuration_revision += 1;
         self.revision += 1;
         return true;
     }
@@ -195,6 +196,9 @@ pub const State = struct {
     quarry_work: quarry_jobs.Index = .{},
     construction_work: construction_jobs.Index = .{},
     haul_work: warehouse_haul_jobs.Index = .{},
+    balance_state: balance_pairs.Store = .{},
+    /// Derived relay search structure; stock and promises never rebuild it.
+    balance_topology: balance.Index = .{},
     world_session: u64 = 0,
     world_size: Cell = .{ 0, 0, 0 },
     next_id: u64 = 1,
@@ -205,7 +209,7 @@ pub const State = struct {
     record_limit: usize = 4096,
 
     pub fn init(world_session: u64, world_size: Cell) State {
-        return .{ .world_session = world_session, .world_size = world_size };
+        return .{ .world_session = world_session, .world_size = world_size, .balance_topology = balance.Index.init(world_size[0]) };
     }
 
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
@@ -216,6 +220,8 @@ pub const State = struct {
         self.quarry_work.deinit(allocator);
         self.construction_work.deinit(allocator);
         self.haul_work.deinit(allocator);
+        self.balance_state.deinit(allocator);
+        self.balance_topology.deinit(allocator);
         self.* = .{};
     }
 
@@ -226,6 +232,8 @@ pub const State = struct {
         result.quarry_work = .{};
         result.construction_work = .{};
         result.haul_work = .{};
+        result.balance_state = .{};
+        result.balance_topology = .{};
         result.records = try self.records.clone(allocator);
         errdefer result.records.deinit(allocator);
         result.delivery_state = try self.delivery_state.clone(allocator);
@@ -234,6 +242,7 @@ pub const State = struct {
         errdefer {
             result.claims.deinit(allocator);
             result.layouts.deinit(allocator);
+            result.balance_topology.deinit(allocator);
         }
         try result.quarry_work.rebuild(allocator, result.delivery_state.records);
         errdefer result.quarry_work.deinit(allocator);
@@ -241,6 +250,12 @@ pub const State = struct {
         try result.rebuildConstructionWork(allocator);
         errdefer result.haul_work.deinit(allocator);
         try result.rebuildHaulWork(allocator);
+        errdefer result.balance_state.deinit(allocator);
+        var pairs = self.balance_state.iterator();
+        while (pairs.next()) |entry| {
+            const direction = self.activeBalanceDirection(entry.pair) orelse continue;
+            try result.restoreBalancePair(allocator, entry.pair, direction);
+        }
         return result;
     }
 
@@ -253,7 +268,8 @@ pub const State = struct {
             self.construction_work.parked.capacity() * (@sizeOf(u32) + @sizeOf(construction_jobs.Parked) + 1) +
             (self.construction_work.deadlines.capacity() + self.construction_work.waiting.buffer.len) * @sizeOf(construction_jobs.Event) +
             self.haul_work.deadlines.capacity * @sizeOf(warehouse_haul_jobs.Event) + self.haul_work.parked.buffer.len * @sizeOf(warehouse_haul_jobs.Parked) +
-            self.layouts.capacity() * (@sizeOf(u64) + @sizeOf(layout.Layout) + 1) + self.claims.estimatedOwnedBytes();
+            self.layouts.capacity() * (@sizeOf(u64) + @sizeOf(layout.Layout) + 1) + self.claims.estimatedOwnedBytes() +
+            self.balance_state.estimatedOwnedBytes() + self.balance_topology.estimatedOwnedBytes();
     }
 
     pub fn ensureRevision(self: *const State) Error!void {
@@ -313,12 +329,18 @@ pub const State = struct {
         const record = try Record.initWithRole(identity, geometry, material, role);
         try self.records.ensureUnusedCapacity(allocator, 1);
         try self.layouts.ensureUnusedCapacity(allocator, 1);
+        self.balance_topology.insert(allocator, balance.Node.fromRecord(record)) catch |err| switch (err) {
+            error.DuplicateRegistration => return error.InvalidIdentity,
+            else => |failure| return failure,
+        };
+        errdefer _ = self.balance_topology.remove(identity);
         self.claims.insert(allocator, self.world_size, .{ .identity = identity, .geometry = geometry }) catch |err| switch (err) {
             error.DuplicateRegistration => return error.InvalidIdentity,
             else => |failure| return failure,
         };
         self.records.putAssumeCapacityNoClobber(identity.id, record);
         self.layouts.putAssumeCapacityNoClobber(identity.id, layout.Layout.init(geometry));
+        self.invalidateBalanceRelay(record);
         self.next_id += 1;
         self.geometry_revision += 1;
         self.commitChanged();
@@ -330,6 +352,8 @@ pub const State = struct {
         if (!record.canManage()) return if (record.enabled) error.NotStopped else error.Busy;
         try self.ensureRevision();
         try self.ensureGeometryRevision();
+        self.balance_state.removeEndpoint(allocator, identity);
+        _ = self.balance_topology.remove(identity);
         self.claims.remove(allocator, self.world_size, .{ .identity = identity, .geometry = record.geometry });
         _ = self.records.remove(identity.id);
         _ = self.layouts.remove(identity.id);
@@ -356,11 +380,97 @@ pub const State = struct {
             };
             rebuilt_layouts.putAssumeCapacityNoClobber(record.identity.id, layout.Layout.init(record.geometry));
         }
+        var rebuilt_topology: balance.Index = .{};
+        errdefer rebuilt_topology.deinit(allocator);
+        try rebuilt_topology.rebuild(allocator, self.world_size[0], self.records);
         self.claims.deinit(allocator);
         self.claims = rebuilt;
         self.layouts.deinit(allocator);
         self.layouts = rebuilt_layouts;
+        self.balance_topology.deinit(allocator);
+        self.balance_topology = rebuilt_topology;
         self.geometry_revision += 1;
+    }
+
+    /// The owner calls this once after a successful external record edit, with
+    /// its previous value. No allocation or world scan occurs for stock edits.
+    pub fn warehouseChanged(self: *State, before: Record) void {
+        const after = self.get(before.identity) orelse return;
+        if (before.balance_configuration_revision != after.balance_configuration_revision) {
+            self.balance_state.clearEndpoint(after.identity, after.balance_configuration_revision);
+            self.balance_topology.changed(balance.Node.fromRecord(after));
+            // A newly eligible relay can destroy old links. Checking only this
+            // witness records an away-and-back edit before any later matching.
+            if (balance.relayCapable(balance.Node.fromRecord(after)) and
+                (!balance.relayCapable(balance.Node.fromRecord(before)) or before.material != after.material)) self.invalidateBalanceRelay(after);
+        }
+        self.refreshBalanceIncident(after.identity);
+    }
+
+    fn invalidateBalanceRelay(self: *State, relay: Record) void {
+        if (!balance.relayCapable(balance.Node.fromRecord(relay))) return;
+        var pairs = self.balance_state.iterator();
+        while (pairs.next()) |entry| {
+            const first = self.get(entry.pair.first) orelse continue;
+            const second = self.get(entry.pair.second) orelse continue;
+            if (balance.suppresses(self.world_size[0], balance.Node.fromRecord(first), balance.Node.fromRecord(second), balance.Node.fromRecord(relay))) self.balance_state.clearPair(entry.pair);
+        }
+    }
+
+    /// Active direction is independent of live cargo and actual availability.
+    /// Configuration generations also protect callers that edit a Record and
+    /// defer the owner notification until the end of their transaction.
+    pub fn activeBalanceDirection(self: *const State, pair: balance_pairs.Pair) ?balance_pairs.Direction {
+        const direction = self.balance_state.direction(pair) orelse return null;
+        const first = self.get(pair.first) orelse return null;
+        const second = self.get(pair.second) orelse return null;
+        if (self.balance_state.configuration(first.identity) != first.balance_configuration_revision or
+            self.balance_state.configuration(second.identity) != second.balance_configuration_revision) return null;
+        if (!balance.eligibleNormalPair(self.world_size[0], balance.Node.fromRecord(first), balance.Node.fromRecord(second))) return null;
+        const source = if (direction == .first_to_second) first else second;
+        const destination = if (direction == .first_to_second) second else first;
+        return if (balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), .active).retained == .active) direction else null;
+    }
+
+    fn refreshBalanceIncident(self: *State, identity: Identity) void {
+        var pairs = self.balance_state.incident(identity);
+        while (pairs.next()) |pair| if (self.activeBalanceDirection(pair) == null) {
+            self.balance_state.clearPair(pair);
+        };
+    }
+
+    pub fn effectiveBalancePairCount(self: *const State) usize {
+        var count: usize = 0;
+        var pairs = self.balance_state.iterator();
+        while (pairs.next()) |entry| if (self.activeBalanceDirection(entry.pair) != null) {
+            count += 1;
+        };
+        return count;
+    }
+
+    /// Admission may add one retained direction. Other incident directions can
+    /// only disappear, so this is a constant-time image-capacity upper bound.
+    pub fn balancePairAdmissionBound(self: *const State, source_id: Identity, destination_id: Identity) usize {
+        const source = self.get(source_id) orelse return self.balance_state.count();
+        const destination = self.get(destination_id) orelse return self.balance_state.count();
+        if (source.role != .normal or destination.role != .normal or source.active == 0 or destination.active == 0) return self.balance_state.count();
+        const pair = balance_pairs.Pair.init(source_id, destination_id);
+        if (self.activeBalanceDirection(pair) != null) return self.balance_state.count();
+        const decision = balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), .idle);
+        return self.balance_state.count() + @intFromBool(decision.may_dispatch and decision.after_dispatch == .active);
+    }
+
+    pub fn restoreBalancePair(self: *State, allocator: std.mem.Allocator, pair: balance_pairs.Pair, direction: balance_pairs.Direction) Error!void {
+        if (!pair.canonical() or self.balance_state.direction(pair) != null) return error.InvalidBalanceState;
+        const first = self.get(pair.first) orelse return error.InvalidBalanceState;
+        const second = self.get(pair.second) orelse return error.InvalidBalanceState;
+        if (!balance.eligibleNormalPair(self.world_size[0], balance.Node.fromRecord(first), balance.Node.fromRecord(second)) or
+            !self.balance_topology.normalNeighbors(balance.Node.fromRecord(first), balance.Node.fromRecord(second))) return error.InvalidBalanceState;
+        const source = if (direction == .first_to_second) first else second;
+        const destination = if (direction == .first_to_second) second else first;
+        if (balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), .active).retained != .active) return error.InvalidBalanceState;
+        try self.balance_state.prepare(allocator, pair, first.balance_configuration_revision, second.balance_configuration_revision);
+        self.balance_state.activateAssumeCapacity(pair, direction);
     }
 
     /// No routing, cost, worker allocation, or clock is introduced here. The
@@ -390,6 +500,8 @@ pub const State = struct {
         source.revision += 1;
         destination.revision += 1;
         self.delivery_state.install(.{ .id = id, .intent = intent, .cargo = quantity, .remaining_promise = quantity });
+        self.refreshBalanceIncident(source_id);
+        self.refreshBalanceIncident(destination_id);
         self.commitChanged();
         return .applied;
     }
@@ -421,6 +533,7 @@ pub const State = struct {
         destination.revision += 1;
         self.delivery_state.install(delivery);
         self.quarry_work.install(delivery.id, delivery.intent.source.id, delivery.work.quarry);
+        self.refreshBalanceIncident(delivery.intent.destination);
         self.commitChanged();
     }
 
@@ -433,9 +546,8 @@ pub const State = struct {
         return self.handoverAccepted(id);
     }
 
-    /// Role policy, range, one source departure clock and the ordinary cargo
-    /// ledger are checked together. Normal-pair neighbor/fill policy belongs to
-    /// the matcher; it does not introduce a second admission/accounting path.
+    /// Low-level timed cargo primitive. Automatic balancing must use the
+    /// authoritative prepareBalancedWarehouseHaulDelivery entry point below.
     pub fn prepareWarehouseHaulDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source_id: Identity, destination_id: Identity, material: BlockType, dispatch_ms: u64) Error!deliveries.Delivery {
         const intent: deliveries.Intent = .{ .source = source_id, .destination = destination_id, .material = material, .quantity = 1 };
         if (try self.delivery_state.existing(id, intent)) |_| return error.ConflictingDelivery;
@@ -479,7 +591,61 @@ pub const State = struct {
         source.next_warehouse_dispatch_ms = delivery.work.warehouse_haul.dispatch_ms + warehouse_haul_jobs.dispatch_interval_ms;
         self.delivery_state.install(delivery);
         self.haul_work.install(delivery.id, delivery.work.warehouse_haul);
+        self.refreshBalanceIncident(delivery.intent.source);
+        self.refreshBalanceIncident(delivery.intent.destination);
         self.commitChanged();
+    }
+
+    /// Automatic admission composes current neighbor/fill policy with the same
+    /// one-block timed ledger transition. Preparation never activates a pair.
+    pub fn prepareBalancedWarehouseHaulDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source_id: Identity, destination_id: Identity, material: BlockType, dispatch_ms: u64) Error!deliveries.Delivery {
+        const intent: deliveries.Intent = .{ .source = source_id, .destination = destination_id, .material = material, .quantity = 1 };
+        if (try self.delivery_state.existing(id, intent)) |_| return error.ConflictingDelivery;
+        if (source_id.eql(destination_id)) return error.SameWarehouse;
+        const source = self.get(source_id) orelse return error.MissingWarehouse;
+        const destination = self.get(destination_id) orelse return error.MissingWarehouse;
+        if (!source.enabled or !destination.enabled) return error.Stopped;
+        if (material != source.material or material != destination.material or !material.canStoreInWarehouse()) return error.InvalidMaterial;
+        if (!warehouseDirectionAllowed(source.role, destination.role)) return error.InvalidRole;
+        if (!supply_geometry.inWarehouseRange(self.world_size, source.geometry, destination.geometry)) return error.SourceOutOfRange;
+        if (dispatch_ms < source.next_warehouse_dispatch_ms) return error.DispatchCooldown;
+        if (source.stock == 0) return error.EmptyStock;
+        if (!destination.canAdd(1)) return error.CapacityExceeded;
+        if (source.role != .normal or destination.role != .normal) return self.prepareWarehouseHaulDelivery(allocator, id, source_id, destination_id, material, dispatch_ms);
+        if (!self.balance_topology.normalNeighbors(balance.Node.fromRecord(source), balance.Node.fromRecord(destination))) return error.BalanceNotReady;
+        const pair = balance_pairs.Pair.init(source_id, destination_id);
+        const desired: balance_pairs.Direction = if (pair.first.eql(source_id)) .first_to_second else .second_to_first;
+        const retained = self.activeBalanceDirection(pair);
+        if (retained != null and retained.? != desired) return error.BalanceNotReady;
+        const decision = balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), if (retained != null) .active else .idle);
+        if (!decision.may_dispatch) return error.BalanceNotReady;
+        const delivery = try self.prepareWarehouseHaulDelivery(allocator, id, source_id, destination_id, material, dispatch_ms);
+        if (decision.after_dispatch == .active) {
+            const first = self.get(pair.first).?;
+            const second = self.get(pair.second).?;
+            if (self.balance_state.configuration(first.identity) != first.balance_configuration_revision) self.balance_state.clearEndpoint(first.identity, first.balance_configuration_revision);
+            if (self.balance_state.configuration(second.identity) != second.balance_configuration_revision) self.balance_state.clearEndpoint(second.identity, second.balance_configuration_revision);
+            try self.balance_state.prepare(allocator, pair, first.balance_configuration_revision, second.balance_configuration_revision);
+        }
+        return delivery;
+    }
+
+    pub fn commitBalancedWarehouseHaulDelivery(self: *State, delivery: deliveries.Delivery) void {
+        self.commitWarehouseHaulDelivery(delivery);
+        const source = self.get(delivery.intent.source).?;
+        const destination = self.get(delivery.intent.destination).?;
+        if (source.role != .normal or destination.role != .normal or source.active == 0) return;
+        const pair = balance_pairs.Pair.init(source.identity, destination.identity);
+        if (balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), .active).retained == .active) {
+            self.balance_state.activateAssumeCapacity(pair, if (pair.first.eql(source.identity)) .first_to_second else .second_to_first);
+        } else self.balance_state.clearPair(pair);
+    }
+
+    pub fn startBalancedWarehouseHaulDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source_id: Identity, destination_id: Identity, material: BlockType, dispatch_ms: u64) Error!Transition {
+        const intent: deliveries.Intent = .{ .source = source_id, .destination = destination_id, .material = material, .quantity = 1 };
+        if (try self.delivery_state.existing(id, intent)) |existing| return if (existing.work == .warehouse_haul) .replayed else error.ConflictingDelivery;
+        self.commitBalancedWarehouseHaulDelivery(try self.prepareBalancedWarehouseHaulDelivery(allocator, id, source_id, destination_id, material, dispatch_ms));
+        return .applied;
     }
 
     pub fn startWarehouseHaulDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source_id: Identity, destination_id: Identity, material: BlockType, dispatch_ms: u64) Error!Transition {
@@ -534,6 +700,7 @@ pub const State = struct {
         source.revision += 1;
         self.delivery_state.install(delivery);
         self.construction_work.install(allocator, delivery.id, delivery.intent.destination, delivery.work.construction);
+        self.refreshBalanceIncident(delivery.intent.source);
         self.commitChanged();
     }
 
@@ -562,6 +729,7 @@ pub const State = struct {
         }
         self.construction_work.finish(delivery.intent.destination, delivery.work.construction.cell_index);
         self.delivery_state.retire(delivery.id);
+        self.refreshBalanceIncident(delivery.intent.source);
         self.commitChanged();
     }
 
@@ -625,6 +793,7 @@ pub const State = struct {
         destination.obligations -= 1;
         destination.revision += 1;
         self.delivery_state.retire(id);
+        self.refreshBalanceIncident(destination.identity);
         self.commitChanged();
         return .applied;
     }
@@ -634,6 +803,14 @@ pub const State = struct {
     pub fn validate(self: *const State, allocator: std.mem.Allocator) Error!void {
         if (self.next_id == 0 or self.records.count() > self.record_limit) return error.InvalidIdentity;
         try self.delivery_state.validate();
+        var pair_entries = self.balance_state.iterator();
+        while (pair_entries.next()) |entry| {
+            if (!entry.pair.canonical()) return error.InvalidBalanceState;
+            if (self.activeBalanceDirection(entry.pair) == null) continue;
+            const first = self.get(entry.pair.first) orelse return error.InvalidBalanceState;
+            const second = self.get(entry.pair.second) orelse return error.InvalidBalanceState;
+            if (!self.balance_topology.normalNeighbors(balance.Node.fromRecord(first), balance.Node.fromRecord(second))) return error.InvalidBalanceState;
+        }
         var accounting: std.AutoHashMapUnmanaged(u64, Accounting) = .empty;
         defer accounting.deinit(allocator);
         try accounting.ensureTotalCapacity(allocator, self.records.count());
@@ -781,6 +958,160 @@ fn testState() State {
 
 fn testRegister(state: *State, minimum: Cell, size: [2]u8) !Record {
     return state.register(std.testing.allocator, try Geometry.fromMinimum(state.world_size, minimum, size), .dirt);
+}
+
+fn testBalanceIdle() !State {
+    const a = std.testing.allocator;
+    var state = State.init(11, .{ 32768, 32768, 128 });
+    errdefer state.deinit(a);
+    const source = try state.register(a, try Geometry.fromMinimum(state.world_size, .{ 100, 100, 20 }, .{ 5, 5 }), .dirt);
+    const destination = try state.register(a, try Geometry.fromMinimum(state.world_size, .{ 200, 100, 20 }, .{ 5, 5 }), .dirt);
+    try state.getPtr(source.identity).?.put(.dirt, 51);
+    try state.getPtr(destination.identity).?.put(.dirt, 40);
+    return state;
+}
+
+fn testBalanceActive() !State {
+    const a = std.testing.allocator;
+    var state = try testBalanceIdle();
+    errdefer state.deinit(a);
+    _ = try state.startBalancedWarehouseHaulDelivery(a, 1, state.records.get(1).?.identity, state.records.get(2).?.identity, .dirt, 0);
+    const event = state.haul_work.peek().?;
+    _ = try state.advanceWarehouseHaulEvent(event, event.at);
+    state.haul_work.pop();
+    return state;
+}
+
+test "warehouse balance retains active direction between flights and stops at five points" {
+    const a = std.testing.allocator;
+    var state = try testBalanceActive();
+    defer state.deinit(a);
+    const source = state.records.get(1).?.identity;
+    const destination = state.records.get(2).?.identity;
+    const pair = balance_pairs.Pair.init(source, destination);
+    try std.testing.expectEqual(@as(u32, 0), state.delivery_state.records.count());
+    try std.testing.expectEqual(balance_pairs.Direction.first_to_second, state.activeBalanceDirection(pair).?);
+    var reopened = try state.clone(a);
+    defer reopened.deinit(a);
+    _ = try reopened.startBalancedWarehouseHaulDelivery(a, 2, source, destination, .dirt, 100000);
+    try std.testing.expectEqual(@as(usize, 1), reopened.balance_state.count());
+    _ = try reopened.startBalancedWarehouseHaulDelivery(a, 3, source, destination, .dirt, 101000);
+    try std.testing.expectEqual(@as(u16, 48), reopened.get(source).?.stock);
+    try std.testing.expectEqual(@as(u16, 43), reopened.get(destination).?.stock + reopened.get(destination).?.incoming);
+    try std.testing.expectEqual(@as(usize, 0), reopened.balance_state.count());
+    try std.testing.expectError(error.BalanceNotReady, reopened.startBalancedWarehouseHaulDelivery(a, 4, source, destination, .dirt, 102000));
+    try reopened.validate(a);
+    // The same nine-point gap with no retained state cannot start.
+    state.balance_state.clearPair(pair);
+    try std.testing.expectError(error.BalanceNotReady, state.startBalancedWarehouseHaulDelivery(a, 2, source, destination, .dirt, 100000));
+}
+
+test "warehouse balance stock and promise edits stop incident pairs without stock availability resets" {
+    const a = std.testing.allocator;
+    var state = try testBalanceActive();
+    defer state.deinit(a);
+    const source = state.records.get(1).?.identity;
+    const destination = state.records.get(2).?.identity;
+    const pair = balance_pairs.Pair.init(source, destination);
+    const provider = try state.registerWithRole(a, try Geometry.fromMinimum(state.world_size, .{ 500, 500, 20 }, .{ 5, 5 }), .dirt, .providing);
+    try state.getPtr(provider.identity).?.put(.dirt, 50);
+    _ = try state.startDelivery(a, 2, provider.identity, source, .dirt, 50);
+    const before_source = state.get(source).?;
+    _ = try state.getPtr(source).?.take(50);
+    state.warehouseChanged(before_source);
+    try std.testing.expectEqual(@as(u16, 0), state.get(source).?.stock);
+    try std.testing.expect(state.activeBalanceDirection(pair) != null);
+    try std.testing.expectError(error.EmptyStock, state.startBalancedWarehouseHaulDelivery(a, 3, source, destination, .dirt, 100000));
+    try std.testing.expect(state.activeBalanceDirection(pair) != null);
+    const before_destination = state.get(destination).?;
+    try state.getPtr(destination).?.put(.dirt, 4);
+    state.warehouseChanged(before_destination);
+    try std.testing.expectEqual(@as(usize, 0), state.balance_state.count());
+    try state.validate(a);
+}
+
+test "warehouse balance configuration toggles clear directions and preserve the departure clock" {
+    const a = std.testing.allocator;
+    for (0..3) |edit| {
+        var state = try testBalanceActive();
+        defer state.deinit(a);
+        const source = state.records.get(1).?.identity;
+        const destination = state.records.get(2).?.identity;
+        const before = state.get(source).?;
+        const record = state.getPtr(source).?;
+        switch (edit) {
+            0 => _ = try record.setRole(.requesting),
+            1 => _ = try record.setEnabled(false),
+            else => _ = try record.setActive(24),
+        }
+        state.warehouseChanged(before);
+        const changed = record.*;
+        switch (edit) {
+            0 => _ = try record.setRole(.normal),
+            1 => _ = try record.setEnabled(true),
+            else => _ = try record.setActive(25),
+        }
+        state.warehouseChanged(changed);
+        try std.testing.expectEqual(@as(usize, 0), state.balance_state.count());
+        try std.testing.expectEqual(before.next_warehouse_dispatch_ms, record.next_warehouse_dispatch_ms);
+        try std.testing.expectError(error.BalanceNotReady, state.startBalancedWarehouseHaulDelivery(a, 2, source, destination, .dirt, 100000));
+        try state.validate(a);
+    }
+}
+
+test "warehouse balance topology toggles reset suppressed pairs while far topology preserves them" {
+    const a = std.testing.allocator;
+    var state = try testBalanceActive();
+    defer state.deinit(a);
+    const source = state.records.get(1).?.identity;
+    const destination = state.records.get(2).?.identity;
+    const pair = balance_pairs.Pair.init(source, destination);
+    const far = try state.register(a, try Geometry.fromMinimum(state.world_size, .{ 10000, 10000, 20 }, .{ 1, 1 }), .dirt);
+    try std.testing.expect(state.activeBalanceDirection(pair) != null);
+    const far_before = state.get(far.identity).?;
+    _ = try state.getPtr(far.identity).?.setEnabled(false);
+    state.warehouseChanged(far_before);
+    const far_stopped = state.get(far.identity).?;
+    _ = try state.getPtr(far.identity).?.setEnabled(true);
+    state.warehouseChanged(far_stopped);
+    try std.testing.expect(state.activeBalanceDirection(pair) != null);
+    const relay = try state.registerWithRole(a, try Geometry.fromMinimum(state.world_size, .{ 150, 100, 20 }, .{ 1, 1 }), .dirt, .requesting);
+    const before = state.get(relay.identity).?;
+    _ = try state.getPtr(relay.identity).?.setRole(.normal);
+    state.warehouseChanged(before);
+    const relay_normal = state.get(relay.identity).?;
+    _ = try state.getPtr(relay.identity).?.setRole(.requesting);
+    state.warehouseChanged(relay_normal);
+    try std.testing.expectEqual(@as(usize, 0), state.balance_state.count());
+    try std.testing.expectError(error.BalanceNotReady, state.startBalancedWarehouseHaulDelivery(a, 2, source, destination, .dirt, 100000));
+    try state.validate(a);
+}
+
+test "warehouse balance rejected admissions and allocation failures never activate or debit" {
+    const a = std.testing.allocator;
+    var checked: usize = 0;
+    for (0..24) |fail_index| {
+        var state = try testBalanceIdle();
+        defer state.deinit(a);
+        const source = state.records.get(1).?.identity;
+        const destination = state.records.get(2).?.identity;
+        const source_before = state.get(source).?;
+        const destination_before = state.get(destination).?;
+        const revision = state.revision;
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        _ = state.startBalancedWarehouseHaulDelivery(failing.allocator(), 1, source, destination, .dirt, 0) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqualDeep(source_before, state.get(source).?);
+            try std.testing.expectEqualDeep(destination_before, state.get(destination).?);
+            try std.testing.expectEqual(revision, state.revision);
+            try std.testing.expectEqual(@as(usize, 0), state.balance_state.count());
+            try std.testing.expectEqual(@as(u64, 1), state.delivery_state.next_id);
+            checked += 1;
+            continue;
+        };
+        break;
+    }
+    try std.testing.expect(checked >= 6);
 }
 
 test "warehouse registration defaults and stopped empty management preserve identity" {
@@ -948,6 +1279,7 @@ test "warehouse roles validate before registration and preserve live configurati
     var expected = before;
     expected.role = .requesting;
     expected.revision += 1;
+    expected.balance_configuration_revision += 1;
     try std.testing.expectEqualDeep(expected, record.*);
     try std.testing.expect(!try record.setRole(.requesting));
     try std.testing.expectError(error.InvalidRole, record.setRole(@enumFromInt(3)));
