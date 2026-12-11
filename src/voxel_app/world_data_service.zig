@@ -4891,9 +4891,14 @@ pub const WorldDataService = struct {
             _ = self.provider_arrival_queries.remove(source_id.id);
             return .stock_dispatched;
         }
+        if (self.provider_arrival_queries.getPtr(source_id.id)) |entry| {
+            if (entry.source.eql(source_id) and entry.quarry.destination.eql(destination_id))
+                _ = self.quarry_opportunities.revisitAdvancedOffer(&state.zones, &state.warehouses, &entry.quarry, held.quarry);
+        }
         // The real claim parked only this quarry's source. Keep this provider's
-        // passed reverse-edge prefix and consider its remaining known offers;
-        // another ready quarry can still beat the provider for this same unit.
+        // passed prefix, revisiting this edge only if a different ready FIFO
+        // head appeared. Its peers and other quarries can still beat the
+        // provider for this same unit.
         // Exhaustion takes the ordinary provider path, without waiting for the
         // parked quarry's I/O, retry or extraction slot to become ready.
         return .stock_pending;
@@ -29206,22 +29211,48 @@ fn exerciseArrivalPreferenceColdClaim(budget: usize) !void {
 
 test "automatic arrival preference continues past a cold first quarry to a ready second quarry before provider fallback" {
     for ([_]usize{ 1, 17, 256 }) |budget| {
-        try exerciseArrivalPreferenceSecondQuarry(budget, true);
-        try exerciseArrivalPreferenceSecondQuarry(budget, false);
+        try exerciseArrivalPreferenceSecondQuarry(budget, true, false);
+        try exerciseArrivalPreferenceSecondQuarry(budget, false, false);
     }
 }
 
-fn exerciseArrivalPreferenceSecondQuarry(budget: usize, ready_second: bool) !void {
+test "automatic arrival preference revisits an advanced same quarry FIFO head after a cold claim" {
+    for ([_]usize{ 1, 17, 256 }) |budget| {
+        try exerciseArrivalPreferenceSecondQuarry(budget, true, true);
+        try exerciseArrivalPreferenceSecondQuarry(budget, false, true);
+    }
+}
+
+fn exerciseArrivalPreferenceSecondQuarry(budget: usize, ready_second: bool, same_quarry: bool) !void {
     const T = AutomaticArrivalPreferenceTest;
     const W = AutomaticQuarryTest;
     const A = AutomaticWarehouseHaulTest;
-    const second_cell: [3]u32 = .{ 92, 120, 47 };
-    const world = try T.prepare(6, .both);
+    const first_cell: [3]u32 = if (same_quarry) .{ 60, 91, 47 } else T.source_cell;
+    const second_cell: [3]u32 = if (same_quarry) T.source_cell else .{ 92, 120, 47 };
+    const world = if (!same_quarry) try T.prepare(6, .both) else prepared: {
+        const fixture = try PersistenceFixture.initAutomatic(.{});
+        errdefer fixture.deinit();
+        fixture.service.setClockPaused(true);
+        const client = try fixture.service.createClient();
+        const provider = try A.warehouse(client, .{ 36, 6, 49 }, .coal, .providing);
+        try W.put(client, provider, 1);
+        try A.active(client, provider, 0);
+        const receiver = try A.warehouse(client, T.receiver_cell, .coal, .normal);
+        try W.put(client, receiver, 3);
+        for ([_][3]u32{ first_cell, second_cell }) |cell| {
+            try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .remove }));
+            try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = .coal } }));
+        }
+        try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = first_cell, .size = .{ 41, 1, 1 } } });
+        break :prepared T.World{ .fixture = fixture, .client = client, .provider = provider, .receiver = receiver };
+    };
     const f = world.fixture;
     defer f.deinit();
-    try std.testing.expectEqual(.success, try PersistenceFixture.operation(world.client, .{ .block = second_cell, .action = .remove }));
-    try std.testing.expectEqual(.success, try PersistenceFixture.operation(world.client, .{ .block = second_cell, .action = .{ .put = .coal } }));
-    try PersistenceFixture.registerZone(world.client, .{ .bounds = .{ .min = second_cell, .size = .{ 1, 1, 1 } } });
+    if (!same_quarry) {
+        try std.testing.expectEqual(.success, try PersistenceFixture.operation(world.client, .{ .block = second_cell, .action = .remove }));
+        try std.testing.expectEqual(.success, try PersistenceFixture.operation(world.client, .{ .block = second_cell, .action = .{ .put = .coal } }));
+        try PersistenceFixture.registerZone(world.client, .{ .bounds = .{ .min = second_cell, .size = .{ 1, 1, 1 } } });
+    }
     for ([_]warehouse_state.Record{ world.provider, world.receiver }) |record| _ = try W.command(world.client, record.geometry.origin, .{ .stop = record.identity });
     try QuarryJobAuthorityTest.save(f);
     try f.reopen();
@@ -29245,6 +29276,9 @@ fn exerciseArrivalPreferenceSecondQuarry(budget: usize, ready_second: bool) !voi
         world: *const T.World,
         budget: usize,
         ready_second: bool,
+        same_quarry: bool,
+        first_cell: [3]u32,
+        second_cell: [3]u32,
         seen: u2 = 0,
         provider_seen: bool = false,
         delivery: ?T.Delivery = null,
@@ -29268,19 +29302,22 @@ fn exerciseArrivalPreferenceSecondQuarry(budget: usize, ready_second: bool) !voi
                 _ = service.quarry_opportunities.run(service.allocator, &state.zones, &state.warehouses, .{ .examinations = 256, .starts = 1 }, self, retainQuarry);
                 _ = service.warehouse_haul_opportunities.run(service.allocator, &state.warehouses, 0, .{ .examinations = 256, .starts = 1 }, self, retainProvider);
             }
-            try std.testing.expectEqual(@as(u2, 3), self.seen);
+            try std.testing.expectEqual(@as(u2, if (self.same_quarry) 1 else 3), self.seen);
             try std.testing.expect(self.provider_seen);
-            const cold_id = service.layout.encodeChunkCoords(world_module.splitBlockCoords(T.source_cell)[0]);
-            const ready_id = service.layout.encodeChunkCoords(world_module.splitBlockCoords(second_cell)[0]);
+            const cold_id = service.layout.encodeChunkCoords(world_module.splitBlockCoords(self.first_cell)[0]);
+            const ready_id = service.layout.encodeChunkCoords(world_module.splitBlockCoords(self.second_cell)[0]);
             try std.testing.expect(cold_id != ready_id);
             try std.testing.expect(!state.modified_chunks.contains(cold_id));
             try std.testing.expectEqual(self.ready_second, state.modified_chunks.contains(ready_id));
-            for ([_][3]u32{ T.source_cell, second_cell }, 1..) |cell, id| {
+            const pair = try supply_geometry.bestWarehousePair(service.layout.size_in_blocks, self.world.provider.geometry, self.world.receiver.geometry);
+            try std.testing.expectEqual(@as(u64, if (self.same_quarry) 83_000 else 51_000), pair.haul.milliseconds);
+            for ([_][3]u32{ self.first_cell, self.second_cell }, 1..) |cell, index| {
+                const id = if (self.same_quarry) 1 else index;
                 const cache = try state.quarry_supply_caches.getOrPut(service.allocator, id);
                 if (!cache.found_existing) cache.value_ptr.* = .{};
                 const selected = (try cache.value_ptr.select(service.allocator, &state.zones, &state.warehouses, id, cell)).?;
                 try std.testing.expect(selected.destination.eql(self.world.receiver.identity));
-                try std.testing.expect(try quarry_jobs.arrivalMilliseconds(0, .coal, selected.haul.milliseconds) < 21_000);
+                try std.testing.expect((try quarry_jobs.arrivalMilliseconds(0, .coal, selected.haul.milliseconds)) + 30_000 < pair.haul.milliseconds);
             }
             const revision = state.warehouses.revision;
             const read_blocks = service.quarry_opportunities.stats.read_blocks;
@@ -29305,24 +29342,24 @@ fn exerciseArrivalPreferenceSecondQuarry(budget: usize, ready_second: bool) !voi
             try std.testing.expectEqual(@as(u64, @intFromBool(!self.ready_second)), service.warehouse_haul_opportunities.stats.starts);
             if (self.ready_second) {
                 try std.testing.expectEqual(.quarry, std.meta.activeTag(delivery.work));
-                try std.testing.expectEqual(@as(u64, 2), delivery.intent.source.id);
-                try std.testing.expectEqual(second_cell, delivery.work.quarry.source_cell);
+                try std.testing.expectEqual(@as(u64, if (self.same_quarry) 1 else 2), delivery.intent.source.id);
+                try std.testing.expectEqual(self.second_cell, delivery.work.quarry.source_cell);
                 try std.testing.expect(delivery.work.quarry.arrival_due_ms < 21_000);
             } else {
                 try std.testing.expectEqual(.warehouse_haul, std.meta.activeTag(delivery.work));
-                try std.testing.expectEqual(@as(u64, 51_000), delivery.work.warehouse_haul.arrival_ms);
+                try std.testing.expectEqual(pair.haul.milliseconds, delivery.work.warehouse_haul.arrival_ms);
             }
             try std.testing.expectEqual(revision + 1, state.warehouses.revision);
             try std.testing.expectEqual(@as(u16, @intFromBool(self.ready_second)), state.warehouses.get(self.world.provider.identity).?.stock);
             try std.testing.expectEqual(@as(u16, 1), state.warehouses.get(self.world.receiver.identity).?.incoming);
-            try std.testing.expect(state.zones.cellAt(T.source_cell) != null);
+            try std.testing.expect(state.zones.cellAt(self.first_cell) != null);
             try std.testing.expect(!state.modified_chunks.contains(cold_id));
-            try std.testing.expectEqual(self.ready_second, state.zones.cellAt(second_cell) == null);
+            try std.testing.expectEqual(self.ready_second, state.zones.cellAt(self.second_cell) == null);
             try state.warehouses.validate(service.allocator);
-            std.debug.print("\narrival preference candidate_quarries=2 cold_first=true ready_second={} budget={d} turns={d} cold_claims={d} quarry_starts={d} provider_starts={d}\n", .{ self.ready_second, self.budget, turns, service.quarry_opportunities.stats.read_blocks - read_blocks, service.quarry_opportunities.stats.starts, service.warehouse_haul_opportunities.stats.starts });
+            std.debug.print("\narrival preference same_quarry={} candidate_heads=2 cold_first=true ready_second={} budget={d} turns={d} cold_claims={d} quarry_starts={d} provider_starts={d}\n", .{ self.same_quarry, self.ready_second, self.budget, turns, service.quarry_opportunities.stats.read_blocks - read_blocks, service.quarry_opportunities.stats.starts, service.warehouse_haul_opportunities.stats.starts });
         }
     };
-    var interleave: Interleave = .{ .world = &restored, .budget = budget, .ready_second = ready_second };
+    var interleave: Interleave = .{ .world = &restored, .budget = budget, .ready_second = ready_second, .same_quarry = same_quarry, .first_cell = first_cell, .second_cell = second_cell };
     var call: QuarryWorkloadBenchmark.Call = .{ .context = &interleave, .run = Interleave.run };
     QuarryWorkloadBenchmark.invoke(f.service, &call);
     interleave.result catch |err| {

@@ -398,6 +398,27 @@ pub const Scheduler = struct {
         return start.cell[2] == quarry.layer.? and yielded.material == destination.material;
     }
 
+    /// A real failed claim may park one FIFO head and expose a healthy peer in
+    /// this same quarry. Revisit only its just-consumed local edge, and only
+    /// after the concrete source changed. An unchanged paused/capacity/slot
+    /// wait cannot rewind the pass or repeatedly offer the same blocked cell.
+    pub fn revisitAdvancedOffer(self: *const Scheduler, state: *const zones.State, storage: *const warehouses.State, query: *OfferQuery, previous: jobs.Start) bool {
+        if (query.cursor == 0 or previous.quarry == 0 or previous.quarry > self.quarries.items.len) return false;
+        const slot = self.by_destination.get(query.destination.id) orelse return false;
+        const retained = &self.destinations[slot];
+        if (retained.record == null or !retained.record.?.identity.eql(query.destination) or query.cursor > retained.quarries.items.len or
+            retained.quarries.items[query.cursor - 1] != previous.quarry) return false;
+        const destination = storage.get(query.destination) orelse return false;
+        const quarry = &self.quarries.items[@intCast(previous.quarry - 1)];
+        const source_index = quarry.heads[materialIndex(destination.material)];
+        if (source_index == nil) return false;
+        const cell = quarry.sources.items[source_index].cell;
+        if (std.meta.eql(cell, previous.cell) or
+            !self.readyOffer(state, storage, .{ .id = storage.delivery_state.next_id, .quarry = previous.quarry, .cell = cell }, query.destination)) return false;
+        query.cursor -= 1;
+        return true;
+    }
+
     pub fn chargeArrivalLookup(self: *Scheduler, work: usize) void {
         self.arrival_lookup_examinations +|= work;
     }
@@ -968,7 +989,8 @@ test "quarry ready offers visit one local edge without extracting and apply real
     try std.testing.expectEqual(Attempt.read, blocked);
     try std.testing.expect(world.scheduler.applyOfferAttempt(TestWorld.a, &world.zones_state, offered, blocked));
     try std.testing.expect(!world.scheduler.readyOffer(&world.zones_state, &world.warehouse_state, offered, destination.identity));
-    query.cursor = 0;
+    try std.testing.expect(world.scheduler.revisitAdvancedOffer(&world.zones_state, &world.warehouse_state, &query, offered));
+    try std.testing.expectEqual(@as(usize, 0), query.cursor);
     const healthy = world.scheduler.readyOfferStep(&world.zones_state, &world.warehouse_state, &query).candidate;
     try std.testing.expectEqual(second, healthy.cell);
     world.blocked = null;
@@ -994,6 +1016,27 @@ test "quarry ready offers visit one local edge without extracting and apply real
     try std.testing.expectEqual(@as(u64, 2), world.scheduler.stats.starts);
     try std.testing.expect(world.zones_state.cellAt(first) == null);
     try world.warehouse_state.validate(TestWorld.a);
+}
+
+test "quarry offer continuation does not revisit an unchanged paused stopped capacity or extraction slot wait" {
+    for ([_]Attempt{ .paused, .stopped, .capacity, .no_slot, .arrival_pending }) |result| {
+        var world = try TestWorld.init();
+        defer world.deinit();
+        const quarry = try world.quarry(.{ 450, 450, 20 }, 2, .stone);
+        const destination = try world.warehouse(.{ 500, 450, 20 }, .crushed_stone, 1);
+        try world.warehouse_state.getPtr(destination.identity).?.put(.crushed_stone, 3);
+        world.scheduler.warehouseChanged(world.warehouse_state.get(destination.identity).?);
+        const next: zones.Cell = .{ quarry.bounds.min[0] + 1, quarry.bounds.min[1], quarry.bounds.min[2] };
+        try world.retainOffer(quarry, destination.identity, &.{ quarry.bounds.min, next });
+        var query: OfferQuery = .{ .destination = destination.identity };
+        const first = world.scheduler.readyOfferStep(&world.zones_state, &world.warehouse_state, &query).candidate;
+        try std.testing.expect(world.scheduler.applyOfferAttempt(TestWorld.a, &world.zones_state, first, result));
+        try std.testing.expect(!world.scheduler.revisitAdvancedOffer(&world.zones_state, &world.warehouse_state, &query, first));
+        try std.testing.expectEqual(@as(usize, 1), query.cursor);
+        try std.testing.expectEqual(OfferStep.done, world.scheduler.readyOfferStep(&world.zones_state, &world.warehouse_state, &query));
+        try std.testing.expect(world.zones_state.cellAt(quarry.bounds.min) != null);
+        try std.testing.expectEqual(@as(u64, 0), world.scheduler.stats.starts);
+    }
 }
 
 test "quarry ready offers skip unknown blocked stopped occupied and stale sources and only cover a normal last unit" {
