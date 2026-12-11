@@ -24,6 +24,7 @@ pub const Tool = struct {
     dialog: ?Dialog = null,
     hold: ?Hold = null,
     pending_dialog: ?u64 = null,
+    pending_role_change: ?commands.Identity = null,
     pending_dialog_closed: bool = false,
     pending_player: ?u64 = null,
     pending_player_sequence: ?u64 = null,
