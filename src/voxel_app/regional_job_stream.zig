@@ -1,4 +1,4 @@
-//! Disposable regional observation of accepted quarry and construction work.
+//! Disposable regional observation of accepted supply and construction work.
 //! The shared index and its revisions do not participate in resource accounting.
 const std = @import("std");
 const layout_module = @import("engine");
@@ -9,8 +9,8 @@ const supply_geometry = @import("supply_geometry.zig");
 pub const RegionId = @import("consts.zig").ChunkId;
 pub const ObjectIdentity = deliveries.Identity;
 pub const Identity = struct { world_session: u64, id: u64 };
-/// Extraction/haul progress is committed by quarry authority. Construction stays
-/// accepted throughout travel/mounting; its presentation uses the saved schedule.
+/// Extraction/haul progress is committed by quarry authority. Construction and
+/// warehouse hauls stay accepted until authority commits their final handover.
 pub const Status = enum(u8) { extracting, hauling, accepted, completed, cancelled };
 pub const Phase = enum { extracting, hauling, traveling, mounting, awaiting_authority, completed, cancelled };
 pub const CancellationRefund = enum(u8) { returned_to_source, source_missing };
@@ -41,13 +41,23 @@ pub const Construction = struct {
     resolved_ms: ?u64 = null,
     refund: ?CancellationRefund = null,
 };
+/// Only accepted identities, endpoints and times cross the observation boundary.
+/// Handling animation has no authority phase, timestamp, reservation or tariff.
+pub const WarehouseHaul = struct {
+    source: ObjectIdentity,
+    destination: ObjectIdentity,
+    pickup: zones.Cell,
+    dropoff: zones.Cell,
+    dispatch_ms: u64,
+    arrival_ms: u64,
+};
 pub const Record = struct {
     identity: Identity,
     material: deliveries.BlockType,
     quantity: u16,
     cargo: u16,
     status: Status,
-    work: union(enum) { quarry: Quarry, construction: Construction },
+    work: union(enum) { quarry: Quarry, construction: Construction, warehouse_haul: WarehouseHaul },
 
     pub fn fromQuarry(delivery: deliveries.Delivery, bounds: zones.Bounds, geometry: warehouse_layout.Geometry) Record {
         const job = delivery.work.quarry;
@@ -94,6 +104,25 @@ pub const Record = struct {
         };
     }
 
+    pub fn fromWarehouseHaul(delivery: deliveries.Delivery) Record {
+        const job = delivery.work.warehouse_haul;
+        return .{
+            .identity = .{ .world_session = delivery.intent.source.world_session, .id = delivery.id },
+            .material = delivery.intent.material,
+            .quantity = delivery.intent.quantity,
+            .cargo = delivery.cargo,
+            .status = .accepted,
+            .work = .{ .warehouse_haul = .{
+                .source = delivery.intent.source,
+                .destination = delivery.intent.destination,
+                .pickup = job.pickup,
+                .dropoff = job.dropoff,
+                .dispatch_ms = job.dispatch_ms,
+                .arrival_ms = job.arrival_ms,
+            } },
+        };
+    }
+
     pub fn terminal(self: Record) bool {
         return self.status == .completed or self.status == .cancelled;
     }
@@ -102,6 +131,7 @@ pub const Record = struct {
         return switch (self.work) {
             .quarry => |job| .{ job.source_cell, job.endpoint },
             .construction => |job| .{ job.pickup, job.target },
+            .warehouse_haul => |job| .{ job.pickup, job.dropoff },
         };
     }
 
@@ -118,17 +148,21 @@ pub const Record = struct {
             .hauling => .hauling,
             .completed => .completed,
             .cancelled => .cancelled,
-            .accepted => blk: {
-                const job = self.work.construction;
-                break :blk if (milliseconds < job.arrival_ms) .traveling else if (milliseconds < job.finish_ms) .mounting else .awaiting_authority;
+            .accepted => switch (self.work) {
+                .construction => |job| if (milliseconds < job.arrival_ms) .traveling else if (milliseconds < job.finish_ms) .mounting else .awaiting_authority,
+                .warehouse_haul => |job| if (milliseconds < job.arrival_ms) .traveling else .awaiting_authority,
+                .quarry => unreachable,
             },
         };
     }
 
     pub fn matchesSession(self: Record, session: u64) bool {
-        if (self.identity.world_session != session or self.identity.id == 0) return false;
+        if (session == 0 or self.identity.world_session != session or self.identity.id == 0 or
+            !self.material.canStoreInWarehouse() or self.quantity != 1 or
+            self.cargo != (if (self.terminal()) @as(u16, 0) else self.quantity)) return false;
         return switch (self.work) {
             .quarry => |job| job.quarry.world_session == session and job.destination.world_session == session and
+                job.quarry.kind == .quarry and job.destination.kind == .warehouse and
                 (self.status == .extracting or self.status == .hauling or self.status == .completed),
             .construction => |job| job.warehouse.world_session == session and job.site.world_session == session and
                 job.warehouse.kind == .warehouse and job.site.kind == .construction and
@@ -139,6 +173,13 @@ pub const Record = struct {
                     .cancelled => job.resolved_ms != null and job.resolved_ms.? >= job.finish_ms and job.refund != null,
                     else => false,
                 }),
+            .warehouse_haul => |job| job.source.world_session == session and job.destination.world_session == session and
+                job.source.kind == .warehouse and job.destination.kind == .warehouse and
+                job.source.id != 0 and job.destination.id != 0 and job.source.id != job.destination.id and
+                job.source.lifetime != 0 and job.destination.lifetime != 0 and
+                job.arrival_ms >= job.dispatch_ms and
+                (std.meta.eql(job.pickup, job.dropoff) == (job.arrival_ms == job.dispatch_ms)) and
+                (self.status == .accepted or self.status == .completed),
         };
     }
 };
@@ -450,7 +491,7 @@ pub const Index = struct {
     pub fn complete(self: *Index, a: std.mem.Allocator, id: u64) !void {
         if (!self.valid) return;
         const entry = self.jobs.get(id) orelse return;
-        std.debug.assert(entry.record.work == .quarry);
+        std.debug.assert(entry.record.work == .quarry or entry.record.work == .warehouse_haul);
         var value = entry.record;
         value.status = .completed;
         value.cargo = 0;

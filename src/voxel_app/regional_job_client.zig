@@ -1187,6 +1187,134 @@ fn constructionTestRecord(id: u64) stream.Record {
     });
 }
 
+fn warehouseHaulTestRecord(id: u64) stream.Record {
+    const pickup = [3]u32{ 0, 8, 40 };
+    const dropoff = [3]u32{ 112, 72, 64 };
+    const travel = @import("supply_geometry.zig").haul(.{ 256, 256, 128 }, pickup, dropoff) catch unreachable;
+    return .fromWarehouseHaul(.{
+        .id = id,
+        .intent = .{
+            .source = .{ .world_session = 7, .kind = .warehouse, .id = 3, .lifetime = 31 },
+            .destination = .{ .world_session = 7, .kind = .warehouse, .id = 4, .lifetime = 42 },
+            .material = .clay,
+            .quantity = 1,
+        },
+        .cargo = 1,
+        .remaining_promise = 1,
+        .work = .{ .warehouse_haul = .{
+            .pickup = pickup,
+            .dropoff = dropoff,
+            .dispatch_ms = 1000,
+            .arrival_ms = 1000 + travel.milliseconds,
+            .food_cost = travel.food,
+        } },
+    });
+}
+
+test "regional warehouse haul DTO validates typed identities cargo material status and accepted schedule" {
+    const record = warehouseHaulTestRecord(1);
+    try std.testing.expect(record.matchesSession(7));
+    try std.testing.expect(!record.matchesSession(8));
+    try std.testing.expectEqual(.accepted, record.status);
+    try std.testing.expectEqual(.clay, record.material);
+    try std.testing.expectEqualDeep([2][3]u32{ .{ 0, 8, 40 }, .{ 112, 72, 64 } }, record.endpoints());
+    const Fault = enum { source_kind, destination_kind, source_session, destination_session, source_id, destination_id, same_warehouse, source_lifetime, destination_lifetime, material, quantity, cargo, status, reversed_schedule, empty_flight };
+    for (std.enums.values(Fault)) |fault| {
+        var invalid = record;
+        const job = &invalid.work.warehouse_haul;
+        switch (fault) {
+            .source_kind => job.source.kind = .quarry,
+            .destination_kind => job.destination.kind = .construction,
+            .source_session => job.source.world_session += 1,
+            .destination_session => job.destination.world_session += 1,
+            .source_id => job.source.id = 0,
+            .destination_id => job.destination.id = 0,
+            .same_warehouse => job.destination.id = job.source.id,
+            .source_lifetime => job.source.lifetime = 0,
+            .destination_lifetime => job.destination.lifetime = 0,
+            .material => invalid.material = .none,
+            .quantity => invalid.quantity = 2,
+            .cargo => invalid.cargo = 0,
+            .status => invalid.status = .hauling,
+            .reversed_schedule => job.arrival_ms = job.dispatch_ms - 1,
+            .empty_flight => job.arrival_ms = job.dispatch_ms,
+        }
+        try std.testing.expect(!invalid.matchesSession(7));
+    }
+    var immediate = record;
+    immediate.work.warehouse_haul.dropoff = immediate.work.warehouse_haul.pickup;
+    try std.testing.expect(!immediate.matchesSession(7));
+    immediate.work.warehouse_haul.arrival_ms = immediate.work.warehouse_haul.dispatch_ms;
+    try std.testing.expect(immediate.matchesSession(7));
+    immediate.status = .completed;
+    try std.testing.expect(!immediate.matchesSession(7));
+    immediate.cargo = 0;
+    try std.testing.expect(immediate.matchesSession(7));
+    immediate.status = .cancelled;
+    try std.testing.expect(!immediate.matchesSession(7));
+}
+
+test "regional warehouse haul middle-only joins resyncs and arbitrary endpoint interest retire only on committed handover" {
+    const a = std.testing.allocator;
+    const world = try @import("engine").WorldLayout.init(.{ .size_in_chunks = .{ 8, 8, 4 } });
+    const record = warehouseHaulTestRecord(1);
+    const middle = world.encodeChunkCoords(.{ 2, 1, 1 });
+    var endpoint_keys: [2]stream.RegionId = undefined;
+    const endpoints = stream.endpointRegions(&world, record, &endpoint_keys);
+    try std.testing.expect(std.mem.indexOfScalar(stream.RegionId, endpoints, middle) == null);
+    var index: stream.Index = .{};
+    defer index.deinit(a);
+    var cache: Cache = .{};
+    defer cache.deinit(a);
+    _ = cache.acceptSession(7);
+    try index.watch(a, middle);
+    try cache.subscribe(a, middle, 1);
+    try applyCurrent(&cache, &index, middle);
+    try index.upsertFlight(a, &world, record);
+    try applyCurrent(&cache, &index, middle);
+    try std.testing.expectEqualDeep(record, cache.jobs.get(record.identity).?.record);
+    try std.testing.expectEqual(.accepted_change, cache.jobs.get(record.identity).?.first_seen);
+    try std.testing.expectEqual(@as(usize, 1), cache.jobs.get(record.identity).?.references);
+
+    const arrival = record.work.warehouse_haul.arrival_ms;
+    const cut = index.cut;
+    for ([_]u64{ 1000, arrival - 1, arrival, arrival + 99_999 }) |milliseconds| {
+        cache.acceptTime(.{ .time = .{ .milliseconds = milliseconds }, .paused = false, .serial = milliseconds });
+        try std.testing.expectEqualDeep(record, cache.jobs.get(record.identity).?.record);
+        try std.testing.expectEqual(cut, index.cut);
+        try std.testing.expectEqual(@as(usize, 0), cache.departure_count);
+    }
+    try std.testing.expectEqual(.awaiting_authority, record.phaseAt(arrival + 99_999));
+    try cache.subscribe(a, middle, 2);
+    try std.testing.expectEqual(.resync, cache.departureAt(0).reason);
+    cache.clearDepartures();
+    try applyCurrent(&cache, &index, middle);
+    try std.testing.expectEqual(.baseline, cache.jobs.get(record.identity).?.first_seen);
+    for (endpoints) |key| {
+        try index.watch(a, key);
+        try cache.subscribe(a, key, 1);
+        try applyCurrent(&cache, &index, key);
+    }
+    try std.testing.expectEqual(@as(usize, 3), cache.jobs.get(record.identity).?.references);
+    cache.leave(a, middle, 2);
+    try std.testing.expectEqual(@as(usize, 2), cache.jobs.get(record.identity).?.references);
+    try std.testing.expectEqual(@as(usize, 0), cache.departure_count);
+    try cache.subscribe(a, middle, 3);
+    try applyCurrent(&cache, &index, middle);
+    try std.testing.expectEqual(@as(usize, 3), cache.jobs.get(record.identity).?.references);
+    try index.complete(a, record.identity.id);
+    try applyCurrent(&cache, &index, endpoints[1]);
+    try std.testing.expectEqual(.completed, cache.jobs.get(record.identity).?.record.status);
+    try std.testing.expectEqual(@as(usize, 1), cache.departure_count);
+    try applyCurrent(&cache, &index, middle);
+    try applyCurrent(&cache, &index, endpoints[0]);
+    try std.testing.expectEqual(@as(u32, 0), cache.jobs.count());
+    try std.testing.expectEqual(@as(usize, 1), cache.departure_count);
+    try std.testing.expectEqual(.completed, cache.departureAt(0).reason);
+    try std.testing.expectEqual(@as(u16, 0), cache.departureAt(0).record.cargo);
+    try std.testing.expect(cache.departureAt(0).record.matchesSession(7));
+}
+
 test "regional construction accepted schedules derive travel mounting and pending authority on common clock" {
     const a = std.testing.allocator;
     var index: stream.Index = .{};
@@ -1416,6 +1544,7 @@ test "cargo transit regional flight references deduplicate both job kinds and re
                 job.pickup = .{ 0, 8, 40 };
                 job.target = .{ 112, 72, 64 };
             },
+            .warehouse_haul => unreachable,
         }
         var keys: std.ArrayList(stream.RegionId) = .empty;
         defer keys.deinit(a);

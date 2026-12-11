@@ -659,8 +659,7 @@ Remaining supply-range policies belong to **SIM-17** and **WH-03**.
 
 ## Warehouse roles and balancing
 
-The author's warehouse-role notes describe planned inter-warehouse behavior. These roles
-are not implemented and do not change the first quarry prototype's scope. All roles accept
+The implemented warehouse roles govern inter-warehouse deliveries. All roles accept
 eligible goods from extraction and production and supply production and construction;
 their differences concern warehouse-to-warehouse transfers:
 
@@ -697,23 +696,34 @@ save each pair's active direction even between flights; restore it rather than i
 it from cargo in transit. New pairs default to idle. Endpoint role, material, enabled-state
 or active-count changes, and loss of the eligible neighbor link, reset the pair to idle
 under the spec's hysteresis contract. [Allocation applies to known, ready contenders](../specs/features/warehouse-balancing.md#clarifications).
-At a scarce source, give construction sites and requesting warehouses turns by object
-across restocks; prefer ready construction if tracking those turns proves too costly.
+At a scarce source, construction sites and requesting warehouses take turns by object
+across restocks. The implementation reuses retained source links with a bounded cursor;
+the construction-first fallback was not needed. This cursor restarts on reopen, while
+accepted cargo, reservations and schedules are durable.
 For the last missing block at a normal warehouse, choose a ready quarry over a ready
 provider only when extraction plus haul delivers the block more than 30 simulation
-seconds earlier. Directed replenishment stops once stock plus accepted incoming reaches
-the receiver's target. When a normal warehouse with zero active pallets balances with
+seconds earlier; exactly 30 seconds of savings keeps the provider. Directed replenishment
+stops once stock plus accepted incoming reaches the receiver's target. When a normal
+warehouse with zero active pallets balances with
 normal neighbors, choose the lowest projected fill fraction, then the nearest center.
 
 Each inter-warehouse trip carries one block. Players choose the material and role in the
 same creation dialog, with Normal preselected. They may change the role of an operating
 warehouse for new assignments. Accepted shipments finish in both directions. Clients fit
-loading and unloading into the accepted travel time and shorten the gestures on short
-trips. A shared halo cell can be both endpoints: handover is then due at acceptance's
-simulation time with the ordinary reservation and exactly-once accounting, no minimum
+loading and unloading into the accepted travel time, holding each endpoint for
+`min(100 ms, trip duration / 4)` and interpolating through the remaining interval.
+These holds only affect presentation. A shared halo cell can be both endpoints: handover
+is then due at acceptance's simulation time with the ordinary reservation and exactly-once
+accounting, no minimum
 duration, flight or mandatory gestures. All destinations share the sending warehouse's [dispatch interval](../specs/features/warehouse-balancing.md#dispatch-interval).
-The minimum interval is one simulation second for every warehouse, including a normal
-warehouse sending its remaining stock after the player disables its last pallet.
+The minimum interval is 1,000 simulation milliseconds for every source and all its
+destinations, including a normal warehouse sending remaining stock after the player
+disables its last pallet. Idle time earns no extra departures. Stop/Enable, role and pallet
+edits, and save/reopen preserve the deadline. Accepted work completes without an observer;
+middle-only clients reconstruct its position from the shared regional cargo stream.
+The [validation record](validation/warehouse-balancing.md) maps the feature's tests and
+component measurements. The 100,000-job target is worldwide concurrent work, with only
+the locally observed subset prepared for rendering.
 
 ## Automated extraction and delivery to storage
 

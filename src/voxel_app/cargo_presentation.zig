@@ -6,6 +6,9 @@ const Time = @import("world_clock.zig").Time;
 /// Regional check packets refresh on a 250 ms awake-clock deadline, even when
 /// simulation time advances slowly. Allow one extra period for delivery jitter.
 pub const maximum_extrapolation_ms = 2 * stream.refresh_ms;
+/// Endpoint holds share the accepted haul interval. Even the shortest positive
+/// trip retains at least half its duration for flight; an empty trip is hidden.
+pub const warehouse_handling_ms: f64 = 100;
 
 pub const Clock = struct {
     reference: ?stream.TimeReference = null,
@@ -76,6 +79,7 @@ pub const Clock = struct {
 /// the authority has a visible carried object; deadlines never retire it.
 pub fn positionAt(record: stream.Record, world_size: [3]u32, time: Time) ?[3]f64 {
     if (record.cargo == 0 or record.terminal()) return null;
+    var handling_ms: f64 = 0;
     const departure, const arrival = switch (record.work) {
         .quarry => |job| blk: {
             if (record.status != .hauling) return null;
@@ -85,13 +89,19 @@ pub fn positionAt(record: stream.Record, world_size: [3]u32, time: Time) ?[3]f64
             if (record.status != .accepted) return null;
             break :blk .{ job.dispatch_ms, job.arrival_ms };
         },
+        .warehouse_haul => |job| blk: {
+            if (record.status != .accepted or job.arrival_ms <= job.dispatch_ms) return null;
+            handling_ms = @min(warehouse_handling_ms, @as(f64, @floatFromInt(job.arrival_ms - job.dispatch_ms)) / 4);
+            break :blk .{ job.dispatch_ms, job.arrival_ms };
+        },
     };
     const fraction: f64 = if (time.milliseconds >= arrival or arrival <= departure)
         1
     else if (time.milliseconds < departure)
         0
     else
-        (@as(f64, @floatFromInt(time.milliseconds - departure)) + @as(f64, @floatFromInt(time.sub_ms_ns)) / std.time.ns_per_ms) / @as(f64, @floatFromInt(arrival - departure));
+        std.math.clamp((@as(f64, @floatFromInt(time.milliseconds - departure)) + @as(f64, @floatFromInt(time.sub_ms_ns)) / std.time.ns_per_ms - handling_ms) /
+            (@as(f64, @floatFromInt(arrival - departure)) - 2 * handling_ms), 0, 1);
     const flight = record.flight(world_size) catch return null;
     return flight.pointAt(fraction);
 }
@@ -251,4 +261,65 @@ test "cargo presentation coincident and fractional long-lived schedules retain e
     for ([_]u64{ base, base + 3000, std.math.maxInt(u64) }) |time| try std.testing.expectEqual([3]f64{ 64.5, 10.5, 20.5 }, positionAt(record, size, .{ .milliseconds = time }).?);
     record.work.construction.arrival_ms = record.work.construction.dispatch_ms;
     try std.testing.expectEqual([3]f64{ 64.5, 10.5, 20.5 }, positionAt(record, size, .{ .milliseconds = base }).?);
+}
+
+fn warehouseHaulForTest() stream.Record {
+    const construction = constructionForTest();
+    return .{
+        .identity = construction.identity,
+        .material = .clay,
+        .quantity = 1,
+        .cargo = 1,
+        .status = .accepted,
+        .work = .{ .warehouse_haul = .{
+            .source = construction.work.construction.warehouse,
+            .destination = .{ .world_session = 1, .kind = .warehouse, .id = 3, .lifetime = 3 },
+            .pickup = .{ 127, 10, 20 },
+            .dropoff = .{ 1, 14, 24 },
+            .dispatch_ms = 1000,
+            .arrival_ms = 5000,
+        } },
+    };
+}
+
+test "cargo presentation warehouse haul fits endpoint handling and direct flight inside acceptance then holds for authority" {
+    const size = [3]u32{ 128, 128, 128 };
+    var record = warehouseHaulForTest();
+    // Loading and unloading each hold for 100 ms within this four-second trip.
+    for ([_]u64{ 500, 1000, 1050, 1100 }) |time| {
+        try std.testing.expectEqual([3]f64{ 127.5, 10.5, 20.5 }, positionAt(record, size, .{ .milliseconds = time }).?);
+    }
+    try std.testing.expectEqual([3]f64{ 128.5, 12.5, 22.5 }, positionAt(record, size, .{ .milliseconds = 3000 }).?);
+    for ([_]u64{ 4900, 4950, 5000, 999_999 }) |time| {
+        try std.testing.expectEqual([3]f64{ 129.5, 14.5, 24.5 }, positionAt(record, size, .{ .milliseconds = time }).?);
+    }
+    try std.testing.expectEqual(.awaiting_authority, record.phaseAt(999_999));
+    try std.testing.expectEqual(@as(u16, 1), record.cargo);
+    record.status = .completed;
+    record.cargo = 0;
+    try std.testing.expectEqual(null, positionAt(record, size, .{ .milliseconds = 5000 }));
+    record.status = .accepted;
+    try std.testing.expectEqual(null, positionAt(record, size, .{ .milliseconds = 3000 }));
+}
+
+test "cargo presentation warehouse short trips scale handling without adding duration and empty shared halos stay invisible" {
+    const size = [3]u32{ 128, 128, 128 };
+    var record = warehouseHaulForTest();
+    record.work.warehouse_haul.arrival_ms = 1001;
+    // The one-ms trip uses quarter-ms holds and a half-ms flight, preserving
+    // sub-ms presentation even on a long-lived simulation clock.
+    const base: u64 = 1 << 60;
+    record.work.warehouse_haul.dispatch_ms += base;
+    record.work.warehouse_haul.arrival_ms += base;
+    try std.testing.expectEqual([3]f64{ 127.5, 10.5, 20.5 }, positionAt(record, size, .{ .milliseconds = base + 1000, .sub_ms_ns = 250_000 }).?);
+    try std.testing.expectEqual([3]f64{ 128.5, 12.5, 22.5 }, positionAt(record, size, .{ .milliseconds = base + 1000, .sub_ms_ns = 500_000 }).?);
+    try std.testing.expectEqual([3]f64{ 129.5, 14.5, 24.5 }, positionAt(record, size, .{ .milliseconds = base + 1000, .sub_ms_ns = 750_000 }).?);
+    try std.testing.expectEqual([3]f64{ 129.5, 14.5, 24.5 }, positionAt(record, size, .{ .milliseconds = base + 1001 }).?);
+    record.work.warehouse_haul.dropoff = record.work.warehouse_haul.pickup;
+    record.work.warehouse_haul.arrival_ms = record.work.warehouse_haul.dispatch_ms;
+    for ([_]u64{ 0, base + 1000, std.math.maxInt(u64) }) |time| {
+        try std.testing.expectEqual(null, positionAt(record, size, .{ .milliseconds = time }));
+    }
+    try std.testing.expectEqual(.accepted, record.status);
+    try std.testing.expectEqual(@as(u16, 1), record.cargo);
 }
