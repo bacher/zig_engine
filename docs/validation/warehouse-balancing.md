@@ -67,7 +67,7 @@ criteria where they exercise the same coherent transition; counts across targets
 | AC18: same-cell handover/retry/deadline | [warehouse_state.zig](../../src/voxel_app/warehouse_state.zig): `warehouse haul shared side cell is due at dispatch and retains cooldown without live cargo`; [world_data_service.zig](../../src/voxel_app/world_data_service.zig): `warehouse haul zero duration completes once at dispatch time and successful departures alone set source cooldown`; [cargo_presentation.zig](../../src/voxel_app/cargo_presentation.zig): `cargo presentation warehouse short trips scale handling without adding duration and empty shared halos stay invisible`. |
 | AC19: terrain-independent minimum-time endpoint pair/ties | [supply_geometry.zig](../../src/voxel_app/supply_geometry.zig): `warehouse haul geometry globally minimizes side pair and canonical wrapped tuple`; [world_data_service.zig](../../src/voxel_app/world_data_service.zig): `warehouse haul explicit requests cannot bypass authoritative normal relay geometry`. The endpoint selector accepts geometry alone; there is no terrain/floor/road reader. |
 
-The [main.zig](../../src/voxel_app/main.zig) regression `cargo render Game time-only projection respects slowdown menu pause and late mounting in both control modes`
+The [main.zig](../../src/voxel_app/main.zig) regression `cargo render Game time-only projection respects slowdown pause and late construction or warehouse handovers in both control modes`
 additionally exercises
 ordinary package application, shared cargo batch preparation, controlled simulation time
 and local pause. These CPU fixtures do not stand in for human-played smoke testing, a GPU
