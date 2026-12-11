@@ -74,6 +74,8 @@ const DestinationQuery = struct {
     snapshot: ?warehouses.Record,
     verified: bool = false,
     source_projected: u16,
+    source_certified: bool = false,
+    source_varied: bool = false,
     activation_map: bool,
     activation_dirty: bool = false,
     activation_change_floor: u16 = warehouses.layout.max_stock + 1,
@@ -92,6 +94,11 @@ const SourceQuery = struct {
     checked_ms: u64,
     next_ready_ms: ?u64 = null,
     normal_peer_ceiling: ?u16 = null,
+    /// The bitset initializes this bounded, query-local table lazily. A peer's
+    /// exclusion depends on its preferred alternative remaining ready and
+    /// better; notifications validate that certificate without walking peers.
+    alternative_dependencies: [(warehouses.balance_pairs.max_warehouses + 63) / 64]u64 = @splat(0),
+    alternative_ceilings: [warehouses.balance_pairs.max_warehouses]u16 = undefined,
     remaining: usize,
     spatial: ?balance.Query = null,
     cursor: usize = 0,
@@ -432,6 +439,7 @@ pub const Scheduler = struct {
     /// at most 64 machine words at the worldwide registration cap, with no
     /// per-source callback, allocation, geometry query or deadline mutation.
     fn rankingChanged(self: *Scheduler, destination: u32) void {
+        self.peerAlternativeChanged(destination);
         const start = @as(usize, destination) * self.words;
         for (self.ranking_dirty, self.reverse[start..][0..self.words]) |*dirty, sources| dirty.* |= sources;
         self.stats.notification_words +|= self.words;
@@ -453,16 +461,14 @@ pub const Scheduler = struct {
             self.forward[self.bit(query.owner, slot)] & mask(slot) == 0) return;
         const source = node.record orelse return;
         const candidate = self.nodes[slot].record orelse return;
-        if (query.activation_map) {
-            const could_win = query.best == nil or query.best == slot or blk: {
+        if (query.activation_map) if (normalActivation(query.storage, source, candidate)) |at| {
+            query.activation_dirty = true;
+            const could_win = query.best == nil or (query.best != slot and blk: {
                 const current = self.nodes[query.best].record orelse break :blk true;
                 break :blk self.destinationLess(source, candidate, current);
-            };
-            if (could_win) if (normalActivation(query.storage, source, candidate)) |at| {
-                query.activation_dirty = true;
-                query.activation_change_floor = @min(query.activation_change_floor, at);
-            };
-        }
+            });
+            if (could_win) query.activation_change_floor = @min(query.activation_change_floor, at);
+        };
         const can_send = maySend(query.storage, source, candidate);
         if (query.best == slot) {
             const worsened = if (query.snapshot) |old| can_send and self.destinationLess(source, old, candidate) else false;
@@ -476,6 +482,8 @@ pub const Scheduler = struct {
                 query.activation_dirty = false;
                 query.activation_change_floor = warehouses.layout.max_stock + 1;
                 query.source_projected = source.stock + source.incoming;
+                query.source_certified = false;
+                query.source_varied = false;
                 query.best = if (can_send) slot else nil;
                 query.snapshot = if (can_send) candidate else null;
                 self.selection_query = null;
@@ -540,6 +548,8 @@ pub const Scheduler = struct {
         query.activation_dirty = false;
         query.activation_change_floor = warehouses.layout.max_stock + 1;
         query.source_projected = source.stock + source.incoming;
+        query.source_certified = false;
+        query.source_varied = false;
         self.selection_query = null;
     }
     fn stepDestination(self: *Scheduler, storage: *const warehouses.State, slot: u32) DestinationStep {
@@ -551,6 +561,7 @@ pub const Scheduler = struct {
         }
         const query = &self.destination_query.?;
         if (query.generation != storage.balance_topology.generation) return .invalidated;
+        if (!query.source_certified and source.stock + source.incoming != query.source_projected) query.source_varied = true;
         if (!query.verified) {
             if (query.pending != 0) {
                 const other: u32 = @intCast((query.cursor - 1) * 64 + @ctz(query.pending));
@@ -591,12 +602,28 @@ pub const Scheduler = struct {
             self.resetRanking(slot);
         }
         const projected = source.stock + source.incoming;
-        if (query.activation_map and projected != query.source_projected) {
-            if (query.activation_dirty and projected >= query.activation_change_floor) {
-                self.resetDestinationPass(source);
-                return .pending;
+        if (query.activation_map and !query.source_certified and !query.source_varied and projected == query.source_projected) query.source_certified = true;
+        if (query.activation_map and (!query.source_certified or projected != query.source_projected)) {
+            if (query.activation_dirty) {
+                const old_winner_ready = if (query.best != nil and self.nodes[query.best].record != null)
+                    maySend(storage, source, self.nodes[query.best].record.?)
+                else
+                    false;
+                // Losing the winner needs a fresh fallback check. Otherwise
+                // changed alternatives below its fixed priority can be ignored
+                // until source fill reaches an improving activation boundary.
+                if (!old_winner_ready or projected >= query.activation_change_floor) {
+                    if (!old_winner_ready) query.best = nil;
+                    self.resetDestinationPass(source);
+                    return .pending;
+                }
             }
-            const next = query.activations[projected];
+            var next = query.activations[projected];
+            // A receiver may have improved its activation since this table was
+            // built. Its live retained winner is still a valid lower bound.
+            if (query.best != nil and self.nodes[query.best].record != null and maySend(storage, source, self.nodes[query.best].record.?)) {
+                if (next == nil or self.nodes[next].record == null or self.destinationLess(source, self.nodes[query.best].record.?, self.nodes[next].record.?)) next = query.best;
+            }
             if (next != query.best) {
                 query.best = next;
                 query.snapshot = if (next != nil) self.nodes[next].record else null;
@@ -604,6 +631,7 @@ pub const Scheduler = struct {
                 if (next != nil) self.nodes[slot].offer = next;
             }
             query.source_projected = projected;
+            query.source_certified = true;
         }
         if (query.best == nil) return .empty;
         const destination = self.nodes[query.best].record orelse return .empty;
@@ -854,7 +882,12 @@ pub const Scheduler = struct {
         if (candidate.role == .normal and destination.role == .normal) {
             if (self.nodes[slot].generation == null or self.nodes[slot].generation.? != query.topology_generation or self.forward[self.bit(slot, destination_slot)] & mask(destination_slot) == 0) return;
         }
-        if (!maySend(query.storage, candidate, destination) or self.prefersOtherOffer(query.storage, slot, destination_slot, query.checked_ms)) {
+        if (!maySend(query.storage, candidate, destination)) {
+            self.rememberNormalPeer(query.storage, slot, destination, query.checked_ms);
+            return;
+        }
+        if (self.prefersOtherOffer(query.storage, slot, destination_slot, query.checked_ms)) {
+            self.rememberAlternativePeer(query.storage, slot, destination);
             self.rememberNormalPeer(query.storage, slot, destination, query.checked_ms);
             return;
         }
@@ -927,6 +960,50 @@ pub const Scheduler = struct {
         const ceiling = low - 1;
         query.normal_peer_ceiling = if (query.normal_peer_ceiling) |previous| @max(previous, ceiling) else ceiling;
     }
+    fn alternativePreferredAt(self: *const Scheduler, storage: *const warehouses.State, slot: u32, alternative: warehouses.Record, destination: warehouses.Record, projected: u16) bool {
+        const source = self.nodes[slot].record.?;
+        var candidate = alternative;
+        candidate.stock = projected;
+        candidate.incoming = 0;
+        var fill = balance.Fill.fromRecord(candidate);
+        // Physical room is checked directly when this receiver changes. Keep
+        // its independent policy threshold valid when refund room changes.
+        fill.room = 1;
+        const can_send = if (source.role == .normal and alternative.role == .normal) blk: {
+            const pair = warehouses.balance_pairs.Pair.init(source.identity, alternative.identity);
+            const desired: warehouses.balance_pairs.Direction = if (pair.first.eql(source.identity)) .first_to_second else .second_to_first;
+            const retained = storage.activeBalanceDirection(pair);
+            break :blk balance.check(balance.Fill.fromRecord(source), fill, if (retained != null and retained.? == desired) .active else .idle).may_dispatch;
+        } else balance.canDirectedSend(balance.Fill.fromRecord(source), fill);
+        return can_send and balance.destinationLess(storage.world_size[0], balance.Node.fromRecord(source), .{ .node = balance.Node.fromRecord(candidate), .fill = fill }, .{ .node = balance.Node.fromRecord(destination), .fill = balance.Fill.fromRecord(destination) });
+    }
+    fn rememberAlternativePeer(self: *Scheduler, storage: *const warehouses.State, slot: u32, destination: warehouses.Record) void {
+        const query = if (self.selection_query) |*value| value else return;
+        const alternative_slot = self.nodes[slot].offer;
+        if (alternative_slot == nil) return;
+        const alternative = self.nodes[alternative_slot].record orelse return;
+        var low: u16 = 0;
+        var high = alternative.physicalCapacity() + 1;
+        while (low < high) {
+            const middle = low + (high - low) / 2;
+            if (self.alternativePreferredAt(storage, slot, alternative, destination, middle)) low = middle + 1 else high = middle;
+        }
+        if (low == 0) return;
+        const word = alternative_slot / 64;
+        const dependency = mask(alternative_slot);
+        const ceiling = low - 1;
+        query.alternative_ceilings[alternative_slot] = if (query.alternative_dependencies[word] & dependency != 0) @min(query.alternative_ceilings[alternative_slot], ceiling) else ceiling;
+        query.alternative_dependencies[word] |= dependency;
+    }
+    fn peerAlternativeChanged(self: *Scheduler, slot: u32) void {
+        const query = if (self.selection_query) |*value| value else return;
+        if (query.alternative_dependencies[slot / 64] & mask(slot) == 0) return;
+        const alternative = self.nodes[slot].record orelse {
+            query.invalidated = true;
+            return;
+        };
+        if (alternative.admissionRoom() == 0 or @as(u32, alternative.stock) + alternative.incoming > query.alternative_ceilings[slot]) query.invalidated = true;
+    }
     fn checkCompetitor(self: *Scheduler, storage: *const warehouses.State, owner: u32, candidate: balance.Node, now_ms: u64) bool {
         const source = self.nodes[owner].record.?;
         const destination_slot = self.nodes[owner].offer;
@@ -951,6 +1028,7 @@ pub const Scheduler = struct {
         }
         if (node.offer_linked and self.validOffer(storage, other, now_ms)) {
             if (self.prefersOtherOffer(storage, other, destination_slot, now_ms)) {
+                self.rememberAlternativePeer(storage, other, destination);
                 self.rememberNormalPeer(storage, other, destination, now_ms);
                 return false;
             }
@@ -2141,5 +2219,165 @@ test "warehouse haul scheduler receiver fill change rechecks a newly admissible 
     } else return error.NewlyAdmissibleCloserPeerWasMissed;
     try std.testing.expect(world.seen.items[0].source.eql(closer));
     try std.testing.expect(world.seen.items[0].destination.eql(receiver));
+    try std.testing.expect(world.scheduler.stats.max_turn_examinations <= 1);
+}
+
+test "warehouse haul scheduler owner fill round trip cannot hide a previously passed preferred target" {
+    var world = try TestWorld.init(3);
+    defer world.deinit();
+    const source = try world.add(100, 100, .{ 1, 1 }, .normal, 5);
+    const preferred = try world.add(90, 100, .{ 1, 1 }, .normal, 4);
+    const fallback = try world.add(130, 100, .{ 1, 1 }, .normal, 2);
+    const slot = world.scheduler.by_id.get(source.id).?;
+    const preferred_slot = world.scheduler.by_id.get(preferred.id).?;
+    const budget: Budget = .{ .examinations = 1, .starts = 1 };
+    for (0..10_000) |_| {
+        world.turn(.{ .examinations = 1, .starts = 0 });
+        if (world.scheduler.nodes[slot].offer_linked) break;
+    } else return error.FallbackOfferDidNotStart;
+    try std.testing.expectEqual(world.scheduler.by_id.get(fallback.id).?, world.scheduler.nodes[slot].offer);
+    world.setStock(source, 6);
+    for (0..10_000) |_| {
+        world.turn(budget);
+        if (world.scheduler.destination_query) |query| if (query.owner == slot) {
+            try std.testing.expectEqual(@as(u16, 6), query.source_projected);
+            break;
+        };
+    } else return error.FinalOwnerWasNotSelected;
+    world.setStock(source, 5);
+    for (0..10_000) |_| {
+        world.turn(budget);
+        if (world.scheduler.destination_query) |query| if (query.owner == slot and query.cursor > preferred_slot / 64 and query.pending & Scheduler.mask(preferred_slot) == 0) break;
+    } else return error.PreferredTargetWasNotExamined;
+    try std.testing.expectEqual(world.scheduler.by_id.get(fallback.id).?, world.scheduler.nodes[slot].offer);
+    world.setStock(source, 6);
+    for (0..10_000) |_| {
+        world.turn(budget);
+        if (world.seen.items.len != 0) break;
+    } else return error.SourceRoundTripLostPreferredTarget;
+    try std.testing.expect(world.seen.items[0].source.eql(source));
+    try std.testing.expect(world.seen.items[0].destination.eql(preferred));
+    try std.testing.expect(world.scheduler.stats.max_turn_examinations <= 1);
+}
+
+const PeerAlternativeTest = struct {
+    fn holdAfterExclusion(world: *TestWorld, owner: Identity, peer: Identity, alternative: Identity, receiver: Identity) !void {
+        const owner_slot = world.scheduler.by_id.get(owner.id).?;
+        const peer_slot = world.scheduler.by_id.get(peer.id).?;
+        const alternative_slot = world.scheduler.by_id.get(alternative.id).?;
+        const receiver_slot = world.scheduler.by_id.get(receiver.id).?;
+        const budget: Budget = .{ .examinations = 1, .starts = 1 };
+        world.fault = .paused;
+        for (0..100_000) |_| {
+            world.turn(budget);
+            if (world.scheduler.nodes[owner_slot].offer_linked and world.scheduler.nodes[owner_slot].offer == receiver_slot and
+                world.scheduler.nodes[peer_slot].offer_linked and world.scheduler.nodes[peer_slot].offer == alternative_slot) break;
+        } else return error.AlternativePeerOffersDidNotBecomeReady;
+        // Resume the owner's already selected offer while the ready peer is
+        // retained against its preferred receiver.
+        world.scheduler.selecting = true;
+        world.scheduler.selection_cursor = nil;
+        world.scheduler.selection_best = owner_slot;
+        world.scheduler.selection_query = null;
+        world.scheduler.destination_query = null;
+        for (0..100_000) |_| {
+            world.turn(budget);
+            if (world.scheduler.selection_query) |query| if (query.owner == owner_slot) break;
+        } else return error.AlternativePeerQueryDidNotStart;
+        world.scheduler.selection_query = world.scheduler.sourceQuery(&world.storage, owner_slot, world.now_ms);
+        for (0..100_000) |_| switch (world.scheduler.selection_query.?.step(&world.scheduler, &world.storage, world.now_ms)) {
+            .found => |candidate| {
+                const excluded = !world.scheduler.checkCompetitor(&world.storage, owner_slot, candidate, world.now_ms);
+                if (candidate.identity.eql(peer)) {
+                    try std.testing.expect(excluded);
+                    const query = &world.scheduler.selection_query.?;
+                    try std.testing.expect(query.alternative_dependencies[alternative_slot / 64] & Scheduler.mask(alternative_slot) != 0);
+                    return;
+                }
+            },
+            .skipped => {},
+            else => return error.AlternativePeerWasNotExcluded,
+        };
+        return error.AlternativePeerQueryDidNotAdvance;
+    }
+};
+
+test "warehouse haul scheduler changed normal alternative reconsiders an excluded zero-active peer" {
+    var world = try TestWorld.init(4);
+    defer world.deinit();
+    const alternative = try world.add(65, 100, .{ 1, 1 }, .normal, 0);
+    const receiver = try world.add(110, 100, .{ 1, 1 }, .normal, 2);
+    const source = try world.add(125, 100, .{ 1, 1 }, .normal, 4);
+    const peer = try world.add(105, 100, .{ 1, 1 }, .normal, 1);
+    const before = world.storage.get(peer).?;
+    _ = try world.storage.getPtr(peer).?.setActive(0);
+    world.notify(before);
+    try PeerAlternativeTest.holdAfterExclusion(&world, source, peer, alternative, receiver);
+    world.setStock(alternative, 3);
+    try std.testing.expect(world.scheduler.selection_query.?.invalidated);
+    world.fault = null;
+    for (0..100_000) |_| {
+        world.turn(.{ .examinations = 1, .starts = 1 });
+        if (world.seen.items.len != 0) break;
+    } else return error.ChangedNormalAlternativeWasNotReconsidered;
+    try std.testing.expect(world.seen.items[0].source.eql(peer));
+    try std.testing.expect(world.seen.items[0].destination.eql(receiver));
+    try std.testing.expectEqual(@as(u16, 4), world.storage.get(source).?.stock);
+    try std.testing.expect(world.scheduler.stats.max_turn_examinations <= 1);
+}
+
+test "warehouse haul scheduler satisfied preferred requester reconsiders an excluded provider" {
+    var world = try TestWorld.init(4);
+    defer world.deinit();
+    const alternative = try world.add(100, 100, .{ 1, 1 }, .requesting, 4);
+    const receiver = try world.add(5080, 100, .{ 1, 1 }, .normal, 4);
+    const source = try world.add(5120, 100, .{ 1, 1 }, .normal, 4);
+    const peer = try world.add(5070, 100, .{ 1, 1 }, .providing, 0);
+    try world.idle(.{ .examinations = 1 });
+    world.setStock(receiver, 0);
+    world.setStock(source, 5);
+    world.setStock(alternative, 3);
+    world.setStock(peer, 1);
+    try PeerAlternativeTest.holdAfterExclusion(&world, source, peer, alternative, receiver);
+    world.setStock(alternative, 4);
+    try std.testing.expect(world.scheduler.selection_query.?.invalidated);
+    world.fault = null;
+    for (0..100_000) |_| {
+        world.turn(.{ .examinations = 1, .starts = 1 });
+        if (world.seen.items.len != 0) break;
+    } else return error.SatisfiedPreferredRequesterWasNotReconsidered;
+    try std.testing.expect(world.seen.items[0].source.eql(peer));
+    try std.testing.expect(world.seen.items[0].destination.eql(receiver));
+    try std.testing.expectEqual(@as(u16, 5), world.storage.get(source).?.stock);
+    try std.testing.expect(world.scheduler.stats.max_turn_examinations <= 1);
+}
+
+test "warehouse haul scheduler unchanged alternative preference preserves a long peer verification" {
+    var world = try TestWorld.init(516);
+    defer world.deinit();
+    const alternative = try world.add(65, 100, .{ 1, 1 }, .normal, 0);
+    const receiver = try world.add(110, 100, .{ 1, 1 }, .normal, 2);
+    const source = try world.add(125, 100, .{ 1, 1 }, .normal, 4);
+    const peer = try world.add(105, 100, .{ 1, 1 }, .normal, 1);
+    const before = world.storage.get(peer).?;
+    _ = try world.storage.getPtr(peer).?.setActive(0);
+    world.notify(before);
+    for (0..512) |index| {
+        const cooling = try world.add(200 + @as(u32, @intCast(index % 32)) * 4, 100 + @as(u32, @intCast(index / 32)) * 4, .{ 1, 1 }, .providing, 1);
+        const old = world.storage.get(cooling).?;
+        world.storage.getPtr(cooling).?.next_warehouse_dispatch_ms = 1_000_000;
+        world.notify(old);
+    }
+    try PeerAlternativeTest.holdAfterExclusion(&world, source, peer, alternative, receiver);
+    world.fault = null;
+    const examined = world.scheduler.stats.competitor_examinations;
+    for (0..10_000) |turn| {
+        world.setStock(alternative, @intCast(turn % 2));
+        world.turn(.{ .examinations = 1, .starts = 1 });
+        if (world.seen.items.len != 0) break;
+    } else return error.UnchangedAlternativeChurnStarvedPeerVerification;
+    try std.testing.expect(world.seen.items[0].source.eql(source));
+    try std.testing.expect(world.seen.items[0].destination.eql(receiver));
+    try std.testing.expect(world.scheduler.stats.competitor_examinations - examined < 2048);
     try std.testing.expect(world.scheduler.stats.max_turn_examinations <= 1);
 }
