@@ -50,6 +50,7 @@ const quarry_outcome = @import("quarry_outcome.zig");
 const quarry_support = @import("quarry_support.zig");
 const quarry_jobs = @import("quarry_jobs.zig");
 const construction_jobs = @import("construction_jobs.zig");
+const warehouse_haul_jobs = @import("warehouse_haul_jobs.zig");
 const construction_scheduler = @import("construction_scheduler.zig");
 const supply_geometry = @import("supply_geometry.zig");
 pub const regional_job_stream = @import("regional_job_stream.zig");
@@ -462,6 +463,11 @@ const ConstructionStartRequest = struct {
     completion: *JobStartCompletion,
 };
 
+const WarehouseHaulStartRequest = struct {
+    start: warehouse_haul_jobs.Start,
+    completion: *JobStartCompletion,
+};
+
 const Request = union(enum) {
     register: *Client,
     register_player: format.Player,
@@ -482,6 +488,7 @@ const Request = union(enum) {
     quarry_mode: QuarryModeRequest,
     quarry_start: QuarryStartRequest,
     construction_start: ConstructionStartRequest,
+    warehouse_haul_start: WarehouseHaulStartRequest,
     regional_jobs_resync: struct { client: *Client, region: ChunkId, token: u64, counted: bool = false },
     warehouse_subscribe: WarehouseControl,
     warehouse_resync: WarehouseControl,
@@ -516,6 +523,7 @@ fn jobStartCompletion(request: Request) ?*JobStartCompletion {
     return switch (request) {
         .quarry_start => |start| start.completion,
         .construction_start => |start| start.completion,
+        .warehouse_haul_start => |start| start.completion,
         else => null,
     };
 }
@@ -1297,6 +1305,7 @@ pub const WorldDataService = struct {
     quarry_deadlines_waiting: bool = false,
     construction_jobs_retry_deadline: ?i96 = null,
     construction_jobs_retry_ready: bool = false,
+    warehouse_haul_error: ?anyerror = null,
     run_write_ids: std.ArrayList(u32) = .empty,
     run_gate_failure: ?anyerror = null,
     /// Ordered admission retains its bounded read set across dependency waits.
@@ -1820,7 +1829,11 @@ pub const WorldDataService = struct {
         for ([_]?construction_jobs.Event{ construction_next, construction_retry, construction_recovered }) |next| if (next) |event| {
             construction_due = if (construction_due) |at| @min(event.at, at) else event.at;
         };
-        const next_due: ?u64 = if (quarry_next) |event| (if (construction_due) |at| @min(event.at, at) else event.at) else construction_due;
+        var next_due: ?u64 = if (quarry_next) |event| (if (construction_due) |at| @min(event.at, at) else event.at) else construction_due;
+        if (state.haul_work.peek()) |event| next_due = if (next_due) |at| @min(at, event.at) else event.at;
+        if (state.haul_work.nextParked()) |parked| if (parked.revision != state.revision) {
+            next_due = if (next_due) |at| @min(at, parked.event.at) else parked.event.at;
+        };
         var feedback: world_clock.Feedback = .{
             .sampled_ns = self.clock_feedback_published.sampled_ns,
             .next_due_ms = next_due,
@@ -1977,7 +1990,7 @@ pub const WorldDataService = struct {
                 // ending, including registration and terminal read completions.
                 self.requests.takeAll(self.io, &batch);
                 if (batch.items.len == 0) break;
-            } else if (self.async_progress or self.constructionJobDeadlinesReady() or self.quarryDeadlinesReady() or self.quarrySchedulingReady() or self.constructionSchedulingReady() or (self.blueprint_task != null and self.blueprint_task.?.future == null and !self.blueprint_task.?.waiting_for_data and !self.blueprint_task.?.waiting_for_journal and !self.blueprint_task.?.waiting_for_capture) or (self.blueprint_road_queue.count != 0 and !self.blueprint_road_waiting) or ((self.construction_work.items.len != 0 or self.construction_grass.items.len != 0) and !self.construction_waiting) or (self.next_surface_load < self.surface_loads.items.len and !self.is_shutting_down.load(.monotonic))) {
+            } else if (self.async_progress or self.constructionJobDeadlinesReady() or self.warehouseHaulDeadlinesReady() or self.quarryDeadlinesReady() or self.quarrySchedulingReady() or self.constructionSchedulingReady() or (self.blueprint_task != null and self.blueprint_task.?.future == null and !self.blueprint_task.?.waiting_for_data and !self.blueprint_task.?.waiting_for_journal and !self.blueprint_task.?.waiting_for_capture) or (self.blueprint_road_queue.count != 0 and !self.blueprint_road_waiting) or ((self.construction_work.items.len != 0 or self.construction_grass.items.len != 0) and !self.construction_waiting) or (self.next_surface_load < self.surface_loads.items.len and !self.is_shutting_down.load(.monotonic))) {
                 self.requests.takeAll(self.io, &batch);
             } else if (!self.waitForWork(&batch)) break;
             self.drainPersistenceEvents();
@@ -1988,6 +2001,7 @@ pub const WorldDataService = struct {
             if (!self.shutdown_started) {
                 self.processQuarryDeadlines();
                 self.processConstructionJobDeadlines();
+                self.processWarehouseHaulDeadlines();
             }
             for (batch.items) |request| {
                 self.processRequest(request);
@@ -2002,6 +2016,7 @@ pub const WorldDataService = struct {
             self.processBlueprintRoadUpdates();
             self.processQuarryDeadlines();
             self.processConstructionJobDeadlines();
+            self.processWarehouseHaulDeadlines();
             self.processAutomaticScheduling();
             self.processTransformations();
 
@@ -2725,7 +2740,7 @@ pub const WorldDataService = struct {
     }
 
     fn refreshDeferredWorkError(self: *WorldDataService) void {
-        const current = if (self.worker_state.warehouses.construction_work.permanent_error) |err| @errorName(err) else self.non_quarry_work_error_name orelse if (self.construction_opportunities.currentError()) |err| @errorName(err) else if (self.quarry_opportunities.currentError()) |err| @errorName(err) else null;
+        const current = if (self.worker_state.warehouses.construction_work.permanent_error) |err| @errorName(err) else if (self.warehouse_haul_error) |err| @errorName(err) else self.non_quarry_work_error_name orelse if (self.construction_opportunities.currentError()) |err| @errorName(err) else if (self.quarry_opportunities.currentError()) |err| @errorName(err) else null;
         if (current) |name| {
             if (self.status.deferred_work_error_name) |previous| if (std.mem.eql(u8, previous, name)) return;
             self.status.deferred_work_error_name = name;
@@ -2809,6 +2824,7 @@ pub const WorldDataService = struct {
             },
             .quarry_start => |start| self.processJobStart(.quarry_start, start),
             .construction_start => |start| self.processJobStart(.construction_start, start),
+            .warehouse_haul_start => |start| self.processJobStart(.warehouse_haul_start, start),
             .warehouse => |edit| self.processWarehouse(edit),
             .register_extraction_zone => |registration| self.processExtractionZone(registration),
             .quarry_mode => |mode| self.processQuarryMode(mode),
@@ -3960,7 +3976,7 @@ pub const WorldDataService = struct {
             // Accepted schedules contain both endpoints and lifetimes. A paid
             // job remains observable even if its source warehouse has gone.
             .construction => .fromConstruction(delivery),
-            .transfer => null,
+            .transfer, .warehouse_haul => null,
         };
     }
 
@@ -4158,6 +4174,7 @@ pub const WorldDataService = struct {
         request.completion.result = (switch (kind) {
             .quarry_start => self.tryStartQuarryJob(request.start),
             .construction_start => self.tryStartConstructionJob(request.start),
+            .warehouse_haul_start => self.tryStartWarehouseHaulJob(request.start),
             else => unreachable,
         }) catch |err| {
             const failed_dependency = err == error.DependencyPending and self.terminal_read_failure;
@@ -4325,6 +4342,93 @@ pub const WorldDataService = struct {
         if (self.construction_jobs_retry_ready and work.waiting.len != 0) return true;
         const event = work.peek() orelse return false;
         return event.at <= self.worker_state.time.milliseconds;
+    }
+
+    /// One explicitly selected pair, admitted against current authority. The
+    /// automatic warehouse matcher will call this same transaction later.
+    fn tryStartWarehouseHaulJob(self: *WorldDataService, start: warehouse_haul_jobs.Start) !warehouse_state.Transition {
+        if (self.is_shutting_down.load(.acquire)) return error.ServiceStopped;
+        const state = &self.worker_state.warehouses;
+        const deliveries = &state.delivery_state;
+        if (start.id == 0) return error.InvalidDeliveryId;
+        if (deliveries.records.get(start.id)) |existing| {
+            if (existing.work != .warehouse_haul or !existing.intent.source.eql(start.source) or
+                !existing.intent.destination.eql(start.destination)) return error.ConflictingDelivery;
+            return .replayed;
+        }
+        if (start.id < deliveries.next_id) return error.RetiredDelivery;
+        if (start.id != deliveries.next_id) return error.InvalidDeliveryId;
+        if (self.blueprint_task != null or self.source_holds.count() != 0) return error.CapturePending;
+        const source = state.get(start.source) orelse return error.MissingWarehouse;
+        if (self.store) |saved| if (deliveries.records.count() >= saved.limits.warehouses.max_deliveries or
+            try warehouse_wire.encodedSize(state.records.count(), deliveries.records.count() + 1) > saved.limits.warehouses.max_bytes) return error.Busy;
+        const delivery = try state.prepareWarehouseHaulDelivery(self.allocator, start.id, start.source, start.destination, source.material, self.worker_state.time.milliseconds);
+        state.commitWarehouseHaulDelivery(delivery);
+        // These are authoritative inventory changes even without task observers.
+        for ([_]warehouse_state.Identity{ start.source, start.destination }) |identity| {
+            const record = state.get(identity).?;
+            self.quarry_opportunities.warehouseChanged(record);
+            self.construction_opportunities.warehouseChanged(record);
+        }
+        self.lifecycle.unsaved_work = true;
+        return .applied;
+    }
+
+    fn warehouseHaulDeadlinesReady(self: *const WorldDataService) bool {
+        if (self.shutdown_started or self.lifecycle.finalPolicy() or self.blueprint_task != null or
+            self.source_holds.count() != 0) return false;
+        if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| if (capacity.events_left == 0) return false;
+        const state = &self.worker_state.warehouses;
+        if (state.haul_work.peek()) |event| if (event.at <= self.worker_state.time.milliseconds) return true;
+        return self.warehouseHaulRetryReady();
+    }
+
+    fn warehouseHaulRetryReady(self: *const WorldDataService) bool {
+        const state = &self.worker_state.warehouses;
+        const parked = state.haul_work.nextParked() orelse return false;
+        // The FIFO is ordered by the revision of its last failed attempt.
+        // Clock ticks alone cannot make a permanent failure runnable again.
+        return parked.revision != state.revision and parked.event.at <= self.worker_state.time.milliseconds;
+    }
+
+    fn processWarehouseHaulDeadlines(self: *WorldDataService) void {
+        defer self.publishClockFeedback();
+        const state = &self.worker_state.warehouses;
+        for (0..128) |index| {
+            if (!self.warehouseHaulDeadlinesReady()) return;
+            const due = if (state.haul_work.peek()) |event| event.at <= self.worker_state.time.milliseconds else false;
+            const retry = self.warehouseHaulRetryReady() and (!due or index % 4 == 0);
+            const event = if (retry) state.haul_work.nextParked().?.event else state.haul_work.peek().?;
+            const delivery = state.delivery_state.records.get(event.id);
+            const retained = state.delivery_state.records.count();
+            if (retry) state.haul_work.popParked() else state.haul_work.pop();
+            if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
+                capacity.events_left -= 1;
+            };
+            const changed = state.advanceWarehouseHaulEvent(event, self.worker_state.time.milliseconds) catch |err| {
+                // Handover is allocation-free. Its permanent authority errors
+                // retain payment and the deadline, while unrelated due cargo
+                // can complete. A changed revision revives a bounded FIFO retry.
+                state.haul_work.park(event, state.revision);
+                self.warehouse_haul_error = err;
+                self.refreshDeferredWorkError();
+                continue;
+            };
+            if (state.haul_work.nextParked() == null) self.warehouse_haul_error = null;
+            self.refreshDeferredWorkError();
+            if (changed != .applied) continue;
+            self.lifecycle.unsaved_work = true;
+            if (delivery) |accepted| for ([_]warehouse_state.Identity{ accepted.intent.source, accepted.intent.destination }) |identity| {
+                if (state.get(identity)) |record| {
+                    self.quarry_opportunities.warehouseChanged(record);
+                    self.construction_opportunities.warehouseChanged(record);
+                }
+            };
+            if (state.delivery_state.records.count() < retained) {
+                self.quarry_opportunities.wakeWaiters(.capacity);
+                self.construction_opportunities.wakeCapacity();
+            }
+        }
     }
 
     fn processConstructionJobDeadlines(self: *WorldDataService) void {
@@ -5403,6 +5507,7 @@ pub const WorldDataService = struct {
         }
         try self.validateRestoredQuarryJobs(&state);
         try self.validateRestoredConstructionJobs(&state);
+        try self.validateRestoredWarehouseHaulJobs(&state);
         self.worker_state.warehouses.deinit(self.allocator);
         self.worker_state.warehouses = state;
         self.durable_warehouse_revision = state.revision;
@@ -5452,6 +5557,21 @@ pub const WorldDataService = struct {
                 const pickup = try supply_geometry.bestPickup(state.world_size, cell, source.geometry);
                 if (!std.meta.eql(pickup.cell, job.pickup)) return error.InvalidConstructionJob;
             }
+        }
+    }
+
+    fn validateRestoredWarehouseHaulJobs(self: *const WorldDataService, state: *const warehouse_state.State) !void {
+        const now = self.worker_state.time.milliseconds;
+        var records = state.records.valueIterator();
+        while (records.next()) |record| {
+            if (record.next_warehouse_dispatch_ms > now and record.next_warehouse_dispatch_ms - now > warehouse_haul_jobs.dispatch_interval_ms) return error.InvalidWarehouseHaulJob;
+        }
+        var jobs = state.delivery_state.records.valueIterator();
+        while (jobs.next()) |delivery| {
+            // The codec checks immutable geometry, travel cost and promises.
+            // Only the service owns the saved simulation time for this cut.
+            const job = delivery.warehouseHaulSchedule() orelse continue;
+            if (job.dispatch_ms > now) return error.InvalidWarehouseHaulJob;
         }
     }
 
@@ -26389,4 +26509,372 @@ test "cargo transit ordinary construction middle observers join shortest wrap an
         try std.testing.expectEqual(!cancel, f.store.blueprints.instances.get(site).?.isFulfilled(job.target_index));
         try saved.validate(a);
     }
+}
+
+const WarehouseHaulJobAuthorityTest = struct {
+    const source_cell: [3]u32 = .{ 10, 10, 49 };
+    const destination_cell: [3]u32 = .{ 30, 10, 49 };
+
+    fn request(service: *WorldDataService, id: u64) warehouse_haul_jobs.Start {
+        return .{ .id = id, .source = service.worker_state.warehouses.records.get(1).?.identity, .destination = service.worker_state.warehouses.records.get(2).?.identity };
+    }
+
+    fn start(service: *WorldDataService, value: warehouse_haul_jobs.Start) !warehouse_state.Transition {
+        var completion: JobStartCompletion = .{};
+        try service.requests.tryPush(service.io, service.allocator, .{ .warehouse_haul_start = .{ .start = value, .completion = &completion } });
+        try completion.ready.waitTimeout(service.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+        return completion.result;
+    }
+
+    fn waitFinished(service: *WorldDataService, id: u64) !void {
+        const until = persistence.now(service.io) + 10 * std.time.ns_per_s;
+        while (persistence.now(service.io) < until) {
+            _ = start(service, request(service, id)) catch |err| {
+                if (err == error.RetiredDelivery) return;
+                return err;
+            };
+            try Io.sleep(service.io, .fromMilliseconds(1), .awake);
+        }
+        return error.TestWarehouseHaulTimeout;
+    }
+
+    fn seed(f: *PersistenceFixture) !void {
+        const client = try f.service.createClient();
+        for ([_][3]u32{ source_cell, destination_cell }, [_]warehouse_state.Role{ .providing, .requesting }) |cell, role| {
+            try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ cell[0], cell[1], cell[2] - 1 }, .action = .{ .put = .dirt } }));
+            try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = .pallet } }));
+            const registration: warehouse_commands.Payload = .{ .actor = .{ .viewpoint = QuarryJobAuthorityTest.view(&f.layout, cell) }, .action = .{ .register = .{ .aim_cell = cell, .material = .planks, .role = role } } };
+            try std.testing.expectEqual(.success, (try waitWarehouseCommand(client, try client.trySubmitWarehouse(registration), registration)).status);
+        }
+        const put: warehouse_commands.Payload = .{ .actor = .{ .viewpoint = QuarryJobAuthorityTest.view(&f.layout, source_cell) }, .action = .{ .transfer = .{ .identity = request(f.service, 1).source, .aim_cell = source_cell, .material = .planks, .direction = .put } } };
+        for (0..3) |_| try std.testing.expectEqual(.success, (try waitWarehouseCommand(client, try client.trySubmitWarehouse(put), put)).status);
+        try QuarryJobAuthorityTest.save(f);
+    }
+
+    fn cut(f: *PersistenceFixture, pending: bool) !void {
+        var state = try warehouse_wire.decodeState(std.testing.allocator, f.store.warehouses, f.layout.size_in_blocks, 99, .{});
+        defer state.deinit(std.testing.allocator);
+        try state.validate(std.testing.allocator);
+        const source = state.records.get(1).?;
+        const destination = state.records.get(2).?;
+        try std.testing.expectEqual(@as(u16, 2), source.stock);
+        try std.testing.expectEqual(@as(u16, @intFromBool(!pending)), destination.stock);
+        try std.testing.expectEqual(@as(u16, @intFromBool(pending)), destination.incoming);
+        try std.testing.expectEqual(@as(u32, @intFromBool(pending)), source.obligations);
+        try std.testing.expectEqual(@as(u32, @intFromBool(pending)), destination.obligations);
+        try std.testing.expectEqual(@as(u32, @intFromBool(pending)), state.delivery_state.records.count());
+        try std.testing.expectEqual(@as(usize, @intFromBool(pending)), state.haul_work.deadlines.items.len);
+        try std.testing.expectEqual(@as(u64, 1234 + warehouse_haul_jobs.dispatch_interval_ms), source.next_warehouse_dispatch_ms);
+    }
+
+    fn direct(f: *WarehouseAuthorityFixture, destination: [3]u32, size: [2]u8) !void {
+        try f.init();
+        errdefer f.deinit();
+        const state = &f.service.worker_state.warehouses;
+        _ = try state.register(std.testing.allocator, try f.base(.{ 10, 10, 70 }, size), .planks);
+        _ = try state.register(std.testing.allocator, try f.base(destination, size), .planks);
+    }
+};
+
+test "warehouse haul real executor saves pause and midway restart and preserves paid Stop role edits without observers" {
+    const T = WarehouseHaulJobAuthorityTest;
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    try T.seed(f);
+    try f.reopen();
+    try std.testing.expectEqual(@as(usize, 0), f.service.clients.items.len);
+    try f.service.advanceTo(.{ .milliseconds = 1234 });
+    try std.testing.expectEqual(.applied, try T.start(f.service, T.request(f.service, 1)));
+    try std.testing.expectEqual(.replayed, try T.start(f.service, T.request(f.service, 1)));
+    const job = f.service.worker_state.warehouses.delivery_state.records.get(1).?.work.warehouse_haul;
+    try std.testing.expectEqual(@as(u64, 1234), job.dispatch_ms);
+    try std.testing.expect(job.arrival_ms > job.dispatch_ms);
+    try QuarryJobAuthorityTest.save(f);
+    try T.cut(f, true);
+    try f.reopen();
+    try std.testing.expectEqualDeep(job, f.service.worker_state.warehouses.delivery_state.records.get(1).?.work.warehouse_haul);
+    try f.service.advanceTo(.{ .milliseconds = job.arrival_ms - 1 });
+    try QuarryJobAuthorityTest.save(f);
+    try T.cut(f, true);
+    const manager = try f.service.createClient();
+    for ([_][3]u32{ T.source_cell, T.destination_cell }, [_]warehouse_state.Identity{ T.request(f.service, 1).source, T.request(f.service, 1).destination }, [_]warehouse_state.Role{ .requesting, .providing }) |cell, identity, role| {
+        for ([_]warehouse_commands.Action{ .{ .stop = identity }, .{ .configure = .{ .identity = identity, .active_columns = 0 } }, .{ .set_role = .{ .identity = identity, .role = role } } }) |action| {
+            const payload: warehouse_commands.Payload = .{ .actor = .{ .viewpoint = QuarryJobAuthorityTest.view(&f.layout, cell) }, .action = action };
+            try std.testing.expectEqual(.success, (try waitWarehouseCommand(manager, try manager.trySubmitWarehouse(payload), payload)).status);
+        }
+    }
+    try QuarryJobAuthorityTest.save(f);
+    try f.reopen();
+    try std.testing.expectEqual(.replayed, try T.start(f.service, T.request(f.service, 1)));
+    try std.testing.expectEqual(@as(usize, 0), f.service.clients.items.len);
+    f.service.setClockPaused(true);
+    try f.service.advanceTo(.{ .milliseconds = job.arrival_ms + 1000 });
+    try QuarryJobAuthorityTest.save(f);
+    try T.cut(f, true);
+    try std.testing.expectEqual(job.arrival_ms - 1, (try format.decodeGlobal(f.store.global)).milliseconds);
+    f.service.setClockPaused(false);
+    try f.service.advanceTo(.{ .milliseconds = job.arrival_ms });
+    try T.waitFinished(f.service, 1);
+    try QuarryJobAuthorityTest.save(f);
+    try T.cut(f, false);
+    try f.reopen();
+    try std.testing.expectError(error.RetiredDelivery, T.start(f.service, T.request(f.service, 1)));
+    try std.testing.expectEqual(@as(u64, 1), f.service.worker_state.warehouses.delivery_state.retired_count);
+    try T.cut(f, false);
+}
+
+test "warehouse haul zero duration completes once at dispatch time and successful departures alone set source cooldown" {
+    const T = WarehouseHaulJobAuthorityTest;
+    var f: WarehouseAuthorityFixture = undefined;
+    try T.direct(&f, .{ 12, 10, 70 }, .{ 1, 1 });
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state.warehouses;
+    service.worker_state.time = .{ .milliseconds = 5000 };
+    try std.testing.expectError(error.EmptyStock, service.tryStartWarehouseHaulJob(T.request(service, 1)));
+    try std.testing.expectEqual(@as(u64, 0), state.records.get(1).?.next_warehouse_dispatch_ms);
+    try state.records.getPtr(1).?.put(.planks, 1);
+    try std.testing.expectEqual(.applied, try service.tryStartWarehouseHaulJob(T.request(service, 1)));
+    const accepted = state.delivery_state.records.get(1).?;
+    try std.testing.expectEqual(@as(u64, 5000), accepted.work.warehouse_haul.arrival_ms);
+    try std.testing.expectEqual(@as(?regional_job_stream.Record, null), service.regionalObservationRecord(accepted));
+    try service.rebuildRegionalObservation();
+    try std.testing.expectEqual(@as(u32, 0), service.worker_state.regional_observation.jobs.count());
+    service.processWarehouseHaulDeadlines();
+    service.processWarehouseHaulDeadlines();
+    try std.testing.expectEqual(@as(u16, 1), state.records.get(2).?.stock);
+    try std.testing.expectEqual(@as(u64, 1), state.delivery_state.retired_count);
+    try std.testing.expectEqual(@as(u64, 6000), state.records.get(1).?.next_warehouse_dispatch_ms);
+    try state.records.getPtr(1).?.put(.planks, 1);
+    service.worker_state.time.milliseconds = 5001;
+    try std.testing.expectError(error.DispatchCooldown, service.tryStartWarehouseHaulJob(T.request(service, 2)));
+    try std.testing.expectEqual(@as(u16, 1), state.records.get(1).?.stock);
+    service.worker_state.time.milliseconds = 6000;
+    try std.testing.expectEqual(.applied, try service.tryStartWarehouseHaulJob(T.request(service, 2)));
+    service.processWarehouseHaulDeadlines();
+    try std.testing.expectEqual(@as(u16, 2), state.records.get(2).?.stock);
+    try std.testing.expectEqual(@as(u64, 2), state.delivery_state.retired_count);
+    try state.validate(std.testing.allocator);
+}
+
+test "warehouse haul dispatch allocation failures preserve cargo promise cooldown and identity for retry" {
+    const T = WarehouseHaulJobAuthorityTest;
+    const a = std.testing.allocator;
+    var failures: usize = 0;
+    var successes: usize = 0;
+    for (0..8) |fail_index| {
+        var f: WarehouseAuthorityFixture = undefined;
+        try T.direct(&f, .{ 30, 10, 70 }, .{ 1, 1 });
+        defer f.deinit();
+        const service = &f.service;
+        const state = &service.worker_state.warehouses;
+        try state.records.getPtr(1).?.put(.planks, 3);
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        service.allocator = failing.allocator();
+        const result = service.tryStartWarehouseHaulJob(T.request(service, 1));
+        service.allocator = a;
+        if (result) |transition| {
+            successes += 1;
+            try std.testing.expectEqual(.applied, transition);
+            try std.testing.expectEqual(@as(u16, 2), state.records.get(1).?.stock);
+            try std.testing.expectEqual(@as(u16, 1), state.records.get(2).?.incoming);
+        } else |err| {
+            failures += 1;
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(u16, 3), state.records.get(1).?.stock);
+            try std.testing.expectEqual(@as(u16, 0), state.records.get(2).?.incoming);
+            try std.testing.expectEqual(@as(u64, 0), state.records.get(1).?.next_warehouse_dispatch_ms);
+            try std.testing.expectEqual(@as(u64, 1), state.delivery_state.next_id);
+            try std.testing.expect(state.haul_work.peek() == null);
+            try std.testing.expectEqual(.applied, try service.tryStartWarehouseHaulJob(T.request(service, 1)));
+        }
+        try std.testing.expectEqual(.replayed, try service.tryStartWarehouseHaulJob(T.request(service, 1)));
+        try state.validate(a);
+    }
+    try std.testing.expect(failures != 0 and successes != 0);
+}
+
+test "warehouse haul deadline passes bound completions and remain runnable for their unfinished tail" {
+    const T = WarehouseHaulJobAuthorityTest;
+    var f: WarehouseAuthorityFixture = undefined;
+    try T.direct(&f, .{ 30, 10, 70 }, .{ 5, 5 });
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state.warehouses;
+    try state.records.getPtr(1).?.put(.planks, 129);
+    for (0..129) |index| {
+        service.worker_state.time.milliseconds = index * warehouse_haul_jobs.dispatch_interval_ms;
+        try std.testing.expectEqual(.applied, try service.tryStartWarehouseHaulJob(T.request(service, index + 1)));
+    }
+    service.worker_state.time.milliseconds += 100000;
+    service.processWarehouseHaulDeadlines();
+    try std.testing.expectEqual(@as(u16, 128), state.records.get(2).?.stock);
+    try std.testing.expectEqual(@as(u16, 1), state.records.get(2).?.incoming);
+    try std.testing.expect(service.warehouseHaulDeadlinesReady());
+    service.processWarehouseHaulDeadlines();
+    try std.testing.expectEqual(@as(u16, 129), state.records.get(2).?.stock);
+    try std.testing.expectEqual(@as(u64, 129), state.delivery_state.retired_count);
+    try std.testing.expect(service.warehouse_haul_error == null);
+    try std.testing.expect(!service.warehouseHaulDeadlinesReady());
+    try state.validate(std.testing.allocator);
+}
+
+test "warehouse haul permanent arrival failure preserves payment without starving unrelated due cargo or polling time" {
+    const a = std.testing.allocator;
+    const T = WarehouseHaulJobAuthorityTest;
+    var f: WarehouseAuthorityFixture = undefined;
+    try T.direct(&f, .{ 30, 10, 70 }, .{ 1, 1 });
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state.warehouses;
+    const other_source = try state.register(a, try f.base(.{ 100, 10, 70 }, .{ 1, 1 }), .planks);
+    const other_destination = try state.register(a, try f.base(.{ 120, 10, 70 }, .{ 1, 1 }), .planks);
+    try state.records.getPtr(1).?.put(.planks, 1);
+    try state.getPtr(other_source.identity).?.put(.planks, 1);
+    try std.testing.expectEqual(.applied, try service.tryStartWarehouseHaulJob(T.request(service, 1)));
+    try std.testing.expectEqual(.applied, try service.tryStartWarehouseHaulJob(.{ .id = 2, .source = other_source.identity, .destination = other_destination.identity }));
+    const schedule = state.delivery_state.records.get(1).?.work.warehouse_haul;
+    const revision = state.records.get(2).?.revision;
+    state.records.getPtr(2).?.revision = std.math.maxInt(u64);
+    service.worker_state.time.milliseconds = schedule.arrival_ms;
+    service.processWarehouseHaulDeadlines();
+    try std.testing.expectEqualDeep(schedule, state.delivery_state.records.get(1).?.work.warehouse_haul);
+    try std.testing.expect(!state.delivery_state.records.contains(2));
+    try std.testing.expectEqual(@as(u16, 1), state.get(other_destination.identity).?.stock);
+    try std.testing.expectEqual(@as(u16, 1), state.records.get(2).?.incoming);
+    try std.testing.expectEqual(@as(u16, 0), state.records.get(2).?.stock);
+    try std.testing.expectEqual(@as(u32, 1), state.records.get(1).?.obligations);
+    try std.testing.expect(!service.warehouseHaulDeadlinesReady());
+    const parked = state.haul_work.nextParked().?;
+    service.worker_state.time.milliseconds += 100000;
+    service.processWarehouseHaulDeadlines();
+    try std.testing.expectEqualDeep(parked, state.haul_work.nextParked().?);
+    state.records.getPtr(2).?.revision = revision;
+    state.revision += 1;
+    try std.testing.expect(service.warehouseHaulDeadlinesReady());
+    service.processWarehouseHaulDeadlines();
+    try std.testing.expectEqual(@as(u16, 1), state.records.get(2).?.stock);
+    try std.testing.expectEqual(@as(u64, 2), state.delivery_state.retired_count);
+    try std.testing.expect(service.warehouse_haul_error == null);
+    try std.testing.expect(!service.warehouseHaulDeadlinesReady());
+    try state.validate(a);
+}
+
+test "warehouse haul service rejects encoded capacity before payment and accepts the exact durable boundary" {
+    const T = WarehouseHaulJobAuthorityTest;
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    try T.seed(f);
+    f.store.limits.warehouses.max_bytes = try warehouse_wire.encodedSize(2, 0);
+    try std.testing.expectError(error.Busy, T.start(f.service, T.request(f.service, 1)));
+    try std.testing.expectEqual(@as(u16, 3), f.service.worker_state.warehouses.records.get(1).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), f.service.worker_state.warehouses.records.get(2).?.incoming);
+    try std.testing.expectEqual(@as(u64, 0), f.service.worker_state.warehouses.records.get(1).?.next_warehouse_dispatch_ms);
+    try std.testing.expectEqual(@as(u64, 1), f.service.worker_state.warehouses.delivery_state.next_id);
+    f.store.limits.warehouses.max_bytes = try warehouse_wire.encodedSize(2, 1);
+    try std.testing.expectEqual(.applied, try T.start(f.service, T.request(f.service, 1)));
+    try QuarryJobAuthorityTest.save(f);
+    try std.testing.expectEqual(f.store.limits.warehouses.max_bytes, f.store.warehouses.len);
+    try f.reopen();
+    try std.testing.expectEqual(.replayed, try T.start(f.service, T.request(f.service, 1)));
+}
+
+test "warehouse haul restore time rejects future departures and cooldowns after otherwise valid codec checks" {
+    const T = WarehouseHaulJobAuthorityTest;
+    const a = std.testing.allocator;
+    var f: WarehouseAuthorityFixture = undefined;
+    try T.direct(&f, .{ 30, 10, 70 }, .{ 1, 1 });
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state.warehouses;
+    try state.records.getPtr(1).?.put(.planks, 1);
+    service.worker_state.time.milliseconds = 1234;
+    try std.testing.expectEqual(.applied, try service.tryStartWarehouseHaulJob(T.request(service, 1)));
+    try service.validateRestoredWarehouseHaulJobs(state);
+    const delivery = state.delivery_state.records.getPtr(1).?;
+    delivery.work.warehouse_haul.dispatch_ms += 1;
+    delivery.work.warehouse_haul.arrival_ms += 1;
+    state.records.getPtr(1).?.next_warehouse_dispatch_ms += 1;
+    try state.validate(a);
+    try std.testing.expectError(error.InvalidWarehouseHaulJob, service.validateRestoredWarehouseHaulJobs(state));
+    delivery.work.warehouse_haul.dispatch_ms -= 1;
+    delivery.work.warehouse_haul.arrival_ms -= 1;
+    state.records.getPtr(1).?.next_warehouse_dispatch_ms -= 1;
+    service.worker_state.time.milliseconds = delivery.work.warehouse_haul.arrival_ms;
+    service.processWarehouseHaulDeadlines();
+    state.records.getPtr(1).?.next_warehouse_dispatch_ms = service.worker_state.time.milliseconds + warehouse_haul_jobs.dispatch_interval_ms + 1;
+    try state.validate(a);
+    try std.testing.expectError(error.InvalidWarehouseHaulJob, service.validateRestoredWarehouseHaulJobs(state));
+}
+
+test "warehouse haul departure wakes a sleeping real quarry when its source warehouse gains demand" {
+    const a = std.testing.allocator;
+    var f: WarehouseAuthorityFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state.warehouses;
+    service.worker_state.persistence_service = service;
+    service.worker_state.zones = .init(test_layout.size_in_blocks);
+    const source = try state.register(a, try f.base(.{ 30, 10, 70 }, .{ 1, 1 }), .crushed_stone);
+    _ = try state.register(a, try f.base(.{ 1000, 10, 70 }, .{ 1, 1 }), .crushed_stone);
+    try state.getPtr(source.identity).?.put(.crushed_stone, 4);
+    _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = QuarryJobAuthorityTest.cell, .size = .{ 1, 1, 1 } } });
+    service.quarry_opportunities = try .init(a, state.record_limit);
+    defer service.quarry_opportunities.deinit(a);
+    var records = state.records.valueIterator();
+    while (records.next()) |record| service.quarry_opportunities.warehouseChanged(record.*);
+    for (0..32) |_| service.processAutomaticScheduling();
+    try std.testing.expectEqual(@as(u64, 0), service.quarry_opportunities.stats.starts);
+    try std.testing.expect(!service.quarrySchedulingReady());
+    const attempts = service.quarry_opportunities.stats.attempts;
+    try std.testing.expectEqual(.applied, try service.tryStartWarehouseHaulJob(WarehouseHaulJobAuthorityTest.request(service, 1)));
+    for (0..32) |_| service.processAutomaticScheduling();
+    try std.testing.expectEqual(@as(u64, 1), service.quarry_opportunities.stats.starts);
+    try std.testing.expect(service.quarry_opportunities.stats.attempts > attempts);
+    const quarry = state.delivery_state.records.get(2).?;
+    try std.testing.expectEqual(.quarry, std.meta.activeTag(quarry.work));
+    try std.testing.expect(quarry.intent.destination.eql(source.identity));
+    try std.testing.expectEqual(@as(u16, 3), state.get(source.identity).?.stock);
+    try std.testing.expectEqual(@as(u16, 1), state.get(source.identity).?.incoming);
+    try state.validate(a);
+}
+
+test "warehouse haul arrival wakes real construction although destination demand is unchanged by handover" {
+    const a = std.testing.allocator;
+    const T = WarehouseHaulJobAuthorityTest;
+    var f: WarehouseAuthorityFixture = undefined;
+    try T.direct(&f, .{ 1000, 10, 70 }, .{ 1, 1 });
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state;
+    state.persistence_service = service;
+    const target: [3]u32 = .{ 1010, 10, 70 };
+    try installFulfillmentTestSite(state, a, target, .{ 1, 1, 1 }, &.{.planks});
+    try seedQuarrySupportCell(service, .{ target[0], target[1], target[2] - 1 }, .stone, false);
+    try state.warehouses.records.getPtr(1).?.put(.planks, 1);
+    try AutomaticConstructionTest.enableDirect(service);
+    defer service.construction_opportunities.deinit(a);
+    for (0..32) |_| service.processAutomaticScheduling();
+    try std.testing.expectEqual(@as(u64, 0), service.construction_opportunities.stats.starts);
+    try std.testing.expect(!service.constructionSchedulingReady());
+    try std.testing.expectEqual(.applied, try service.tryStartWarehouseHaulJob(T.request(service, 1)));
+    const haul = state.warehouses.delivery_state.records.get(1).?.work.warehouse_haul;
+    for (0..32) |_| service.processAutomaticScheduling();
+    try std.testing.expectEqual(@as(u64, 0), service.construction_opportunities.stats.starts);
+    const incoming = state.warehouses.records.get(2).?;
+    var arrived = incoming;
+    arrived.incoming -= 1;
+    arrived.stock += 1;
+    try std.testing.expectEqual(incoming.demand(), arrived.demand());
+    state.time.milliseconds = haul.arrival_ms;
+    service.processWarehouseHaulDeadlines();
+    for (0..32) |_| service.processAutomaticScheduling();
+    try std.testing.expectEqual(@as(u64, 1), service.construction_opportunities.stats.starts);
+    const construction = state.warehouses.delivery_state.records.get(2).?;
+    try std.testing.expectEqual(.construction, std.meta.activeTag(construction.work));
+    try std.testing.expectEqual(@as(u64, 2), construction.intent.source.id);
+    try std.testing.expectEqualDeep(target, construction.work.construction.target_cell);
+    try std.testing.expectEqual(haul.arrival_ms, construction.work.construction.dispatch_ms);
+    try state.warehouses.validate(a);
 }

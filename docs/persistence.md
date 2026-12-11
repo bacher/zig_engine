@@ -34,7 +34,7 @@ versions only, not intermediate development builds, including builds between rel
 
 The game runs one current gameplay/construction logic. It does not select historical rules
 from a world or blueprint. Compatibility with older file encodings is separate: the current
-implementation writes format 17 and reads formats 16–17. Formats 1–15 are incompatible development
+implementation writes format 18 and reads formats 16–18. Formats 1–15 are incompatible development
 saves and are rejected as whole worlds. The base and WAL readers enforce the supported inclusive
 range through `minimum_readable_version` and `current_write_version`.
 
@@ -51,14 +51,23 @@ inventory, warehouse stock, and accepted delivery cargo. This extends the allowe
 values without changing inventory schema 1. The extension originally landed in format 9;
 format 15 keeps those IDs and their ordinary placement/support rules.
 
-Version 17 uses `ZGWARE05` to save warehouse roles as Normal, Requesting or Providing.
+Version 18 uses `ZGWARE06` to save timed warehouse hauls with fixed pickup, dropoff,
+dispatch, arrival and paid travel cost, plus each source's next dispatch time.
+The cooldown remains saved after handover. Reopen rebuilds arrival deadlines from
+live jobs and retains cargo, destination promises and obligations in the same
+terrain, player, construction and clock cut. Older `ZGWARE04`/`ZGWARE05` images
+restore zero cooldown and preserve their unscheduled transfers. No offline time
+is added. The full-count image is 16,236,592 bytes within the existing 16 MiB
+image and 64 MiB save budgets.
+
+Version 17 introduced `ZGWARE05` to save warehouse roles as Normal, Requesting or Providing.
 Role changes preserve Stop, material, stock and accepted work. The reader restores
 format 16's `ZGWARE04` registrations as Normal; unchanged older images may remain
 inside newer snapshots. The extra byte per warehouse fits the existing 16 MiB image
 and 64 MiB save budgets. The sequence-zero base retains its creation version during
 compaction because that version belongs to its initial digest; after the first
-snapshot, new bases use version 17. Warehouse-to-warehouse matching, role-based
-dispatch and dispatch pacing remain separate future work.
+snapshot, new bases use the current write version. Automatic role-based warehouse
+matching remains separate work from the timed accepted jobs.
 
 Version 16 introduced `ZGWARE04` to store accepted construction deliveries with their target,
 pickup, dispatch, arrival and installation deadline. Reopening restores the target claim
@@ -198,8 +207,8 @@ See [unfinished world work](../specs/features/deferred-world-work.md).
 
 Warehouse capture freezes one complete compact record set only when the warehouse domain
 has changed since its last durable capture. The set includes registration IDs/lifetimes,
-geometry, material, enabled/active configuration, stock, incoming capacity promises, obligations,
-active cargo, monotonic task issuance and the cumulative retired count. An unchanged domain writes an eight-byte
+geometry, material, roles, enabled/active configuration, stock, incoming capacity promises, obligations,
+active cargo and schedules, source cooldowns, monotonic task issuance and the cumulative retired count. An unchanged domain writes an eight-byte
 retention marker. Its full snapshot shares the terrain, construction, player and global WAL
 footer; there is no disk synchronization per transfer or delivery item. Manual transfers commit
 stock and the authoritative player slot together. Automatic work uses bounded local batches
@@ -211,7 +220,7 @@ an older writer finishes, and preparation/write failure leaves the changed gener
 Capture admits the encoded snapshot and conservative validation/replacement memory before
 allocating it. Defaults bound records to 4,096 warehouses, 131,072 simultaneously active delivery tasks
 worldwide and 16 MiB encoded bytes; these limits are separate from terrain manifests and native state.
-The full-count format-15 image is 16,199,728 bytes. The save working/output maxima remain
+The full-count format-18 image is 16,236,592 bytes. The save working/output maxima remain
 64/32 MiB; capture can reduce its output queue within those existing bounds. See
 [production capacity and measurement](validation/worldwide-active-capacity.md).
 

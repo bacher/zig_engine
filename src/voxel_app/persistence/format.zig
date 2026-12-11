@@ -2,9 +2,9 @@
 const std = @import("std");
 const generation_settings = @import("../generation_settings.zig");
 pub const WorldTime = @import("../world_clock.zig").Time;
-// Version 17 persists warehouse roles. Version 16 warehouse images restore as
-// Normal, including when an unchanged older image is reused by a newer save.
-pub const current_write_version: u32 = 17;
+// Version 18 persists warehouse dispatch cooldowns and timed warehouse hauls.
+// Older readable warehouse images retain unscheduled transfers and no cooldown.
+pub const current_write_version: u32 = 18;
 pub const minimum_readable_version: u32 = 16;
 pub const Uuid = [16]u8;
 pub const Digest = [32]u8;
