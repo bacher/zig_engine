@@ -99,6 +99,13 @@ const SourceQuery = struct {
     /// better; notifications validate that certificate without walking peers.
     alternative_dependencies: [(warehouses.balance_pairs.max_warehouses + 63) / 64]u64 = @splat(0),
     alternative_ceilings: [warehouses.balance_pairs.max_warehouses]u16 = undefined,
+    /// Joint ratio dependencies for draining peers. Heap/index entries are
+    /// initialized only when their membership bit is set, without array clears.
+    ratio_dependencies: [(warehouses.balance_pairs.max_warehouses + 63) / 64]u64 = @splat(0),
+    ratio_tie_loses: [(warehouses.balance_pairs.max_warehouses + 63) / 64]u64 = @splat(0),
+    ratio_heap: [warehouses.balance_pairs.max_warehouses]u16 = undefined,
+    ratio_positions: [warehouses.balance_pairs.max_warehouses]u16 = undefined,
+    ratio_count: u16 = 0,
     remaining: usize,
     spatial: ?balance.Query = null,
     cursor: usize = 0,
@@ -947,7 +954,7 @@ pub const Scheduler = struct {
     fn rememberNormalPeer(self: *Scheduler, storage: *const warehouses.State, slot: u32, destination: warehouses.Record, now_ms: u64) void {
         const query = if (self.selection_query) |*value| value else return;
         const source = self.nodes[slot].record.?;
-        if (source.role != .normal or destination.role != .normal or source.next_warehouse_dispatch_ms > now_ms) return;
+        if (source.role != .normal or source.active == 0 or destination.role != .normal or source.next_warehouse_dispatch_ms > now_ms) return;
         // Physical warehouse capacity is at most 150 blocks, so a rejected
         // peer adds at most eight constant-time policy comparisons.
         var low: u16 = 0;
@@ -982,8 +989,13 @@ pub const Scheduler = struct {
         const alternative_slot = self.nodes[slot].offer;
         if (alternative_slot == nil) return;
         const alternative = self.nodes[alternative_slot].record orelse return;
+        const source = self.nodes[slot].record.?;
+        const relative = source.role == .normal and source.active == 0 and alternative.role == .normal and destination.role == .normal;
         var low: u16 = 0;
         var high = alternative.physicalCapacity() + 1;
+        // A draining peer needs physical room and a live ratio comparison,
+        // rather than a preference ceiling against an old receiver fill.
+        if (relative) low = high;
         while (low < high) {
             const middle = low + (high - low) / 2;
             if (self.alternativePreferredAt(storage, slot, alternative, destination, middle)) low = middle + 1 else high = middle;
@@ -994,15 +1006,88 @@ pub const Scheduler = struct {
         const ceiling = low - 1;
         query.alternative_ceilings[alternative_slot] = if (query.alternative_dependencies[word] & dependency != 0) @min(query.alternative_ceilings[alternative_slot], ceiling) else ceiling;
         query.alternative_dependencies[word] |= dependency;
+        if (relative) self.rememberRatioAlternative(query, alternative_slot, source, destination);
+    }
+    fn ratioDependencyHigher(self: *const Scheduler, query: *const SourceQuery, first: u16, second: u16) bool {
+        const a = self.nodes[first].record.?;
+        const b = self.nodes[second].record.?;
+        const order = balance.compareFill(balance.Fill.fromRecord(a), balance.Fill.fromRecord(b));
+        if (order != .eq) return order == .gt;
+        const first_loses = query.ratio_tie_loses[first / 64] & mask(first) != 0;
+        const second_loses = query.ratio_tie_loses[second / 64] & mask(second) != 0;
+        if (first_loses != second_loses) return first_loses;
+        return balance.identityLess(a.identity, b.identity);
+    }
+    fn swapRatioDependencies(query: *SourceQuery, first: usize, second: usize) void {
+        std.mem.swap(u16, &query.ratio_heap[first], &query.ratio_heap[second]);
+        query.ratio_positions[query.ratio_heap[first]] = @intCast(first);
+        query.ratio_positions[query.ratio_heap[second]] = @intCast(second);
+    }
+    fn fixRatioDependency(self: *const Scheduler, query: *SourceQuery, slot: u32) void {
+        var at: usize = query.ratio_positions[slot];
+        while (at != 0) {
+            const parent = (at - 1) / 2;
+            if (!self.ratioDependencyHigher(query, query.ratio_heap[at], query.ratio_heap[parent])) break;
+            swapRatioDependencies(query, at, parent);
+            at = parent;
+        }
+        while (2 * at + 1 < query.ratio_count) {
+            var child = 2 * at + 1;
+            if (child + 1 < query.ratio_count and self.ratioDependencyHigher(query, query.ratio_heap[child + 1], query.ratio_heap[child])) child += 1;
+            if (!self.ratioDependencyHigher(query, query.ratio_heap[child], query.ratio_heap[at])) break;
+            swapRatioDependencies(query, child, at);
+            at = child;
+        }
+    }
+    fn rememberRatioAlternative(self: *const Scheduler, query: *SourceQuery, slot: u32, source: warehouses.Record, destination: warehouses.Record) void {
+        const alternative = self.nodes[slot].record.?;
+        var alternative_fill = balance.Fill.fromRecord(alternative);
+        var destination_fill = balance.Fill.fromRecord(destination);
+        alternative_fill.stock = 0;
+        alternative_fill.incoming = 0;
+        destination_fill.stock = 0;
+        destination_fill.incoming = 0;
+        // Several peers can depend on one alternative. A single peer choosing
+        // the contested receiver at equal fill makes equality significant.
+        if (!balance.destinationLess(query.world_width, balance.Node.fromRecord(source), .{ .node = balance.Node.fromRecord(alternative), .fill = alternative_fill }, .{ .node = balance.Node.fromRecord(destination), .fill = destination_fill })) query.ratio_tie_loses[slot / 64] |= mask(slot);
+        if (query.ratio_dependencies[slot / 64] & mask(slot) == 0) {
+            query.ratio_dependencies[slot / 64] |= mask(slot);
+            query.ratio_positions[slot] = query.ratio_count;
+            query.ratio_heap[query.ratio_count] = @intCast(slot);
+            query.ratio_count += 1;
+        }
+        self.fixRatioDependency(query, slot);
     }
     fn peerAlternativeChanged(self: *Scheduler, slot: u32) void {
         const query = if (self.selection_query) |*value| value else return;
-        if (query.alternative_dependencies[slot / 64] & mask(slot) == 0) return;
-        const alternative = self.nodes[slot].record orelse {
+        if (query.invalidated) return;
+        if (query.topology_generation != query.storage.balance_topology.generation) {
             query.invalidated = true;
             return;
-        };
-        if (alternative.admissionRoom() == 0 or @as(u32, alternative.stock) + alternative.incoming > query.alternative_ceilings[slot]) query.invalidated = true;
+        }
+        if (query.alternative_dependencies[slot / 64] & mask(slot) != 0) {
+            const alternative = self.nodes[slot].record orelse {
+                query.invalidated = true;
+                return;
+            };
+            if (alternative.admissionRoom() == 0 or @as(u32, alternative.stock) + alternative.incoming > query.alternative_ceilings[slot]) {
+                query.invalidated = true;
+                return;
+            }
+        }
+        const relative = query.ratio_dependencies[slot / 64] & mask(slot) != 0;
+        if (relative) self.fixRatioDependency(query, slot);
+        const destination_slot = self.nodes[query.owner].offer;
+        if (destination_slot == nil) {
+            query.invalidated = true;
+            return;
+        }
+        if (query.ratio_count == 0 or (slot != destination_slot and !relative)) return;
+        const destination = self.nodes[destination_slot].record orelse return;
+        const alternative_slot = query.ratio_heap[0];
+        const alternative = self.nodes[alternative_slot].record.?;
+        const order = balance.compareFill(balance.Fill.fromRecord(alternative), balance.Fill.fromRecord(destination));
+        if (order == .gt or (order == .eq and query.ratio_tie_loses[alternative_slot / 64] & mask(alternative_slot) != 0)) query.invalidated = true;
     }
     fn checkCompetitor(self: *Scheduler, storage: *const warehouses.State, owner: u32, candidate: balance.Node, now_ms: u64) bool {
         const source = self.nodes[owner].record.?;
@@ -2380,4 +2465,104 @@ test "warehouse haul scheduler unchanged alternative preference preserves a long
     try std.testing.expect(world.seen.items[0].destination.eql(receiver));
     try std.testing.expect(world.scheduler.stats.competitor_examinations - examined < 2048);
     try std.testing.expect(world.scheduler.stats.max_turn_examinations <= 1);
+}
+
+test "warehouse haul scheduler joint receiver ratio changes reconsider a draining peer in either order" {
+    inline for (.{ false, true }) |alternative_first| {
+        var world = try TestWorld.init(4);
+        defer world.deinit();
+        const alternative = try world.add(65, 100, .{ 2, 1 }, .normal, 0);
+        const receiver = try world.add(110, 100, .{ 1, 1 }, .normal, 2);
+        const source = try world.add(125, 100, .{ 1, 1 }, .normal, 4);
+        const peer = try world.add(105, 100, .{ 1, 1 }, .normal, 1);
+        const before = world.storage.get(peer).?;
+        _ = try world.storage.getPtr(peer).?.setActive(0);
+        world.notify(before);
+        try PeerAlternativeTest.holdAfterExclusion(&world, source, peer, alternative, receiver);
+        if (alternative_first) world.setStock(alternative, 3) else world.setStock(receiver, 1);
+        try std.testing.expect(!world.scheduler.selection_query.?.invalidated);
+        if (alternative_first) world.setStock(receiver, 1) else world.setStock(alternative, 3);
+        try std.testing.expect(world.scheduler.selection_query.?.invalidated);
+        world.fault = null;
+        for (0..100_000) |_| {
+            world.turn(.{ .examinations = 1, .starts = 1 });
+            if (world.seen.items.len != 0) break;
+        } else return error.JointReceiverRatioChangeMissedCloserPeer;
+        try std.testing.expect(world.seen.items[0].source.eql(peer));
+        try std.testing.expect(world.seen.items[0].destination.eql(receiver));
+        try std.testing.expectEqual(@as(u16, 4), world.storage.get(source).?.stock);
+        try std.testing.expect(world.scheduler.stats.max_turn_examinations <= 1);
+    }
+}
+
+test "warehouse haul scheduler joint ratio heap preserves each excluded peers distance tie" {
+    var world = try TestWorld.init(6);
+    defer world.deinit();
+    const kept_at_tie = try world.add(110, 75, .{ 1, 1 }, .normal, 0);
+    const lost_at_tie = try world.add(105, 108, .{ 1, 1 }, .normal, 0);
+    const receiver = try world.add(110, 100, .{ 1, 1 }, .normal, 2);
+    const source = try world.add(160, 100, .{ 1, 1 }, .normal, 4);
+    const near_peer = try world.add(105, 100, .{ 1, 1 }, .normal, 1);
+    const far_peer = try world.add(110, 80, .{ 1, 1 }, .normal, 1);
+    for ([_]Identity{ near_peer, far_peer }) |peer| {
+        const before = world.storage.get(peer).?;
+        _ = try world.storage.getPtr(peer).?.setActive(0);
+        world.notify(before);
+    }
+    try PeerAlternativeTest.holdAfterExclusion(&world, source, far_peer, kept_at_tie, receiver);
+    try std.testing.expectEqual(@as(u16, 2), world.scheduler.selection_query.?.ratio_count);
+    world.setStock(kept_at_tie, 1);
+    world.setStock(lost_at_tie, 1);
+    try std.testing.expect(!world.scheduler.selection_query.?.invalidated);
+    world.setStock(receiver, 1);
+    try std.testing.expect(world.scheduler.selection_query.?.invalidated);
+    world.fault = null;
+    var received: ?jobs.Start = null;
+    deliveries: for (0..100_000) |_| {
+        world.turn(.{ .examinations = 1, .starts = 1 });
+        for (world.seen.items) |delivery| if (delivery.destination.eql(receiver)) {
+            received = delivery;
+            break :deliveries;
+        };
+    } else return error.JointReceiverRatioTieMissedCloserPeer;
+    try std.testing.expect(received.?.source.eql(near_peer));
+    try std.testing.expectEqual(@as(u16, 4), world.storage.get(source).?.stock);
+}
+
+test "warehouse haul scheduler stable joint receiver ratios preserve a long peer verification" {
+    var world = try TestWorld.init(516);
+    defer world.deinit();
+    const alternative = try world.add(65, 100, .{ 2, 1 }, .normal, 3);
+    const receiver = try world.add(110, 100, .{ 1, 1 }, .normal, 2);
+    const source = try world.add(125, 100, .{ 1, 1 }, .normal, 4);
+    const peer = try world.add(105, 100, .{ 1, 1 }, .normal, 1);
+    const before = world.storage.get(peer).?;
+    _ = try world.storage.getPtr(peer).?.setActive(0);
+    world.notify(before);
+    for (0..512) |index| {
+        const cooling = try world.add(200 + @as(u32, @intCast(index % 32)) * 4, 100 + @as(u32, @intCast(index / 32)) * 4, .{ 1, 1 }, .providing, 1);
+        const old = world.storage.get(cooling).?;
+        world.storage.getPtr(cooling).?.next_warehouse_dispatch_ms = 1_000_000;
+        world.notify(old);
+    }
+    try PeerAlternativeTest.holdAfterExclusion(&world, source, peer, alternative, receiver);
+    world.fault = null;
+    const examined = world.scheduler.stats.competitor_examinations;
+    for (0..10_000) |turn| {
+        if (turn % 2 == 0) {
+            world.setStock(alternative, 1);
+            world.setStock(receiver, 1);
+        } else {
+            world.setStock(receiver, 2);
+            world.setStock(alternative, 3);
+        }
+        try std.testing.expect(!world.scheduler.selection_query.?.invalidated);
+        world.turn(.{ .examinations = 1, .starts = 1 });
+        if (world.seen.items.len != 0) break;
+    } else return error.StableJointReceiverRatiosStarvedPeerVerification;
+    try std.testing.expect(world.seen.items[0].source.eql(source));
+    try std.testing.expect(world.seen.items[0].destination.eql(receiver));
+    try std.testing.expect(world.scheduler.stats.competitor_examinations - examined < 2048);
+    try std.testing.expect(world.scheduler.stats.max_turn_examinations <= 1);
+    std.debug.print("\nwarehouse haul joint ratio query_bytes={d} added_bound_bytes={d} max_heap_entries={d}\n", .{ @sizeOf(SourceQuery), 2 * 4096 * @sizeOf(u16) + 2 * 64 * @sizeOf(u64) + @sizeOf(u16) + 6, warehouses.balance_pairs.max_warehouses });
 }
