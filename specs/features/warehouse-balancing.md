@@ -1,7 +1,8 @@
 ---
 service: zig_engine
 created: 2026-12-10
-status: draft
+updated: 2026-12-11
+status: implemented
 ---
 
 # Warehouse-to-warehouse deliveries
@@ -18,8 +19,11 @@ The [role table](../../docs/simulation-notes.md#warehouse-roles-and-balancing) d
 which pairs may trade. The [warehouse contract](warehouses.md#q2--what-does-active-capacity-restrict)
 already separates actual stock, delivery promises, and physical places held for construction
 refunds. The [transfer primitive](../../src/voxel_app/warehouse_state.zig) moves stock into
-cargo and reserves receiving space. Role-based dispatch, neighbor matching and timed
-warehouse-to-warehouse flights are future work.
+cargo and reserves receiving space. Role selection, retained neighbor matching, timed
+warehouse flights, source-local allocation and regional client observation are implemented.
+The [validation record](../../docs/validation/warehouse-balancing.md) maps the acceptance
+criteria to automated coverage and separates component measurements from remaining
+whole-economy performance work.
 
 ## Requirements
 
@@ -109,11 +113,12 @@ warehouse-to-warehouse flights are future work.
 - Q1 — **Agreed: turns at a scarce source.** Rotate among known, ready construction sites
   and requesting warehouses by object, advancing only on successful dispatch. Multiple
   ready cells at one site count as one turn. Keep the position when stock runs out; skip
-  an object that cannot start and release the block to the next ready object. The current
-  scheduler alternates processing turns but does not allocate stock this way. Measure the
-  cost of tracking ready objects at overlapping sources. If measurements show this is too
-  costly, use the agreed fallback of preferring ready construction. This is a choice for
-  implementation, not a priority that changes from tick to tick. Production remains open.
+  an object that cannot start and release the block to the next ready object. The
+  implementation reuses retained source links and keeps a bounded source-local cursor;
+  the construction-first fallback was not needed. The cursor survives empty stock within
+  the running session and restarts on reopen with the other ready queues. Accepted work,
+  cargo, reservations and schedules remain durable independently of that cursor.
+  Production allocation remains open.
 - Q2 — **Agreed: arrival time can override the provider preference.** When a ready
   providing warehouse and a ready quarry compete to fill the last missing block at a
   normal warehouse, compare when that block would actually reach the receiver. For the
@@ -128,9 +133,10 @@ warehouse-to-warehouse flights are future work.
   at the same departure rate when stock and receiving space allow.
 - Q4 — **Agreed handling animation.** Show loading at the start and unloading at the end
   of the accepted trip. Shorten both gestures on short trips so they fit entirely between
-  dispatch and handover; omit them when the interval is empty. The existing 100 ms setting
-  applies to a player's manual stock transfer. The courier uses the travel and handover
-  times from R10.
+  dispatch and handover; omit them when the interval is empty. The client currently holds
+  the cargo at each endpoint for `min(100 ms, trip duration / 4)` and interpolates travel
+  through the remaining interval. This presentation tuning adds no authoritative time,
+  event, food charge or stock change. The player's 100 ms manual transfer is independent.
 - Q5 — **Agreed role selection and surplus allocation.** In the pallet-base creation
   dialog, show the material and all three warehouse roles together. Preselect Normal for
   each new warehouse. On successful confirmation, register it with the chosen material
@@ -141,7 +147,7 @@ warehouse-to-warehouse flights are future work.
 - Directed replenishment (providing to normal, providing to requesting, and normal to
   requesting) stops once present stock plus accepted incoming reaches the receiver's
   target of `4A`. R5 allows normal-to-normal balancing to use receiving buffer above
-  target. For a requester with multiple ready sources, the proposed preference is the
+  target. For a requester with multiple ready sources, the implemented preference is the
   nearest center regardless of source role, with stable warehouse identity for ties.
 
 ## Dispatch interval
@@ -250,11 +256,18 @@ between pickup and drop-off cells takes 2,500 simulation seconds. Food remains u
 Road-aware routing, end-to-end orders through a chain, Retire evacuation, finite food,
 backpack upgrades and production mechanics. The roadless radius does not select a later road-network policy.
 
-## Plan
+## Implementation and evidence
 
-Pending the remaining gameplay decisions. Validate source-level fairness against the
-existing construction scheduler before choosing how to coordinate admissions.
+- [x] Roles and creation/management controls preserve accepted work across configuration edits.
+- [x] Canonical 5,000 m geometry, all-witness neighbors, projected fill and durable hysteresis.
+- [x] One-block timed cargo, shared 1,000 ms source deadline, zero-duration handover and reopen.
+- [x] Retained bounded matching, Q1 object turns and Q2's strict 30-second arrival comparison.
+- [x] Regional middle-only observation, loading/unloading and ordinary cargo rendering.
+- [x] AC1–AC19 have automated evidence in the [acceptance mapping](../../docs/validation/warehouse-balancing.md#acceptance-evidence).
+- [x] Measure dense discovery, scarce-source tracking and allocated transit/index/client CPU costs.
 
-## Tasks
-
-Evaluate the cost of retaining eligible contenders under Q1 during implementation.
+The [performance evidence](../../docs/validation/warehouse-balancing.md#component-performance)
+includes 100,000 concurrent mixed indexed jobs and measured 5 km routes. It does not establish
+sustainable throughput for a full live economy or require 100,000 simultaneously visible
+client objects. Target-PC whole-frame, GPU, many-client and sustained save-pressure work
+remains the broader warehouse validation task.

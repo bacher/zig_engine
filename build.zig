@@ -368,7 +368,7 @@ pub fn build(b: *std.Build) void {
     cargo_transit_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
     const run_cargo_transit_benchmark = b.addRunArtifact(cargo_transit_benchmark);
     run_cargo_transit_benchmark.has_side_effects = true;
-    b.step("bench-cargo-transit", "Measure straight-flight regional indexing and 100k worldwide operations (ReleaseFast; synthetic)").dependOn(&run_cargo_transit_benchmark.step);
+    b.step("bench-cargo-transit", "Measure mixed 100k worldwide cargo indexing, 5km routes and middle-only CPU preparation (ReleaseFast; synthetic)").dependOn(&run_cargo_transit_benchmark.step);
 
     const packed_geometry_tests = b.addTest(.{
         .filters = test_filters,

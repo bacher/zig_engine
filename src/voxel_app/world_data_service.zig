@@ -4067,7 +4067,8 @@ pub const WorldDataService = struct {
             // Accepted schedules contain both endpoints and lifetimes. A paid
             // job remains observable even if its source warehouse has gone.
             .construction => .fromConstruction(delivery),
-            .transfer, .warehouse_haul => null,
+            .warehouse_haul => .fromWarehouseHaul(delivery),
+            .transfer => null,
         };
     }
 
@@ -4474,6 +4475,7 @@ pub const WorldDataService = struct {
         else
             try state.prepareWarehouseHaulDelivery(self.allocator, start.id, start.source, start.destination, source.material, self.worker_state.time.milliseconds);
         if (balancing) state.commitBalancedWarehouseHaulDelivery(delivery) else state.commitWarehouseHaulDelivery(delivery);
+        self.observeDelivery(delivery);
         // These are authoritative inventory changes even without task observers.
         for ([_]warehouse_state.Identity{ start.source, start.destination }) |identity| {
             const record = state.get(identity).?;
@@ -4517,6 +4519,7 @@ pub const WorldDataService = struct {
             if (state.haul_work.nextParked() == null) self.warehouse_haul_error = null;
             self.refreshDeferredWorkError();
             if (changed != .applied) continue;
+            self.worker_state.regional_observation.complete(self.allocator, event.id) catch {};
             self.lifecycle.unsaved_work = true;
             if (delivery) |accepted| for ([_]warehouse_state.Identity{ accepted.intent.source, accepted.intent.destination }) |identity| {
                 if (state.get(identity)) |record| {
@@ -27263,11 +27266,12 @@ test "warehouse haul zero duration completes once at dispatch time and successfu
     try std.testing.expectEqual(.applied, try service.tryStartWarehouseHaulJob(T.request(service, 1)));
     const accepted = state.delivery_state.records.get(1).?;
     try std.testing.expectEqual(@as(u64, 5000), accepted.work.warehouse_haul.arrival_ms);
-    try std.testing.expectEqual(@as(?regional_job_stream.Record, null), service.regionalObservationRecord(accepted));
+    try std.testing.expectEqualDeep(regional_job_stream.Record.fromWarehouseHaul(accepted), service.regionalObservationRecord(accepted).?);
     try service.rebuildRegionalObservation();
+    try std.testing.expectEqual(@as(u32, 1), service.worker_state.regional_observation.jobs.count());
+    service.processWarehouseHaulDeadlines();
+    service.processWarehouseHaulDeadlines();
     try std.testing.expectEqual(@as(u32, 0), service.worker_state.regional_observation.jobs.count());
-    service.processWarehouseHaulDeadlines();
-    service.processWarehouseHaulDeadlines();
     try std.testing.expectEqual(@as(u16, 1), state.records.get(2).?.stock);
     try std.testing.expectEqual(@as(u64, 1), state.delivery_state.retired_count);
     try std.testing.expectEqual(@as(u64, 6000), state.records.get(1).?.next_warehouse_dispatch_ms);
@@ -29618,4 +29622,303 @@ test "automatic arrival preference alternating ready providers finish independen
     for ([_]u64{ world.receiver.identity.id, other_receiver.identity.id }) |id| try std.testing.expectEqual(@as(u16, 4), finished.records.get(id).?.stock);
     try std.testing.expectEqual(@as(u32, 0), finished.delivery_state.records.count());
     try AutomaticSharedStockTest.noObservers(world.client);
+}
+
+test "regional warehouse haul automatic middle observers unload rejoin and restore paid Stop role edits before exactly one handover" {
+    const a = std.testing.allocator;
+    const A = AutomaticWarehouseHaulTest;
+    const W = AutomaticQuarryTest;
+    const R = RegionalJobTest;
+    const f = try PersistenceFixture.initAutomatic(.{});
+    defer f.deinit();
+    f.service.setClockPaused(true);
+    var editor = try f.service.createClient();
+    const source = try A.warehouse(editor, .{ 10, 10, 49 }, .planks, .providing);
+    const destination = try A.warehouse(editor, .{ 70, 10, 49 }, .planks, .requesting);
+    try W.put(editor, source, 1);
+    const middle: ChunkCoords = .{ 1, 0, 1 };
+    const key = f.layout.encodeChunkCoords(middle);
+    var client = try f.service.createClient();
+    var observer: R = .{};
+    defer observer.deinit();
+    const token = try observer.subscribe(client, middle, .surface);
+    try observer.wait(client, null);
+    f.service.setClockPaused(false);
+    try A.waitStarts(f.service, 1);
+    try observer.wait(client, .accepted);
+    const identity: regional_job_stream.Identity = .{ .world_session = f.service.world_session, .id = 1 };
+    const initial = observer.cache.jobs.get(identity).?;
+    const job = initial.record.work.warehouse_haul;
+    try std.testing.expectEqual(.accepted_change, initial.first_seen);
+    try std.testing.expectEqual(@as(usize, 1), initial.references);
+    try std.testing.expectEqual(source.identity, job.source);
+    try std.testing.expectEqual(destination.identity, job.destination);
+    try std.testing.expectEqual(@as(u64, 0), job.dispatch_ms);
+    try std.testing.expect(job.arrival_ms > 1000);
+    try std.testing.expectEqual(.traveling, initial.record.phaseAt(job.dispatch_ms));
+    try std.testing.expectEqual(@as(u16, 1), initial.record.quantity);
+    try std.testing.expectEqual(@as(u16, 1), initial.record.cargo);
+    const source_coords = world_module.splitBlockCoords(job.pickup)[0];
+    const destination_coords = world_module.splitBlockCoords(job.dropoff)[0];
+    try std.testing.expect(!std.meta.eql(middle, source_coords));
+    try std.testing.expect(!std.meta.eql(middle, destination_coords));
+    const source_token = try observer.subscribe(client, source_coords, .blocks);
+    try observer.wait(client, .accepted);
+    try std.testing.expectEqual(@as(usize, 2), observer.cache.jobs.get(identity).?.references);
+    client.evictChunk(f.layout.encodeChunkCoords(source_coords), source_token);
+    observer.cache.leave(a, f.layout.encodeChunkCoords(source_coords), source_token);
+    try std.testing.expectEqual(@as(usize, 1), observer.cache.jobs.get(identity).?.references);
+    client.evictChunk(key, token);
+    observer.cache.leave(a, key, token);
+    try std.testing.expectEqual(@as(u32, 0), observer.cache.jobs.count());
+    try std.testing.expectEqual(@as(usize, 1), observer.cache.departure_count);
+    try std.testing.expectEqual(.left_interest, observer.cache.departureAt(0).reason);
+    observer.cache.clearDepartures();
+
+    _ = try W.command(editor, source.geometry.origin, .{ .stop = source.identity });
+    _ = try W.command(editor, source.geometry.origin, .{ .set_role = .{ .identity = source.identity, .role = .requesting } });
+    try A.active(editor, source, 0);
+    try f.service.advanceTo(.{ .milliseconds = job.arrival_ms / 2 });
+    _ = try observer.subscribe(client, middle, .blocks);
+    try observer.wait(client, .accepted);
+    try std.testing.expectEqual(.baseline, observer.cache.jobs.get(identity).?.first_seen);
+    try std.testing.expectEqualDeep(initial.record, observer.cache.jobs.get(identity).?.record);
+    var midway = try A.capture(f);
+    defer midway.deinit(a);
+    try std.testing.expectEqual(@as(u16, 0), midway.records.get(source.identity.id).?.stock);
+    try std.testing.expectEqual(@as(u16, 1), midway.records.get(destination.identity.id).?.incoming);
+    const schedule = midway.delivery_state.records.get(1).?.work.warehouse_haul;
+    try std.testing.expectEqual(job.pickup, schedule.pickup);
+    try std.testing.expectEqual(job.dropoff, schedule.dropoff);
+    try std.testing.expectEqual(job.arrival_ms, schedule.arrival_ms);
+    try f.reopen();
+    observer.deinit();
+    editor = try f.service.createClient();
+    client = try f.service.createClient();
+    _ = try observer.subscribe(client, middle, .surface);
+    try observer.wait(client, .accepted);
+    var records = observer.cache.jobs.valueIterator();
+    const restored = records.next().?.*;
+    try std.testing.expectEqual(.baseline, restored.first_seen);
+    try std.testing.expectEqual(identity.id, restored.record.identity.id);
+    try std.testing.expect(identity.world_session != restored.record.identity.world_session);
+    try std.testing.expectEqual(job.source.lifetime, restored.record.work.warehouse_haul.source.lifetime);
+    try std.testing.expectEqual(job.destination.lifetime, restored.record.work.warehouse_haul.destination.lifetime);
+    try std.testing.expectEqual(job.pickup, restored.record.work.warehouse_haul.pickup);
+    try std.testing.expectEqual(job.dropoff, restored.record.work.warehouse_haul.dropoff);
+    try std.testing.expectEqual(job.dispatch_ms, restored.record.work.warehouse_haul.dispatch_ms);
+    try std.testing.expectEqual(job.arrival_ms, restored.record.work.warehouse_haul.arrival_ms);
+    try f.service.advanceTo(.{ .milliseconds = job.arrival_ms });
+    try observer.wait(client, null);
+    try std.testing.expectEqual(@as(usize, 1), observer.cache.departure_count);
+    const terminal = observer.cache.departureAt(0).*;
+    try std.testing.expectEqual(.completed, terminal.reason);
+    try std.testing.expectEqual(restored.record.identity, terminal.identity);
+    try std.testing.expectEqual(@as(u16, 0), terminal.record.cargo);
+    try std.testing.expectEqual(.completed, terminal.record.status);
+    try std.testing.expectEqualDeep(restored.record.work, terminal.record.work);
+    try f.service.advanceTo(.{ .milliseconds = job.arrival_ms + 10_000 });
+    try observer.wait(client, null);
+    try std.testing.expectEqual(@as(usize, 1), observer.cache.departure_count);
+    var arrived = try A.capture(f);
+    defer arrived.deinit(a);
+    try std.testing.expectEqual(@as(u16, 0), arrived.records.get(source.identity.id).?.stock);
+    try std.testing.expectEqual(@as(u16, 1), arrived.records.get(destination.identity.id).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), arrived.records.get(destination.identity.id).?.incoming);
+    try std.testing.expectEqual(@as(u32, 0), arrived.records.get(source.identity.id).?.obligations);
+    try std.testing.expectEqual(@as(u32, 0), arrived.records.get(destination.identity.id).?.obligations);
+    try std.testing.expectEqual(@as(u32, 0), arrived.delivery_state.records.count());
+    try std.testing.expectEqual(@as(u64, 1), arrived.delivery_state.retired_count);
+    try std.testing.expectEqual(@as(u32, 0), f.service.worker_state.regional_observation.jobs.count());
+    try AutomaticSharedStockTest.noObservers(editor);
+}
+
+test "regional warehouse haul slow observer preserves identical paced automatic inventory and promise outcomes" {
+    const a = std.testing.allocator;
+    const A = AutomaticWarehouseHaulTest;
+    const W = AutomaticQuarryTest;
+    const Outcome = struct {
+        source: warehouse_state.Record,
+        destination: warehouse_state.Record,
+        next_delivery: u64,
+        retired: u64,
+    };
+    var outcomes: [2]Outcome = undefined;
+    for ([_]bool{ false, true }, 0..) |observed, index| {
+        const f = try PersistenceFixture.initAutomatic(.{});
+        defer f.deinit();
+        f.service.setClockPaused(true);
+        const editor = try f.service.createClient();
+        const source = try A.warehouse(editor, .{ 10, 10, 49 }, .planks, .providing);
+        const destination = try A.warehouse(editor, .{ 70, 10, 49 }, .planks, .requesting);
+        try W.put(editor, source, 2);
+        const client = if (observed) try f.service.createClient() else editor;
+        var observer: RegionalJobTest = .{};
+        defer observer.deinit();
+        if (observed) {
+            _ = try observer.subscribe(client, .{ 1, 0, 1 }, .surface);
+            try observer.wait(client, null);
+        }
+        f.service.setClockPaused(false);
+        try A.waitStarts(f.service, 1);
+        try f.service.advanceTo(.{ .milliseconds = 1000 });
+        try A.waitStarts(f.service, 2);
+        var accepted = try A.capture(f);
+        defer accepted.deinit(a);
+        const first = accepted.delivery_state.records.get(1).?.work.warehouse_haul;
+        const second = accepted.delivery_state.records.get(2).?.work.warehouse_haul;
+        try std.testing.expectEqual(@as(u64, 0), first.dispatch_ms);
+        try std.testing.expectEqual(@as(u64, 1000), second.dispatch_ms);
+        try std.testing.expectEqual(@as(u16, 0), accepted.records.get(source.identity.id).?.stock);
+        try std.testing.expectEqual(@as(u16, 2), accepted.records.get(destination.identity.id).?.incoming);
+        try f.service.advanceTo(.{ .milliseconds = second.arrival_ms });
+        var finished = try A.capture(f);
+        defer finished.deinit(a);
+        try std.testing.expectEqual(@as(u32, 0), finished.delivery_state.records.count());
+        try std.testing.expectEqual(@as(u64, 2), finished.delivery_state.retired_count);
+        try std.testing.expectEqual(@as(u16, 2), finished.records.get(destination.identity.id).?.stock);
+        try std.testing.expectEqual(@as(u16, 0), finished.records.get(destination.identity.id).?.incoming);
+        outcomes[index] = .{
+            .source = finished.records.get(source.identity.id).?,
+            .destination = finished.records.get(destination.identity.id).?,
+            .next_delivery = finished.delivery_state.next_id,
+            .retired = finished.delivery_state.retired_count,
+        };
+        if (observed) {
+            // The unread first accepted package holds this observer's lease
+            // while both authoritative jobs complete and release their slots.
+            client.responses.mutex.lockUncancelable(std.testing.io);
+            var held: usize = 0;
+            for (client.responses.items.items) |package| held += @intFromBool(package.regional_gate != null);
+            client.responses.mutex.unlock(std.testing.io);
+            try std.testing.expectEqual(@as(usize, 1), held);
+            try std.testing.expectEqual(@as(usize, 1), client.regional_gate.?.used.load(.acquire));
+            try observer.wait(client, null);
+            try std.testing.expectEqual(@as(u32, 0), observer.cache.jobs.count());
+            try std.testing.expect(!observer.cache.departures_overflowed);
+        } else try AutomaticSharedStockTest.noObservers(editor);
+    }
+    try std.testing.expectEqualDeep(outcomes[0], outcomes[1]);
+}
+
+test "regional warehouse haul automatic zero duration acceptance and completion leave no active replica or residual cargo" {
+    const a = std.testing.allocator;
+    const A = AutomaticWarehouseHaulTest;
+    const W = AutomaticQuarryTest;
+    const f = try PersistenceFixture.initAutomatic(.{});
+    defer f.deinit();
+    f.service.setClockPaused(true);
+    const editor = try f.service.createClient();
+    const source = try A.warehouse(editor, .{ 10, 10, 49 }, .planks, .providing);
+    const destination = try A.warehouse(editor, .{ 12, 10, 49 }, .planks, .requesting);
+    const pair = try supply_geometry.bestWarehousePair(f.layout.size_in_blocks, source.geometry, destination.geometry);
+    try std.testing.expectEqual(pair.pickup, pair.dropoff);
+    try std.testing.expectEqual(@as(u64, 0), pair.haul.milliseconds);
+    try W.put(editor, source, 1);
+    const client = try f.service.createClient();
+    var observer: RegionalJobTest = .{};
+    defer observer.deinit();
+    _ = try observer.subscribe(client, world_module.splitBlockCoords(pair.pickup)[0], .blocks);
+    try observer.wait(client, null);
+    f.service.setClockPaused(false);
+    try A.waitStarts(f.service, 1);
+    var finished = try A.capture(f);
+    defer finished.deinit(a);
+    const notification_deadline = persistence.now(std.testing.io) + 10 * std.time.ns_per_s;
+    while (observer.cache.departure_count == 0) {
+        _ = try observer.pump(client, false);
+        if (persistence.now(std.testing.io) >= notification_deadline) return error.TestZeroHaulTerminalTimeout;
+        try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try observer.wait(client, null);
+    try std.testing.expectEqual(@as(u64, 0), f.service.worldTime().milliseconds);
+    try std.testing.expectEqual(@as(u16, 0), finished.records.get(source.identity.id).?.stock);
+    try std.testing.expectEqual(@as(u16, 1), finished.records.get(destination.identity.id).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), finished.records.get(destination.identity.id).?.incoming);
+    try std.testing.expectEqual(@as(u64, 1000), finished.records.get(source.identity.id).?.next_warehouse_dispatch_ms);
+    try std.testing.expectEqual(@as(u32, 0), finished.delivery_state.records.count());
+    try std.testing.expectEqual(@as(u64, 1), finished.delivery_state.retired_count);
+    try std.testing.expectEqual(@as(u32, 0), f.service.worker_state.regional_observation.jobs.count());
+    try std.testing.expectEqual(@as(u32, 0), observer.cache.jobs.count());
+    const departures = observer.cache.departure_count;
+    try std.testing.expectEqual(@as(usize, 1), departures);
+    for (0..departures) |index| {
+        const terminal = observer.cache.departureAt(index).*;
+        try std.testing.expectEqual(.completed, terminal.reason);
+        try std.testing.expectEqual(@as(u16, 0), terminal.record.cargo);
+        try std.testing.expectEqual(terminal.record.work.warehouse_haul.dispatch_ms, terminal.record.work.warehouse_haul.arrival_ms);
+    }
+    try f.service.advanceTo(.{ .milliseconds = 10_000 });
+    try observer.wait(client, null);
+    try std.testing.expectEqual(departures, observer.cache.departure_count);
+    var later = try A.capture(f);
+    defer later.deinit(a);
+    try std.testing.expectEqual(@as(u16, 1), later.records.get(destination.identity.id).?.stock);
+    try std.testing.expectEqual(@as(u64, 1), later.delivery_state.retired_count);
+}
+
+test "regional warehouse haul projection OOM recovers saved endpoints without a live source and cannot roll back handover" {
+    const a = std.testing.allocator;
+    const T = WarehouseHaulJobAuthorityTest;
+    var f: WarehouseAuthorityFixture = undefined;
+    try T.direct(&f, .{ 70, 10, 70 }, .{ 1, 1 });
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state.warehouses;
+    const request = T.request(service, 1);
+    try state.getPtr(request.source).?.put(.planks, 1);
+    // Reserve authority first so this allocator fails the disposable
+    // projection immediately after the coherent payment commits.
+    try state.delivery_state.prepare(a);
+    try state.haul_work.prepare(a);
+    var acceptance_oom = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    service.allocator = acceptance_oom.allocator();
+    const result = service.tryStartWarehouseHaulJob(request);
+    service.allocator = a;
+    try std.testing.expectEqual(.applied, try result);
+    try std.testing.expect(acceptance_oom.has_induced_failure);
+    try std.testing.expect(!service.worker_state.regional_observation.valid);
+    const delivery = state.delivery_state.records.get(1).?;
+    const expected = regional_job_stream.Record.fromWarehouseHaul(delivery);
+    const middle: ChunkId = test_layout.encodeChunkCoords(.{ 1, 0, 2 });
+    var observer: RegionalJobTest = .{};
+    defer observer.deinit();
+    try observer.subscribeDirect(&f.client, middle);
+    // Projection recovery needs the accepted schedule and identities, even
+    // when lookup would find no warehouse or a later lifetime at the source.
+    const original = state.records.fetchRemove(request.source.id).?.value;
+    try service.rebuildRegionalObservation();
+    try observer.publishDirect(&f.client);
+    try std.testing.expectEqualDeep(expected, observer.cache.jobs.get(expected.identity).?.record);
+    var replacement = original;
+    replacement.identity.lifetime += 1;
+    replacement.stock = 0;
+    replacement.obligations = 0;
+    try state.records.put(a, replacement.identity.id, replacement);
+    service.worker_state.regional_observation.invalidate(a);
+    try service.rebuildRegionalObservation();
+    try observer.publishDirect(&f.client);
+    try std.testing.expectEqualDeep(expected, observer.cache.jobs.get(expected.identity).?.record);
+    state.records.getPtr(original.identity.id).?.* = original;
+    service.worker_state.time = .{ .milliseconds = delivery.work.warehouse_haul.arrival_ms };
+    // Rebuilt watched regions have no history allocation until termination.
+    var terminal_oom = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    service.allocator = terminal_oom.allocator();
+    service.processWarehouseHaulDeadlines();
+    service.allocator = a;
+    try std.testing.expect(terminal_oom.has_induced_failure);
+    try std.testing.expect(!service.worker_state.regional_observation.valid);
+    try std.testing.expectEqual(@as(u16, 0), state.get(request.source).?.stock);
+    try std.testing.expectEqual(@as(u16, 1), state.get(request.destination).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), state.get(request.destination).?.incoming);
+    try std.testing.expectEqual(@as(u32, 0), state.delivery_state.records.count());
+    try std.testing.expectEqual(@as(u64, 1), state.delivery_state.retired_count);
+    try service.rebuildRegionalObservation();
+    try observer.publishDirect(&f.client);
+    try std.testing.expectEqual(@as(u32, 0), observer.cache.jobs.count());
+    try std.testing.expectEqual(@as(u32, 0), service.worker_state.regional_observation.jobs.count());
+    service.processWarehouseHaulDeadlines();
+    try std.testing.expectEqual(@as(u16, 1), state.get(request.destination).?.stock);
+    try std.testing.expectEqual(@as(u64, 1), state.delivery_state.retired_count);
+    try state.validate(a);
 }

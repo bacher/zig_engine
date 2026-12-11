@@ -12446,7 +12446,7 @@ const CargoGameTest = struct {
     }
 };
 
-test "cargo render Game time-only projection respects slowdown menu pause and late mounting in both control modes" {
+test "cargo render Game time-only projection respects slowdown pause and late construction or warehouse handovers in both control modes" {
     const T = CargoGameTest;
     const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
     for ([_]@FieldType(Game, "control_mode"){ .player, .spectator }) |mode| {
@@ -12528,5 +12528,70 @@ test "cargo render Game time-only projection respects slowdown menu pause and la
         }
         try std.testing.expectEqual(.awaiting_authority, accepted.phaseAt(game.regional_jobs.time_reference.?.time.milliseconds));
         try std.testing.expectEqual(@as(usize, 0), game.regional_jobs.departure_count);
+    }
+    for ([_]@FieldType(Game, "control_mode"){ .player, .spectator }) |mode| {
+        var fixture: StreamingTest = .{};
+        fixture.initWithLayout(&layout);
+        defer fixture.deinit();
+        const game = &fixture.game;
+        game.control_mode = mode;
+        fixture.engine.real_time = 10;
+        const accepted: T.stream.Record = .{
+            .identity = .{ .world_session = 71, .id = 2 },
+            .material = .clay,
+            .quantity = 1,
+            .cargo = 1,
+            .status = .accepted,
+            .work = .{ .warehouse_haul = .{
+                .source = .{ .world_session = 71, .kind = .warehouse, .id = 2, .lifetime = 2 },
+                .destination = .{ .world_session = 71, .kind = .warehouse, .id = 3, .lifetime = 3 },
+                .pickup = .{ 91, 10, 49 },
+                .dropoff = .{ 11, 10, 49 },
+                .dispatch_ms = 1_000,
+                .arrival_ms = 5_000,
+            } },
+        };
+        // Normal package/cache installation reaches the actual cube batch in
+        // either control mode, including the loading hold and controlled time.
+        try T.baseline(&fixture, accepted, .{ .time = .{ .milliseconds = 1_050 }, .paused = false, .serial = 1, .rate_per_mille = 0 });
+        try std.testing.expectEqualDeep(accepted, game.regional_jobs.jobs.get(accepted.identity).?.record);
+        try T.expectOnlyAt(game, .clay, T.center(accepted.work.warehouse_haul.pickup));
+        fixture.engine.real_time += 20;
+        try T.expectOnlyAt(game, .clay, T.center(accepted.work.warehouse_haul.pickup));
+        try T.timePackage(game, .{ .time = .{ .milliseconds = 3_000 }, .paused = false, .serial = 2, .rate_per_mille = 500 });
+        try T.expectOnlyAt(game, .clay, .{ 115.5, 10.5, 49.5 });
+        fixture.engine.real_time += 0.38;
+        try T.expectOnlyAt(game, .clay, .{ 117.9, 10.5, 49.5 });
+        for ([_]u64{ 4_900, 5_000, 9_000 }, 3..) |milliseconds, serial| {
+            try T.timePackage(game, .{ .time = .{ .milliseconds = milliseconds }, .paused = false, .serial = @intCast(serial), .rate_per_mille = 0 });
+            try T.expectOnlyAt(game, .clay, T.center(accepted.work.warehouse_haul.dropoff));
+            try std.testing.expectEqualDeep(accepted, game.regional_jobs.jobs.get(accepted.identity).?.record);
+        }
+        try std.testing.expectEqual(.awaiting_authority, accepted.phaseAt(9_000));
+        try std.testing.expectEqual(@as(usize, 0), game.regional_jobs.departure_count);
+
+        // A replacement regional baseline may contain a still-accepted shared
+        // halo handover. Its empty schedule never creates a drawable cube.
+        var immediate = accepted;
+        immediate.identity.id = 3;
+        immediate.work.warehouse_haul.pickup = .{ 97, 10, 49 };
+        immediate.work.warehouse_haul.dropoff = immediate.work.warehouse_haul.pickup;
+        immediate.work.warehouse_haul.dispatch_ms = 9_000;
+        immediate.work.warehouse_haul.arrival_ms = 9_000;
+        var package: world_data_service.ResponsePackage = .{ .world_session = 71 };
+        defer package.deinit(game.allocator);
+        try package.regional_jobs.append(game.allocator, .{
+            .region = game.layout().encodeChunkCoords(.{ 3, 0, 1 }),
+            .subscription_id = 1,
+            .epoch = 2,
+            .revision = 1,
+            .page_revision = 1,
+            .cursor = .{ .epoch = 2, .sequence = 1, .revision = 1, .sweep_revision = 1, .sweep_id = 1, .next_page = 1, .end_page = 1 },
+            .data = .{ .baseline = try game.allocator.dupe(T.stream.Record, &.{immediate}) },
+        });
+        try std.testing.expect(game.applyPackage(&package));
+        try std.testing.expectEqualDeep(immediate, game.regional_jobs.jobs.get(immediate.identity).?.record);
+        game.buildCargoRenderInstances();
+        try std.testing.expectEqual(@as(usize, 0), game.cargo_render_instances.items.len);
     }
 }

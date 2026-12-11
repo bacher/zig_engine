@@ -1,7 +1,7 @@
 ---
 service: zig_engine
 created: 2026-11-11
-updated: 2026-11-15
+updated: 2026-12-11
 status: partially-implemented
 ---
 
@@ -97,11 +97,10 @@ historical context, not a requirement to restore them for warehouses.
   base requires 5×5×6, and a 5×5 base requires 7×7×6. Also check the supporting cell
   directly below each pallet under R37; it lies outside this clearance envelope.
 - R5: Mouse2 on any candidate pallet within four blocks validates the arrangement and
-  opens an in-game material chooser when valid. Confirming the material registers the
+  opens an in-game material and role chooser when valid. Confirming both registers the
   warehouse. Canceling leaves ordinary pallets. R40/R41 define controls and the reach
   reference, R42 defines live modal behavior, and R43 defines hit geometry and distance.
-  The planned logistics extension adds the warehouse role to this same dialog. Normal
-  is preselected and registration commits both choices together. See the
+  Normal is preselected and registration commits both choices together. See the
   [warehouse balancing specification](warehouse-balancing.md#clarifications).
 - R6: Registration must establish current valid members, clearance, material, and absence
   of conflicting claims before publishing the warehouse and its reservation together.
@@ -301,8 +300,10 @@ The [durable quarry authority path](../../docs/validation/durable-quarry-jobs.md
 uses these reservations from extraction start. Accepted delivery records can name a
 permanent quarry source, retain one cargo owner through both phases, and hand over
 after Stop or active-capacity reduction. Existing warehouse-to-warehouse start and
-handover APIs retain their accounting. Matching and client task publication are
-separate prototype stages.
+handover APIs retain their accounting. The [warehouse balancing implementation](warehouse-balancing.md)
+adds timed automatic matching, durable source deadlines and pair directions, source-local
+stock allocation, and shared regional cargo publication. Observation remains separate from
+resource accounting; no client is required for dispatch or handover.
 
 - R31: Reserve an aggregate quantity of destination capacity at successful delivery
   acceptance/departure, without assigning individual cargo cells. For an N-pallet warehouse
@@ -2890,9 +2891,11 @@ handover, lifecycle, and endpoint contracts without selecting that scheduler.
 ### Data Model Changes
 
 The canonical simulation warehouse record contains WarehouseId/registration identity,
-fixed layout origin and relative bounds, material, C, aggregate I, A, enabled/stopped intent,
-and warehouse lifecycle accounting. Q5 derives selectors/direction from the origin's
-chunk-local coordinates without authoritative random state. Q1 excludes authoritative
+fixed layout origin and relative bounds, material, role, C, aggregate I, A, enabled/stopped
+intent, the next inter-warehouse dispatch deadline, and warehouse lifecycle accounting.
+Normal-pair active directions are durable state keyed by registration lifetimes; ready
+queues and the source-local stock-turn cursor rebuild on reopen. Q5 derives selectors/direction
+from the origin's chunk-local coordinates without authoritative random state. Q1 excludes authoritative
 column heights, item positions, and layout history. Simulation task records own individual
 deliveries, their cargo, and promises; their relationship to aggregate I is coherent.
 Q22 fixes initial execution ownership and Q23 fixes retry lifetime. `warehouse_state.zig`,
@@ -2905,9 +2908,10 @@ Q12 selects derived per-chunk WarehouseId/registration/bounds entries over the f
 with at most eight entries per warehouse. They hold no independent stock or active-count
 copy. Client snapshots and layout/collision/GPU caches remain derived. Spatial claims retain
 multiple owners of shared clearance and retire each independently; no per-air-cell record
-is prescribed. World format 8 introduced explicit warehouse records. Current format 16
-uses `ZGWARE04` for active warehouse, quarry and construction deliveries and retains format 14's
-quarry modes in the zone domain. [The persistence format](../formats/world-persistence-v1.md) defines
+is prescribed. World format 8 introduced explicit warehouse records. Current format 19
+uses `ZGWARE07` for roles, active quarry/construction/warehouse-haul deliveries, source
+dispatch deadlines and durable normal-pair directions. It retains format 14's quarry modes
+in the zone domain. [The persistence format](../formats/world-persistence-v1.md) defines
 the current wire layout independently of native layout.
 
 ### API Changes
@@ -3085,7 +3089,9 @@ interests. Accepted cargo is never discarded to satisfy a cap.
   padding versus separate model draws) only if workloads justify them; preserve Q29 appearance
   and local invalidation. No additional render representation choice blocks the initial feature.
 
-T19 remains the explicitly deferred evaluation of incremental object publication. Full courier
-routing, supplier selection, food payment and exceptional delivery policies remain separate
-features. The spec stays partially implemented while required broader validation remains open;
+T19 remains the explicitly deferred evaluation of incremental object publication. Road-aware
+courier routing, finite-food payment and broader exceptional delivery policies remain separate
+features. First-version role dispatch and supplier selection are covered by the
+[warehouse balancing evidence](../../docs/validation/warehouse-balancing.md). The spec stays
+partially implemented while required broader validation remains open;
 these follow-ups do not mean warehouse stock, interaction or rendering is still a design-only proposal.
