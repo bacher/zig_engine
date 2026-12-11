@@ -53,6 +53,7 @@ const construction_jobs = @import("construction_jobs.zig");
 const warehouse_haul_jobs = @import("warehouse_haul_jobs.zig");
 const warehouse_haul_scheduler = @import("warehouse_haul_scheduler.zig");
 const construction_scheduler = @import("construction_scheduler.zig");
+const warehouse_stock_turns = @import("warehouse_stock_turns.zig");
 const supply_geometry = @import("supply_geometry.zig");
 pub const regional_job_stream = @import("regional_job_stream.zig");
 const quarry_supply = @import("quarry_supply.zig");
@@ -1282,6 +1283,7 @@ pub const WorldDataService = struct {
     quarry_opportunities: quarry_scheduler.Scheduler = .{},
     construction_opportunities: construction_scheduler.Scheduler = .{},
     warehouse_haul_opportunities: warehouse_haul_scheduler.Scheduler = .{},
+    stock_turns: warehouse_stock_turns.State = .{},
     warehouse_haul_scheduling_retry_deadline: ?i96 = null,
     published_warehouse_haul_stats: warehouse_haul_scheduler.Stats = .{},
     warehouse_capacity_footprint: ?struct { warehouses: usize, pairs: usize, bytes: usize } = null,
@@ -1520,6 +1522,8 @@ pub const WorldDataService = struct {
             errdefer self.construction_opportunities.deinit(allocator);
             self.warehouse_haul_opportunities = try .init(allocator, self.worker_state.warehouses.record_limit);
             errdefer self.warehouse_haul_opportunities.deinit(allocator);
+            try self.stock_turns.reserve(allocator, self.worker_state.warehouses.record_limit);
+            errdefer self.stock_turns.deinit(allocator);
             // Registered metadata only. Layer discovery and reverse supply links
             // are built incrementally by the executor, with no terrain search.
             var destinations = self.worker_state.warehouses.records.valueIterator();
@@ -1536,6 +1540,7 @@ pub const WorldDataService = struct {
         errdefer self.quarry_opportunities.deinit(allocator);
         errdefer self.construction_opportunities.deinit(allocator);
         errdefer self.warehouse_haul_opportunities.deinit(allocator);
+        errdefer self.stock_turns.deinit(allocator);
         // Start idle background consumers first. If worker startup fails, join
         // every started task before errdefer frees the service and saved catalog.
         if (store != null) self.reader = try io.concurrent(runReader, .{self});
@@ -1971,6 +1976,7 @@ pub const WorldDataService = struct {
         self.quarry_opportunities.deinit(self.allocator);
         self.construction_opportunities.deinit(self.allocator);
         self.warehouse_haul_opportunities.deinit(self.allocator);
+        self.stock_turns.deinit(self.allocator);
         if (self.budget) |budget| {
             std.debug.assert(budget.stats().used == 0);
             self.allocator.destroy(budget);
@@ -3731,6 +3737,7 @@ pub const WorldDataService = struct {
     }
 
     fn notifyWarehouseRemoved(self: *WorldDataService, identity: warehouse_state.Identity) void {
+        self.stock_turns.removed(identity);
         self.quarry_opportunities.warehouseRemoved(identity);
         self.construction_opportunities.warehouseRemoved(identity);
         self.warehouse_haul_opportunities.warehouseRemoved(identity);
@@ -4719,7 +4726,7 @@ pub const WorldDataService = struct {
         defer self.publishClockFeedback();
         if (!self.warehouseHaulSchedulingReady()) return;
         var budget = requested;
-        const starts_before = self.warehouse_haul_opportunities.stats.starts;
+        const starts_before = self.directStockStarts();
         const revision_before = self.worker_state.warehouses.revision;
         if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| {
             budget.starts = @min(budget.starts, capacity.starts_left);
@@ -4727,7 +4734,7 @@ pub const WorldDataService = struct {
         const retry = self.warehouse_haul_opportunities.run(self.allocator, &self.worker_state.warehouses, self.worker_state.time.milliseconds, budget, self, tryAutomaticWarehouseHaulJob);
         if (self.worker_state.warehouses.revision != revision_before) self.lifecycle.unsaved_work = true;
         if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
-            capacity.starts_left -= @intCast(self.warehouse_haul_opportunities.stats.starts - starts_before);
+            capacity.starts_left -= @intCast(self.directStockStarts() - starts_before);
         };
         if (retry) {
             if (self.warehouse_haul_scheduling_retry_deadline == null) self.warehouse_haul_scheduling_retry_deadline = persistence.now(self.io) + 100 * std.time.ns_per_ms;
@@ -4742,6 +4749,25 @@ pub const WorldDataService = struct {
         defer self.clock_mutex.unlock(self.io);
         if (self.clock_driver.paused or self.is_shutting_down.load(.acquire) or self.lifecycle.finalPolicy() or
             self.blueprint_task != null or self.source_holds.count() != 0) return .paused;
+        const destination = self.worker_state.warehouses.get(start.destination) orelse return .changed;
+        const seed: ?warehouse_stock_turns.Candidate = if (destination.role == .requesting)
+            .{ .requester = .{ .start = start, .proof = neighbor_proof } }
+        else
+            null;
+        const arbitration = self.stepStockTurn(start.source, seed) catch |err| return .{ .retry = err };
+        return switch (arbitration) {
+            .pending => .stock_pending,
+            .dispatched => .stock_dispatched,
+            .reselect => .changed,
+            .empty => ordinary: {
+                const result = self.admitAutomaticWarehouseHaulJob(start, neighbor_proof);
+                if (result == .accepted and seed != null) self.stock_turns.accepted(start.source, start.destination);
+                break :ordinary result;
+            },
+        };
+    }
+
+    fn admitAutomaticWarehouseHaulJob(self: *WorldDataService, start: warehouse_haul_jobs.Start, neighbor_proof: warehouse_state.balance.NeighborProof) warehouse_haul_scheduler.Attempt {
         _ = self.tryStartWarehouseHaulJobWithPolicy(start, true, neighbor_proof) catch |err| return switch (err) {
             error.MissingWarehouse, error.InvalidIdentity, error.Stopped, error.EmptyStock, error.InvalidMaterial, error.InvalidRole, error.SourceOutOfRange, error.CapacityExceeded, error.BalanceNotReady, error.DispatchCooldown => .changed,
             error.CapturePending, error.ServiceStopped => .paused,
@@ -4760,13 +4786,13 @@ pub const WorldDataService = struct {
         defer self.processing_deferred_work = previous_deferred;
         defer self.read_discovered = false;
         var budget = requested;
-        const starts_before = self.construction_opportunities.stats.starts;
+        const starts_before = self.directStockStarts();
         if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| {
             budget.starts = @min(budget.starts, capacity.starts_left);
         };
         const retry = self.construction_opportunities.run(self.allocator, &self.worker_state.blueprints, &self.worker_state.warehouses, budget, self, tryAutomaticConstructionJob);
         if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
-            capacity.starts_left -= @intCast(self.construction_opportunities.stats.starts - starts_before);
+            capacity.starts_left -= @intCast(self.directStockStarts() - starts_before);
         };
         if (retry) {
             if (self.construction_scheduling_retry_deadline == null) self.construction_scheduling_retry_deadline = persistence.now(self.io) + 100 * std.time.ns_per_ms;
@@ -4781,6 +4807,24 @@ pub const WorldDataService = struct {
         defer self.clock_mutex.unlock(self.io);
         if (self.clock_driver.paused or self.is_shutting_down.load(.acquire) or self.lifecycle.finalPolicy() or
             self.blueprint_task != null or self.source_holds.count() != 0) return .paused;
+        const seed: ?warehouse_stock_turns.Candidate = if (self.construction_opportunities.stockCandidate(start)) |candidate|
+            .{ .construction = candidate }
+        else
+            null;
+        const arbitration = self.stepStockTurn(start.source, seed) catch |err| return .{ .retry = err };
+        return switch (arbitration) {
+            .pending => .stock_pending,
+            .dispatched => .stock_dispatched,
+            .reselect => .stock_reselect,
+            .empty => ordinary: {
+                const result = self.admitAutomaticConstructionJob(start);
+                if (result == .accepted) self.stock_turns.accepted(start.source, start.site);
+                break :ordinary result;
+            },
+        };
+    }
+
+    fn admitAutomaticConstructionJob(self: *WorldDataService, start: construction_jobs.Start) construction_scheduler.Attempt {
         const previous_deferred = self.processing_deferred_work;
         self.processing_deferred_work = true;
         defer self.processing_deferred_work = previous_deferred;
@@ -4804,6 +4848,81 @@ pub const WorldDataService = struct {
             else => if (err == error.OutOfMemory or isRetryableReadFailure(err)) .{ .retry = err } else .{ .terminal = err },
         };
         return .accepted;
+    }
+
+    fn directStockStarts(self: *const WorldDataService) u64 {
+        return self.construction_opportunities.stats.starts + self.warehouse_haul_opportunities.stats.starts;
+    }
+
+    /// A source's direct consumers share one object turn. Candidate discovery
+    /// advances one retained link per callback. Only the selected winner gets
+    /// a final warm supplier check, charged to the same examination budget.
+    /// Neither step waits for unrelated discovery or searches cold terrain.
+    fn stepStockTurn(self: *WorldDataService, source: warehouse_state.Identity, seed: ?warehouse_stock_turns.Candidate) !enum { pending, dispatched, empty, reselect } {
+        const step = try self.stock_turns.step(self.allocator, source, seed, &self.construction_opportunities, &self.warehouse_haul_opportunities, &self.worker_state.warehouses, self.worker_state.time.milliseconds);
+        switch (step) {
+            .pending => return .pending,
+            .empty => return .empty,
+            .exhausted => return .reselect,
+            .candidate => |selected| {
+                var candidate = selected;
+                var preferred = false;
+                var examinations: usize = 0;
+                switch (candidate) {
+                    .construction => |choice| {
+                        const preference = self.construction_opportunities.stockSourcePreferred(self.allocator, &self.worker_state.warehouses, choice);
+                        preferred = preference.preferred;
+                        examinations = preference.examinations;
+                    },
+                    .requester => |choice| {
+                        const preference = self.warehouse_haul_opportunities.stockSourcePreferred(&self.worker_state.warehouses, self.worker_state.time.milliseconds, choice);
+                        preferred = preference.preferred;
+                        examinations = preference.examinations;
+                    },
+                }
+                self.construction_opportunities.external_selector_examinations +|= examinations;
+                self.warehouse_haul_opportunities.external_selector_examinations +|= examinations;
+                if (!preferred) {
+                    self.stock_turns.rejected(source, candidate.object());
+                    return .pending;
+                }
+                const accepted = switch (candidate) {
+                    .construction => |*choice| accepted: {
+                        choice.start.id = self.worker_state.warehouses.delivery_state.next_id;
+                        const result = self.admitAutomaticConstructionJob(choice.start);
+                        const applied = self.construction_opportunities.applyStockAttempt(self.allocator, choice.*, result);
+                        if (applied == .retry) self.scheduleStockRetry(.construction);
+                        break :accepted result == .accepted;
+                    },
+                    .requester => |*choice| accepted: {
+                        choice.start.id = self.worker_state.warehouses.delivery_state.next_id;
+                        const result = self.admitAutomaticWarehouseHaulJob(choice.start, choice.proof);
+                        self.warehouse_haul_opportunities.applyStockAttempt(choice.*, result);
+                        if (result == .retry) self.scheduleStockRetry(.warehouse);
+                        break :accepted result == .accepted;
+                    },
+                };
+                if (accepted) {
+                    self.stock_turns.accepted(source, candidate.object());
+                    return .dispatched;
+                }
+                self.stock_turns.rejected(source, candidate.object());
+                // The chosen object's ordinary callback parked a blocked read,
+                // support dependency, exhausted slot, or invalid requester.
+                // The cursor stays put and the next pass can use the same block.
+                return .pending;
+            },
+        }
+    }
+
+    fn scheduleStockRetry(self: *WorldDataService, kind: @import("construction_state.zig").ObjectKind) void {
+        const deadline = switch (kind) {
+            .construction => &self.construction_scheduling_retry_deadline,
+            .warehouse => &self.warehouse_haul_scheduling_retry_deadline,
+            .quarry => unreachable,
+        };
+        if (deadline.* == null) deadline.* = persistence.now(self.io) + 100 * std.time.ns_per_ms;
+        self.scheduleWatchdog();
     }
 
     fn tryAutomaticQuarryJob(self: *WorldDataService, start: quarry_jobs.Start) quarry_scheduler.Attempt {
@@ -20820,6 +20939,7 @@ const WarehouseAuthorityFixture = struct {
         self.service.source_holds.deinit(a);
         self.service.wal_revisions.deinit(a);
         self.service.base_revisions.deinit(a);
+        self.service.stock_turns.deinit(a);
         self.service.blueprint_journal.deinit(a);
         deinitConstructionTestState(&self.service);
         self.service.blueprint_road_queue.deinit(a);
@@ -27528,4 +27648,431 @@ test "automatic warehouse haul connects real quarry handover to a waiting constr
     try std.testing.expectEqual(@as(u16, 0), finished.records.get(destination.identity.id).?.refund_slots);
     try C.progress(f, site, 0, true);
     try std.testing.expectEqual(@as(u64, 0), f.service.worker_state.ordinary_validation_calls);
+}
+
+const AutomaticSharedStockTest = struct {
+    const A = AutomaticWarehouseHaulTest;
+    const C = AutomaticConstructionTest;
+    const W = AutomaticQuarryTest;
+    const Delivery = @import("warehouse_deliveries.zig").Delivery;
+
+    fn settle(service: *WorldDataService) !void {
+        try C.settle(service);
+        _ = try A.settle(service);
+        try C.settle(service);
+    }
+
+    fn capture(f: *PersistenceFixture) !warehouse_state.State {
+        try settle(f.service);
+        return A.capture(f);
+    }
+
+    fn waitStarts(service: *WorldDataService, count: u64) !void {
+        const deadline = persistence.now(std.testing.io) + 10 * std.time.ns_per_s;
+        while (service.constructionSchedulingStats().starts + service.warehouseHaulSchedulingStats().starts < count) {
+            if (persistence.now(std.testing.io) >= deadline) return error.TestAutomaticSharedStockTimeout;
+            try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        }
+    }
+
+    fn restock(f: *PersistenceFixture, client: *Client, source: warehouse_state.Record, count: u64) !Delivery {
+        try W.put(client, source, 1);
+        try waitStarts(f.service, count);
+        var accepted = try capture(f);
+        defer accepted.deinit(std.testing.allocator);
+        try std.testing.expectEqual(count, f.service.constructionSchedulingStats().starts + f.service.warehouseHaulSchedulingStats().starts);
+        try std.testing.expectEqual(@as(u32, 1), accepted.delivery_state.records.count());
+        try std.testing.expectEqual(count - 1, accepted.delivery_state.retired_count);
+        const delivery = accepted.delivery_state.records.get(count).?;
+        try std.testing.expectEqual(source.identity.id, delivery.intent.source.id);
+        try std.testing.expectEqual(@as(u16, 1), delivery.intent.quantity);
+        try std.testing.expectEqual(@as(u16, 1), delivery.cargo);
+        try std.testing.expectEqual(@as(u16, 0), accepted.records.get(source.identity.id).?.stock);
+        try std.testing.expectEqual(@as(u16, if (delivery.work == .construction) 1 else 0), accepted.records.get(source.identity.id).?.refund_slots);
+        return delivery;
+    }
+
+    fn physical(f: *PersistenceFixture, cell: [3]u32) !void {
+        const a = std.testing.allocator;
+        const split = world_module.splitBlockCoords(cell);
+        const chunk_id = f.layout.encodeChunkCoords(split[0]);
+        // A building site's fulfilled cells are physical simulation data until
+        // its portion transfers to terrain. Verify that saved authority first.
+        var sites = f.store.blueprints.instances.valueIterator();
+        while (sites.next()) |site| {
+            const definition = f.store.blueprints.definitions.get(site.definition_id).?;
+            const index = blueprint_runtime.definitionIndex(&f.layout, site.origin, definition.size, @intCast(site.rotation), cell) orelse continue;
+            if (definition.cells[index] == @intFromEnum(rules.BlockType.none)) continue;
+            if (site.portionIndex(chunk_id)) |portion| if (site.portions[portion].terrain_revision != 0) continue;
+            try std.testing.expect(site.isFulfilled(index));
+            try std.testing.expectEqual(@intFromEnum(rules.BlockType.planks), definition.cells[index]);
+            return;
+        }
+        // The committed chunk may still live in the WAL. readChunk deliberately
+        // serves only the installed base, so inspect this saved record directly.
+        const location = f.store.index.get(chunk_id).?;
+        const encoded = try a.alloc(u8, location.length);
+        defer a.free(encoded);
+        try location.file.read(encoded, location.offset);
+        var chunk = try format.decodeChunk(a, f.store.world_uuid, encoded, f.store.dimensions);
+        defer chunk.deinit(a);
+        try std.testing.expectEqual(@intFromEnum(rules.BlockType.planks), chunk.blocks[transformations.index(split[1])]);
+    }
+
+    fn complete(f: *PersistenceFixture, source: warehouse_state.Record, delivery: Delivery) !void {
+        const finish_ms = switch (delivery.work) {
+            .construction => |job| job.finish_ms,
+            .warehouse_haul => |job| job.arrival_ms,
+            else => return error.UnexpectedSharedStockWork,
+        };
+        try f.service.advanceTo(.{ .milliseconds = finish_ms });
+        var finished = try C.waitRetired(f, delivery.id);
+        defer finished.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(u32, 0), finished.delivery_state.records.count());
+        try std.testing.expectEqual(@as(u16, 0), finished.records.get(source.identity.id).?.refund_slots);
+        try std.testing.expectEqual(@as(u32, 0), finished.records.get(source.identity.id).?.obligations);
+        if (delivery.work == .construction) {
+            try C.progress(f, delivery.intent.destination.id, delivery.work.construction.cell_index, true);
+            try physical(f, delivery.work.construction.target_cell);
+        }
+        // No builder job occupies a site place at the next restock, and any
+        // inter-warehouse departure deadline has passed before stock returns.
+        try f.service.advanceTo(.{ .milliseconds = finish_ms + 1000 });
+        try settle(f.service);
+    }
+
+    fn noObservers(client: *Client) !void {
+        try std.testing.expectEqual(@as(u32, 0), client.subscriptions.count());
+        try std.testing.expectEqual(@as(u32, 0), client.construction_subscriptions.count());
+        try std.testing.expectEqual(@as(u32, 0), client.warehouse_subscriptions.count());
+    }
+};
+
+test "automatic shared stock gives a ten cell site and requester two of four separate scarce restocks" {
+    const T = AutomaticSharedStockTest;
+    const A = AutomaticWarehouseHaulTest;
+    const C = AutomaticConstructionTest;
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.initAutomatic(.{});
+    defer f.deinit();
+    f.service.setClockPaused(true);
+    const client = try f.service.createClient();
+    const source = try A.warehouse(client, .{ 20, 20, 49 }, .planks, .providing);
+    // A received block must remain at the requester instead of immediately
+    // becoming a second construction offer inside the 100 m supply range.
+    const requester = try A.warehouse(client, .{ 84, 125, 49 }, .planks, .requesting);
+    const origin: [3]u32 = .{ 20, 35, 49 };
+    try C.foundation(client, origin, .{ 10, 1 });
+    const site = try C.apply(client, try C.definition(client, .{ 10, 1, 1 }, &(.{rules.BlockType.planks} ** 10)), origin);
+    f.service.setClockPaused(false);
+    try T.settle(f.service);
+    var site_count: u16 = 0;
+    var requester_count: u16 = 0;
+    for (1..5) |occasion| {
+        const delivery = try T.restock(f, client, source, occasion);
+        switch (delivery.work) {
+            .construction => {
+                try std.testing.expectEqual(site, delivery.intent.destination.id);
+                site_count += 1;
+            },
+            .warehouse_haul => {
+                try std.testing.expectEqual(requester.identity.id, delivery.intent.destination.id);
+                requester_count += 1;
+            },
+            else => return error.UnexpectedSharedStockWork,
+        }
+        // Every prefix is fair even though all remaining site cells can start.
+        try std.testing.expect(@abs(@as(i32, site_count) - requester_count) <= 1);
+        try T.complete(f, source, delivery);
+    }
+    var finished = try T.capture(f);
+    defer finished.deinit(a);
+    try std.testing.expectEqual(@as(u16, 2), site_count);
+    try std.testing.expectEqual(@as(u16, 2), requester_count);
+    try std.testing.expectEqual(@as(u16, 2), finished.records.get(requester.identity.id).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), finished.records.get(requester.identity.id).?.incoming);
+    try std.testing.expectEqual(@as(u32, 8), f.store.blueprints.instances.get(site).?.remaining);
+    try T.noObservers(client);
+}
+
+test "automatic shared stock rotates by site and requester object before normal redistribution" {
+    const T = AutomaticSharedStockTest;
+    const A = AutomaticWarehouseHaulTest;
+    const C = AutomaticConstructionTest;
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.initAutomatic(.{});
+    defer f.deinit();
+    f.service.setClockPaused(true);
+    const client = try f.service.createClient();
+    const source = try A.warehouse(client, .{ 20, 40, 49 }, .planks, .providing);
+    const requesters = [_]warehouse_state.Record{
+        try A.warehouse(client, .{ 84, 120, 49 }, .planks, .requesting),
+        try A.warehouse(client, .{ 100, 120, 49 }, .planks, .requesting),
+    };
+    const normal = try A.warehouse(client, .{ 45, 40, 49 }, .planks, .normal);
+    const origins = [_][3]u32{ .{ 20, 10, 49 }, .{ 20, 20, 49 } };
+    const cells = [_]rules.BlockType{.planks} ** 10;
+    var sites: [2]u64 = undefined;
+    for (origins, 0..) |origin, index| {
+        const width: u32 = if (index == 0) 10 else 3;
+        try C.foundation(client, origin, .{ width, 1 });
+        sites[index] = try C.apply(client, try C.definition(client, .{ width, 1, 1 }, cells[0..width]), origin);
+    }
+    f.service.setClockPaused(false);
+    try T.settle(f.service);
+    var counts = [_]u16{0} ** 4;
+    for (1..9) |occasion| {
+        const delivery = try T.restock(f, client, source, occasion);
+        const slot: usize = if (delivery.work == .construction)
+            (if (delivery.intent.destination.id == sites[0]) 0 else if (delivery.intent.destination.id == sites[1]) 1 else return error.UnexpectedSharedStockSite)
+        else if (delivery.intent.destination.id == requesters[0].identity.id)
+            2
+        else if (delivery.intent.destination.id == requesters[1].identity.id)
+            3
+        else
+            return error.UnexpectedSharedStockRequester;
+        counts[slot] += 1;
+        if (occasion == 4 or occasion == 8) for (counts) |count| try std.testing.expectEqual(@as(u16, @intCast(occasion / 4)), count);
+        try T.complete(f, source, delivery);
+    }
+    var finished = try T.capture(f);
+    defer finished.deinit(a);
+    try std.testing.expectEqual(@as(u16, 0), finished.records.get(normal.identity.id).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), finished.records.get(normal.identity.id).?.incoming);
+    for (requesters) |requester| try std.testing.expectEqual(@as(u16, 2), finished.records.get(requester.identity.id).?.stock);
+    try std.testing.expectEqual(@as(u32, 8), f.store.blueprints.instances.get(sites[0]).?.remaining);
+    try std.testing.expectEqual(@as(u32, 1), f.store.blueprints.instances.get(sites[1]).?.remaining);
+    try T.noObservers(client);
+}
+
+test "automatic shared stock skips unsupported stopped removed and satisfied contenders immediately" {
+    const T = AutomaticSharedStockTest;
+    const A = AutomaticWarehouseHaulTest;
+    const C = AutomaticConstructionTest;
+    const W = AutomaticQuarryTest;
+    const a = std.testing.allocator;
+    for (0..4) |scenario| {
+        const f = try PersistenceFixture.initAutomatic(.{});
+        defer f.deinit();
+        f.service.setClockPaused(true);
+        const client = try f.service.createClient();
+        const source = try A.warehouse(client, .{ 20, 20, 49 }, .planks, .providing);
+        const requester = try A.warehouse(client, .{ 84, 125, 49 }, .planks, .requesting);
+        const origin: [3]u32 = .{ 20, 35, 49 };
+        try C.foundation(client, origin, .{ 1, 1 });
+        const size: [3]u32 = if (scenario == 0) .{ 1, 1, 2 } else .{ 1, 1, 1 };
+        const cells: []const rules.BlockType = if (scenario == 0) &.{ .rebar, .planks } else &.{.planks};
+        const site = try C.apply(client, try C.definition(client, size, cells), origin);
+        switch (scenario) {
+            0 => {}, // Unpaid lower rebar supplies no physical support to the plank.
+            1 => _ = try W.command(client, requester.geometry.origin, .{ .stop = requester.identity }),
+            2 => {
+                _ = try W.command(client, requester.geometry.origin, .{ .stop = requester.identity });
+                _ = try W.command(client, requester.geometry.origin, .{ .unregister = requester.identity });
+            },
+            3 => try W.put(client, requester, 4),
+            else => unreachable,
+        }
+        f.service.setClockPaused(false);
+        try T.settle(f.service);
+        const delivery = try T.restock(f, client, source, 1);
+        try std.testing.expectEqual(@as(u64, 0), if (delivery.work == .construction) delivery.work.construction.dispatch_ms else delivery.work.warehouse_haul.dispatch_ms);
+        if (scenario == 0) {
+            try std.testing.expectEqual(.warehouse_haul, std.meta.activeTag(delivery.work));
+            try std.testing.expectEqual(requester.identity.id, delivery.intent.destination.id);
+        } else {
+            try std.testing.expectEqual(.construction, std.meta.activeTag(delivery.work));
+            try std.testing.expectEqual(site, delivery.intent.destination.id);
+        }
+        try T.complete(f, source, delivery);
+        var finished = try T.capture(f);
+        defer finished.deinit(a);
+        try std.testing.expectEqual(@as(u16, 0), finished.records.get(source.identity.id).?.stock);
+        try T.noObservers(client);
+    }
+
+    // A rejected construction attempt cannot spend its object's turn. Make
+    // both objects ready together after that rejection, with the block retained.
+    const f = try PersistenceFixture.initAutomatic(.{});
+    defer f.deinit();
+    f.service.setClockPaused(true);
+    const client = try f.service.createClient();
+    const source = try A.warehouse(client, .{ 20, 20, 49 }, .planks, .providing);
+    const requester = try A.warehouse(client, .{ 84, 125, 49 }, .planks, .requesting);
+    _ = try W.command(client, requester.geometry.origin, .{ .stop = requester.identity });
+    const origin: [3]u32 = .{ 20, 35, 49 };
+    try C.foundation(client, origin, .{ 1, 1 });
+    const site = try C.apply(client, try C.definition(client, .{ 1, 1, 2 }, &.{ .rebar, .planks }), origin);
+    try W.put(client, source, 1);
+    f.service.setClockPaused(false);
+    var waiting = try T.capture(f);
+    defer waiting.deinit(a);
+    try std.testing.expectEqual(@as(u16, 1), waiting.records.get(source.identity.id).?.stock);
+    try std.testing.expectEqual(@as(u32, 0), waiting.delivery_state.records.count());
+    try std.testing.expectEqual(@as(u64, 0), f.service.constructionSchedulingStats().starts);
+    f.service.setClockPaused(true);
+    _ = try W.command(client, requester.geometry.origin, .{ .enable = requester.identity });
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{
+        .block = origin,
+        .action = .{ .put = .rebar },
+        .blueprint = .{ .instance_id = site, .cell_index = 0 },
+    }));
+    f.service.setClockPaused(false);
+    try T.waitStarts(f.service, 1);
+    var accepted = try T.capture(f);
+    defer accepted.deinit(a);
+    const delivery = accepted.delivery_state.records.get(1).?;
+    try std.testing.expectEqual(.construction, std.meta.activeTag(delivery.work));
+    try std.testing.expectEqual(site, delivery.intent.destination.id);
+    try std.testing.expectEqual(@as(u32, 1), delivery.work.construction.cell_index);
+    try std.testing.expectEqual(@as(u16, 0), accepted.records.get(requester.identity.id).?.incoming);
+    try T.complete(f, source, delivery);
+    try T.noObservers(client);
+}
+
+test "automatic shared stock releases a cooling warehouse turn to ready construction and a sole normal offer starts" {
+    const T = AutomaticSharedStockTest;
+    const A = AutomaticWarehouseHaulTest;
+    const C = AutomaticConstructionTest;
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.initAutomatic(.{});
+    defer f.deinit();
+    f.service.setClockPaused(true);
+    const client = try f.service.createClient();
+    const source = try A.warehouse(client, .{ 20, 20, 49 }, .planks, .providing);
+    const normal = try A.warehouse(client, .{ 45, 20, 49 }, .planks, .normal);
+    // No speculative construction/requester demand may hold this ready offer.
+    f.service.setClockPaused(false);
+    try T.settle(f.service);
+    const first = try T.restock(f, client, source, 1);
+    try std.testing.expectEqual(normal.identity.id, first.intent.destination.id);
+    try std.testing.expectEqual(@as(u64, 0), first.work.warehouse_haul.dispatch_ms);
+    try f.service.advanceTo(.{ .milliseconds = 400 });
+    _ = try AutomaticQuarryTest.command(client, normal.geometry.origin, .{ .stop = normal.identity });
+    const requester = try A.warehouse(client, .{ 84, 125, 49 }, .planks, .requesting);
+    const origin: [3]u32 = .{ 20, 35, 49 };
+    try C.foundation(client, origin, .{ 1, 1 });
+    const site = try C.apply(client, try C.definition(client, .{ 1, 1, 1 }, &.{.planks}), origin);
+    try T.settle(f.service);
+    try AutomaticQuarryTest.put(client, source, 1);
+    try T.waitStarts(f.service, 2);
+    var accepted = try T.capture(f);
+    defer accepted.deinit(a);
+    try std.testing.expectEqual(@as(u32, 2), accepted.delivery_state.records.count());
+    try std.testing.expectEqualDeep(first, accepted.delivery_state.records.get(1).?);
+    const second = accepted.delivery_state.records.get(2).?;
+    try std.testing.expectEqual(.construction, std.meta.activeTag(second.work));
+    try std.testing.expectEqual(site, second.intent.destination.id);
+    try std.testing.expectEqual(@as(u64, 400), second.work.construction.dispatch_ms);
+    try std.testing.expectEqual(@as(u64, 1000), accepted.records.get(source.identity.id).?.next_warehouse_dispatch_ms);
+    try std.testing.expectEqual(@as(u16, 0), accepted.records.get(requester.identity.id).?.incoming);
+    try std.testing.expectEqual(@as(u16, 0), accepted.records.get(source.identity.id).?.stock);
+    const finish_ms = @max(first.work.warehouse_haul.arrival_ms, second.work.construction.finish_ms);
+    try f.service.advanceTo(.{ .milliseconds = finish_ms });
+    var finished = try C.waitRetired(f, 2);
+    defer finished.deinit(a);
+    try std.testing.expectEqual(@as(u32, 0), finished.delivery_state.records.count());
+    try std.testing.expectEqual(@as(u16, 1), finished.records.get(normal.identity.id).?.stock);
+    try T.physical(f, second.work.construction.target_cell);
+    try T.noObservers(client);
+}
+
+test "automatic shared stock preserves the actual nearest supplier with overlapping sources" {
+    const T = AutomaticSharedStockTest;
+    const Work = std.meta.Tag(@FieldType(T.Delivery, "work"));
+    const A = AutomaticWarehouseHaulTest;
+    const C = AutomaticConstructionTest;
+    const W = AutomaticQuarryTest;
+    const a = std.testing.allocator;
+    for ([_]bool{ true, false }) |requester_has_nearer_source| {
+        const f = try PersistenceFixture.initAutomatic(.{});
+        defer f.deinit();
+        f.service.setClockPaused(true);
+        const client = try f.service.createClient();
+        const source = try A.warehouse(client, if (requester_has_nearer_source) .{ 20, 20, 49 } else .{ 20, 30, 49 }, .planks, .providing);
+        const alternative = try A.warehouse(client, if (requester_has_nearer_source) .{ 90, 125, 49 } else .{ 20, 5, 49 }, .planks, .normal);
+        const requester = try A.warehouse(client, .{ 84, 125, 49 }, .planks, .requesting);
+        try W.put(client, requester, 3);
+        const origin: [3]u32 = if (requester_has_nearer_source) .{ 20, 35, 49 } else .{ 20, 10, 49 };
+        try C.foundation(client, origin, .{ 3, 1 });
+        const definition = try C.definition(client, .{ 3, 1, 1 }, &(.{rules.BlockType.planks} ** 3));
+        try std.testing.expectEqual(@as(u64, 1), construction_jobs.slotLimit(.{ 3, 1, 1 }));
+        var site: u64 = 0;
+        if (requester_has_nearer_source) site = try C.apply(client, definition, origin);
+        f.service.setClockPaused(false);
+        try T.settle(f.service);
+        // Put S's next turn on the object whose selected supplier will be T.
+        // One case primes with construction; the other with the requester.
+        const prime = try T.restock(f, client, source, 1);
+        try std.testing.expectEqual(@as(Work, if (requester_has_nearer_source) .construction else .warehouse_haul), std.meta.activeTag(prime.work));
+        try T.complete(f, source, prime);
+        f.service.setClockPaused(true);
+        if (!requester_has_nearer_source) {
+            try W.take(client, requester);
+            site = try C.apply(client, definition, origin);
+        }
+        // Both alternatives are known and stocked before either can dispatch.
+        // A rotation at S must respect each chosen object's real supplier.
+        try W.put(client, source, 1);
+        try W.put(client, alternative, 1);
+        f.service.setClockPaused(false);
+        T.waitStarts(f.service, 3) catch |err| {
+            var stalled = try T.capture(f);
+            defer stalled.deinit(a);
+            std.debug.print("overlapping sources nearer_requester={any} construction_starts={d} haul_starts={d} S={any} T={any} requester={any}\n", .{ requester_has_nearer_source, f.service.constructionSchedulingStats().starts, f.service.warehouseHaulSchedulingStats().starts, stalled.records.get(source.identity.id).?, stalled.records.get(alternative.identity.id).?, stalled.records.get(requester.identity.id).? });
+            var deliveries = stalled.delivery_state.records.valueIterator();
+            while (deliveries.next()) |delivery| std.debug.print("overlapping sources delivery={any}\n", .{delivery.*});
+            return err;
+        };
+        var accepted = try T.capture(f);
+        defer accepted.deinit(a);
+        try std.testing.expectEqual(@as(u32, 2), accepted.delivery_state.records.count());
+        var from_source: ?T.Delivery = null;
+        var from_alternative: ?T.Delivery = null;
+        var finish_ms: u64 = 0;
+        var built_cell: [3]u32 = undefined;
+        for ([_]u64{ 2, 3 }) |id| {
+            const delivery = accepted.delivery_state.records.get(id).?;
+            if (delivery.intent.source.id == source.identity.id) from_source = delivery else if (delivery.intent.source.id == alternative.identity.id) from_alternative = delivery else return error.UnexpectedSharedStockSource;
+            switch (delivery.work) {
+                .construction => |job| {
+                    try std.testing.expectEqual(site, delivery.intent.destination.id);
+                    built_cell = job.target_cell;
+                    finish_ms = @max(finish_ms, job.finish_ms);
+                },
+                .warehouse_haul => |job| {
+                    try std.testing.expectEqual(requester.identity.id, delivery.intent.destination.id);
+                    finish_ms = @max(finish_ms, job.arrival_ms);
+                },
+                else => return error.UnexpectedSharedStockWork,
+            }
+        }
+        try std.testing.expect(from_source != null and from_alternative != null);
+        if (std.meta.activeTag(from_source.?.work) != @as(Work, if (requester_has_nearer_source) .construction else .warehouse_haul)) {
+            std.debug.print("overlapping sources nearer_requester={any} S_delivery={any} T_delivery={any}\n", .{ requester_has_nearer_source, from_source.?, from_alternative.? });
+        }
+        try std.testing.expectEqual(@as(Work, if (requester_has_nearer_source) .construction else .warehouse_haul), std.meta.activeTag(from_source.?.work));
+        try std.testing.expectEqual(@as(Work, if (requester_has_nearer_source) .warehouse_haul else .construction), std.meta.activeTag(from_alternative.?.work));
+        try std.testing.expectEqual(@as(u16, 0), accepted.records.get(source.identity.id).?.stock);
+        try std.testing.expectEqual(@as(u16, 0), accepted.records.get(alternative.identity.id).?.stock);
+        try std.testing.expectEqual(@as(u16, 1), accepted.records.get(requester.identity.id).?.incoming);
+        try f.service.advanceTo(.{ .milliseconds = finish_ms });
+        var finished = try C.waitRetired(f, 3);
+        defer finished.deinit(a);
+        try std.testing.expectEqual(@as(u32, 0), finished.delivery_state.records.count());
+        try std.testing.expectEqual(@as(u16, 4), finished.records.get(requester.identity.id).?.stock);
+        try std.testing.expectEqual(@as(u16, 0), finished.records.get(requester.identity.id).?.incoming);
+        try T.physical(f, built_cell);
+        try T.noObservers(client);
+    }
+}
+
+test "scarce stock arbitration storage" {
+    const a = std.testing.allocator;
+    var state: warehouse_stock_turns.State = .{};
+    defer state.deinit(a);
+    try state.reserve(a, 4096);
+    try std.testing.expect(warehouse_stock_turns.State.entryBytes() <= 256);
+    try std.testing.expect(state.estimatedOwnedBytes() <= 2 * 1024 * 1024);
+    std.debug.print("\nscarce stock arbitration source_entry_bytes={d} owned_bytes_at_4096_sources={d}\n", .{ warehouse_stock_turns.State.entryBytes(), state.estimatedOwnedBytes() });
 }

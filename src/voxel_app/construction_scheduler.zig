@@ -35,6 +35,8 @@ pub const Stats = struct {
     max_turn_examinations: usize = 0,
     max_turn_selector_examinations: usize = 0,
     max_turn_starts: usize = 0,
+    stock_claimant_examinations: u64 = 0,
+    stock_preference_examinations: u64 = 0,
 };
 
 pub const Attempt = union(enum) {
@@ -46,12 +48,16 @@ pub const Attempt = union(enum) {
     no_slot,
     capacity,
     paused,
+    stock_pending,
+    stock_dispatched,
+    stock_reselect,
     read,
     retry: anyerror,
     failed: struct { dependency: u32, failure: anyerror },
     terminal: anyerror,
 };
 const Queue = struct { head: u64 = none, tail: u64 = none };
+const OpportunityQueue = struct { head: u32 = nil, tail: u32 = nil };
 const SiteQueue = struct { head: u32 = nil, tail: u32 = nil };
 const Wait = enum { idle, ready, stock, support, claimed, read, retry, failed, terminal, done };
 const Target = struct {
@@ -63,6 +69,8 @@ const Target = struct {
     serial: u64 = 0,
     dependency: u32 = 0,
     failure: ?anyerror = null,
+    opportunity_previous: u32 = nil,
+    opportunity_next: u32 = nil,
 };
 const Site = struct {
     identity: jobs.Identity,
@@ -73,6 +81,10 @@ const Site = struct {
     discovered: u32 = 0,
     ready: Queue = .{},
     stock: [material_count]Queue = @splat(.{}),
+    // Ready and stock-waiting targets share this second intrusive membership.
+    // One material head represents a site, regardless of its number of cells.
+    opportunities: [material_count]OpportunityQueue = @splat(.{}),
+    pending_stock: ?struct { target_ref: u64, source: jobs.Identity } = null,
     awake: Materials = .initEmpty(),
     material_cursor: usize = 0,
     discover_next: bool = true,
@@ -134,6 +146,10 @@ const Failed = struct {
 };
 
 pub const PreparedSite = Site;
+pub const StockCandidate = struct { start: jobs.Start, target_ref: u64 };
+pub const StockPreference = struct { preferred: bool, examinations: usize };
+pub const StockQuery = struct { source: jobs.Identity, cursor: usize = 0 };
+pub const StockStep = union(enum) { candidate: StockCandidate, skipped, done };
 pub const Scheduler = struct {
     sites: std.ArrayList(Site) = .empty,
     by_site: std.AutoHashMapUnmanaged(u64, u32) = .empty,
@@ -162,6 +178,8 @@ pub const Scheduler = struct {
     stage: u3 = 0,
     ready_stamp_ms: u64 = 0,
     stats: Stats = .{},
+    active_stock_candidate: ?StockCandidate = null,
+    external_selector_examinations: usize = 0,
 
     pub fn init(a: std.mem.Allocator, source_limit: usize) !Scheduler {
         var self: Scheduler = .{};
@@ -273,6 +291,112 @@ pub const Scheduler = struct {
         self.free_sources.appendAssumeCapacity(slot);
     }
 
+    /// Borrow the already discovered source/site links. No geometry or target
+    /// discovery is performed here, including while physical stock is zero.
+    pub fn stockClaimants(_: *const Scheduler, source: jobs.Identity) StockQuery {
+        return .{ .source = source };
+    }
+
+    pub fn hasStockSites(self: *const Scheduler, identity: jobs.Identity) bool {
+        const slot = self.by_source.get(identity.id) orelse return false;
+        const source = &self.sources[slot];
+        return source.record != null and source.record.?.identity.eql(identity) and source.sites.count() != 0;
+    }
+
+    /// A fresh ordinary selection can dispatch directly when its own site is
+    /// the only known geometric overlap and no requester competes for stock.
+    pub fn soleStockSite(self: *const Scheduler, identity: jobs.Identity, site: jobs.Identity) bool {
+        const slot = self.by_source.get(identity.id) orelse return false;
+        const source = &self.sources[slot];
+        if (source.record == null or !source.record.?.identity.eql(identity)) return false;
+        if (source.sites.count() == 0) return true; // The active callback is its known opportunity.
+        if (source.sites.count() != 1) return false;
+        const linked = &self.sites.items[source.sites.keys()[0]];
+        return linked.identity.eql(site) and source.sites.values()[0] == site.id;
+    }
+
+    /// The active callback is already a known opportunity even before its
+    /// resumable reverse geometry link has been published.
+    pub fn stockCandidate(self: *const Scheduler, start: jobs.Start) ?StockCandidate {
+        const candidate = self.active_stock_candidate orelse return null;
+        return if (std.meta.eql(candidate.start, start)) candidate else null;
+    }
+
+    /// Each step examines at most one retained overlap and one target head.
+    /// Physical support/read checks remain the ordinary admission's job; their
+    /// result parks that target through applyStockAttempt before trying another.
+    pub fn stepStockClaimant(self: *Scheduler, storage: *const warehouses.State, query: *StockQuery) StockStep {
+        const source_slot = self.by_source.get(query.source.id) orelse return .done;
+        const source = &self.sources[source_slot];
+        const record = source.record orelse return .done;
+        if (!record.identity.eql(query.source) or !record.enabled) return .done;
+        if (query.cursor >= source.sites.count()) return .done;
+        self.stats.stock_claimant_examinations +|= 1;
+        const slot = source.sites.keys()[query.cursor];
+        const id = source.sites.values()[query.cursor];
+        query.cursor += 1;
+        const site = &self.sites.items[slot];
+        if (site.identity.id != id or site.complete or site.retired or site.full or site.queue == .capacity or
+            storage.construction_work.count(site.identity) >= jobs.slotLimit(site.size)) return .skipped;
+        const ordinal = site.opportunities[materialIndex(record.material)].head;
+        if (ordinal == nil) return .skipped;
+        const ref = (@as(u64, slot) << 32) | ordinal;
+        return .{ .candidate = .{ .start = .{ .id = storage.delivery_state.next_id, .source = record.identity, .site = site.identity, .cell_index = self.target(ref).index }, .target_ref = ref } };
+    }
+
+    /// Arbitration can admit a different known object while an ordinary
+    /// scheduler callback is active. Reuse the same target parking rules and
+    /// validate its borrowed token in constant time before touching the queues.
+    pub fn applyStockAttempt(self: *Scheduler, a: std.mem.Allocator, candidate: StockCandidate, result: Attempt) Attempt {
+        const slot: u32 = @intCast(candidate.target_ref >> 32);
+        const ordinal: u32 = @truncate(candidate.target_ref);
+        if (slot >= self.sites.items.len) return result;
+        const site = &self.sites.items[slot];
+        if (!site.identity.eql(candidate.start.site) or ordinal >= site.discovered or site.targets[ordinal].index != candidate.start.cell_index) return result;
+        self.stats.attempts +|= 1;
+        const applied = self.applyAttempt(a, candidate.target_ref, result);
+        if (result != .capacity) self.refreshSite(slot);
+        return applied;
+    }
+
+    /// Verify only the selected external winner against its already discovered
+    /// suppliers. This is the existing atomic exact-selector bound (at most the
+    /// warehouse limit), never a cold geometry refresh or a per-cell walk.
+    pub fn stockSourcePreferred(self: *Scheduler, _: std.mem.Allocator, storage: *const warehouses.State, candidate: StockCandidate) StockPreference {
+        const slot: u32 = @intCast(candidate.target_ref >> 32);
+        const ordinal: u32 = @truncate(candidate.target_ref);
+        if (slot >= self.sites.items.len) return .{ .preferred = false, .examinations = 0 };
+        const site = &self.sites.items[slot];
+        if (!site.identity.eql(candidate.start.site) or ordinal >= site.discovered or site.targets[ordinal].index != candidate.start.cell_index or
+            site.complete or site.retired or site.full or site.queue == .capacity or
+            storage.construction_work.count(site.identity) >= jobs.slotLimit(site.size)) return .{ .preferred = false, .examinations = 0 };
+        const entry = &site.targets[ordinal];
+        if (entry.wait != .ready and entry.wait != .stock) return .{ .preferred = false, .examinations = 0 };
+        const source = storage.get(candidate.start.source) orelse return .{ .preferred = false, .examinations = 0 };
+        if (!source.enabled or source.stock == 0 or source.material != entry.material or
+            !geometry.inSupplyRange(storage.world_size, site.bounds, source.geometry)) return .{ .preferred = false, .examinations = 0 };
+        const cache = &site.supply_cache;
+        if (cache.warehouse_owner != storage or cache.world_session != storage.world_session or
+            cache.geometry_revision != storage.geometry_revision or !std.meta.eql(cache.world_size, storage.world_size)) return .{ .preferred = false, .examinations = 0 };
+        const offset = blueprint.rotatedCell(site.size, blueprint.cellAtIndex(site.size, entry.index), site.rotation);
+        const cell: geometry.Cell = .{ @intCast((@as(u64, site.bounds.min[0]) + offset[0]) % storage.world_size[0]), site.bounds.min[1] + offset[1], site.bounds.min[2] + offset[2] };
+        const from = geometry.cellCenter(cell);
+        const distance = geometry.distanceSquared(storage.world_size[0], from, geometry.warehouseCenter(storage.world_size[0], source.geometry));
+        var result: StockPreference = .{ .preferred = true, .examinations = 0 };
+        defer self.stats.stock_preference_examinations +|= result.examinations;
+        for (cache.candidates.items) |peer| {
+            result.examinations += 1;
+            const record = storage.get(peer.identity) orelse continue;
+            if (!record.enabled or record.stock == 0 or record.material != entry.material) continue;
+            const peer_distance = geometry.distanceSquared(storage.world_size[0], from, peer.center);
+            if (peer_distance < distance or (peer_distance == distance and warehouses.balance.identityLess(record.identity, source.identity))) {
+                result.preferred = false;
+                break;
+            }
+        }
+        return result;
+    }
+
     fn target(self: *Scheduler, ref: u64) *Target {
         return &self.sites.items[@intCast(ref >> 32)].targets[@as(u32, @truncate(ref))];
     }
@@ -293,6 +417,15 @@ pub const Scheduler = struct {
 
     fn moveTarget(self: *Scheduler, ref: u64, wait: Wait) void {
         const entry = self.target(ref);
+        const site = &self.sites.items[@intCast(ref >> 32)];
+        const ordinal: u32 = @truncate(ref);
+        const opportunity = &site.opportunities[materialIndex(entry.material)];
+        if (entry.wait == .ready or entry.wait == .stock) {
+            if (entry.opportunity_previous != nil) site.targets[entry.opportunity_previous].opportunity_next = entry.opportunity_next else opportunity.head = entry.opportunity_next;
+            if (entry.opportunity_next != nil) site.targets[entry.opportunity_next].opportunity_previous = entry.opportunity_previous else opportunity.tail = entry.opportunity_previous;
+        }
+        entry.opportunity_previous = nil;
+        entry.opportunity_next = nil;
         const was_failed = entry.wait == .failed;
         if (self.queueFor(ref)) |queue| {
             if (entry.previous != none) self.target(entry.previous).next = entry.next else queue.head = entry.next;
@@ -306,6 +439,11 @@ pub const Scheduler = struct {
             entry.previous = queue.tail;
             if (queue.tail != none) self.target(queue.tail).next = ref else queue.head = ref;
             queue.tail = ref;
+        }
+        if (wait == .ready or wait == .stock) {
+            entry.opportunity_previous = opportunity.tail;
+            if (opportunity.tail != nil) site.targets[opportunity.tail].opportunity_next = ordinal else opportunity.head = ordinal;
+            opportunity.tail = ordinal;
         }
         if (wait == .failed) self.reportDependency(entry.dependency, true);
         if (was_failed and wait == .done) {
@@ -423,6 +561,7 @@ pub const Scheduler = struct {
     }
 
     pub fn run(self: *Scheduler, a: std.mem.Allocator, state: *const runtime.State, storage: *const warehouses.State, budget: Budget, context: anytype, comptime start: anytype) bool {
+        self.external_selector_examinations = 0;
         var examinations: usize = 0;
         var selector_examinations: usize = 0;
         var starts: usize = 0;
@@ -494,7 +633,7 @@ pub const Scheduler = struct {
                     self.moveSite(slot, .idle);
                     const result = self.stepSite(a, state, storage, slot, &selector_examinations, context, start);
                     if (result) |attempt| {
-                        if (attempt == .accepted) starts += 1;
+                        if (attempt == .accepted or attempt == .stock_dispatched) starts += 1;
                         if (attempt == .retry) retry = true;
                         if (attempt != .capacity) self.refreshSite(slot);
                     } else self.refreshSite(slot);
@@ -644,19 +783,44 @@ pub const Scheduler = struct {
         const ref = site.ready.head;
         const entry = self.target(ref);
         const cell = runtime.worldCell(state.layout.?, site.bounds.min, site.size, site.rotation, blueprint.cellAtIndex(site.size, entry.index)).?;
-        defer selector_examinations.* +|= site.supply_cache.last_lookup_work.examinations();
-        const best = site.supply_cache.selectConstructionSource(a, storage, site.bounds, cell, entry.material) catch |err| {
-            entry.failure = err;
-            self.moveTarget(ref, .retry);
-            return .{ .retry = err };
+        const pending_source: ?jobs.Identity = if (site.pending_stock) |pending| cached: {
+            if (pending.target_ref != ref) break :cached null;
+            const record = storage.get(pending.source) orelse break :cached null;
+            if (!record.enabled or record.stock == 0 or record.material != entry.material or
+                !geometry.inSupplyRange(storage.world_size, site.bounds, record.geometry)) break :cached null;
+            break :cached record.identity;
+        } else null;
+        site.supply_cache.last_lookup_work = .{};
+        const best: ?jobs.Identity = if (pending_source) |source| source else selected: {
+            defer selector_examinations.* +|= site.supply_cache.last_lookup_work.examinations();
+            break :selected site.supply_cache.selectConstructionSource(a, storage, site.bounds, cell, entry.material) catch |err| {
+                site.pending_stock = null;
+                entry.failure = err;
+                self.moveTarget(ref, .retry);
+                return .{ .retry = err };
+            };
         };
         const source = best orelse {
+            site.pending_stock = null;
             self.moveTarget(ref, .stock);
             site.awake.unset(materialIndex(entry.material));
             return .no_source;
         };
-        self.stats.attempts +|= 1;
-        const result: Attempt = start(context, jobs.Start{ .id = storage.delivery_state.next_id, .source = source, .site = site.identity, .cell_index = entry.index });
+        const request: jobs.Start = .{ .id = storage.delivery_state.next_id, .source = source, .site = site.identity, .cell_index = entry.index };
+        self.active_stock_candidate = .{ .start = request, .target_ref = ref };
+        defer self.active_stock_candidate = null;
+        const result: Attempt = start(context, request);
+        selector_examinations.* +|= self.external_selector_examinations;
+        self.external_selector_examinations = 0;
+        site.pending_stock = if (result == .stock_pending) .{ .target_ref = ref, .source = source } else null;
+        if (result != .stock_pending and result != .stock_dispatched and result != .stock_reselect) self.stats.attempts +|= 1;
+        return self.applyAttempt(a, ref, result);
+    }
+
+    fn applyAttempt(self: *Scheduler, a: std.mem.Allocator, ref: u64, result: Attempt) Attempt {
+        const slot: u32 = @intCast(ref >> 32);
+        const site = &self.sites.items[slot];
+        const entry = self.target(ref);
         switch (result) {
             .accepted => {
                 self.stats.starts +|= 1;
@@ -674,7 +838,7 @@ pub const Scheduler = struct {
                 self.stats.capacity_blocks +|= 1;
                 self.moveSite(slot, .capacity);
             },
-            .paused => {},
+            .paused, .stock_pending, .stock_dispatched, .stock_reselect => {},
             .read => {
                 self.stats.read_blocks +|= 1;
                 self.moveTarget(ref, .read);
@@ -1036,4 +1200,138 @@ test "automatic construction scheduler selects remaining dependency errors witho
     world.scheduler.moveTarget(1, .done);
     try std.testing.expectEqual(@as(u32, nil), world.scheduler.failed_dependencies.head);
     try std.testing.expectEqual(@as(?anyerror, null), world.scheduler.currentError());
+}
+
+test "construction stock claimants retain one object through empty stock and park blocked target heads" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    const source = try world.warehouse(.{ 300, 300, 20 }, 0);
+    const instance = try world.site(.{ 300, 310, 20 }, .{ 10, 1, 1 });
+    try world.idle(.{});
+    var query = world.scheduler.stockClaimants(source.identity);
+    const candidate = world.scheduler.stepStockClaimant(&world.storage, &query).candidate;
+    try std.testing.expect(candidate.start.site.eql(.{ .world_session = 7, .id = instance.id, .lifetime = instance.id }));
+    try std.testing.expectEqual(StockStep.done, world.scheduler.stepStockClaimant(&world.storage, &query));
+
+    // Unsupported, cold, claimed and failed cells release the object head
+    // immediately; the other cells at that site never become extra objects.
+    inline for (.{ Attempt.unsupported, Attempt.read, Attempt.claimed, Attempt{ .failed = .{ .dependency = 17, .failure = error.ChecksumMismatch } } }) |result| {
+        query = world.scheduler.stockClaimants(source.identity);
+        const before = world.scheduler.stepStockClaimant(&world.storage, &query).candidate;
+        _ = world.scheduler.applyStockAttempt(TestWorld.a, before, result);
+        query = world.scheduler.stockClaimants(source.identity);
+        const after = world.scheduler.stepStockClaimant(&world.storage, &query).candidate;
+        try std.testing.expect(after.start.site.eql(before.start.site));
+        try std.testing.expect(after.start.cell_index != before.start.cell_index);
+        try std.testing.expectEqual(StockStep.done, world.scheduler.stepStockClaimant(&world.storage, &query));
+    }
+    query = world.scheduler.stockClaimants(source.identity);
+    const blocked = world.scheduler.stepStockClaimant(&world.storage, &query).candidate;
+    _ = world.scheduler.applyStockAttempt(TestWorld.a, blocked, .no_slot);
+    query = world.scheduler.stockClaimants(source.identity);
+    try std.testing.expectEqual(StockStep.skipped, world.scheduler.stepStockClaimant(&world.storage, &query));
+    world.scheduler.releaseSite(instance.id, false);
+    query = world.scheduler.stockClaimants(source.identity);
+    const resumed = world.scheduler.stepStockClaimant(&world.storage, &query).candidate;
+    _ = world.scheduler.applyStockAttempt(TestWorld.a, resumed, .capacity);
+    query = world.scheduler.stockClaimants(source.identity);
+    try std.testing.expectEqual(StockStep.skipped, world.scheduler.stepStockClaimant(&world.storage, &query));
+}
+
+test "construction stock claimant pending continuation reuses its source and counts one actual admission" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    _ = try world.warehouse(.{ 300, 300, 20 }, 1);
+    _ = try world.site(.{ 300, 310, 20 }, .{ 10, 1, 1 });
+    const Context = struct {
+        world: *TestWorld,
+        pending: usize = 3,
+        fn accept(self: *@This(), request: jobs.Start) Attempt {
+            const candidate = self.world.scheduler.stockCandidate(request).?;
+            if (self.pending != 0) {
+                self.pending -= 1;
+                return .stock_pending;
+            }
+            const result = self.world.accept(request);
+            _ = self.world.scheduler.applyStockAttempt(TestWorld.a, candidate, result);
+            return if (result == .accepted) .stock_dispatched else .stock_pending;
+        }
+        fn turn(self: *@This()) void {
+            self.world.scheduler.stage = 3;
+            _ = self.world.scheduler.run(TestWorld.a, &self.world.sites, &self.world.storage, .{ .examinations = 1, .starts = 1 }, self, accept);
+        }
+    };
+    var context: Context = .{ .world = &world };
+    context.turn(); // Discover its first cell.
+    context.turn(); // Select its supplier once and begin arbitration.
+    const selector_work = world.scheduler.stats.selector_examinations;
+    try std.testing.expect(selector_work != 0);
+    for (0..6) |_| context.turn();
+    try std.testing.expectEqual(@as(usize, 1), world.seen.items.len);
+    try std.testing.expectEqual(@as(u64, 1), world.scheduler.stats.starts);
+    try std.testing.expectEqual(@as(u64, 1), world.scheduler.stats.attempts);
+    try std.testing.expectEqual(selector_work, world.scheduler.stats.selector_examinations);
+    try std.testing.expectEqual(@as(?StockCandidate, null), world.scheduler.active_stock_candidate);
+}
+
+test "construction stock claimant external winner keeps its exact cell supplier preference" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    const far = try world.warehouse(.{ 380, 300, 20 }, 0);
+    const near = try world.warehouse(.{ 310, 300, 20 }, 0);
+    _ = try world.site(.{ 300, 310, 20 }, .{ 10, 1, 1 });
+    try world.idle(.{});
+    try world.storage.getPtr(far.identity).?.put(.planks, 1);
+    try world.storage.getPtr(near.identity).?.put(.planks, 1);
+    world.scheduler.warehouseChanged(world.storage.get(far.identity).?);
+    world.scheduler.warehouseChanged(world.storage.get(near.identity).?);
+    var query = world.scheduler.stockClaimants(far.identity);
+    const far_candidate = world.scheduler.stepStockClaimant(&world.storage, &query).candidate;
+    const discovery_before = world.scheduler.stats.graph_pairs;
+    const preference = world.scheduler.stockSourcePreferred(TestWorld.a, &world.storage, far_candidate);
+    try std.testing.expect(!preference.preferred);
+    try std.testing.expect(preference.examinations <= 2);
+    _ = try world.storage.getPtr(near.identity).?.setEnabled(false);
+    world.scheduler.warehouseChanged(world.storage.get(near.identity).?);
+    const no_contest = world.scheduler.stockSourcePreferred(TestWorld.a, &world.storage, far_candidate);
+    try std.testing.expect(no_contest.preferred);
+    try std.testing.expectEqual(@as(usize, 2), no_contest.examinations);
+    try std.testing.expectEqual(discovery_before, world.scheduler.stats.graph_pairs);
+    try std.testing.expectEqual(preference.examinations + no_contest.examinations, world.scheduler.stats.stock_preference_examinations);
+}
+
+test "construction stock claimant overlap work depends on objects rather than cells" {
+    var world: TestWorld = .{ .scheduler = try .init(TestWorld.a, 64) };
+    defer world.deinit();
+    var sources: [64]jobs.Identity = undefined;
+    for (&sources, 0..) |*source, index| source.* = (try world.warehouse(.{ 280 + @as(u32, @intCast(index % 8)) * 6, 280 + @as(u32, @intCast(index / 8)) * 6, 20 }, 0)).identity;
+    for (0..256) |index| _ = try world.site(.{ 290 + @as(u32, @intCast(index % 4)) * 10, 334 + @as(u32, @intCast(index / 4 % 8)), 20 + @as(u32, @intCast(index / 32)) }, .{ 10, 1, 1 });
+    try world.idle(.{ .examinations = 17 });
+    const before = world.scheduler.stats;
+    var candidates: usize = 0;
+    for (sources) |source| {
+        var query = world.scheduler.stockClaimants(source);
+        while (true) switch (world.scheduler.stepStockClaimant(&world.storage, &query)) {
+            .candidate => candidates += 1,
+            .skipped => {},
+            .done => break,
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 64 * 256), candidates);
+    try std.testing.expectEqual(@as(u64, 64 * 256), world.scheduler.stats.stock_claimant_examinations - before.stock_claimant_examinations);
+    try std.testing.expectEqual(before.graph_pairs, world.scheduler.stats.graph_pairs);
+    try std.testing.expectEqual(before.selector_examinations, world.scheduler.stats.selector_examinations);
+    const bytes_per_site = material_count * @sizeOf(OpportunityQueue) + @sizeOf(@FieldType(Site, "pending_stock"));
+    const added_bytes = 256 * 10 * 2 * @sizeOf(u32) + 256 * bytes_per_site + @sizeOf(?StockCandidate);
+    std.debug.print("\nconstruction stock claimants sources=64 sites=256 cells=2560 overlaps={d} examinations={d} added_bytes={d} bytes_per_cell={d} bytes_per_site={d}\n", .{ candidates, world.scheduler.stats.stock_claimant_examinations - before.stock_claimant_examinations, added_bytes, 2 * @sizeOf(u32), bytes_per_site });
+    for (sources) |source| {
+        try world.storage.getPtr(source).?.put(.planks, 1);
+        world.scheduler.warehouseChanged(world.storage.get(source).?);
+    }
+    var query = world.scheduler.stockClaimants(sources[57]);
+    const candidate = world.scheduler.stepStockClaimant(&world.storage, &query).candidate;
+    const preference = world.scheduler.stockSourcePreferred(TestWorld.a, &world.storage, candidate);
+    try std.testing.expect(preference.preferred);
+    try std.testing.expectEqual(@as(usize, 64), preference.examinations);
+    std.debug.print("construction stock final_winner_supplier_examinations={d} cold_discovery_examinations=0\n", .{preference.examinations});
 }
