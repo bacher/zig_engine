@@ -29,8 +29,15 @@ pub const Stats = struct {
     failures: u64 = 0,
     max_turn_examinations: usize = 0,
     max_turn_starts: usize = 0,
+    stock_claimant_examinations: u64 = 0,
+    stock_preference_examinations: u64 = 0,
 };
-pub const Attempt = union(enum) { accepted, changed, capacity, paused, retry: anyerror, failed: anyerror };
+pub const Attempt = union(enum) { accepted, changed, capacity, paused, stock_pending, stock_dispatched, retry: anyerror, failed: anyerror };
+pub const StockCandidate = struct { start: jobs.Start, proof: balance.NeighborProof };
+pub const StockPreference = struct { preferred: bool, examinations: usize };
+pub const StockPreferenceStep = union(enum) { pending, preferred: StockCandidate, rejected: StockCandidate };
+pub const StockQuery = struct { source: Identity, cursor: usize = 0, pending: u64 = 0, minimum: usize = 0 };
+pub const StockStep = union(enum) { candidate: StockCandidate, skipped, done };
 const Node = struct {
     record: ?warehouses.Record = null,
     queue: Wait = .idle,
@@ -59,6 +66,20 @@ const Node = struct {
     failure: ?anyerror = null,
     stamp: u64 = 0,
     serial: u64 = 0,
+};
+
+/// One shared verifier streams ready supplier rows. Only known stronger peers
+/// and their ready alternative receivers can invalidate its passed prefix.
+const StockVerifier = struct {
+    candidate: StockCandidate,
+    topology_generation: u64,
+    storage: *const warehouses.State,
+    checked_ms: u64,
+    cursor: usize = 0,
+    pending: u64 = 0,
+    next_ready_ms: ?u64 = null,
+    invalidated: bool = false,
+    alternatives: [(warehouses.balance_pairs.max_warehouses + 63) / 64]u64 = @splat(0),
 };
 
 /// One admission owns this bounded final destination check. Notifications
@@ -149,6 +170,7 @@ pub const Scheduler = struct {
     ranking_dirty: []u64 = &.{},
     source_roles: []u64 = &.{},
     source_counts: [256][2]u16 = @splat(@splat(0)),
+    ready_requesters: [256]u16 = @splat(0),
     by_id: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     free: std.ArrayList(u32) = .empty,
     queues: [6]Queue = @splat(.{}),
@@ -172,6 +194,7 @@ pub const Scheduler = struct {
     promote_through: ?u64 = null,
     ready_stamp_ms: u64 = 0,
     stats: Stats = .{},
+    stock_verifier: ?StockVerifier = null,
 
     pub fn init(a: std.mem.Allocator, limit: usize) !Scheduler {
         if (limit > warehouses.balance_pairs.max_warehouses) return error.OutOfMemory;
@@ -260,6 +283,7 @@ pub const Scheduler = struct {
         node.offer_previous = self.offers.tail;
         if (self.offers.tail != nil) self.nodes[self.offers.tail].offer_next = slot else self.offers.head = slot;
         self.offers.tail = slot;
+        self.stockVerifierPeerChanged(slot, false);
     }
     fn wake(self: *Scheduler, slot: u32) void {
         const node = &self.nodes[slot];
@@ -307,7 +331,12 @@ pub const Scheduler = struct {
         const node = &self.nodes[slot];
         const before = node.record;
         if (before != null and std.meta.eql(before.?, record)) return;
+        if (before) |old| if (old.role == .requesting and directedReceiverReady(old)) {
+            self.ready_requesters[@intFromEnum(old.material)] -= 1;
+        };
+        if (record.role == .requesting and directedReceiverReady(record)) self.ready_requesters[@intFromEnum(record.material)] += 1;
         node.record = record;
+        self.stockVerifierReceiverChanged(slot);
         self.sourceChanged(slot, before, record);
         const topology_changed = before == null or !std.meta.eql(balance.Node.fromRecord(before.?), balance.Node.fromRecord(record));
         if (topology_changed) self.requestTopology();
@@ -348,6 +377,8 @@ pub const Scheduler = struct {
     pub fn warehouseRemoved(self: *Scheduler, identity: Identity) void {
         const slot = self.by_id.get(identity.id) orelse return;
         if (self.nodes[slot].record == null or !self.nodes[slot].record.?.identity.eql(identity)) return;
+        const before = self.nodes[slot].record.?;
+        if (before.role == .requesting and directedReceiverReady(before)) self.ready_requesters[@intFromEnum(before.material)] -= 1;
         self.sourceChanged(slot, self.nodes[slot].record, null);
         self.removeOffer(slot);
         self.removeDeadline(slot);
@@ -363,6 +394,195 @@ pub const Scheduler = struct {
         self.free.appendAssumeCapacity(slot);
         self.requestFanout(slot);
         self.requestTopology();
+    }
+
+    pub fn stockClaimants(_: *const Scheduler, source: Identity) StockQuery {
+        return .{ .source = source };
+    }
+
+    pub fn hasStockRequesters(self: *const Scheduler, identity: Identity) bool {
+        const slot = self.by_id.get(identity.id) orelse return false;
+        const source = self.nodes[slot].record orelse return false;
+        return source.identity.eql(identity) and self.ready_requesters[@intFromEnum(source.material)] != 0;
+    }
+
+    pub fn multipleStockRequesters(self: *const Scheduler, identity: Identity) bool {
+        const slot = self.by_id.get(identity.id) orelse return false;
+        const source = self.nodes[slot].record orelse return false;
+        return source.identity.eql(identity) and self.ready_requesters[@intFromEnum(source.material)] > 1;
+    }
+
+    pub fn stockSpan(self: *const Scheduler) usize {
+        return self.nodes.len;
+    }
+
+    pub fn stockPosition(self: *const Scheduler, identity: Identity, object: Identity) ?usize {
+        const source = self.by_id.get(identity.id) orelse return null;
+        const destination = self.by_id.get(object.id) orelse return null;
+        if (self.nodes[source].record == null or !self.nodes[source].record.?.identity.eql(identity) or
+            self.nodes[destination].record == null or !self.nodes[destination].record.?.identity.eql(object)) return null;
+        return if (self.forward[self.bit(source, destination)] & mask(destination) != 0) destination else null;
+    }
+
+    /// Only borrow known directed requester edges. One step consumes one bit
+    /// or row word; empty stock never discards these geometry opportunities.
+    pub fn stepStockClaimant(self: *Scheduler, storage: *const warehouses.State, now_ms: u64, query: *StockQuery) StockStep {
+        const slot = self.by_id.get(query.source.id) orelse return .done;
+        const node = &self.nodes[slot];
+        const source = node.record orelse return .done;
+        if (self.ready_requesters[@intFromEnum(source.material)] == 0) return .done;
+        if (!source.identity.eql(query.source) or !source.enabled or source.role == .requesting or source.next_warehouse_dispatch_ms > now_ms or
+            node.queue == .capacity or node.queue == .retry or node.queue == .failed or
+            source.revision == std.math.maxInt(u64) or source.obligations == std.math.maxInt(u32) or
+            node.generation == null or node.generation.? != storage.balance_topology.generation) return .done;
+        if (query.pending != 0) {
+            self.stats.stock_claimant_examinations +|= 1;
+            const other: u32 = @intCast((query.cursor - 1) * 64 + @ctz(query.pending));
+            query.pending &= query.pending - 1;
+            const destination = self.nodes[other].record orelse return .skipped;
+            if (destination.role != .requesting or !directedReceiverReady(destination) or
+                !balance.eligiblePair(storage.world_size[0], balance.Node.fromRecord(source), balance.Node.fromRecord(destination))) return .skipped;
+            return .{ .candidate = .{ .start = .{ .id = storage.delivery_state.next_id, .source = source.identity, .destination = destination.identity }, .proof = .{ .source = source.identity, .destination = destination.identity, .generation = node.generation.? } } };
+        }
+        if (query.cursor == self.words) return .done;
+        self.stats.stock_claimant_examinations +|= 1;
+        query.pending = self.forward[@as(usize, slot) * self.words + query.cursor];
+        if (query.cursor == query.minimum / 64) query.pending &= @as(u64, std.math.maxInt(u64)) << @as(u6, @truncate(query.minimum));
+        query.cursor += 1;
+        return .skipped;
+    }
+
+    /// Apply an arbitration-selected requester through the same retained
+    /// scheduler outcomes as a directly selected offer.
+    pub fn applyStockAttempt(self: *Scheduler, candidate: StockCandidate, result: Attempt) void {
+        const slot = self.by_id.get(candidate.start.source.id) orelse return;
+        if (self.nodes[slot].record == null or !self.nodes[slot].record.?.identity.eql(candidate.start.source)) return;
+        self.stats.attempts +|= 1;
+        switch (result) {
+            .accepted => {
+                self.stats.starts +|= 1;
+                self.removeOffer(slot);
+                self.wake(slot);
+            },
+            .changed => {
+                self.removeOffer(slot);
+                self.wake(slot);
+            },
+            .capacity => {
+                self.stats.capacity_blocks +|= 1;
+                self.removeOffer(slot);
+                self.move(slot, .capacity);
+            },
+            .retry => |err| {
+                self.nodes[slot].failure = err;
+                self.removeOffer(slot);
+                self.move(slot, .retry);
+            },
+            .failed => |err| {
+                self.nodes[slot].failure = err;
+                self.stats.failures +|= 1;
+                self.removeOffer(slot);
+                self.move(slot, .failed);
+            },
+            .paused, .stock_pending, .stock_dispatched => {},
+        }
+    }
+
+    fn stockCandidateReady(self: *const Scheduler, storage: *const warehouses.State, now_ms: u64, candidate: StockCandidate) bool {
+        const slot = self.by_id.get(candidate.start.source.id) orelse return false;
+        const destination_slot = self.by_id.get(candidate.start.destination.id) orelse return false;
+        const source = self.nodes[slot].record orelse return false;
+        const destination = self.nodes[destination_slot].record orelse return false;
+        const node = &self.nodes[slot];
+        if (!source.identity.eql(candidate.start.source) or !destination.identity.eql(candidate.start.destination) or destination.role != .requesting or
+            node.queue == .capacity or node.queue == .retry or node.queue == .failed or
+            source.next_warehouse_dispatch_ms > now_ms or !directedReceiverReady(destination) or !maySend(storage, source, destination)) return false;
+        return true;
+    }
+
+    fn stockVerifierReceiverChanged(self: *Scheduler, slot: u32) void {
+        const verifier = if (self.stock_verifier) |*value| value else return;
+        if (verifier.alternatives[slot / 64] & mask(slot) == 0) return;
+        const record = self.nodes[slot].record orelse {
+            verifier.invalidated = true;
+            return;
+        };
+        if (!directedReceiverReady(record)) verifier.invalidated = true;
+    }
+
+    fn stockVerifierPeerChanged(self: *Scheduler, slot: u32, waking: bool) void {
+        const verifier = if (self.stock_verifier) |*value| value else return;
+        const source = verifier.candidate.start.source;
+        const destination = verifier.candidate.start.destination;
+        const owner = self.by_id.get(source.id) orelse return;
+        const receiver = self.by_id.get(destination.id) orelse return;
+        const original = self.nodes[owner].record orelse return;
+        const target = self.nodes[receiver].record orelse return;
+        const node = &self.nodes[slot];
+        const peer = node.record orelse return;
+        const storage = verifier.storage;
+        if (peer.identity.eql(source) or node.queue == .capacity or node.queue == .retry or node.queue == .failed or
+            !balance.sourceLess(storage.world_size[0], balance.Node.fromRecord(target), balance.Node.fromRecord(peer), balance.Node.fromRecord(original))) return;
+        if (!maySend(storage, peer, target)) return;
+        if (peer.next_warehouse_dispatch_ms > verifier.checked_ms) {
+            verifier.next_ready_ms = if (verifier.next_ready_ms) |at| @min(at, peer.next_warehouse_dispatch_ms) else peer.next_warehouse_dispatch_ms;
+            return;
+        }
+        if (self.prefersOtherOffer(storage, slot, receiver, verifier.checked_ms)) {
+            verifier.alternatives[node.offer / 64] |= mask(node.offer);
+            return;
+        }
+        if (waking or (node.offer_linked and self.validOffer(storage, slot, verifier.checked_ms)) or node.queue == .current or node.queue == .next or node.deadline_index != nil) verifier.invalidated = true;
+    }
+
+    /// One bit or word per call, using ready source membership and live held
+    /// offers. A different caller may consume the completed actual candidate.
+    pub fn stepStockSourcePreferred(self: *Scheduler, storage: *const warehouses.State, now_ms: u64, candidate: StockCandidate) StockPreferenceStep {
+        if (self.stock_verifier == null) {
+            if (!self.stockCandidateReady(storage, now_ms, candidate)) return .{ .rejected = candidate };
+            const material: usize = @intFromEnum(self.nodes[self.by_id.get(candidate.start.source.id).?].record.?.material);
+            if (@as(usize, self.source_counts[material][0]) + self.source_counts[material][1] <= 1) return .{ .preferred = candidate };
+            self.stock_verifier = .{ .candidate = candidate, .topology_generation = storage.balance_topology.generation, .storage = storage, .checked_ms = now_ms };
+        }
+        const verifier = &self.stock_verifier.?;
+        const chosen = verifier.candidate;
+        if (verifier.invalidated or verifier.topology_generation != storage.balance_topology.generation or
+            (verifier.next_ready_ms != null and verifier.next_ready_ms.? <= now_ms) or !self.stockCandidateReady(storage, now_ms, chosen))
+        {
+            self.stock_verifier = null;
+            return .{ .rejected = chosen };
+        }
+        verifier.checked_ms = now_ms;
+        const owner = self.by_id.get(chosen.start.source.id).?;
+        const source = self.nodes[owner].record.?;
+        if (verifier.pending != 0) {
+            const other: u32 = @intCast((verifier.cursor - 1) * 64 + @ctz(verifier.pending));
+            verifier.pending &= verifier.pending - 1;
+            self.stats.stock_preference_examinations +|= 1;
+            self.stockVerifierPeerChanged(other, false);
+            return .pending;
+        }
+        if (verifier.cursor == self.words) {
+            self.stock_verifier = null;
+            return .{ .preferred = chosen };
+        }
+        const material: usize = @intFromEnum(source.material);
+        verifier.pending = self.source_roles[material * 2 * self.words + verifier.cursor] | self.source_roles[(material * 2 + 1) * self.words + verifier.cursor];
+        if (owner / 64 == verifier.cursor) verifier.pending &= ~mask(owner);
+        verifier.cursor += 1;
+        self.stats.stock_preference_examinations +|= 1;
+        return .pending;
+    }
+
+    // Test convenience: production always consumes one resumable step.
+    fn stockSourcePreferred(self: *Scheduler, storage: *const warehouses.State, now_ms: u64, candidate: StockCandidate) StockPreference {
+        std.debug.assert(@import("builtin").is_test);
+        const before = self.stats.stock_preference_examinations;
+        while (true) switch (self.stepStockSourcePreferred(storage, now_ms, candidate)) {
+            .pending => {},
+            .preferred => return .{ .preferred = true, .examinations = @intCast(self.stats.stock_preference_examinations - before) },
+            .rejected => return .{ .preferred = false, .examinations = @intCast(self.stats.stock_preference_examinations - before) },
+        };
     }
     pub fn retryFailures(self: *Scheduler) void {
         const tail = self.queue(.retry).tail;
@@ -875,6 +1095,7 @@ pub const Scheduler = struct {
         if (relevant) self.sourceReady(slot);
     }
     fn sourceReady(self: *Scheduler, slot: u32) void {
+        self.stockVerifierPeerChanged(slot, true);
         const query = if (self.selection_query) |*query| query else return;
         if (slot == query.owner) return;
         const source = self.nodes[query.owner].record orelse return;
@@ -1287,11 +1508,16 @@ pub const Scheduler = struct {
                             },
                             .done => {},
                         }
+                        // A stock-arbitration pause retains this completed
+                        // ordinary certificate. Notifications continue to
+                        // validate it while another consumer is considered.
                         self.selecting = false;
-                        self.selection_query = null;
-                        self.removeOffer(slot);
-                        self.stats.attempts +|= 1;
                         const result: Attempt = start(context, jobs.Start{ .id = storage.delivery_state.next_id, .source = source.identity, .destination = destination.identity }, balance.NeighborProof{ .source = source.identity, .destination = destination.identity, .generation = generation });
+                        if (result != .stock_pending and result != .stock_dispatched) self.stats.attempts +|= 1;
+                        if (result != .paused and result != .stock_pending) {
+                            self.selection_query = null;
+                            self.removeOffer(slot);
+                        }
                         switch (result) {
                             .accepted => {
                                 self.stats.starts +|= 1;
@@ -1299,10 +1525,25 @@ pub const Scheduler = struct {
                                 self.wake(slot);
                             },
                             .changed => self.wake(slot),
-                            .paused => {
-                                self.installOffer(slot, self.by_id.get(destination.identity.id).?);
+                            .paused, .stock_pending => {
+                                const wait = self.nodes[slot].queue;
+                                if (wait != .capacity and wait != .retry and wait != .failed) {
+                                    if (!self.nodes[slot].offer_linked) self.installOffer(slot, self.by_id.get(destination.identity.id).?);
+                                    self.selecting = true;
+                                    self.selection_best = slot;
+                                    self.selection_cursor = nil;
+                                    self.selection_owner = slot;
+                                } else {
+                                    self.selection_query = null;
+                                    self.removeOffer(slot);
+                                }
                                 count += 1;
-                                break;
+                                if (result == .paused) break;
+                                continue;
+                            },
+                            .stock_dispatched => {
+                                starts += 1;
+                                self.wake(slot);
                             },
                             .capacity => {
                                 self.stats.capacity_blocks +|= 1;
@@ -1619,12 +1860,227 @@ test "warehouse haul scheduler dense 4096 candidate work is retained bounded and
     const candidates = world.scheduler.stats.candidate_examinations;
     const competitors = world.scheduler.stats.competitor_examinations;
     world.now_ms = 1000;
+    const owned_before_claimants = world.scheduler.estimatedOwnedBytes();
+    const claimant_before = world.scheduler.stats.stock_claimant_examinations;
+    var claimant_query = world.scheduler.stockClaimants(source);
+    var claimant_count: usize = 0;
+    while (true) switch (world.scheduler.stepStockClaimant(&world.storage, world.now_ms, &claimant_query)) {
+        .candidate => claimant_count += 1,
+        .skipped => {},
+        .done => break,
+    };
+    try std.testing.expectEqual(@as(usize, 4095), claimant_count);
+    try std.testing.expectEqual(@as(u64, 4095 + 64), world.scheduler.stats.stock_claimant_examinations - claimant_before);
+    try std.testing.expectEqual(candidates, world.scheduler.stats.candidate_examinations);
+    try std.testing.expectEqual(owned_before_claimants, world.scheduler.estimatedOwnedBytes());
+    std.debug.print("warehouse stock claimants requesters={d} examinations={d} query_bytes={d} added_edge_bytes=0\n", .{ claimant_count, world.scheduler.stats.stock_claimant_examinations - claimant_before, @sizeOf(StockQuery) });
     world.setStock(source, 1);
     try world.idle(budget);
     try std.testing.expectEqual(@as(usize, 2), world.seen.items.len);
     try std.testing.expectEqual(candidates, world.scheduler.stats.candidate_examinations);
     try std.testing.expect(world.scheduler.stats.competitor_examinations - competitors <= 2);
     std.debug.print("warehouse haul dense steady_departure_competitors={d}\n", .{world.scheduler.stats.competitor_examinations - competitors});
+}
+
+test "warehouse stock claimants retain requester objects while empty and skip satisfied or stale offers" {
+    var world = try TestWorld.init(5);
+    defer world.deinit();
+    const source = try world.add(100, 100, .{ 1, 1 }, .providing, 1);
+    var destinations: [4]Identity = undefined;
+    for (&destinations, 0..) |*destination, index| destination.* = try world.add(120 + @as(u32, @intCast(index)) * 8, 100, .{ 1, 1 }, .requesting, 0);
+    try world.idle(.{});
+    try std.testing.expectEqual(@as(u16, 0), world.storage.get(source).?.stock);
+    var query = world.scheduler.stockClaimants(source);
+    try std.testing.expectEqual(StockStep.done, world.scheduler.stepStockClaimant(&world.storage, world.now_ms, &query));
+    world.now_ms = 1000;
+    world.setStock(destinations[3], 4);
+    query = world.scheduler.stockClaimants(source);
+    var count: usize = 0;
+    while (true) switch (world.scheduler.stepStockClaimant(&world.storage, world.now_ms, &query)) {
+        .candidate => |candidate| {
+            try std.testing.expect(!candidate.start.destination.eql(destinations[3]));
+            try std.testing.expect(candidate.proof.source.eql(source));
+            count += 1;
+        },
+        .skipped => {},
+        .done => break,
+    };
+    try std.testing.expectEqual(@as(usize, 3), count);
+    // A changed registration invalidates the borrowed geometry row. A cold
+    // source does not run new geometry discovery merely for claimant queries.
+    const before = world.storage.get(destinations[2]).?;
+    _ = try world.storage.getPtr(destinations[2]).?.setEnabled(false);
+    world.notify(before);
+    query = world.scheduler.stockClaimants(source);
+    try std.testing.expectEqual(StockStep.done, world.scheduler.stepStockClaimant(&world.storage, world.now_ms, &query));
+}
+
+test "warehouse stock claimant external winner keeps ready supplier preference and yields a differing offer" {
+    var world = try TestWorld.init(4);
+    defer world.deinit();
+    const far = try world.add(100, 100, .{ 1, 1 }, .providing, 1);
+    const near = try world.add(140, 100, .{ 1, 1 }, .providing, 1);
+    const destination = try world.add(160, 100, .{ 1, 1 }, .requesting, 0);
+    const far_slot = world.scheduler.by_id.get(far.id).?;
+    const near_slot = world.scheduler.by_id.get(near.id).?;
+    for (0..1000) |_| {
+        world.turn(.{ .examinations = 17, .starts = 0 });
+        if (world.scheduler.nodes[far_slot].offer_linked and world.scheduler.nodes[near_slot].offer_linked) break;
+    }
+    const candidate: StockCandidate = .{ .start = .{ .id = 1, .source = far, .destination = destination }, .proof = .{ .source = far, .destination = destination, .generation = world.storage.balance_topology.generation } };
+    const rejected = world.scheduler.stockSourcePreferred(&world.storage, 0, candidate);
+    try std.testing.expect(!rejected.preferred);
+    try std.testing.expect(rejected.examinations <= 2);
+    const alternative = try world.add(136, 100, .{ 1, 1 }, .requesting, 0);
+    world.scheduler.nodes[near_slot].generation = world.storage.balance_topology.generation;
+    world.scheduler.installOffer(near_slot, world.scheduler.by_id.get(alternative.id).?);
+    const accepted = world.scheduler.stockSourcePreferred(&world.storage, 0, candidate);
+    try std.testing.expect(accepted.preferred);
+    try std.testing.expect(accepted.examinations <= 2);
+    const candidates_before = world.scheduler.stats.candidate_examinations;
+    world.setStock(near, 0);
+    const sole = world.scheduler.stockSourcePreferred(&world.storage, 0, candidate);
+    try std.testing.expect(sole.preferred);
+    try std.testing.expectEqual(@as(usize, 0), sole.examinations);
+    try std.testing.expectEqual(candidates_before, world.scheduler.stats.candidate_examinations);
+}
+
+test "warehouse stock claimant final supplier check is bounded at 4096 registrations without discovery" {
+    var world = try TestWorld.init(4096);
+    defer world.deinit();
+    var source: Identity = undefined;
+    for (0..4095) |index| {
+        const identity = try world.add(100 + @as(u32, @intCast(index % 64)) * 4, 100 + @as(u32, @intCast(index / 64)) * 4, .{ 1, 1 }, .providing, 1);
+        if (index == 0) source = identity;
+    }
+    const destination = try world.add(60, 60, .{ 1, 1 }, .requesting, 0);
+    const before = world.scheduler.stats;
+    const candidate: StockCandidate = .{ .start = .{ .id = 1, .source = source, .destination = destination }, .proof = .{ .source = source, .destination = destination, .generation = world.storage.balance_topology.generation } };
+    const preference = world.scheduler.stockSourcePreferred(&world.storage, 0, candidate);
+    try std.testing.expect(preference.preferred);
+    try std.testing.expectEqual(@as(usize, 4094 + 64), preference.examinations);
+    try std.testing.expectEqual(before.candidate_examinations, world.scheduler.stats.candidate_examinations);
+    try std.testing.expectEqual(before.witness_examinations, world.scheduler.stats.witness_examinations);
+    try std.testing.expectEqual(before.competitor_examinations, world.scheduler.stats.competitor_examinations);
+    std.debug.print("\nwarehouse stock final_winner_supplier_examinations={d} max_registered=4096 cold_discovery_examinations=0\n", .{preference.examinations});
+}
+
+test "warehouse stock claimant pending continuation retains its ordinary supplier certificate" {
+    var world = try TestWorld.init(130);
+    defer world.deinit();
+    const source = try world.add(100, 100, .{ 1, 1 }, .providing, 1);
+    _ = try world.add(120, 100, .{ 1, 1 }, .requesting, 0);
+    for (0..128) |index| _ = try world.add(500 + @as(u32, @intCast(index)) * 4, 100, .{ 1, 1 }, .providing, 1);
+    const Context = struct {
+        world: *TestWorld,
+        calls: usize = 0,
+        first_examinations: u64 = 0,
+        last_examinations: u64 = 0,
+        fn accept(self: *@This(), request: jobs.Start, proof: balance.NeighborProof) Attempt {
+            if (self.calls == 0) self.first_examinations = self.world.scheduler.stats.competitor_examinations;
+            self.calls += 1;
+            self.last_examinations = self.world.scheduler.stats.competitor_examinations;
+            if (self.calls <= 3) return .stock_pending;
+            return self.world.accept(request, proof);
+        }
+    };
+    var context: Context = .{ .world = &world };
+    for (0..20_000) |_| {
+        _ = world.scheduler.run(TestWorld.a, &world.storage, 0, .{ .examinations = 17, .starts = 1 }, &context, Context.accept);
+        if (world.seen.items.len != 0) break;
+    }
+    try std.testing.expectEqual(@as(usize, 4), context.calls);
+    try std.testing.expectEqual(@as(usize, 1), world.seen.items.len);
+    try std.testing.expect(world.seen.items[0].source.eql(source));
+    try std.testing.expect(context.last_examinations - context.first_examinations <= 3);
+    try std.testing.expectEqual(@as(u64, 1), world.scheduler.stats.attempts);
+    try std.testing.expectEqual(@as(u64, 1), world.scheduler.stats.starts);
+}
+
+test "warehouse stock claimant shared verifier releases a quiet invalid owner and watches passed ready suppliers" {
+    var world = try TestWorld.init(5);
+    defer world.deinit();
+    const a = try world.add(100, 100, .{ 1, 1 }, .providing, 1);
+    const near = try world.add(140, 100, .{ 1, 1 }, .providing, 0);
+    const b = try world.add(1000, 100, .{ 1, 1 }, .providing, 1);
+    const da = try world.add(160, 100, .{ 1, 1 }, .requesting, 0);
+    const db = try world.add(1020, 100, .{ 1, 1 }, .requesting, 0);
+    const ca: StockCandidate = .{ .start = .{ .id = 1, .source = a, .destination = da }, .proof = .{ .source = a, .destination = da, .generation = world.storage.balance_topology.generation } };
+    const cb: StockCandidate = .{ .start = .{ .id = 1, .source = b, .destination = db }, .proof = .{ .source = b, .destination = db, .generation = world.storage.balance_topology.generation } };
+    _ = world.scheduler.stepStockSourcePreferred(&world.storage, 0, ca);
+    while (world.scheduler.stock_verifier.?.pending != 0) _ = world.scheduler.stepStockSourcePreferred(&world.storage, 0, ca);
+    world.setStock(near, 1);
+    const rejected = world.scheduler.stepStockSourcePreferred(&world.storage, 0, cb).rejected;
+    try std.testing.expect(rejected.start.source.eql(a));
+    // B can consume A's verdict even though A never calls again, then finish
+    // its own still-ready choice without a queue owned by the quiet source.
+    var calls: usize = 0;
+    while (true) {
+        calls += 1;
+        switch (world.scheduler.stepStockSourcePreferred(&world.storage, 0, cb)) {
+            .pending => {},
+            .preferred => |winner| {
+                try std.testing.expect(winner.start.source.eql(b));
+                break;
+            },
+            .rejected => return error.HealthySourceRejected,
+        }
+    }
+    try std.testing.expect(calls <= 7);
+    _ = world.scheduler.stepStockSourcePreferred(&world.storage, 0, ca);
+    world.setStock(a, 0);
+    try std.testing.expect(world.scheduler.stepStockSourcePreferred(&world.storage, 0, cb).rejected.start.source.eql(a));
+    try std.testing.expect(world.scheduler.stock_verifier == null);
+}
+
+test "warehouse stock claimant 4096 supplier final verification respects actual 1 17 and 256 examination turns" {
+    for ([_]usize{ 1, 17, 256 }) |examinations| {
+        var world = try TestWorld.init(4096);
+        defer world.deinit();
+        var source: Identity = undefined;
+        for (0..4095) |index| {
+            const identity = try world.add(100 + @as(u32, @intCast(index % 64)) * 4, 100 + @as(u32, @intCast(index / 64)) * 4, .{ 1, 1 }, .providing, 1);
+            if (index == 0) source = identity;
+        }
+        const destination = try world.add(60, 60, .{ 1, 1 }, .requesting, 0);
+        world.scheduler.topology_cursor = null;
+        world.scheduler.topology_again = false;
+        for (0..world.scheduler.nodes.len) |slot| world.scheduler.move(@intCast(slot), .idle);
+        const owner = world.scheduler.by_id.get(source.id).?;
+        const receiver = world.scheduler.by_id.get(destination.id).?;
+        world.scheduler.addEdge(owner, receiver);
+        world.scheduler.nodes[owner].generation = world.storage.balance_topology.generation;
+        world.scheduler.installOffer(owner, receiver);
+        const Context = struct {
+            world: *TestWorld,
+            fn accept(self: *@This(), request: jobs.Start, proof: balance.NeighborProof) Attempt {
+                switch (self.world.scheduler.stepStockSourcePreferred(&self.world.storage, 0, .{ .start = request, .proof = proof })) {
+                    .pending => return .stock_pending,
+                    .rejected => return .{ .failed = error.UnexpectedSupplierRejection },
+                    .preferred => |winner| {
+                        const result = self.world.accept(winner.start, winner.proof);
+                        self.world.scheduler.applyStockAttempt(winner, result);
+                        return if (result == .accepted) .stock_dispatched else .stock_pending;
+                    },
+                }
+            }
+        };
+        var context: Context = .{ .world = &world };
+        var turns: usize = 0;
+        var max_verifier_visits: u64 = 0;
+        while (world.seen.items.len == 0 and turns < 100_000) : (turns += 1) {
+            const before = world.scheduler.stats;
+            _ = world.scheduler.run(TestWorld.a, &world.storage, 0, .{ .examinations = examinations, .starts = 1 }, &context, Context.accept);
+            const visits = world.scheduler.stats.stock_preference_examinations - before.stock_preference_examinations;
+            max_verifier_visits = @max(max_verifier_visits, visits);
+            try std.testing.expect(visits <= examinations);
+            try std.testing.expect(world.scheduler.stats.examinations - before.examinations <= examinations);
+        }
+        try std.testing.expectEqual(@as(usize, 1), world.seen.items.len);
+        try std.testing.expect(world.scheduler.stats.max_turn_examinations <= examinations);
+        try std.testing.expectEqual(@as(u64, 4158), world.scheduler.stats.stock_preference_examinations);
+        std.debug.print("\nwarehouse resumable stock verification suppliers=4095 budget={d} turns={d} max_verifier_visits={d} max_turn_examinations={d} verifier_bytes={d}\n", .{ examinations, turns, max_verifier_visits, world.scheduler.stats.max_turn_examinations, @sizeOf(?StockVerifier) });
+    }
 }
 
 test "warehouse haul scheduler dense in flight handovers preserve sleeping suppliers without rescanning demand" {
