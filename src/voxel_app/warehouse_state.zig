@@ -602,6 +602,18 @@ pub const State = struct {
     /// Automatic admission composes current neighbor/fill policy with the same
     /// one-block timed ledger transition. Preparation never activates a pair.
     pub fn prepareBalancedWarehouseHaulDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source_id: Identity, destination_id: Identity, material: BlockType, dispatch_ms: u64) Error!deliveries.Delivery {
+        return self.prepareBalancedWarehouseHaul(allocator, id, source_id, destination_id, material, dispatch_ms, null);
+    }
+
+    /// Only a scheduler that completed this pair's resumable witness query in
+    /// the current topology may bypass its synchronous neighbor examination.
+    /// Stock and promise edits do not invalidate this geometry evidence.
+    pub fn prepareWitnessedBalancedWarehouseHaulDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source_id: Identity, destination_id: Identity, material: BlockType, dispatch_ms: u64, proof: balance.NeighborProof) Error!deliveries.Delivery {
+        if (!proof.source.eql(source_id) or !proof.destination.eql(destination_id) or proof.generation != self.balance_topology.generation) return error.BalanceNotReady;
+        return self.prepareBalancedWarehouseHaul(allocator, id, source_id, destination_id, material, dispatch_ms, proof);
+    }
+
+    fn prepareBalancedWarehouseHaul(self: *State, allocator: std.mem.Allocator, id: u64, source_id: Identity, destination_id: Identity, material: BlockType, dispatch_ms: u64, proof: ?balance.NeighborProof) Error!deliveries.Delivery {
         const intent: deliveries.Intent = .{ .source = source_id, .destination = destination_id, .material = material, .quantity = 1 };
         if (try self.delivery_state.existing(id, intent)) |_| return error.ConflictingDelivery;
         if (source_id.eql(destination_id)) return error.SameWarehouse;
@@ -615,7 +627,7 @@ pub const State = struct {
         if (source.stock == 0) return error.EmptyStock;
         if (!destination.canAdd(1)) return error.CapacityExceeded;
         if (source.role != .normal or destination.role != .normal) return self.prepareWarehouseHaulDelivery(allocator, id, source_id, destination_id, material, dispatch_ms);
-        if (!self.balance_topology.normalNeighbors(balance.Node.fromRecord(source), balance.Node.fromRecord(destination))) return error.BalanceNotReady;
+        if (proof == null and !self.balance_topology.normalNeighbors(balance.Node.fromRecord(source), balance.Node.fromRecord(destination))) return error.BalanceNotReady;
         const pair = balance_pairs.Pair.init(source_id, destination_id);
         const desired: balance_pairs.Direction = if (pair.first.eql(source_id)) .first_to_second else .second_to_first;
         const retained = self.activeBalanceDirection(pair);

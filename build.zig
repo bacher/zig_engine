@@ -286,6 +286,19 @@ pub fn build(b: *std.Build) void {
     const run_quarry_scheduler_tests = b.addRunArtifact(quarry_scheduler_tests);
     b.step("test-quarry-scheduler", "Run bounded event-driven quarry opportunity and fairness tests").dependOn(&run_quarry_scheduler_tests.step);
 
+    const warehouse_haul_scheduler_tests = b.addTest(.{
+        .filters = test_filters,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/voxel_app/warehouse_haul_scheduler.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    warehouse_haul_scheduler_tests.root_module.linkLibrary(voxel_engine_lib);
+    warehouse_haul_scheduler_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    const run_warehouse_haul_scheduler_tests = b.addRunArtifact(warehouse_haul_scheduler_tests);
+    b.step("test-warehouse-haul-scheduler", "Run bounded retained warehouse redistribution matching tests").dependOn(&run_warehouse_haul_scheduler_tests.step);
+
     const construction_scheduler_tests = b.addTest(.{
         .filters = test_filters,
         .root_module = b.createModule(.{
@@ -677,6 +690,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_warehouse_tests.step);
     test_step.dependOn(&run_quarry_supply_tests.step);
     test_step.dependOn(&run_quarry_scheduler_tests.step);
+    test_step.dependOn(&run_warehouse_haul_scheduler_tests.step);
     test_step.dependOn(&run_construction_scheduler_tests.step);
     test_step.dependOn(&run_warehouse_client_tests.step);
     test_step.dependOn(&run_regional_job_client_tests.step);
