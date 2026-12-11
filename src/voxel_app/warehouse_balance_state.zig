@@ -60,6 +60,39 @@ pub const Store = struct {
         return self.active_count;
     }
 
+    pub fn validate(self: *const Store) error{InvalidBalanceState}!void {
+        if (self.endpoints.items.len > max_warehouses) return error.InvalidBalanceState;
+        var registrations: usize = 0;
+        var directions: usize = 0;
+        for (self.endpoints.items, 0..) |endpoint, slot| {
+            const identity = endpoint.identity orelse {
+                if (endpoint.bits != null) return error.InvalidBalanceState;
+                continue;
+            };
+            registrations += 1;
+            if (identity.kind != .warehouse or identity.id == 0 or identity.lifetime == 0 or self.slots.get(identity) != @as(u16, @intCast(slot))) return error.InvalidBalanceState;
+            const bits = endpoint.bits orelse continue;
+            const own_mask = @as(u64, 1) << @as(u6, @intCast(slot % 64));
+            if ((bits.outgoing[slot / 64] | bits.incoming[slot / 64]) & own_mask != 0) return error.InvalidBalanceState;
+            for (bits.outgoing, bits.incoming, 0..) |outgoing, incoming, word| {
+                if (outgoing & incoming != 0) return error.InvalidBalanceState;
+                directions += @popCount(outgoing);
+                var pending = outgoing | incoming;
+                while (pending != 0) {
+                    const offset: u6 = @intCast(@ctz(pending));
+                    pending &= pending - 1;
+                    const other = word * 64 + offset;
+                    if (other >= self.endpoints.items.len or self.endpoints.items[other].identity == null) return error.InvalidBalanceState;
+                    const mirror = self.endpoints.items[other].bits orelse return error.InvalidBalanceState;
+                    const other_mask = @as(u64, 1) << offset;
+                    if ((outgoing & other_mask != 0) != (mirror.incoming[slot / 64] & own_mask != 0) or
+                        (incoming & other_mask != 0) != (mirror.outgoing[slot / 64] & own_mask != 0)) return error.InvalidBalanceState;
+                }
+            }
+        }
+        if (registrations != self.slots.count() or directions != self.active_count) return error.InvalidBalanceState;
+    }
+
     pub fn configuration(self: *const Store, identity: Identity) ?u64 {
         const slot = self.slots.get(identity) orelse return null;
         return self.endpoints.items[slot].configuration;

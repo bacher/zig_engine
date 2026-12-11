@@ -377,11 +377,12 @@ pub fn decodeState(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32, 
     state.delivery_state.record_limit = limits.max_deliveries;
     errdefer state.deinit(a);
     if (bytes.len == 0) return state;
-    // Check every pair and its witnesses before allocating any durable pair
-    // rows. A small corrupt dense image cannot amplify into live pair storage.
-    try validate(a, bytes, world_size, limits);
     var reader: format.Reader = .{ .bytes = bytes };
     const header = try Header.read(&reader, limits);
+    // Nonempty pairs need all witnesses checked before any durable pair rows
+    // are allocated. Legacy and idle images use the ordinary model validation
+    // below, without decoding and validating their complete cargo image twice.
+    if (header.pair_count != 0) try validate(a, bytes, world_size, limits);
     state.next_id = header.next_id;
     state.revision = header.revision;
     state.delivery_state.next_id = header.delivery_next_id;
@@ -405,6 +406,11 @@ pub fn decodeState(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32, 
         previous = task.id;
         state.delivery_state.records.putAssumeCapacityNoClobber(task.id, task);
     }
+    // Validate the ledger before installing pairs. Pair installation performs
+    // its own eligibility/witness checks; a later full State.validate would
+    // repeat those checks for every pair without checking different facts.
+    try state.rebuildConstructionWork(a);
+    try state.validate(a);
     try state.rebuildClaims(a);
     var pairs = try PairReader.init(&reader, header);
     while (try pairs.next()) |pair| {
@@ -413,8 +419,7 @@ pub fn decodeState(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32, 
         try state.restoreBalancePair(a, .{ .first = first, .second = second }, pair.direction);
     }
     try reader.done();
-    try state.rebuildConstructionWork(a);
-    try state.validate(a);
+    try state.balance_state.validate();
     try state.quarry_work.rebuild(a, state.delivery_state.records);
     try state.rebuildHaulWork(a);
     return state;
@@ -1556,6 +1561,38 @@ test "warehouse streamed image validation agrees with mixed-kind restore on cust
     @memcpy(changed[tasks + delivery_size ..][0..8], changed[tasks..][0..8]);
     try std.testing.expectError(error.InvalidWarehouse, validate(a, changed, validation_world_size, .{}));
     try expectValidationAgreement(changed);
+}
+
+test "warehouse legacy and idle images retain independent restore validation without pair preflight" {
+    const a = std.testing.allocator;
+    var state = model.State.init(7, validation_world_size);
+    defer state.deinit(a);
+    const first = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 10, 10, 31 }, .{ 1, 1 }), .dirt);
+    const second = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 30, 10, 31 }, .{ 1, 1 }), .dirt);
+    try state.getPtr(first.identity).?.put(.dirt, 5);
+    try state.getPtr(second.identity).?.put(.dirt, 1);
+    _ = try state.startDelivery(a, 1, first.identity, second.identity, .dirt, 2);
+    const current = try encodeState(a, &state, .{});
+    defer a.free(current);
+    for ([_]usize{ legacy_record_size, role_record_size, record_size, record_size }, 0..) |warehouse_size, version| {
+        const wire_header_size: usize = if (version == 3) header_size else legacy_header_size;
+        const bytes = try a.alloc(u8, wire_header_size + 2 * warehouse_size + delivery_size);
+        defer a.free(bytes);
+        @memcpy(bytes[0..wire_header_size], current[0..wire_header_size]);
+        @memcpy(bytes[0..8], ([_][]const u8{ "ZGWARE04", "ZGWARE05", "ZGWARE06", "ZGWARE07" })[version]);
+        for (0..2) |index| @memcpy(bytes[wire_header_size + index * warehouse_size ..][0..warehouse_size], current[header_size + index * record_size ..][0..warehouse_size]);
+        @memcpy(bytes[wire_header_size + 2 * warehouse_size ..], current[header_size + 2 * record_size ..]);
+        try validate(a, bytes, state.world_size, .{});
+        try expectValidationAgreement(bytes);
+        for (bytes, 0..) |byte, index| {
+            for ([_]u8{ 1, 0x80, 0xff }) |mask| {
+                bytes[index] = byte ^ mask;
+                try expectValidationAgreement(bytes);
+            }
+            bytes[index] = byte;
+        }
+        for (1..bytes.len) |cut| try expectValidationAgreement(bytes[0..cut]);
+    }
 }
 
 test "warehouse streamed validation releases its arrays on allocation failure and fits its exact scratch boundary" {

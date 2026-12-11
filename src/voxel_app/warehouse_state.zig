@@ -383,6 +383,9 @@ pub const State = struct {
         var rebuilt_topology: balance.Index = .{};
         errdefer rebuilt_topology.deinit(allocator);
         try rebuilt_topology.rebuild(allocator, self.world_size[0], self.records);
+        // The published Index stays at the same address. Paused queries must
+        // observe a fresh generation before touching their replaced slices.
+        rebuilt_topology.generation = self.balance_topology.generation +% 1;
         self.claims.deinit(allocator);
         self.claims = rebuilt;
         self.layouts.deinit(allocator);
@@ -803,12 +806,13 @@ pub const State = struct {
     pub fn validate(self: *const State, allocator: std.mem.Allocator) Error!void {
         if (self.next_id == 0 or self.records.count() > self.record_limit) return error.InvalidIdentity;
         try self.delivery_state.validate();
+        try self.balance_state.validate();
         var pair_entries = self.balance_state.iterator();
         while (pair_entries.next()) |entry| {
             if (!entry.pair.canonical()) return error.InvalidBalanceState;
-            if (self.activeBalanceDirection(entry.pair) == null) continue;
             const first = self.get(entry.pair.first) orelse return error.InvalidBalanceState;
             const second = self.get(entry.pair.second) orelse return error.InvalidBalanceState;
+            if (self.activeBalanceDirection(entry.pair) == null) continue;
             if (!self.balance_topology.normalNeighbors(balance.Node.fromRecord(first), balance.Node.fromRecord(second))) return error.InvalidBalanceState;
         }
         var accounting: std.AutoHashMapUnmanaged(u64, Accounting) = .empty;
@@ -1004,6 +1008,26 @@ test "warehouse balance retains active direction between flights and stops at fi
     // The same nine-point gap with no retained state cannot start.
     state.balance_state.clearPair(pair);
     try std.testing.expectError(error.BalanceNotReady, state.startBalancedWarehouseHaulDelivery(a, 2, source, destination, .dirt, 100000));
+}
+
+test "warehouse balance repeated claim rebuilds invalidate paused geometry and witness queries" {
+    const a = std.testing.allocator;
+    var state = try testBalanceActive();
+    defer state.deinit(a);
+    const source = state.records.get(1).?;
+    const destination = state.records.get(2).?;
+    for (0..3) |_| {
+        const previous_generation = state.balance_topology.generation;
+        var query = state.balance_topology.query(supply_geometry.warehouseCenter(state.world_size[0], source.geometry), balance.range_squared);
+        var witnesses = state.balance_topology.witnesses(balance.Node.fromRecord(source), balance.Node.fromRecord(destination));
+        try state.rebuildClaims(a);
+        // Assert the invalidation contract before touching either old cursor.
+        try std.testing.expect(previous_generation != state.balance_topology.generation);
+        try std.testing.expectEqual(std.meta.Tag(balance.Query.Step).invalidated, std.meta.activeTag(query.step()));
+        try std.testing.expectEqual(balance.WitnessQuery.Step.invalidated, witnesses.step());
+        try std.testing.expectEqual(@as(usize, 1), state.balance_state.count());
+        try state.validate(a);
+    }
 }
 
 test "warehouse balance stock and promise edits stop incident pairs without stock availability resets" {
