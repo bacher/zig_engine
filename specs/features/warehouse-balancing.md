@@ -34,7 +34,11 @@ warehouse-to-warehouse flights are future work.
   centers, using the shortest wrapped X displacement. No road or bounding-box allowance
   is required. Only normal-to-normal balancing is restricted to neighbors. Other allowed
   pairs may deliver directly within range. The 100 m whole-object quarry/construction
-  supply rule is unchanged. Actual hauling uses pickup and drop-off cells.
+  supply rule is unchanged. For actual hauling, choose a pair of base-level side-halo
+  cells from [Q15](warehouses.md#q15--courier-loading-and-unloading-points-wh-02) that
+  minimizes the agreed haul time between their cell centers. Break equal-time ties by
+  the canonical wrapped (source X,Y,Z, destination X,Y,Z) tuple in lexicographic order.
+  Terrain, walls, endpoint floors and walking connectivity do not gate these transfers.
 - R3: For normal warehouses A and C, consider **all** other enabled normal warehouses B
   of the same material that can relay goods (positive active pallet count), irrespective
   of current stock or incoming reservations. Suppress the direct link if **any** B satisfies
@@ -58,6 +62,17 @@ warehouse-to-warehouse flights are future work.
   would only exchange the imbalance. Only new starts are affected. This may redistribute
   surplus above target into free receiving buffer; it does not create new quarry demand
   above target or apply these thresholds to requesting warehouses.
+  Retain each pair's idle state or active sending direction independently of its live
+  deliveries, keyed by both warehouse registration lifetimes. A successful first dispatch
+  activates its direction; return to idle when that direction's projected gap reaches
+  5 points or less. Lack of stock, receiving room or a live flight does not itself reset
+  an active direction. Save and restore this state even with no cargo in flight; a pair
+  without saved state starts idle. Reset to idle when either endpoint changes role,
+  material, enabled state or active pallet count, or the pair loses its eligible normal
+  neighbor relationship through registration, removal, range or relay-topology changes.
+  A newly eligible or reinstated pair starts idle. Reconsider the current gap after a
+  reset; accepted deliveries and the source's dispatch deadline remain unchanged.
+  Rebuilding derived neighbor indexes on reopen is not itself a topology change.
 - R6: An enabled normal warehouse with `A = 0` may send remaining physical stock for
   balancing but may not receive a new balancing delivery. Treat it as a source of surplus:
   do not compute its fill ratio, compare it against the percentage thresholds, or use it
@@ -82,6 +97,12 @@ warehouse-to-warehouse flights are future work.
   the accepted endpoints and schedule; neither needs a separate simulation event. Pickup
   debits the source once at acceptance and handover credits the destination once. Watching
   an animation, or missing it entirely, has no effect on either stock count.
+  If both chosen endpoints are the same shared halo cell, the haul duration is zero and
+  handover is due at the acceptance simulation time. Apply the ordinary coherent
+  acceptance, cargo/reservation and exactly-once completion rules, including retry and
+  save/reopen behavior. Do not add a minimum duration, visible flight or handling gesture
+  to an empty interval. This successful dispatch sets the same source cooldown as any
+  other delivery.
 
 ## Clarifications
 
@@ -107,8 +128,9 @@ warehouse-to-warehouse flights are future work.
   at the same departure rate when stock and receiving space allow.
 - Q4 — **Agreed handling animation.** Show loading at the start and unloading at the end
   of the accepted trip. Shorten both gestures on short trips so they fit entirely between
-  dispatch and handover. The existing 100 ms setting applies to a player's manual stock
-  transfer. The courier uses the travel and handover times from R10.
+  dispatch and handover; omit them when the interval is empty. The existing 100 ms setting
+  applies to a player's manual stock transfer. The courier uses the travel and handover
+  times from R10.
 - Q5 — **Agreed role selection and surplus allocation.** In the pallet-base creation
   dialog, show the material and all three warehouse roles together. Preselect Normal for
   each new warehouse. On successful confirmation, register it with the chosen material
@@ -191,6 +213,27 @@ balancing cargo. The worldwide active-job ceiling still applies.
   another eligible destination is ready at 400 ms THEN the earliest second departure is
   at 1,000 ms. This applies at 0, 1 and 25 active pallets, including when the player
   disables the last pallet between the two departures.
+- AC16: GIVEN two normal warehouses with targets 100 and projected stock `51 / 40` WHEN
+  one block is dispatched and handed over, leaving `50 / 41` with no live delivery,
+  and the world saves and reopens THEN the active direction survives and may dispatch
+  another block once its source deadline permits. An otherwise identical idle pair at
+  `50 / 41` cannot start. At a projected gap of exactly 5 points, the active pair becomes
+  idle and stays idle after save/reopen.
+- AC17: GIVEN an active normal pair at a 9-point projected gap WHEN either endpoint's
+  role, material, enabled state or active pallet count changes, or a new relay suppresses
+  their direct neighbor link, THEN its active direction is cleared. Restoring the prior
+  settings or removing the relay leaves the pair idle at 9 points; it needs a gap above
+  10 points for a new start. Accepted cargo and dispatch deadlines survive these changes.
+- AC18: GIVEN an eligible source and receiver share a side-halo cell WHEN the minimum-time
+  endpoint pair uses that same cell at simulation time T THEN a one-block dispatch has
+  handover due at T, with one source debit, one destination credit and no remaining incoming
+  reservation after completion. Retrying acceptance or completion, including across a
+  save/reopen boundary, cannot repeat either effect. No flight or handling gesture is
+  required, and the source cannot dispatch again before T plus one simulation second.
+- AC19: GIVEN an eligible warehouse pair whose minimum-time side-halo endpoint pair lacks
+  a walkable floor or lies behind walls, and a longer pair has road access, WHEN a v1
+  transfer starts THEN choose the minimum-time pair without a terrain or connectivity
+  check. Equal-time pairs use R2's canonical tuple tie-break.
 
 ## Constraints
 

@@ -623,22 +623,25 @@ separate prototype stages.
 
 - R55: Offer side-adjacent cells of the base-level clearance halo as potential courier
   pickup/drop-off endpoints, excluding diagonal-only corners. A w×h base supplies
-  2w+2h candidates, at most 20. Route planning selects an eligible endpoint under ordinary
-  traversability rules at each participating warehouse; a candidate cell is not proof
-  of a usable floor or route. Do not designate a single entrance or require one side to
-  remain the only access direction. The candidate set depends only on physical bounds,
-  not C, I, A, material, or the position of a derived cargo item. Resource operations
-  still address the warehouse registration and use its deterministic put/take policy.
+  2w+2h candidates, at most 20. Under the general route-aware policy, route planning selects
+  an eligible endpoint under ordinary traversability rules at each participating warehouse;
+  a candidate cell is not proof of a usable floor or route. Do not designate a single
+  entrance or require one side to remain the only access direction. The candidate set
+  depends only on physical bounds, not C, I, A, material, or the position of a derived
+  cargo item. Resource operations still address the warehouse registration and use its
+  deterministic put/take policy.
   Route availability is not a registration requirement: an otherwise valid inaccessible
   warehouse remains manually usable under ordinary player targeting/reach rules. New
-  automatic deliveries require a route and all other admission prerequisites. Subsequent
-  loss of a route or endpoint does not replan, delay, cancel, or change the accepted
-  delivery's cost or handover under the established travel policy. Courier visuals do
-  not govern resource acceptance or completion, and access points add no congestion or
-  exclusive dock reservations. Concrete routing and endpoint-selection algorithms remain
+  automatic deliveries under that policy require a route and all other admission
+  prerequisites. Subsequent loss of a route or endpoint does not replan, delay, cancel,
+  or change the accepted delivery's cost or handover under the established travel policy.
+  Courier visuals do not govern resource acceptance or completion, and access points add no congestion or
+  exclusive dock reservations. Further routing and endpoint-selection algorithms remain
   part of the separate logistics design.
-  First-version quarry deliveries use Q15's scoped terrain-independent transport exception: surrounding
-  terrain, endpoint floors, and walking connectivity do not gate their admission.
+  First-version quarry and warehouse-to-warehouse deliveries use Q15's scoped roadless
+  transport policies: surrounding terrain, endpoint floors and walking connectivity do
+  not gate their admission. Choose the warehouse-to-warehouse side-halo endpoint pair
+  with minimum agreed haul time, using Q15's canonical tie-break.
 
 ### Player inventory authority
 
@@ -1566,15 +1569,17 @@ architecture; the accepted result must satisfy the coherent publication contract
 
 ### Q15 — Courier loading and unloading points (WH-02)
 
-**FIRST-VERSION QUARRY EXCEPTION, 2026-11-26:**
+**FIRST-VERSION ROADLESS TRANSPORT:**
 [Quarry deliveries](../../docs/simulation-notes.md#automated-extraction-and-delivery-to-storage)
-use axis-aligned travel ignoring terrain, including walls. For those deliveries, the
-route and walkable-floor requirements in R55 and the general policy below are deferred;
+and [warehouse-to-warehouse deliveries](warehouse-balancing.md) use the agreed axis-weighted
+travel time ignoring terrain, including walls. For these deliveries, the route and
+walkable-floor requirements in R55 and the general policy below are deferred;
 no terrain-connectivity search is required for admission. Endpoint geometry and transfers
 by warehouse identity remain applicable, as do demand, capacity, payment, and lifecycle
 prerequisites. Terrain-aware routing will follow later; likely flying couriers require their
 own traversal rules rather than an assumption that player movement defines courier access.
-The flight model is not yet selected.
+The quarry policy was confirmed on 2026-11-26; the warehouse-to-warehouse v1 design uses
+the same terrain-independent transport rule without changing other delivery types.
 
 The isolated v1 [quarry selector](../../src/voxel_app/quarry_supply.zig) ranks currently
 eligible warehouses by shortest squared Euclidean distance from the source cell center
@@ -1583,6 +1588,15 @@ After choosing a warehouse, it picks the base-level side-halo candidate with min
 agreed haul time; equal-time endpoints use canonical (X,Y,Z) lexicographic order. These
 centers and candidates are independent of stock and the hashed filling center. This
 terrain-independent endpoint policy does not select the later route-aware algorithm.
+
+For a v1 warehouse-to-warehouse delivery, choose the pair of source and destination
+side-halo cell centers that minimizes the agreed haul time. Break equal-time ties by
+the canonical wrapped (source X,Y,Z, destination X,Y,Z) tuple in lexicographic order.
+No floor, terrain-clearance or walking-connectivity check filters either candidate set.
+Shared halo cells may serve as both endpoints: the haul then has zero duration, with
+handover due at the acceptance simulation time under the ordinary reservation and
+exactly-once accounting rules. Do not add a visible flight, mandatory gesture or minimum
+duration; the successful dispatch still starts the source's one-second dispatch interval.
 
 **CONFIRMED 2026-11-12: courier access from any traversable side.** Use the cells directly
 beside the base in its reserved halo as potential loading/unloading endpoints. For inclusive
@@ -1596,13 +1610,14 @@ base bounds xmin..xmax, ymin..ymax at z0, the candidate set is:
 
 Exclude the four diagonal-only halo corners. A w×h base has 2w+2h candidate cells:
 four for 1×1, twenty for 5×5. Use locally unwrapped X for geometry and canonical wrapped
-coordinates for identity, consistent with the footprint/index rules. Endpoint availability
-uses ordinary routing/traversability rules, including their support and data-availability
-requirements. Reserved air does not guarantee a walkable floor or a connected path.
+coordinates for identity, consistent with the footprint/index rules. Under the general
+route-aware policy, endpoint availability uses ordinary routing/traversability rules,
+including their support and data-availability requirements. Reserved air does not guarantee
+a walkable floor or a connected path; the roadless v1 policies above require neither.
 
-When planning a delivery, select a reachable endpoint at each participating warehouse.
-The courier interacts with the warehouse as a whole; the resource command addresses its
-registration rather than the visible item nearest the courier or a named cargo slot.
+When planning a route-aware delivery, select a reachable endpoint at each participating
+warehouse. The courier interacts with the warehouse as a whole; the resource command
+addresses its registration rather than the visible item nearest the courier or a named cargo slot.
 Do not require reaching the layout origin or walking into the cargo footprint.
 The deterministic layout still chooses the added/removed slot. Candidate endpoints stay
 unchanged when stock, incoming promises, material, active count, or layout changes; route
@@ -1611,8 +1626,9 @@ availability may change when relevant surrounding terrain changes.
 Registration does not search for or require a usable route. A warehouse satisfying its
 ordinary geometry/support/claim rules may be manually operated even if courier access is
 absent. Manual access still uses the player's targeting/reach rules. New automatic
-deliveries require a route as well as material, stock, capacity, lifecycle, and other
-start prerequisites; an old plan alone does not create an accepted obligation.
+deliveries under the general route-aware policy require a route as well as material,
+stock, capacity, lifecycle, and other start prerequisites. Roadless v1 deliveries retain
+all other prerequisites; an old plan alone does not create an accepted obligation.
 
 After departure, the existing
 [travel policy](../../docs/game-vision.md#responding-to-world-changes-during-travel)
@@ -2550,12 +2566,15 @@ that runtime implementation or performance validation has been completed.
 - AC131: GIVEN several potential endpoints with different route availability WHEN planning
   a delivery under the general route-aware policy THEN any ordinarily traversable reachable
   side may be selected; neither access to the layout origin nor access to the particular
-  cargo slot is required.
+  cargo slot is required. For a v1 warehouse-to-warehouse delivery, instead choose the
+  side-halo endpoint pair with minimum agreed haul time regardless of terrain, walkable
+  floors or route availability, breaking ties by Q15's canonical tuple.
 - AC132: GIVEN an otherwise valid warehouse base without a usable courier route WHEN it
   registers THEN route absence does not reject creation or manual use under player rules,
   but a delivery under the general route-aware policy requires a usable route. First-version
-  quarry deliveries may start through walls or without a walkable endpoint under Q15's
-  terrain-independent transport exception; all other admission prerequisites still apply.
+  quarry and warehouse-to-warehouse deliveries may start through walls or without a walkable
+  endpoint under Q15's roadless transport policies; all other admission prerequisites
+  still apply.
 - AC133: GIVEN a fixed footprint WHEN C, I, A, material, or derived layout changes THEN
   potential endpoint geometry remains unchanged and stock transfer does not rebuild it.
 - AC134: GIVEN an accepted delivery WHEN its endpoint floor or another route segment

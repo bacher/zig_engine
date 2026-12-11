@@ -466,13 +466,17 @@ Warehouse [Q15](../specs/features/warehouses.md#q15--courier-loading-and-unloadi
 defines pickup/drop-off candidates along every side of the base-level clearance halo,
 excluding diagonal corners: at most twenty cells, independent of current stock or active
 capacity. Its general route-aware policy requires a route to eligible endpoints under
-the applicable courier traversal rules. First-version quarry deliveries use the
-[terrain-independent transport exception](#automated-extraction-and-delivery-to-storage) without terrain
-or endpoint-floor checks. Warehouse registration/manual use does not require courier access. The cargo
+the applicable courier traversal rules. First-version
+[quarry deliveries](#automated-extraction-and-delivery-to-storage) and
+[warehouse-to-warehouse deliveries](../specs/features/warehouse-balancing.md) use roadless
+transport without terrain, endpoint-floor or walking-connectivity checks. For a warehouse
+pair, select the side-halo endpoint pair with minimum agreed haul time and break ties by
+the canonical wrapped (source X,Y,Z, destination X,Y,Z) tuple. Warehouse registration/manual
+use does not require courier access. The cargo
 transfer addresses the warehouse registration, not the courier's visual position or a
 named storage slot. Subsequent endpoint/route loss follows the existing accepted-journey
-policy and cannot block handover. These are warehouse endpoint contracts; route search,
-endpoint selection, caching, and supplier allocation remain separate logistics design.
+policy and cannot block handover. These are warehouse endpoint contracts; remaining route
+search, endpoint selection, caching, and supplier allocation belong to logistics design.
 
 Relevant changes, such as input delivery or food arriving at the dispenser, must cause the prerequisites to be reconsidered. When all conditions are met and the workstation is enabled, production can start, consuming all recipe inputs and the full food cost at that moment. This describes the triggering behavior without selecting how checks are scheduled or combined.
 
@@ -668,8 +672,11 @@ their differences concern warehouse-to-warehouse transfers:
 
 The [warehouse balancing specification](../specs/features/warehouse-balancing.md) defines
 first-version deliveries without roads: permitted pairs must be within 5,000 metres
-between their centers. Only balancing between normal warehouses uses neighbors; other
-permitted roles can trade directly. A normal warehouse may supply a requesting warehouse,
+between their centers. Choose the source/destination side-halo cell pair with minimum
+agreed haul time, breaking ties by its canonical wrapped (source X,Y,Z, destination X,Y,Z)
+tuple. Terrain, endpoint floors and walking connectivity do not gate admission. Only
+balancing between normal warehouses uses neighbors; other permitted roles can trade
+directly. A normal warehouse may supply a requesting warehouse,
 production, or construction below its own target. The target drives replenishment, not a
 protected reserve. Later road-based logistics and [Retire](#future-warehouse-retire-mode)
 are separate decisions.
@@ -685,7 +692,11 @@ Balance projected stock (present plus accepted incoming) as a fraction of target
 above a 10 percentage point difference and stop at or below 5 points; these are the initial
 tuning values. A whole block must reduce the difference. Moving a block from 4/3 to 3/4
 between equal targets is therefore unnecessary. These thresholds govern new normal-to-normal
-balancing work only; one missing block can still trigger quarry replenishment. [Allocation applies to known, ready contenders](../specs/features/warehouse-balancing.md#clarifications).
+balancing work only; one missing block can still trigger quarry replenishment. Retain and
+save each pair's active direction even between flights; restore it rather than inferring
+it from cargo in transit. New pairs default to idle. Endpoint role, material, enabled-state
+or active-count changes, and loss of the eligible neighbor link, reset the pair to idle
+under the spec's hysteresis contract. [Allocation applies to known, ready contenders](../specs/features/warehouse-balancing.md#clarifications).
 At a scarce source, give construction sites and requesting warehouses turns by object
 across restocks; prefer ready construction if tracking those turns proves too costly.
 For the last missing block at a normal warehouse, choose a ready quarry over a ready
@@ -698,7 +709,9 @@ Each inter-warehouse trip carries one block. Players choose the material and rol
 same creation dialog, with Normal preselected. They may change the role of an operating
 warehouse for new assignments. Accepted shipments finish in both directions. Clients fit
 loading and unloading into the accepted travel time and shorten the gestures on short
-trips. All destinations share the sending warehouse's [dispatch interval](../specs/features/warehouse-balancing.md#dispatch-interval).
+trips. A shared halo cell can be both endpoints: handover is then due at acceptance's
+simulation time with the ordinary reservation and exactly-once accounting, no minimum
+duration, flight or mandatory gestures. All destinations share the sending warehouse's [dispatch interval](../specs/features/warehouse-balancing.md#dispatch-interval).
 The minimum interval is one simulation second for every warehouse, including a normal
 warehouse sending its remaining stock after the player disables its last pallet.
 
