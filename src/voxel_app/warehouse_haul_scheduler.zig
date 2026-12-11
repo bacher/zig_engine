@@ -41,7 +41,7 @@ pub const StockPreference = struct { preferred: bool, examinations: usize };
 pub const StockPreferenceStep = union(enum) { pending, preferred: StockCandidate, rejected: StockCandidate };
 pub const StockQuery = struct { source: Identity, cursor: usize = 0, pending: u64 = 0, minimum: usize = 0 };
 pub const StockStep = union(enum) { candidate: StockCandidate, skipped, done };
-pub const ProviderQuery = struct { destination: Identity, cursor: usize = 0, pending: u64 = 0 };
+pub const ProviderQuery = struct { destination: Identity, cursor: usize = 0, pending: u64 = 0, offer_revision: ?u64 = null, best: ?Identity = null };
 pub const ProviderStep = union(enum) { candidate: StockCandidate, skipped, done };
 const Node = struct {
     record: ?warehouses.Record = null,
@@ -62,6 +62,8 @@ const Node = struct {
     offer_next: u32 = nil,
     offer_linked: bool = false,
     offer_certificate: u32 = nil,
+    arrival_provider: u32 = nil,
+    arrival_provider_revision: u64 = 0,
     offer_blocked_by: u32 = nil,
     wake_linked: bool = false,
     wake_next: u32 = nil,
@@ -202,6 +204,9 @@ pub const Scheduler = struct {
     stats: Stats = .{},
     stock_verifier: ?StockVerifier = null,
     arrival_lookup_examinations: usize = 0,
+    world_width: u32 = 0,
+    topology_generation: u64 = 0,
+    checked_ms: u64 = 0,
 
     pub fn init(a: std.mem.Allocator, limit: usize) !Scheduler {
         if (limit > warehouses.balance_pairs.max_warehouses) return error.OutOfMemory;
@@ -271,6 +276,7 @@ pub const Scheduler = struct {
     fn removeOffer(self: *Scheduler, slot: u32) void {
         const node = &self.nodes[slot];
         if (!node.offer_linked) return;
+        self.forgetArrivalProvider(node.offer, slot);
         if (self.selection_cursor == slot) self.selection_cursor = node.offer_next;
         if (self.selection_best == slot) self.selection_best = nil;
         if (self.destination_query != null and self.destination_query.?.owner == slot) self.destination_query = null;
@@ -293,6 +299,47 @@ pub const Scheduler = struct {
         if (self.offers.tail != nil) self.nodes[self.offers.tail].offer_next = slot else self.offers.head = slot;
         self.offers.tail = slot;
         self.stockVerifierPeerChanged(slot, false);
+        self.rememberArrivalProvider(slot);
+    }
+
+    fn forgetArrivalProvider(self: *Scheduler, receiver: u32, source: u32) void {
+        if (receiver == nil or self.nodes[receiver].arrival_provider != source) return;
+        self.nodes[receiver].arrival_provider = nil;
+        self.nodes[receiver].arrival_provider_revision +%= 1;
+    }
+
+    fn setOfferDestination(self: *Scheduler, slot: u32, receiver: u32) void {
+        const node = &self.nodes[slot];
+        if (node.offer == receiver) return;
+        self.forgetArrivalProvider(node.offer, slot);
+        node.offer = receiver;
+        node.offer_certificate = nil;
+    }
+
+    fn arrivalProviderHeld(self: *const Scheduler, receiver: u32, slot: u32) bool {
+        const node = &self.nodes[slot];
+        const source = node.record orelse return false;
+        const destination = self.nodes[receiver].record orelse return false;
+        return source.role == .providing and source.enabled and source.stock > 0 and destination.role == .normal and
+            source.next_warehouse_dispatch_ms <= self.checked_ms and node.generation != null and node.generation.? == self.topology_generation and
+            node.offer_linked and node.offer == receiver and node.offer_certificate == receiver and !self.rankingDirty(slot) and
+            node.queue != .capacity and node.queue != .retry and node.queue != .failed;
+    }
+
+    /// Receiver-local evidence of new concrete offers. A query polls this
+    /// strongest live addition before advancing its old bitmap cursor, so a
+    /// provider discovered behind that cursor can still win before payment.
+    /// Other receivers and weaker additions never invalidate this evidence.
+    fn rememberArrivalProvider(self: *Scheduler, slot: u32) void {
+        if (self.world_width == 0) return;
+        const receiver = self.nodes[slot].offer;
+        if (receiver == nil or !self.arrivalProviderHeld(receiver, slot)) return;
+        const previous = self.nodes[receiver].arrival_provider;
+        if (previous == slot) return;
+        if (previous != nil and self.arrivalProviderHeld(receiver, previous) and
+            !balance.sourceLess(self.world_width, balance.Node.fromRecord(self.nodes[receiver].record.?), balance.Node.fromRecord(self.nodes[slot].record.?), balance.Node.fromRecord(self.nodes[previous].record.?))) return;
+        self.nodes[receiver].arrival_provider = slot;
+        self.nodes[receiver].arrival_provider_revision +%= 1;
     }
     fn wake(self: *Scheduler, slot: u32) void {
         const node = &self.nodes[slot];
@@ -413,10 +460,35 @@ pub const Scheduler = struct {
     /// receiver. Discovery, another preferred receiver and a dispatch deadline
     /// cannot turn hypothetical supply into a reason to hold ready extraction.
     pub fn stepReadyProvider(self: *Scheduler, storage: *const warehouses.State, now_ms: u64, query: *ProviderQuery) ProviderStep {
+        self.checked_ms = now_ms;
         const receiver = self.by_id.get(query.destination.id) orelse return .done;
         const destination = self.nodes[receiver].record orelse return .done;
         if (!destination.identity.eql(query.destination) or destination.role != .normal or !directedReceiverReady(destination)) return .done;
         if (self.source_counts[@intFromEnum(destination.material)][1] == 0) return .done;
+        if (query.offer_revision == null or query.offer_revision.? != self.nodes[receiver].arrival_provider_revision) {
+            query.offer_revision = self.nodes[receiver].arrival_provider_revision;
+            self.stats.arrival_offer_examinations +|= 1;
+            const added = self.nodes[receiver].arrival_provider;
+            if (added != nil) {
+                const source = self.nodes[added].record;
+                if (source != null and self.readyProvider(storage, now_ms, source.?.identity, query.destination)) {
+                    self.rememberQueryProvider(storage, now_ms, query, source.?.identity);
+                    return .{ .candidate = self.providerCandidate(storage, added, receiver) };
+                }
+                self.forgetArrivalProvider(receiver, added);
+                query.offer_revision = self.nodes[receiver].arrival_provider_revision;
+            }
+            // Losing the current selected provider requires a fresh fallback
+            // prefix. A weaker offer changing never rewinds a stronger live
+            // selection, and unrelated receivers cannot change this revision.
+            const best_ready = if (query.best) |best| self.readyProvider(storage, now_ms, best, query.destination) else false;
+            if (!best_ready) {
+                query.best = null;
+                query.cursor = 0;
+                query.pending = 0;
+            }
+            return .skipped;
+        }
         if (query.pending != 0) {
             self.stats.arrival_offer_examinations +|= 1;
             const slot: u32 = @intCast((query.cursor - 1) * 64 + @ctz(query.pending));
@@ -424,13 +496,25 @@ pub const Scheduler = struct {
             const node = &self.nodes[slot];
             const source = node.record orelse return .skipped;
             if (!self.readyProvider(storage, now_ms, source.identity, query.destination)) return .skipped;
-            return .{ .candidate = .{ .start = .{ .id = storage.delivery_state.next_id, .source = source.identity, .destination = destination.identity }, .proof = .{ .source = source.identity, .destination = destination.identity, .generation = node.generation.? } } };
+            self.rememberQueryProvider(storage, now_ms, query, source.identity);
+            return .{ .candidate = self.providerCandidate(storage, slot, receiver) };
         }
         if (query.cursor == self.words) return .done;
         self.stats.arrival_offer_examinations +|= 1;
         query.pending = self.reverse[@as(usize, receiver) * self.words + query.cursor] & self.source_roles[(@as(usize, @intFromEnum(destination.material)) * 2 + 1) * self.words + query.cursor];
         query.cursor += 1;
         return .skipped;
+    }
+
+    fn providerCandidate(self: *const Scheduler, storage: *const warehouses.State, slot: u32, receiver: u32) StockCandidate {
+        const source = self.nodes[slot].record.?;
+        const destination = self.nodes[receiver].record.?;
+        return .{ .start = .{ .id = storage.delivery_state.next_id, .source = source.identity, .destination = destination.identity }, .proof = .{ .source = source.identity, .destination = destination.identity, .generation = self.nodes[slot].generation.? } };
+    }
+
+    fn rememberQueryProvider(self: *const Scheduler, storage: *const warehouses.State, now_ms: u64, query: *ProviderQuery, source: Identity) void {
+        const previous = if (query.best) |best| (if (self.readyProvider(storage, now_ms, best, query.destination)) storage.get(best) else null) else null;
+        if (previous == null or balance.sourceLess(storage.world_size[0], balance.Node.fromRecord(storage.get(query.destination).?), balance.Node.fromRecord(storage.get(source).?), balance.Node.fromRecord(previous.?))) query.best = source;
     }
 
     pub fn readyProvider(self: *const Scheduler, storage: *const warehouses.State, now_ms: u64, source_id: Identity, destination_id: Identity) bool {
@@ -447,6 +531,8 @@ pub const Scheduler = struct {
     /// may advance its existing bounded check, but is not ready for an external
     /// admission until that check has actually completed for this receiver.
     pub fn verifyReadyProvider(self: *Scheduler, storage: *warehouses.State, now_ms: u64, source_id: Identity, destination_id: Identity) bool {
+        self.checked_ms = now_ms;
+        self.topology_generation = storage.balance_topology.generation;
         if (!self.readyProvider(storage, now_ms, source_id, destination_id)) return false;
         const slot = self.by_id.get(source_id.id).?;
         if (self.nodes[slot].offer_certificate == self.nodes[slot].offer and !self.rankingDirty(slot)) return true;
@@ -793,7 +879,7 @@ pub const Scheduler = struct {
         if (better) {
             query.best = slot;
             query.snapshot = candidate;
-            node.offer = slot;
+            self.setOfferDestination(query.owner, slot);
             node.offer_blocked_by = nil;
             self.selection_query = null;
         }
@@ -866,7 +952,7 @@ pub const Scheduler = struct {
                 if (better) {
                     query.best = other;
                     query.snapshot = candidate;
-                    self.nodes[slot].offer = other;
+                    self.setOfferDestination(slot, other);
                     self.nodes[slot].offer_blocked_by = nil;
                     self.selection_query = null;
                 }
@@ -915,7 +1001,7 @@ pub const Scheduler = struct {
                 query.best = next;
                 query.snapshot = if (next != nil) self.nodes[next].record else null;
                 self.selection_query = null;
-                if (next != nil) self.nodes[slot].offer = next;
+                if (next != nil) self.setOfferDestination(slot, next);
             }
             query.source_projected = projected;
             query.source_certified = true;
@@ -930,8 +1016,9 @@ pub const Scheduler = struct {
             self.resetDestinationPass(source);
             return .pending;
         }
-        self.nodes[slot].offer = query.best;
+        self.setOfferDestination(slot, query.best);
         self.nodes[slot].offer_certificate = query.best;
+        self.rememberArrivalProvider(slot);
         return .ready;
     }
     fn maySend(storage: *const warehouses.State, source: warehouses.Record, destination: warehouses.Record) bool {
@@ -1403,7 +1490,7 @@ pub const Scheduler = struct {
             // Reuse this ready peer immediately. Waiting for its old offer to
             // refresh can make two held offers wait on one another after a
             // receiver changes rank. The final query verifies its full choice.
-            node.offer = destination_slot;
+            self.setOfferDestination(other, destination_slot);
             node.offer_blocked_by = nil;
             self.selection_best = other;
             self.selection_query = null;
@@ -1474,6 +1561,9 @@ pub const Scheduler = struct {
 
     pub fn run(self: *Scheduler, a: std.mem.Allocator, storage: *warehouses.State, now_ms: u64, budget: Budget, context: anytype, comptime start: anytype) bool {
         _ = a;
+        self.world_width = storage.world_size[0];
+        self.topology_generation = storage.balance_topology.generation;
+        self.checked_ms = now_ms;
         self.arrival_lookup_examinations = 0;
         defer {
             self.stats.arrival_lookup_examinations +|= self.arrival_lookup_examinations;
@@ -3106,6 +3196,50 @@ test "warehouse haul scheduler quarry borrowing uses a concrete ready offer befo
     try std.testing.expect(world.scheduler.destination_query == null);
     try std.testing.expectEqual(@as(u16, 1), world.storage.get(source).?.stock);
     try std.testing.expect(world.scheduler.stats.max_turn_examinations <= 1);
+}
+
+test "warehouse haul scheduler provider cursor ignores weaker and unrelated ready offer churn" {
+    var world = try TestWorld.init(4096);
+    defer world.deinit();
+    const source = try world.add(100, 100, .{ 1, 1 }, .providing, 1);
+    const receiver = try world.add(120, 100, .{ 1, 1 }, .normal, 3);
+    const weaker = try world.add(200, 100, .{ 1, 1 }, .providing, 1);
+    const unrelated = try world.add(1000, 100, .{ 1, 1 }, .providing, 1);
+    const other_receiver = try world.add(1020, 100, .{ 1, 1 }, .normal, 3);
+    world.fault = .paused;
+    const weaker_slot = world.scheduler.by_id.get(weaker.id).?;
+    const unrelated_slot = world.scheduler.by_id.get(unrelated.id).?;
+    const receiver_slot = world.scheduler.by_id.get(receiver.id).?;
+    const other_slot = world.scheduler.by_id.get(other_receiver.id).?;
+    for (0..10_000) |_| {
+        world.turn(.{ .examinations = 17, .starts = 1 });
+        if (world.scheduler.readyProvider(&world.storage, 0, source, receiver) and
+            world.scheduler.readyProvider(&world.storage, 0, weaker, receiver) and
+            world.scheduler.readyProvider(&world.storage, 0, unrelated, other_receiver)) break;
+    } else return error.ReadyProvidersDidNotFinishDiscovery;
+    var query: ProviderQuery = .{ .destination = receiver };
+    var found = false;
+    for (0..256) |_| {
+        // Renew actual held offers at their ordinary install boundary. Their
+        // stock, destination, full geometry scans and final deficits stay live.
+        world.scheduler.installOffer(weaker_slot, receiver_slot);
+        world.scheduler.installOffer(unrelated_slot, other_slot);
+        const cursor = query.cursor;
+        const visits = world.scheduler.stats.arrival_offer_examinations;
+        const result = world.scheduler.stepReadyProvider(&world.storage, 0, &query);
+        try std.testing.expect(world.scheduler.stats.arrival_offer_examinations - visits <= 1);
+        try std.testing.expect(query.cursor >= cursor);
+        switch (result) {
+            .candidate => |candidate| if (candidate.start.source.eql(source)) {
+                found = true;
+            },
+            .skipped => {},
+            .done => break,
+        }
+    } else return error.IrrelevantOffersRestartedProviderCursor;
+    try std.testing.expect(found);
+    try std.testing.expectEqual(world.scheduler.words, query.cursor);
+    try std.testing.expectEqual(@as(usize, 0), world.seen.items.len);
 }
 
 test "warehouse haul scheduler quarry borrowing rejects a stale normal offer when a requester opens" {

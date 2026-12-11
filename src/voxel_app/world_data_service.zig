@@ -63,6 +63,7 @@ pub const extraction_zone_commands = @import("extraction_zone_commands.zig");
 const PublicationBudget = @import("construction_publication_budget.zig").Budget;
 pub const commands = @import("construction_commands.zig");
 const background_work_log = std.log.scoped(.background_world_work);
+const QuarryArrivalKey = struct { quarry: extraction_zone_state.Id, material: rules.BlockType };
 const QuarryArrivalQuery = struct {
     cell: quarry_jobs.Cell,
     selected: quarry_supply.Selection,
@@ -1292,7 +1293,7 @@ pub const WorldDataService = struct {
     stock_turns: warehouse_stock_turns.State = .{},
     provider_arrival_queries: std.AutoHashMapUnmanaged(u64, struct { source: warehouse_state.Identity, quarry: quarry_scheduler.OfferQuery }) = .empty,
     provider_arrival_lookup: ?struct { provider: warehouse_haul_scheduler.StockCandidate, quarry: quarry_jobs.Start, nearest: quarry_supply.KnownQuery } = null,
-    quarry_arrival_queries: std.AutoHashMapUnmanaged(u64, QuarryArrivalQuery) = .empty,
+    quarry_arrival_queries: std.AutoHashMapUnmanaged(QuarryArrivalKey, QuarryArrivalQuery) = .empty,
     warehouse_haul_scheduling_retry_deadline: ?i96 = null,
     published_warehouse_haul_stats: warehouse_haul_scheduler.Stats = .{},
     warehouse_capacity_footprint: ?struct { warehouses: usize, pairs: usize, bytes: usize } = null,
@@ -3259,7 +3260,7 @@ pub const WorldDataService = struct {
         if (!extraction_zone.withinManagementReach(self.layout, record.bounds, payload.viewpoint)) return error.OutOfReach;
         if (try self.worker_state.zones.setEnabled(identity.id, payload.enabled)) {
             if (!payload.enabled) {
-                _ = self.quarry_arrival_queries.remove(identity.id);
+                self.clearQuarryArrivalQueries(identity.id);
                 if (self.provider_arrival_lookup) |lookup| if (lookup.quarry.quarry == identity.id) {
                     self.provider_arrival_lookup = null;
                 };
@@ -4882,19 +4883,20 @@ pub const WorldDataService = struct {
                 return if (turn == .dispatched) .stock_dispatched else .stock_pending;
             }
         }
-        _ = self.provider_arrival_queries.remove(source_id.id);
         held.quarry.id = state.warehouses.delivery_state.next_id;
         const result = self.admitAutomaticQuarryJob(held.quarry, offer);
         _ = self.quarry_opportunities.applyOfferAttempt(self.allocator, &state.zones, held.quarry, result);
         if (result == .retry) self.scheduleQuarryRetry();
-        if (result == .accepted) return .stock_dispatched;
-        // A faster projection that cannot claim its real source leaves this
-        // exact deficit free for the ready provider in the same callback.
-        held.provider.start.id = state.warehouses.delivery_state.next_id;
-        const fallback = self.admitAutomaticWarehouseHaulJobUncontested(held.provider.start, held.provider.proof);
-        self.warehouse_haul_opportunities.applyStockAttempt(held.provider, fallback);
-        if (fallback == .retry) self.scheduleStockRetry(.warehouse);
-        return if (fallback == .accepted) .stock_dispatched else .stock_pending;
+        if (result == .accepted) {
+            _ = self.provider_arrival_queries.remove(source_id.id);
+            return .stock_dispatched;
+        }
+        // The real claim parked only this quarry's source. Keep this provider's
+        // passed reverse-edge prefix and consider its remaining known offers;
+        // another ready quarry can still beat the provider for this same unit.
+        // Exhaustion takes the ordinary provider path, without waiting for the
+        // parked quarry's I/O, retry or extraction slot to become ready.
+        return .stock_pending;
     }
 
     fn quarryArrivesEarlier(self: *const WorldDataService, start: quarry_jobs.Start, selected: quarry_supply.Selection, source: warehouse_state.Record, destination: warehouse_state.Record) bool {
@@ -5092,9 +5094,15 @@ pub const WorldDataService = struct {
 
     fn stepAutomaticQuarryArrival(self: *WorldDataService, start: quarry_jobs.Start) quarry_scheduler.Attempt {
         const state = &self.worker_state;
-        var existing = self.quarry_arrival_queries.get(start.quarry);
+        const source = state.zones.cellAt(start.cell) orelse return .source_changed;
+        const yielded = quarry_outcome.forSource(source.material) orelse return .source_changed;
+        // The scheduler rotates yielded materials while a finite provider
+        // check is pending. Each material owns its own FIFO source head and
+        // continuation; another material's turn must not replace that cursor.
+        const key: QuarryArrivalKey = .{ .quarry = start.quarry, .material = yielded.material };
+        var existing = self.quarry_arrival_queries.get(key);
         if (existing != null and !std.meta.eql(existing.?.cell, start.cell)) {
-            _ = self.quarry_arrival_queries.remove(start.quarry);
+            _ = self.quarry_arrival_queries.remove(key);
             existing = null;
         }
         if (existing == null) {
@@ -5107,15 +5115,15 @@ pub const WorldDataService = struct {
             const destination = state.warehouses.get(selected.destination) orelse return .no_destination;
             if (destination.role != .normal or destination.demand() != 1)
                 return self.admitAutomaticQuarryJob(start, selected);
-            self.quarry_arrival_queries.put(self.allocator, start.quarry, .{ .cell = start.cell, .selected = selected, .providers = .{ .destination = selected.destination } }) catch |err| return .{ .retry = err };
+            self.quarry_arrival_queries.put(self.allocator, key, .{ .cell = start.cell, .selected = selected, .providers = .{ .destination = selected.destination } }) catch |err| return .{ .retry = err };
         }
-        const query = self.quarry_arrival_queries.getPtr(start.quarry).?;
+        const query = self.quarry_arrival_queries.getPtr(key).?;
         const destination = state.warehouses.get(query.selected.destination) orelse {
-            _ = self.quarry_arrival_queries.remove(start.quarry);
+            _ = self.quarry_arrival_queries.remove(key);
             return .arrival_pending;
         };
         if (!destination.enabled or destination.role != .normal or destination.demand() != 1) {
-            _ = self.quarry_arrival_queries.remove(start.quarry);
+            _ = self.quarry_arrival_queries.remove(key);
             return .arrival_pending;
         }
         if (query.best) |best| if (!self.warehouse_haul_opportunities.readyProvider(&state.warehouses, state.time.milliseconds, best.start.source, best.start.destination)) {
@@ -5127,15 +5135,15 @@ pub const WorldDataService = struct {
         switch (self.warehouse_haul_opportunities.stepReadyProvider(&state.warehouses, state.time.milliseconds, &query.providers)) {
             .skipped => return .arrival_pending,
             .candidate => |provider| {
-                const source = state.warehouses.get(provider.start.source) orelse return .arrival_pending;
+                const provider_source = state.warehouses.get(provider.start.source) orelse return .arrival_pending;
                 const previous = if (query.best) |best| state.warehouses.get(best.start.source) else null;
-                if (previous == null or warehouse_state.balance.sourceLess(state.warehouses.world_size[0], warehouse_state.balance.Node.fromRecord(destination), warehouse_state.balance.Node.fromRecord(source), warehouse_state.balance.Node.fromRecord(previous.?))) query.best = provider;
+                if (previous == null or warehouse_state.balance.sourceLess(state.warehouses.world_size[0], warehouse_state.balance.Node.fromRecord(destination), warehouse_state.balance.Node.fromRecord(provider_source), warehouse_state.balance.Node.fromRecord(previous.?))) query.best = provider;
                 return .arrival_pending;
             },
             .done => {},
         }
         const held = query.*;
-        _ = self.quarry_arrival_queries.remove(start.quarry);
+        _ = self.quarry_arrival_queries.remove(key);
         // Recheck the real nearest destination once after the resumable
         // supplier pass; no complete destination scan is repeated per step.
         const cache = state.quarry_supply_caches.getPtr(start.quarry) orelse return .arrival_pending;
@@ -5146,9 +5154,9 @@ pub const WorldDataService = struct {
         if (held.best) |candidate| {
             var provider = candidate;
             provider.start.id = state.warehouses.delivery_state.next_id;
-            const source = state.warehouses.get(provider.start.source);
-            if (source != null and self.warehouse_haul_opportunities.verifyReadyProvider(&state.warehouses, state.time.milliseconds, provider.start.source, selected.destination) and
-                !self.quarryArrivesEarlier(start, selected, source.?, destination))
+            const provider_source = state.warehouses.get(provider.start.source);
+            if (provider_source != null and self.warehouse_haul_opportunities.verifyReadyProvider(&state.warehouses, state.time.milliseconds, provider.start.source, selected.destination) and
+                !self.quarryArrivesEarlier(start, selected, provider_source.?, destination))
             {
                 // A provider's known direct consumers keep Q1's priority.
                 // A pending supplier turn is not a ready promise to this
@@ -5167,7 +5175,7 @@ pub const WorldDataService = struct {
     }
 
     fn admitAutomaticQuarryJob(self: *WorldDataService, start: quarry_jobs.Start, selected: quarry_supply.Selection) quarry_scheduler.Attempt {
-        _ = self.quarry_arrival_queries.remove(start.quarry);
+        _ = self.quarry_arrival_queries.remove(.{ .quarry = start.quarry, .material = selected.material });
         const previous_deferred = self.processing_deferred_work;
         self.processing_deferred_work = true;
         defer self.processing_deferred_work = previous_deferred;
@@ -5183,6 +5191,12 @@ pub const WorldDataService = struct {
             self.worker_state.time.milliseconds,
         );
         return .accepted;
+    }
+
+    fn clearQuarryArrivalQueries(self: *WorldDataService, quarry: extraction_zone_state.Id) void {
+        // A quarry owns at most one continuation for each yielded material,
+        // independent of its occupied cells. Stop visits this fixed local set.
+        for (std.meta.tags(rules.BlockType)) |material| _ = self.quarry_arrival_queries.remove(.{ .quarry = quarry, .material = material });
     }
 
     fn quarryAttemptError(self: *const WorldDataService, err: anyerror) quarry_scheduler.Attempt {
@@ -29188,6 +29202,271 @@ fn exerciseArrivalPreferenceColdClaim(budget: usize) !void {
     };
     try T.complete(&restored, interleave.delivery.?);
     _ = try A.settle(f.service);
+}
+
+test "automatic arrival preference continues past a cold first quarry to a ready second quarry before provider fallback" {
+    for ([_]usize{ 1, 17, 256 }) |budget| {
+        try exerciseArrivalPreferenceSecondQuarry(budget, true);
+        try exerciseArrivalPreferenceSecondQuarry(budget, false);
+    }
+}
+
+fn exerciseArrivalPreferenceSecondQuarry(budget: usize, ready_second: bool) !void {
+    const T = AutomaticArrivalPreferenceTest;
+    const W = AutomaticQuarryTest;
+    const A = AutomaticWarehouseHaulTest;
+    const second_cell: [3]u32 = .{ 92, 120, 47 };
+    const world = try T.prepare(6, .both);
+    const f = world.fixture;
+    defer f.deinit();
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(world.client, .{ .block = second_cell, .action = .remove }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(world.client, .{ .block = second_cell, .action = .{ .put = .coal } }));
+    try PersistenceFixture.registerZone(world.client, .{ .bounds = .{ .min = second_cell, .size = .{ 1, 1, 1 } } });
+    for ([_]warehouse_state.Record{ world.provider, world.receiver }) |record| _ = try W.command(world.client, record.geometry.origin, .{ .stop = record.identity });
+    try QuarryJobAuthorityTest.save(f);
+    try f.reopen();
+    f.service.setClockPaused(true);
+    const client = try f.service.createClient();
+    const restored: T.World = .{
+        .fixture = f,
+        .client = client,
+        .provider = f.service.worker_state.warehouses.records.get(world.provider.identity.id).?,
+        .receiver = f.service.worker_state.warehouses.records.get(world.receiver.identity.id).?,
+    };
+    const second_coords = world_module.splitBlockCoords(second_cell)[0];
+    const token = if (ready_second) client.requestChunks(.{ @intCast(second_coords[0]), @intCast(second_coords[1]) }, @intCast(second_coords[2]), @intCast(second_coords[2] + 1)) else 0;
+    if (ready_second) {
+        var replies: std.ArrayList(ChunkResponse) = .empty;
+        defer deinitResponses(&replies);
+        try std.testing.expect(try client.waitResponses(&replies));
+    }
+    for ([_]warehouse_state.Record{ restored.provider, restored.receiver }) |record| _ = try W.command(client, record.geometry.origin, .{ .enable = record.identity });
+    const Interleave = struct {
+        world: *const T.World,
+        budget: usize,
+        ready_second: bool,
+        seen: u2 = 0,
+        provider_seen: bool = false,
+        delivery: ?T.Delivery = null,
+        result: anyerror!void = error.SecondQuarryNotRun,
+
+        fn retainQuarry(self: *@This(), start: quarry_jobs.Start) quarry_scheduler.Attempt {
+            if (start.quarry <= 2) self.seen |= @as(u2, 1) << @as(u1, @intCast(start.quarry - 1));
+            return .paused;
+        }
+        fn retainProvider(self: *@This(), _: warehouse_haul_jobs.Start, _: warehouse_state.balance.NeighborProof) warehouse_haul_scheduler.Attempt {
+            self.provider_seen = true;
+            return .paused;
+        }
+        fn run(service: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result = self.exercise(service);
+        }
+        fn exercise(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            for (0..64) |_| {
+                _ = service.quarry_opportunities.run(service.allocator, &state.zones, &state.warehouses, .{ .examinations = 256, .starts = 1 }, self, retainQuarry);
+                _ = service.warehouse_haul_opportunities.run(service.allocator, &state.warehouses, 0, .{ .examinations = 256, .starts = 1 }, self, retainProvider);
+            }
+            try std.testing.expectEqual(@as(u2, 3), self.seen);
+            try std.testing.expect(self.provider_seen);
+            const cold_id = service.layout.encodeChunkCoords(world_module.splitBlockCoords(T.source_cell)[0]);
+            const ready_id = service.layout.encodeChunkCoords(world_module.splitBlockCoords(second_cell)[0]);
+            try std.testing.expect(cold_id != ready_id);
+            try std.testing.expect(!state.modified_chunks.contains(cold_id));
+            try std.testing.expectEqual(self.ready_second, state.modified_chunks.contains(ready_id));
+            for ([_][3]u32{ T.source_cell, second_cell }, 1..) |cell, id| {
+                const cache = try state.quarry_supply_caches.getOrPut(service.allocator, id);
+                if (!cache.found_existing) cache.value_ptr.* = .{};
+                const selected = (try cache.value_ptr.select(service.allocator, &state.zones, &state.warehouses, id, cell)).?;
+                try std.testing.expect(selected.destination.eql(self.world.receiver.identity));
+                try std.testing.expect(try quarry_jobs.arrivalMilliseconds(0, .coal, selected.haul.milliseconds) < 21_000);
+            }
+            const revision = state.warehouses.revision;
+            const read_blocks = service.quarry_opportunities.stats.read_blocks;
+            const visits_before = service.quarry_opportunities.stats.offer_examinations;
+            service.setClockPaused(false);
+            defer service.setClockPaused(true);
+            var turns: usize = 0;
+            for (0..128) |turn| {
+                turns = turn + 1;
+                const before = service.warehouse_haul_opportunities.stats;
+                service.processWarehouseHaulScheduling(.{ .examinations = self.budget, .starts = 1 });
+                const after = service.warehouse_haul_opportunities.stats;
+                try std.testing.expect(after.examinations - before.examinations <= self.budget);
+                try std.testing.expect(after.arrival_lookup_examinations - before.arrival_lookup_examinations <= self.budget);
+                if (state.warehouses.delivery_state.records.count() != 0) break;
+            } else return error.FailedQuarryHeldRemainingOffers;
+            const delivery = state.warehouses.delivery_state.records.get(1).?;
+            self.delivery = delivery;
+            try std.testing.expectEqual(@as(u64, 2), service.quarry_opportunities.stats.offer_examinations - visits_before);
+            try std.testing.expectEqual(read_blocks + @as(u64, if (self.ready_second) 1 else 2), service.quarry_opportunities.stats.read_blocks);
+            try std.testing.expectEqual(@as(u64, @intFromBool(self.ready_second)), service.quarry_opportunities.stats.starts);
+            try std.testing.expectEqual(@as(u64, @intFromBool(!self.ready_second)), service.warehouse_haul_opportunities.stats.starts);
+            if (self.ready_second) {
+                try std.testing.expectEqual(.quarry, std.meta.activeTag(delivery.work));
+                try std.testing.expectEqual(@as(u64, 2), delivery.intent.source.id);
+                try std.testing.expectEqual(second_cell, delivery.work.quarry.source_cell);
+                try std.testing.expect(delivery.work.quarry.arrival_due_ms < 21_000);
+            } else {
+                try std.testing.expectEqual(.warehouse_haul, std.meta.activeTag(delivery.work));
+                try std.testing.expectEqual(@as(u64, 51_000), delivery.work.warehouse_haul.arrival_ms);
+            }
+            try std.testing.expectEqual(revision + 1, state.warehouses.revision);
+            try std.testing.expectEqual(@as(u16, @intFromBool(self.ready_second)), state.warehouses.get(self.world.provider.identity).?.stock);
+            try std.testing.expectEqual(@as(u16, 1), state.warehouses.get(self.world.receiver.identity).?.incoming);
+            try std.testing.expect(state.zones.cellAt(T.source_cell) != null);
+            try std.testing.expect(!state.modified_chunks.contains(cold_id));
+            try std.testing.expectEqual(self.ready_second, state.zones.cellAt(second_cell) == null);
+            try state.warehouses.validate(service.allocator);
+            std.debug.print("\narrival preference candidate_quarries=2 cold_first=true ready_second={} budget={d} turns={d} cold_claims={d} quarry_starts={d} provider_starts={d}\n", .{ self.ready_second, self.budget, turns, service.quarry_opportunities.stats.read_blocks - read_blocks, service.quarry_opportunities.stats.starts, service.warehouse_haul_opportunities.stats.starts });
+        }
+    };
+    var interleave: Interleave = .{ .world = &restored, .budget = budget, .ready_second = ready_second };
+    var call: QuarryWorkloadBenchmark.Call = .{ .context = &interleave, .run = Interleave.run };
+    QuarryWorkloadBenchmark.invoke(f.service, &call);
+    interleave.result catch |err| {
+        std.debug.print("arrival preference second quarry budget={d} ready_second={} failed: {s}\n", .{ budget, ready_second, @errorName(err) });
+        return err;
+    };
+    if (ready_second) client.evictChunk(f.layout.encodeChunkCoords(second_coords), token);
+    try T.complete(&restored, interleave.delivery.?);
+    _ = try A.settle(f.service);
+}
+
+test "automatic arrival preference mixed quarry materials preserve independent finite provider passes" {
+    const A = AutomaticWarehouseHaulTest;
+    const W = AutomaticQuarryTest;
+    const f = try PersistenceFixture.initAutomatic(.{});
+    defer f.deinit();
+    f.service.setClockPaused(true);
+    const client = try f.service.createClient();
+    const materials = [_]rules.BlockType{ .coal, .crushed_stone };
+    var providers: [2]warehouse_state.Identity = undefined;
+    var receivers: [2]warehouse_state.Identity = undefined;
+    for (materials, 0..) |material, index| {
+        const x: u32 = 100 + @as(u32, @intCast(index)) * 8;
+        const provider = try A.warehouse(client, .{ x, 6, 49 }, material, .providing);
+        providers[index] = provider.identity;
+        try W.put(client, provider, 2);
+        try A.active(client, provider, 0);
+        const earlier = try A.warehouse(client, .{ x, 16, 49 }, material, .requesting);
+        try W.put(client, earlier, 3);
+        f.service.setClockPaused(false);
+        try A.waitStarts(f.service, index + 1);
+        f.service.setClockPaused(true);
+        const receiver = try A.warehouse(client, .{ x, 110, 49 }, material, .normal);
+        receivers[index] = receiver.identity;
+        try W.put(client, receiver, 3);
+    }
+    const cell = AutomaticArrivalPreferenceTest.source_cell;
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .remove }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = .coal } }));
+    // Eight cells allow two simultaneous extraction slots. The first cell
+    // yields coal; the remaining natural stone yields crushed stone.
+    try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = cell, .size = .{ 8, 1, 1 } } });
+    const Interleave = struct {
+        providers: [2]warehouse_state.Identity,
+        receivers: [2]warehouse_state.Identity,
+        finish_ms: u64 = 0,
+        result: anyerror!void = error.MixedMaterialAdmissionNotRun,
+        fn run(service: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result = self.exercise(service);
+        }
+        fn exercise(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            for (self.providers) |provider| {
+                try std.testing.expectEqual(@as(u64, 1_000), state.warehouses.get(provider).?.next_warehouse_dispatch_ms);
+                try std.testing.expectEqual(@as(u16, 1), state.warehouses.get(provider).?.stock);
+            }
+            service.setClockPaused(false);
+            defer service.setClockPaused(true);
+            var maximum_queries: usize = 0;
+            for (0..1024) |_| {
+                service.processQuarrySchedulingWithBudget(.{ .examinations = 17, .starts = 1 });
+                service.processWarehouseHaulScheduling(.{ .examinations = 17, .starts = 1 });
+                maximum_queries = @max(maximum_queries, service.quarry_arrival_queries.count());
+                try std.testing.expect(service.quarry_arrival_queries.count() <= materials.len);
+                if (service.quarry_opportunities.stats.starts == 2) break;
+            } else return error.MixedMaterialProviderPassesRestarted;
+            try std.testing.expectEqual(@as(usize, 2), maximum_queries);
+            try std.testing.expectEqual(@as(u64, 0), state.time.milliseconds);
+            try std.testing.expectEqual(@as(u64, 2), service.warehouse_haul_opportunities.stats.starts);
+            for (self.receivers, self.providers) |receiver, provider| {
+                try std.testing.expectEqual(@as(u16, 1), state.warehouses.get(receiver).?.incoming);
+                try std.testing.expectEqual(@as(u16, 1), state.warehouses.get(provider).?.stock);
+            }
+            var deliveries = state.warehouses.delivery_state.records.valueIterator();
+            while (deliveries.next()) |delivery| {
+                self.finish_ms = @max(self.finish_ms, if (delivery.work == .quarry) delivery.work.quarry.arrival_due_ms else delivery.work.warehouse_haul.arrival_ms);
+            }
+            try state.warehouses.validate(service.allocator);
+        }
+    };
+    var interleave: Interleave = .{ .providers = providers, .receivers = receivers };
+    var call: QuarryWorkloadBenchmark.Call = .{ .context = &interleave, .run = Interleave.run };
+    QuarryWorkloadBenchmark.invoke(f.service, &call);
+    try interleave.result;
+    f.service.setClockPaused(false);
+    try f.service.advanceTo(.{ .milliseconds = interleave.finish_ms });
+    var finished = try AutomaticConstructionTest.waitRetired(f, 4);
+    defer finished.deinit(std.testing.allocator);
+    for (receivers) |receiver| try std.testing.expectEqual(@as(u16, 4), finished.records.get(receiver.id).?.stock);
+}
+
+test "automatic arrival preference includes a provider becoming ready behind the quarry cursor" {
+    const T = AutomaticArrivalPreferenceTest;
+    const world = try T.prepare(8, .both);
+    defer world.fixture.deinit();
+    const Interleave = struct {
+        world: *const T.World,
+        result: anyerror!void = error.LateProviderAdmissionNotRun,
+        fn run(service: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result = self.exercise(service);
+        }
+        fn exercise(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            var retained: T.Admission = .{ .world = self.world, .quarry_first = true, .expect_quarry = false, .availability = .both, .provider_ms = 50_000 };
+            for (0..128) |_| {
+                _ = service.quarry_opportunities.run(service.allocator, &state.zones, &state.warehouses, .{ .examinations = 256, .starts = 1 }, &retained, T.Admission.retainQuarry);
+                if (retained.quarry_seen) break;
+            }
+            try std.testing.expect(retained.quarry_seen);
+            service.setClockPaused(false);
+            defer service.setClockPaused(true);
+            const start: quarry_jobs.Start = .{ .quarry = 1, .cell = T.source_cell, .id = 1 };
+            const key: QuarryArrivalKey = .{ .quarry = 1, .material = .coal };
+            for (0..128) |_| {
+                try std.testing.expectEqual(quarry_scheduler.Attempt.arrival_pending, service.tryAutomaticQuarryJob(start));
+                const query = service.quarry_arrival_queries.get(key).?;
+                if (query.providers.cursor > 0 and query.providers.pending == 0) break;
+            } else return error.QuarryDidNotPassProviderWord;
+            try std.testing.expect(service.quarry_arrival_queries.get(key).?.best == null);
+            for (0..128) |_| {
+                _ = service.warehouse_haul_opportunities.run(service.allocator, &state.warehouses, 0, .{ .examinations = 256, .starts = 1 }, &retained, T.Admission.retainProvider);
+                if (retained.provider_seen) break;
+            }
+            try std.testing.expect(retained.provider_seen);
+            try std.testing.expect(service.warehouse_haul_opportunities.verifyReadyProvider(&state.warehouses, 0, self.world.provider.identity, self.world.receiver.identity));
+            for (0..1024) |_| {
+                service.processQuarrySchedulingWithBudget(.{ .examinations = 17, .starts = 1 });
+                if (state.warehouses.delivery_state.next_id != 1) break;
+            } else return error.LateReadyProviderHeldDeficit;
+            const delivery = state.warehouses.delivery_state.records.get(1).?;
+            try std.testing.expectEqual(.warehouse_haul, std.meta.activeTag(delivery.work));
+            try std.testing.expectEqual(@as(u64, 50_000), delivery.work.warehouse_haul.arrival_ms);
+            try std.testing.expectEqual(@as(u64, 0), service.quarry_opportunities.stats.starts);
+            try std.testing.expectEqual(@as(u64, 1), service.warehouse_haul_opportunities.stats.starts);
+            try std.testing.expectEqual(@as(u16, 1), state.warehouses.get(self.world.receiver.identity).?.incoming);
+            try state.warehouses.validate(service.allocator);
+        }
+    };
+    var interleave: Interleave = .{ .world = &world };
+    var call: QuarryWorkloadBenchmark.Call = .{ .context = &interleave, .run = Interleave.run };
+    QuarryWorkloadBenchmark.invoke(world.fixture.service, &call);
+    try interleave.result;
 }
 
 test "automatic arrival preference alternating ready providers finish independent finite skipped quarry passes" {
