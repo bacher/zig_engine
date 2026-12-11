@@ -116,6 +116,7 @@ const Source = struct {
     record: ?warehouses.Record = null,
     active_slot: u32 = nil,
     sites: std.AutoArrayHashMapUnmanaged(u32, u64) = .empty,
+    stock_links_revision: u64 = 0,
     linked_through: usize = 0,
     wake_cursor: usize = 0,
     wake_until: usize = 0,
@@ -274,6 +275,7 @@ pub const Scheduler = struct {
         source.record = record;
         self.stockSourceChanged(record);
         if (before == null or !before.?.identity.eql(record.identity) or !std.meta.eql(before.?.geometry, record.geometry)) {
+            if (source.sites.count() != 0) source.stock_links_revision +%= 1;
             source.sites.clearRetainingCapacity();
             source.linked_through = 0;
             source.wake_cursor = 0;
@@ -322,6 +324,15 @@ pub const Scheduler = struct {
         const slot = self.by_source.get(identity.id) orelse return 0;
         const source = &self.sources[slot];
         return if (source.record != null and source.record.?.identity.eql(identity)) source.sites.count() else 0;
+    }
+
+    /// Append-only discovery leaves paused positions valid. A surviving entry
+    /// moved by compaction, or a clear, requires only this source's temporary
+    /// construction walk to revisit its prefix.
+    pub fn stockLinksRevision(self: *const Scheduler, identity: jobs.Identity) u64 {
+        const slot = self.by_source.get(identity.id) orelse return 0;
+        const source = &self.sources[slot];
+        return if (source.record != null and source.record.?.identity.eql(identity)) source.stock_links_revision else 0;
     }
 
     pub fn stockPosition(self: *const Scheduler, identity: jobs.Identity, object: jobs.Identity) ?usize {
@@ -782,7 +793,10 @@ pub const Scheduler = struct {
 
     fn unlinkPair(self: *Scheduler, source_slot: u32, site_slot: u32) void {
         const source = &self.sources[source_slot];
-        if (!source.sites.swapRemove(site_slot)) return;
+        const position = source.sites.getIndex(site_slot) orelse return;
+        const moved = position + 1 < source.sites.count();
+        _ = source.sites.swapRemove(site_slot);
+        if (moved) source.stock_links_revision +%= 1;
         if (source.wake_cursor < source.wake_until) source.wake_again = true;
         source.wake_cursor = @min(source.wake_cursor, source.sites.count());
         source.wake_until = @min(source.wake_until, source.sites.count());
@@ -1383,6 +1397,49 @@ test "construction stock claimant external winner keeps its exact cell supplier 
     try std.testing.expectEqual(preference.examinations + no_contest.examinations, world.scheduler.stats.stock_preference_examinations);
 }
 
+test "construction stock claimant positions revisit surviving compaction without append-only discovery resets" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    const source = try world.warehouse(.{ 300, 300, 20 }, 0);
+    const b = try world.site(.{ 300, 310, 20 }, .{ 1, 1, 1 });
+    const a = try world.site(.{ 300, 312, 20 }, .{ 1, 1, 1 });
+    const before_append = world.scheduler.stockLinksRevision(source.identity);
+    try world.idle(.{});
+    try std.testing.expectEqual(before_append, world.scheduler.stockLinksRevision(source.identity));
+    const source_slot = world.scheduler.by_source.get(source.identity.id).?;
+    const b_slot = world.scheduler.by_site.get(b.id).?;
+    const a_identity = world.scheduler.sites.items[world.scheduler.by_site.get(a.id).?].identity;
+    const b_identity = world.scheduler.sites.items[b_slot].identity;
+    try std.testing.expectEqual(@as(?usize, 0), world.scheduler.stockPosition(source.identity, b_identity));
+    try std.testing.expectEqual(@as(?usize, 1), world.scheduler.stockPosition(source.identity, a_identity));
+    var query = world.scheduler.stockClaimants(source.identity);
+    const revision = world.scheduler.stockLinksRevision(source.identity);
+    world.scheduler.releaseSite(b.id, true);
+    try std.testing.expectEqual(StockStep.skipped, world.scheduler.stepStockClaimant(&world.storage, &query));
+    world.scheduler.unlinkPair(source_slot, b_slot); // [B,A] becomes [A].
+    _ = world.scheduler.sites.items[b_slot].sources.swapRemove(source_slot);
+    try std.testing.expect(world.scheduler.stockLinksRevision(source.identity) != revision);
+    try std.testing.expectEqual(@as(?usize, 0), world.scheduler.stockPosition(source.identity, a_identity));
+    try std.testing.expectEqual(StockStep.done, world.scheduler.stepStockClaimant(&world.storage, &query));
+    // The retained arbitration round observes the per-source revision and
+    // revisits just the moved prefix, preserving its last successful object.
+    query.cursor = 0;
+    try std.testing.expect(world.scheduler.stepStockClaimant(&world.storage, &query).candidate.start.site.eql(a_identity));
+    try std.testing.expectEqual(StockStep.done, world.scheduler.stepStockClaimant(&world.storage, &query));
+    const compacted = world.scheduler.stockLinksRevision(source.identity);
+    const c = try world.site(.{ 300, 314, 20 }, .{ 1, 1, 1 });
+    try world.idle(.{});
+    try std.testing.expectEqual(compacted, world.scheduler.stockLinksRevision(source.identity));
+    const c_slot = world.scheduler.by_site.get(c.id).?;
+    world.scheduler.unlinkPair(source_slot, c_slot); // Removing the tail moves no survivor.
+    try std.testing.expectEqual(compacted, world.scheduler.stockLinksRevision(source.identity));
+    var moved = world.storage.get(source.identity).?;
+    moved.geometry = try warehouses.Geometry.fromMinimum(TestWorld.layout.size_in_blocks, .{ 380, 300, 20 }, .{ 4, 4 });
+    world.scheduler.warehouseChanged(moved);
+    try std.testing.expect(world.scheduler.stockLinksRevision(source.identity) != compacted);
+    try std.testing.expectEqual(@as(usize, 0), world.scheduler.stockSpan(source.identity));
+}
+
 test "construction stock claimant overlap work depends on objects rather than cells" {
     var world: TestWorld = .{ .scheduler = try .init(TestWorld.a, 64) };
     defer world.deinit();
@@ -1406,8 +1463,9 @@ test "construction stock claimant overlap work depends on objects rather than ce
     try std.testing.expectEqual(before.selector_examinations, world.scheduler.stats.selector_examinations);
     const bytes_per_site = material_count * @sizeOf(OpportunityQueue) + @sizeOf(@FieldType(Site, "pending_stock"));
     const shared_bytes = @sizeOf(?StockCandidate) + @sizeOf(?StockVerifier) + 2 * @sizeOf(u64) + @sizeOf(u64);
-    const added_bytes = 256 * 10 * 2 * @sizeOf(u32) + 256 * bytes_per_site + shared_bytes;
-    std.debug.print("\nconstruction stock claimants sources=64 sites=256 cells=2560 overlaps={d} examinations={d} added_bytes={d} bytes_per_cell={d} bytes_per_site={d} shared_bytes={d}\n", .{ candidates, world.scheduler.stats.stock_claimant_examinations - before.stock_claimant_examinations, added_bytes, 2 * @sizeOf(u32), bytes_per_site, shared_bytes });
+    const bytes_per_source = @sizeOf(@FieldType(Source, "stock_links_revision"));
+    const added_bytes = 256 * 10 * 2 * @sizeOf(u32) + 256 * bytes_per_site + 64 * bytes_per_source + shared_bytes;
+    std.debug.print("\nconstruction stock claimants sources=64 sites=256 cells=2560 overlaps={d} examinations={d} added_bytes={d} bytes_per_cell={d} bytes_per_site={d} bytes_per_source={d} shared_bytes={d}\n", .{ candidates, world.scheduler.stats.stock_claimant_examinations - before.stock_claimant_examinations, added_bytes, 2 * @sizeOf(u32), bytes_per_site, bytes_per_source, shared_bytes });
     for (sources) |source| {
         try world.storage.getPtr(source).?.put(.planks, 1);
         world.scheduler.warehouseChanged(world.storage.get(source).?);

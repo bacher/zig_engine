@@ -2079,7 +2079,7 @@ test "warehouse stock claimant 4096 supplier final verification respects actual 
         try std.testing.expectEqual(@as(usize, 1), world.seen.items.len);
         try std.testing.expect(world.scheduler.stats.max_turn_examinations <= examinations);
         try std.testing.expectEqual(@as(u64, 4158), world.scheduler.stats.stock_preference_examinations);
-        std.debug.print("\nwarehouse resumable stock verification suppliers=4095 budget={d} turns={d} max_verifier_visits={d} max_turn_examinations={d} verifier_bytes={d}\n", .{ examinations, turns, max_verifier_visits, world.scheduler.stats.max_turn_examinations, @sizeOf(StockVerifier) });
+        std.debug.print("\nwarehouse resumable stock verification suppliers=4095 budget={d} turns={d} max_verifier_visits={d} max_turn_examinations={d} verifier_bytes={d}\n", .{ examinations, turns, max_verifier_visits, world.scheduler.stats.max_turn_examinations, @sizeOf(?StockVerifier) });
     }
 }
 

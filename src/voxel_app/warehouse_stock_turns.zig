@@ -74,6 +74,7 @@ const Extra = struct {
 const Round = struct {
     start: u64,
     position: u64,
+    construction_links_revision: u64,
     haul_cursor: usize = 0,
     haul_pending: u64 = 0,
     pending: ?Choice = null,
@@ -140,10 +141,26 @@ pub const State = struct {
             var position = if (entry.last) |last| positionAfter(source_identity, last, entry.after, constructors, haulers) else entry.after;
             const span = if (requester(position)) haulers.stockSpan() else constructors.stockSpan(source_identity) + @as(usize, 1);
             position = at(requester(position), @min(index(position), span));
-            entry.round = .{ .start = position, .position = position };
+            entry.round = .{ .start = position, .position = position, .construction_links_revision = constructors.stockLinksRevision(source_identity) };
         }
         const round = &entry.round.?;
         if (round.pending) |pending| return .{ .candidate = pending.candidate(source_identity, storage.delivery_state.next_id) };
+        const links_revision = constructors.stockLinksRevision(source_identity);
+        if (round.construction_links_revision != links_revision) {
+            // Swap-removal can move an unvisited site behind this cursor. Only
+            // a positional edit at this actual source repairs the temporary
+            // pass; append-only discovery never rewinds it. Retain the last
+            // successful turn and rebase from that object in the edited row.
+            var position = if (entry.last) |last| positionAfter(source_identity, last, entry.after, constructors, haulers) else entry.after;
+            const span = if (requester(position)) haulers.stockSpan() else constructors.stockSpan(source_identity) + @as(usize, 1);
+            position = at(requester(position), @min(index(position), span));
+            var extra = round.extra;
+            if (extra) |value| if (constructors.stockPosition(source_identity, .{ .world_session = source_identity.world_session, .kind = .construction, .id = value.id, .lifetime = value.lifetime }) != null) {
+                extra = null;
+            };
+            round.* = .{ .start = position, .position = position, .construction_links_revision = links_revision, .extra = extra, .rejected = round.rejected };
+            return .pending;
+        }
         if (seed) |candidate| if (candidate == .construction and round.extra == null and !round.extra_seen and
             constructors.stockPosition(source_identity, candidate.object()) == null)
         {

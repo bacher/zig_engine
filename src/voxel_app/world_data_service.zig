@@ -4817,6 +4817,10 @@ pub const WorldDataService = struct {
             .dispatched => .stock_dispatched,
             .reselect => .stock_reselect,
             .empty => ordinary: {
+                // A resumed callback carries a borrowed old source. An empty
+                // arbitration pass cannot certify it after another supplier
+                // restocked; the ordinary selector must run again first.
+                if (seed != null and !self.construction_opportunities.stockCandidateFresh(start)) break :ordinary .stock_reselect;
                 const result = self.admitAutomaticConstructionJob(start);
                 if (result == .accepted) self.stock_turns.accepted(start.source, start.site, &self.construction_opportunities, &self.warehouse_haul_opportunities);
                 break :ordinary result;
@@ -28315,4 +28319,139 @@ test "automatic shared stock visits 256 unsupported known sites linearly before 
     try std.testing.expect(examinations <= 4 * site_count);
     try state.warehouses.validate(a);
     std.debug.print("\nscarce stock unsupported_sites={d} claimant_examinations={d} scheduling_turns={d} wall_us={d} cpu_us={d} successful_requester_dispatches=1\n", .{ site_count, examinations, scheduling_turns, @divTrunc(wall_ns, std.time.ns_per_us), @divTrunc(cpu_ns, std.time.ns_per_us) });
+}
+
+const StockCompactionRegression = struct {
+    const a = std.testing.allocator;
+    const Result = struct {
+        source: warehouse_state.Identity,
+        normal: warehouse_state.Identity,
+        nearer: ?warehouse_state.Identity,
+        building: construction_jobs.Identity,
+        source_slot: u32,
+        building_slot: u32,
+    };
+    const Pause = struct {
+        fn start(_: void, _: construction_jobs.Start) construction_scheduler.Attempt {
+            return .paused;
+        }
+        fn retain(_: void, _: construction_jobs.Start) construction_scheduler.Attempt {
+            return .stock_pending;
+        }
+    };
+
+    fn prepare(f: *WarehouseAuthorityFixture, with_nearer: bool) !Result {
+        try f.init();
+        errdefer f.deinit();
+        const service = &f.service;
+        const state = &service.worker_state;
+        state.persistence_service = service;
+        const source = try state.warehouses.registerWithRole(a, try f.base(.{ 100, 130, 70 }, .{ 1, 1 }), .planks, .providing);
+        const normal = try state.warehouses.register(a, try f.base(.{ 140, 130, 70 }, .{ 1, 1 }), .planks);
+        const nearer: ?warehouse_state.Record = if (with_nearer) try state.warehouses.register(a, try f.base(.{ 100, 113, 70 }, .{ 1, 1 }), .planks) else null;
+        try state.warehouses.getPtr(source.identity).?.put(.planks, 1);
+        try installFulfillmentTestSite(state, a, .{ 100, 100, 70 }, .{ 1, 1, 1 }, &.{.planks});
+        const building = try state.blueprints.prepareInstance(a, &test_layout, 2, 1, 1, .{ 100, 110, 70 }, 0);
+        try state.blueprints.insertInstance(a, &test_layout, building);
+        for ([_][3]u32{ .{ 100, 100, 69 }, .{ 100, 110, 69 } }) |cell| try seedQuarrySupportCell(service, cell, .stone, false);
+        service.construction_opportunities = try .init(a, state.warehouses.record_limit);
+        errdefer service.construction_opportunities.deinit(a);
+        service.warehouse_haul_opportunities = try .init(a, state.warehouses.records.count());
+        errdefer service.warehouse_haul_opportunities.deinit(a);
+        var records = state.warehouses.records.valueIterator();
+        while (records.next()) |record| service.notifyWarehouseChanged(record.*);
+        // Publish B first and finish its links before publishing A. This fixes
+        // the actual retained row at [B, A], independent of hash-map ordering.
+        for ([_]u64{ 1, 2 }) |id| {
+            const instance = state.blueprints.instances.get(id).?;
+            service.construction_opportunities.addSite(try service.construction_opportunities.prepareSite(a, service.constructionIdentity(instance), instance, state.blueprints.definitions.get(1).?.definition));
+            _ = service.construction_opportunities.run(a, &state.blueprints, &state.warehouses, .{ .examinations = 2048, .starts = 1 }, {}, Pause.start);
+        }
+        const source_slot = service.construction_opportunities.by_source.get(source.identity.id).?;
+        const constructor = &service.construction_opportunities;
+        try std.testing.expectEqual(@as(usize, 2), constructor.sources[source_slot].sites.count());
+        try std.testing.expectEqual(@as(?usize, 0), constructor.stockPosition(source.identity, service.constructionIdentity(state.blueprints.instances.get(1).?)));
+        try std.testing.expectEqual(@as(?usize, 1), constructor.stockPosition(source.identity, service.constructionIdentity(building)));
+        // B has completed construction but its disposable reverse link has not
+        // received its bounded cleanup turn yet.
+        try std.testing.expect(state.blueprints.fulfill(&test_layout, .{ .instance_id = 1, .cell_index = 0 }));
+        constructor.releaseSite(1, true);
+        return .{ .source = source.identity, .normal = normal.identity, .nearer = if (nearer) |record| record.identity else null, .building = service.constructionIdentity(building), .source_slot = source_slot, .building_slot = constructor.by_site.get(2).? };
+    }
+
+    fn compact(f: *WarehouseAuthorityFixture, result: Result) !void {
+        const service = &f.service;
+        const constructor = &service.construction_opportunities;
+        for (0..256) |_| {
+            _ = constructor.run(a, &service.worker_state.blueprints, &service.worker_state.warehouses, .{ .examinations = 1, .starts = 1 }, {}, Pause.retain);
+            if (constructor.sources[result.source_slot].sites.count() == 1) break;
+        } else return error.CompletedStockLinkDidNotCompact;
+        try std.testing.expectEqual(@as(?usize, 0), constructor.stockPosition(result.source, result.building));
+        try std.testing.expectEqual(@as(u32, 0), service.worker_state.warehouses.delivery_state.records.count());
+    }
+};
+
+test "automatic shared stock source compaction revisits construction before normal redistribution" {
+    const T = StockCompactionRegression;
+    const a = std.testing.allocator;
+    var f: WarehouseAuthorityFixture = undefined;
+    const result = try T.prepare(&f, false);
+    defer f.deinit();
+    const service = &f.service;
+    defer service.construction_opportunities.deinit(a);
+    defer service.warehouse_haul_opportunities.deinit(a);
+    // The ordinary normal-destination callback has visited completed B at row
+    // position zero. A is still ready at position one when the row compacts.
+    try std.testing.expectEqual(.pending, try service.stepStockTurn(result.source, null));
+    try T.compact(&f, result);
+    for (0..128) |_| {
+        const attempt = service.tryAutomaticWarehouseHaulJob(.{ .id = 1, .source = result.source, .destination = result.normal }, .{ .source = result.source, .destination = result.normal, .generation = service.worker_state.warehouses.balance_topology.generation });
+        if (attempt == .accepted or attempt == .stock_dispatched) break;
+    } else return error.CompactedConstructionDidNotReceiveStock;
+    const delivery = service.worker_state.warehouses.delivery_state.records.get(1).?;
+    try std.testing.expectEqual(.construction, std.meta.activeTag(delivery.work));
+    try std.testing.expect(delivery.intent.source.eql(result.source));
+    try std.testing.expect(delivery.intent.destination.eql(result.building));
+    try std.testing.expectEqual(@as(u16, 0), service.worker_state.warehouses.get(result.normal).?.incoming);
+    try service.worker_state.warehouses.validate(a);
+}
+
+test "automatic shared stock source compaction cannot pay a resumed construction from its stale supplier" {
+    const T = StockCompactionRegression;
+    const a = std.testing.allocator;
+    var f: WarehouseAuthorityFixture = undefined;
+    const result = try T.prepare(&f, true);
+    defer f.deinit();
+    const service = &f.service;
+    defer service.construction_opportunities.deinit(a);
+    defer service.warehouse_haul_opportunities.deinit(a);
+    const constructor = &service.construction_opportunities;
+    // If B is at the ready head, give it only its target-cleanup examination;
+    // unlinking needs a later turn. Then ordinary A selects the only stocked S.
+    if (constructor.ready_sites.head != result.building_slot) {
+        constructor.stage = 3;
+        _ = constructor.run(a, &service.worker_state.blueprints, &service.worker_state.warehouses, .{ .examinations = 1, .starts = 1 }, {}, T.Pause.start);
+    }
+    try std.testing.expectEqual(result.building_slot, constructor.ready_sites.head);
+    constructor.stage = 3;
+    _ = constructor.run(a, &service.worker_state.blueprints, &service.worker_state.warehouses, .{ .examinations = 1, .starts = 1 }, service, WorldDataService.tryAutomaticConstructionJob);
+    try std.testing.expect(constructor.sites.items[result.building_slot].pending_stock.?.source.eql(result.source));
+    try std.testing.expectEqual(@as(usize, 2), constructor.sources[result.source_slot].sites.count());
+    try T.compact(&f, result);
+    const nearer = result.nearer.?;
+    try service.worker_state.warehouses.getPtr(nearer).?.put(.planks, 1);
+    service.worker_state.warehouses.commitChanged();
+    service.notifyWarehouseChanged(service.worker_state.warehouses.get(nearer).?);
+    try std.testing.expect(constructor.sites.items[result.building_slot].pending_stock.?.source.eql(result.source));
+    for (0..128) |_| {
+        _ = constructor.run(a, &service.worker_state.blueprints, &service.worker_state.warehouses, .{ .examinations = 1, .starts = 1 }, service, WorldDataService.tryAutomaticConstructionJob);
+        if (service.worker_state.warehouses.delivery_state.records.count() != 0) break;
+    } else return error.ResumedConstructionDidNotReselectStock;
+    const delivery = service.worker_state.warehouses.delivery_state.records.get(1).?;
+    try std.testing.expectEqual(.construction, std.meta.activeTag(delivery.work));
+    try std.testing.expect(delivery.intent.source.eql(nearer));
+    try std.testing.expect(delivery.intent.destination.eql(result.building));
+    try std.testing.expectEqual(@as(u16, 1), service.worker_state.warehouses.get(result.source).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), service.worker_state.warehouses.get(nearer).?.stock);
+    try service.worker_state.warehouses.validate(a);
 }
