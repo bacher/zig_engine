@@ -121,11 +121,14 @@ fn encodePairs(a: std.mem.Allocator, bytes: []u8, state: *const model.State, ids
 
 pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limits) ![]u8 {
     if (state.records.count() > limits.max_warehouses or state.delivery_state.records.count() > limits.max_deliveries) return error.Capacity;
+    if (try encodedSize(state.records.count(), state.delivery_state.records.count()) > limits.max_bytes) return error.Capacity;
+    // Pair iteration assumes valid endpoint bits and identity slots. Validate
+    // those invariants before even counting the effective active directions.
+    try state.validate(a);
     const pair_count = activeBalancePairCount(state);
     const encoding = try pairEncoding(state.records.count(), pair_count);
     const size = try encodedSizeWithBalance(state.records.count(), state.delivery_state.records.count(), pair_count);
     if (size > limits.max_bytes) return error.Capacity;
-    try state.validate(a);
     const warehouses = try sortedKeys(a, state.records);
     defer a.free(warehouses);
     const tasks = try sortedKeys(a, state.delivery_state.records);
@@ -1725,6 +1728,19 @@ fn balanceRoundtrip(a: std.mem.Allocator) !void {
 test "warehouse balance codec preserves active ten point gap without cargo and defaults idle under allocation failure" {
     try balanceRoundtrip(std.testing.allocator);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, balanceRoundtrip, .{});
+}
+
+test "warehouse balance encoder validates dangling in-memory direction bits before pair iteration" {
+    const a = std.testing.allocator;
+    var state = try balanceFixture(a, 2);
+    defer state.deinit(a);
+    const slot = state.balance_state.slots.get(state.records.get(1).?.identity).?;
+    // There are only two endpoints. Iterating this bit before validating it
+    // would dereference a nonexistent endpoint instead of rejecting the state.
+    state.balance_state.endpoints.items[slot].bits.?.outgoing[0] |= @as(u64, 1) << 63;
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InvalidBalanceState, encodeState(failing.allocator(), &state, .{}));
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
 }
 
 test "warehouse balance sparse and dense images reject invalid directions padding ordinals duplicates and configuration" {
