@@ -20,6 +20,9 @@ pub const Stats = struct {
     candidate_examinations: u64 = 0,
     witness_examinations: u64 = 0,
     wake_visits: u64 = 0,
+    notification_words: u64 = 0,
+    max_turn_notification_words: u64 = 0,
+    competitor_examinations: u64 = 0,
     attempts: u64 = 0,
     starts: u64 = 0,
     capacity_blocks: u64 = 0,
@@ -46,6 +49,7 @@ const Node = struct {
     offer_previous: u32 = nil,
     offer_next: u32 = nil,
     offer_linked: bool = false,
+    offer_blocked_by: u32 = nil,
     wake_linked: bool = false,
     wake_next: u32 = nil,
     wake_cursor: usize = 0,
@@ -62,6 +66,7 @@ pub const Scheduler = struct {
     words: usize = 0,
     forward: []u64 = &.{},
     reverse: []u64 = &.{},
+    ranking_dirty: []u64 = &.{},
     by_id: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     free: std.ArrayList(u32) = .empty,
     queues: [6]Queue = @splat(.{}),
@@ -73,6 +78,9 @@ pub const Scheduler = struct {
     selecting: bool = false,
     selection_cursor: u32 = nil,
     selection_best: u32 = nil,
+    selection_query: ?balance.Query = null,
+    selection_owner: u32 = nil,
+    admission_turn: bool = false,
     stage: bool = false,
     maintenance_stage: u3 = 0,
     serial: u64 = 0,
@@ -92,6 +100,8 @@ pub const Scheduler = struct {
         @memset(self.forward, 0);
         self.reverse = try a.alloc(u64, limit * self.words);
         @memset(self.reverse, 0);
+        self.ranking_dirty = try a.alloc(u64, self.words);
+        @memset(self.ranking_dirty, 0);
         try self.by_id.ensureTotalCapacity(a, @intCast(limit));
         try self.free.ensureTotalCapacity(a, limit);
         try self.deadlines.ensureTotalCapacity(a, limit);
@@ -106,13 +116,14 @@ pub const Scheduler = struct {
         a.free(self.nodes);
         a.free(self.forward);
         a.free(self.reverse);
+        a.free(self.ranking_dirty);
         self.by_id.deinit(a);
         self.free.deinit(a);
         self.deadlines.deinit(a);
         self.* = .{};
     }
     pub fn estimatedOwnedBytes(self: *const Scheduler) usize {
-        return self.nodes.len * @sizeOf(Node) + (self.forward.len + self.reverse.len) * @sizeOf(u64) + self.free.capacity * @sizeOf(u32) + self.deadlines.capacity * @sizeOf(u32) + self.by_id.capacity() * (@sizeOf(u64) + @sizeOf(u32) + 1);
+        return self.nodes.len * @sizeOf(Node) + (self.forward.len + self.reverse.len + self.ranking_dirty.len) * @sizeOf(u64) + self.free.capacity * @sizeOf(u32) + self.deadlines.capacity * @sizeOf(u32) + self.by_id.capacity() * (@sizeOf(u64) + @sizeOf(u32) + 1);
     }
     fn queue(self: *Scheduler, wait: Wait) *Queue {
         return &self.queues[@intFromEnum(wait)];
@@ -157,6 +168,7 @@ pub const Scheduler = struct {
         self.removeOffer(slot);
         const node = &self.nodes[slot];
         node.offer = destination;
+        node.offer_blocked_by = nil;
         node.offer_linked = true;
         node.offer_previous = self.offers.tail;
         if (self.offers.tail != nil) self.nodes[self.offers.tail].offer_next = slot else self.offers.head = slot;
@@ -165,12 +177,14 @@ pub const Scheduler = struct {
     fn wake(self: *Scheduler, slot: u32) void {
         const node = &self.nodes[slot];
         if (node.record == null) return;
+        // A changed receiver cannot make this source depart before its own
+        // clock. Expiry removes the heap entry before waking the latest inputs.
+        if (node.deadline_index != nil) return;
         if (node.queue == .current) {
             node.again = true;
             return;
         }
         if (node.queue == .next or node.queue == .retry or node.queue == .capacity or node.queue == .failed) return;
-        self.removeDeadline(slot);
         node.phase = .begin;
         node.failure = null;
         self.move(slot, .next);
@@ -202,12 +216,34 @@ pub const Scheduler = struct {
         const before = node.record;
         if (before != null and std.meta.eql(before.?, record)) return;
         node.record = record;
-        if (before == null or !std.meta.eql(balance.Node.fromRecord(before.?), balance.Node.fromRecord(record))) self.requestTopology();
-        // A direct source edit is a relevant recovery signal. Reverse wakes
-        // leave resource/terminal waits parked until their explicit recovery.
-        if (node.queue == .failed) self.move(slot, .idle);
-        self.wake(slot);
-        self.requestFanout(slot);
+        const topology_changed = before == null or !std.meta.eql(balance.Node.fromRecord(before.?), balance.Node.fromRecord(record));
+        if (topology_changed) self.requestTopology();
+        // Admission tests care about exhaustion, rather than ordinary ledger
+        // revision/obligation churn when already accepted cargo hands over.
+        const exhaustion_changed = before == null or
+            (before.?.revision == std.math.maxInt(u64)) != (record.revision == std.math.maxInt(u64)) or
+            (before.?.obligations == std.math.maxInt(u32)) != (record.obligations == std.math.maxInt(u32));
+        const projected_changed = before == null or @as(u32, before.?.stock) + before.?.incoming != @as(u32, record.stock) + record.incoming;
+        const receiving_changed = topology_changed or exhaustion_changed or projected_changed or before.?.admissionRoom() != record.admissionRoom();
+        if (receiving_changed) {
+            self.rankingChanged(slot);
+            self.requestFanout(slot);
+        }
+        // I -> C only creates a new local offer when it makes physical stock
+        // available. Its unchanged projected fill/room does not wake suppliers.
+        const source_changed = topology_changed or exhaustion_changed or
+            (record.role != .requesting and
+                ((before.?.stock == 0) != (record.stock == 0) or
+                    (node.queue == .failed and before.?.stock != record.stock) or
+                    (record.role == .normal and projected_changed) or
+                    before.?.next_warehouse_dispatch_ms != record.next_warehouse_dispatch_ms));
+        if (node.deadline_index != nil and before.?.next_warehouse_dispatch_ms != record.next_warehouse_dispatch_ms) self.fixDeadline(node.deadline_index);
+        if (source_changed) {
+            // Relevant direct source edits can recover terminal admission
+            // failures; reverse wakes retain their explicit recovery policy.
+            if (node.queue == .failed) self.move(slot, .idle);
+            self.wake(slot);
+        }
     }
     pub fn warehouseRemoved(self: *Scheduler, identity: Identity) void {
         const slot = self.by_id.get(identity.id) orelse return;
@@ -305,6 +341,20 @@ pub const Scheduler = struct {
         self.forward[self.bit(source, destination)] |= mask(destination);
         self.reverse[self.bit(destination, source)] |= mask(source);
     }
+    /// Bulk bit operations invalidate only known geometric dependents. This is
+    /// at most 64 machine words at the worldwide registration cap, with no
+    /// per-source callback, allocation, geometry query or deadline mutation.
+    fn rankingChanged(self: *Scheduler, destination: u32) void {
+        const start = @as(usize, destination) * self.words;
+        for (self.ranking_dirty, self.reverse[start..][0..self.words]) |*dirty, sources| dirty.* |= sources;
+        self.stats.notification_words +|= self.words;
+    }
+    fn rankingDirty(self: *const Scheduler, slot: u32) bool {
+        return self.ranking_dirty[slot / 64] & mask(slot) != 0;
+    }
+    fn resetRanking(self: *Scheduler, slot: u32) void {
+        self.ranking_dirty[slot / 64] &= ~mask(slot);
+    }
     fn maySend(storage: *const warehouses.State, source: warehouses.Record, destination: warehouses.Record) bool {
         if (!balance.eligiblePair(storage.world_size[0], balance.Node.fromRecord(source), balance.Node.fromRecord(destination))) return false;
         if (source.role != .normal or destination.role != .normal) return balance.canDirectedSend(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination));
@@ -324,6 +374,7 @@ pub const Scheduler = struct {
         // has had its opportunity to dispatch. Its current scan never restarts.
         if (node.again) {
             node.again = false;
+            if (node.deadline_index != nil) return;
             node.phase = .begin;
             self.move(slot, .next);
         }
@@ -348,16 +399,17 @@ pub const Scheduler = struct {
                 node.query = null;
                 node.witness = null;
                 node.phase = if (node.generation == null or node.generation.? != storage.balance_topology.generation) .clear else .scan;
+                if (node.phase == .scan) self.resetRanking(slot);
             },
             .clear => {
                 if (node.pending != 0) {
                     const other: u32 = @intCast((node.cursor - 1) * 64 + @ctz(node.pending));
                     node.pending &= node.pending - 1;
                     self.reverse[self.bit(other, slot)] &= ~mask(slot);
+                    self.forward[self.bit(slot, other)] &= ~mask(other);
                 } else if (node.cursor < self.words) {
                     const at = @as(usize, slot) * self.words + node.cursor;
                     node.pending = self.forward[at];
-                    self.forward[at] = 0;
                     node.cursor += 1;
                 } else {
                     node.generation = null;
@@ -400,6 +452,7 @@ pub const Scheduler = struct {
                             node.cursor = 0;
                             node.pending = 0;
                             node.phase = .scan;
+                            self.resetRanking(slot);
                         },
                     }
                 }
@@ -414,6 +467,11 @@ pub const Scheduler = struct {
                 } else if (node.cursor < self.words) {
                     node.pending = self.forward[@as(usize, slot) * self.words + node.cursor];
                     node.cursor += 1;
+                } else if (self.rankingDirty(slot)) {
+                    node.cursor = 0;
+                    node.pending = 0;
+                    node.best = nil;
+                    self.resetRanking(slot);
                 } else self.finishWork(slot, storage, now_ms);
             },
         }
@@ -458,10 +516,47 @@ pub const Scheduler = struct {
     }
     fn validOffer(self: *const Scheduler, storage: *const warehouses.State, slot: u32, now_ms: u64) bool {
         const node = &self.nodes[slot];
-        if (!node.offer_linked or node.generation == null or node.generation.? != storage.balance_topology.generation) return false;
+        if (self.rankingDirty(slot) or !node.offer_linked or node.generation == null or node.generation.? != storage.balance_topology.generation) return false;
         const source = node.record orelse return false;
         const destination = self.nodes[node.offer].record orelse return false;
         return source.next_warehouse_dispatch_ms <= now_ms and maySend(storage, source, destination);
+    }
+    fn offerReady(self: *const Scheduler, storage: *const warehouses.State, slot: u32, now_ms: u64) bool {
+        const blocker = self.nodes[slot].offer_blocked_by;
+        if (blocker == nil) return true;
+        const contender = &self.nodes[blocker];
+        const record = contender.record orelse return true;
+        if (!record.enabled or record.stock == 0 or record.next_warehouse_dispatch_ms > now_ms) return true;
+        if (contender.offer_linked and self.validOffer(storage, blocker, now_ms)) return true;
+        return contender.queue != .current and contender.queue != .next;
+    }
+    /// Ready suppliers outside the receiver's range/material cannot delay this
+    /// offer. Only a stronger, physically ready contender needs to finish its
+    /// retained destination choice. Unknown normal-neighbor edges are not offers.
+    fn checkCompetitor(self: *Scheduler, storage: *const warehouses.State, owner: u32, candidate: balance.Node, now_ms: u64) bool {
+        const source = self.nodes[owner].record.?;
+        const destination_slot = self.nodes[owner].offer;
+        const destination = self.nodes[destination_slot].record.?;
+        if (candidate.identity.eql(source.identity) or !balance.eligiblePair(storage.world_size[0], candidate, balance.Node.fromRecord(destination))) return false;
+        const other = self.by_id.get(candidate.identity.id) orelse return false;
+        const node = &self.nodes[other];
+        const record = node.record orelse return false;
+        if (!record.identity.eql(candidate.identity) or record.next_warehouse_dispatch_ms > now_ms or !maySend(storage, record, destination)) return false;
+        if (!balance.sourceLess(storage.world_size[0], balance.Node.fromRecord(destination), candidate, balance.Node.fromRecord(source))) return false;
+        if (record.role == .normal and destination.role == .normal and (node.generation == null or node.generation.? != storage.balance_topology.generation or self.forward[self.bit(other, destination_slot)] & mask(destination_slot) == 0)) return false;
+        if (node.offer_linked and self.validOffer(storage, other, now_ms)) {
+            if (node.offer != destination_slot) return false;
+            self.selection_best = other;
+            self.selection_query = null;
+            return true;
+        }
+        if (node.queue != .current and node.queue != .next) return false;
+        self.nodes[owner].offer_blocked_by = other;
+        if (node.queue == .next) self.move(other, .current);
+        self.selecting = false;
+        self.selection_query = null;
+        self.selection_best = nil;
+        return true;
     }
     fn stepMaintenance(self: *Scheduler, now_ms: u64) bool {
         for (0..5) |_| {
@@ -518,6 +613,7 @@ pub const Scheduler = struct {
         var count: usize = 0;
         var starts: usize = 0;
         var retry = false;
+        const notification_words_before = self.stats.notification_words;
         while (count < budget.examinations) {
             const maintenance_first = self.stage;
             self.stage = !self.stage;
@@ -532,18 +628,21 @@ pub const Scheduler = struct {
                 const slot = self.queue(.next).head;
                 if (slot != nil and self.nodes[slot].serial <= through) self.move(slot, .current) else self.promote_through = null;
                 worked = true;
-            } else if (self.queue(.current).head != nil) {
+            } else if (self.queue(.current).head != nil and (!self.admission_turn or self.offers.head == nil)) {
+                self.admission_turn = true;
                 const slot = self.queue(.current).head;
                 self.move(slot, .idle);
                 self.move(slot, .current);
                 self.stepSource(slot, storage, now_ms);
                 worked = true;
             } else if (self.offers.head != nil) {
+                self.admission_turn = false;
                 if (starts >= budget.starts) break;
                 if (!self.selecting) {
                     self.selecting = true;
                     self.selection_cursor = self.offers.head;
                     self.selection_best = nil;
+                    self.selection_query = null;
                 }
                 if (self.selection_cursor != nil) {
                     const slot = self.selection_cursor;
@@ -551,7 +650,7 @@ pub const Scheduler = struct {
                     if (!self.validOffer(storage, slot, now_ms)) {
                         self.removeOffer(slot);
                         self.wake(slot);
-                    } else {
+                    } else if (self.offerReady(storage, slot, now_ms)) {
                         if (self.selection_best != nil and !self.validOffer(storage, self.selection_best, now_ms)) {
                             const stale = self.selection_best;
                             self.removeOffer(stale);
@@ -561,11 +660,37 @@ pub const Scheduler = struct {
                     }
                 } else {
                     const slot = self.selection_best;
-                    self.selecting = false;
                     if (slot != nil and self.validOffer(storage, slot, now_ms)) {
                         const source = self.nodes[slot].record.?;
                         const destination = self.nodes[self.nodes[slot].offer].record.?;
                         const generation = self.nodes[slot].generation.?;
+                        if (self.selection_query == null or self.selection_owner != slot) {
+                            self.selection_owner = slot;
+                            self.selection_query = storage.balance_topology.query(geometry.warehouseCenter(storage.world_size[0], destination.geometry), balance.range_squared);
+                            count += 1;
+                            continue;
+                        }
+                        self.stats.competitor_examinations +|= 1;
+                        switch (self.selection_query.?.step()) {
+                            .found => |candidate| {
+                                _ = self.checkCompetitor(storage, slot, candidate, now_ms);
+                                count += 1;
+                                continue;
+                            },
+                            .skipped => {
+                                count += 1;
+                                continue;
+                            },
+                            .invalidated => {
+                                self.selecting = false;
+                                self.selection_query = null;
+                                count += 1;
+                                continue;
+                            },
+                            .done => {},
+                        }
+                        self.selecting = false;
+                        self.selection_query = null;
                         self.removeOffer(slot);
                         self.stats.attempts +|= 1;
                         const result: Attempt = start(context, jobs.Start{ .id = storage.delivery_state.next_id, .source = source.identity, .destination = destination.identity }, balance.NeighborProof{ .source = source.identity, .destination = destination.identity, .generation = generation });
@@ -596,9 +721,13 @@ pub const Scheduler = struct {
                                 self.stats.failures +|= 1;
                             },
                         }
-                    } else if (slot != nil) {
-                        self.removeOffer(slot);
-                        self.wake(slot);
+                    } else {
+                        self.selecting = false;
+                        self.selection_query = null;
+                        if (slot != nil) {
+                            self.removeOffer(slot);
+                            self.wake(slot);
+                        }
                     }
                 }
                 worked = true;
@@ -613,6 +742,7 @@ pub const Scheduler = struct {
         self.stats.examinations +|= count;
         self.stats.max_turn_examinations = @max(self.stats.max_turn_examinations, count);
         self.stats.max_turn_starts = @max(self.stats.max_turn_starts, starts);
+        self.stats.max_turn_notification_words = @max(self.stats.max_turn_notification_words, self.stats.notification_words - notification_words_before);
         self.stats.idle = !self.ready(now_ms);
         return retry;
     }
@@ -883,6 +1013,7 @@ test "warehouse haul scheduler dense 4096 candidate work is retained bounded and
     try std.testing.expect(world.scheduler.stats.max_turn_examinations <= 17);
     try std.testing.expect(world.scheduler.stats.max_turn_starts <= 1);
     try std.testing.expect(world.scheduler.estimatedOwnedBytes() < 8 * 1024 * 1024);
+    std.debug.print("\nwarehouse haul dense warehouses=4096 candidates={d} witnesses={d} examinations={d} max_turn={d} owned_bytes={d}\n", .{ world.scheduler.stats.candidate_examinations, world.scheduler.stats.witness_examinations, world.scheduler.stats.examinations, world.scheduler.stats.max_turn_examinations, world.scheduler.estimatedOwnedBytes() });
     const idle_stats = world.scheduler.stats;
     for (0..100) |_| world.turn(budget);
     try std.testing.expectEqualDeep(idle_stats, world.scheduler.stats);
@@ -892,4 +1023,170 @@ test "warehouse haul scheduler dense 4096 candidate work is retained bounded and
     try world.idle(budget);
     try std.testing.expectEqual(@as(usize, 2), world.seen.items.len);
     try std.testing.expectEqual(candidates, world.scheduler.stats.candidate_examinations);
+}
+
+test "warehouse haul scheduler dense in flight handovers preserve sleeping suppliers without rescanning demand" {
+    const source_count = 64;
+    const receiver_count = 128;
+    const budget: Budget = .{ .examinations = 31, .starts = 3 };
+    var world = try TestWorld.init(source_count + receiver_count);
+    defer world.deinit();
+    var sources: [source_count]Identity = undefined;
+    for (&sources, 0..) |*source, index| source.* = try world.add(100 + @as(u32, @intCast(index % 8)) * 8, 100 + @as(u32, @intCast(index / 8)) * 8, .{ 5, 5 }, .providing, 100);
+    for (0..receiver_count) |index| _ = try world.add(1000 + @as(u32, @intCast(index % 16)) * 8, 100 + @as(u32, @intCast(index / 16)) * 8, .{ 5, 5 }, .requesting, 0);
+    try world.idle(budget);
+    try std.testing.expectEqual(@as(usize, source_count), world.seen.items.len);
+    var latest_arrival: u64 = 0;
+    var flights = world.storage.delivery_state.records.valueIterator();
+    while (flights.next()) |delivery| latest_arrival = @max(latest_arrival, delivery.work.warehouse_haul.arrival_ms);
+    // Dispatch the next wave before handing over the first. Every supplier
+    // retains stock, has demand, and is asleep on its new one-second clock.
+    world.now_ms = latest_arrival;
+    try world.idle(budget);
+    try std.testing.expectEqual(@as(usize, 2 * source_count), world.seen.items.len);
+    const deadline = world.now_ms + jobs.dispatch_interval_ms;
+    for (sources) |source| {
+        const slot = world.scheduler.by_id.get(source.id).?;
+        try std.testing.expect(world.scheduler.nodes[slot].deadline_index != nil);
+        try std.testing.expectEqual(deadline, world.storage.get(source).?.next_warehouse_dispatch_ms);
+    }
+    const before = world.scheduler.stats;
+    world.now_ms += 1;
+    var handovers: usize = 0;
+    while (world.storage.haul_work.peek()) |event| {
+        if (event.at > world.now_ms) break;
+        const delivery = world.storage.delivery_state.records.get(event.id).?;
+        try std.testing.expectEqual(warehouses.Transition.applied, try world.storage.advanceWarehouseHaulEvent(event, world.now_ms));
+        world.storage.haul_work.pop();
+        world.scheduler.warehouseChanged(world.storage.get(delivery.intent.source).?);
+        world.scheduler.warehouseChanged(world.storage.get(delivery.intent.destination).?);
+        handovers += 1;
+    }
+    try std.testing.expectEqual(@as(usize, source_count), handovers);
+    try world.idle(budget);
+    const after = world.scheduler.stats;
+    try std.testing.expectEqual(before.examinations, after.examinations);
+    try std.testing.expectEqual(before.wake_visits, after.wake_visits);
+    try std.testing.expectEqual(before.candidate_examinations, after.candidate_examinations);
+    try std.testing.expectEqual(before.witness_examinations, after.witness_examinations);
+    try std.testing.expectEqual(before.attempts, after.attempts);
+    try std.testing.expectEqual(before.starts, after.starts);
+    try std.testing.expectEqual(@as(?u64, deadline), world.scheduler.nextDeadline());
+    for (sources) |source| try std.testing.expect(world.scheduler.nodes[world.scheduler.by_id.get(source.id).?].deadline_index != nil);
+    // A real receiver debit changes demand, but none of these suppliers can
+    // depart yet. Its bounded reverse notification keeps every source asleep.
+    const receiver = world.seen.items[0].destination;
+    const receiver_before = world.storage.get(receiver).?;
+    _ = try world.storage.getPtr(receiver).?.take(1);
+    world.notify(receiver_before);
+    try world.idle(budget);
+    try std.testing.expect(world.scheduler.stats.examinations - after.examinations <= 4 * source_count);
+    try std.testing.expectEqual(after.starts, world.scheduler.stats.starts);
+    try std.testing.expectEqual(@as(?u64, deadline), world.scheduler.nextDeadline());
+    for (sources) |source| try std.testing.expect(world.scheduler.nodes[world.scheduler.by_id.get(source.id).?].deadline_index != nil);
+    // The same retained sources still run when their actual departure clock
+    // expires. Skipping ledger-only notifications does not lose ready supply.
+    world.now_ms = deadline;
+    try world.idle(budget);
+    try std.testing.expectEqual(@as(usize, 3 * source_count), world.seen.items.len);
+    try std.testing.expectEqual(before.candidate_examinations, world.scheduler.stats.candidate_examinations);
+    try std.testing.expectEqual(before.witness_examinations, world.scheduler.stats.witness_examinations);
+    std.debug.print("\nwarehouse haul steady sources={d} receivers={d} live_before={d} handovers={d} handover_examinations={d} handover_wake_visits={d} next_wave_starts={d}\n", .{ source_count, receiver_count, 2 * source_count, handovers, after.examinations - before.examinations, after.wake_visits - before.wake_visits, world.scheduler.stats.starts - after.starts });
+}
+
+test "warehouse haul scheduler re-ranks zero-active offers after a competing acceptance" {
+    var world = try TestWorld.init(4);
+    defer world.deinit();
+    const first = try world.add(100, 100, .{ 1, 1 }, .normal, 1);
+    const second = try world.add(100, 110, .{ 1, 1 }, .normal, 1);
+    const x = try world.add(80, 100, .{ 1, 1 }, .normal, 0);
+    const y = try world.add(120, 100, .{ 1, 1 }, .normal, 0);
+    for ([_]Identity{ first, second }) |source| {
+        const before = world.storage.get(source).?;
+        _ = try world.storage.getPtr(source).?.setActive(0);
+        world.notify(before);
+    }
+    try world.idle(.{ .examinations = 1 });
+    try std.testing.expectEqual(@as(usize, 2), world.seen.items.len);
+    try std.testing.expect(world.seen.items[0].destination.eql(x));
+    try std.testing.expect(world.seen.items[1].destination.eql(y));
+    try std.testing.expectEqual(@as(u16, 1), world.storage.get(x).?.incoming);
+    try std.testing.expectEqual(@as(u16, 1), world.storage.get(y).?.incoming);
+}
+
+test "warehouse haul scheduler re-ranks a queued offer when another known receiver improves" {
+    var world = try TestWorld.init(3);
+    defer world.deinit();
+    const source = try world.add(100, 100, .{ 1, 1 }, .normal, 1);
+    const x = try world.add(80, 100, .{ 1, 1 }, .normal, 1);
+    const y = try world.add(120, 100, .{ 1, 1 }, .normal, 2);
+    const before = world.storage.get(source).?;
+    _ = try world.storage.getPtr(source).?.setActive(0);
+    world.notify(before);
+    const slot = world.scheduler.by_id.get(source.id).?;
+    for (0..10_000) |_| {
+        world.turn(.{ .examinations = 1 });
+        if (world.scheduler.selecting and world.scheduler.selection_best == slot) break;
+    } else return error.OfferWasNotSelected;
+    try std.testing.expect(world.scheduler.nodes[slot].offer == world.scheduler.by_id.get(x.id).?);
+    const x_revision = world.storage.get(x).?.revision;
+    world.setStock(y, 0);
+    try std.testing.expectEqual(x_revision, world.storage.get(x).?.revision);
+    try world.idle(.{ .examinations = 1 });
+    try std.testing.expect(world.seen.items[0].source.eql(source));
+    try std.testing.expect(world.seen.items[0].destination.eql(y));
+}
+
+test "warehouse haul scheduler quiet region dispatches during unrelated cold geometry discovery" {
+    var world = try TestWorld.init(130);
+    defer world.deinit();
+    for (0..64) |index| _ = try world.add(100 + @as(u32, @intCast(index % 16)) * 4, 100 + @as(u32, @intCast(index / 16)) * 4, .{ 1, 1 }, .normal, 6);
+    for (0..64) |index| _ = try world.add(200 + @as(u32, @intCast(index % 16)) * 4, 200 + @as(u32, @intCast(index / 16)) * 4, .{ 1, 1 }, .normal, 0);
+    const quiet = try world.add(20000, 100, .{ 1, 1 }, .providing, 1);
+    const receiver = try world.add(20020, 100, .{ 1, 1 }, .requesting, 0);
+    for (0..50_000) |_| {
+        world.turn(.{ .examinations = 1, .starts = 1 });
+        if (world.seen.items.len != 0) break;
+    } else return error.QuietRegionStarved;
+    try std.testing.expect(world.seen.items[0].source.eql(quiet));
+    try std.testing.expect(world.seen.items[0].destination.eql(receiver));
+    var incomplete: usize = 0;
+    for (world.scheduler.nodes) |node| if (node.record != null and node.record.?.stock == 6 and node.generation == null) {
+        incomplete += 1;
+    };
+    try std.testing.expect(incomplete > 0);
+    std.debug.print("\nwarehouse haul cold independent_first_examinations={d} unfinished_cold_sources={d}\n", .{ world.scheduler.stats.examinations, incomplete });
+}
+
+test "warehouse haul scheduler interrupted forward cleanup preserves reverse link symmetry" {
+    var world = try TestWorld.init(4);
+    defer world.deinit();
+    const source = try world.add(100, 100, .{ 1, 1 }, .providing, 1);
+    _ = try world.add(120, 100, .{ 1, 1 }, .requesting, 0);
+    _ = try world.add(140, 100, .{ 1, 1 }, .requesting, 0);
+    world.fault = .paused;
+    const slot = world.scheduler.by_id.get(source.id).?;
+    for (0..10_000) |_| {
+        world.turn(.{ .examinations = 1 });
+        if (world.scheduler.nodes[slot].offer_linked) break;
+    } else return error.OfferWasNotSelected;
+    _ = try world.add(160, 100, .{ 1, 1 }, .requesting, 0);
+    for (0..10_000) |_| {
+        world.turn(.{ .examinations = 1 });
+        if (world.scheduler.nodes[slot].phase == .clear and world.scheduler.nodes[slot].pending != 0) break;
+    } else return error.ClearDidNotStart;
+    world.setStock(source, 0);
+    try world.idle(.{ .examinations = 1 });
+    try world.remove(source);
+    const replacement = try world.add(100, 100, .{ 1, 1 }, .providing, 0);
+    try world.idle(.{ .examinations = 1 });
+    for (0..world.scheduler.nodes.len) |a| for (0..world.scheduler.nodes.len) |b| {
+        const forward = world.scheduler.forward[world.scheduler.bit(@intCast(a), @intCast(b))] & Scheduler.mask(@intCast(b)) != 0;
+        const reverse = world.scheduler.reverse[world.scheduler.bit(@intCast(b), @intCast(a))] & Scheduler.mask(@intCast(a)) != 0;
+        try std.testing.expectEqual(forward, reverse);
+    };
+    world.fault = null;
+    world.setStock(replacement, 1);
+    try world.idle(.{ .examinations = 1 });
+    try std.testing.expectEqual(@as(usize, 1), world.seen.items.len);
 }
