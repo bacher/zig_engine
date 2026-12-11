@@ -61,6 +61,20 @@ const Node = struct {
     serial: u64 = 0,
 };
 
+/// One admission owns this bounded final destination check. Notifications
+/// compare only their changed alternative with its retained winner; changes
+/// that cannot beat that winner never rewind this pass.
+const DestinationQuery = struct {
+    owner: u32,
+    storage: *const warehouses.State,
+    generation: u64,
+    cursor: usize = 0,
+    pending: u64 = 0,
+    best: u32,
+    snapshot: ?warehouses.Record,
+    verified: bool = false,
+};
+
 const SourceQuery = struct {
     const Step = union(enum) { found: balance.Node, skipped, invalidated, done };
     material: usize,
@@ -72,6 +86,7 @@ const SourceQuery = struct {
     checked_ms: u64,
     next_ready_ms: ?u64 = null,
     remaining: usize,
+    spatial: ?balance.Query = null,
     cursor: usize = 0,
     pending: u64 = 0,
     invalidated: bool = false,
@@ -79,11 +94,20 @@ const SourceQuery = struct {
     fn step(self: *SourceQuery, scheduler: *const Scheduler, storage: *const warehouses.State, now_ms: u64) Step {
         if (self.invalidated or (self.next_ready_ms != null and self.next_ready_ms.? <= now_ms) or self.topology_generation != storage.balance_topology.generation) return .invalidated;
         self.checked_ms = now_ms;
-        if (self.remaining == 0) return .done;
+        if (self.spatial) |*query| return switch (query.step()) {
+            .found => |candidate| .{ .found = candidate },
+            .skipped => .skipped,
+            .invalidated => .invalidated,
+            .done => .done,
+        };
+        if (self.remaining == 0 and self.cursor == 0) return .done;
         if (self.pending != 0) {
             const slot: u32 = @intCast((self.cursor - 1) * 64 + @ctz(self.pending));
             self.pending &= self.pending - 1;
-            self.remaining -= 1;
+            // Membership can change while a bounded query is paused. A new
+            // weaker source must not consume the original count and hide an
+            // older stronger source later in the row.
+            self.remaining -|= 1;
             return if (scheduler.nodes[slot].record) |record| .{ .found = balance.Node.fromRecord(record) } else .skipped;
         }
         if (self.cursor == scheduler.words) return .done;
@@ -117,6 +141,7 @@ pub const Scheduler = struct {
     selection_best: u32 = nil,
     selection_query: ?SourceQuery = null,
     selection_owner: u32 = nil,
+    destination_query: ?DestinationQuery = null,
     admission_turn: bool = false,
     stage: bool = false,
     maintenance_stage: u3 = 0,
@@ -197,6 +222,7 @@ pub const Scheduler = struct {
         if (!node.offer_linked) return;
         if (self.selection_cursor == slot) self.selection_cursor = node.offer_next;
         if (self.selection_best == slot) self.selection_best = nil;
+        if (self.destination_query != null and self.destination_query.?.owner == slot) self.destination_query = null;
         if (node.offer_previous != nil) self.nodes[node.offer_previous].offer_next = node.offer_next else self.offers.head = node.offer_next;
         if (node.offer_next != nil) self.nodes[node.offer_next].offer_previous = node.offer_previous else self.offers.tail = node.offer_previous;
         node.offer_linked = false;
@@ -402,12 +428,106 @@ pub const Scheduler = struct {
         const start = @as(usize, destination) * self.words;
         for (self.ranking_dirty, self.reverse[start..][0..self.words]) |*dirty, sources| dirty.* |= sources;
         self.stats.notification_words +|= self.words;
+        self.destinationChanged(destination);
     }
     fn rankingDirty(self: *const Scheduler, slot: u32) bool {
         return self.ranking_dirty[slot / 64] & mask(slot) != 0;
     }
     fn resetRanking(self: *Scheduler, slot: u32) void {
         self.ranking_dirty[slot / 64] &= ~mask(slot);
+    }
+    fn destinationLess(self: *const Scheduler, source: warehouses.Record, a: warehouses.Record, b: warehouses.Record) bool {
+        return balance.destinationLess(self.destination_query.?.storage.world_size[0], balance.Node.fromRecord(source), .{ .node = balance.Node.fromRecord(a), .fill = balance.Fill.fromRecord(a) }, .{ .node = balance.Node.fromRecord(b), .fill = balance.Fill.fromRecord(b) });
+    }
+    fn destinationChanged(self: *Scheduler, slot: u32) void {
+        const query = if (self.destination_query) |*query| query else return;
+        const node = &self.nodes[query.owner];
+        if (!node.offer_linked or query.generation != query.storage.balance_topology.generation or
+            self.forward[self.bit(query.owner, slot)] & mask(slot) == 0) return;
+        const source = node.record orelse return;
+        const candidate = self.nodes[slot].record orelse return;
+        const can_send = maySend(query.storage, source, candidate);
+        if (query.best == slot) {
+            const worsened = if (query.snapshot) |old| can_send and self.destinationLess(source, old, candidate) else false;
+            if (!can_send or worsened) {
+                // Only the actual winner can invalidate prior comparisons.
+                query.cursor = 0;
+                query.pending = 0;
+                query.verified = false;
+                query.best = if (can_send) slot else nil;
+                query.snapshot = if (can_send) candidate else null;
+                self.selection_query = null;
+            } else {
+                query.snapshot = candidate;
+                // A normal receiver's changed fill can change which normal
+                // suppliers are ready. Directed ready demand keeps its rank.
+                if (candidate.role == .normal) self.selection_query = null;
+            }
+            return;
+        }
+        if (!can_send) return;
+        const better = if (query.best == nil) true else blk: {
+            const current = self.nodes[query.best].record orelse break :blk true;
+            break :blk !maySend(query.storage, source, current) or self.destinationLess(source, candidate, current);
+        };
+        if (better) {
+            query.best = slot;
+            query.snapshot = candidate;
+            node.offer = slot;
+            node.offer_blocked_by = nil;
+            self.selection_query = null;
+        }
+    }
+    fn activeDestinationQuery(self: *const Scheduler, storage: *const warehouses.State, slot: u32, now_ms: u64) bool {
+        const query = self.destination_query orelse return false;
+        const node = &self.nodes[slot];
+        const source = node.record orelse return false;
+        return query.owner == slot and node.offer_linked and query.generation == storage.balance_topology.generation and
+            node.generation != null and node.generation.? == query.generation and source.enabled and source.stock > 0 and
+            source.role != .requesting and source.next_warehouse_dispatch_ms <= now_ms;
+    }
+    const DestinationStep = enum { pending, ready, empty, invalidated };
+    fn stepDestination(self: *Scheduler, storage: *const warehouses.State, slot: u32) DestinationStep {
+        if (self.destination_query == null or self.destination_query.?.owner != slot) {
+            self.destination_query = .{ .owner = slot, .storage = storage, .generation = storage.balance_topology.generation, .best = self.nodes[slot].offer, .snapshot = self.nodes[self.nodes[slot].offer].record };
+            self.selection_query = null;
+            return .pending;
+        }
+        const query = &self.destination_query.?;
+        if (query.generation != storage.balance_topology.generation) return .invalidated;
+        const source = self.nodes[slot].record orelse return .invalidated;
+        if (!query.verified) {
+            if (query.pending != 0) {
+                const other: u32 = @intCast((query.cursor - 1) * 64 + @ctz(query.pending));
+                query.pending &= query.pending - 1;
+                const candidate = self.nodes[other].record orelse return .pending;
+                if (!maySend(storage, source, candidate)) return .pending;
+                const better = if (query.best == nil) true else blk: {
+                    const current = self.nodes[query.best].record orelse break :blk true;
+                    break :blk !maySend(storage, source, current) or self.destinationLess(source, candidate, current);
+                };
+                if (better) {
+                    query.best = other;
+                    query.snapshot = candidate;
+                    self.nodes[slot].offer = other;
+                    self.nodes[slot].offer_blocked_by = nil;
+                    self.selection_query = null;
+                }
+                return .pending;
+            }
+            if (query.cursor < self.words) {
+                query.pending = self.forward[@as(usize, slot) * self.words + query.cursor];
+                query.cursor += 1;
+                return .pending;
+            }
+            query.verified = true;
+            self.resetRanking(slot);
+        }
+        if (query.best == nil) return .empty;
+        const destination = self.nodes[query.best].record orelse return .empty;
+        if (!maySend(storage, source, destination)) return .pending;
+        self.nodes[slot].offer = query.best;
+        return .ready;
     }
     fn maySend(storage: *const warehouses.State, source: warehouses.Record, destination: warehouses.Record) bool {
         if (!balance.eligiblePair(storage.world_size[0], balance.Node.fromRecord(source), balance.Node.fromRecord(destination))) return false;
@@ -442,6 +562,14 @@ pub const Scheduler = struct {
         if (!source.enabled or source.stock == 0 or source.role == .requesting) {
             node.best = nil;
             self.finishWork(slot, storage, now_ms);
+            return;
+        }
+        if (source.next_warehouse_dispatch_ms > now_ms) {
+            // Cooling sources cannot compete now. Their single retained
+            // deadline defers cold geometry and destination ranking together.
+            node.again = false;
+            self.move(slot, .idle);
+            self.installDeadline(slot);
             return;
         }
         if (node.phase != .clear and node.generation != null and node.generation.? != storage.balance_topology.generation) node.phase = .begin;
@@ -521,11 +649,6 @@ pub const Scheduler = struct {
                 } else if (node.cursor < self.words) {
                     node.pending = self.forward[@as(usize, slot) * self.words + node.cursor];
                     node.cursor += 1;
-                } else if (self.rankingDirty(slot)) {
-                    node.cursor = 0;
-                    node.pending = 0;
-                    node.best = nil;
-                    self.resetRanking(slot);
                 } else self.finishWork(slot, storage, now_ms);
             },
         }
@@ -570,7 +693,7 @@ pub const Scheduler = struct {
     }
     fn validOffer(self: *const Scheduler, storage: *const warehouses.State, slot: u32, now_ms: u64) bool {
         const node = &self.nodes[slot];
-        if (self.rankingDirty(slot) or !node.offer_linked or node.generation == null or node.generation.? != storage.balance_topology.generation) return false;
+        if (!node.offer_linked or node.generation == null or node.generation.? != storage.balance_topology.generation) return false;
         const source = node.record orelse return false;
         const destination = self.nodes[node.offer].record orelse return false;
         return source.next_warehouse_dispatch_ms <= now_ms and maySend(storage, source, destination);
@@ -593,13 +716,15 @@ pub const Scheduler = struct {
     /// offer. Only a stronger, physically ready contender needs to finish its
     /// retained destination choice. Unknown normal-neighbor edges are not offers.
     fn sourceRole(record: warehouses.Record) ?usize {
+        if (!record.enabled or record.stock == 0) return null;
         return switch (record.role) {
             .normal => 0,
             .providing => 1,
             else => null,
         };
     }
-    // Material/role membership is stable through stock and cooldown churn.
+    // Material/role membership includes enabled warehouses with physical
+    // stock. Cooldown changes keep their place and never rebuild geometry.
     // Candidate records stay live; only a genuinely stronger ready peer can
     // invalidate the one active query after its cursor has passed that peer.
     fn sourceChanged(self: *Scheduler, slot: u32, before: ?warehouses.Record, after: ?warehouses.Record) void {
@@ -655,7 +780,16 @@ pub const Scheduler = struct {
         for (0..2) |role| if (roles & (@as(u2, 1) << @as(u1, @intCast(role))) != 0) {
             count += self.source_counts[material][role];
         };
-        return .{ .material = material, .roles = roles, .owner = owner, .storage = storage, .topology_generation = storage.balance_topology.generation, .world_width = storage.world_size[0], .checked_ms = now_ms, .remaining = count - 1 };
+        var result: SourceQuery = .{ .material = material, .roles = roles, .owner = owner, .storage = storage, .topology_generation = storage.balance_topology.generation, .world_width = storage.world_size[0], .checked_ms = now_ms, .remaining = count - 1 };
+        // The existing geometry index is cheaper when many stocked suppliers
+        // live far away. Its narrowest slab gives an exact step-count bound;
+        // otherwise the role/material row avoids inspecting nearby receivers.
+        const spatial = storage.balance_topology.query(geometry.warehouseCenter(storage.world_size[0], destination.geometry), balance.range_squared);
+        var spatial_count: usize = 0;
+        for (spatial.spans.values) |span| spatial_count += span.end - span.first;
+        const source_bound = if (count <= 1) 0 else count - 1 + self.words;
+        if (spatial_count < source_bound) result.spatial = spatial;
+        return result;
     }
     fn checkCompetitor(self: *Scheduler, storage: *const warehouses.State, owner: u32, candidate: balance.Node, now_ms: u64) bool {
         const source = self.nodes[owner].record.?;
@@ -795,7 +929,23 @@ pub const Scheduler = struct {
                     }
                 } else {
                     const slot = self.selection_best;
-                    if (slot != nil and self.validOffer(storage, slot, now_ms)) {
+                    if (slot != nil and (self.validOffer(storage, slot, now_ms) or self.activeDestinationQuery(storage, slot, now_ms))) {
+                        switch (self.stepDestination(storage, slot)) {
+                            .pending => {
+                                count += 1;
+                                continue;
+                            },
+                            .empty, .invalidated => {
+                                self.destination_query = null;
+                                self.selection_query = null;
+                                self.selecting = false;
+                                self.removeOffer(slot);
+                                self.wake(slot);
+                                count += 1;
+                                continue;
+                            },
+                            .ready => {},
+                        }
                         const source = self.nodes[slot].record.?;
                         const destination = self.nodes[self.nodes[slot].offer].record.?;
                         const generation = self.nodes[slot].generation.?;
@@ -1386,7 +1536,7 @@ test "warehouse haul scheduler changed contender cannot leave a held offer perma
     try world.idle(.{ .examinations = 1 });
 }
 
-test "warehouse haul scheduler nearer restock invalidates an already examined competitor" {
+test "warehouse haul scheduler nearer restock invalidates an exhausted competitor query" {
     var world = try TestWorld.init(3);
     defer world.deinit();
     const requester = try world.add(100, 100, .{ 1, 1 }, .requesting, 4);
@@ -1401,7 +1551,7 @@ test "warehouse haul scheduler nearer restock invalidates an already examined co
         if (world.scheduler.selection_query) |query| {
             if (query.owner == far_slot and query.remaining == 0) break;
         }
-    } else return error.CompetitorWasNotExamined;
+    } else return error.CompetitorQueryDidNotExhaust;
     try std.testing.expectEqual(@as(usize, 0), world.seen.items.len);
     world.setStock(near, 1);
     try std.testing.expect(world.scheduler.selection_query.?.invalidated);
@@ -1446,5 +1596,79 @@ test "warehouse haul scheduler competitor query survives ordinary clock progress
         try std.testing.expectEqual(@as(usize, 1), world.seen.items.len);
         try std.testing.expect(world.seen.items[0].source.eql(if (near_cooling) near else far));
         try std.testing.expect(world.scheduler.stats.max_turn_examinations <= 1);
+    }
+}
+
+test "warehouse haul scheduler sparse competitor search skips dormant providers and uses local geometry for distant stock" {
+    const distant_count = 4094;
+    const budget: Budget = .{ .examinations = 31, .starts = 1 };
+    var world = try TestWorld.init(distant_count + 2);
+    defer world.deinit();
+    const source = try world.add(100, 100, .{ 1, 1 }, .providing, 1);
+    const requester = try world.add(120, 100, .{ 1, 1 }, .requesting, 0);
+    var distant: [distant_count]Identity = undefined;
+    for (&distant, 0..) |*identity, index| {
+        identity.* = try world.add(20000 + @as(u32, @intCast(index % 64)) * 4, 20000 + @as(u32, @intCast(index / 64)) * 4, .{ 1, 1 }, .providing, @intCast(index % 2));
+        if (index % 2 != 0) {
+            const before = world.storage.get(identity.*).?;
+            _ = try world.storage.getPtr(identity.*).?.setEnabled(false);
+            world.notify(before);
+        }
+    }
+    try world.idle(budget);
+    try std.testing.expectEqual(@as(usize, 1), world.seen.items.len);
+    try std.testing.expect(world.seen.items[0].destination.eql(requester));
+    try std.testing.expectEqual(@as(u64, 1), world.scheduler.stats.competitor_examinations);
+    const first_competitors = world.scheduler.stats.competitor_examinations;
+    world.now_ms = 1000;
+    world.setStock(source, 1);
+    try world.idle(budget);
+    const dormant_competitors = world.scheduler.stats.competitor_examinations - first_competitors;
+    try std.testing.expectEqual(@as(usize, 2), world.seen.items.len);
+    try std.testing.expectEqual(@as(u64, 1), dormant_competitors);
+    // Stocking distant enabled peers makes them legitimate source-index
+    // members. The existing narrow spatial slab still contains only the two
+    // local warehouses, so the departure need not inspect those 2,047 peers.
+    const before_stocked = world.scheduler.stats.competitor_examinations;
+    for (distant, 0..) |identity, index| if (index % 2 == 0) world.setStock(identity, 1);
+    world.now_ms = 2000;
+    world.setStock(source, 1);
+    for (0..100_000) |_| {
+        world.turn(budget);
+        if (world.seen.items.len == 3) break;
+    } else return error.SparseLocalSupplierStarved;
+    const stocked_competitors = world.scheduler.stats.competitor_examinations - before_stocked;
+    try std.testing.expect(world.seen.items[2].source.eql(source));
+    try std.testing.expect(world.seen.items[2].destination.eql(requester));
+    try std.testing.expect(stocked_competitors <= 4);
+    try std.testing.expect(world.scheduler.stats.max_turn_examinations <= budget.examinations);
+    std.debug.print("\nwarehouse haul sparse warehouses=4096 dormant_providers={d} dormant_departure_competitors={d} stocked_distant_providers={d} stocked_departure_competitors={d}\n", .{ distant_count, dormant_competitors, distant_count / 2, stocked_competitors });
+}
+
+test "warehouse haul scheduler stable best progresses through hot normal and farther requester readiness churn" {
+    inline for (.{ false, true }) |requester_churn| {
+        var world = try TestWorld.init(514);
+        defer world.deinit();
+        const source = try world.add(100, 100, .{ 1, 1 }, .providing, 1);
+        const near = try world.add(120, 100, .{ 1, 1 }, .requesting, 0);
+        var hot: Identity = undefined;
+        for (0..511) |index| {
+            const id = try world.add(200 + @as(u32, @intCast(index % 32)) * 4, 100 + @as(u32, @intCast(index / 32)) * 4, .{ 1, 1 }, if (requester_churn) .requesting else .normal, 4);
+            if (index == 0) hot = id;
+            if (!requester_churn) {
+                const before = world.storage.get(id).?;
+                world.storage.getPtr(id).?.next_warehouse_dispatch_ms = 1_000_000;
+                world.notify(before);
+            }
+        }
+        for (0..2000) |turn| {
+            world.setStock(hot, @as(u16, if (requester_churn) 3 else 4) + @as(u16, @intCast(turn % 2)));
+            world.turn(.{ .examinations = 256, .starts = 1 });
+            if (world.seen.items.len != 0) break;
+        } else return error.UncompetitiveChurnStarvedStableBest;
+        try std.testing.expect(world.seen.items[0].source.eql(source));
+        try std.testing.expect(world.seen.items[0].destination.eql(near));
+        try std.testing.expect(world.scheduler.stats.max_turn_examinations <= 256);
+        std.debug.print("\nwarehouse haul stable best requester_churn={} examinations={d}\n", .{ requester_churn, world.scheduler.stats.examinations });
     }
 }
