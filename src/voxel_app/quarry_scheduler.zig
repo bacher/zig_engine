@@ -33,6 +33,10 @@ pub const Stats = struct {
     quarry_turns: u64 = 0,
     attempts: u64 = 0,
     starts: u64 = 0,
+    /// Bounded reverse-edge visits made by another ready admission class.
+    offer_examinations: u64 = 0,
+    arrival_lookup_examinations: u64 = 0,
+    max_turn_arrival_lookup_examinations: usize = 0,
     read_blocks: u64 = 0,
     capacity_blocks: u64 = 0,
     failures: u64 = 0,
@@ -49,12 +53,18 @@ pub const Attempt = union(enum) {
     no_slot,
     stopped,
     paused,
+    /// A bounded arrival-time preference query has more known peers to visit.
+    arrival_pending,
+    /// Another ready supplier accepted the contested unit in this callback.
+    arrival_dispatched,
     read,
     retry: anyerror,
     capacity,
     failed: anyerror,
 };
 pub const Wait = enum(u8) { idle, ready, read, retry, capacity, failed };
+pub const OfferQuery = struct { destination: warehouses.Identity, cursor: usize = 0 };
+pub const OfferStep = union(enum) { candidate: jobs.Start, skipped, done };
 const wait_count = @typeInfo(Wait).@"enum".fields.len;
 const Queue = struct { head: u32 = nil, tail: u32 = nil };
 const Link = struct { linked: bool = false, previous: u32 = nil, next: u32 = nil };
@@ -204,6 +214,9 @@ pub const Scheduler = struct {
     /// A coarse caller-supplied awake-clock stamp. Enqueues need no clock read,
     /// lock or per-object timer. Only the two FIFO heads are sampled for overload.
     ready_stamp_ms: u64 = 0,
+    /// Ordinary quarry selection retains its existing indivisible warm lookup;
+    /// charge it separately and yield before starting another large lookup.
+    arrival_lookup_examinations: usize = 0,
 
     /// Prepare bounded metadata capacity before starting the authority. Afterwards
     /// stock/lifecycle notifications allocate nothing, including at saturation.
@@ -341,6 +354,74 @@ pub const Scheduler = struct {
         return if (first) |value| @min(value, second orelse value) else second;
     }
 
+    /// One retained local edge per step, without discovery, allocation, terrain
+    /// preparation or a reservation. Only a concrete awake FIFO source can be
+    /// offered. The owner still checks its ordinary chosen destination, warm
+    /// geometry, physical readiness and admission headroom before acceptance.
+    pub fn readyOfferStep(self: *Scheduler, state: *const zones.State, storage: *const warehouses.State, query: *OfferQuery) OfferStep {
+        const destination = storage.get(query.destination) orelse return .done;
+        if (destination.role != .normal or !destination.enabled or destination.demand() != 1 or !destination.canAdd(1) or
+            storage.delivery_state.records.count() >= storage.delivery_state.record_limit) return .done;
+        const destination_slot = self.by_destination.get(query.destination.id) orelse return .done;
+        const retained = &self.destinations[destination_slot];
+        if (retained.record == null or !retained.record.?.identity.eql(query.destination) or query.cursor >= retained.quarries.items.len) return .done;
+        const id = retained.quarries.items[query.cursor];
+        query.cursor += 1;
+        self.stats.offer_examinations +|= 1;
+        if (id == 0 or id > self.quarries.items.len) return .skipped;
+        const quarry = &self.quarries.items[@intCast(id - 1)];
+        const material = materialIndex(destination.material);
+        const source_index = quarry.heads[material];
+        if (source_index == nil) return .skipped;
+        const cell = quarry.sources.items[source_index].cell;
+        const start: jobs.Start = .{ .id = storage.delivery_state.next_id, .quarry = id, .cell = cell };
+        return if (self.readyOffer(state, storage, start, query.destination)) .{ .candidate = start } else .skipped;
+    }
+
+    /// Revalidate a borrowed offer in constant time after a resumable lookup.
+    /// A source that parked, changed FIFO position/layer or lost its slot no
+    /// longer competes with another ready supplier.
+    pub fn readyOffer(self: *const Scheduler, state: *const zones.State, storage: *const warehouses.State, start: jobs.Start, destination_id: warehouses.Identity) bool {
+        const destination = storage.get(destination_id) orelse return false;
+        if (destination.role != .normal or !destination.enabled or destination.demand() != 1 or !destination.canAdd(1) or
+            storage.delivery_state.records.count() >= storage.delivery_state.record_limit or start.quarry == 0 or start.quarry > self.quarries.items.len) return false;
+        const quarry = &self.quarries.items[@intCast(start.quarry - 1)];
+        if (quarry.queue != .ready or quarry.layer == null) return false;
+        const record = state.get(start.quarry) orelse return false;
+        if (!record.enabled or state.highestOccupiedLayer(record.id) != quarry.layer or
+            storage.quarry_work.get(record.id).extracting >= jobs.slotLimit(record.bounds)) return false;
+        const material = materialIndex(destination.material);
+        const source_index = quarry.heads[material];
+        if (!quarry.awake.isSet(material) or source_index == nil or !std.meta.eql(quarry.sources.items[source_index].cell, start.cell)) return false;
+        const source = state.cellAt(start.cell) orelse return false;
+        const yielded = outcome.forSource(source.material) orelse return false;
+        return start.cell[2] == quarry.layer.? and yielded.material == destination.material;
+    }
+
+    pub fn chargeArrivalLookup(self: *Scheduler, work: usize) void {
+        self.arrival_lookup_examinations +|= work;
+    }
+
+    /// An externally selected quarry still owns its ordinary source and wait
+    /// queues. Apply the real admission result once, including read/failure
+    /// parking, so an unsuccessful faster offer releases healthy alternatives.
+    pub fn applyOfferAttempt(self: *Scheduler, a: std.mem.Allocator, state: *const zones.State, start: jobs.Start, result: Attempt) bool {
+        if (start.quarry == 0 or start.quarry > self.quarries.items.len) return false;
+        const slot: u32 = @intCast(start.quarry - 1);
+        const quarry = &self.quarries.items[slot];
+        for (quarry.heads, 0..) |source_index, material| {
+            if (source_index == nil or !std.meta.eql(quarry.sources.items[source_index].cell, start.cell)) continue;
+            const layer = quarry.layer orelse return false;
+            self.moveQuarry(slot, .idle);
+            quarry.material_cursor = (material + 1) % material_count;
+            self.stats.quarry_turns +|= 1;
+            self.stats.attempts +|= 1;
+            self.finishAttempt(a, state, slot, source_index, material, layer, result);
+            return true;
+        }
+        return false;
+    }
+
     /// Both discovery and acceptance yield to the owner after a bounded turn.
     /// The owner runs due obligations and client commands between these turns.
     pub fn run(self: *Scheduler, a: std.mem.Allocator, state: *const zones.State, storage: *const warehouses.State, budget: Budget, context: anytype, comptime start: anytype) bool {
@@ -348,8 +429,9 @@ pub const Scheduler = struct {
         var starts: usize = 0;
         var retry = false;
         self.retry_requested = false;
+        self.arrival_lookup_examinations = 0;
         var empty_stages: u8 = 0;
-        while (examinations < budget.examinations and empty_stages < 4) {
+        while (examinations < budget.examinations and self.arrival_lookup_examinations < budget.examinations and empty_stages < 4) {
             const stage = self.stage;
             self.stage = (self.stage + 1) % 4;
             var progressed = false;
@@ -441,7 +523,7 @@ pub const Scheduler = struct {
                         continue;
                     };
                     if (result) |attempt| switch (attempt) {
-                        .accepted => starts += 1,
+                        .accepted, .arrival_dispatched => starts += 1,
                         .retry => retry = true,
                         else => {},
                     };
@@ -455,6 +537,8 @@ pub const Scheduler = struct {
             } else empty_stages += 1;
         }
         self.stats.examinations +|= examinations;
+        self.stats.arrival_lookup_examinations +|= self.arrival_lookup_examinations;
+        self.stats.max_turn_arrival_lookup_examinations = @max(self.stats.max_turn_arrival_lookup_examinations, self.arrival_lookup_examinations);
         self.stats.max_turn_examinations = @max(self.stats.max_turn_examinations, examinations);
         self.stats.max_turn_starts = @max(self.stats.max_turn_starts, starts);
         return retry or self.retry_requested;
@@ -556,6 +640,12 @@ pub const Scheduler = struct {
         }
         self.stats.attempts +|= 1;
         const result: Attempt = start(context, jobs.Start{ .id = storage.delivery_state.next_id, .quarry = record.id, .cell = cell });
+        self.finishAttempt(a, state, slot, source_index, material, layer.?, result);
+        return result;
+    }
+
+    fn finishAttempt(self: *Scheduler, a: std.mem.Allocator, state: *const zones.State, slot: u32, source_index: u32, material: usize, layer: u32, result: Attempt) void {
+        const quarry = &self.quarries.items[slot];
         switch (result) {
             .accepted => {
                 self.stats.starts +|= 1;
@@ -589,16 +679,15 @@ pub const Scheduler = struct {
                 self.waitSource(slot, source_index, .failed);
             },
             .no_slot, .stopped => {},
-            .paused => self.moveQuarry(slot, .ready),
+            .paused, .arrival_pending, .arrival_dispatched => self.moveQuarry(slot, .ready),
         }
-        if (result != .capacity and result != .stopped and result != .no_slot and result != .paused) {
-            const highest = state.highestOccupiedLayer(record.id);
+        if (result != .capacity and result != .stopped and result != .no_slot and result != .paused and result != .arrival_pending and result != .arrival_dispatched) {
+            const highest = state.highestOccupiedLayer(@as(zones.Id, slot) + 1);
             if (highest == null) {
                 self.resetLayer(a, slot, null);
                 self.moveQuarry(slot, .idle);
             } else if (highest != layer or (!quarry.scanned and !quarry.index_retry) or quarry.hasSource() or quarry.forcedSource() != null) self.moveQuarry(slot, .ready) else if (quarry.index_retry) self.moveQuarry(slot, .retry);
         }
-        return result;
     }
 
     fn resetLayer(self: *Scheduler, a: std.mem.Allocator, slot: u32, layer: ?u32) void {
@@ -792,6 +881,18 @@ const TestWorld = struct {
         self.scheduler.warehouseChanged(record);
         return record;
     }
+    fn retainOffer(self: *TestWorld, record: zones.Record, destination: warehouses.Identity, cells: []const zones.Cell) !void {
+        std.debug.assert(record.id == self.scheduler.quarries.items.len + 1);
+        var retained: Quarry = .{ .layer = cells[0][2], .scanned = true };
+        errdefer retained.sources.deinit(a);
+        for (cells) |cell| try retained.append(a, cell, outcome.forSource(self.zones_state.cellAt(cell).?.material).?.material);
+        try self.scheduler.quarries.append(a, retained);
+        retained.sources = .empty;
+        self.scheduler.moveQuarry(@intCast(record.id - 1), .ready);
+        const target = &self.scheduler.destinations[self.scheduler.by_destination.get(destination.id).?];
+        try target.quarries.append(a, record.id);
+        target.linked_through = self.scheduler.quarries.items.len;
+    }
     fn accept(self: *TestWorld, start: jobs.Start) Attempt {
         if (self.blocked == start.quarry) return .read;
         const selected = (self.cache.select(a, &self.zones_state, &self.warehouse_state, start.quarry, start.cell) catch |err| return .{ .retry = err }) orelse return .no_destination;
@@ -837,6 +938,165 @@ const TestWorld = struct {
         return error.SchedulerDidNotIdle;
     }
 };
+
+test "quarry ready offers visit one local edge without extracting and apply real attempts through ordinary source waits" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    const quarry = try world.quarry(.{ 450, 450, 20 }, 2, .stone);
+    const destination = try world.warehouse(.{ 500, 450, 20 }, .crushed_stone, 1);
+    try world.warehouse_state.getPtr(destination.identity).?.put(.crushed_stone, 3);
+    world.scheduler.warehouseChanged(world.warehouse_state.get(destination.identity).?);
+    const first = quarry.bounds.min;
+    const second: zones.Cell = .{ first[0] + 1, first[1], first[2] };
+    try world.retainOffer(quarry, destination.identity, &.{ first, second });
+
+    var query: OfferQuery = .{ .destination = destination.identity };
+    const offered = world.scheduler.readyOfferStep(&world.zones_state, &world.warehouse_state, &query).candidate;
+    try std.testing.expect(world.scheduler.readyOffer(&world.zones_state, &world.warehouse_state, offered, destination.identity));
+    try std.testing.expectEqual(first, offered.cell);
+    try std.testing.expectEqual(@as(usize, 1), query.cursor);
+    try std.testing.expectEqual(@as(u64, 1), world.scheduler.stats.offer_examinations);
+    try std.testing.expectEqual(@as(u64, 0), world.scheduler.stats.attempts);
+    try std.testing.expectEqual(@as(u64, 1), world.warehouse_state.delivery_state.next_id);
+    try std.testing.expectEqual(@as(u16, 0), world.warehouse_state.get(destination.identity).?.incoming);
+    try std.testing.expectEqual(@as(u32, 0), world.warehouse_state.quarry_work.get(quarry.id).extracting);
+    try std.testing.expect(world.zones_state.cellAt(first) != null);
+    try std.testing.expectEqual(OfferStep.done, world.scheduler.readyOfferStep(&world.zones_state, &world.warehouse_state, &query));
+
+    world.blocked = quarry.id;
+    const blocked = world.accept(offered);
+    try std.testing.expectEqual(Attempt.read, blocked);
+    try std.testing.expect(world.scheduler.applyOfferAttempt(TestWorld.a, &world.zones_state, offered, blocked));
+    try std.testing.expect(!world.scheduler.readyOffer(&world.zones_state, &world.warehouse_state, offered, destination.identity));
+    query.cursor = 0;
+    const healthy = world.scheduler.readyOfferStep(&world.zones_state, &world.warehouse_state, &query).candidate;
+    try std.testing.expectEqual(second, healthy.cell);
+    world.blocked = null;
+    const accepted = world.accept(healthy);
+    try std.testing.expectEqual(Attempt.accepted, accepted);
+    try std.testing.expect(world.scheduler.applyOfferAttempt(TestWorld.a, &world.zones_state, healthy, accepted));
+    try std.testing.expect(!world.scheduler.applyOfferAttempt(TestWorld.a, &world.zones_state, healthy, accepted));
+    try std.testing.expectEqual(@as(u64, 1), world.scheduler.stats.starts);
+    try std.testing.expectEqual(@as(u64, 1), world.scheduler.stats.read_blocks);
+    try std.testing.expectEqual(@as(u16, 1), world.warehouse_state.get(destination.identity).?.incoming);
+    try std.testing.expect(world.zones_state.cellAt(first) != null);
+    try std.testing.expect(world.zones_state.cellAt(second) == null);
+    query.cursor = 0;
+    try std.testing.expectEqual(OfferStep.done, world.scheduler.readyOfferStep(&world.zones_state, &world.warehouse_state, &query));
+
+    // A later completed read wakes the same retained source through its
+    // ordinary queue after new demand opens; the offer consumed no promise.
+    try world.finishAll();
+    _ = try world.warehouse_state.getPtr(destination.identity).?.take(1);
+    world.scheduler.warehouseChanged(world.warehouse_state.get(destination.identity).?);
+    world.scheduler.wakeWaiters(.read);
+    try world.idle(.{});
+    try std.testing.expectEqual(@as(u64, 2), world.scheduler.stats.starts);
+    try std.testing.expect(world.zones_state.cellAt(first) == null);
+    try world.warehouse_state.validate(TestWorld.a);
+}
+
+test "quarry ready offers skip unknown blocked stopped occupied and stale sources and only cover a normal last unit" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    const quarry = try world.quarry(.{ 450, 450, 20 }, 1, .stone);
+    const destination = try world.warehouse(.{ 500, 450, 20 }, .crushed_stone, 1);
+    const target = world.warehouse_state.getPtr(destination.identity).?;
+    try target.put(.crushed_stone, 3);
+    world.scheduler.warehouseChanged(target.*);
+    var query: OfferQuery = .{ .destination = destination.identity };
+    try std.testing.expectEqual(OfferStep.done, world.scheduler.readyOfferStep(&world.zones_state, &world.warehouse_state, &query));
+    try world.retainOffer(quarry, destination.identity, &.{quarry.bounds.min});
+    for ([_]Wait{ .idle, .read, .retry, .capacity, .failed }) |wait| {
+        world.scheduler.moveQuarry(0, wait);
+        query.cursor = 0;
+        try std.testing.expectEqual(OfferStep.skipped, world.scheduler.readyOfferStep(&world.zones_state, &world.warehouse_state, &query));
+    }
+    world.scheduler.moveQuarry(0, .ready);
+    _ = try world.zones_state.setEnabled(quarry.id, false);
+    query.cursor = 0;
+    try std.testing.expectEqual(OfferStep.skipped, world.scheduler.readyOfferStep(&world.zones_state, &world.warehouse_state, &query));
+    _ = try world.zones_state.setEnabled(quarry.id, true);
+    try world.warehouse_state.quarry_work.prepare(TestWorld.a, quarry.id);
+    world.warehouse_state.quarry_work.counts.putAssumeCapacity(quarry.id, .{ .extracting = 1 });
+    query.cursor = 0;
+    try std.testing.expectEqual(OfferStep.skipped, world.scheduler.readyOfferStep(&world.zones_state, &world.warehouse_state, &query));
+    _ = world.warehouse_state.quarry_work.counts.remove(quarry.id);
+    for ([_]warehouses.Role{ .providing, .requesting }) |role| {
+        _ = try target.setRole(role);
+        query.cursor = 0;
+        try std.testing.expectEqual(OfferStep.done, world.scheduler.readyOfferStep(&world.zones_state, &world.warehouse_state, &query));
+    }
+    _ = try target.setRole(.normal);
+    _ = try target.take(1);
+    query.cursor = 0;
+    try std.testing.expectEqual(OfferStep.done, world.scheduler.readyOfferStep(&world.zones_state, &world.warehouse_state, &query));
+    try target.put(.crushed_stone, 1);
+    _ = try target.setEnabled(false);
+    query.cursor = 0;
+    try std.testing.expectEqual(OfferStep.done, world.scheduler.readyOfferStep(&world.zones_state, &world.warehouse_state, &query));
+    _ = try target.setEnabled(true);
+    const limit = world.warehouse_state.delivery_state.record_limit;
+    world.warehouse_state.delivery_state.record_limit = 0;
+    query.cursor = 0;
+    try std.testing.expectEqual(OfferStep.done, world.scheduler.readyOfferStep(&world.zones_state, &world.warehouse_state, &query));
+    world.warehouse_state.delivery_state.record_limit = limit;
+    try std.testing.expect(world.zones_state.removeCell(quarry.bounds.min));
+    query.cursor = 0;
+    try std.testing.expectEqual(OfferStep.skipped, world.scheduler.readyOfferStep(&world.zones_state, &world.warehouse_state, &query));
+}
+
+test "quarry arrival arbitration yields retain the concrete source and charge an external dispatch against the turn" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    const quarry = try world.quarry(.{ 450, 450, 20 }, 1, .stone);
+    const destination = try world.warehouse(.{ 500, 450, 20 }, .crushed_stone, 1);
+    try world.retainOffer(quarry, destination.identity, &.{quarry.bounds.min});
+    const Context = struct {
+        calls: usize = 0,
+        fn start(self: *@This(), _: jobs.Start) Attempt {
+            self.calls += 1;
+            return .arrival_dispatched;
+        }
+    };
+    var context: Context = .{};
+    _ = world.scheduler.run(TestWorld.a, &world.zones_state, &world.warehouse_state, .{ .examinations = 128, .starts = 1 }, &context, Context.start);
+    try std.testing.expectEqual(@as(usize, 1), context.calls);
+    try std.testing.expectEqual(@as(usize, 1), world.scheduler.stats.max_turn_starts);
+    try std.testing.expectEqual(@as(u64, 0), world.scheduler.stats.starts);
+    try std.testing.expect(world.scheduler.quarries.items[0].heads[materialIndex(.crushed_stone)] != nil);
+    const start: jobs.Start = .{ .id = 1, .quarry = quarry.id, .cell = quarry.bounds.min };
+    try std.testing.expect(world.scheduler.applyOfferAttempt(TestWorld.a, &world.zones_state, start, .arrival_pending));
+    try std.testing.expectEqual(Wait.ready, world.scheduler.quarries.items[0].queue);
+    try std.testing.expect(world.zones_state.cellAt(quarry.bounds.min) != null);
+}
+
+test "quarry ordinary indivisible arrival lookups charge their real work and yield before another lookup" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    const quarry = try world.quarry(.{ 450, 450, 20 }, 1, .stone);
+    const destination = try world.warehouse(.{ 500, 450, 20 }, .crushed_stone, 1);
+    try world.retainOffer(quarry, destination.identity, &.{quarry.bounds.min});
+    const Context = struct {
+        scheduler: *Scheduler,
+        calls: usize = 0,
+        fn start(self: *@This(), _: jobs.Start) Attempt {
+            self.calls += 1;
+            self.scheduler.chargeArrivalLookup(1024);
+            return .arrival_pending;
+        }
+    };
+    var context: Context = .{ .scheduler = &world.scheduler };
+    const budget: Budget = .{ .examinations = 17, .starts = 1 };
+    _ = world.scheduler.run(TestWorld.a, &world.zones_state, &world.warehouse_state, budget, &context, Context.start);
+    try std.testing.expectEqual(@as(usize, 1), context.calls);
+    try std.testing.expectEqual(@as(u64, 1024), world.scheduler.stats.arrival_lookup_examinations);
+    try std.testing.expectEqual(@as(usize, 1024), world.scheduler.stats.max_turn_arrival_lookup_examinations);
+    try std.testing.expect(world.scheduler.stats.max_turn_examinations <= budget.examinations);
+    _ = world.scheduler.run(TestWorld.a, &world.zones_state, &world.warehouse_state, budget, &context, Context.start);
+    try std.testing.expectEqual(@as(usize, 2), context.calls);
+    try std.testing.expectEqual(@as(u64, 2048), world.scheduler.stats.arrival_lookup_examinations);
+}
 
 test "automatic quarry overload samples individual FIFO age without ageing blocked waits or healthy turnover" {
     const a = std.testing.allocator;

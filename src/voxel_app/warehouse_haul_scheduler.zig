@@ -31,6 +31,9 @@ pub const Stats = struct {
     max_turn_starts: usize = 0,
     stock_claimant_examinations: u64 = 0,
     stock_preference_examinations: u64 = 0,
+    arrival_offer_examinations: u64 = 0,
+    arrival_lookup_examinations: u64 = 0,
+    max_turn_arrival_lookup_examinations: usize = 0,
 };
 pub const Attempt = union(enum) { accepted, changed, capacity, paused, stock_pending, stock_dispatched, retry: anyerror, failed: anyerror };
 pub const StockCandidate = struct { start: jobs.Start, proof: balance.NeighborProof };
@@ -38,6 +41,8 @@ pub const StockPreference = struct { preferred: bool, examinations: usize };
 pub const StockPreferenceStep = union(enum) { pending, preferred: StockCandidate, rejected: StockCandidate };
 pub const StockQuery = struct { source: Identity, cursor: usize = 0, pending: u64 = 0, minimum: usize = 0 };
 pub const StockStep = union(enum) { candidate: StockCandidate, skipped, done };
+pub const ProviderQuery = struct { destination: Identity, cursor: usize = 0, pending: u64 = 0 };
+pub const ProviderStep = union(enum) { candidate: StockCandidate, skipped, done };
 const Node = struct {
     record: ?warehouses.Record = null,
     queue: Wait = .idle,
@@ -56,6 +61,7 @@ const Node = struct {
     offer_previous: u32 = nil,
     offer_next: u32 = nil,
     offer_linked: bool = false,
+    offer_certificate: u32 = nil,
     offer_blocked_by: u32 = nil,
     wake_linked: bool = false,
     wake_next: u32 = nil,
@@ -195,6 +201,7 @@ pub const Scheduler = struct {
     ready_stamp_ms: u64 = 0,
     stats: Stats = .{},
     stock_verifier: ?StockVerifier = null,
+    arrival_lookup_examinations: usize = 0,
 
     pub fn init(a: std.mem.Allocator, limit: usize) !Scheduler {
         if (limit > warehouses.balance_pairs.max_warehouses) return error.OutOfMemory;
@@ -270,6 +277,7 @@ pub const Scheduler = struct {
         if (node.offer_previous != nil) self.nodes[node.offer_previous].offer_next = node.offer_next else self.offers.head = node.offer_next;
         if (node.offer_next != nil) self.nodes[node.offer_next].offer_previous = node.offer_previous else self.offers.tail = node.offer_previous;
         node.offer_linked = false;
+        node.offer_certificate = nil;
         node.offer = nil;
         node.offer_previous = nil;
         node.offer_next = nil;
@@ -280,6 +288,7 @@ pub const Scheduler = struct {
         node.offer = destination;
         node.offer_blocked_by = nil;
         node.offer_linked = true;
+        node.offer_certificate = if (node.best == destination and node.cursor == self.words and node.pending == 0 and !self.rankingDirty(slot)) destination else nil;
         node.offer_previous = self.offers.tail;
         if (self.offers.tail != nil) self.nodes[self.offers.tail].offer_next = slot else self.offers.head = slot;
         self.offers.tail = slot;
@@ -398,6 +407,57 @@ pub const Scheduler = struct {
 
     pub fn stockClaimants(_: *const Scheduler, source: Identity) StockQuery {
         return .{ .source = source };
+    }
+
+    /// A quarry borrows only concrete retained provider offers for this exact
+    /// receiver. Discovery, another preferred receiver and a dispatch deadline
+    /// cannot turn hypothetical supply into a reason to hold ready extraction.
+    pub fn stepReadyProvider(self: *Scheduler, storage: *const warehouses.State, now_ms: u64, query: *ProviderQuery) ProviderStep {
+        const receiver = self.by_id.get(query.destination.id) orelse return .done;
+        const destination = self.nodes[receiver].record orelse return .done;
+        if (!destination.identity.eql(query.destination) or destination.role != .normal or !directedReceiverReady(destination)) return .done;
+        if (self.source_counts[@intFromEnum(destination.material)][1] == 0) return .done;
+        if (query.pending != 0) {
+            self.stats.arrival_offer_examinations +|= 1;
+            const slot: u32 = @intCast((query.cursor - 1) * 64 + @ctz(query.pending));
+            query.pending &= query.pending - 1;
+            const node = &self.nodes[slot];
+            const source = node.record orelse return .skipped;
+            if (!self.readyProvider(storage, now_ms, source.identity, query.destination)) return .skipped;
+            return .{ .candidate = .{ .start = .{ .id = storage.delivery_state.next_id, .source = source.identity, .destination = destination.identity }, .proof = .{ .source = source.identity, .destination = destination.identity, .generation = node.generation.? } } };
+        }
+        if (query.cursor == self.words) return .done;
+        self.stats.arrival_offer_examinations +|= 1;
+        query.pending = self.reverse[@as(usize, receiver) * self.words + query.cursor] & self.source_roles[(@as(usize, @intFromEnum(destination.material)) * 2 + 1) * self.words + query.cursor];
+        query.cursor += 1;
+        return .skipped;
+    }
+
+    pub fn readyProvider(self: *const Scheduler, storage: *const warehouses.State, now_ms: u64, source_id: Identity, destination_id: Identity) bool {
+        const slot = self.by_id.get(source_id.id) orelse return false;
+        const receiver = self.by_id.get(destination_id.id) orelse return false;
+        const node = &self.nodes[slot];
+        const source = node.record orelse return false;
+        const destination = self.nodes[receiver].record orelse return false;
+        return source.identity.eql(source_id) and destination.identity.eql(destination_id) and source.role == .providing and destination.role == .normal and
+            node.offer == receiver and node.queue != .capacity and node.queue != .retry and node.queue != .failed and self.validOffer(storage, slot, now_ms);
+    }
+
+    /// Borrow an ordinary final destination certificate. A stale held offer
+    /// may advance its existing bounded check, but is not ready for an external
+    /// admission until that check has actually completed for this receiver.
+    pub fn verifyReadyProvider(self: *Scheduler, storage: *warehouses.State, now_ms: u64, source_id: Identity, destination_id: Identity) bool {
+        if (!self.readyProvider(storage, now_ms, source_id, destination_id)) return false;
+        const slot = self.by_id.get(source_id.id).?;
+        if (self.nodes[slot].offer_certificate == self.nodes[slot].offer and !self.rankingDirty(slot)) return true;
+        return self.stepDestination(storage, slot) == .ready and self.readyProvider(storage, now_ms, source_id, destination_id);
+    }
+
+    /// Nearest-destination selection is one indivisible warm-cache lookup, as
+    /// in construction. Debit its candidates separately and yield before
+    /// another callback once it consumed this turn's examination allowance.
+    pub fn chargeArrivalLookup(self: *Scheduler, work: usize) void {
+        self.arrival_lookup_examinations +|= work;
     }
 
     pub fn hasStockRequesters(self: *const Scheduler, identity: Identity) bool {
@@ -871,6 +931,7 @@ pub const Scheduler = struct {
             return .pending;
         }
         self.nodes[slot].offer = query.best;
+        self.nodes[slot].offer_certificate = query.best;
         return .ready;
     }
     fn maySend(storage: *const warehouses.State, source: warehouses.Record, destination: warehouses.Record) bool {
@@ -919,6 +980,7 @@ pub const Scheduler = struct {
         if (node.phase != .clear and node.generation != null and node.generation.? != storage.balance_topology.generation) node.phase = .begin;
         switch (node.phase) {
             .begin => {
+                node.offer_certificate = nil;
                 node.best = nil;
                 node.cursor = 0;
                 node.pending = 0;
@@ -1412,12 +1474,17 @@ pub const Scheduler = struct {
 
     pub fn run(self: *Scheduler, a: std.mem.Allocator, storage: *warehouses.State, now_ms: u64, budget: Budget, context: anytype, comptime start: anytype) bool {
         _ = a;
+        self.arrival_lookup_examinations = 0;
+        defer {
+            self.stats.arrival_lookup_examinations +|= self.arrival_lookup_examinations;
+            self.stats.max_turn_arrival_lookup_examinations = @max(self.stats.max_turn_arrival_lookup_examinations, self.arrival_lookup_examinations);
+        }
         if (!self.ready(now_ms)) return false;
         var count: usize = 0;
         var starts: usize = 0;
         var retry = false;
         const notification_words_before = self.stats.notification_words;
-        while (count < budget.examinations) {
+        while (count < budget.examinations and self.arrival_lookup_examinations < budget.examinations) {
             const maintenance_first = self.stage;
             self.stage = !self.stage;
             if (maintenance_first and self.stepMaintenance(now_ms)) {
@@ -3021,4 +3088,55 @@ test "warehouse haul scheduler stable joint receiver ratios preserve a long peer
     try std.testing.expect(world.scheduler.stats.competitor_examinations - examined < 2048);
     try std.testing.expect(world.scheduler.stats.max_turn_examinations <= 1);
     std.debug.print("\nwarehouse haul joint ratio query_bytes={d} added_bound_bytes={d} max_heap_entries={d}\n", .{ @sizeOf(SourceQuery), 2 * 4096 * @sizeOf(u16) + 2 * 64 * @sizeOf(u64) + @sizeOf(u16) + 6, warehouses.balance_pairs.max_warehouses });
+}
+
+test "warehouse haul scheduler quarry borrowing uses a concrete ready offer before its first callback" {
+    var world = try TestWorld.init(2);
+    defer world.deinit();
+    const source = try world.add(100, 100, .{ 1, 1 }, .providing, 1);
+    const normal = try world.add(120, 100, .{ 1, 1 }, .normal, 3);
+    const slot = world.scheduler.by_id.get(source.id).?;
+    for (0..10_000) |_| {
+        world.turn(.{ .examinations = 1, .starts = 1 });
+        if (world.scheduler.nodes[slot].offer_linked) break;
+    } else return error.ProviderDidNotRetainOffer;
+    try std.testing.expectEqual(@as(usize, 0), world.seen.items.len);
+    try std.testing.expect(world.scheduler.destination_query == null);
+    try std.testing.expect(world.scheduler.verifyReadyProvider(&world.storage, world.now_ms, source, normal));
+    try std.testing.expect(world.scheduler.destination_query == null);
+    try std.testing.expectEqual(@as(u16, 1), world.storage.get(source).?.stock);
+    try std.testing.expect(world.scheduler.stats.max_turn_examinations <= 1);
+}
+
+test "warehouse haul scheduler quarry borrowing rejects a stale normal offer when a requester opens" {
+    var world = try TestWorld.init(3);
+    defer world.deinit();
+    const source = try world.add(100, 100, .{ 1, 1 }, .providing, 1);
+    const normal = try world.add(120, 100, .{ 1, 1 }, .normal, 3);
+    const requester = try world.add(140, 100, .{ 1, 1 }, .requesting, 4);
+    const before = world.storage.get(normal).?;
+    world.storage.getPtr(normal).?.next_warehouse_dispatch_ms = 100_000;
+    world.notify(before);
+    world.fault = .paused;
+    const slot = world.scheduler.by_id.get(source.id).?;
+    for (0..10_000) |_| {
+        world.turn(.{ .examinations = 1, .starts = 1 });
+        if (world.scheduler.destination_query) |query| if (query.owner == slot and query.verified) break;
+    } else return error.ProviderDidNotReachFinalDestination;
+    try std.testing.expect(world.scheduler.verifyReadyProvider(&world.storage, world.now_ms, source, normal));
+    // Another supplier's final check can replace this shared certificate while
+    // this source's concrete held offer remains linked.
+    world.scheduler.destination_query = null;
+    world.setStock(requester, 3);
+    // The old pair remains admissible and its held offer has not been serviced
+    // by the ordinary runner yet. It is not an up-to-date promise to normal.
+    try std.testing.expect(world.scheduler.readyProvider(&world.storage, world.now_ms, source, normal));
+    try std.testing.expect(!world.scheduler.verifyReadyProvider(&world.storage, world.now_ms, source, normal));
+    try std.testing.expectEqual(@as(u16, 1), world.storage.get(source).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), world.storage.get(normal).?.incoming);
+    world.fault = null;
+    try world.idle(.{ .examinations = 1, .starts = 1 });
+    try std.testing.expectEqual(@as(usize, 1), world.seen.items.len);
+    try std.testing.expect(world.seen.items[0].destination.eql(requester));
+    try std.testing.expect(world.scheduler.stats.max_turn_examinations <= 1);
 }

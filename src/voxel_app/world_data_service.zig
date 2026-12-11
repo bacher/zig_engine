@@ -63,6 +63,12 @@ pub const extraction_zone_commands = @import("extraction_zone_commands.zig");
 const PublicationBudget = @import("construction_publication_budget.zig").Budget;
 pub const commands = @import("construction_commands.zig");
 const background_work_log = std.log.scoped(.background_world_work);
+const QuarryArrivalQuery = struct {
+    cell: quarry_jobs.Cell,
+    selected: quarry_supply.Selection,
+    providers: warehouse_haul_scheduler.ProviderQuery,
+    best: ?warehouse_haul_scheduler.StockCandidate = null,
+};
 pub const BlueprintRejection = @import("blueprint_result.zig").Rejection;
 pub const BlueprintResult = @import("blueprint_result.zig").Result;
 pub const StandingSpaceRequest = standing_space.Request;
@@ -1284,6 +1290,9 @@ pub const WorldDataService = struct {
     construction_opportunities: construction_scheduler.Scheduler = .{},
     warehouse_haul_opportunities: warehouse_haul_scheduler.Scheduler = .{},
     stock_turns: warehouse_stock_turns.State = .{},
+    provider_arrival_queries: std.AutoHashMapUnmanaged(u64, struct { source: warehouse_state.Identity, quarry: quarry_scheduler.OfferQuery }) = .empty,
+    provider_arrival_lookup: ?struct { provider: warehouse_haul_scheduler.StockCandidate, quarry: quarry_jobs.Start, nearest: quarry_supply.KnownQuery } = null,
+    quarry_arrival_queries: std.AutoHashMapUnmanaged(u64, QuarryArrivalQuery) = .empty,
     warehouse_haul_scheduling_retry_deadline: ?i96 = null,
     published_warehouse_haul_stats: warehouse_haul_scheduler.Stats = .{},
     warehouse_capacity_footprint: ?struct { warehouses: usize, pairs: usize, bytes: usize } = null,
@@ -1977,6 +1986,8 @@ pub const WorldDataService = struct {
         self.construction_opportunities.deinit(self.allocator);
         self.warehouse_haul_opportunities.deinit(self.allocator);
         self.stock_turns.deinit(self.allocator);
+        self.provider_arrival_queries.deinit(self.allocator);
+        self.quarry_arrival_queries.deinit(self.allocator);
         if (self.budget) |budget| {
             std.debug.assert(budget.stats().used == 0);
             self.allocator.destroy(budget);
@@ -3247,6 +3258,12 @@ pub const WorldDataService = struct {
         const record = self.worker_state.zones.get(identity.id) orelse return error.MissingQuarry;
         if (!extraction_zone.withinManagementReach(self.layout, record.bounds, payload.viewpoint)) return error.OutOfReach;
         if (try self.worker_state.zones.setEnabled(identity.id, payload.enabled)) {
+            if (!payload.enabled) {
+                _ = self.quarry_arrival_queries.remove(identity.id);
+                if (self.provider_arrival_lookup) |lookup| if (lookup.quarry.quarry == identity.id) {
+                    self.provider_arrival_lookup = null;
+                };
+            }
             self.lifecycle.unsaved_work = true;
             self.quarry_opportunities.wakeQuarry(identity.id, payload.enabled);
         }
@@ -3731,12 +3748,23 @@ pub const WorldDataService = struct {
     /// Coalesced retained-opportunity wakes. Every authority inventory or
     /// configuration transition publishes here; no matcher scans on mutation.
     fn notifyWarehouseChanged(self: *WorldDataService, record: warehouse_state.Record) void {
+        if (self.provider_arrival_lookup) |*lookup| lookup.nearest.warehouseChanged(record);
+        if (!record.enabled or record.role != .providing or record.stock == 0) {
+            _ = self.provider_arrival_queries.remove(record.identity.id);
+            if (self.provider_arrival_lookup) |lookup| if (lookup.provider.start.source.eql(record.identity)) {
+                self.provider_arrival_lookup = null;
+            };
+        }
         self.quarry_opportunities.warehouseChanged(record);
         self.construction_opportunities.warehouseChanged(record);
         self.warehouse_haul_opportunities.warehouseChanged(record);
     }
 
     fn notifyWarehouseRemoved(self: *WorldDataService, identity: warehouse_state.Identity) void {
+        _ = self.provider_arrival_queries.remove(identity.id);
+        if (self.provider_arrival_lookup) |lookup| if (lookup.provider.start.source.eql(identity)) {
+            self.provider_arrival_lookup = null;
+        };
         self.stock_turns.removed(identity);
         self.quarry_opportunities.warehouseRemoved(identity);
         self.construction_opportunities.warehouseRemoved(identity);
@@ -4263,6 +4291,10 @@ pub const WorldDataService = struct {
     /// Executor-only, ordinary start at successful processing time. The caller
     /// supplies a stable job ID, never a stale destination, yield or layer claim.
     fn tryStartQuarryJob(self: *WorldDataService, start: quarry_jobs.Start) !warehouse_state.Transition {
+        return self.tryStartSelectedQuarryJob(start, null);
+    }
+
+    fn tryStartSelectedQuarryJob(self: *WorldDataService, start: quarry_jobs.Start, known_selection: ?quarry_supply.Selection) !warehouse_state.Transition {
         self.read_discovered = false;
         self.terminal_read_failure = false;
         self.blocked_dependency_error = null;
@@ -4284,9 +4316,11 @@ pub const WorldDataService = struct {
         if (state.warehouses.quarry_work.get(quarry.id).extracting >= quarry_jobs.slotLimit(quarry.bounds)) return error.NoExtractionPlace;
         const source = state.zones.cellAt(start.cell).?;
         const yielded = quarry_outcome.forSource(source.material) orelse return error.InvalidSource;
-        const cache = try state.quarry_supply_caches.getOrPut(self.allocator, quarry.id);
-        if (!cache.found_existing) cache.value_ptr.* = .{};
-        const selected = (try cache.value_ptr.select(self.allocator, &state.zones, &state.warehouses, quarry.id, start.cell)) orelse return error.NoDestination;
+        const selected = known_selection orelse selection: {
+            const cache = try state.quarry_supply_caches.getOrPut(self.allocator, quarry.id);
+            if (!cache.found_existing) cache.value_ptr.* = .{};
+            break :selection (try cache.value_ptr.select(self.allocator, &state.zones, &state.warehouses, quarry.id, start.cell)) orelse return error.NoDestination;
+        };
         // Only shared active-delivery/image headroom parks the whole quarry.
         // Road/source preparation can also return Capacity or Busy; those errors
         // must remain local to the offered cell so healthy peers still run.
@@ -4664,13 +4698,13 @@ pub const WorldDataService = struct {
         defer self.publishClockFeedback();
         if (!self.quarrySchedulingReady()) return;
         var scheduling_budget = budget;
-        const starts_before = self.quarry_opportunities.stats.starts;
+        const starts_before = self.automaticStarts();
         if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| {
             scheduling_budget.starts = @min(scheduling_budget.starts, capacity.starts_left);
         };
         const retry = self.quarry_opportunities.run(self.allocator, &self.worker_state.zones, &self.worker_state.warehouses, scheduling_budget, self, tryAutomaticQuarryJob);
         if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
-            capacity.starts_left -= @intCast(self.quarry_opportunities.stats.starts - starts_before);
+            capacity.starts_left -= @intCast(self.automaticStarts() - starts_before);
         };
         if (retry) {
             // Only failed preparation retries use wall time. Unmatched demand,
@@ -4726,7 +4760,7 @@ pub const WorldDataService = struct {
         defer self.publishClockFeedback();
         if (!self.warehouseHaulSchedulingReady()) return;
         var budget = requested;
-        const starts_before = self.directStockStarts();
+        const starts_before = self.automaticStarts();
         const revision_before = self.worker_state.warehouses.revision;
         if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| {
             budget.starts = @min(budget.starts, capacity.starts_left);
@@ -4734,7 +4768,7 @@ pub const WorldDataService = struct {
         const retry = self.warehouse_haul_opportunities.run(self.allocator, &self.worker_state.warehouses, self.worker_state.time.milliseconds, budget, self, tryAutomaticWarehouseHaulJob);
         if (self.worker_state.warehouses.revision != revision_before) self.lifecycle.unsaved_work = true;
         if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
-            capacity.starts_left -= @intCast(self.directStockStarts() - starts_before);
+            capacity.starts_left -= @intCast(self.automaticStarts() - starts_before);
         };
         if (retry) {
             if (self.warehouse_haul_scheduling_retry_deadline == null) self.warehouse_haul_scheduling_retry_deadline = persistence.now(self.io) + 100 * std.time.ns_per_ms;
@@ -4768,6 +4802,116 @@ pub const WorldDataService = struct {
     }
 
     fn admitAutomaticWarehouseHaulJob(self: *WorldDataService, start: warehouse_haul_jobs.Start, neighbor_proof: warehouse_state.balance.NeighborProof) warehouse_haul_scheduler.Attempt {
+        const state = &self.worker_state;
+        const source = state.warehouses.get(start.source) orelse return .changed;
+        const destination = state.warehouses.get(start.destination) orelse return .changed;
+        if (source.role != .providing or destination.role != .normal or !destination.enabled or destination.demand() != 1 or !destination.canAdd(1)) {
+            _ = self.provider_arrival_queries.remove(start.source.id);
+            return self.admitAutomaticWarehouseHaulJobUncontested(start, neighbor_proof);
+        }
+        if (self.provider_arrival_lookup != null) return self.stepProviderArrivalLookup(start.source);
+        const entry = self.provider_arrival_queries.getOrPut(self.allocator, start.source.id) catch |err| return .{ .retry = err };
+        if (!entry.found_existing or !entry.value_ptr.source.eql(start.source) or !entry.value_ptr.quarry.destination.eql(start.destination))
+            entry.value_ptr.* = .{ .source = start.source, .quarry = .{ .destination = start.destination } };
+        switch (self.quarry_opportunities.readyOfferStep(&state.zones, &state.warehouses, &entry.value_ptr.quarry)) {
+            .skipped => return .stock_pending,
+            .done => {
+                _ = self.provider_arrival_queries.remove(start.source.id);
+                return self.admitAutomaticWarehouseHaulJobUncontested(start, neighbor_proof);
+            },
+            .candidate => |quarry_start| {
+                // A cold geometry/dependency cannot hold an already ready
+                // provider. Only an actual known offer participates in Q2.
+                const cache = state.quarry_supply_caches.getPtr(quarry_start.quarry) orelse return .stock_pending;
+                const nearest = cache.knownQuery(&state.zones, &state.warehouses, quarry_start.quarry, quarry_start.cell) orelse return .stock_pending;
+                self.provider_arrival_lookup = .{ .provider = .{ .start = start, .proof = neighbor_proof }, .quarry = quarry_start, .nearest = nearest };
+                return .stock_pending;
+            },
+        }
+    }
+
+    /// All warehouse callbacks advance one shared nearest-receiver proof.
+    /// Independent sources retain their reverse-edge cursors, while ordinary
+    /// warehouse notifications update only this single active proof in O(1).
+    fn stepProviderArrivalLookup(self: *WorldDataService, current_source: warehouse_state.Identity) warehouse_haul_scheduler.Attempt {
+        const state = &self.worker_state;
+        const active = &self.provider_arrival_lookup.?;
+        const source_id = active.provider.start.source;
+        const destination_id = active.provider.start.destination;
+        const source = state.warehouses.get(source_id);
+        const destination = state.warehouses.get(destination_id);
+        if (source == null or destination == null or destination.?.demand() != 1 or
+            !self.warehouse_haul_opportunities.readyProvider(&state.warehouses, state.time.milliseconds, source_id, destination_id) or
+            !self.quarry_opportunities.readyOffer(&state.zones, &state.warehouses, active.quarry, destination_id))
+        {
+            self.provider_arrival_lookup = null;
+            _ = self.provider_arrival_queries.remove(source_id.id);
+            return .stock_pending;
+        }
+        const cache = state.quarry_supply_caches.getPtr(active.quarry.quarry) orelse {
+            self.provider_arrival_lookup = null;
+            return .stock_pending;
+        };
+        const lookup = cache.selectKnownStep(&state.zones, &state.warehouses, &active.nearest);
+        self.warehouse_haul_opportunities.chargeArrivalLookup(cache.last_lookup_work.examinations());
+        const selected = switch (lookup) {
+            .pending => return .stock_pending,
+            .invalidated => {
+                self.provider_arrival_lookup = null;
+                return .stock_pending;
+            },
+            .selected => |selected| selected,
+        };
+        var held = active.*;
+        self.provider_arrival_lookup = null;
+        const offer = selected orelse return .stock_pending;
+        if (!offer.destination.eql(destination_id) or !self.quarryArrivesEarlier(held.quarry, offer, source.?, destination.?)) return .stock_pending;
+        if (!current_source.eql(source_id)) {
+            if (!self.warehouse_haul_opportunities.verifyReadyProvider(&state.warehouses, state.time.milliseconds, source_id, destination_id)) {
+                _ = self.provider_arrival_queries.remove(source_id.id);
+                return .stock_pending;
+            }
+            const turn = self.stepStockTurn(source_id, null) catch |err| {
+                self.warehouse_haul_opportunities.applyStockAttempt(held.provider, .{ .retry = err });
+                self.scheduleStockRetry(.warehouse);
+                _ = self.provider_arrival_queries.remove(source_id.id);
+                return .stock_pending;
+            };
+            if (turn == .pending or turn == .dispatched) {
+                _ = self.provider_arrival_queries.remove(source_id.id);
+                return if (turn == .dispatched) .stock_dispatched else .stock_pending;
+            }
+        }
+        _ = self.provider_arrival_queries.remove(source_id.id);
+        held.quarry.id = state.warehouses.delivery_state.next_id;
+        const result = self.admitAutomaticQuarryJob(held.quarry, offer);
+        _ = self.quarry_opportunities.applyOfferAttempt(self.allocator, &state.zones, held.quarry, result);
+        if (result == .retry) self.scheduleQuarryRetry();
+        if (result == .accepted) return .stock_dispatched;
+        // A faster projection that cannot claim its real source leaves this
+        // exact deficit free for the ready provider in the same callback.
+        held.provider.start.id = state.warehouses.delivery_state.next_id;
+        const fallback = self.admitAutomaticWarehouseHaulJobUncontested(held.provider.start, held.provider.proof);
+        self.warehouse_haul_opportunities.applyStockAttempt(held.provider, fallback);
+        if (fallback == .retry) self.scheduleStockRetry(.warehouse);
+        return if (fallback == .accepted) .stock_dispatched else .stock_pending;
+    }
+
+    fn quarryArrivesEarlier(self: *const WorldDataService, start: quarry_jobs.Start, selected: quarry_supply.Selection, source: warehouse_state.Record, destination: warehouse_state.Record) bool {
+        const material = (self.worker_state.zones.cellAt(start.cell) orelse return false).material;
+        const now = self.worker_state.time.milliseconds;
+        const quarry_arrival = quarry_jobs.arrivalMilliseconds(now, material, selected.haul.milliseconds) catch return false;
+        const pair = supply_geometry.bestWarehousePair(self.worker_state.warehouses.world_size, source.geometry, destination.geometry) catch return false;
+        const provider_arrival = std.math.add(u64, now, pair.haul.milliseconds) catch return false;
+        return provider_arrival > quarry_arrival and provider_arrival - quarry_arrival > 30_000;
+    }
+
+    fn scheduleQuarryRetry(self: *WorldDataService) void {
+        if (self.quarry_retry_deadline == null) self.quarry_retry_deadline = persistence.now(self.io) + 100 * std.time.ns_per_ms;
+        self.scheduleWatchdog();
+    }
+
+    fn admitAutomaticWarehouseHaulJobUncontested(self: *WorldDataService, start: warehouse_haul_jobs.Start, neighbor_proof: warehouse_state.balance.NeighborProof) warehouse_haul_scheduler.Attempt {
         _ = self.tryStartWarehouseHaulJobWithPolicy(start, true, neighbor_proof) catch |err| return switch (err) {
             error.MissingWarehouse, error.InvalidIdentity, error.Stopped, error.EmptyStock, error.InvalidMaterial, error.InvalidRole, error.SourceOutOfRange, error.CapacityExceeded, error.BalanceNotReady, error.DispatchCooldown => .changed,
             error.CapturePending, error.ServiceStopped => .paused,
@@ -4786,13 +4930,13 @@ pub const WorldDataService = struct {
         defer self.processing_deferred_work = previous_deferred;
         defer self.read_discovered = false;
         var budget = requested;
-        const starts_before = self.directStockStarts();
+        const starts_before = self.automaticStarts();
         if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| {
             budget.starts = @min(budget.starts, capacity.starts_left);
         };
         const retry = self.construction_opportunities.run(self.allocator, &self.worker_state.blueprints, &self.worker_state.warehouses, budget, self, tryAutomaticConstructionJob);
         if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
-            capacity.starts_left -= @intCast(self.directStockStarts() - starts_before);
+            capacity.starts_left -= @intCast(self.automaticStarts() - starts_before);
         };
         if (retry) {
             if (self.construction_scheduling_retry_deadline == null) self.construction_scheduling_retry_deadline = persistence.now(self.io) + 100 * std.time.ns_per_ms;
@@ -4856,6 +5000,10 @@ pub const WorldDataService = struct {
 
     fn directStockStarts(self: *const WorldDataService) u64 {
         return self.construction_opportunities.stats.starts + self.warehouse_haul_opportunities.stats.starts;
+    }
+
+    fn automaticStarts(self: *const WorldDataService) u64 {
+        return self.directStockStarts() + self.quarry_opportunities.stats.starts;
     }
 
     /// A source's direct consumers share one object turn. Candidate discovery
@@ -4939,6 +5087,87 @@ pub const WorldDataService = struct {
         defer self.clock_mutex.unlock(self.io);
         if (self.clock_driver.paused or self.is_shutting_down.load(.acquire) or self.lifecycle.finalPolicy() or
             self.blueprint_task != null or self.source_holds.count() != 0) return .paused;
+        return self.stepAutomaticQuarryArrival(start);
+    }
+
+    fn stepAutomaticQuarryArrival(self: *WorldDataService, start: quarry_jobs.Start) quarry_scheduler.Attempt {
+        const state = &self.worker_state;
+        var existing = self.quarry_arrival_queries.get(start.quarry);
+        if (existing != null and !std.meta.eql(existing.?.cell, start.cell)) {
+            _ = self.quarry_arrival_queries.remove(start.quarry);
+            existing = null;
+        }
+        if (existing == null) {
+            const cache = state.quarry_supply_caches.getOrPut(self.allocator, start.quarry) catch |err| return .{ .retry = err };
+            if (!cache.found_existing) cache.value_ptr.* = .{};
+            const selected = selection: {
+                defer self.quarry_opportunities.chargeArrivalLookup(cache.value_ptr.last_lookup_work.examinations());
+                break :selection (cache.value_ptr.select(self.allocator, &state.zones, &state.warehouses, start.quarry, start.cell) catch |err| return quarryAttemptError(self, err)) orelse return .no_destination;
+            };
+            const destination = state.warehouses.get(selected.destination) orelse return .no_destination;
+            if (destination.role != .normal or destination.demand() != 1)
+                return self.admitAutomaticQuarryJob(start, selected);
+            self.quarry_arrival_queries.put(self.allocator, start.quarry, .{ .cell = start.cell, .selected = selected, .providers = .{ .destination = selected.destination } }) catch |err| return .{ .retry = err };
+        }
+        const query = self.quarry_arrival_queries.getPtr(start.quarry).?;
+        const destination = state.warehouses.get(query.selected.destination) orelse {
+            _ = self.quarry_arrival_queries.remove(start.quarry);
+            return .arrival_pending;
+        };
+        if (!destination.enabled or destination.role != .normal or destination.demand() != 1) {
+            _ = self.quarry_arrival_queries.remove(start.quarry);
+            return .arrival_pending;
+        }
+        if (query.best) |best| if (!self.warehouse_haul_opportunities.readyProvider(&state.warehouses, state.time.milliseconds, best.start.source, best.start.destination)) {
+            // Only loss of this concrete selected supplier restarts its passed
+            // prefix. Unrelated source churn leaves the finite pass intact.
+            query.best = null;
+            query.providers = .{ .destination = query.selected.destination };
+        };
+        switch (self.warehouse_haul_opportunities.stepReadyProvider(&state.warehouses, state.time.milliseconds, &query.providers)) {
+            .skipped => return .arrival_pending,
+            .candidate => |provider| {
+                const source = state.warehouses.get(provider.start.source) orelse return .arrival_pending;
+                const previous = if (query.best) |best| state.warehouses.get(best.start.source) else null;
+                if (previous == null or warehouse_state.balance.sourceLess(state.warehouses.world_size[0], warehouse_state.balance.Node.fromRecord(destination), warehouse_state.balance.Node.fromRecord(source), warehouse_state.balance.Node.fromRecord(previous.?))) query.best = provider;
+                return .arrival_pending;
+            },
+            .done => {},
+        }
+        const held = query.*;
+        _ = self.quarry_arrival_queries.remove(start.quarry);
+        // Recheck the real nearest destination once after the resumable
+        // supplier pass; no complete destination scan is repeated per step.
+        const cache = state.quarry_supply_caches.getPtr(start.quarry) orelse return .arrival_pending;
+        const known = cache.selectKnown(&state.zones, &state.warehouses, start.quarry, start.cell);
+        self.quarry_opportunities.chargeArrivalLookup(cache.last_lookup_work.examinations());
+        const selected = known orelse return .arrival_pending;
+        if (!selected.destination.eql(held.selected.destination)) return .arrival_pending;
+        if (held.best) |candidate| {
+            var provider = candidate;
+            provider.start.id = state.warehouses.delivery_state.next_id;
+            const source = state.warehouses.get(provider.start.source);
+            if (source != null and self.warehouse_haul_opportunities.verifyReadyProvider(&state.warehouses, state.time.milliseconds, provider.start.source, selected.destination) and
+                !self.quarryArrivesEarlier(start, selected, source.?, destination))
+            {
+                // A provider's known direct consumers keep Q1's priority.
+                // A pending supplier turn is not a ready promise to this
+                // normal receiver and cannot hold a sole ready quarry.
+                const turn = self.stepStockTurn(provider.start.source, null) catch |err| return .{ .retry = err };
+                if (turn == .dispatched) return .arrival_dispatched;
+                if (turn == .empty or turn == .reselect) {
+                    const result = self.admitAutomaticWarehouseHaulJobUncontested(provider.start, provider.proof);
+                    self.warehouse_haul_opportunities.applyStockAttempt(provider, result);
+                    if (result == .retry) self.scheduleStockRetry(.warehouse);
+                    if (result == .accepted) return .arrival_dispatched;
+                }
+            }
+        }
+        return self.admitAutomaticQuarryJob(start, selected);
+    }
+
+    fn admitAutomaticQuarryJob(self: *WorldDataService, start: quarry_jobs.Start, selected: quarry_supply.Selection) quarry_scheduler.Attempt {
+        _ = self.quarry_arrival_queries.remove(start.quarry);
         const previous_deferred = self.processing_deferred_work;
         self.processing_deferred_work = true;
         defer self.processing_deferred_work = previous_deferred;
@@ -4946,25 +5175,7 @@ pub const WorldDataService = struct {
         defer self.processing_quarry_work = false;
         defer self.read_discovered = false;
         defer self.operation_deferred = false;
-        _ = self.tryStartQuarryJob(start) catch |err| {
-            switch (err) {
-                error.NoDestination => return .no_destination,
-                error.InvalidSource, error.SourceChanged, error.MissingQuarry => return .source_changed,
-                error.NoExtractionPlace => return .no_slot,
-                error.Stopped => return .stopped,
-                error.CapturePending, error.ServiceStopped => return .paused,
-                error.QuarryDeliveryCapacity => return .capacity,
-                error.DependencyPending => {
-                    if (self.blocked_dependency_error) |failure| {
-                        return if (isRetryableReadFailure(failure)) .{ .retry = failure } else .{ .failed = failure };
-                    }
-                    return .read;
-                },
-                else => {
-                    return if (err == error.OutOfMemory or isRetryableReadFailure(err)) .{ .retry = err } else .{ .failed = err };
-                },
-            }
-        };
+        _ = self.tryStartSelectedQuarryJob(start, selected) catch |err| return quarryAttemptError(self, err);
         if (@import("builtin").is_test) if (self.test_workload_metrics) |metrics| metrics.started(
             self.worker_state.warehouses.delivery_state.records.count(),
             self.worker_state.quarry_supply_caches.get(start.quarry).?.candidateCount(),
@@ -4972,6 +5183,26 @@ pub const WorldDataService = struct {
             self.worker_state.time.milliseconds,
         );
         return .accepted;
+    }
+
+    fn quarryAttemptError(self: *const WorldDataService, err: anyerror) quarry_scheduler.Attempt {
+        return switch (err) {
+            error.NoDestination => .no_destination,
+            error.InvalidSource, error.SourceChanged, error.MissingQuarry => .source_changed,
+            error.NoExtractionPlace => .no_slot,
+            error.Stopped => .stopped,
+            error.CapturePending, error.ServiceStopped => .paused,
+            error.QuarryDeliveryCapacity => .capacity,
+            error.DependencyPending => dependency: {
+                if (self.blocked_dependency_error) |failure| {
+                    break :dependency if (isRetryableReadFailure(failure)) .{ .retry = failure } else .{ .failed = failure };
+                }
+                break :dependency .read;
+            },
+            else => other: {
+                break :other if (err == error.OutOfMemory or isRetryableReadFailure(err)) .{ .retry = err } else .{ .failed = err };
+            },
+        };
     }
 
     const WarehouseSimulationTransition = union(enum) {
@@ -20946,6 +21177,8 @@ const WarehouseAuthorityFixture = struct {
         self.service.wal_revisions.deinit(a);
         self.service.base_revisions.deinit(a);
         self.service.stock_turns.deinit(a);
+        self.service.provider_arrival_queries.deinit(a);
+        self.service.quarry_arrival_queries.deinit(a);
         self.service.blueprint_journal.deinit(a);
         deinitConstructionTestState(&self.service);
         self.service.blueprint_road_queue.deinit(a);
@@ -28454,4 +28687,619 @@ test "automatic shared stock source compaction cannot pay a resumed construction
     try std.testing.expectEqual(@as(u16, 1), service.worker_state.warehouses.get(result.source).?.stock);
     try std.testing.expectEqual(@as(u16, 0), service.worker_state.warehouses.get(nearer).?.stock);
     try service.worker_state.warehouses.validate(a);
+}
+
+const AutomaticArrivalPreferenceTest = struct {
+    const A = AutomaticWarehouseHaulTest;
+    const W = AutomaticQuarryTest;
+    const Q = QuarryJobAuthorityTest;
+    const Delivery = @import("warehouse_deliveries.zig").Delivery;
+    const receiver_cell: [3]u32 = .{ 100, 110, 49 };
+    const source_cell: [3]u32 = .{ 100, 91, 47 };
+    const Availability = enum { both, empty_provider, stopped_provider, cooldown_provider, stopped_quarry };
+    const World = struct {
+        fixture: *PersistenceFixture,
+        client: *Client,
+        provider: warehouse_state.Record,
+        receiver: warehouse_state.Record,
+    };
+
+    fn prepare(provider_y: u32, availability: Availability) !World {
+        return prepareMaterial(provider_y, availability, .coal, .coal);
+    }
+
+    fn prepareMaterial(provider_y: u32, availability: Availability, material: rules.BlockType, source_material: rules.BlockType) !World {
+        const f = try PersistenceFixture.initAutomatic(.{});
+        errdefer f.deinit();
+        f.service.setClockPaused(true);
+        const client = try f.service.createClient();
+        const provider = try A.warehouse(client, .{ 100, provider_y, 49 }, material, .providing);
+        // A zero-active provider can export its actual stock, but cannot become
+        // a second quarry destination within this small world's supply range.
+        if (availability != .empty_provider) try W.put(client, provider, if (availability == .cooldown_provider) 2 else 1);
+        try A.active(client, provider, 0);
+        if (availability == .stopped_provider) _ = try W.command(client, provider.geometry.origin, .{ .stop = provider.identity });
+        if (availability == .cooldown_provider) {
+            // Establish the cooldown with an ordinary successful dispatch at
+            // time zero before publishing the normal receiver or quarry.
+            const earlier = try A.warehouse(client, .{ 90, provider_y, 49 }, material, .requesting);
+            try W.put(client, earlier, 3);
+            f.service.setClockPaused(false);
+            try A.waitStarts(f.service, 1);
+            f.service.setClockPaused(true);
+        }
+        const receiver = try A.warehouse(client, receiver_cell, material, .normal);
+        try W.put(client, receiver, 3);
+        if (source_material != .stone) {
+            try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = source_cell, .action = .remove }));
+            try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = source_cell, .action = .{ .put = source_material } }));
+        }
+        try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = source_cell, .size = .{ 1, 1, 1 } } });
+        if (availability == .stopped_quarry) _ = try QuarryModeTest.set(client, 1, false, source_cell);
+        return .{ .fixture = f, .client = client, .provider = provider, .receiver = receiver };
+    }
+
+    fn snapshot(f: *PersistenceFixture) !warehouse_state.State {
+        try Q.save(f);
+        var state = try warehouse_wire.decodeState(std.testing.allocator, f.store.warehouses, f.layout.size_in_blocks, 99, .{});
+        errdefer state.deinit(std.testing.allocator);
+        try state.validate(std.testing.allocator);
+        return state;
+    }
+
+    const Admission = struct {
+        world: *const World,
+        quarry_first: bool,
+        expect_quarry: bool,
+        availability: Availability,
+        provider_ms: u64,
+        provider_seen: bool = false,
+        quarry_seen: bool = false,
+        result: anyerror!void = error.ArrivalAdmissionNotRun,
+        delivery: ?Delivery = null,
+
+        fn retainProvider(self: *@This(), _: warehouse_haul_jobs.Start, _: warehouse_state.balance.NeighborProof) warehouse_haul_scheduler.Attempt {
+            self.provider_seen = true;
+            return .paused;
+        }
+
+        fn retainQuarry(self: *@This(), _: quarry_jobs.Start) quarry_scheduler.Attempt {
+            self.quarry_seen = true;
+            return .paused;
+        }
+
+        fn run(service: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result = self.exercise(service);
+        }
+
+        fn turn(self: *@This(), service: *WorldDataService) void {
+            if (self.quarry_first) service.processQuarrySchedulingWithBudget(.{ .examinations = 256, .starts = 1 });
+            service.processWarehouseHaulScheduling(.{ .examinations = 256, .starts = 1 });
+            if (!self.quarry_first) service.processQuarrySchedulingWithBudget(.{ .examinations = 256, .starts = 1 });
+        }
+
+        fn exercise(self: *@This(), service: *WorldDataService) !void {
+            const a = service.allocator;
+            const state = &service.worker_state;
+            // Retain the ordinary scheduler's concrete offers before opening
+            // either admission gate. This controls only caller order, with no
+            // injected candidate, schedule, stock, or simulation duration.
+            for (0..32) |_| {
+                _ = service.quarry_opportunities.run(a, &state.zones, &state.warehouses, .{ .examinations = 256, .starts = 1 }, self, retainQuarry);
+                _ = service.warehouse_haul_opportunities.run(a, &state.warehouses, state.time.milliseconds, .{ .examinations = 256, .starts = 1 }, self, retainProvider);
+            }
+            try std.testing.expectEqual(self.availability == .both or self.availability == .stopped_quarry, self.provider_seen);
+            try std.testing.expectEqual(self.availability != .stopped_quarry, self.quarry_seen);
+            const cache = try state.quarry_supply_caches.getOrPut(a, 1);
+            if (!cache.found_existing) cache.value_ptr.* = .{};
+            const selection = try cache.value_ptr.select(a, &state.zones, &state.warehouses, 1, source_cell);
+            if (self.availability == .stopped_quarry) {
+                try std.testing.expectEqual(null, selection);
+            } else {
+                try std.testing.expect(selection.?.destination.eql(self.world.receiver.identity));
+                try std.testing.expectEqual([3]u32{ 100, 109, 49 }, selection.?.endpoint);
+                try std.testing.expectEqual(@as(u64, 11_000), selection.?.haul.milliseconds);
+                try std.testing.expectEqual(@as(u64, 20_000), quarry_jobs.extractionMilliseconds(.coal).? + selection.?.haul.milliseconds);
+            }
+            const pair = try supply_geometry.bestWarehousePair(service.layout.size_in_blocks, self.world.provider.geometry, self.world.receiver.geometry);
+            try std.testing.expectEqual(self.provider_ms, pair.haul.milliseconds);
+            try std.testing.expectEqual([3]u32{ 100, self.world.provider.geometry.origin[1] + 1, 49 }, pair.pickup);
+            try std.testing.expectEqual([3]u32{ 100, 109, 49 }, pair.dropoff);
+            const provider_before = state.warehouses.get(self.world.provider.identity).?;
+            const receiver_before = state.warehouses.get(self.world.receiver.identity).?;
+            const revision_before = state.warehouses.revision;
+            const id = state.warehouses.delivery_state.next_id;
+            const count_before = state.warehouses.delivery_state.records.count();
+            const quarry_starts = service.quarry_opportunities.stats.starts;
+            const provider_starts = service.warehouse_haul_opportunities.stats.starts;
+            try std.testing.expectEqual(@as(u64, 0), state.time.milliseconds);
+            if (self.availability == .cooldown_provider) try std.testing.expectEqual(@as(u64, 1000), provider_before.next_warehouse_dispatch_ms);
+            service.setClockPaused(false);
+            defer service.setClockPaused(true);
+            for (0..1024) |_| {
+                self.turn(service);
+                if (state.warehouses.delivery_state.next_id != id) break;
+            } else return error.KnownArrivalOffersDidNotDispatch;
+            const delivery = state.warehouses.delivery_state.records.get(id).?;
+            self.delivery = delivery;
+            const expected_kind: std.meta.Tag(@TypeOf(delivery.work)) = if (self.expect_quarry) .quarry else .warehouse_haul;
+            try std.testing.expectEqual(expected_kind, std.meta.activeTag(delivery.work));
+            try std.testing.expect(delivery.intent.destination.eql(self.world.receiver.identity));
+            try std.testing.expectEqual(@as(u16, 1), delivery.cargo);
+            try std.testing.expectEqual(@as(u16, 1), delivery.remaining_promise);
+            if (self.expect_quarry) {
+                const job = delivery.work.quarry;
+                try std.testing.expectEqual(@as(u64, 0), job.actual_start_ms);
+                try std.testing.expectEqual(@as(u64, 9000), job.extraction_due_ms);
+                try std.testing.expectEqual(@as(u64, 20_000), job.arrival_due_ms);
+                try std.testing.expectEqual(selection.?.endpoint, job.endpoint);
+                try std.testing.expectEqual(selection.?.haul.food, job.food_cost);
+                try std.testing.expectEqual(source_cell, job.source_cell);
+                try std.testing.expectEqual(rules.BlockType.coal, job.source_material);
+            } else {
+                const job = delivery.work.warehouse_haul;
+                try std.testing.expect(delivery.intent.source.eql(self.world.provider.identity));
+                try std.testing.expectEqual(@as(u64, 0), job.dispatch_ms);
+                try std.testing.expectEqual(self.provider_ms, job.arrival_ms);
+                try std.testing.expectEqual(pair.pickup, job.pickup);
+                try std.testing.expectEqual(pair.dropoff, job.dropoff);
+                try std.testing.expectEqual(pair.haul.food, job.food_cost);
+            }
+            // Revisit both ordinary callers while the flight owns the last
+            // deficit. Neither another reservation nor another debit is legal.
+            for (0..32) |_| self.turn(service);
+            try std.testing.expectEqual(count_before + 1, state.warehouses.delivery_state.records.count());
+            try std.testing.expectEqual(id + 1, state.warehouses.delivery_state.next_id);
+            try std.testing.expectEqual(revision_before + 1, state.warehouses.revision);
+            const provider_after = state.warehouses.get(self.world.provider.identity).?;
+            const receiver_after = state.warehouses.get(self.world.receiver.identity).?;
+            try std.testing.expectEqual(provider_before.stock - @as(u16, if (self.expect_quarry) 0 else 1), provider_after.stock);
+            try std.testing.expectEqual(provider_before.revision + @intFromBool(!self.expect_quarry), provider_after.revision);
+            try std.testing.expectEqual(receiver_before.revision + 1, receiver_after.revision);
+            try std.testing.expectEqual(@as(u16, 3), receiver_after.stock);
+            try std.testing.expectEqual(@as(u16, 1), receiver_after.incoming);
+            try std.testing.expectEqual(@as(u16, 0), receiver_after.demand());
+            try std.testing.expectEqual(@as(u32, 1), receiver_after.obligations);
+            try std.testing.expectEqual(quarry_starts + @intFromBool(self.expect_quarry), service.quarry_opportunities.stats.starts);
+            try std.testing.expectEqual(provider_starts + @intFromBool(!self.expect_quarry), service.warehouse_haul_opportunities.stats.starts);
+            try std.testing.expectEqual(self.expect_quarry, state.zones.cellAt(source_cell) == null);
+            try state.warehouses.validate(a);
+        }
+    };
+
+    fn admit(world: *const World, quarry_first: bool, availability: Availability, provider_ms: u64, expect_quarry: bool) !Delivery {
+        var admission: Admission = .{ .world = world, .quarry_first = quarry_first, .availability = availability, .provider_ms = provider_ms, .expect_quarry = expect_quarry };
+        var call: QuarryWorkloadBenchmark.Call = .{ .context = &admission, .run = Admission.run };
+        QuarryWorkloadBenchmark.invoke(world.fixture.service, &call);
+        try admission.result;
+        return admission.delivery.?;
+    }
+
+    fn complete(world: *const World, delivery: Delivery) !void {
+        const f = world.fixture;
+        const arrival = if (delivery.work == .quarry) delivery.work.quarry.arrival_due_ms else delivery.work.warehouse_haul.arrival_ms;
+        f.service.setClockPaused(false);
+        try f.service.advanceTo(.{ .milliseconds = arrival });
+        var finished = try AutomaticConstructionTest.waitRetired(f, delivery.id);
+        defer finished.deinit(std.testing.allocator);
+        const receiver = finished.records.get(world.receiver.identity.id).?;
+        try std.testing.expectEqual(@as(u16, 4), receiver.stock);
+        try std.testing.expectEqual(@as(u16, 0), receiver.incoming);
+        try std.testing.expectEqual(@as(u32, 0), receiver.obligations);
+        try std.testing.expectEqual(@as(u32, 0), finished.delivery_state.records.count());
+        try std.testing.expectEqual(delivery.id, finished.delivery_state.retired_count);
+        try AutomaticSharedStockTest.noObservers(world.client);
+    }
+};
+
+test "automatic arrival preference uses actual twenty second quarry and strict thirty second savings in either caller order" {
+    const T = AutomaticArrivalPreferenceTest;
+    for ([_]bool{ false, true }) |quarry_first| {
+        for ([_]struct { y: u32, milliseconds: u64, quarry: bool }{
+            .{ .y = 10, .milliseconds = 49_000, .quarry = false },
+            .{ .y = 8, .milliseconds = 50_000, .quarry = false },
+            .{ .y = 6, .milliseconds = 51_000, .quarry = true },
+        }) |case| {
+            const world = try T.prepare(case.y, .both);
+            defer world.fixture.deinit();
+            const delivery = try T.admit(&world, quarry_first, .both, case.milliseconds, case.quarry);
+            try T.complete(&world, delivery);
+        }
+    }
+}
+
+test "automatic arrival preference starts the sole ready offer despite stopped empty or cooling alternatives" {
+    const T = AutomaticArrivalPreferenceTest;
+    for ([_]bool{ false, true }) |quarry_first| {
+        for ([_]T.Availability{ .empty_provider, .stopped_provider, .cooldown_provider, .stopped_quarry }) |availability| {
+            const world = try T.prepare(6, availability);
+            defer world.fixture.deinit();
+            const delivery = try T.admit(&world, quarry_first, availability, 51_000, availability != .stopped_quarry);
+            try T.complete(&world, delivery);
+        }
+    }
+}
+
+test "automatic arrival preference ordinary late enable and restock preserve the accepted last deficit" {
+    const T = AutomaticArrivalPreferenceTest;
+    const A = AutomaticWarehouseHaulTest;
+    const W = AutomaticQuarryTest;
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |quarry_first| {
+        const world = try T.prepare(6, if (quarry_first) .empty_provider else .stopped_quarry);
+        const f = world.fixture;
+        defer f.deinit();
+        // There is deliberately no retained-offer setup or authority hook:
+        // ordinary startup pays for the only ready source first.
+        f.service.setClockPaused(false);
+        if (quarry_first) try W.waitStarts(f.service, 1) else try A.waitStarts(f.service, 1);
+        f.service.setClockPaused(true);
+        var accepted = try T.snapshot(f);
+        defer accepted.deinit(a);
+        const original = accepted.delivery_state.records.get(1).?;
+        const expected_kind: std.meta.Tag(@TypeOf(original.work)) = if (quarry_first) .quarry else .warehouse_haul;
+        try std.testing.expectEqual(expected_kind, std.meta.activeTag(original.work));
+        try std.testing.expectEqual(world.receiver.identity.id, original.intent.destination.id);
+        try std.testing.expectEqual(@as(u16, 1), accepted.records.get(world.receiver.identity.id).?.incoming);
+        if (quarry_first) {
+            try A.active(world.client, world.provider, 1);
+            try W.put(world.client, world.provider, 1);
+            try A.active(world.client, world.provider, 0);
+        } else {
+            _ = try QuarryModeTest.set(world.client, 1, true, T.source_cell);
+        }
+        // The later alternative is now ready, including a quarry that could
+        // beat this already accepted 51-second provider by 31 seconds.
+        var changed = try T.snapshot(f);
+        defer changed.deinit(a);
+        f.service.setClockPaused(false);
+        _ = try W.settle(f.service);
+        var after = try A.capture(f);
+        defer after.deinit(a);
+        try std.testing.expectEqualDeep(original, after.delivery_state.records.get(1).?);
+        try std.testing.expectEqual(@as(u32, 1), after.delivery_state.records.count());
+        try std.testing.expectEqual(@as(u64, 2), after.delivery_state.next_id);
+        try std.testing.expectEqual(changed.revision, after.revision);
+        try std.testing.expectEqual(changed.records.get(world.receiver.identity.id).?.revision, after.records.get(world.receiver.identity.id).?.revision);
+        try std.testing.expectEqual(@as(u16, 3), after.records.get(world.receiver.identity.id).?.stock);
+        try std.testing.expectEqual(@as(u16, 1), after.records.get(world.receiver.identity.id).?.incoming);
+        try std.testing.expectEqual(@as(u16, if (quarry_first) 1 else 0), after.records.get(world.provider.identity.id).?.stock);
+        try std.testing.expectEqual(@as(u64, if (quarry_first) 0 else 1), f.service.warehouseHaulSchedulingStats().starts);
+        try std.testing.expectEqual(@as(u64, if (quarry_first) 1 else 0), f.service.quarrySchedulingStats().starts);
+        try T.complete(&world, original);
+    }
+}
+
+test "automatic arrival preference preserves direct construction consumption before provider redistribution in either caller order" {
+    const T = AutomaticArrivalPreferenceTest;
+    const C = AutomaticConstructionTest;
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |quarry_first| {
+        const world = try T.prepareMaterial(8, .both, .crushed_stone, .stone);
+        const f = world.fixture;
+        defer f.deinit();
+        const target: [3]u32 = .{ 90, 8, 49 };
+        try C.foundation(world.client, target, .{ 1, 1 });
+        const site = try C.apply(world.client, try C.definition(world.client, .{ 1, 1, 1 }, &.{.crushed_stone}), target);
+        const Interleave = struct {
+            world: *const T.World,
+            site: u64,
+            quarry_first: bool,
+            finish_ms: u64 = 0,
+            result: anyerror!void = error.DirectConsumptionNotRun,
+
+            fn retainConstruction(_: void, _: construction_jobs.Start) construction_scheduler.Attempt {
+                return .paused;
+            }
+            fn retainProvider(_: void, _: warehouse_haul_jobs.Start, _: warehouse_state.balance.NeighborProof) warehouse_haul_scheduler.Attempt {
+                return .paused;
+            }
+            fn retainQuarry(_: void, _: quarry_jobs.Start) quarry_scheduler.Attempt {
+                return .paused;
+            }
+            fn run(service: *WorldDataService, raw: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.result = self.exercise(service);
+            }
+            fn turn(self: *@This(), service: *WorldDataService) void {
+                if (self.quarry_first) service.processQuarrySchedulingWithBudget(.{ .examinations = 256, .starts = 1 });
+                service.processWarehouseHaulScheduling(.{ .examinations = 256, .starts = 1 });
+                service.processConstructionScheduling(.{ .examinations = 256, .starts = 1 });
+                if (!self.quarry_first) service.processQuarrySchedulingWithBudget(.{ .examinations = 256, .starts = 1 });
+            }
+            fn exercise(self: *@This(), service: *WorldDataService) !void {
+                const state = &service.worker_state;
+                for (0..32) |_| {
+                    _ = service.construction_opportunities.run(service.allocator, &state.blueprints, &state.warehouses, .{ .examinations = 256, .starts = 1 }, {}, retainConstruction);
+                    _ = service.warehouse_haul_opportunities.run(service.allocator, &state.warehouses, 0, .{ .examinations = 256, .starts = 1 }, {}, retainProvider);
+                    _ = service.quarry_opportunities.run(service.allocator, &state.zones, &state.warehouses, .{ .examinations = 256, .starts = 1 }, {}, retainQuarry);
+                }
+                const cache = try state.quarry_supply_caches.getOrPut(service.allocator, 1);
+                if (!cache.found_existing) cache.value_ptr.* = .{};
+                const selected = (try cache.value_ptr.select(service.allocator, &state.zones, &state.warehouses, 1, T.source_cell)).?;
+                try std.testing.expect(selected.destination.eql(self.world.receiver.identity));
+                const revision = state.warehouses.revision;
+                const provider_revision = state.warehouses.get(self.world.provider.identity).?.revision;
+                const receiver_revision = state.warehouses.get(self.world.receiver.identity).?.revision;
+                service.setClockPaused(false);
+                defer service.setClockPaused(true);
+                for (0..2048) |_| {
+                    self.turn(service);
+                    if (state.warehouses.delivery_state.records.count() == 2) break;
+                } else return error.DirectConsumptionOrQuarryDidNotDispatch;
+                var jobs = state.warehouses.delivery_state.records.valueIterator();
+                var construction_seen = false;
+                var quarry_seen = false;
+                while (jobs.next()) |delivery| switch (delivery.work) {
+                    .construction => |job| {
+                        try std.testing.expect(!construction_seen);
+                        construction_seen = true;
+                        try std.testing.expect(delivery.intent.source.eql(self.world.provider.identity));
+                        try std.testing.expectEqual(self.site, delivery.intent.destination.id);
+                        try std.testing.expectEqual(@as(u64, 0), job.dispatch_ms);
+                        self.finish_ms = @max(self.finish_ms, job.finish_ms);
+                    },
+                    .quarry => |job| {
+                        try std.testing.expect(!quarry_seen);
+                        quarry_seen = true;
+                        try std.testing.expect(delivery.intent.destination.eql(self.world.receiver.identity));
+                        try std.testing.expectEqual(@as(u64, 29_000), job.arrival_due_ms);
+                        self.finish_ms = @max(self.finish_ms, job.arrival_due_ms);
+                    },
+                    else => return error.DirectStockWasRedistributed,
+                };
+                try std.testing.expect(construction_seen and quarry_seen);
+                for (0..32) |_| self.turn(service);
+                try std.testing.expectEqual(@as(u64, 0), service.warehouse_haul_opportunities.stats.starts);
+                try std.testing.expectEqual(@as(u64, 1), service.construction_opportunities.stats.starts);
+                try std.testing.expectEqual(@as(u64, 1), service.quarry_opportunities.stats.starts);
+                try std.testing.expectEqual(revision + 2, state.warehouses.revision);
+                const provider = state.warehouses.get(self.world.provider.identity).?;
+                const receiver = state.warehouses.get(self.world.receiver.identity).?;
+                try std.testing.expectEqual(provider_revision + 1, provider.revision);
+                try std.testing.expectEqual(receiver_revision + 1, receiver.revision);
+                try std.testing.expectEqual(@as(u16, 0), provider.stock);
+                try std.testing.expectEqual(@as(u16, 1), provider.refund_slots);
+                try std.testing.expectEqual(@as(u16, 1), receiver.incoming);
+                try std.testing.expectEqual(@as(u16, 3), receiver.stock);
+                try state.warehouses.validate(service.allocator);
+            }
+        };
+        var interleave: Interleave = .{ .world = &world, .site = site, .quarry_first = quarry_first };
+        var call: QuarryWorkloadBenchmark.Call = .{ .context = &interleave, .run = Interleave.run };
+        QuarryWorkloadBenchmark.invoke(f.service, &call);
+        try interleave.result;
+        f.service.setClockPaused(false);
+        try f.service.advanceTo(.{ .milliseconds = interleave.finish_ms });
+        var finished = try C.waitRetired(f, 2);
+        defer finished.deinit(a);
+        try std.testing.expectEqual(@as(u32, 0), finished.delivery_state.records.count());
+        try std.testing.expectEqual(@as(u16, 4), finished.records.get(world.receiver.identity.id).?.stock);
+        try std.testing.expectEqual(@as(u16, 0), finished.records.get(world.provider.identity.id).?.refund_slots);
+        try C.progress(f, site, 0, true);
+        try AutomaticSharedStockTest.noObservers(world.client);
+    }
+}
+
+test "automatic arrival preference warehouse callback releases a faster warm quarry when its actual cold source cannot commit" {
+    for ([_]usize{ 1, 17, 256 }) |budget| try exerciseArrivalPreferenceColdClaim(budget);
+}
+
+fn exerciseArrivalPreferenceColdClaim(budget: usize) !void {
+    const T = AutomaticArrivalPreferenceTest;
+    const A = AutomaticWarehouseHaulTest;
+    const W = AutomaticQuarryTest;
+    const world = try T.prepare(6, .both);
+    const f = world.fixture;
+    defer f.deinit();
+    // Same-material warehouses remain genuine geometric candidates. Their
+    // full targets leave exactly one receiver with demand, and a one-block
+    // fill gap cannot start normal balancing by swapping the imbalance.
+    const dense_count = 32;
+    for (0..dense_count) |index| {
+        const receiver = try A.warehouse(world.client, .{ 30 + 8 * @as(u32, @intCast(index % 8)), 30 + 8 * @as(u32, @intCast(index / 8)), 49 }, .coal, .normal);
+        try W.put(world.client, receiver, 4);
+    }
+    for ([_]warehouse_state.Record{ world.provider, world.receiver }) |record| _ = try W.command(world.client, record.geometry.origin, .{ .stop = record.identity });
+    try QuarryJobAuthorityTest.save(f);
+    try f.reopen();
+    f.service.setClockPaused(true);
+    const client = try f.service.createClient();
+    const restored: T.World = .{
+        .fixture = f,
+        .client = client,
+        .provider = f.service.worker_state.warehouses.records.get(world.provider.identity.id).?,
+        .receiver = f.service.worker_state.warehouses.records.get(world.receiver.identity.id).?,
+    };
+    for ([_]warehouse_state.Record{ restored.provider, restored.receiver }) |record| _ = try W.command(client, record.geometry.origin, .{ .enable = record.identity });
+    const Interleave = struct {
+        world: *const T.World,
+        budget: usize,
+        delivery: ?T.Delivery = null,
+        result: anyerror!void = error.ColdClaimNotRun,
+
+        fn run(service: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result = self.exercise(service);
+        }
+        fn exercise(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            var retained: T.Admission = .{ .world = self.world, .quarry_first = false, .expect_quarry = false, .availability = .both, .provider_ms = 51_000 };
+            for (0..4096) |_| {
+                _ = service.quarry_opportunities.run(service.allocator, &state.zones, &state.warehouses, .{ .examinations = 256, .starts = 1 }, &retained, T.Admission.retainQuarry);
+                _ = service.warehouse_haul_opportunities.run(service.allocator, &state.warehouses, 0, .{ .examinations = 256, .starts = 1 }, &retained, T.Admission.retainProvider);
+                if (retained.provider_seen and retained.quarry_seen) break;
+            } else return error.ColdClaimOffersDidNotBecomeKnown;
+            const source_id = service.layout.encodeChunkCoords(world_module.splitBlockCoords(T.source_cell)[0]);
+            try std.testing.expect(!state.modified_chunks.contains(source_id));
+            const cache = try state.quarry_supply_caches.getOrPut(service.allocator, 1);
+            if (!cache.found_existing) cache.value_ptr.* = .{};
+            const selected = (try cache.value_ptr.select(service.allocator, &state.zones, &state.warehouses, 1, T.source_cell)).?;
+            try std.testing.expect(selected.destination.eql(self.world.receiver.identity));
+            try std.testing.expectEqual(@as(u64, 20_000), quarry_jobs.extractionMilliseconds(.coal).? + selected.haul.milliseconds);
+            const revision = state.warehouses.revision;
+            const read_blocks = service.quarry_opportunities.stats.read_blocks;
+            const candidates = cache.value_ptr.candidateCount();
+            try std.testing.expectEqual(@as(usize, dense_count + 2), candidates);
+            const lookups_before = service.warehouse_haul_opportunities.stats.arrival_lookup_examinations;
+            service.setClockPaused(false);
+            defer service.setClockPaused(true);
+            var maximum_lookup_visits: u64 = 0;
+            var scheduling_turns: usize = 0;
+            const started_cpu = Io.Clock.cpu_thread.now(service.io).nanoseconds;
+            for (0..4096) |turn| {
+                scheduling_turns = turn + 1;
+                const before = service.warehouse_haul_opportunities.stats;
+                service.processWarehouseHaulScheduling(.{ .examinations = self.budget, .starts = 1 });
+                const after = service.warehouse_haul_opportunities.stats;
+                if (after.examinations - before.examinations > self.budget) return error.ArrivalBaseBudgetExceeded;
+                const lookup_visits = after.arrival_lookup_examinations - before.arrival_lookup_examinations;
+                maximum_lookup_visits = @max(maximum_lookup_visits, lookup_visits);
+                // Actual nearest-candidate visits share the hard turn budget;
+                // a dense full scan cannot hide under one examination.
+                if (lookup_visits > self.budget) return error.ArrivalLookupBudgetExceeded;
+                if (state.warehouses.delivery_state.records.count() != 0) break;
+            } else return error.ColdQuarryHeldReadyProvider;
+            const delivery = state.warehouses.delivery_state.records.get(1).?;
+            self.delivery = delivery;
+            try std.testing.expectEqual(.warehouse_haul, std.meta.activeTag(delivery.work));
+            try std.testing.expectEqual(@as(u64, 51_000), delivery.work.warehouse_haul.arrival_ms);
+            try std.testing.expectEqual(read_blocks + 1, service.quarry_opportunities.stats.read_blocks);
+            try std.testing.expectEqual(@as(u64, candidates), service.warehouse_haul_opportunities.stats.arrival_lookup_examinations - lookups_before);
+            try std.testing.expectEqual(@as(u64, 0), service.quarry_opportunities.stats.starts);
+            try std.testing.expectEqual(@as(u64, 1), service.warehouse_haul_opportunities.stats.starts);
+            try std.testing.expectEqual(revision + 1, state.warehouses.revision);
+            try std.testing.expectEqual(@as(u16, 0), state.warehouses.get(self.world.provider.identity).?.stock);
+            try std.testing.expectEqual(@as(u16, 1), state.warehouses.get(self.world.receiver.identity).?.incoming);
+            try std.testing.expect(state.zones.cellAt(T.source_cell) != null);
+            try std.testing.expect(!state.modified_chunks.contains(source_id));
+            try state.warehouses.validate(service.allocator);
+            const cpu_ns = Io.Clock.cpu_thread.now(service.io).nanoseconds - started_cpu;
+            std.debug.print("\narrival preference cold_claim candidates={d} budget={d} turns={d} candidate_visits={d} max_turn_candidate_visits={d} cpu_us={d} provider_fallbacks=1\n", .{ candidates, self.budget, scheduling_turns, service.warehouse_haul_opportunities.stats.arrival_lookup_examinations - lookups_before, maximum_lookup_visits, @divTrunc(cpu_ns, std.time.ns_per_us) });
+        }
+    };
+    var interleave: Interleave = .{ .world = &restored, .budget = budget };
+    var call: QuarryWorkloadBenchmark.Call = .{ .context = &interleave, .run = Interleave.run };
+    QuarryWorkloadBenchmark.invoke(f.service, &call);
+    interleave.result catch |err| {
+        std.debug.print("arrival preference cold_claim budget={d} failed: {s}\n", .{ budget, @errorName(err) });
+        return err;
+    };
+    try T.complete(&restored, interleave.delivery.?);
+    _ = try A.settle(f.service);
+}
+
+test "automatic arrival preference alternating ready providers finish independent finite skipped quarry passes" {
+    const T = AutomaticArrivalPreferenceTest;
+    const A = AutomaticWarehouseHaulTest;
+    const W = AutomaticQuarryTest;
+    const a = std.testing.allocator;
+    const world = try T.prepare(6, .stopped_quarry);
+    const f = world.fixture;
+    defer f.deinit();
+    const other_source = try A.warehouse(world.client, .{ 40, 6, 49 }, .coal, .providing);
+    try W.put(world.client, other_source, 1);
+    try A.active(world.client, other_source, 0);
+    const other_receiver = try A.warehouse(world.client, .{ 40, 110, 49 }, .coal, .normal);
+    try W.put(world.client, other_receiver, 3);
+    const skipped_count = 64;
+    for (0..skipped_count) |index| try PersistenceFixture.registerZone(world.client, .{ .bounds = .{ .min = .{ 30 + 8 * @as(u32, @intCast(index % 8)), 60 + 4 * @as(u32, @intCast(index / 8)), 20 }, .size = .{ 1, 1, 1 } } });
+    const Interleave = struct {
+        sources: [2]warehouse_state.Identity,
+        receivers: [2]warehouse_state.Identity,
+        offers: [2]?warehouse_haul_scheduler.StockCandidate = .{ null, null },
+        turns: usize = 0,
+        result: anyerror!void = error.AlternatingProvidersNotRun,
+
+        fn retainProvider(self: *@This(), start: warehouse_haul_jobs.Start, proof: warehouse_state.balance.NeighborProof) warehouse_haul_scheduler.Attempt {
+            for (self.sources, 0..) |source, index| if (source.eql(start.source)) {
+                self.offers[index] = .{ .start = start, .proof = proof };
+            };
+            return .paused;
+        }
+        fn retainQuarry(_: void, _: quarry_jobs.Start) quarry_scheduler.Attempt {
+            return .paused;
+        }
+        fn run(service: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result = self.exercise(service);
+        }
+        fn exercise(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            for (0..256) |_| {
+                _ = service.quarry_opportunities.run(service.allocator, &state.zones, &state.warehouses, .{ .examinations = 256, .starts = 1 }, {}, retainQuarry);
+                _ = service.warehouse_haul_opportunities.run(service.allocator, &state.warehouses, 0, .{ .examinations = 256, .starts = 1 }, self, retainProvider);
+            }
+            // The ordinary dispatch cursor can keep offering the first paused
+            // supplier. Read both already completed offers through the same
+            // bounded public hook that the quarry admission uses.
+            for (self.receivers, self.sources, 0..) |receiver, source, index| {
+                var query: warehouse_haul_scheduler.ProviderQuery = .{ .destination = receiver };
+                for (0..256) |_| switch (service.warehouse_haul_opportunities.stepReadyProvider(&state.warehouses, 0, &query)) {
+                    .candidate => |offer| if (offer.start.source.eql(source)) {
+                        self.offers[index] = offer;
+                        break;
+                    },
+                    .skipped => {},
+                    .done => break,
+                };
+                try std.testing.expect(self.offers[index] != null);
+                try std.testing.expect(self.offers[index].?.start.destination.eql(receiver));
+            }
+            const before = state.warehouses.revision;
+            const before_examinations = service.quarry_opportunities.stats.offer_examinations;
+            var previous_cursor: [2]usize = .{ 0, 0 };
+            service.setClockPaused(false);
+            defer service.setClockPaused(true);
+            const started_wall = persistence.now(service.io);
+            const started_cpu = Io.Clock.cpu_thread.now(service.io).nanoseconds;
+            for (0..1024) |turn| {
+                self.turns = turn + 1;
+                const index = turn % 2;
+                if (state.warehouses.get(self.receivers[index]).?.demand() == 0) {
+                    if (state.warehouses.delivery_state.records.count() == 2) break;
+                    continue;
+                }
+                var offer = self.offers[index].?;
+                offer.start.id = state.warehouses.delivery_state.next_id;
+                const visits = service.quarry_opportunities.stats.offer_examinations;
+                // Both starts/proofs came from the actual retained scheduler.
+                // Alternate its real callback at every continuation boundary.
+                const result = service.tryAutomaticWarehouseHaulJob(offer.start, offer.proof);
+                service.warehouse_haul_opportunities.applyStockAttempt(offer, result);
+                try std.testing.expect(service.quarry_opportunities.stats.offer_examinations - visits <= 1);
+                if (service.provider_arrival_queries.get(self.sources[index].id)) |query| {
+                    try std.testing.expect(query.quarry.cursor >= previous_cursor[index]);
+                    previous_cursor[index] = query.quarry.cursor;
+                }
+            } else return error.AlternatingProvidersRestartedEachOthersPass;
+            const visits = service.quarry_opportunities.stats.offer_examinations - before_examinations;
+            try std.testing.expectEqual(@as(u64, 2 * (skipped_count + 1)), visits);
+            try std.testing.expect(self.turns <= 2 * (skipped_count + 16));
+            try std.testing.expectEqual(before + 2, state.warehouses.revision);
+            try std.testing.expectEqual(@as(u32, 2), state.warehouses.delivery_state.records.count());
+            try std.testing.expectEqual(@as(u64, 2), service.warehouse_haul_opportunities.stats.starts);
+            try std.testing.expectEqual(@as(u64, 0), service.quarry_opportunities.stats.starts);
+            for (self.sources, self.receivers) |source, receiver| {
+                try std.testing.expectEqual(@as(u16, 0), state.warehouses.get(source).?.stock);
+                try std.testing.expectEqual(@as(u16, 1), state.warehouses.get(receiver).?.incoming);
+            }
+            try state.warehouses.validate(service.allocator);
+            const wall_ns = persistence.now(service.io) - started_wall;
+            const cpu_ns = Io.Clock.cpu_thread.now(service.io).nanoseconds - started_cpu;
+            std.debug.print("\narrival preference providers=2 skipped_quarries={d} reverse_visits={d} alternating_callbacks={d} wall_us={d} cpu_us={d} successful_dispatches=2\n", .{ skipped_count + 1, visits, self.turns, @divTrunc(wall_ns, std.time.ns_per_us), @divTrunc(cpu_ns, std.time.ns_per_us) });
+        }
+    };
+    var interleave: Interleave = .{ .sources = .{ world.provider.identity, other_source.identity }, .receivers = .{ world.receiver.identity, other_receiver.identity } };
+    var call: QuarryWorkloadBenchmark.Call = .{ .context = &interleave, .run = Interleave.run };
+    QuarryWorkloadBenchmark.invoke(f.service, &call);
+    try interleave.result;
+    f.service.setClockPaused(false);
+    try f.service.advanceTo(.{ .milliseconds = 51_000 });
+    var finished = try AutomaticConstructionTest.waitRetired(f, 2);
+    defer finished.deinit(a);
+    for ([_]u64{ world.receiver.identity.id, other_receiver.identity.id }) |id| try std.testing.expectEqual(@as(u16, 4), finished.records.get(id).?.stock);
+    try std.testing.expectEqual(@as(u32, 0), finished.delivery_state.records.count());
+    try AutomaticSharedStockTest.noObservers(world.client);
 }
