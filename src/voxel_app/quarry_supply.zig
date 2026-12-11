@@ -33,6 +33,62 @@ pub const Selection = struct {
 
 const Candidate = struct { identity: Identity, center: Center };
 
+/// One shared arbitration pass borrows a warm candidate list. Notifications
+/// fold newly better destinations into its current winner in constant time;
+/// unrelated stock changes never rewind the passed prefix. No per-cell or
+/// per-candidate admission state is retained.
+pub const KnownQuery = struct {
+    quarry: zones.Id,
+    cell: Cell,
+    source_material: warehouses.BlockType,
+    material: warehouses.BlockType,
+    storage: *const warehouses.State,
+    world_size: Cell,
+    bounds: zones.Bounds,
+    geometry_revision: u64,
+    cursor: usize = 0,
+    scan_until: usize,
+    visited_until: usize = 0,
+    recheck_until: usize = 0,
+    best: ?warehouses.Record = null,
+    best_distance: u128 = 0,
+
+    fn eligible(self: *const KnownQuery, record: warehouses.Record) bool {
+        return record.enabled and record.material == self.material and record.demand() != 0 and record.canAdd(1);
+    }
+
+    fn consider(self: *KnownQuery, record: warehouses.Record, center: Center) void {
+        if (!self.eligible(record)) return;
+        const distance = distanceSquared(self.world_size[0], cellCenter(self.cell), center);
+        if (self.best == null or distance < self.best_distance or (distance == self.best_distance and identityLess(record.identity, self.best.?.identity))) {
+            self.best = record;
+            self.best_distance = distance;
+        }
+    }
+
+    /// The owner forwards ordinary warehouse notifications only to its active
+    /// shared query. An old loser gaining demand can now win even after its
+    /// stored candidate was visited. Losing the current winner requires a new
+    /// pass over its old prefix after the current pass finishes. Deferring that
+    /// revisit lets an undiscovered stable winner make progress even when a
+    /// provisional early winner repeatedly gains and loses demand.
+    pub fn warehouseChanged(self: *KnownQuery, record: warehouses.Record) void {
+        const relevant = inSupplyRange(self.world_size, self.bounds, record.geometry);
+        if (self.best) |best| if (best.identity.eql(record.identity)) {
+            if (!relevant or !self.eligible(record)) {
+                self.best = null;
+                self.recheck_until = @max(self.recheck_until, self.visited_until);
+                return;
+            }
+            self.best = record;
+            return;
+        };
+        if (relevant) self.consider(record, warehouseCenter(self.world_size[0], record.geometry));
+    }
+};
+
+pub const KnownStep = union(enum) { pending, selected: ?Selection, invalidated };
+
 pub const Cache = struct {
     pub const Discovery = struct {
         chunk_probes: usize = 0,
@@ -71,6 +127,16 @@ pub const Cache = struct {
 
     pub fn candidateCount(self: *const Cache) usize {
         return self.candidates.items.len;
+    }
+
+    /// Offer arbitration considers only already discovered geometry. It must
+    /// never hold a ready supplier while a hypothetical quarry refreshes.
+    pub fn isWarm(self: *const Cache, source_state: *const zones.State, destination_state: *const warehouses.State, quarry_id: zones.Id) bool {
+        if (!std.meta.eql(source_state.world_size, destination_state.world_size)) return false;
+        const quarry = source_state.get(quarry_id) orelse return false;
+        return self.warehouse_owner == destination_state and self.world_session == destination_state.world_session and
+            std.meta.eql(self.world_size, destination_state.world_size) and self.geometry_revision == destination_state.geometry_revision and
+            self.bounds != null and std.meta.eql(self.bounds.?, quarry.bounds);
     }
 
     fn refresh(self: *Cache, allocator: std.mem.Allocator, state: *const warehouses.State, bounds: zones.Bounds) std.mem.Allocator.Error!void {
@@ -139,13 +205,88 @@ pub const Cache = struct {
         const source = source_state.cellAt(source_cell) orelse return null;
         const yielded = outcome.forSource(source.material) orelse return null;
         try self.refresh(allocator, destination_state, quarry.bounds);
+        return self.selectCurrent(destination_state, source_cell, yielded.material);
+    }
+
+    /// Identical destination/endpoint choice to select, but never refreshes or
+    /// allocates. A cold cache is an unknown offer, so callers check isWarm.
+    pub fn selectKnown(self: *Cache, source_state: *const zones.State, destination_state: *const warehouses.State, quarry_id: zones.Id, source_cell: Cell) ?Selection {
+        self.last_lookup_work = .{};
+        if (!self.isWarm(source_state, destination_state, quarry_id)) return null;
+        const quarry = source_state.get(quarry_id).?;
+        if (!quarry.enabled or !quarry.bounds.contains(source_state.world_size[0], source_cell)) return null;
+        const source = source_state.cellAt(source_cell) orelse return null;
+        const yielded = outcome.forSource(source.material) orelse return null;
+        return self.selectCurrent(destination_state, source_cell, yielded.material);
+    }
+
+    /// Starting a warm offer does no candidate work. Cold geometry/source is
+    /// unknown and cannot become a reason to hold another ready supplier.
+    pub fn knownQuery(self: *const Cache, source_state: *const zones.State, destination_state: *const warehouses.State, quarry_id: zones.Id, source_cell: Cell) ?KnownQuery {
+        if (!self.isWarm(source_state, destination_state, quarry_id)) return null;
+        const quarry = source_state.get(quarry_id).?;
+        if (!quarry.enabled or !quarry.bounds.contains(source_state.world_size[0], source_cell)) return null;
+        const source = source_state.cellAt(source_cell) orelse return null;
+        const yielded = outcome.forSource(source.material) orelse return null;
+        return .{
+            .quarry = quarry_id,
+            .cell = source_cell,
+            .source_material = source.material,
+            .material = yielded.material,
+            .storage = destination_state,
+            .world_size = destination_state.world_size,
+            .bounds = quarry.bounds,
+            .geometry_revision = destination_state.geometry_revision,
+            .scan_until = self.candidates.items.len,
+        };
+    }
+
+    /// Exactly one stored candidate per pending step; the final endpoint choice
+    /// visits only the chosen warehouse's bounded halo. Stock notifications
+    /// preserve ranking across yields without a world revision fence or scan.
+    pub fn selectKnownStep(self: *Cache, source_state: *const zones.State, destination_state: *const warehouses.State, query: *KnownQuery) KnownStep {
+        self.last_lookup_work = .{};
+        if (query.storage != destination_state or query.geometry_revision != destination_state.geometry_revision or
+            !self.isWarm(source_state, destination_state, query.quarry)) return .invalidated;
+        const quarry = source_state.get(query.quarry).?;
+        const source = source_state.cellAt(query.cell) orelse return .invalidated;
+        if (!quarry.enabled or source.material != query.source_material or !std.meta.eql(quarry.bounds, query.bounds)) return .invalidated;
+        // Ordinary owners notify mutations. This final O(1) guard also fences a
+        // removed or newly ineligible winner in direct authority fixtures.
+        if (query.best) |best| {
+            const current = destination_state.get(best.identity);
+            if (current == null or !query.eligible(current.?)) {
+                query.best = null;
+                query.recheck_until = @max(query.recheck_until, query.visited_until);
+            }
+        }
+        if (query.cursor < query.scan_until) {
+            const candidate = self.candidates.items[query.cursor];
+            query.cursor += 1;
+            query.visited_until = @max(query.visited_until, query.cursor);
+            self.last_lookup_work.candidates_scanned = 1;
+            if (destination_state.get(candidate.identity)) |record| query.consider(record, candidate.center);
+            return .pending;
+        }
+        if (query.recheck_until != 0) {
+            query.scan_until = query.recheck_until;
+            query.recheck_until = 0;
+            query.cursor = 0;
+            return .pending;
+        }
+        const record = query.best orelse return .{ .selected = null };
+        const endpoint = bestEndpoint(destination_state.world_size, query.cell, record.geometry) catch unreachable;
+        return .{ .selected = .{ .destination = record.identity, .material = query.material, .endpoint = endpoint.cell, .haul = endpoint.haul, .distance_squared = query.best_distance } };
+    }
+
+    fn selectCurrent(self: *Cache, destination_state: *const warehouses.State, source_cell: Cell, material: warehouses.BlockType) ?Selection {
         const from = cellCenter(source_cell);
         var best: ?warehouses.Record = null;
         var best_distance: u128 = 0;
         self.last_lookup_work.candidates_scanned = self.candidates.items.len;
         for (self.candidates.items) |candidate| {
             const record = destination_state.get(candidate.identity) orelse continue;
-            if (!record.enabled or record.material != yielded.material or record.demand() == 0 or !record.canAdd(1)) continue;
+            if (!record.enabled or record.material != material or record.demand() == 0 or !record.canAdd(1)) continue;
             const distance = distanceSquared(destination_state.world_size[0], from, candidate.center);
             if (best == null or distance < best_distance or (distance == best_distance and identityLess(candidate.identity, best.?.identity))) {
                 best = record;
@@ -154,7 +295,7 @@ pub const Cache = struct {
         }
         const record = best orelse return null;
         const endpoint = bestEndpoint(destination_state.world_size, source_cell, record.geometry) catch unreachable;
-        return .{ .destination = record.identity, .material = yielded.material, .endpoint = endpoint.cell, .haul = endpoint.haul, .distance_squared = best_distance };
+        return .{ .destination = record.identity, .material = material, .endpoint = endpoint.cell, .haul = endpoint.haul, .distance_squared = best_distance };
     }
 
     /// Construction shares the exact whole-object candidate discovery, while
@@ -308,6 +449,139 @@ test "quarry supply centers use full physical boxes and exact inclusive 100 metr
     _ = try f.warehouse(.{ 96, 51, 20 }, .{ 2, 1 }, .dirt);
     try std.testing.expect((try f.select(quarry.id, source_cell)).?.destination.eql(included.identity));
     try std.testing.expectEqual(@as(usize, 1), f.cache.candidateCount());
+}
+
+test "quarry known offers never refresh and use the exact current destination and haul" {
+    var f = Fixture.init(.{ 1024, 256, 128 });
+    defer f.deinit();
+    const source_cell: Cell = .{ 200, 50, 25 };
+    const quarry = try f.quarry(.{ .min = source_cell, .size = .{ 1, 1, 1 } }, &.{.{ .cell = source_cell, .value = .{ .material = .stone } }});
+    const near = try f.warehouse(.{ 210, 50, 20 }, .{ 1, 1 }, .crushed_stone);
+    const far = try f.warehouse(.{ 230, 50, 20 }, .{ 1, 1 }, .crushed_stone);
+    try std.testing.expect(!f.cache.isWarm(&f.source, &f.destination, quarry.id));
+    try std.testing.expectEqual(null, f.cache.selectKnown(&f.source, &f.destination, quarry.id, source_cell));
+    try std.testing.expectEqual(Cache.LookupWork{}, f.cache.last_lookup_work);
+    try std.testing.expectEqual(@as(usize, 0), f.cache.candidateCount());
+
+    const ordinary = (try f.select(quarry.id, source_cell)).?;
+    try std.testing.expect(f.cache.isWarm(&f.source, &f.destination, quarry.id));
+    try std.testing.expectEqualDeep(ordinary, f.cache.selectKnown(&f.source, &f.destination, quarry.id, source_cell).?);
+    try std.testing.expect(ordinary.destination.eql(near.identity));
+    try std.testing.expectEqual(Cache.LookupWork{ .candidates_scanned = 2 }, f.cache.last_lookup_work);
+    const discovery = f.cache.discovery;
+    try f.destination.getPtr(near.identity).?.put(.crushed_stone, 4);
+    const current = f.cache.selectKnown(&f.source, &f.destination, quarry.id, source_cell).?;
+    try std.testing.expect(current.destination.eql(far.identity));
+    try std.testing.expectEqualDeep((try f.select(quarry.id, source_cell)).?, current);
+    try std.testing.expectEqual(discovery, f.cache.discovery);
+    // New geometry invalidates the offer until ordinary quarry work discovers
+    // it; arbitration cannot select a stale nearest receiver or scan the world.
+    _ = try f.warehouse(.{ 205, 50, 20 }, .{ 1, 1 }, .crushed_stone);
+    try std.testing.expect(!f.cache.isWarm(&f.source, &f.destination, quarry.id));
+    try std.testing.expectEqual(null, f.cache.selectKnown(&f.source, &f.destination, quarry.id, source_cell));
+    try std.testing.expectEqual(Cache.LookupWork{}, f.cache.last_lookup_work);
+    try std.testing.expectEqual(discovery, f.cache.discovery);
+}
+
+test "quarry resumable known lookup bounds real candidate work at one seventeen and 256 despite alternating demand" {
+    var f = Fixture.init(.{ 1024, 1024, 128 });
+    defer f.deinit();
+    const cell: Cell = .{ 512, 512, 40 };
+    const quarry = try f.quarry(.{ .min = cell, .size = .{ 1, 1, 1 } }, &.{.{ .cell = cell, .value = .{ .material = .stone } }});
+    var changing: ?Identity = null;
+    for (0..32) |y| for (0..32) |x| {
+        const record = try f.warehouse(.{ 450 + @as(u32, @intCast(x)) * 4, 450 + @as(u32, @intCast(y)) * 4, 20 }, .{ 1, 1 }, .crushed_stone);
+        if (changing == null) changing = record.identity;
+    };
+    const expected = (try f.select(quarry.id, cell)).?;
+    try std.testing.expectEqual(@as(usize, 1024), f.cache.candidateCount());
+    try std.testing.expect(!expected.destination.eql(changing.?));
+    // A provisional early winner must not repeatedly rewind discovery of a
+    // stable nearer destination when only that early warehouse changes demand.
+    for (f.cache.candidates.items, 0..) |candidate, index| if (candidate.identity.eql(changing.?)) {
+        std.mem.swap(Candidate, &f.cache.candidates.items[0], &f.cache.candidates.items[index]);
+        break;
+    };
+    var maximum: usize = 0;
+    for ([_]usize{ 1, 17, 256 }) |budget| {
+        const churn = f.destination.getPtr(changing.?).?;
+        if (churn.stock != 0) _ = try churn.take(churn.stock);
+        var query = f.cache.knownQuery(&f.source, &f.destination, quarry.id, cell).?;
+        var selected: ?Selection = null;
+        var work: usize = 0;
+        var turns: usize = 0;
+        while (selected == null and turns < 4096) : (turns += 1) {
+            var turn_work: usize = 0;
+            for (0..budget) |_| {
+                const step = f.cache.selectKnownStep(&f.source, &f.destination, &query);
+                const charged = f.cache.last_lookup_work.examinations();
+                try std.testing.expect(charged <= 1);
+                turn_work += charged;
+                switch (step) {
+                    .pending => {},
+                    .selected => |value| {
+                        selected = value orelse return error.MissingKnownDestination;
+                        break;
+                    },
+                    .invalidated => return error.UnrelatedDemandInvalidatedLookup,
+                }
+            }
+            try std.testing.expect(turn_work <= budget);
+            maximum = @max(maximum, turn_work);
+            work += turn_work;
+            if (churn.demand() != 0) try churn.put(.crushed_stone, churn.demand()) else _ = try churn.take(1);
+            query.warehouseChanged(churn.*);
+        }
+        try std.testing.expect(selected != null);
+        try std.testing.expectEqualDeep(expected, selected.?);
+        try std.testing.expect(work >= 1024 and work <= 2048);
+        try std.testing.expect(turns > 1);
+    }
+    try std.testing.expectEqual(@as(usize, 256), maximum);
+    std.debug.print("\nquarry known lookup candidates=1024 turn_budgets=1,17,256 max_candidate_work={d} query_bytes={d} cache_bytes={d}\n", .{ maximum, @sizeOf(KnownQuery), @sizeOf(Cache) });
+}
+
+test "quarry resumable known lookup folds passed candidates and fences winner loss geometry deletion and changed sources" {
+    var f = Fixture.init(.{ 1024, 256, 128 });
+    defer f.deinit();
+    const cell: Cell = .{ 200, 50, 25 };
+    const quarry = try f.quarry(.{ .min = cell, .size = .{ 1, 1, 1 } }, &.{.{ .cell = cell, .value = .{ .material = .stone } }});
+    const near = try f.warehouse(.{ 210, 50, 20 }, .{ 1, 1 }, .crushed_stone);
+    const far = try f.warehouse(.{ 230, 50, 20 }, .{ 1, 1 }, .crushed_stone);
+    const ordinary = (try f.select(quarry.id, cell)).?;
+    var query = f.cache.knownQuery(&f.source, &f.destination, quarry.id, cell).?;
+    for (0..f.cache.candidateCount()) |_| try std.testing.expectEqual(KnownStep.pending, f.cache.selectKnownStep(&f.source, &f.destination, &query));
+    try f.destination.getPtr(near.identity).?.put(.crushed_stone, 4);
+    query.warehouseChanged(f.destination.get(near.identity).?);
+    var selected: ?Selection = null;
+    for (0..16) |_| switch (f.cache.selectKnownStep(&f.source, &f.destination, &query)) {
+        .pending => {},
+        .selected => |value| {
+            selected = value;
+            break;
+        },
+        .invalidated => return error.UnexpectedInvalidation,
+    };
+    try std.testing.expect(selected.?.destination.eql(far.identity));
+    // The closer warehouse was already passed. Its notification participates
+    // immediately without restarting any candidate prefix.
+    _ = try f.destination.getPtr(near.identity).?.take(1);
+    query.warehouseChanged(f.destination.get(near.identity).?);
+    try std.testing.expectEqualDeep(ordinary, f.cache.selectKnownStep(&f.source, &f.destination, &query).selected.?);
+
+    var old_geometry = f.cache.knownQuery(&f.source, &f.destination, quarry.id, cell).?;
+    _ = try f.warehouse(.{ 205, 50, 20 }, .{ 1, 1 }, .crushed_stone);
+    try std.testing.expectEqual(KnownStep.invalidated, f.cache.selectKnownStep(&f.source, &f.destination, &old_geometry));
+    try std.testing.expectEqual(Cache.LookupWork{}, f.cache.last_lookup_work);
+    _ = try f.select(quarry.id, cell);
+    var removed = f.cache.knownQuery(&f.source, &f.destination, quarry.id, cell).?;
+    _ = try f.destination.getPtr(far.identity).?.setEnabled(false);
+    _ = try f.destination.unregister(std.testing.allocator, far.identity);
+    try std.testing.expectEqual(KnownStep.invalidated, f.cache.selectKnownStep(&f.source, &f.destination, &removed));
+    _ = try f.select(quarry.id, cell);
+    var changed_source = f.cache.knownQuery(&f.source, &f.destination, quarry.id, cell).?;
+    try std.testing.expect(f.source.removeCell(cell));
+    try std.testing.expectEqual(KnownStep.invalidated, f.cache.selectKnownStep(&f.source, &f.destination, &changed_source));
 }
 
 test "quarry supply crosses both seams and uses the authoritative mining yield" {

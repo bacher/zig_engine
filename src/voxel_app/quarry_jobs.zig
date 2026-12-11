@@ -37,6 +37,13 @@ pub fn extractionMilliseconds(material: BlockType) ?u64 {
     return @intFromFloat(@round(yielded.extraction_seconds * 1000));
 }
 
+/// An unaccepted offer starts now, with the source material's extraction time
+/// followed by the exact haul selected by ordinary quarry destination matching.
+pub fn arrivalMilliseconds(now_ms: u64, source_material: BlockType, haul_ms: u64) error{ InvalidSource, Overflow }!u64 {
+    const extraction_ms = extractionMilliseconds(source_material) orelse return error.InvalidSource;
+    return std.math.add(u64, try std.math.add(u64, now_ms, extraction_ms), haul_ms);
+}
+
 pub fn slotLimit(bounds: zones.Bounds) u64 {
     // The integer area cannot land exactly halfway between multiples of five.
     return @max(1, (@as(u64, bounds.size[0]) * bounds.size[1] + 2) / 5);
@@ -151,4 +158,13 @@ test "quarry job extraction places round the original horizontal area" {
         .{ .width = 5, .length = 5, .expected = 5 },
         .{ .width = 10, .length = 10, .expected = 20 },
     }) |case| try std.testing.expectEqual(case.expected, slotLimit(.{ .min = .{ 0, 0, 0 }, .size = .{ case.width, case.length, 100 } }));
+}
+
+test "quarry offer arrival includes source extraction and exact haul from the supplied now" {
+    const now: u64 = 123_456;
+    try std.testing.expectEqual(now + extractionMilliseconds(.stone).? + 3750, try arrivalMilliseconds(now, .stone, 3750));
+    try std.testing.expectEqual(now + extractionMilliseconds(.grass).?, try arrivalMilliseconds(now, .grass, 0));
+    try std.testing.expectError(error.InvalidSource, arrivalMilliseconds(now, .leaves, 0));
+    try std.testing.expectError(error.Overflow, arrivalMilliseconds(std.math.maxInt(u64), .stone, 0));
+    try std.testing.expectError(error.Overflow, arrivalMilliseconds(0, .stone, std.math.maxInt(u64)));
 }
