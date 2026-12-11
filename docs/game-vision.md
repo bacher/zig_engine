@@ -251,10 +251,11 @@ quota or additional nearest-quarry requirement.
 Planned [warehouse roles and balancing](simulation-notes.md#warehouse-roles-and-balancing)
 distinguish requesting, normal, and providing storage by their permitted inter-warehouse
 transfers. All three accept extraction/production output and supply production/construction.
-Normal-warehouse balancing uses nearest neighbors in a local road-connected chain and must
-have hysteresis, accounting for goods already promised. The nearest-neighbor restriction
-applies only to balancing; other permitted deliveries may connect their endpoints directly
-within the applicable supply and transport rules. Concrete balancing thresholds remain open.
+In the [first version without roads](../specs/features/warehouse-balancing.md), permitted
+inter-warehouse deliveries have a 5,000-metre center-to-center range. Normal warehouses
+balance projected stock with their neighbors, including goods already on the way, and use
+different thresholds for starting and stopping. Other permitted pairs can trade directly.
+A chain of normal warehouses does not guarantee to relay an order from a distant consumer.
 An ordinary warehouse may supply requesting warehouses, production, and construction below
 its own target stock; that target creates replenishment demand rather than a protected reserve.
 
@@ -262,11 +263,8 @@ its own target stock; that target creates replenishment demand rather than a pro
 is limited to 100 metres after subtracting half the object's full bounding-box diagonal
 from the warehouse-to-object center distance. Use the original box throughout the object's
 work, so a warehouse is spatially eligible for every work cell or none. Actual transport
-uses the specific work cell and warehouse endpoint for its timing and cost. Road-connected
-normal-warehouse balancing is exempt from this 100-metre limit; a large optional cap and
-the complete neighbor-graph algorithm remain open. A nearer intermediary may exclude a
-direct balancing neighbor only if it is closer to that neighbor and its detour is at most
-1.25 times the direct distance. Within the permitted supply area, nearest-warehouse
+uses the specific work cell and warehouse endpoint for its timing and cost. Within this
+supply area, nearest-warehouse
 selection retains the actual work cell as its reference; shared candidate data can be
 reused without adopting one center-relative ordering for the entire object.
 
@@ -505,7 +503,7 @@ The [simulation open questions](simulation-open-questions.md) turn the simulatio
 | Area | Decision still needed |
 | --- | --- |
 | Economy and power | Food-only energy versus separate fuel/electricity; which progression stages earn their complexity. |
-| Logistics | Hybrid matching implementation, supply radii, food payment source, allocation between competing jobs, priority arbitration, balancing thresholds, replenishment controls, and non-warehouse production obligations when stopping or dismantling. All required resources are consumed at the start of an operation or delivery. |
+| Logistics | Hybrid matching implementation, production supply reach, food payment source, allocation between competing jobs, replenishment controls, and non-warehouse production obligations when stopping or dismantling. All required resources are consumed at the start of an operation or delivery. |
 | Routing | Mixed terrain versus road-centered travel; route representation; visual adaptation to changed terrain; cargo/task outcomes for future cancellation and exceptional failures. Active routes are not rechecked in the first version; destinations cannot be dismantled while deliveries remain outstanding. |
 | Settlements | Building recognition, service coverage, settlement growth, and needs at each technology level, using local workforce rather than persistent individual NPCs. |
 | Construction | Long-term weight/span rules and large-scale concrete workflows. The blueprint specification fixes its first-iteration gameplay; technical resource limits need implementation measurements. |

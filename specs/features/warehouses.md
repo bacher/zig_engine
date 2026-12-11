@@ -100,6 +100,9 @@ historical context, not a requirement to restore them for warehouses.
   opens an in-game material chooser when valid. Confirming the material registers the
   warehouse. Canceling leaves ordinary pallets. R40/R41 define controls and the reach
   reference, R42 defines live modal behavior, and R43 defines hit geometry and distance.
+  The planned logistics extension adds the warehouse role to this same dialog. Normal
+  is preselected and registration commits both choices together. See the
+  [warehouse balancing specification](warehouse-balancing.md#clarifications).
 - R6: Registration must establish current valid members, clearance, material, and absence
   of conflicting claims before publishing the warehouse and its reservation together.
   A stale dialog cannot overwrite newer world changes or create a partial registration.

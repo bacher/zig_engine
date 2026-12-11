@@ -666,55 +666,41 @@ their differences concern warehouse-to-warehouse transfers:
 | Normal | Normal and providing, preferring providing sources | Normal and requesting, preferring requesting destinations |
 | Providing | None | Normal and requesting, preferring requesting destinations |
 
-Normal warehouses seek proportional stock balance with other normal warehouses in their
-local road-connected area. Only this balancing uses transfers between nearest neighbors
-in the warehouse chain. Other permitted inter-warehouse transfers, including supplies to
-requesting warehouses, may go directly to an eligible destination without relay through
-each intermediate normal warehouse. Role restrictions, priorities, and the applicable
-supply-area and transport rules still apply; their concrete range and discovery policies
-remain under **WH-03** and **SIM-17**. Road connectivity belongs to later logistics;
-first-version quarry transport retains its terrain-independent policy.
+The [warehouse balancing specification](../specs/features/warehouse-balancing.md) defines
+first-version deliveries without roads: permitted pairs must be within 5,000 metres
+between their centers. Only balancing between normal warehouses uses neighbors; other
+permitted roles can trade directly. A normal warehouse may supply a requesting warehouse,
+production, or construction below its own target. The target drives replenishment, not a
+protected reserve. Later road-based logistics and [Retire](#future-warehouse-retire-mode)
+are separate decisions.
 
-Road-connected balancing between normal warehouses is exempt from the 100-metre supply
-limit and may span long distances. A separate large limit, such as 5000 metres, remains an
-option for later design; no such numerical balancing cap has been selected.
+For a normal pair A–C, any enabled normal warehouse B of the same material with positive
+active capacity suppresses the direct link if both legs are shorter than A–C and their sum
+is at most 1.25 times A–C. Current stock does not change the geometry. A normal warehouse
+with no active pallets can send its remaining stock, but cannot receive balancing cargo
+or serve as the reason to suppress a link between two others. A chain of neighbors does
+not forward a remote order: a lone block may remain at its source.
 
-The neighbor test compares a direct link A-C with a detour through a nearer warehouse B.
-Let R1 be distance A-B, R2 distance A-C, and R3 distance B-C. B may exclude direct
-neighbor C only when both conditions hold:
+Balance projected stock (present plus accepted incoming) as a fraction of target. Start
+above a 10 percentage point difference and stop at or below 5 points; these are the initial
+tuning values. A whole block must reduce the difference. Moving a block from 4/3 to 3/4
+between equal targets is therefore unnecessary. These thresholds govern new normal-to-normal
+balancing work only; one missing block can still trigger quarry replenishment. [Allocation applies to known, ready contenders](../specs/features/warehouse-balancing.md#clarifications).
+At a scarce source, give construction sites and requesting warehouses turns by object
+across restocks; prefer ready construction if tracking those turns proves too costly.
+For the last missing block at a normal warehouse, choose a ready quarry over a ready
+provider only when extraction plus haul delivers the block more than 30 simulation
+seconds earlier. Directed replenishment stops once stock plus accepted incoming reaches
+the receiver's target. When a normal warehouse with zero active pallets balances with
+normal neighbors, choose the lowest projected fill fraction, then the nearest center.
 
-```text
-exclude_direct_neighbor_via_B = (R3 < R2) && (R1 + R3 <= 1.25 * R2)
-```
-
-This combines the agreed 25% detour tolerance with the agreed requirement that B actually
-approaches C. If R3 >= R2, that intermediary cannot exclude C even when its detour is
-short. Without the progress condition, warehouses on one road at coordinates 0, 1, 100,
-and 101 would each retain only their nearby partner, disconnecting balancing between the
-two pairs. Comparison against multiple nearer warehouses, the geometric-versus-road
-distance metric, and symmetry/connectivity of the complete neighbor graph remain to be
-settled before implementation.
-
-An enabled normal warehouse may supply requesting warehouses, production, and construction
-even when that takes its stock below its own target. The target drives replenishment;
-it is not a protected minimum inventory. Such departures remove actual available stock
-and may create new replenishment demand.
-
-Balancing must use hysteresis so small changes in relative fill do not repeatedly enable
-and disable new balancing work or schedule opposite-direction transfers. Already accepted
-deliveries complete under their fixed plans; hysteresis governs only new balancing starts.
-Compare proportional fill with accepted incoming quantities included, so goods already
-promised do not provoke redundant balancing. Exact activation and stopping thresholds
-and the transfer-quantity rule remain to be designed and tuned.
-For equal-capacity warehouses, moving one unit from stock 40/39 merely swaps the imbalance
-to 39/40 and must not become an endless balancing exchange. This hysteresis is specific
-to normal-warehouse balancing: the agreed one-block deficit is still sufficient to resume
-quarry replenishment, and deliveries to requesting warehouses, production, and construction
-do not inherit a balancing threshold.
-
-These transfer policies govern the [event-driven matching model](#event-driven-demand-and-supply-matching).
-Concrete source selection, priority arbitration, balancing thresholds, and supply areas
-remain open under **WH-03**.
+Each inter-warehouse trip carries one block. Players choose the material and role in the
+same creation dialog, with Normal preselected. They may change the role of an operating
+warehouse for new assignments. Accepted shipments finish in both directions. Clients fit
+loading and unloading into the accepted travel time and shorten the gestures on short
+trips. All destinations share the sending warehouse's [dispatch interval](../specs/features/warehouse-balancing.md#dispatch-interval).
+The minimum interval is one simulation second for every warehouse, including a normal
+warehouse sending its remaining stock after the player disables its last pallet.
 
 ## Automated extraction and delivery to storage
 
