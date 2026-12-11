@@ -1475,8 +1475,57 @@ test "warehouse timed haul persistence commits dispatch clock custody and cooldo
     try std.testing.expectEqual(schedule.arrival_ms, (try format.decodeGlobal(f.store.global)).milliseconds);
 }
 
-test "warehouse legacy versions sixteen and seventeen survive retained images newer WAL and role rewrite" {
-    for ([_]u32{ 16, 17 }) |legacy_version| {
+test "warehouse balance direction survives torn WAL uncertain commit and compaction without live cargo" {
+    const a = std.testing.allocator;
+    const warehouse = @import("../warehouse_state.zig");
+    var f = try Fixture.init();
+    defer f.deinit();
+    var state = warehouse.State.init(17, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    const first = try state.register(a, try warehouse.Geometry.fromMinimum(state.world_size, .{ 10, 10, 70 }, .{ 5, 5 }), .dirt);
+    const second = try state.register(a, try warehouse.Geometry.fromMinimum(state.world_size, .{ 40, 10, 70 }, .{ 5, 5 }), .dirt);
+    try state.getPtr(first.identity).?.put(.dirt, 42);
+    try state.getPtr(second.identity).?.put(.dirt, 30);
+    const before = try warehouse_records.encodeState(a, &state, .{});
+    defer a.free(before);
+    const clock_before = format.encodeGlobal(.{ .milliseconds = 99 });
+    try f.store.beginSnapshotWithSimulation(1, &clock_before, &.{}, 0, 0, &.{}, &.{}, before);
+    _ = try f.store.commitSnapshot();
+    _ = try state.startBalancedWarehouseHaulDelivery(a, 1, first.identity, second.identity, .dirt, 100);
+    const event = state.haul_work.peek().?;
+    _ = try state.advanceWarehouseHaulEvent(event, event.at);
+    state.haul_work.pop();
+    try std.testing.expectEqual(@as(u32, 0), state.delivery_state.records.count());
+    const active = try warehouse_records.encodeState(a, &state, .{});
+    defer a.free(active);
+    const clock_after = format.encodeGlobal(.{ .milliseconds = event.at });
+    try f.store.beginSnapshotWithSimulation(2, &clock_after, &.{}, 0, 0, &.{}, &.{}, active);
+    try f.reopen();
+    try std.testing.expectEqualSlices(u8, before, f.store.warehouses);
+    try std.testing.expectEqual(@as(u64, 99), (try format.decodeGlobal(f.store.global)).milliseconds);
+    try f.store.beginSnapshotWithSimulation(2, &clock_after, &.{}, 0, 0, &.{}, &.{}, active);
+    var sync_failure: io.Faults = .{ .operation = .full_sync };
+    f.store.setFaults(&sync_failure);
+    try std.testing.expectError(error.Io, f.store.commitSnapshot());
+    try f.reopen();
+    try std.testing.expectEqualSlices(u8, active, f.store.warehouses);
+    try f.store.compact();
+    try f.reopen();
+    var restored = try warehouse_records.decodeState(a, f.store.warehouses, state.world_size, 18, .{});
+    defer restored.deinit(a);
+    try std.testing.expectEqual(@as(u32, 0), restored.delivery_state.records.count());
+    try std.testing.expectEqual(@as(usize, 1), warehouse_records.activeBalancePairCount(&restored));
+    try std.testing.expectEqual(event.at, (try format.decodeGlobal(f.store.global)).milliseconds);
+    const source = restored.records.get(first.identity.id).?.identity;
+    const destination = restored.records.get(second.identity.id).?.identity;
+    // Ten percentage points is below idle's strict start threshold. The
+    // direction retained after arrival resumes its previous source instead.
+    _ = try restored.startBalancedWarehouseHaulDelivery(a, 2, source, destination, .dirt, event.at + 1000);
+    try std.testing.expectEqual(@as(u32, 1), restored.delivery_state.records.count());
+}
+
+test "warehouse legacy versions sixteen through eighteen survive retained images newer WAL and role rewrite" {
+    for ([_]u32{ 16, 17, 18 }) |legacy_version| {
         const a = std.testing.allocator;
         const warehouse = @import("../warehouse_state.zig");
         var model = io.Model.init(a);
@@ -1490,13 +1539,16 @@ test "warehouse legacy versions sixteen and seventeen survive retained images ne
         const record = try state.registerWithRole(a, try warehouse.Geometry.fromMinimum(state.world_size, .{ 10, 10, 70 }, .{ 1, 1 }), .clay, .requesting);
         const current = try warehouse_records.encodeState(a, &state, .{});
         defer a.free(current);
-        const legacy = try a.dupe(u8, current[0 .. current.len - (if (legacy_version == 16) @as(usize, 9) else 8)]);
+        const warehouse_bytes: usize = if (legacy_version == 16) 51 else if (legacy_version == 17) 52 else 60;
+        const legacy = try a.alloc(u8, 48 + warehouse_bytes);
         defer a.free(legacy);
-        @memcpy(legacy[0..8], if (legacy_version == 16) "ZGWARE04" else "ZGWARE05");
+        @memcpy(legacy[0..48], current[0..48]);
+        @memcpy(legacy[48..], current[53..][0..warehouse_bytes]);
+        @memcpy(legacy[0..8], if (legacy_version == 16) "ZGWARE04" else if (legacy_version == 17) "ZGWARE05" else "ZGWARE06");
         try f.store.beginSnapshotWithSimulation(1, f.store.global, &.{}, 0, 0, &.{}, &.{}, legacy);
         _ = try f.store.commitSnapshot();
         try f.store.compact();
-        // All other component encodings are shared by versions 16 through 18.
+        // All other component encodings are shared by versions 16 through 19.
         var version_bytes: [4]u8 = undefined;
         std.mem.writeInt(u32, &version_bytes, legacy_version, .little);
         try f.store.base.write(&version_bytes, 8);
@@ -1707,7 +1759,7 @@ test "warehouse persistence preparation failures preserve the preceding durable 
     defer a.free(changed);
     const malformed = try a.dupe(u8, changed);
     defer a.free(malformed);
-    malformed[48 + 35] = 1; // An incoming promise without its accepted task.
+    malformed[53 + 35] = 1; // An incoming promise without its accepted task.
     try std.testing.expectError(error.InvalidObligations, f.store.beginSnapshotWithSimulation(2, &tick, &.{}, 0, 0, &.{}, &.{}, malformed));
     try std.testing.expectEqual(Phase.ready, f.store.phase);
     var succeeded = false;

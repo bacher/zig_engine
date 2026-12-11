@@ -7,14 +7,17 @@ const deliveries = @import("../warehouse_deliveries.zig");
 const quarry_jobs = @import("../quarry_jobs.zig");
 const construction_jobs = @import("../construction_jobs.zig");
 const warehouse_haul_jobs = @import("../warehouse_haul_jobs.zig");
+const balance = @import("../warehouse_balance.zig");
+const balance_state = @import("../warehouse_balance_state.zig");
 pub const Limits = struct {
     max_warehouses: usize = 4096,
     max_deliveries: usize = deliveries.default_active_limit,
-    // Format 18 needs 16,236,592 bytes at both full count limits. This leaves
-    // 540,624 bytes of wire headroom without changing the 64 MiB save budget.
-    max_bytes: usize = 16 * 1024 * 1024,
+    // Full tasks and all modeled pair directions need 18,333,237 bytes. The
+    // compact dense fallback preserves the unchanged 64 MiB save working cap.
+    max_bytes: usize = 18 * 1024 * 1024,
 };
-const header_size = 48;
+const legacy_header_size = 48;
+const header_size = 53;
 const legacy_record_size = 51;
 const role_record_size = 52;
 const record_size = 60;
@@ -24,11 +27,37 @@ const warehouse_haul_size = 48;
 const delivery_size = 48 + payload_size;
 
 pub fn encodedSize(warehouse_count: usize, delivery_count: usize) !usize {
-    return encodedSizeFor(warehouse_count, delivery_count, record_size);
+    return encodedSizeWithBalance(warehouse_count, delivery_count, 0);
+}
+
+fn maximumPairs(warehouses: usize) !usize {
+    return (try std.math.mul(usize, warehouses, warehouses -| 1)) / 2;
+}
+
+const PairEncoding = struct { dense: bool, bytes: usize };
+fn pairEncoding(warehouses: usize, pairs: usize) !PairEncoding {
+    const maximum = try maximumPairs(warehouses);
+    if (pairs > maximum or warehouses > 4096) return error.Capacity;
+    const sparse = try std.math.mul(usize, pairs, 4);
+    const dense = (try std.math.add(usize, maximum, 3)) / 4;
+    return .{ .dense = dense < sparse, .bytes = @min(sparse, dense) };
+}
+
+pub fn encodedSizeWithBalance(warehouses: usize, tasks: usize, pairs: usize) !usize {
+    return std.math.add(usize, header_size - legacy_header_size + (try pairEncoding(warehouses, pairs)).bytes, try encodedSizeFor(warehouses, tasks, record_size));
+}
+
+pub fn activeBalancePairCount(state: *const model.State) usize {
+    var count: usize = 0;
+    var pairs = state.balance_state.iterator();
+    while (pairs.next()) |entry| if (state.activeBalanceDirection(entry.pair) != null) {
+        count += 1;
+    };
+    return count;
 }
 
 fn encodedSizeFor(warehouse_count: usize, delivery_count: usize, warehouse_size: usize) !usize {
-    return std.math.add(usize, header_size, try std.math.add(usize, try std.math.mul(usize, warehouse_size, warehouse_count), try std.math.mul(usize, delivery_size, delivery_count)));
+    return std.math.add(usize, legacy_header_size, try std.math.add(usize, try std.math.mul(usize, warehouse_size, warehouse_count), try std.math.mul(usize, delivery_size, delivery_count)));
 }
 
 fn putIdentity(bytes: []u8, pos: *usize, identity: model.Identity) void {
@@ -49,18 +78,64 @@ fn sortedKeys(a: std.mem.Allocator, map: anytype) ![]u64 {
     return result;
 }
 
+fn warehouseOrdinal(ids: []const u64, id: u64) !usize {
+    var ordinal: usize = 0;
+    var high = ids.len;
+    while (ordinal < high) {
+        const middle = ordinal + (high - ordinal) / 2;
+        if (ids[middle] < id) ordinal = middle + 1 else high = middle;
+    }
+    if (ordinal == ids.len or ids[ordinal] != id) return error.InvalidBalancePair;
+    return ordinal;
+}
+
+fn pairIndex(warehouses: usize, first: usize, second: usize) usize {
+    return first * (2 * warehouses - first - 1) / 2 + second - first - 1;
+}
+
+fn encodePairs(a: std.mem.Allocator, bytes: []u8, state: *const model.State, ids: []const u64, encoding: PairEncoding) !void {
+    const sparse = try a.alloc(u32, if (encoding.dense) 0 else bytes.len / 4);
+    defer a.free(sparse);
+    if (encoding.dense) @memset(bytes, 0);
+    var pairs = state.balance_state.iterator();
+    var count: usize = 0;
+    while (pairs.next()) |entry| {
+        const direction = state.activeBalanceDirection(entry.pair) orelse continue;
+        const first = try warehouseOrdinal(ids, entry.pair.first.id);
+        const second = try warehouseOrdinal(ids, entry.pair.second.id);
+        if (first >= second) return error.InvalidBalancePair;
+        if (encoding.dense) {
+            const index = pairIndex(ids.len, first, second);
+            bytes[index / 4] |= @as(u8, @intFromEnum(direction)) << @as(u3, @intCast(index % 4 * 2));
+        } else {
+            sparse[count] = @as(u32, @intCast(first)) << 13 | @as(u32, @intCast(second)) << 1 | (@intFromEnum(direction) - 1);
+        }
+        count += 1;
+    }
+    if (!encoding.dense) {
+        std.mem.sort(u32, sparse, {}, std.sort.asc(u32));
+        var pos: usize = 0;
+        for (sparse) |pair| format.put(u32, bytes, &pos, pair);
+    }
+}
+
 pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limits) ![]u8 {
     if (state.records.count() > limits.max_warehouses or state.delivery_state.records.count() > limits.max_deliveries) return error.Capacity;
-    const size = try encodedSize(state.records.count(), state.delivery_state.records.count());
-    if (size > limits.max_bytes) return error.Capacity;
+    if (try encodedSize(state.records.count(), state.delivery_state.records.count()) > limits.max_bytes) return error.Capacity;
+    // Pair iteration assumes valid endpoint bits and identity slots. Validate
+    // those invariants before even counting the effective active directions.
     try state.validate(a);
+    const pair_count = activeBalancePairCount(state);
+    const encoding = try pairEncoding(state.records.count(), pair_count);
+    const size = try encodedSizeWithBalance(state.records.count(), state.delivery_state.records.count(), pair_count);
+    if (size > limits.max_bytes) return error.Capacity;
     const warehouses = try sortedKeys(a, state.records);
     defer a.free(warehouses);
     const tasks = try sortedKeys(a, state.delivery_state.records);
     defer a.free(tasks);
     const bytes = try a.alloc(u8, size);
     errdefer a.free(bytes);
-    @memcpy(bytes[0..8], "ZGWARE06");
+    @memcpy(bytes[0..8], "ZGWARE07");
     var pos: usize = 8;
     format.put(u64, bytes, &pos, state.next_id);
     format.put(u64, bytes, &pos, state.revision);
@@ -68,6 +143,8 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
     format.put(u64, bytes, &pos, state.delivery_state.retired_count);
     format.put(u32, bytes, &pos, @intCast(warehouses.len));
     format.put(u32, bytes, &pos, @intCast(tasks.len));
+    format.put(u8, bytes, &pos, @intFromBool(encoding.dense));
+    format.put(u32, bytes, &pos, @intCast(pair_count));
     for (warehouses) |id| {
         const record = state.records.get(id).?;
         putIdentity(bytes, &pos, record.identity);
@@ -117,6 +194,8 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
             pos += payload_size;
         }
     }
+    try encodePairs(a, bytes[pos..], state, warehouses, encoding);
+    pos += encoding.bytes;
     std.debug.assert(pos == bytes.len);
     return bytes;
 }
@@ -145,12 +224,16 @@ const Header = struct {
     retired_count: u64,
     warehouse_count: u32,
     delivery_count: u32,
+    pair_count: u32 = 0,
+    dense_pairs: bool = false,
+    pair_bytes: usize = 0,
 
     fn read(reader: *format.Reader, limits: Limits) !Header {
         if (reader.bytes.len > limits.max_bytes) return error.Capacity;
         const magic = try reader.take(8);
-        const warehouse_size: usize = if (std.mem.eql(u8, magic, "ZGWARE06")) record_size else if (std.mem.eql(u8, magic, "ZGWARE05")) role_record_size else if (std.mem.eql(u8, magic, "ZGWARE04")) legacy_record_size else return error.InvalidWarehouse;
-        const self: Header = .{
+        const has_pairs = std.mem.eql(u8, magic, "ZGWARE07");
+        const warehouse_size: usize = if (has_pairs or std.mem.eql(u8, magic, "ZGWARE06")) record_size else if (std.mem.eql(u8, magic, "ZGWARE05")) role_record_size else if (std.mem.eql(u8, magic, "ZGWARE04")) legacy_record_size else return error.InvalidWarehouse;
+        var self: Header = .{
             .has_roles = warehouse_size >= role_record_size,
             .has_warehouse_hauls = warehouse_size == record_size,
             .next_id = try reader.int(u64),
@@ -160,9 +243,68 @@ const Header = struct {
             .warehouse_count = try reader.int(u32),
             .delivery_count = try reader.int(u32),
         };
+        if (has_pairs) {
+            self.dense_pairs = try readBool(reader);
+            self.pair_count = try reader.int(u32);
+            const encoding = pairEncoding(self.warehouse_count, self.pair_count) catch return error.InvalidBalancePair;
+            if (encoding.dense != self.dense_pairs) return error.InvalidBalancePair;
+            self.pair_bytes = encoding.bytes;
+        }
         if (self.warehouse_count > limits.max_warehouses or self.delivery_count > limits.max_deliveries or
-            reader.bytes.len != try encodedSizeFor(self.warehouse_count, self.delivery_count, warehouse_size)) return error.InvalidWarehouse;
+            reader.bytes.len != try std.math.add(usize, (if (has_pairs) header_size - legacy_header_size else @as(usize, 0)) + self.pair_bytes, try encodedSizeFor(self.warehouse_count, self.delivery_count, warehouse_size))) return error.InvalidWarehouse;
         return self;
+    }
+};
+
+const IndexedPair = struct { first: usize, second: usize, direction: balance_state.Direction };
+const PairReader = struct {
+    bytes: []const u8,
+    header: Header,
+    pos: usize = 0,
+    found: usize = 0,
+    first: usize = 0,
+    second: usize = 1,
+    previous: ?u32 = null,
+
+    fn init(reader: *format.Reader, header: Header) !PairReader {
+        const bytes = try reader.take(header.pair_bytes);
+        if (header.dense_pairs) {
+            const maximum = try maximumPairs(header.warehouse_count);
+            if (maximum % 4 != 0 and bytes.len != 0 and bytes[bytes.len - 1] >> @as(u3, @intCast(maximum % 4 * 2)) != 0) return error.InvalidBalancePair;
+        }
+        return .{ .bytes = bytes, .header = header };
+    }
+
+    fn next(self: *PairReader) !?IndexedPair {
+        if (!self.header.dense_pairs) {
+            if (self.pos == self.bytes.len) return null;
+            const raw = std.mem.readInt(u32, self.bytes[self.pos..][0..4], .little);
+            self.pos += 4;
+            if (raw >> 25 != 0 or (self.previous != null and raw >> 1 <= self.previous.?)) return error.InvalidBalancePair;
+            self.previous = raw >> 1;
+            const result: IndexedPair = .{ .first = raw >> 13, .second = raw >> 1 & 4095, .direction = if (raw & 1 == 0) .first_to_second else .second_to_first };
+            if (result.first >= result.second or result.second >= self.header.warehouse_count) return error.InvalidBalancePair;
+            return result;
+        }
+        const maximum = try maximumPairs(self.header.warehouse_count);
+        while (self.pos < maximum) {
+            const first = self.first;
+            const second = self.second;
+            const raw = self.bytes[self.pos / 4] >> @as(u3, @intCast(self.pos % 4 * 2)) & 3;
+            self.pos += 1;
+            self.second += 1;
+            if (self.second == self.header.warehouse_count) {
+                self.first += 1;
+                self.second = self.first + 1;
+            }
+            if (raw == 3) return error.InvalidBalancePair;
+            if (raw == 0) continue;
+            self.found += 1;
+            if (self.found > self.header.pair_count) return error.InvalidBalancePair;
+            return .{ .first = first, .second = second, .direction = if (raw == 1) .first_to_second else .second_to_first };
+        }
+        if (self.found != self.header.pair_count) return error.InvalidBalancePair;
+        return null;
     }
 };
 
@@ -240,16 +382,23 @@ pub fn decodeState(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32, 
     if (bytes.len == 0) return state;
     var reader: format.Reader = .{ .bytes = bytes };
     const header = try Header.read(&reader, limits);
+    // Nonempty pairs need all witnesses checked before any durable pair rows
+    // are allocated. Legacy and idle images use the ordinary model validation
+    // below, without decoding and validating their complete cargo image twice.
+    if (header.pair_count != 0) try validate(a, bytes, world_size, limits);
     state.next_id = header.next_id;
     state.revision = header.revision;
     state.delivery_state.next_id = header.delivery_next_id;
     state.delivery_state.retired_count = header.retired_count;
+    const ids = try a.alloc(u64, if (header.pair_count != 0) header.warehouse_count else 0);
+    defer a.free(ids);
     try state.records.ensureTotalCapacity(a, header.warehouse_count);
     var previous: u64 = 0;
-    for (0..header.warehouse_count) |_| {
+    for (0..header.warehouse_count) |index| {
         const record = try readWarehouse(&reader, session, header);
         if (record.identity.id <= previous) return error.InvalidWarehouse;
         previous = record.identity.id;
+        if (ids.len != 0) ids[index] = record.identity.id;
         state.records.putAssumeCapacityNoClobber(record.identity.id, record);
     }
     try state.delivery_state.records.ensureTotalCapacity(a, header.delivery_count);
@@ -260,10 +409,20 @@ pub fn decodeState(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32, 
         previous = task.id;
         state.delivery_state.records.putAssumeCapacityNoClobber(task.id, task);
     }
-    try reader.done();
+    // Validate the ledger before installing pairs. Pair installation performs
+    // its own eligibility/witness checks; a later full State.validate would
+    // repeat those checks for every pair without checking different facts.
     try state.rebuildConstructionWork(a);
     try state.validate(a);
     try state.rebuildClaims(a);
+    var pairs = try PairReader.init(&reader, header);
+    while (try pairs.next()) |pair| {
+        const first = state.records.get(ids[pair.first]).?.identity;
+        const second = state.records.get(ids[pair.second]).?.identity;
+        try state.restoreBalancePair(a, .{ .first = first, .second = second }, pair.direction);
+    }
+    try reader.done();
+    try state.balance_state.validate();
     try state.quarry_work.rebuild(a, state.delivery_state.records);
     try state.rebuildHaulWork(a);
     return state;
@@ -275,6 +434,18 @@ const ValidationWarehouse = struct {
     obligations: u32 = 0,
     refund_slots: u32 = 0,
 };
+
+fn validateBalancePair(records: []const ValidationWarehouse, topology: *const balance.Index, world_size: model.Cell, pair: IndexedPair) !void {
+    const first = records[pair.first].record;
+    const second = records[pair.second].record;
+    const first_node = balance.Node.fromRecord(first);
+    const second_node = balance.Node.fromRecord(second);
+    if (!balance.eligibleNormalPair(world_size[0], first_node, second_node)) return error.InvalidBalancePair;
+    const source = if (pair.direction == .first_to_second) first else second;
+    const destination = if (pair.direction == .first_to_second) second else first;
+    if (balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), .active).retained != .active) return error.InvalidBalancePair;
+    if (!topology.normalNeighbors(first_node, second_node)) return error.InvalidBalancePair;
+}
 const ValidationClaim = struct { chunk: model.claims_module.ChunkCoords, warehouse: u32 };
 const ValidationTarget = struct {
     site: u64,
@@ -412,6 +583,13 @@ pub fn validate(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cell,
             if (index != 0 and std.meta.eql(targets[index - 1], target)) return error.TargetClaimed;
         }
     }
+    {
+        var topology = balance.Index.init(world_size[0]);
+        defer topology.deinit(a);
+        if (header.pair_count != 0) try topology.rebuildBorrowed(a, world_size[0], records);
+        var pairs = try PairReader.init(&reader, header);
+        while (try pairs.next()) |pair| try validateBalancePair(records, &topology, world_size, pair);
+    }
     try reader.done();
     for (records) |*entry| {
         if (entry.record.incoming != entry.incoming or entry.record.obligations != entry.obligations) return error.InvalidObligations;
@@ -469,6 +647,7 @@ test "warehouse role changes preserve incoming outgoing and stopped promises acr
     expected.role = .requesting;
     expected.enabled = false;
     expected.revision += 2;
+    expected.balance_configuration_revision += 2;
     try std.testing.expectEqualDeep(expected, record.*);
     const bytes = try encodeState(a, &state, .{});
     defer a.free(bytes);
@@ -476,6 +655,7 @@ test "warehouse role changes preserve incoming outgoing and stopped promises acr
     var restored = try decodeState(a, bytes, state.world_size, 8, .{});
     defer restored.deinit(a);
     expected.identity.world_session = 8;
+    expected.balance_configuration_revision = 0;
     try std.testing.expectEqualDeep(expected, restored.records.get(expected.identity.id).?);
     for ([_]u64{ 1, 2, 2, 1 }) |id| _ = try restored.handover(id);
     const final = restored.records.get(expected.identity.id).?;
@@ -503,12 +683,12 @@ test "warehouse role codec reads legacy Normal and rejects unknown role bytes" {
         try std.testing.expectError(error.InvalidRole, decodeState(a, bytes, state.world_size, 8, .{}));
         try std.testing.expectError(error.InvalidRole, validate(a, bytes, state.world_size, .{}));
     }
-    const legacy = try a.alloc(u8, bytes.len - 2 * (record_size - legacy_record_size));
+    const legacy = try a.alloc(u8, bytes.len - (header_size - legacy_header_size) - 2 * (record_size - legacy_record_size));
     defer a.free(legacy);
-    @memcpy(legacy[0..header_size], bytes[0..header_size]);
+    @memcpy(legacy[0..legacy_header_size], bytes[0..legacy_header_size]);
     @memcpy(legacy[0..8], "ZGWARE04");
-    for (0..2) |index| @memcpy(legacy[header_size + index * legacy_record_size ..][0..legacy_record_size], bytes[header_size + index * record_size ..][0..legacy_record_size]);
-    @memcpy(legacy[header_size + 2 * legacy_record_size ..], bytes[header_size + 2 * record_size ..]);
+    for (0..2) |index| @memcpy(legacy[legacy_header_size + index * legacy_record_size ..][0..legacy_record_size], bytes[header_size + index * record_size ..][0..legacy_record_size]);
+    @memcpy(legacy[legacy_header_size + 2 * legacy_record_size ..], bytes[header_size + 2 * record_size ..]);
     try validate(a, legacy, state.world_size, .{});
     var restored = try decodeState(a, legacy, state.world_size, 8, .{});
     defer restored.deinit(a);
@@ -516,7 +696,7 @@ test "warehouse role codec reads legacy Normal and rejects unknown role bytes" {
     try std.testing.expectEqual(model.Role.normal, restored.records.get(second.identity.id).?.role);
     const upgraded = try encodeState(a, &restored, .{});
     defer a.free(upgraded);
-    try std.testing.expectEqualSlices(u8, "ZGWARE06", upgraded[0..8]);
+    try std.testing.expectEqualSlices(u8, "ZGWARE07", upgraded[0..8]);
     var reopened = try decodeState(a, upgraded, state.world_size, 9, .{});
     defer reopened.deinit(a);
     _ = try reopened.handover(1);
@@ -537,10 +717,10 @@ test "warehouse legacy role images retain unscheduled cargo and restore no dispa
     for ([_]usize{ legacy_record_size, role_record_size }) |warehouse_size| {
         const legacy = try a.alloc(u8, try encodedSizeFor(2, 1, warehouse_size));
         defer a.free(legacy);
-        @memcpy(legacy[0..header_size], current[0..header_size]);
+        @memcpy(legacy[0..legacy_header_size], current[0..legacy_header_size]);
         @memcpy(legacy[0..8], if (warehouse_size == legacy_record_size) "ZGWARE04" else "ZGWARE05");
-        for (0..2) |index| @memcpy(legacy[header_size + index * warehouse_size ..][0..warehouse_size], current[header_size + index * record_size ..][0..warehouse_size]);
-        @memcpy(legacy[header_size + 2 * warehouse_size ..], current[header_size + 2 * record_size ..]);
+        for (0..2) |index| @memcpy(legacy[legacy_header_size + index * warehouse_size ..][0..warehouse_size], current[header_size + index * record_size ..][0..warehouse_size]);
+        @memcpy(legacy[legacy_header_size + 2 * warehouse_size ..], current[header_size + 2 * record_size ..]);
         try validate(a, legacy, state.world_size, .{});
         var restored = try decodeState(a, legacy, state.world_size, 8, .{});
         defer restored.deinit(a);
@@ -553,7 +733,7 @@ test "warehouse legacy role images retain unscheduled cargo and restore no dispa
         try std.testing.expectEqual(@as(u16, 1), restored.records.get(destination.identity.id).?.stock);
         // A legacy schema cannot introduce the new timed kind even with its
         // zeroed transfer payload and otherwise valid cargo accounting.
-        legacy[header_size + 2 * warehouse_size + 8] = 3;
+        legacy[legacy_header_size + 2 * warehouse_size + 8] = 3;
         try expectImageError(error.InvalidWarehouse, legacy, state.world_size);
     }
 }
@@ -582,7 +762,7 @@ fn warehouseHaulRoundtrip(a: std.mem.Allocator) !void {
     const bytes = try encodeState(a, &state, .{});
     defer a.free(bytes);
     try std.testing.expectEqual(header_size + 2 * record_size + delivery_size, bytes.len);
-    try std.testing.expectEqualSlices(u8, "ZGWARE06", bytes[0..8]);
+    try std.testing.expectEqualSlices(u8, "ZGWARE07", bytes[0..8]);
     try std.testing.expectEqual(@as(u8, 3), bytes[header_size + 2 * record_size + 8]);
     try std.testing.expect(std.mem.allEqual(u8, bytes[bytes.len - 26 ..], 0));
     try validate(a, bytes, state.world_size, .{});
@@ -880,7 +1060,7 @@ fn constructionRoundtrip(a: std.mem.Allocator) !void {
     const bytes = try encodeState(a, &state, .{});
     defer a.free(bytes);
     try std.testing.expectEqual(header_size + record_size + delivery_size, bytes.len);
-    try std.testing.expectEqualSlices(u8, "ZGWARE06", bytes[0..8]);
+    try std.testing.expectEqualSlices(u8, "ZGWARE07", bytes[0..8]);
     try std.testing.expectEqual(@as(u8, 2), bytes[header_size + record_size + 8]);
     try std.testing.expect(std.mem.allEqual(u8, bytes[bytes.len - 14 ..], 0));
     try validate(a, bytes, state.world_size, .{});
@@ -1386,6 +1566,38 @@ test "warehouse streamed image validation agrees with mixed-kind restore on cust
     try expectValidationAgreement(changed);
 }
 
+test "warehouse legacy and idle images retain independent restore validation without pair preflight" {
+    const a = std.testing.allocator;
+    var state = model.State.init(7, validation_world_size);
+    defer state.deinit(a);
+    const first = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 10, 10, 31 }, .{ 1, 1 }), .dirt);
+    const second = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 30, 10, 31 }, .{ 1, 1 }), .dirt);
+    try state.getPtr(first.identity).?.put(.dirt, 5);
+    try state.getPtr(second.identity).?.put(.dirt, 1);
+    _ = try state.startDelivery(a, 1, first.identity, second.identity, .dirt, 2);
+    const current = try encodeState(a, &state, .{});
+    defer a.free(current);
+    for ([_]usize{ legacy_record_size, role_record_size, record_size, record_size }, 0..) |warehouse_size, version| {
+        const wire_header_size: usize = if (version == 3) header_size else legacy_header_size;
+        const bytes = try a.alloc(u8, wire_header_size + 2 * warehouse_size + delivery_size);
+        defer a.free(bytes);
+        @memcpy(bytes[0..wire_header_size], current[0..wire_header_size]);
+        @memcpy(bytes[0..8], ([_][]const u8{ "ZGWARE04", "ZGWARE05", "ZGWARE06", "ZGWARE07" })[version]);
+        for (0..2) |index| @memcpy(bytes[wire_header_size + index * warehouse_size ..][0..warehouse_size], current[header_size + index * record_size ..][0..warehouse_size]);
+        @memcpy(bytes[wire_header_size + 2 * warehouse_size ..], current[header_size + 2 * record_size ..]);
+        try validate(a, bytes, state.world_size, .{});
+        try expectValidationAgreement(bytes);
+        for (bytes, 0..) |byte, index| {
+            for ([_]u8{ 1, 0x80, 0xff }) |mask| {
+                bytes[index] = byte ^ mask;
+                try expectValidationAgreement(bytes);
+            }
+            bytes[index] = byte;
+        }
+        for (1..bytes.len) |cut| try expectValidationAgreement(bytes[0..cut]);
+    }
+}
+
 test "warehouse streamed validation releases its arrays on allocation failure and fits its exact scratch boundary" {
     const a = std.testing.allocator;
     const bytes = try validationFixture(a);
@@ -1429,23 +1641,217 @@ pub fn preparationMemoryBound(bytes: []const u8, limits: Limits) !usize {
     if (bytes.len == 0) return 0;
     var reader: format.Reader = .{ .bytes = bytes };
     const header = try Header.read(&reader, limits);
-    return preparationScratchBound(header.warehouse_count, header.delivery_count);
+    return preparationScratchBound(header.warehouse_count, header.delivery_count, header.pair_count);
 }
 
 /// Count-only form admits capture before its encoded snapshot is allocated.
 pub fn preparationMemoryBoundCounts(warehouses: usize, tasks: usize, limits: Limits) !usize {
-    if (warehouses > limits.max_warehouses or tasks > limits.max_deliveries or try encodedSize(warehouses, tasks) > limits.max_bytes) return error.Capacity;
-    return preparationScratchBound(warehouses, tasks);
+    return preparationMemoryBoundCountsWithBalance(warehouses, tasks, 0, limits);
 }
 
-fn preparationScratchBound(warehouses: usize, tasks: usize) !usize {
+pub fn preparationMemoryBoundCountsWithBalance(warehouses: usize, tasks: usize, pairs: usize, limits: Limits) !usize {
+    if (warehouses > limits.max_warehouses or tasks > limits.max_deliveries or try encodedSizeWithBalance(warehouses, tasks, pairs) > limits.max_bytes) return error.Capacity;
+    return preparationScratchBound(warehouses, tasks, pairs);
+}
+
+fn preparationScratchBound(warehouses: usize, tasks: usize, pairs: usize) !usize {
     const aggregate = try std.math.add(usize, try model.validationMemoryBound(warehouses), try std.math.mul(usize, tasks, @max(@sizeOf(construction_jobs.Target), @sizeOf(warehouse_haul_jobs.ValidationDispatch))));
-    const sorted_ids = try std.math.mul(usize, try std.math.add(usize, warehouses, tasks), @sizeOf(u64));
+    const encoding = try pairEncoding(warehouses, pairs);
+    const sorted_ids = try std.math.add(usize, try std.math.mul(usize, try std.math.add(usize, warehouses, tasks), @sizeOf(u64)), if (encoding.dense) 0 else encoding.bytes);
     const warehouse_aggregates = try std.math.mul(usize, warehouses, @sizeOf(ValidationWarehouse));
     const warehouse_claims = try std.math.mul(usize, warehouses, model.claims_module.max_chunks_per_warehouse * @sizeOf(ValidationClaim));
     const task_checks = try std.math.mul(usize, tasks, @max(@sizeOf(ValidationTarget), @sizeOf(warehouse_haul_jobs.ValidationDispatch)));
-    const image_validation = try std.math.add(usize, warehouse_aggregates, @max(warehouse_claims, task_checks));
+    const topology = if (pairs != 0) try balance.Index.memoryBound(warehouses) else 0;
+    const image_validation = try std.math.add(usize, warehouse_aggregates, @max(warehouse_claims, task_checks, topology));
     return @max(aggregate, sorted_ids, image_validation);
+}
+
+fn balanceFixture(a: std.mem.Allocator, count: usize) !model.State {
+    var state = model.State.init(7, .{ 256, 256, 128 });
+    errdefer state.deinit(a);
+    _ = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 10, 10, 31 }, .{ 5, 5 }), .dirt);
+    _ = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 40, 10, 31 }, .{ 5, 5 }), .dirt);
+    for (2..count) |index| _ = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ @intCast(10 + index * 10), 50, 31 }, .{ 1, 1 }), .clay);
+    state.records.getPtr(1).?.identity.lifetime = 101;
+    state.records.getPtr(2).?.identity.lifetime = 202;
+    try state.rebuildClaims(a);
+    const source = state.records.get(1).?.identity;
+    const destination = state.records.get(2).?.identity;
+    try state.getPtr(source).?.put(.dirt, 42);
+    try state.getPtr(destination).?.put(.dirt, 30);
+    _ = try state.startBalancedWarehouseHaulDelivery(a, 1, source, destination, .dirt, 100);
+    const event = state.haul_work.peek().?;
+    _ = try state.advanceWarehouseHaulEvent(event, event.at);
+    state.haul_work.pop();
+    return state;
+}
+
+fn balanceRoundtrip(a: std.mem.Allocator) !void {
+    for ([_]usize{ 2, 12 }) |count| {
+        var state = try balanceFixture(a, count);
+        defer state.deinit(a);
+        try std.testing.expectEqual(@as(u32, 0), state.delivery_state.records.count());
+        const bytes = try encodeState(a, &state, .{});
+        defer a.free(bytes);
+        try std.testing.expectEqual(@as(u8, @intFromBool(count == 2)), bytes[48]);
+        try validate(a, bytes, state.world_size, .{});
+        var restored = try decodeState(a, bytes, state.world_size, 8, .{});
+        defer restored.deinit(a);
+        const source = restored.records.get(1).?.identity;
+        const destination = restored.records.get(2).?.identity;
+        const pair = balance_state.Pair.init(source, destination);
+        try std.testing.expectEqual(@as(u64, 101), source.lifetime);
+        try std.testing.expectEqual(@as(u64, 202), destination.lifetime);
+        try std.testing.expectEqual(balance_state.Direction.first_to_second, restored.activeBalanceDirection(pair).?);
+        // The same ten-point gap cannot start an idle pair, but its durable
+        // active direction may issue the next one-block departure.
+        var idle = try restored.clone(a);
+        defer idle.deinit(a);
+        idle.balance_state.clearPair(pair);
+        if (idle.startBalancedWarehouseHaulDelivery(a, 2, source, destination, .dirt, 20_000)) |_| return error.TestUnexpectedResult else |err| {
+            if (err == error.OutOfMemory) return err;
+            try std.testing.expectEqual(error.BalanceNotReady, err);
+        }
+        _ = try restored.startBalancedWarehouseHaulDelivery(a, 2, source, destination, .dirt, 20_000);
+        try std.testing.expectEqual(@as(u32, 1), restored.delivery_state.records.count());
+        const changed = idle.getPtr(source).?;
+        _ = try changed.setRole(.providing);
+        _ = try changed.setRole(.normal);
+        const reset = try encodeState(a, &idle, .{});
+        defer a.free(reset);
+        var reset_state = try decodeState(a, reset, idle.world_size, 9, .{});
+        defer reset_state.deinit(a);
+        try std.testing.expectEqual(@as(usize, 0), activeBalancePairCount(&reset_state));
+    }
+}
+
+test "warehouse balance codec preserves active ten point gap without cargo and defaults idle under allocation failure" {
+    try balanceRoundtrip(std.testing.allocator);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, balanceRoundtrip, .{});
+}
+
+test "warehouse balance encoder validates dangling in-memory direction bits before pair iteration" {
+    const a = std.testing.allocator;
+    var state = try balanceFixture(a, 2);
+    defer state.deinit(a);
+    const slot = state.balance_state.slots.get(state.records.get(1).?.identity).?;
+    // There are only two endpoints. Iterating this bit before validating it
+    // would dereference a nonexistent endpoint instead of rejecting the state.
+    state.balance_state.endpoints.items[slot].bits.?.outgoing[0] |= @as(u64, 1) << 63;
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InvalidBalanceState, encodeState(failing.allocator(), &state, .{}));
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+}
+
+test "warehouse balance sparse and dense images reject invalid directions padding ordinals duplicates and configuration" {
+    const a = std.testing.allocator;
+    for ([_]usize{ 2, 12 }) |count| {
+        var state = try balanceFixture(a, count);
+        defer state.deinit(a);
+        const bytes = try encodeState(a, &state, .{});
+        defer a.free(bytes);
+        const changed = try a.dupe(u8, bytes);
+        defer a.free(changed);
+        const payload = header_size + count * record_size;
+        for ([_]u8{ 2, 3, 0x80 }) |raw| {
+            changed[payload] = raw;
+            if (count == 12 and raw == 2) continue; // Original sparse ordinal 1.
+            try expectImageError(error.InvalidBalancePair, changed, state.world_size);
+            @memcpy(changed, bytes);
+        }
+        @memcpy(changed, bytes);
+        // Flip the direction while retaining valid canonical endpoints.
+        changed[payload] = if (count == 2) 2 else bytes[payload] ^ 1;
+        try expectImageError(error.InvalidBalancePair, changed, state.world_size);
+        @memcpy(changed, bytes);
+        changed[header_size + legacy_record_size] = @intFromEnum(model.Role.requesting);
+        try expectImageError(error.InvalidBalancePair, changed, state.world_size);
+        @memcpy(changed, bytes);
+        changed[header_size + 37] = 0; // Zero-active endpoint.
+        try expectImageError(error.InvalidBalancePair, changed, state.world_size);
+        if (count == 12) {
+            const duplicate = try a.alloc(u8, bytes.len + 4);
+            defer a.free(duplicate);
+            @memcpy(duplicate[0..bytes.len], bytes);
+            @memcpy(duplicate[bytes.len..], bytes[payload..][0..4]);
+            var pos: usize = 49;
+            format.put(u32, duplicate, &pos, 2);
+            try expectImageError(error.InvalidBalancePair, duplicate, state.world_size);
+        }
+    }
+    try std.testing.expectError(error.Capacity, encodedSizeWithBalance(4096, 0, (try maximumPairs(4096)) + 1));
+    try std.testing.expectError(error.Capacity, encodedSizeWithBalance(4097, 0, 0));
+}
+
+test "warehouse balance dense reader checks every pair code count and unused tail bit" {
+    const header: Header = .{ .has_roles = true, .has_warehouse_hauls = true, .next_id = 6, .revision = 0, .delivery_next_id = 1, .retired_count = 0, .warehouse_count = 5, .delivery_count = 0, .pair_count = 3, .dense_pairs = true, .pair_bytes = 3 };
+    const valid = [_]u8{ 1 | 2 << 2, 0, 1 };
+    var reader: format.Reader = .{ .bytes = &valid };
+    var pairs = try PairReader.init(&reader, header);
+    try std.testing.expectEqual(IndexedPair{ .first = 0, .second = 1, .direction = .first_to_second }, (try pairs.next()).?);
+    try std.testing.expectEqual(IndexedPair{ .first = 0, .second = 2, .direction = .second_to_first }, (try pairs.next()).?);
+    try std.testing.expectEqual(IndexedPair{ .first = 2, .second = 4, .direction = .first_to_second }, (try pairs.next()).?);
+    try std.testing.expect(try pairs.next() == null);
+    for (0..10) |index| {
+        var changed = valid;
+        changed[index / 4] |= @as(u8, 3) << @as(u3, @intCast(index % 4 * 2));
+        reader = .{ .bytes = &changed };
+        pairs = try PairReader.init(&reader, header);
+        while (pairs.next()) |value| {
+            if (value == null) return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.InvalidBalancePair, err);
+    }
+    for (4..8) |bit| {
+        var changed = valid;
+        changed[2] |= @as(u8, 1) << @as(u3, @intCast(bit));
+        reader = .{ .bytes = &changed };
+        try std.testing.expectError(error.InvalidBalancePair, PairReader.init(&reader, header));
+    }
+    var changed_header = header;
+    changed_header.pair_count = 2;
+    reader = .{ .bytes = &valid };
+    pairs = try PairReader.init(&reader, changed_header);
+    _ = try pairs.next();
+    _ = try pairs.next();
+    try std.testing.expectError(error.InvalidBalancePair, pairs.next());
+}
+
+test "warehouse balance capture bounds all participating endpoints without enumerating idle pairs" {
+    const Budget = @import("budget.zig").Budget;
+    var meter = Budget.init(std.testing.allocator, 128 * 1024 * 1024);
+    const a = meter.allocator();
+    {
+        var state = model.State.init(11, .{ 2048, 2048, 2048 });
+        defer state.deinit(a);
+        var identities: [4096]model.Identity = undefined;
+        for (&identities, 0..) |*identity, index| {
+            const minimum: model.Cell = .{ @intCast(31 + index % 16 * 64), @intCast(31 + index / 16 % 16 * 64), @intCast(31 + index / 256 * 64) };
+            const record = try state.register(a, try model.Geometry.fromMinimum(state.world_size, minimum, .{ 5, 5 }), .dirt);
+            identity.* = record.identity;
+            try state.getPtr(record.identity).?.put(.dirt, if (index % 2 == 0) 41 else 31);
+        }
+        for (0..identities.len / 2) |index| try state.restoreBalancePair(a, balance_state.Pair.init(identities[index * 2], identities[index * 2 + 1]), .first_to_second);
+        try std.testing.expectEqual(@as(usize, 2048), activeBalancePairCount(&state));
+        const retained = meter.stats().used;
+        meter.peak.store(retained, .release);
+        const encode_start = std.Io.Clock.cpu_thread.now(std.testing.io).nanoseconds;
+        const bytes = try encodeState(a, &state, .{});
+        defer a.free(bytes);
+        const encode_ns = std.Io.Clock.cpu_thread.now(std.testing.io).nanoseconds - encode_start;
+        const replacement = try a.dupe(u8, bytes);
+        defer a.free(replacement);
+        const validate_start = std.Io.Clock.cpu_thread.now(std.testing.io).nanoseconds;
+        try validate(a, bytes, state.world_size, .{});
+        const validate_ns = std.Io.Clock.cpu_thread.now(std.testing.io).nanoseconds - validate_start;
+        const transient = meter.stats().peak - retained;
+        const admitted = 2 * bytes.len + try preparationMemoryBound(bytes, .{});
+        try std.testing.expectEqual(@as(usize, 254_005), bytes.len);
+        try std.testing.expectEqual(@as(u8, 0), bytes[48]);
+        try std.testing.expect(transient <= admitted);
+        std.debug.print("\nwarehouse balance capacity warehouses=4096 pairs=2048 encoded_bytes={d} native_retained_bytes={d} pair_owned_bound_bytes={d} capture_peak_bytes={d} admitted_capture_bytes={d} encode_cpu_ms={d:.3} validate_cpu_ms={d:.3}\n", .{ bytes.len, retained, state.balance_state.estimatedOwnedBytes(), transient, admitted, @as(f64, @floatFromInt(encode_ns)) / 1e6, @as(f64, @floatFromInt(validate_ns)) / 1e6 });
+    }
+    try std.testing.expectEqual(@as(usize, 0), meter.stats().used);
+    try std.testing.expectEqual(@as(u64, 0), meter.stats().rejections);
 }
 
 test "warehouse historical 4096 capture and validation stay within their transient bound" {
@@ -1480,7 +1886,7 @@ test "warehouse historical 4096 capture and validation stay within their transie
         const transient = meter.stats().peak - retained;
         const admitted = 2 * encoded.len + try preparationMemoryBound(encoded, limits);
         try std.testing.expect(transient <= admitted);
-        try std.testing.expectEqual(@as(usize, 745520), encoded.len);
+        try std.testing.expectEqual(@as(usize, 745525), encoded.len);
         std.debug.print("\nwarehouse capture capacity retained_bytes={d} encoded_bytes={d} encoding_peak_extra_bytes={d} validation_peak_extra_bytes={d} admitted_extra_bytes={d}\n", .{ retained, encoded.len, encoding_peak, transient, admitted });
     }
     try std.testing.expectEqual(@as(usize, 0), meter.stats().used);
@@ -1493,8 +1899,12 @@ test "warehouse production worldwide capacity admits exactly and restores within
     const world_size: [3]u32 = .{ 2048, 2048, 2048 };
     try std.testing.expectEqual(@as(usize, 4096), limits.max_warehouses);
     try std.testing.expectEqual(@as(usize, 131_072), limits.max_deliveries);
-    try std.testing.expectEqual(@as(usize, 16_236_592), try encodedSize(limits.max_warehouses, limits.max_deliveries));
-    try std.testing.expectEqual(@as(usize, 540_624), limits.max_bytes - try encodedSize(limits.max_warehouses, limits.max_deliveries));
+    try std.testing.expectEqual(@as(usize, 16_236_597), try encodedSize(limits.max_warehouses, limits.max_deliveries));
+    const maximum_pairs = try maximumPairs(limits.max_warehouses);
+    try std.testing.expectEqual(@as(usize, 18_333_237), try encodedSizeWithBalance(limits.max_warehouses, limits.max_deliveries, maximum_pairs));
+    try std.testing.expectEqual(@as(usize, 541_131), limits.max_bytes - try encodedSizeWithBalance(limits.max_warehouses, limits.max_deliveries, maximum_pairs));
+    const maximum_capture = 2 * try encodedSizeWithBalance(limits.max_warehouses, limits.max_deliveries, maximum_pairs) + try preparationMemoryBoundCountsWithBalance(limits.max_warehouses, limits.max_deliveries, maximum_pairs, limits);
+    try std.testing.expect(maximum_capture < (@import("coordinator.zig").Limits{}).working_bytes);
     // This is an allocation meter for the test, not a production budget change.
     var meter = Budget.init(std.testing.allocator, 128 * 1024 * 1024);
     const a = meter.allocator();

@@ -1,11 +1,48 @@
 # Persistence v1 validation
 
-The current engine writes format 18 and reads formats 16–18. Formats 1–15 are rejected read-only as whole worlds. Format 18 stores timed warehouse hauls, per-source cooldowns, roles and construction jobs in the same image as other active deliveries with monotonic issuance and a retired count. See [delivery retirement validation](validation/completed-delivery-retirement.md). They persist quarry Stop/Enable with incremental mode changes. See [quarry mode validation](validation/quarry-stop-enable.md). They capture quarry extraction/haul jobs with their source removal and warehouse promises. See [durable quarry job validation](validation/durable-quarry-jobs.md). They retain the common millisecond clock and its nanosecond remainder in the shared world cut. See [clock validation and suspension limits](world-clock.md). They retain certified extraction zones. The [incremental persistence checks](validation/extraction-zone-persistence.md) cover changed chunks, permanent bounds, concurrent/failed cuts and compaction. The [activation checks](validation/certified-quarry-extraction.md) cover top-layer commands, coherent frontier/inventory recovery and invalid current-format records. Supported format-16 and format-17 base and WAL files remain readable.
+The current engine writes format 19 and reads formats 16–19. Formats 1–15 are rejected read-only as whole worlds. Format 18 stores timed warehouse hauls, per-source cooldowns, roles and construction jobs in the same image as other active deliveries with monotonic issuance and a retired count. See [delivery retirement validation](validation/completed-delivery-retirement.md). They persist quarry Stop/Enable with incremental mode changes. See [quarry mode validation](validation/quarry-stop-enable.md). They capture quarry extraction/haul jobs with their source removal and warehouse promises. See [durable quarry job validation](validation/durable-quarry-jobs.md). They retain the common millisecond clock and its nanosecond remainder in the shared world cut. See [clock validation and suspension limits](world-clock.md). They retain certified extraction zones. The [incremental persistence checks](validation/extraction-zone-persistence.md) cover changed chunks, permanent bounds, concurrent/failed cuts and compaction. The [activation checks](validation/certified-quarry-extraction.md) cover top-layer commands, coherent frontier/inventory recovery and invalid current-format records. Supported format-16, format-17 and format-18 base and WAL files remain readable.
 Format 8 introduced warehouse stock and accepted deliveries. See
 [warehouse validation](validation/warehouses.md) for those snapshot and restore checks. See [construction authority validation](validation/construction-authority.md)
 for that implementation and [the ownership spec](../specs/features/construction-state-ownership.md#implementation-evidence)
 for dated verification and open follow-ups. The campaigns and totals below belong to their
 original implementation stages; this documentation update does not rerun them.
+
+## Format 19 normal-pair verification
+
+`zig build test-persistence -Doptimize=ReleaseSafe --global-cache-dir /private/tmp/zig-engine-global-cache --summary all`
+passed 369 tests with one existing skip on 2026-12-11, before the additional dense-reader
+code/count/tail-bit regression. Its focused follow-up is recorded with the code.
+The pair regressions cover sparse and dense images, independent endpoint lifetimes,
+renewed sessions, malformed directions and padding, duplicate/dangling ordinals,
+role and zero-active constraints, and allocation-failure cleanup. Recovery validates
+all pairs before allocating durable pair rows. A short completed trip leaves no live
+cargo but retains a ten-point directed gap: reopen resumes the active source, while
+an otherwise identical idle pair cannot start. Storage exercises an absent WAL footer,
+an uncertain synchronization, committed recovery and compaction at that cut. Formats
+16–18 keep their original images through base/WAL reopen and subsequent rewrites,
+with absent pair history defaulting to idle.
+
+The capacity fixtures preserve the full 131,072 live timed-haul case. The current
+53-byte header produces a 16,236,597-byte zero-pair image; measured capture overlap
+is 34,996,330 bytes against 38,060,650 admitted bytes. Restore retained 59,998,288
+bytes (estimate 59,998,192) and peaked at 62,210,056 extra bytes beside its image.
+A conservative all-pair wire model has 8,386,560 unordered pairs and 2,096,640 dense
+bytes: combined with full tasks it needs 18,333,237 bytes under the new 18 MiB image
+cap, leaving 541,131 bytes. Its admitted two-image preparation is 42,253,930 bytes,
+within the unchanged 67,108,864-byte save working cap. This arithmetic bound does
+not claim every pair can simultaneously satisfy geometric and fill constraints.
+
+A separate legal 4,096-warehouse fixture retains 2,048 independent active pairs,
+with every endpoint participating. It allocates all 4,194,304 direction-bit bytes;
+identity slots and endpoint metadata bring pair ownership to 4,713,816 bytes.
+The live fixture retains 10,696,128 requested bytes overall. Its sparse image is
+254,005 bytes, and measured capture overlap exactly matches its 1,622,122-byte
+admission. On the local arm64 macOS ReleaseSafe run, encode used 9.016 ms of thread
+CPU and indexed streaming validation used 12.792 ms. These are representative
+single-run CPU/allocation observations, not frame-latency or reference-PC claims.
+Ordinary saves sort actual active sparse entries; only a smaller dense encoding
+scans all pair positions. Streaming validation uses a three-axis index with exact
+relay tests, and frees that scratch before checking spatial claims.
 
 ## Format 18 warehouse haul verification
 
