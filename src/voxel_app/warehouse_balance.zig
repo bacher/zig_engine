@@ -9,6 +9,10 @@ pub const Geometry = layout.Geometry;
 pub const Center = geometry.Center;
 pub const range_squared: u128 = 4 * geometry.warehouse_range_metres * geometry.warehouse_range_metres;
 
+/// A completed, generation-bound normal-neighbor examination. The executor
+/// carries the exact registration pair into bounded admission.
+pub const NeighborProof = struct { source: Identity, destination: Identity, generation: u64 };
+
 pub const Role = enum(u8) {
     normal = 0,
     requesting = 1,
