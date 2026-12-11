@@ -6,12 +6,14 @@ pub const claims_module = @import("warehouse_claims.zig");
 pub const deliveries = @import("warehouse_deliveries.zig");
 pub const quarry_jobs = @import("quarry_jobs.zig");
 pub const construction_jobs = @import("construction_jobs.zig");
+pub const warehouse_haul_jobs = @import("warehouse_haul_jobs.zig");
+const supply_geometry = @import("supply_geometry.zig");
 pub const Identity = @import("construction_state.zig").Identity;
 pub const BlockType = @import("engine").voxel_chunk.BlockType;
 pub const Cell = layout.Cell;
 pub const Geometry = layout.Geometry;
 pub const Transition = deliveries.Transition;
-pub const Error = error{ InvalidIdentity, InvalidMaterial, InvalidRole, InvalidQuantity, InvalidStock, InvalidActiveCount, CapacityExceeded, EmptyStock, Stopped, Busy, NotStopped, MissingWarehouse, ConflictingClaim, IdentityExhausted, RevisionExhausted, SameWarehouse, InvalidObligations, InvalidJobSchedule, Overflow, QuarryTimingRequired, ConstructionTimingRequired, TargetClaimed, NotDue } || layout.Error || deliveries.Error || std.mem.Allocator.Error;
+pub const Error = error{ InvalidIdentity, InvalidMaterial, InvalidRole, InvalidQuantity, InvalidStock, InvalidActiveCount, CapacityExceeded, EmptyStock, Stopped, Busy, NotStopped, MissingWarehouse, ConflictingClaim, IdentityExhausted, RevisionExhausted, SameWarehouse, InvalidObligations, InvalidJobSchedule, Overflow, QuarryTimingRequired, ConstructionTimingRequired, WarehouseHaulTimingRequired, DispatchCooldown, SourceOutOfRange, TargetClaimed, NotDue } || layout.Error || deliveries.Error || std.mem.Allocator.Error;
 /// A warehouse's redistribution policy. Quarry and construction admissions do
 /// not depend on this role. Unknown external values are rejected before mutation.
 pub const Role = enum(u8) {
@@ -28,6 +30,24 @@ pub const Role = enum(u8) {
     }
 };
 const Accounting = struct { incoming: u32 = 0, obligations: u32 = 0, refund_slots: u32 = 0 };
+
+pub fn warehouseDirectionAllowed(source: Role, destination: Role) bool {
+    return (source == .normal or source == .providing) and (destination == .normal or destination == .requesting);
+}
+
+/// Recovery validates only immutable route facts and the durable source clock.
+/// Current role, Stop, active count and demand cannot revoke accepted cargo.
+pub fn validateWarehouseHaulSchedule(world_size: Cell, source_geometry: Geometry, destination_geometry: Geometry, next_dispatch_ms: u64, schedule: warehouse_haul_jobs.Schedule) Error!void {
+    try schedule.validate(world_size);
+    if (!supply_geometry.inWarehouseRange(world_size, source_geometry, destination_geometry)) return error.SourceOutOfRange;
+    const pair = supply_geometry.bestWarehousePair(world_size, source_geometry, destination_geometry) catch return error.InvalidJobSchedule;
+    // The cooldown also represents the latest dispatch after that delivery has
+    // retired. A still-live predecessor must respect its departure interval.
+    const accepted_next = try std.math.add(u64, schedule.dispatch_ms, warehouse_haul_jobs.dispatch_interval_ms);
+    if (!std.meta.eql(pair.pickup, schedule.pickup) or !std.meta.eql(pair.dropoff, schedule.dropoff) or
+        next_dispatch_ms < accepted_next or (next_dispatch_ms != accepted_next and
+        next_dispatch_ms - accepted_next < warehouse_haul_jobs.dispatch_interval_ms)) return error.InvalidJobSchedule;
+}
 
 /// validate() creates one empty accounting table and reserves it once. Four
 /// buckets per row cover 80%-load power-of-two rounding; the fixed allowance
@@ -51,6 +71,9 @@ pub const Record = struct {
     enabled: bool = true,
     obligations: u32 = 0,
     revision: u64 = 0,
+    /// Earliest next warehouse dispatch. Idle time grants no extra departures;
+    /// this is preserved across management edits and even with no live cargo.
+    next_warehouse_dispatch_ms: u64 = 0,
 
     pub fn init(identity: Identity, geometry: Geometry, material: BlockType) Error!Record {
         return initWithRole(identity, geometry, material, .normal);
@@ -68,6 +91,7 @@ pub const Record = struct {
         try self.geometry.bounds.validate();
         if (!self.material.canStoreInWarehouse()) return error.InvalidMaterial;
         if (!self.role.isValid()) return error.InvalidRole;
+        if (self.next_warehouse_dispatch_ms != 0 and self.next_warehouse_dispatch_ms < warehouse_haul_jobs.dispatch_interval_ms) return error.InvalidJobSchedule;
         if (self.active > self.geometry.bounds.count()) return error.InvalidActiveCount;
         if (@as(u32, self.stock) + self.incoming + self.refund_slots > self.physicalCapacity()) return error.InvalidStock;
     }
@@ -170,6 +194,7 @@ pub const State = struct {
     /// Rebuilt from accepted jobs, never independently serialized.
     quarry_work: quarry_jobs.Index = .{},
     construction_work: construction_jobs.Index = .{},
+    haul_work: warehouse_haul_jobs.Index = .{},
     world_session: u64 = 0,
     world_size: Cell = .{ 0, 0, 0 },
     next_id: u64 = 1,
@@ -190,6 +215,7 @@ pub const State = struct {
         self.delivery_state.deinit(allocator);
         self.quarry_work.deinit(allocator);
         self.construction_work.deinit(allocator);
+        self.haul_work.deinit(allocator);
         self.* = .{};
     }
 
@@ -199,6 +225,7 @@ pub const State = struct {
         result.layouts = .empty;
         result.quarry_work = .{};
         result.construction_work = .{};
+        result.haul_work = .{};
         result.records = try self.records.clone(allocator);
         errdefer result.records.deinit(allocator);
         result.delivery_state = try self.delivery_state.clone(allocator);
@@ -212,6 +239,8 @@ pub const State = struct {
         errdefer result.quarry_work.deinit(allocator);
         errdefer result.construction_work.deinit(allocator);
         try result.rebuildConstructionWork(allocator);
+        errdefer result.haul_work.deinit(allocator);
+        try result.rebuildHaulWork(allocator);
         return result;
     }
 
@@ -223,6 +252,7 @@ pub const State = struct {
             self.construction_work.targets.capacity() * (@sizeOf(construction_jobs.Target) + @sizeOf(construction_jobs.Claim) + 1) +
             self.construction_work.parked.capacity() * (@sizeOf(u32) + @sizeOf(construction_jobs.Parked) + 1) +
             (self.construction_work.deadlines.capacity() + self.construction_work.waiting.buffer.len) * @sizeOf(construction_jobs.Event) +
+            self.haul_work.deadlines.capacity * @sizeOf(warehouse_haul_jobs.Event) + self.haul_work.parked.buffer.len * @sizeOf(warehouse_haul_jobs.Parked) +
             self.layouts.capacity() * (@sizeOf(u64) + @sizeOf(layout.Layout) + 1) + self.claims.estimatedOwnedBytes();
     }
 
@@ -338,7 +368,7 @@ pub const State = struct {
     /// delivery cargo, a matching destination promise, and both obligations.
     pub fn startDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source_id: Identity, destination_id: Identity, material: BlockType, quantity: u16) Error!Transition {
         const intent: deliveries.Intent = .{ .source = source_id, .destination = destination_id, .material = material, .quantity = quantity };
-        if (try self.delivery_state.existing(id, intent)) |_| return .replayed;
+        if (try self.delivery_state.existing(id, intent)) |existing| return if (existing.work == .transfer) .replayed else error.ConflictingDelivery;
         try self.ensureRevision();
         if (source_id.eql(destination_id)) return error.SameWarehouse;
         const source = self.getPtr(source_id) orelse return error.MissingWarehouse;
@@ -398,8 +428,83 @@ pub const State = struct {
         if (self.delivery_state.records.get(id)) |delivery| {
             if (delivery.work == .quarry) return error.QuarryTimingRequired;
             if (delivery.work == .construction) return error.ConstructionTimingRequired;
+            if (delivery.work == .warehouse_haul) return error.WarehouseHaulTimingRequired;
         }
         return self.handoverAccepted(id);
+    }
+
+    /// Role policy, range, one source departure clock and the ordinary cargo
+    /// ledger are checked together. Normal-pair neighbor/fill policy belongs to
+    /// the matcher; it does not introduce a second admission/accounting path.
+    pub fn prepareWarehouseHaulDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source_id: Identity, destination_id: Identity, material: BlockType, dispatch_ms: u64) Error!deliveries.Delivery {
+        const intent: deliveries.Intent = .{ .source = source_id, .destination = destination_id, .material = material, .quantity = 1 };
+        if (try self.delivery_state.existing(id, intent)) |_| return error.ConflictingDelivery;
+        if (source_id.eql(destination_id)) return error.SameWarehouse;
+        const source = self.get(source_id) orelse return error.MissingWarehouse;
+        const destination = self.get(destination_id) orelse return error.MissingWarehouse;
+        if (!source.enabled or !destination.enabled) return error.Stopped;
+        if (material != source.material or material != destination.material or !material.canStoreInWarehouse()) return error.InvalidMaterial;
+        if (!warehouseDirectionAllowed(source.role, destination.role)) return error.InvalidRole;
+        if (!supply_geometry.inWarehouseRange(self.world_size, source.geometry, destination.geometry)) return error.SourceOutOfRange;
+        if (dispatch_ms < source.next_warehouse_dispatch_ms) return error.DispatchCooldown;
+        _ = try std.math.add(u64, dispatch_ms, warehouse_haul_jobs.dispatch_interval_ms);
+        if (source.stock == 0) return error.EmptyStock;
+        if (!destination.canAdd(1) or ((source.role != .normal or destination.role != .normal) and destination.demand() == 0)) return error.CapacityExceeded;
+        if (source.obligations == std.math.maxInt(u32) or destination.obligations == std.math.maxInt(u32)) return error.Busy;
+        const pair = supply_geometry.bestWarehousePair(self.world_size, source.geometry, destination.geometry) catch return error.InvalidJobSchedule;
+        const schedule: warehouse_haul_jobs.Schedule = .{
+            .pickup = pair.pickup,
+            .dropoff = pair.dropoff,
+            .dispatch_ms = dispatch_ms,
+            .arrival_ms = try std.math.add(u64, dispatch_ms, pair.haul.milliseconds),
+            .food_cost = pair.haul.food,
+        };
+        try self.ensureRevision();
+        try source.ensureRevision();
+        try destination.ensureRevision();
+        try self.delivery_state.prepare(allocator);
+        try self.haul_work.prepare(allocator);
+        return .{ .id = id, .intent = intent, .cargo = 1, .remaining_promise = 1, .work = .{ .warehouse_haul = schedule } };
+    }
+
+    pub fn commitWarehouseHaulDelivery(self: *State, delivery: deliveries.Delivery) void {
+        const source = self.getPtr(delivery.intent.source).?;
+        const destination = self.getPtr(delivery.intent.destination).?;
+        source.stock -= 1;
+        destination.incoming += 1;
+        source.obligations += 1;
+        destination.obligations += 1;
+        source.revision += 1;
+        destination.revision += 1;
+        source.next_warehouse_dispatch_ms = delivery.work.warehouse_haul.dispatch_ms + warehouse_haul_jobs.dispatch_interval_ms;
+        self.delivery_state.install(delivery);
+        self.haul_work.install(delivery.id, delivery.work.warehouse_haul);
+        self.commitChanged();
+    }
+
+    pub fn startWarehouseHaulDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source_id: Identity, destination_id: Identity, material: BlockType, dispatch_ms: u64) Error!Transition {
+        const intent: deliveries.Intent = .{ .source = source_id, .destination = destination_id, .material = material, .quantity = 1 };
+        if (try self.delivery_state.existing(id, intent)) |existing| return if (existing.work == .warehouse_haul) .replayed else error.ConflictingDelivery;
+        self.commitWarehouseHaulDelivery(try self.prepareWarehouseHaulDelivery(allocator, id, source_id, destination_id, material, dispatch_ms));
+        return .applied;
+    }
+
+    pub fn rebuildHaulWork(self: *State, allocator: std.mem.Allocator) Error!void {
+        try self.haul_work.rebuild(allocator, self.delivery_state.records);
+    }
+
+    /// The executor retains the event until handover commits, parking a failed
+    /// attempt without allocation. Zero-length trips use the same transition.
+    pub fn advanceWarehouseHaulEvent(self: *State, event: warehouse_haul_jobs.Event, now_ms: u64) Error!Transition {
+        if (now_ms < event.at) return error.NotDue;
+        if (event.id == 0) return error.InvalidDeliveryId;
+        const delivery = self.delivery_state.records.get(event.id) orelse {
+            if (event.id < self.delivery_state.next_id) return .replayed;
+            return error.MissingDelivery;
+        };
+        const schedule = delivery.warehouseHaulSchedule() orelse return error.InvalidDeliveryState;
+        if (schedule.arrival_ms != event.at) return error.InvalidDeliveryState;
+        return self.handoverAccepted(event.id);
     }
 
     /// Source stock, refund room, exclusive target and site occupancy are one
@@ -533,13 +638,19 @@ pub const State = struct {
         defer accounting.deinit(allocator);
         try accounting.ensureTotalCapacity(allocator, self.records.count());
         var construction_count: usize = 0;
+        var haul_count: usize = 0;
         var jobs = self.delivery_state.records.valueIterator();
         while (jobs.next()) |delivery| if (delivery.work == .construction) {
             construction_count += 1;
+        } else if (delivery.work == .warehouse_haul) {
+            haul_count += 1;
         };
         const targets = try allocator.alloc(construction_jobs.Target, construction_count);
         defer allocator.free(targets);
+        const dispatches = try allocator.alloc(warehouse_haul_jobs.ValidationDispatch, haul_count);
+        defer allocator.free(dispatches);
         var target_count: usize = 0;
+        var dispatch_count: usize = 0;
         var records = self.records.iterator();
         while (records.next()) |entry| {
             const record = entry.value_ptr.*;
@@ -573,6 +684,11 @@ pub const State = struct {
             if (delivery.work != .quarry) {
                 const source = self.get(delivery.intent.source) orelse return error.MissingWarehouse;
                 if (source.material != delivery.intent.material) return error.InvalidMaterial;
+                if (delivery.warehouseHaulSchedule()) |job| {
+                    try validateWarehouseHaulSchedule(self.world_size, source.geometry, destination.geometry, source.next_warehouse_dispatch_ms, job);
+                    dispatches[dispatch_count] = .{ .source = source.identity.id, .dispatch_ms = job.dispatch_ms };
+                    dispatch_count += 1;
+                }
                 const from = accounting.getPtr(source.identity.id).?;
                 from.obligations = std.math.add(u32, from.obligations, 1) catch return error.InvalidObligations;
             }
@@ -584,6 +700,7 @@ pub const State = struct {
         for (targets[0..targets.len -| 1], targets[@min(1, targets.len)..]) |first, second| {
             if (std.meta.eql(first, second)) return error.TargetClaimed;
         }
+        try warehouse_haul_jobs.validateDispatches(dispatches);
         records = self.records.iterator();
         while (records.next()) |entry| {
             const counts = accounting.get(entry.key_ptr.*).?;
@@ -931,6 +1048,293 @@ test "warehouse aggregate validation scratch bound covers native hash capacity r
         try std.testing.expectEqual(@as(usize, 0), meter.stats().used);
         try std.testing.expectEqual(@as(u64, 0), meter.stats().rejections);
     }
+}
+
+test "warehouse haul shared source cooldown commits only successful one-block dispatches" {
+    const a = std.testing.allocator;
+    var state = testState();
+    defer state.deinit(a);
+    const source = try testRegister(&state, .{ 10, 10, 20 }, .{ 2, 1 });
+    const first = try testRegister(&state, .{ 30, 10, 20 }, .{ 1, 1 });
+    const second = try testRegister(&state, .{ 40, 10, 20 }, .{ 1, 1 });
+    try state.getPtr(source.identity).?.put(.dirt, 4);
+    _ = try state.getPtr(source.identity).?.setRole(.providing);
+    try std.testing.expectEqual(Transition.applied, try state.startWarehouseHaulDelivery(a, 1, source.identity, first.identity, .dirt, 0));
+    try std.testing.expectEqual(Transition.replayed, try state.startWarehouseHaulDelivery(a, 1, source.identity, first.identity, .dirt, 400));
+    const saved = state.get(source.identity).?;
+    const revision = state.revision;
+    try std.testing.expectEqual(@as(u64, 1000), saved.next_warehouse_dispatch_ms);
+    try std.testing.expectError(error.DispatchCooldown, state.startWarehouseHaulDelivery(a, 2, source.identity, second.identity, .dirt, 999));
+    try std.testing.expectEqualDeep(saved, state.get(source.identity).?);
+    try std.testing.expectEqual(revision, state.revision);
+    try std.testing.expectError(error.ConflictingDelivery, state.startDelivery(a, 1, source.identity, first.identity, .dirt, 1));
+    try std.testing.expectError(error.WarehouseHaulTimingRequired, state.handover(1));
+    _ = try state.getPtr(source.identity).?.setActive(0);
+    _ = try state.getPtr(source.identity).?.setEnabled(false);
+    try std.testing.expectError(error.Stopped, state.startWarehouseHaulDelivery(a, 2, source.identity, second.identity, .dirt, 1000));
+    _ = try state.getPtr(source.identity).?.setEnabled(true);
+    _ = try state.startWarehouseHaulDelivery(a, 2, source.identity, second.identity, .dirt, 1000);
+    try std.testing.expectEqual(@as(u64, 2000), state.get(source.identity).?.next_warehouse_dispatch_ms);
+    try std.testing.expectEqual(@as(u16, 2), state.get(source.identity).?.stock);
+    try std.testing.expectEqual(@as(u16, 1), state.get(first.identity).?.incoming);
+    try std.testing.expectEqual(@as(u16, 1), state.get(second.identity).?.incoming);
+    try std.testing.expectEqual(@as(usize, 2), state.haul_work.deadlines.items.len);
+    try state.validate(a);
+    _ = try state.startWarehouseHaulDelivery(a, 3, source.identity, first.identity, .dirt, 10000);
+    try std.testing.expectEqual(@as(u64, 11000), state.get(source.identity).?.next_warehouse_dispatch_ms);
+    try std.testing.expectError(error.DispatchCooldown, state.startWarehouseHaulDelivery(a, 4, source.identity, second.identity, .dirt, 10000));
+    try state.validate(a);
+}
+
+test "warehouse haul survives Stop role capacity edits and cloned arrival exactly once" {
+    const a = std.testing.allocator;
+    var state = testState();
+    defer state.deinit(a);
+    const source = try testRegister(&state, .{ 10, 10, 20 }, .{ 1, 1 });
+    const destination = try testRegister(&state, .{ 30, 10, 25 }, .{ 1, 1 });
+    try state.getPtr(source.identity).?.put(.dirt, 1);
+    _ = try state.startWarehouseHaulDelivery(a, 1, source.identity, destination.identity, .dirt, 123);
+    const accepted = state.delivery_state.records.get(1).?;
+    try std.testing.expectEqual(@as(u16, 1), accepted.cargo);
+    try std.testing.expectEqual(@as(u16, 1), accepted.remaining_promise);
+    _ = try state.getPtr(source.identity).?.setEnabled(false);
+    _ = try state.getPtr(source.identity).?.setRole(.requesting);
+    _ = try state.getPtr(destination.identity).?.setActive(0);
+    _ = try state.getPtr(destination.identity).?.setEnabled(false);
+    _ = try state.getPtr(destination.identity).?.setRole(.providing);
+    try state.validate(a);
+    var reopened = try state.clone(a);
+    defer reopened.deinit(a);
+    const event = reopened.haul_work.peek().?;
+    try std.testing.expectError(error.NotDue, reopened.advanceWarehouseHaulEvent(event, event.at - 1));
+    try std.testing.expectEqual(Transition.applied, try reopened.advanceWarehouseHaulEvent(event, event.at + 1000));
+    reopened.haul_work.pop();
+    try std.testing.expectEqual(Transition.replayed, try reopened.advanceWarehouseHaulEvent(event, event.at + 1000));
+    try std.testing.expectEqual(Transition.replayed, try reopened.handover(1));
+    try std.testing.expectEqual(@as(u16, 1), reopened.get(destination.identity).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), reopened.get(destination.identity).?.incoming);
+    try std.testing.expectEqual(@as(u32, 0), reopened.get(source.identity).?.obligations);
+    try std.testing.expectEqual(@as(u32, 0), reopened.get(destination.identity).?.obligations);
+    try std.testing.expectEqual(@as(u64, 1123), reopened.get(source.identity).?.next_warehouse_dispatch_ms);
+    try std.testing.expect(reopened.haul_work.peek() == null);
+    try reopened.validate(a);
+    try std.testing.expectEqualDeep(accepted, state.delivery_state.records.get(1).?);
+}
+
+test "warehouse haul accepts replacement registration lifetimes and rejects stale identities" {
+    const a = std.testing.allocator;
+    var state = testState();
+    defer state.deinit(a);
+    const old_source = try testRegister(&state, .{ 10, 10, 20 }, .{ 1, 1 });
+    const old_destination = try testRegister(&state, .{ 30, 10, 20 }, .{ 1, 1 });
+    var source = old_source.identity;
+    var destination = old_destination.identity;
+    source.lifetime = 101;
+    destination.lifetime = 202;
+    state.records.getPtr(source.id).?.identity = source;
+    state.records.getPtr(destination.id).?.identity = destination;
+    try state.rebuildClaims(a);
+    try state.getPtr(source).?.put(.dirt, 2);
+    const before = state.get(source).?;
+    try std.testing.expectError(error.MissingWarehouse, state.startWarehouseHaulDelivery(a, 1, old_source.identity, destination, .dirt, 0));
+    try std.testing.expectError(error.MissingWarehouse, state.startWarehouseHaulDelivery(a, 1, source, old_destination.identity, .dirt, 0));
+    try std.testing.expectEqualDeep(before, state.get(source).?);
+    _ = try state.startWarehouseHaulDelivery(a, 1, source, destination, .dirt, 0);
+    try std.testing.expectEqual(Transition.replayed, try state.startWarehouseHaulDelivery(a, 1, source, destination, .dirt, 0));
+    try std.testing.expectError(error.ConflictingDelivery, state.startWarehouseHaulDelivery(a, 1, old_source.identity, destination, .dirt, 0));
+    try std.testing.expectError(error.ConflictingDelivery, state.startWarehouseHaulDelivery(a, 1, source, old_destination.identity, .dirt, 0));
+    try state.validate(a);
+    var reopened = try state.clone(a);
+    defer reopened.deinit(a);
+    const event = reopened.haul_work.peek().?;
+    _ = try reopened.advanceWarehouseHaulEvent(event, event.at);
+    reopened.haul_work.pop();
+    try std.testing.expectEqual(Transition.replayed, try reopened.advanceWarehouseHaulEvent(event, event.at));
+    try std.testing.expectEqual(@as(u16, 1), reopened.get(source).?.stock);
+    try std.testing.expectEqual(@as(u16, 1), reopened.get(destination).?.stock);
+    try std.testing.expect(reopened.get(old_source.identity) == null);
+    try std.testing.expect(reopened.get(old_destination.identity) == null);
+    try reopened.validate(a);
+}
+
+test "warehouse haul validates durable cooldown against retired latest dispatch and live predecessor" {
+    const a = std.testing.allocator;
+    var state = testState();
+    defer state.deinit(a);
+    const source = try testRegister(&state, .{ 10, 10, 20 }, .{ 1, 1 });
+    const near = try testRegister(&state, .{ 12, 10, 20 }, .{ 1, 1 });
+    const far = try testRegister(&state, .{ 30, 10, 20 }, .{ 1, 1 });
+    for ([_]u64{ 1, 999 }) |invalid| {
+        state.getPtr(source.identity).?.next_warehouse_dispatch_ms = invalid;
+        try std.testing.expectError(error.InvalidJobSchedule, state.validate(a));
+    }
+    state.getPtr(source.identity).?.next_warehouse_dispatch_ms = 0;
+    try state.getPtr(source.identity).?.put(.dirt, 2);
+    _ = try state.startWarehouseHaulDelivery(a, 1, source.identity, far.identity, .dirt, 0);
+    _ = try state.startWarehouseHaulDelivery(a, 2, source.identity, near.identity, .dirt, 1000);
+    const latest = state.haul_work.peek().?;
+    try std.testing.expectEqual(@as(u64, 2), latest.id);
+    _ = try state.advanceWarehouseHaulEvent(latest, 1000);
+    state.haul_work.pop();
+    try std.testing.expect(!state.delivery_state.records.contains(2));
+    try std.testing.expect(state.delivery_state.records.contains(1));
+    try state.validate(a);
+    for ([_]u64{ 1001, 1500, 1999 }) |invalid| {
+        state.getPtr(source.identity).?.next_warehouse_dispatch_ms = invalid;
+        try std.testing.expectError(error.InvalidJobSchedule, state.validate(a));
+    }
+    for ([_]u64{ 1000, 2000, 2500 }) |valid| {
+        state.getPtr(source.identity).?.next_warehouse_dispatch_ms = valid;
+        try state.validate(a);
+    }
+}
+
+test "warehouse haul shared side cell is due at dispatch and retains cooldown without live cargo" {
+    const a = std.testing.allocator;
+    var state = testState();
+    defer state.deinit(a);
+    const source = try testRegister(&state, .{ 10, 10, 20 }, .{ 1, 1 });
+    const destination = try testRegister(&state, .{ 12, 10, 20 }, .{ 1, 1 });
+    try state.getPtr(source.identity).?.put(.dirt, 2);
+    _ = try state.startWarehouseHaulDelivery(a, 1, source.identity, destination.identity, .dirt, 0);
+    const job = state.delivery_state.records.get(1).?.warehouseHaulSchedule().?;
+    try std.testing.expectEqualDeep(Cell{ 11, 10, 20 }, job.pickup);
+    try std.testing.expectEqualDeep(job.pickup, job.dropoff);
+    try std.testing.expectEqual(@as(u64, 0), job.arrival_ms);
+    try std.testing.expectEqual(@as(u64, 0), job.food_cost);
+    const event = state.haul_work.peek().?;
+    _ = try state.advanceWarehouseHaulEvent(event, 0);
+    state.haul_work.pop();
+    var reopened = try state.clone(a);
+    defer reopened.deinit(a);
+    try std.testing.expect(reopened.haul_work.peek() == null);
+    try std.testing.expectError(error.RetiredDelivery, reopened.startWarehouseHaulDelivery(a, 1, source.identity, destination.identity, .dirt, 0));
+    try std.testing.expectError(error.DispatchCooldown, reopened.startWarehouseHaulDelivery(a, 2, source.identity, destination.identity, .dirt, 999));
+    _ = try reopened.startWarehouseHaulDelivery(a, 2, source.identity, destination.identity, .dirt, 1000);
+    _ = try reopened.advanceWarehouseHaulEvent(reopened.haul_work.peek().?, 1000);
+    reopened.haul_work.pop();
+    try std.testing.expectEqual(@as(u16, 2), reopened.get(destination.identity).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), reopened.get(destination.identity).?.incoming);
+    try reopened.validate(a);
+}
+
+test "warehouse haul allowed role directions and directed target preserve normal buffer admissions" {
+    const a = std.testing.allocator;
+    for ([_]Role{ .normal, .requesting, .providing }) |source_role| for ([_]Role{ .normal, .requesting, .providing }) |destination_role| {
+        var state = testState();
+        defer state.deinit(a);
+        const source = try testRegister(&state, .{ 10, 10, 20 }, .{ 1, 1 });
+        const destination = try testRegister(&state, .{ 30, 10, 20 }, .{ 1, 1 });
+        _ = try state.getPtr(source.identity).?.setRole(source_role);
+        _ = try state.getPtr(destination.identity).?.setRole(destination_role);
+        try state.getPtr(source.identity).?.put(.dirt, 2);
+        try state.getPtr(destination.identity).?.put(.dirt, 3);
+        const allowed = source_role != .requesting and destination_role != .providing;
+        if (!allowed) {
+            try std.testing.expectError(error.InvalidRole, state.startWarehouseHaulDelivery(a, 1, source.identity, destination.identity, .dirt, 0));
+            try std.testing.expectEqual(@as(u64, 0), state.get(source.identity).?.next_warehouse_dispatch_ms);
+            continue;
+        }
+        _ = try state.startWarehouseHaulDelivery(a, 1, source.identity, destination.identity, .dirt, 0);
+        try std.testing.expectEqual(@as(u16, 0), state.get(destination.identity).?.demand());
+        if (source_role == .normal and destination_role == .normal) {
+            _ = try state.startWarehouseHaulDelivery(a, 2, source.identity, destination.identity, .dirt, 1000);
+        } else try std.testing.expectError(error.CapacityExceeded, state.startWarehouseHaulDelivery(a, 2, source.identity, destination.identity, .dirt, 1000));
+        try state.validate(a);
+    };
+}
+
+test "warehouse haul refuses failed allocation overflow and tampered immutable schedules before accounting" {
+    const a = std.testing.allocator;
+    for (0..3) |fail_index| {
+        var state = testState();
+        defer state.deinit(a);
+        const source = try testRegister(&state, .{ 10, 10, 20 }, .{ 1, 1 });
+        const destination = try testRegister(&state, .{ 30, 10, 20 }, .{ 1, 1 });
+        try state.getPtr(source.identity).?.put(.dirt, 2);
+        const before_source = state.get(source.identity).?;
+        const before_destination = state.get(destination.identity).?;
+        const revision = state.revision;
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, state.startWarehouseHaulDelivery(failing.allocator(), 1, source.identity, destination.identity, .dirt, 0));
+        try std.testing.expectEqualDeep(before_source, state.get(source.identity).?);
+        try std.testing.expectEqualDeep(before_destination, state.get(destination.identity).?);
+        try std.testing.expectEqual(revision, state.revision);
+        try std.testing.expectEqual(@as(u64, 1), state.delivery_state.next_id);
+        try std.testing.expectError(error.Overflow, state.startWarehouseHaulDelivery(a, 1, source.identity, destination.identity, .dirt, std.math.maxInt(u64)));
+        try std.testing.expectEqualDeep(before_source, state.get(source.identity).?);
+        _ = try state.startWarehouseHaulDelivery(a, 1, source.identity, destination.identity, .dirt, 0);
+        const saved = state.delivery_state.records.get(1).?;
+        const job = &state.delivery_state.records.getPtr(1).?.work.warehouse_haul;
+        job.food_cost += 1;
+        try std.testing.expectError(error.InvalidJobSchedule, state.validate(a));
+        state.delivery_state.records.getPtr(1).?.* = saved;
+        state.getPtr(source.identity).?.next_warehouse_dispatch_ms = 999;
+        try std.testing.expectError(error.InvalidJobSchedule, state.validate(a));
+        state.getPtr(source.identity).?.next_warehouse_dispatch_ms = 1000;
+        try state.validate(a);
+    }
+}
+
+test "warehouse haul parked failure preserves cargo while independent arrival finishes" {
+    const a = std.testing.allocator;
+    var state = testState();
+    defer state.deinit(a);
+    const source = try testRegister(&state, .{ 10, 10, 20 }, .{ 1, 1 });
+    const destination = try testRegister(&state, .{ 30, 10, 20 }, .{ 1, 1 });
+    const healthy_source = try testRegister(&state, .{ 50, 10, 20 }, .{ 1, 1 });
+    const healthy_destination = try testRegister(&state, .{ 70, 10, 20 }, .{ 1, 1 });
+    try state.getPtr(source.identity).?.put(.dirt, 1);
+    try state.getPtr(healthy_source.identity).?.put(.dirt, 1);
+    _ = try state.startWarehouseHaulDelivery(a, 1, source.identity, destination.identity, .dirt, 0);
+    _ = try state.startWarehouseHaulDelivery(a, 2, healthy_source.identity, healthy_destination.identity, .dirt, 0);
+    state.getPtr(source.identity).?.revision = std.math.maxInt(u64);
+    const blocked = state.haul_work.peek().?;
+    try std.testing.expectEqual(@as(u64, 1), blocked.id);
+    try std.testing.expectError(error.RevisionExhausted, state.advanceWarehouseHaulEvent(blocked, blocked.at));
+    state.haul_work.pop();
+    state.haul_work.park(blocked, state.revision);
+    const healthy = state.haul_work.peek().?;
+    _ = try state.advanceWarehouseHaulEvent(healthy, healthy.at);
+    state.haul_work.pop();
+    try std.testing.expectEqual(@as(u16, 1), state.get(healthy_destination.identity).?.stock);
+    try std.testing.expectEqual(@as(u16, 1), state.get(destination.identity).?.incoming);
+    try std.testing.expectEqual(@as(u16, 1), state.delivery_state.records.get(1).?.cargo);
+    try std.testing.expect(state.haul_work.peek() == null);
+    try std.testing.expect(state.haul_work.nextParked().?.revision < state.revision);
+    try state.validate(a);
+    var reopened = try state.clone(a);
+    defer reopened.deinit(a);
+    try std.testing.expect(reopened.haul_work.nextParked() == null);
+    try std.testing.expectEqual(blocked, reopened.haul_work.peek().?);
+    state.getPtr(source.identity).?.revision -= 1;
+    _ = try state.advanceWarehouseHaulEvent(state.haul_work.nextParked().?.event, blocked.at);
+    state.haul_work.popParked();
+    try std.testing.expectEqual(@as(u16, 1), state.get(destination.identity).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), state.get(destination.identity).?.incoming);
+    try std.testing.expect(state.haul_work.nextParked() == null);
+    try state.validate(a);
+}
+
+test "warehouse haul canonical route validation cost at 100000 live jobs" {
+    if (@import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Fixture = struct { source: Geometry, destination: Geometry, schedule: warehouse_haul_jobs.Schedule };
+    const world_size: Cell = .{ 16384, 128, 128 };
+    const fixtures = try a.alloc(Fixture, 1000);
+    defer a.free(fixtures);
+    for (fixtures, 0..) |*fixture, index| {
+        fixture.source = try Geometry.fromMinimum(world_size, .{ 16380, 20, 20 }, .{ 5, 5 });
+        fixture.destination = try Geometry.fromMinimum(world_size, .{ @intCast(10 + index), @intCast(20 + index % 9 * 2), @intCast(20 + index % 6) }, .{ 5, 5 });
+        const pair = try supply_geometry.bestWarehousePair(world_size, fixture.source, fixture.destination);
+        fixture.schedule = .{ .pickup = pair.pickup, .dropoff = pair.dropoff, .dispatch_ms = 0, .arrival_ms = pair.haul.milliseconds, .food_cost = pair.haul.food };
+    }
+    const begin = std.Io.Clock.cpu_thread.now(std.testing.io).nanoseconds;
+    for (0..100) |_| for (fixtures) |fixture| {
+        try validateWarehouseHaulSchedule(world_size, fixture.source, fixture.destination, 1000, fixture.schedule);
+    };
+    const elapsed = std.Io.Clock.cpu_thread.now(std.testing.io).nanoseconds - begin;
+    std.debug.print("\nwarehouse haul 100000 maximum-halo route validations CPU={d:.3}ms\n", .{@as(f64, @floatFromInt(elapsed)) / std.time.ns_per_ms});
 }
 
 test {

@@ -225,6 +225,49 @@ pub fn bestPickup(world_size: Cell, target: Cell, geometry: layout.Geometry) err
     return bestSide(world_size, target, geometry, true);
 }
 
+pub const warehouse_range_metres: u64 = 5000;
+
+/// Warehouse redistribution has a fixed center-to-center range; the original
+/// body diagonal allowance used for quarry/construction supply does not apply.
+pub fn inWarehouseRange(world_size: Cell, source: layout.Geometry, destination: layout.Geometry) bool {
+    return distanceSquared(world_size[0], warehouseCenter(world_size[0], source), warehouseCenter(world_size[0], destination)) <=
+        4 * warehouse_range_metres * warehouse_range_metres;
+}
+
+pub const WarehousePair = struct { pickup: Cell, dropoff: Cell, haul: Haul };
+
+/// Both base-level side halos participate in the minimum. Equal-time pairs use
+/// canonical (pickup X,Y,Z, dropoff X,Y,Z), including a shared zero-length cell.
+pub fn bestWarehousePair(world_size: Cell, source: layout.Geometry, destination: layout.Geometry) error{InvalidCell}!WarehousePair {
+    const pickups = source.courierCandidates();
+    const dropoffs = destination.courierCandidates();
+    var dropoff_cells: [20]Cell = undefined;
+    for (dropoffs.cells[0..dropoffs.count], 0..) |offset, index| dropoff_cells[index] = destination.worldCell(world_size, offset) orelse return error.InvalidCell;
+    var best_pickup: Cell = undefined;
+    var best_dropoff: Cell = undefined;
+    var best_distance: u64 = std.math.maxInt(u64);
+    for (pickups.cells[0..pickups.count]) |offset| {
+        const pickup = source.worldCell(world_size, offset) orelse return error.InvalidCell;
+        for (dropoff_cells[0..dropoffs.count]) |dropoff| {
+            // All source candidates share one Z and all destination candidates
+            // share another. Compare only varying horizontal travel, computing
+            // world cells once and the full directional tariff for the winner.
+            const dx: u64 = @abs(wrappedDelta(pickup[0], dropoff[0], world_size[0]));
+            const dy: u64 = @abs(@as(i64, dropoff[1]) - pickup[1]);
+            const distance = dx + dy;
+            if (distance < best_distance or (distance == best_distance and
+                (cellLess(pickup, best_pickup) or (std.meta.eql(pickup, best_pickup) and cellLess(dropoff, best_dropoff)))))
+            {
+                best_pickup = pickup;
+                best_dropoff = dropoff;
+                best_distance = distance;
+            }
+        }
+    }
+    if (best_distance == std.math.maxInt(u64)) return error.InvalidCell;
+    return .{ .pickup = best_pickup, .dropoff = best_dropoff, .haul = try haul(world_size, best_pickup, best_dropoff) };
+}
+
 test "construction job pickup uses actual warehouse-to-target signed food across wrapped X" {
     const world_size: Cell = .{ 128, 128, 128 };
     const warehouse = try layout.Geometry.fromMinimum(world_size, .{ 126, 20, 40 }, .{ 2, 1 });
@@ -237,6 +280,32 @@ test "construction job pickup uses actual warehouse-to-target signed food across
         try std.testing.expectEqual(@as(u64, if (target[2] > 40) 270 else 120), pickup.haul.food);
         try std.testing.expect(pickup.haul.food != reverse.haul.food);
     }
+}
+
+test "warehouse haul geometry uses inclusive 5000 metre wrapped center range" {
+    const world_size: Cell = .{ 16384, 128, 128 };
+    const source = try layout.Geometry.fromMinimum(world_size, .{ 16300, 20, 20 }, .{ 1, 1 });
+    const boundary = try layout.Geometry.fromMinimum(world_size, .{ 4916, 20, 20 }, .{ 1, 1 });
+    const outside = try layout.Geometry.fromMinimum(world_size, .{ 4917, 20, 20 }, .{ 1, 1 });
+    try std.testing.expect(inWarehouseRange(world_size, source, boundary));
+    try std.testing.expect(!inWarehouseRange(world_size, source, outside));
+    const vertical_outside = try layout.Geometry.fromMinimum(world_size, .{ 4916, 20, 21 }, .{ 1, 1 });
+    try std.testing.expect(!inWarehouseRange(world_size, source, vertical_outside));
+}
+
+test "warehouse haul geometry globally minimizes side pair and canonical wrapped tuple" {
+    const world_size: Cell = .{ 128, 128, 128 };
+    const source = try layout.Geometry.fromMinimum(world_size, .{ 126, 20, 40 }, .{ 2, 3 });
+    const destination = try layout.Geometry.fromMinimum(world_size, .{ 3, 20, 45 }, .{ 2, 3 });
+    const pair = try bestWarehousePair(world_size, source, destination);
+    try std.testing.expectEqualDeep(Cell{ 0, 20, 40 }, pair.pickup);
+    try std.testing.expectEqualDeep(Cell{ 2, 20, 45 }, pair.dropoff);
+    try std.testing.expectEqual(@as(u64, 6000), pair.haul.milliseconds);
+    try std.testing.expectEqual(@as(u64, 270), pair.haul.food);
+    const reverse = try bestWarehousePair(world_size, destination, source);
+    try std.testing.expectEqualDeep(pair.pickup, reverse.dropoff);
+    try std.testing.expectEqualDeep(pair.dropoff, reverse.pickup);
+    try std.testing.expectEqual(@as(u64, 120), reverse.haul.food);
 }
 
 fn expectFlightChunks(world_size: Cell, from: Cell, to: Cell, expected: []const Cell) !void {

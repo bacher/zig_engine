@@ -5,6 +5,7 @@ pub const Identity = @import("construction_state.zig").Identity;
 pub const BlockType = @import("engine").voxel_chunk.BlockType;
 pub const quarry_jobs = @import("quarry_jobs.zig");
 pub const construction_jobs = @import("construction_jobs.zig");
+pub const warehouse_haul_jobs = @import("warehouse_haul_jobs.zig");
 
 /// Combined worldwide accepted cargo/work capacity. Storage and nonpersistent
 /// authority share this default; containers still grow only with actual work.
@@ -22,7 +23,14 @@ pub const Delivery = struct {
     intent: Intent,
     cargo: u16,
     remaining_promise: u16,
-    work: union(enum) { transfer, quarry: quarry_jobs.Schedule, construction: construction_jobs.Schedule } = .transfer,
+    work: union(enum) { transfer, quarry: quarry_jobs.Schedule, construction: construction_jobs.Schedule, warehouse_haul: warehouse_haul_jobs.Schedule } = .transfer,
+
+    pub fn warehouseHaulSchedule(self: Delivery) ?warehouse_haul_jobs.Schedule {
+        return switch (self.work) {
+            .warehouse_haul => |schedule| schedule,
+            else => null,
+        };
+    }
 
     pub fn quarrySchedule(self: Delivery) ?quarry_jobs.Schedule {
         return switch (self.work) {
@@ -48,6 +56,8 @@ pub const Delivery = struct {
             if (self.intent.quantity != 1 or self.intent.source.lifetime != self.intent.source.id) return error.InvalidDeliveryState;
         }
         if (self.work == .construction and self.intent.quantity != 1) return error.InvalidDeliveryState;
+        if (self.work == .warehouse_haul and (self.intent.quantity != 1 or
+            self.intent.source.kind != .warehouse or self.intent.destination.kind != .warehouse)) return error.InvalidDeliveryState;
         if (self.cargo != self.intent.quantity or self.remaining_promise != (if (self.work == .construction) @as(u16, 0) else self.intent.quantity)) return error.InvalidDeliveryState;
     }
 };

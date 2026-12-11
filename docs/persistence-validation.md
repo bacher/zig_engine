@@ -1,11 +1,49 @@
 # Persistence v1 validation
 
-Current saves use format 16, storing construction jobs in the same image as other active deliveries with monotonic issuance and a retired count. See [delivery retirement validation](validation/completed-delivery-retirement.md). They persist quarry Stop/Enable with incremental mode changes. See [quarry mode validation](validation/quarry-stop-enable.md). They capture quarry extraction/haul jobs with their source removal and warehouse promises. See [durable quarry job validation](validation/durable-quarry-jobs.md). They retain the common millisecond clock and its nanosecond remainder in the shared world cut. See [clock validation and suspension limits](world-clock.md). They retain certified extraction zones. The [incremental persistence checks](validation/extraction-zone-persistence.md) cover changed chunks, permanent bounds, concurrent/failed cuts and compaction. The [activation checks](validation/certified-quarry-extraction.md) cover top-layer commands, coherent frontier/inventory recovery and invalid current-format records. Earlier development base and WAL files are rejected read-only.
+The current engine writes format 18 and reads formats 16–18. Formats 1–15 are rejected read-only as whole worlds. Format 18 stores timed warehouse hauls, per-source cooldowns, roles and construction jobs in the same image as other active deliveries with monotonic issuance and a retired count. See [delivery retirement validation](validation/completed-delivery-retirement.md). They persist quarry Stop/Enable with incremental mode changes. See [quarry mode validation](validation/quarry-stop-enable.md). They capture quarry extraction/haul jobs with their source removal and warehouse promises. See [durable quarry job validation](validation/durable-quarry-jobs.md). They retain the common millisecond clock and its nanosecond remainder in the shared world cut. See [clock validation and suspension limits](world-clock.md). They retain certified extraction zones. The [incremental persistence checks](validation/extraction-zone-persistence.md) cover changed chunks, permanent bounds, concurrent/failed cuts and compaction. The [activation checks](validation/certified-quarry-extraction.md) cover top-layer commands, coherent frontier/inventory recovery and invalid current-format records. Supported format-16 and format-17 base and WAL files remain readable.
 Format 8 introduced warehouse stock and accepted deliveries. See
 [warehouse validation](validation/warehouses.md) for those snapshot and restore checks. See [construction authority validation](validation/construction-authority.md)
 for that implementation and [the ownership spec](../specs/features/construction-state-ownership.md#implementation-evidence)
 for dated verification and open follow-ups. The campaigns and totals below belong to their
 original implementation stages; this documentation update does not rerun them.
+
+## Format 18 warehouse haul verification
+
+`zig build test-persistence -Doptimize=ReleaseSafe --global-cache-dir /private/tmp/zig-engine-global-cache --summary all`
+passed 345 tests with one ReleaseFast-only benchmark skipped in 14 build steps on 2026-12-11.
+
+The warehouse codec tests cover live cargo and arrival-heap reconstruction under a
+fresh session, Stop and role changes after dispatch, exactly-once arrival, and
+cooldown-only snapshots after a short trip finishes. Reopen rejects departures
+before the saved source cooldown and admits one at its exact boundary. Legacy
+`ZGWARE04`/`ZGWARE05` images keep unscheduled transfers and restore zero cooldown;
+format-16 and format-17 bases/WAL files survive retained images and a later rewrite.
+Source and destination lifetimes that differ from their numeric IDs retain live
+cargo, exact endpoint identities and exactly-once handover across reopen.
+
+Malformed-image checks cover cargo and promises, coordinates, canonical route,
+directional travel cost, timestamp overflow, cooldown bounds, source departure
+spacing, impossible nonzero cooldowns below 1,000 ms, inferred latest departures
+that violate pacing after retirement, and all 26 haul padding bytes. Streaming validation agrees with live
+restore across mixed transfer, quarry, construction and warehouse-haul images,
+including byte mutations and truncations. Exact compact scratch limits and
+injected allocation failures verify cleanup without rebuilding runtime indexes.
+Storage tests reopen before dispatch/arrival commit footers, after an uncertain
+commit synchronization, and after compaction. Each recovered cut retains the
+matching world clock, cargo, promises and source cooldown.
+
+The production-capacity fixture saves and restores 131,072 live timed hauls and
+4,096 warehouses. It parks every live arrival without another allocation before
+capture; restore rebuilds the heap and reserves its parked queue again. Its encoded
+image is 16,236,592 bytes. Native retained state was 59,244,624 bytes against an
+estimate of 59,244,528 bytes; measured capture/replacement/validation overlap was
+34,963,552 bytes against an admitted 38,060,640 bytes, within the unchanged
+67,108,864-byte save working limit. The 16 MiB image limit retains 540,624 bytes
+of headroom. Restore used a peak 61,456,392 additional bytes beside the encoded
+image, retaining a heap capacity of 138,236 events and parked capacity of 138,242.
+The final parked-queue fixture passed with
+`zig build test-persistence -Dtest-filter='warehouse production worldwide capacity' -Doptimize=ReleaseSafe --global-cache-dir /private/tmp/zig-engine-global-cache --summary all`.
+These are allocation-meter results, not process-RSS measurements.
 
 ## Format 4 unfinished-work campaign (historical)
 
