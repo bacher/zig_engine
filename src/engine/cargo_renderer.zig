@@ -1,4 +1,5 @@
 //! Ordinary depth-tested cargo cubes, independent of gameplay and blueprints.
+const GPU_Mat = @import("gpu_types.zig").GPU_Mat;
 const std = @import("std");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
@@ -16,7 +17,7 @@ pub const GPU_Instance = extern struct {
     center: [3]f32,
     material: u32,
 };
-pub const GPU_Transform = extern struct { clip_from_chunk: [4][4]f32 align(16) };
+pub const GPU_Transform = extern struct { clip_from_chunk: GPU_Mat };
 
 comptime {
     std.debug.assert(@sizeOf(GPU_Instance) == 16);
@@ -114,7 +115,7 @@ pub const Renderer = struct {
             self.binding = binding;
             self.allocated_capacity = capacity;
         }
-        const transform: GPU_Transform = .{ .clip_from_chunk = @bitCast(camera.clip_from_world_chunked) };
+        const transform: GPU_Transform = .{ .clip_from_chunk = GPU_Mat.init(camera.clip_from_world_chunked) };
         gctx.queue.writeBuffer(gctx.lookupResource(self.uniform).?, 0, GPU_Transform, &.{transform});
         gctx.queue.writeBuffer(gctx.lookupResource(self.instances).?, 0, GPU_Instance, values);
         pass.setPipeline(gctx.lookupResource(self.pipeline).?);

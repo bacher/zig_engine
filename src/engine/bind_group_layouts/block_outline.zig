@@ -1,11 +1,12 @@
+const GPU_Mat = @import("../gpu_types.zig").GPU_Mat;
 const zgpu = @import("zgpu");
 const zmath = @import("zmath");
 const BindGroup = @import("../bind_group.zig").BindGroup;
 
 /// Keep the field order in sync with shaders/block_outline.wgsl.
 pub const GPU_Instance = extern struct {
-    clip_from_block: [4][4]f32 align(16),
-    block_from_clip: [4][4]f32 align(16),
+    clip_from_block: GPU_Mat,
+    block_from_clip: GPU_Mat,
     /// Viewport xy, stroke width, and a bit mask of camera-facing cube faces.
     stroke: [4]f32 align(16),
     color: [4]f32 align(16) = .{ 0, 1, 0, 1 },

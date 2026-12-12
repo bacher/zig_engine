@@ -4,6 +4,7 @@ pub const zgui = @import("zgui");
 pub const zglfw = @import("zglfw");
 
 pub const TextureDescriptor = @import("types.zig").TextureDescriptor;
+pub const GPU_Mat = @import("gpu_types.zig").GPU_Mat;
 
 pub const Engine = @import("./engine.zig").Engine;
 pub const KeyParams = @import("./input_controller.zig").KeyParams;

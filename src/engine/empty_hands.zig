@@ -1,4 +1,5 @@
 //! Two camera-space arms drawn in the depth-tested held-item overlay pass.
+const GPU_Mat = @import("gpu_types.zig").GPU_Mat;
 const std = @import("std");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
@@ -20,15 +21,15 @@ const poses: [2]Pose = .{
 
 /// Field order matches EmptyHands in shaders/empty_hands.wgsl.
 pub const GPU_Uniform = extern struct {
-    clip_from_hand: [2][4][4]f32 align(16),
-    view_from_hand: [2][4][4]f32 align(16),
+    clip_from_hand: [2]GPU_Mat,
+    view_from_hand: [2]GPU_Mat,
 
     pub fn init(projection: zmath.Mat, motion: Offset) GPU_Uniform {
         var result: GPU_Uniform = undefined;
         for (poses, 0..) |pose, hand| {
             const view = utils.matMul(pose.withMotion(motion).viewFromItem(projection), zmath.scaling(dimensions[0], dimensions[1], dimensions[2]));
-            result.view_from_hand[hand] = @bitCast(view);
-            result.clip_from_hand[hand] = @bitCast(utils.matMul(projection, view));
+            result.view_from_hand[hand] = GPU_Mat.init(view);
+            result.clip_from_hand[hand] = GPU_Mat.init(utils.matMul(projection, view));
         }
         return result;
     }
@@ -110,17 +111,17 @@ test "empty hands frame the lower view without covering the crosshair" {
             var clipped: usize = 0;
             for (0..8) |corner| {
                 const point: zmath.Vec = .{ @floatFromInt(corner & 1), @floatFromInt((corner >> 1) & 1), @floatFromInt((corner >> 2) & 1), 1 };
-                const screen = utils.resolvePosition(utils.matApply(@bitCast(resting.clip_from_hand[hand]), point));
+                const screen = utils.resolvePosition(utils.matApply(resting.clip_from_hand[hand].toMath(), point));
                 try std.testing.expect(screen[0] > -1 and screen[0] < 1);
                 try std.testing.expect(if (hand == 0) screen[0] < -0.1 else screen[0] > 0.1);
                 try std.testing.expect(screen[1] < -0.3);
                 try std.testing.expect(screen[2] > 0 and screen[2] < 1);
                 if (screen[1] > -1) visible += 1 else clipped += 1;
                 // Each arm consumes the same holder motion around its own grip.
-                const rest_view = utils.matApply(@bitCast(resting.view_from_hand[hand]), point);
-                const pivot = utils.matApply(@bitCast(resting.view_from_hand[hand]), .{ 0.5, 0.5, 0.5, 1 });
+                const rest_view = utils.matApply(resting.view_from_hand[hand].toMath(), point);
+                const pivot = utils.matApply(resting.view_from_hand[hand].toMath(), .{ 0.5, 0.5, 0.5, 1 });
                 const rotated = utils.matApply(offset.rotation(), rest_view - pivot);
-                const actual = utils.matApply(@bitCast(moving.view_from_hand[hand]), point);
+                const actual = utils.matApply(moving.view_from_hand[hand].toMath(), point);
                 inline for (0..3) |axis| try std.testing.expectApproxEqAbs(pivot[axis] + rotated[axis] + offset.translation[axis], actual[axis], 0.00001);
             }
             try std.testing.expect(visible > 0 and clipped > 0);

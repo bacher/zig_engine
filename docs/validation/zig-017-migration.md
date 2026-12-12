@@ -100,7 +100,8 @@ the adapter is logged in `adapter-targeted.log`, `adapter-cpu.log`, and
 - Replaced persistence `@cImport` with the official `translate-c` package. The
   durability operations themselves retain their previous behavior.
 - Made GPU upload records use explicit scalar arrays with their previous sizes
-  and alignment; SIMD matrices are converted at the upload boundary.
+  and alignment. Shared `GPU_Mat` owns the 64-byte column-major matrix layout
+  and 16-byte alignment, with `init` / `toMath` conversions at the upload boundary.
 - Preserved cleanup and retry behavior when removing error captures from
   `errdefer`; preserved same-file private-method test behavior after the
   `@hasDecl` visibility change.

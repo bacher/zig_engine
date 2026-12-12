@@ -45,12 +45,12 @@ test "scene visibility static off-center bounds enclose full affine transforms a
         const options: render.Options = .{ .mesh_y_up = y_up };
         const transform = render.boundsBasis(&layout, aggregate, options);
         const box = bounds.Bounds.init(transform, off_center, .{});
-        for (0..8) |i| try contains(box, utils.matApply(@bitCast(transform.chunk_from_model), corner(off_center, i)));
+        for (0..8) |i| try contains(box, utils.matApply(transform.chunk_from_model.toMath(), corner(off_center, i)));
         try std.testing.expectEqual(transform.getChunkCoords(), box.chunk);
         // The cached interval keeps its off-center translation rather than
         // treating the mesh's origin as its geometric center.
         const center = (box.lo + box.hi) * @as(zm.Vec, @splat(0.5));
-        try std.testing.expect(zm.length3(center - transform.chunk_from_model[3])[0] > 1);
+        try std.testing.expect(zm.length3(center - transform.chunk_from_model.columns[3])[0] > 1);
     }
 }
 
@@ -77,7 +77,7 @@ test "scene visibility animation sphere inflates only the static radius by exact
             const point: zm.Vec = @as(zm.Vec, @floatCast(sphere.center)) + unit * @as(zm.Vec, @splat(@floatCast(sphere.radius)));
             var vertex = point;
             vertex[3] = 1;
-            try contains(box, utils.matApply(@bitCast(transformed.chunk_from_model), vertex));
+            try contains(box, utils.matApply(transformed.chunk_from_model.toMath(), vertex));
         }
     }
 }
@@ -95,12 +95,12 @@ test "scene visibility billboard bounds cover every orientation including off-ce
                     var camera = Camera.init(&layout, 1);
                     camera.updatePosition(.{ aggregate[3][0] + @cos(angle) * 10, aggregate[3][1] + @sin(angle) * 10, aggregate[3][2] + @sin(angle * 2.3) * 8 });
                     const actual = render.init(&layout, aggregate, options, &camera);
-                    for (0..8) |i| try contains(box, utils.matApply(@bitCast(actual.chunk_from_model), corner(off_center, i)));
+                    for (0..8) |i| try contains(box, utils.matApply(actual.chunk_from_model.toMath(), corner(off_center, i)));
                     if (animated) {
                         const unit = zm.normalize3(.{ @floatCast(@cos(angle * 1.7)), @floatCast(@sin(angle * 1.7)), 0.5, 0 });
                         var vertex = @as(zm.Vec, @floatCast(sphere.center)) + unit * @as(zm.Vec, @splat(@floatCast(sphere.radius)));
                         vertex[3] = 1;
-                        try contains(box, utils.matApply(@bitCast(actual.chunk_from_model), vertex));
+                        try contains(box, utils.matApply(actual.chunk_from_model.toMath(), vertex));
                     }
                 }
             }
@@ -179,7 +179,7 @@ test "scene visibility per-pass queries conservatively match homogeneous corners
                 // Literal shader order: model-local transform, chunk offset,
                 // then projection. Other object pipelines precompose the clip
                 // matrix on the CPU, so check their arithmetic order as well.
-                const p = utils.matApply(matrix, utils.matApply(@bitCast(object.transform.chunk_from_model), corner(off_center, i)) + offset);
+                const p = utils.matApply(matrix, utils.matApply(object.transform.chunk_from_model.toMath(), corner(off_center, i)) + offset);
                 const outside = [_]bool{ p[0] < -p[3], p[0] > p[3], p[1] < -p[3], p[1] > p[3], p[2] < 0, p[2] > p[3] };
                 inline for (outside, 0..) |beyond, plane| if (!beyond) {
                     outside_all &= ~(@as(u6, 1) << plane);
@@ -213,7 +213,7 @@ test "scene visibility terrain bounds enclose every GPU generated strip vertex a
             const d = b / (count / 2);
             const x = @max(0, @min(64, @floor(65.5 - @abs((@as(f32, @floatFromInt(b)) - 130.5) / 2))));
             const y: f32 = @floatFromInt(@min(d + 1, (b + d + 1) % 2 + @intFromBool(c >= 130) + d) + a * 2);
-            for ([_]f32{ 0, max_height }) |height| try contains(box, utils.matApply(@bitCast(transform.chunk_from_model), .{ x / 32 - 1, y / 32 - 1, height, 1 }));
+            for ([_]f32{ 0, max_height }) |height| try contains(box, utils.matApply(transform.chunk_from_model.toMath(), .{ x / 32 - 1, y / 32 - 1, height, 1 }));
         }
     }
 }

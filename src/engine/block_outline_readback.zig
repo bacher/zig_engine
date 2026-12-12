@@ -1,4 +1,5 @@
 //! Headless rendering/readback of the production outline shader and pipeline.
+const GPU_Mat = @import("gpu_types.zig").GPU_Mat;
 const std = @import("std");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
@@ -102,7 +103,7 @@ pub fn check(device: wgpu.Device, mapping: *Mapping) !void {
             if (case == .perspective_near) {
                 transform = @import("utils.zig").matMul(zmath.perspectiveFovRh(std.math.pi / 2.0, 1, 0.1, 10), zmath.translation(-0.1, -0.1, -0.3));
             }
-            const data = outline.GPU_Instance{ .clip_from_block = @bitCast(transform), .block_from_clip = @bitCast(zmath.inverse(transform)), .stroke = stroke };
+            const data = outline.GPU_Instance{ .clip_from_block = GPU_Mat.init(transform), .block_from_clip = GPU_Mat.init(zmath.inverse(transform)), .stroke = stroke };
             queue.writeBuffer(instance_buffer, instance_offsets.target, outline.GPU_Instance, &.{data});
             const clear_depth: f32 = if (case == .occluded) 0.25 else if (case == .perspective_near) 1 else 0.5;
             const encoder = device.createCommandEncoder(null);
@@ -192,8 +193,8 @@ fn checkInstancedBatch(gctx: *zgpu.GraphicsContext, layout: outline.BindGroupLay
         transform[2] = .{ 0.025, 0.025, 0.1, 0 };
         transform[3] = .{ -0.85 + @as(f32, @floatFromInt(index % 8)) * 0.2, -0.85 + @as(f32, @floatFromInt(index / 8)) * 0.2, if (index % 3 == 0) 0.8 else 0.3, 1 };
         instance.* = .{
-            .clip_from_block = @bitCast(transform),
-            .block_from_clip = @bitCast(zmath.inverse(transform)),
+            .clip_from_block = GPU_Mat.init(transform),
+            .block_from_clip = GPU_Mat.init(zmath.inverse(transform)),
             .stroke = .{ side, side, outline.width_pixels, 63 },
             .color = if (index % 2 == 0) .{ 1, 0.5, 0, 0.65 } else .{ 0, 1, 1, 0.5 },
             .parameters = if (index % 2 == 0) .{ 1, 16, 0, 0 } else @splat(0),
@@ -202,8 +203,8 @@ fn checkInstancedBatch(gctx: *zgpu.GraphicsContext, layout: outline.BindGroupLay
     for ([_]u32{ 20, 34, outline.instance_capacity }) |count| for ([_]bool{ false, true }) |focus_hidden| {
         const last = instances[count - 1];
         instances[count - 1].color = .{ 0, 1, 0, 1 };
-        instances[count - 1].clip_from_block[3][2] = if (focus_hidden) 0.8 else 0.3;
-        instances[count - 1].block_from_clip = @bitCast(zmath.inverse(@as(zmath.Mat, @bitCast(instances[count - 1].clip_from_block))));
+        instances[count - 1].clip_from_block.columns[3][2] = if (focus_hidden) 0.8 else 0.3;
+        instances[count - 1].block_from_clip = GPU_Mat.init(zmath.inverse(@as(zmath.Mat, instances[count - 1].clip_from_block.toMath())));
         queue.writeBuffer(storage, 0, outline.GPU_Instance, instances[0..count]);
         instances[count - 1] = last;
         for ([_]bool{ false, true }, 0..) |batched, image_index| {
@@ -291,8 +292,8 @@ fn checkHints(gctx: *zgpu.GraphicsContext, layouts: *const layouts_module.BindGr
             transform[2] = .{ 0.1, 0.1, 0.1, 0 };
             transform[3] = .{ if (index == 0 or overlap) -0.7 else 0.1, -0.3, if (index == 1 and overlap) 0.8 else 0.5, 1 };
             instances[index] = .{
-                .clip_from_block = @bitCast(transform),
-                .block_from_clip = @bitCast(zmath.inverse(transform)),
+                .clip_from_block = GPU_Mat.init(transform),
+                .block_from_clip = GPU_Mat.init(zmath.inverse(transform)),
                 .stroke = .{ side, side, outline.width_pixels, 63 },
                 .color = if (index == 0) .{ 1, 0.5, 0, 0.5 } else .{ 0, 1, 1, 0.5 },
                 .parameters = @splat(0),
@@ -396,8 +397,8 @@ fn checkOblique(gctx: *zgpu.GraphicsContext, layouts: *const layouts_module.Bind
             const transform = utils.matMul(zmath.perspectiveFovRh(view.fov, 1, 0.01, view.far), zmath.lookAtRh(eye, view.focus, .{ 0, 0, 1, 0 }));
             const mask = outline.faceMask(.{ eye[0], eye[1], eye[2] });
             const data = outline.GPU_Instance{
-                .clip_from_block = @bitCast(transform),
-                .block_from_clip = @bitCast(zmath.inverse(transform)),
+                .clip_from_block = GPU_Mat.init(transform),
+                .block_from_clip = GPU_Mat.init(zmath.inverse(transform)),
                 .stroke = .{ @floatFromInt(side), @floatFromInt(side), outline.width_pixels, @floatFromInt(if (occupied_overlay) @as(u32, 63) else mask) },
                 .color = if (occupied_overlay) .{ 1, 0.65, 0.1, 0.65 } else .{ 0, 1, 0, 1 },
                 .parameters = .{ 1, @floatFromInt(mask), 0, 0 },
@@ -408,12 +409,12 @@ fn checkOblique(gctx: *zgpu.GraphicsContext, layouts: *const layouts_module.Bind
             const center = (eye + zmath.Vec{ 0.5, 0.5, 0.5, 1 }) * @as(zmath.Vec, @splat(0.5));
             var foreground = data;
             const model = utils.matMul(zmath.translation(center[0] - 1, center[1] - 1, center[2] - 1), zmath.scaling(2, 2, 2));
-            foreground.clip_from_block = @bitCast(utils.matMul(transform, model));
+            foreground.clip_from_block = GPU_Mat.init(utils.matMul(transform, model));
             queue.writeBuffer(instance_buffer, instance_offsets.foreground, outline.GPU_Instance, &.{foreground});
             // This adjacent voxel covers only part of the target at grazing
             // angles; its nearer y=-1 face must hide the outline beneath it.
             var partial = data;
-            partial.clip_from_block = @bitCast(utils.matMul(transform, zmath.translation(0, -1, 0)));
+            partial.clip_from_block = GPU_Mat.init(utils.matMul(transform, zmath.translation(0, -1, 0)));
             queue.writeBuffer(instance_buffer, instance_offsets.partial, outline.GPU_Instance, &.{partial});
             // Surround the target with coplanar neighbors along each axis,
             // covering walls, floors, and ceilings from the oblique viewpoints.
@@ -424,7 +425,7 @@ fn checkOblique(gctx: *zgpu.GraphicsContext, layouts: *const layouts_module.Bind
                 wall_shift[axis] = 0;
                 var wall = data;
                 const wall_model = utils.matMul(zmath.translation(wall_shift[0], wall_shift[1], wall_shift[2]), zmath.scaling(wall_scale[0], wall_scale[1], wall_scale[2]));
-                wall.clip_from_block = @bitCast(utils.matMul(transform, wall_model));
+                wall.clip_from_block = GPU_Mat.init(utils.matMul(transform, wall_model));
                 queue.writeBuffer(instance_buffer, instance_offsets.coplanar[axis], outline.GPU_Instance, &.{wall});
             }
             for (render_cases) |case| {
@@ -485,7 +486,7 @@ fn checkOblique(gctx: *zgpu.GraphicsContext, layouts: *const layouts_module.Bind
             const actual = RenderCase.target_only.pixels(pixels, side * side);
             const occluded = RenderCase.foreground_occluder.pixels(pixels, side * side);
             for (occluded) |pixel| try std.testing.expect(!isBright(pixel, occupied_overlay));
-            if (view.grazing) try checkPartialOcclusion(RenderCase.partial_occluder.pixels(pixels, side * side), actual, @bitCast(data.block_from_clip), side, occupied_overlay);
+            if (view.grazing) try checkPartialOcclusion(RenderCase.partial_occluder.pixels(pixels, side * side), actual, data.block_from_clip.toMath(), side, occupied_overlay);
             if (view_index == 0) {
                 // This back edge projects into the face interior, clear of the
                 // visible strokes. Depth correction must not reveal it there.
