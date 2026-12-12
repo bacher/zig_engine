@@ -1,3 +1,4 @@
+const std = @import("std");
 const GPU_Mat = @import("../gpu_types.zig").GPU_Mat;
 const zgpu = @import("zgpu");
 const zmath = @import("zmath");
@@ -13,6 +14,18 @@ pub const GPU_Instance = extern struct {
     /// x: surface depth correction; y: eligible face mask; zw: reserved.
     parameters: [4]f32 align(16) = .{ 1, 63, 0, 0 },
 };
+
+comptime {
+    // Match Outline and its storage-buffer array stride in shaders/block_outline.wgsl.
+    std.debug.assert(@sizeOf(GPU_Instance) == 176);
+    std.debug.assert(@alignOf(GPU_Instance) == 16);
+    std.debug.assert(@offsetOf(GPU_Instance, "clip_from_block") == 0);
+    std.debug.assert(@offsetOf(GPU_Instance, "block_from_clip") == 64);
+    std.debug.assert(@offsetOf(GPU_Instance, "stroke") == 128);
+    std.debug.assert(@offsetOf(GPU_Instance, "color") == 144);
+    std.debug.assert(@offsetOf(GPU_Instance, "parameters") == 160);
+    std.debug.assert(@sizeOf([2]GPU_Instance) == 352);
+}
 
 /// 64 application overlays plus an optional ordinary focused cell.
 pub const instance_capacity = 65;
