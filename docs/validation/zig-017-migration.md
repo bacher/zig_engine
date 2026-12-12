@@ -68,13 +68,16 @@ export ZIG_GLOBAL_CACHE_DIR="$PWD/tmp/zig017-migration/cache"
 | Interactive screen/input inspection | Not completed: native UI tool failed to attach to the application |
 | Adapted standing-space cancellation regression | Passed, 9/9 tests on unmodified Zig 0.17.1 |
 | Full CPU suite after applying the adapter | Passed, 91/91 steps; 7386 tests passed, 26 skipped, no failures |
+| CPU renderer suite after extracting shared `GPU_Mat` | Passed, 235 tests passed, 1 skipped |
+| GPU suite after extracting shared `GPU_Mat` | Passed, 142/142 tests on Metal |
 | Standalone cancellation reproducer on Zig 0.16.0 | Passed |
 
 The earlier broad CPU rerun was stopped once the independent cancellation
 reproducer confirmed the blocker. The subsequent complete run with the adapter
-passed. GPU revalidation executed one topology's 71 tests successfully and reused
-the other topology's valid cached result; the preceding complete GPU run passed
-142/142 tests. The loader recheck reused its valid cached 9-test result.
+passed before the shared `GPU_Mat` extraction. After that refactoring, both
+applications rebuilt, the CPU renderer suite passed (235 passed, 1 skipped), and
+both GPU topologies passed again (142/142). The loader recheck reused its valid
+cached 9-test result.
 
 The bounded native startup checks intentionally terminated each test process
 after 20 seconds. This confirms startup stability; it does not test interactive
@@ -92,6 +95,8 @@ the adapter is logged in `adapter-targeted.log`, `adapter-cpu.log`, and
 `adapter-build.log`. Final GPU and loader rechecks are in `upgrade-gpu.log` and
 `upgrade-gltf-loader.log`; startup results are in `upgrade-app-smoke.json`,
 `upgrade-demo-run.log`, and `upgrade-voxel-run.log`.
+Checks after extracting the shared matrix type are in `gpu-mat-render.log`,
+`gpu-mat-gpu.log`, and `gpu-mat-build.log`.
 
 ## Changes retained for review
 
