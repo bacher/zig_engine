@@ -68,8 +68,8 @@ pub fn zguiInit(
     zgui.backend.init(
         window,
         device,
-        @intFromEnum(zgpu.GraphicsContext.swapchain_format),
-        @intFromEnum(wgpu.TextureFormat.undef),
+        @backingInt(zgpu.GraphicsContext.swapchain_format),
+        @backingInt(wgpu.TextureFormat.undef),
     );
     errdefer zgui.backend.deinit();
 

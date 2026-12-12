@@ -218,7 +218,7 @@ fn isolatedWorkload(init: std.process.Init, a: std.mem.Allocator, prepared: *con
         const neighbor_column = Column.init(prepared, .{ adjacent[0], adjacent[1] });
         const neighbor = try neighbor_column.tryGenerateChunk(a, adjacent[2]);
         defer neighbor.deinit(a);
-        masks[@intFromEnum(side)] = neighbor.boundaries[@intFromEnum(side.getOpposite())];
+        masks[@backingInt(side)] = neighbor.boundaries[@backingInt(side.getOpposite())];
     }
     var climate: glue.ClimateMap = undefined;
     prepared.fillClimateMap(coords, &climate);
@@ -263,7 +263,7 @@ pub fn snapshot(a: std.mem.Allocator, column: *const Column, z: i32, include_sur
             const neighbor_column = Column.init(prepared, .{ adjacent[0], adjacent[1] });
             const neighbor = try neighbor_column.tryGenerateChunk(a, adjacent[2]);
             defer neighbor.deinit(a);
-            masks[@intFromEnum(side)] = neighbor.boundaries[@intFromEnum(side.getOpposite())];
+            masks[@backingInt(side)] = neighbor.boundaries[@backingInt(side.getOpposite())];
         }
         var surface = try glue.tryExtractChunkGeometryWithClimate(a, chunk, masks, &climate);
         defer surface.deinit(a);

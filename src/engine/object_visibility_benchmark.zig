@@ -152,9 +152,9 @@ fn benchQueries(init: std.process.Init, tree: *Tree, shape: Shape, teleport: boo
     for (0..samples + 1) |sample| {
         // Rotate the order and discard a full warm-up sample for all paths.
         for (0..query_count) |offset| {
-            const mode: Query = @enumFromInt((sample + offset) % query_count);
+            const mode: Query = @fromBackingInt(@intCast((sample + offset) % query_count));
             const ns = measureQueries(init.io, tree, &views, mode, frames);
-            if (sample != 0) timings[@intFromEnum(mode)][sample - 1] = ns;
+            if (sample != 0) timings[@backingInt(mode)][sample - 1] = ns;
         }
     }
     for (std.enums.values(Query)) |mode| {
@@ -169,7 +169,7 @@ fn benchQueries(init: std.process.Init, tree: *Tree, shape: Shape, teleport: boo
             nodes += tree.last_stats.node_tests;
         };
         std.debug.print("query wrap={any} objects={d} shape={s} scenario={s} path={s} ns_per_4_passes={d:.1} candidates_per_4={d:.1} exact_tests_per_4={d:.1} node_tests_per_4={d:.1} hits_per_4={d:.1} frames_per_sample={d}\n", .{
-            WorldLayout.wrap_x,                               tree.objects.items.len,                      @tagName(shape),                             if (teleport) "camera_teleport" else "camera_pan", @tagName(mode), median(&timings[@intFromEnum(mode)], frames),
+            WorldLayout.wrap_x,                               tree.objects.items.len,                      @tagName(shape),                             if (teleport) "camera_teleport" else "camera_pan", @tagName(mode), median(&timings[@backingInt(mode)], frames),
             @as(f64, @floatFromInt(candidates)) / view_count, @as(f64, @floatFromInt(exact)) / view_count, @as(f64, @floatFromInt(nodes)) / view_count, @as(f64, @floatFromInt(hits)) / view_count,        frames,
         });
     }
@@ -230,7 +230,7 @@ fn benchMutation(init: std.process.Init, tree: *Tree, objects: []Object, flat_ob
 }
 
 pub fn main(init: std.process.Init) !void {
-    if (builtin.mode != .ReleaseFast) return error.UseReleaseFast;
+    if (builtin.mode != .fast) return error.UseReleaseFast;
     const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4096, 4096, 8 } });
     std.debug.print("object_visibility_benchmark synthetic=true mode={s} arch={s} wrap={any} samples={d} small_scene_threshold={d} node_bytes={d} max_key_bits=131 cpu_queries_only=true\n", .{
         @tagName(builtin.mode), @tagName(builtin.cpu.arch), WorldLayout.wrap_x, samples, Tree.flat_threshold, Tree.node_size,

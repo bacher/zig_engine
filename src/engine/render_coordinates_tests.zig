@@ -56,7 +56,7 @@ test "chunk-local transforms preserve tiny vertices in far neighboring chunks" {
     try std.testing.expectEqual(64, @offsetOf(GPU_ChunkTransform, "chunk"));
     const object: GPU_ChunkTransform = .{
         .chunk = .{ 301, 16777219, -16777219, 0 },
-        .chunk_from_model = zmath.translation(0.125, 0.25, 0.5),
+        .chunk_from_model = @bitCast(zmath.translation(0.125, 0.25, 0.5)),
     };
     const relative = object.relativeTo(&layout, .{ 300, 16777218, -16777220 });
     try expectVector(.{ 32.125, 32.25, 32.5, 1 }, relative[3], 0.00001);
@@ -74,7 +74,7 @@ test "signed chunk differences span the full i32 range and wrap repeated x world
 
     const object: GPU_ChunkTransform = .{
         .chunk = .{ -513, high, low, 0 },
-        .chunk_from_model = zmath.translation(0.125, 0.25, 0.5),
+        .chunk_from_model = @bitCast(zmath.translation(0.125, 0.25, 0.5)),
     };
     try expectVector(.{ if (WorldLayout.wrap_x) -31.875 else -16415.875, 32.25, -31.5, 1 }, object.relativeTo(&layout, .{ 0, high - 1, low + 1 })[3], 0.00001);
 }
@@ -175,7 +175,7 @@ test "camera and object projections use the application topology at runtime-sele
         const delta = small.getChunkDelta(.{ high, low, high }, .{ low, high, low });
         try std.testing.expectEqual(@Vector(3, i64){ 4294967295, -4294967295, 4294967295 }, delta);
         const adjacent = GPU_ChunkTransform{
-            .chunk_from_model = zmath.translation(0.125, 0.25, 0.5),
+            .chunk_from_model = @bitCast(zmath.translation(0.125, 0.25, 0.5)),
             .chunk = .{ high, low, high, 0 },
         };
         try expectVector(.{ 32.125, -31.75, 32.5, 1 }, adjacent.relativeTo(&small, .{ high - 1, low + 1, high - 1 })[3], 0.00001);
@@ -230,11 +230,11 @@ test "chunk visibility matches homogeneous corner clipping for camera and each l
         index.add(coord.*, id);
     }
     index.finish();
-    var camera_hits = std.StaticBitSet(coords.len).initEmpty();
+    var camera_hits = std.StaticBitSet(coords.len).empty;
     var offscreen_casters: usize = 0;
     for (matrices, 0..) |matrix, pass| {
         const view = visibility.View.init(&small, camera.chunk, matrix);
-        var actual = std.StaticBitSet(coords.len).initEmpty();
+        var actual = std.StaticBitSet(coords.len).empty;
         for (index.query(&view)) |id| {
             try std.testing.expect(!actual.isSet(id));
             actual.set(id);

@@ -85,7 +85,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     };
     if (real_atlas) {
         const zstbi = @import("zstbi");
-        zstbi.init(std.testing.io, allocator);
+        try zstbi.init(allocator);
         defer zstbi.deinit();
         var image = try @import("gltf_loader").StbiWrapper.loadTextureData(allocator, "content/minecraft.png", .{});
         defer image.deinit();
@@ -242,11 +242,11 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
 fn writeArtifacts(directory: []const u8, data: []const u8, real_atlas: bool) !void {
     const allocator = std.testing.allocator;
     for (cases) |case| {
-        if (@intFromEnum(case) >= @intFromEnum(Case.shadow_pallet)) continue;
+        if (@backingInt(case) >= @backingInt(Case.shadow_pallet)) continue;
         const image = try allocator.alloc(u8, 15 + pixels * 3);
         defer allocator.free(image);
         @memcpy(image[0..15], "P6\n128 128\n255\n");
-        const input = data[@as(usize, @intFromEnum(case)) * bytes * 2 ..][0..bytes];
+        const input = data[@as(usize, @backingInt(case)) * bytes * 2 ..][0..bytes];
         for (0..pixels) |index| @memcpy(image[15 + index * 3 ..][0..3], input[index * 4 ..][0..3]);
         const path = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}{s}.ppm", .{ directory, @tagName(case), if (WorldLayout.wrap_x) "wrapped" else "finite", if (real_atlas) "-content" else "" });
         defer allocator.free(path);
@@ -288,10 +288,10 @@ fn pixel(x: f32, y: f32) usize {
     return py * side + px;
 }
 fn colorAt(data: []const u8, case: Case, x: f32, y: f32) [4]u8 {
-    return data[@as(usize, @intFromEnum(case)) * bytes * 2 + pixel(x, y) * 4 ..][0..4].*;
+    return data[@as(usize, @backingInt(case)) * bytes * 2 + pixel(x, y) * 4 ..][0..4].*;
 }
 fn floatAt(data: []const u8, case: Case, x: f32, y: f32, depth: bool) f32 {
-    return @bitCast(data[@as(usize, @intFromEnum(case)) * bytes * 2 + (if (depth) @as(usize, bytes) else 0) + pixel(x, y) * 4 ..][0..4].*);
+    return @bitCast(data[@as(usize, @backingInt(case)) * bytes * 2 + (if (depth) @as(usize, bytes) else 0) + pixel(x, y) * 4 ..][0..4].*);
 }
 fn inspect(data: []const u8) !void {
     const resource = colorAt(data, .cube_front, 0.25, 0.7);

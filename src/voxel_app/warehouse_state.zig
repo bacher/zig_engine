@@ -1302,7 +1302,7 @@ test "warehouse roles validate before registration and preserve live configurati
     var state = testState();
     defer state.deinit(a);
     const geometry = try Geometry.fromMinimum(state.world_size, .{ 10, 10, 10 }, .{ 1, 1 });
-    try std.testing.expectError(error.InvalidRole, state.registerWithRole(a, geometry, .clay, @enumFromInt(255)));
+    try std.testing.expectError(error.InvalidRole, state.registerWithRole(a, geometry, .clay, @fromBackingInt(@intCast(255))));
     try std.testing.expectEqual(@as(u64, 1), state.next_id);
     try std.testing.expectEqual(@as(u64, 0), state.revision);
     try std.testing.expectEqual(@as(u32, 0), state.records.count());
@@ -1318,10 +1318,10 @@ test "warehouse roles validate before registration and preserve live configurati
     expected.balance_configuration_revision += 1;
     try std.testing.expectEqualDeep(expected, record.*);
     try std.testing.expect(!try record.setRole(.requesting));
-    try std.testing.expectError(error.InvalidRole, record.setRole(@enumFromInt(3)));
+    try std.testing.expectError(error.InvalidRole, record.setRole(@fromBackingInt(@intCast(3))));
     try std.testing.expectEqualDeep(expected, record.*);
     try std.testing.expectError(error.Busy, record.changeMaterial(.dirt));
-    record.role = @enumFromInt(254);
+    record.role = @fromBackingInt(@intCast(254));
     try std.testing.expectError(error.InvalidRole, record.validate());
 }
 
@@ -1685,7 +1685,7 @@ test "warehouse haul parked failure preserves cargo while independent arrival fi
 }
 
 test "warehouse haul canonical route validation cost at 100000 live jobs" {
-    if (@import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
+    if (@import("builtin").mode != .fast) return error.SkipZigTest;
     const a = std.testing.allocator;
     const Fixture = struct { source: Geometry, destination: Geometry, schedule: warehouse_haul_jobs.Schedule };
     const world_size: Cell = .{ 16384, 128, 128 };

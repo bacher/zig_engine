@@ -35,7 +35,7 @@ pub const Side = enum(u8) {
     }
 
     pub fn getOppositeIndex(self: Side) u8 {
-        return @intFromEnum(self.getOpposite());
+        return @backingInt(self.getOpposite());
     }
 };
 
@@ -193,7 +193,7 @@ pub const RenderMaterial = enum(u8) {
     custom = 255,
 
     pub fn fromBlock(block: BlockType) RenderMaterial {
-        return @enumFromInt(@intFromEnum(block));
+        return @fromBackingInt(@intCast(@backingInt(block)));
     }
 };
 
@@ -214,8 +214,8 @@ pub fn makeInteriorBlockCoords(x: anytype, y: anytype, z: anytype) [3]u8 {
 comptime {
     std.debug.assert(@sizeOf(GPU_BlockInfo) == 4);
     std.debug.assert(@offsetOf(GPU_BlockInfo, "block_type") == 3);
-    for (std.meta.fields(BlockType)) |field| {
-        std.debug.assert(@intFromEnum(@field(RenderMaterial, field.name)) == field.value);
+    for (@typeInfo(BlockType).@"enum".field_names, @typeInfo(BlockType).@"enum".field_values) |field_name, field_value| {
+        std.debug.assert(@backingInt(@field(RenderMaterial, field_name)) == field_value);
     }
 }
 

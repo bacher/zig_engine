@@ -12,7 +12,7 @@ pub const SlotBufferManager = struct {
     pub const WORD_COUNT: u32 = SLOT_COUNT / BITS_PER_WORD;
     const VECTOR_WIDTH: u32 = 8;
     const Vec = @Vector(VECTOR_WIDTH, u64);
-    const LaneMask = std.meta.Int(.unsigned, VECTOR_WIDTH);
+    const LaneMask = @Int(.unsigned, VECTOR_WIDTH);
 
     const FULL_WORD: u64 = std.math.maxInt(u64);
     const FULL_VEC: Vec = @splat(FULL_WORD);

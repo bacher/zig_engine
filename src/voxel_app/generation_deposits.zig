@@ -118,7 +118,7 @@ pub const Deposits = struct {
 
     fn place(self: *const Deposits, world: anytype, seed: u64, definition: ResourceDefinition, size_class: SizeClass, serial: u16) ?Deposit {
         for (0..256) |attempt| {
-            const h = hash.mix(seed ^ (@as(u64, @intFromEnum(definition.resource)) << 48) ^ (@as(u64, @intFromEnum(size_class)) << 40) ^ (@as(u64, serial) << 16) ^ attempt);
+            const h = hash.mix(seed ^ (@as(u64, @backingInt(definition.resource)) << 48) ^ (@as(u64, @backingInt(size_class)) << 40) ^ (@as(u64, serial) << 16) ^ attempt);
             const macro = h % world.geography.owners.len;
             var owner = world.geography.owners[macro];
             var y: u32 = @intCast(macro / world.geography.macro_width * 128 + 64);
@@ -238,6 +238,6 @@ pub const Deposits = struct {
             if (!deposit.contains(x, y, z, self.width)) continue;
             if (winner == null or deposit.priority < winner.?.priority or (deposit.priority == winner.?.priority and deposit.id < winner.?.id)) winner = deposit;
         }
-        return if (winner) |d| definitions[@intFromEnum(d.resource)].block else null;
+        return if (winner) |d| definitions[@backingInt(d.resource)].block else null;
     }
 };

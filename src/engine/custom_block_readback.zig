@@ -40,7 +40,7 @@ pub fn check(device: wgpu.Device, layout: *const WorldLayout, mapping: *coordina
             const n: f32 = @floatFromInt(length);
             inputs[next] = .{
                 .chunk_origin = .{ layout.size_in_chunks[0] - 1, 0, 0 },
-                .direction = @intFromEnum(direction),
+                .direction = @backingInt(direction),
                 .local_origin = .{ 2, 3, 4 },
                 .adaptive = 0,
                 .high = 1 - @as(f32, @floatFromInt(section)) / n,
@@ -143,7 +143,7 @@ pub fn check(device: wgpu.Device, layout: *const WorldLayout, mapping: *coordina
             try std.testing.expectApproxEqAbs(@as(f32, 1), @reduce(.Add, cross * normal) / @sqrt(@reduce(.Add, cross * cross)), 1e-6);
         } else {
             for (0..2) |axis| try std.testing.expectEqual((@as(f32, if (axis == 0) 0 else 1) + uv_corners[index % 6][axis]) * 0.046875, result.uv[axis]);
-            const shape: custom.Shape = .{ .slope = .{ .downhill = @enumFromInt(inputs[block].direction), .high = inputs[block].high, .low = inputs[block].low } };
+            const shape: custom.Shape = .{ .slope = .{ .downhill = @fromBackingInt(@intCast(inputs[block].direction)), .high = inputs[block].high, .low = inputs[block].low } };
             try std.testing.expect(x >= 0 and x <= 1 and y >= 0 and y <= 1);
             try std.testing.expectApproxEqAbs(if (z == 0) @as(f64, 0) else shape.height(x, y), @as(f64, z), 1e-6);
             if (side == 5) {

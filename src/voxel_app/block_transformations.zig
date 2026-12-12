@@ -163,7 +163,7 @@ test "failed event insertion preserves existing deadlines" {
     try source.trySchedule(std.testing.allocator, .{ .block = 1, .kind = .grow_grass, .due_tick = 10 });
     // Fill the allocated capacity before attempting insertion through a failing allocator.
     while (source.events.items.len < source.events.capacity) source.scheduleAssumeCapacity(.{ .block = @intCast(source.events.items.len + 1), .kind = .grow_grass, .due_tick = 20 });
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
     const before = source.events.items.len;
     try std.testing.expectError(error.OutOfMemory, source.trySchedule(failing.allocator(), .{ .block = 32767, .kind = .grow_grass, .due_tick = 30 }));
     try std.testing.expectEqual(before, source.events.items.len);

@@ -25,15 +25,15 @@ const Tree = visibility.Index(Object);
 const Bits = std.StaticBitSet(2048);
 
 fn expectFlat(tree: *Tree, view: *const View, pass: bounds.Pass) !Bits {
-    var expected = Bits.initEmpty();
+    var expected = Bits.empty;
     for (tree.queryFlat(view, pass)) |object| expected.set(object.id);
-    var actual = Bits.initEmpty();
+    var actual = Bits.empty;
     for (tree.queryIndexed(view, pass)) |object| {
         try std.testing.expect(!actual.isSet(object.id));
         actual.set(object.id);
     }
     try std.testing.expectEqual(expected, actual);
-    actual = Bits.initEmpty();
+    actual = Bits.empty;
     for (tree.queryCells(view, pass)) |object| {
         try std.testing.expect(!actual.isSet(object.id));
         actual.set(object.id);

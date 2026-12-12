@@ -324,7 +324,7 @@ fn validateCacheCounters(renderer: *blueprint.Renderer, fixture: *const Fixture,
 fn packChunk(chunk: Chunk, source_cells: *std.ArrayList(blueprint.MiniatureCell)) void {
     source_cells.clearRetainingCapacity();
     for (chunk.cells.items) |cell| if (cell.active) {
-        source_cells.appendAssumeCapacity(.{ .local = cell.local, .material = @intFromEnum(BlockType.planks) });
+        source_cells.appendAssumeCapacity(.{ .local = cell.local, .material = @backingInt(BlockType.planks) });
     };
 }
 
@@ -479,15 +479,15 @@ fn measureFixture(init: std.process.Init, config: Options, gctx: *zgpu.GraphicsC
         var reports: [2][9]Report = undefined;
         for (0..config.repeats) |repeat| {
             for (0..2) |order| {
-                const mode: Mode = @enumFromInt((order + repeat) % 2);
+                const mode: Mode = @fromBackingInt(@intCast((order + repeat) % 2));
                 const report = try run(init.io, init.gpa, gctx, atlas_layout, binding, offscreen, fixture, mode, scenario, config.frames, config.warmup);
-                reports[@intFromEnum(mode)][repeat] = report;
+                reports[@backingInt(mode)][repeat] = report;
                 std.debug.print("sample fixture={s} targets={d} chunks={d} offset={d} scenario={s} mode={s} repeat={d} cpu_p50_ms={d:.4} cpu_p95_ms={d:.4} total_p50_ms={d:.4} total_p95_ms={d:.4} checksum={x} colored_pixels={d}\n", .{ @tagName(fixture.kind), fixture.initial_targets, fixture.chunks.items.len, config.offset, @tagName(scenario), @tagName(mode), repeat, ms(report.times[3].p50), ms(report.times[3].p95), ms(report.times[5].p50), ms(report.times[5].p95), report.checksum, report.colored_pixels });
             }
             if (reports[0][repeat].checksum != reports[1][repeat].checksum) return error.DynamicCachedImageMismatch;
         }
         for (std.enums.values(Mode)) |mode| {
-            const selected = reports[@intFromEnum(mode)][0..config.repeats];
+            const selected = reports[@backingInt(mode)][0..config.repeats];
             const draws = selected[0].draw_calls / config.frames;
             var cold_values: [9]u64 = undefined;
             for (selected, 0..) |report, index| cold_values[index] = report.cold_pack_upload_ns;

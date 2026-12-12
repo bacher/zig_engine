@@ -59,7 +59,7 @@ const Config = struct {
 };
 
 test "quarry simulation workload benchmark" {
-    if (@import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
+    if (@import("builtin").mode != .fast) return error.SkipZigTest;
     const config: Config = .{};
     try config.validate();
     std.debug.print("\nquarry_workload version=5 zig={s} optimize={s} arch={s} os={s} allocator=tracked_smp active_delivery_limit={d} warehouse_image_limit_bytes={d} benchmark_active_override={d} benchmark_image_override={d} warehouse_limit=4096 pending_commands=256 scheduler_examinations=256 scheduler_starts=16 due_events_per_pass=128 autosave_wall_ms=60000\n", .{
@@ -227,12 +227,16 @@ const Fixture = struct {
     }
 
     fn seed(service: *Service, self: *Fixture) !void {
-        errdefer |err| {
+        return seedInner(service, self) catch |err| {
             const live = service.budget.?.stats();
             std.debug.print("quarry_setup_refused pattern={s} sites={d} warehouses={d} quarries={d} live_used_bytes={d} live_peak_bytes={d} live_limit_bytes={d} live_rejections={d} error={s}\n", .{
                 @tagName(self.config.pattern), self.config.sites, service.worker_state.warehouses.records.count(), service.worker_state.zones.records.items.len, live.used, live.peak, service.limits.live_bytes, live.rejections, @errorName(err),
             });
-        }
+            return err;
+        };
+    }
+
+    fn seedInner(service: *Service, self: *Fixture) !void {
         for (self.sites) |site| {
             for (0..5) |y| for (0..5) |x| try Bridge.pallet(service, .{ site.warehouse[0] + @as(u32, @intCast(x)), site.warehouse[1] + @as(u32, @intCast(y)), site.warehouse[2] });
             _ = try Bridge.registerWarehouse(service, site.warehouse);

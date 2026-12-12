@@ -625,7 +625,7 @@ pub const Store = struct {
         }
         for (self.segments.items, 0..) |segment, i| {
             if (i == self.active.?) continue;
-            const name = try a.dupeZ(u8, segment.name);
+            const name = try a.dupeSentinel(u8, segment.name, 0);
             errdefer a.free(name);
             const file = try segment.file.duplicate();
             errdefer file.close();
@@ -732,7 +732,7 @@ pub const Store = struct {
             self.allocator.free(names);
         }
         for (names) |name| {
-            const z = try self.allocator.dupeZ(u8, name);
+            const z = try self.allocator.dupeSentinel(u8, name, 0);
             errdefer self.allocator.free(z);
             const file = try self.directory.file(z, false);
             errdefer file.close();
@@ -1340,7 +1340,7 @@ const Fixture = struct {
         };
         const names = dir.names(std.testing.allocator, 128) catch unreachable;
         for (names) |name| {
-            const z = std.testing.allocator.dupeZ(u8, name) catch unreachable;
+            const z = std.testing.allocator.dupeSentinel(u8, name, 0) catch unreachable;
             dir.remove(z) catch {};
             std.testing.allocator.free(z);
             std.testing.allocator.free(name);
@@ -1371,7 +1371,7 @@ test "warehouse persistence commits stock cargo promises and player state at one
     const before = try warehouse_records.encodeState(a, &state, .{});
     defer a.free(before);
     const tick = format.encodeGlobal(.{ .milliseconds = 12 });
-    const player_before = try format.encodePlayer(.{ .id = 9, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = @intFromEnum(model.BlockType.dirt) });
+    const player_before = try format.encodePlayer(.{ .id = 9, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = @backingInt(model.BlockType.dirt) });
     const player_after = try format.encodePlayer(.{ .id = 9, .feet = .{ 1, 2, 3 }, .yaw = 0, .pitch = 0 });
     try f.store.beginSnapshotWithSimulation(1, &tick, &player_before, 1, 0, &.{}, &.{}, before);
     _ = try f.store.commitSnapshot();
@@ -1886,7 +1886,7 @@ test "incomplete final transaction is excluded but complete digest corruption is
     defer std.testing.allocator.free(wal_names);
     for (wal_names) |name| {
         defer std.testing.allocator.free(name);
-        const z = try std.testing.allocator.dupeZ(u8, name);
+        const z = try std.testing.allocator.dupeSentinel(u8, name, 0);
         defer std.testing.allocator.free(z);
         const wal = try dir.file(z, false);
         defer wal.close();
@@ -1985,7 +1985,7 @@ test "missing committed predecessor fails without deleting surviving evidence" {
     const tick = format.encodeGlobal(.{ .milliseconds = 1 });
     try f.store.beginSnapshot(1, &tick, &.{}, 0, 0);
     _ = try f.store.commitSnapshot();
-    const missing = try a.dupeZ(u8, f.store.segments.items[f.store.active.?].name);
+    const missing = try a.dupeSentinel(u8, f.store.segments.items[f.store.active.?].name, 0);
     defer a.free(missing);
     try f.store.rotate();
     try f.store.beginSnapshot(2, &tick, &.{}, 0, 0);
@@ -2522,7 +2522,7 @@ fn rejectDevelopmentVersion(version: u32) !void {
     var old_header: [120]u8 = original_base[0..120].*;
     put(u32, &old_header, 8, version);
     try f.store.base.write(&old_header, 0);
-    const wal_name = try a.dupeZ(u8, f.store.segments.items[0].name);
+    const wal_name = try a.dupeSentinel(u8, f.store.segments.items[0].name, 0);
     defer a.free(wal_name);
     const original_wal = f.store.segments.items[0].header;
     f.store.deinit();
@@ -3125,7 +3125,7 @@ test "quarry mode incremental WAL torn prefixes and footer preserve the previous
     const a = std.testing.allocator;
     const T = IncrementalZoneTest;
     const old_player = try format.encodePlayer(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
-    const new_player = try format.encodePlayer(.{ .id = 1, .inventory = @intFromEnum(@import("engine").voxel_chunk.BlockType.crushed_stone), .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    const new_player = try format.encodePlayer(.{ .id = 1, .inventory = @backingInt(@import("engine").voxel_chunk.BlockType.crushed_stone), .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
     // Ten prefix writes (including zero-length fields) and the commit footer.
     for (0..11) |failure_at| {
         var f = try Fixture.init();
@@ -3203,7 +3203,7 @@ test "quarry mode incremental WAL compaction freezes old buffers and save-as exp
     try std.testing.expectEqualSlices(u8, canonical, saved);
     var target = try Fixture.init();
     // Replace only this disposable target directory with a separate new world.
-    const target_path = try a.dupeZ(u8, target.path);
+    const target_path = try a.dupeSentinel(u8, target.path, 0);
     defer a.free(target_path);
     target.deinit();
     var exported = try Store.create(a, target_path, .{ .world_uuid = f.store.world_uuid, .descriptor = f.store.descriptor, .global = f.store.global, .players = f.store.players, .player_count = f.store.player_count, .zones = saved }, .{});
@@ -3297,7 +3297,7 @@ test "incremental extraction replay verification and complete-payload torn tails
     const malformed = try a.dupe(u8, original);
     defer a.free(malformed);
     // This fixture has no terrain records; the final zone flag precedes footer.
-    malformed[malformed.len - 56 - 1] = @intFromEnum(@import("engine").voxel_chunk.BlockType.water);
+    malformed[malformed.len - 56 - 1] = @backingInt(@import("engine").voxel_chunk.BlockType.water);
     var hash = hasher("ZGW-WALTX-1\x00");
     hash.update(malformed[0..120]);
     hash.update(malformed[120 .. malformed.len - 32]);

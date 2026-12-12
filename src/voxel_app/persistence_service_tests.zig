@@ -23,12 +23,12 @@ const Model = struct {
         self.player = null;
         // Independent flat-world oracle: lower half of z-chunk1 is rock.
         for (&self.blocks) |*blocks| {
-            @memset(blocks[0..16384], @intFromEnum(engine.voxel_chunk.BlockType.stone));
+            @memset(blocks[0..16384], @backingInt(engine.voxel_chunk.BlockType.stone));
             @memset(blocks[16384..], 0);
             // Flat generator's three fixed snow markers on the rock surface.
-            blocks[15 * 1024] = @intFromEnum(engine.voxel_chunk.BlockType.snow);
-            blocks[15 * 1024 + 1] = @intFromEnum(engine.voxel_chunk.BlockType.snow);
-            blocks[15 * 1024 + 32] = @intFromEnum(engine.voxel_chunk.BlockType.snow);
+            blocks[15 * 1024] = @backingInt(engine.voxel_chunk.BlockType.snow);
+            blocks[15 * 1024 + 1] = @backingInt(engine.voxel_chunk.BlockType.snow);
+            blocks[15 * 1024 + 32] = @backingInt(engine.voxel_chunk.BlockType.snow);
         }
     }
     fn expectChunk(self: *const Model, index: usize, chunk: world.WorldChunk) !void {
@@ -99,9 +99,9 @@ const Harness = struct {
         };
         errdefer std.debug.print("seeded service seed={d}, action={d}, chunk={d}, cell={d}, remove={}\n", .{ self.seed, self.action, index, cell, remove });
         const request = try self.client.?.trySubmitOperation(operation);
-        self.trace[self.action] = .{ .chunk = index, .cell = cell, .material = if (remove) 0 else @intFromEnum(material) };
+        self.trace[self.action] = .{ .chunk = index, .cell = cell, .material = if (remove) 0 else @backingInt(material) };
         self.action += 1;
-        model.blocks[index][cell] = if (remove) 0 else @intFromEnum(material);
+        model.blocks[index][cell] = if (remove) 0 else @backingInt(material);
         model.revisions[index] += 1;
         var replies: std.ArrayList(service_api.ChunkResponse) = .empty;
         defer {

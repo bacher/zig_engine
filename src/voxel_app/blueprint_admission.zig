@@ -35,7 +35,7 @@ pub const ChunkSnapshot = struct {
     index: runtime.ChunkIndex = .{},
     /// Exact pending grass-growth membership captured with this chunk revision.
     /// Deferred construction initialization markers never enter this coverage mask.
-    grow_grass: std.StaticBitSet(32768) = .initEmpty(),
+    grow_grass: std.StaticBitSet(32768) = .empty,
 
     pub fn deinit(self: *ChunkSnapshot, allocator: std.mem.Allocator) void {
         allocator.destroy(self.blocks);
@@ -243,7 +243,7 @@ const Fixture = struct {
         for (0..2) |z| for (0..2) |y| for (0..2) |x| {
             const blocks = try allocator.create(WorldChunkData);
             blocks.* = WorldChunkData.initEmpty();
-            if (z == 0) for (0..4) |level| @memset(std.mem.asBytes(&blocks.blocks[level]), @intFromEnum(rules.BlockType.stone));
+            if (z == 0) for (0..4) |level| @memset(std.mem.asBytes(&blocks.blocks[level]), @backingInt(rules.BlockType.stone));
             const id = layout.encodeChunkCoords(.{ @intCast(x), @intCast(y), @intCast(z) });
             try result.snapshot.chunks.put(allocator, id, .{ .revision = 1, .blocks = blocks });
         };
@@ -397,7 +397,7 @@ test "finite batches preserve real and planned crushed bridge prefixes in both o
         for (0..2) |axis| {
             var fixture = try Fixture.init();
             defer fixture.deinit();
-            const definition = try fixture.definition(.{ 1, 1, 6 }, &([_]rules.BlockType{.crushed_stone} ** 6));
+            const definition = try fixture.definition(.{ 1, 1, 6 }, &(@as([6]rules.BlockType, @splat(.crushed_stone))));
             var instance = try fixture.instance(.{ 10, 10, 4 });
             defer instance.deinit(std.testing.allocator);
             var roots: [6]Cell = undefined;
@@ -719,7 +719,7 @@ test "certified admission agrees with complete-world structural reference across
         count += 1;
     };
     const size: blueprint.Size = .{ 31, 7, 20 };
-    var mixed = [_]rules.BlockType{.none} ** (31 * 7 * 20);
+    var mixed = @as([31 * 7 * 20]rules.BlockType, @splat(.none));
     mixed[blueprint.linearIndex(size, .{ 0, 3, 0 }).?] = .rebar;
     // Reach 27 leaves room for the far platform corner at distance 28.
     for (1..8) |level| {
@@ -735,7 +735,7 @@ test "certified admission agrees with complete-world structural reference across
     mixed[blueprint.linearIndex(size, .{ 15, 0, 0 }).?] = .grass;
     mixed[blueprint.linearIndex(size, .{ 16, 0, 0 }).?] = .sand;
     mixed[blueprint.linearIndex(size, .{ 15, 6, 0 }).?] = .country_road_solid;
-    const fallback = [_]rules.BlockType{.stone} ** 7 ++ [_]rules.BlockType{.rebar};
+    const fallback = @as([7]rules.BlockType, @splat(.stone)) ++ [_]rules.BlockType{.rebar};
     const platforms = [_]rules.BlockType{ .stone, .dirt, .grass, .clay, .crushed_stone, .rebar, .reinforced_concrete, .metal_ore, .limestone, .coal, .deeprock };
     var cavity_controls: usize = 0;
     for ([_]blueprint.Snapshot{ .{ .size = size, .cells = &mixed }, .{ .size = .{ 1, 1, 8 }, .cells = &fallback } }, 0..) |input, scenario| {
@@ -844,7 +844,7 @@ test "seeded certified admission preserves complete-world proofs under mixed pla
         const random = prng.random();
         const kind = candidate % 4;
         const size: blueprint.Size = .{ 2 + random.uintLessThan(u32, 4), 2 + random.uintLessThan(u32, 4), if (kind == 0) 1 else 2 + random.uintLessThan(u32, 7) };
-        var storage = [_]rules.BlockType{.none} ** (5 * 5 * 8);
+        var storage = @as([5 * 5 * 8]rules.BlockType, @splat(.none));
         const cells = storage[0 .. @as(usize, size[0]) * size[1] * size[2]];
         errdefer std.debug.print("seeded admission seed={d} candidate={d} raw_shape={any} cells={any}\n", .{ seed, candidate, size, cells });
         if (kind == 0 or kind == 2) {
@@ -960,7 +960,7 @@ test "compiler rejects the clipped support route that box-face validation misses
     var fixture = try Fixture.init();
     defer fixture.deinit();
     const size: blueprint.Size = .{ 31, 5, 9 };
-    var source = [_]rules.BlockType{.none} ** (31 * 5 * 9);
+    var source = @as([31 * 5 * 9]rules.BlockType, @splat(.none));
     source[blueprint.linearIndex(size, .{ 0, 2, 0 }).?] = .rebar;
     // Seven four-cell overhangs make the far target depend on the bottom
     // source exactly 28 cells away, while keeping mineral height below 20.

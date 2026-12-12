@@ -346,7 +346,7 @@ test "scene visibility billboards refresh for candidates and skinned objects ret
     model.model_descriptor.options = .{ .billboard_mode = .spherical, .mesh_y_up = true };
     model.model_descriptor.has_skin = true;
     model.skeletal_animation_data = null;
-    const id: @import("engine.zig").Engine.LoadedModelId = @enumFromInt(1);
+    const id: @import("engine.zig").Engine.LoadedModelId = @fromBackingInt(@intCast(1));
     try fixture.engine.models_hash.put(id, &model);
     const object = try fixture.scene.addObject(.{ .model_id = id, .position = .{ 0, 20, 0 }, .parent = null });
     try std.testing.expect(object.animation == null);

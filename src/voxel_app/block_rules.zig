@@ -376,8 +376,8 @@ pub const Validator = struct {
     fn footprint(self: *Validator, cell: Cell, material: BlockType) ReadError!Evaluation {
         const sand = material == .sand;
         var result: Failure = .{ .reason = if (sand) .sand_footprint else .earth_footprint, .subject = cell, .limit = if (sand) 9 else 6 };
-        var full_rows = [_]bool{true} ** 3;
-        var full_columns = [_]bool{true} ** 3;
+        var full_rows = @as([3]bool, @splat(true));
+        var full_columns = @as([3]bool, @splat(true));
         var center_supported = true;
         for (0..3) |y| {
             for (0..3) |x| {

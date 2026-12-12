@@ -8,7 +8,7 @@ const window = 256;
 const Result = struct { ns: i96, digest: u64 };
 
 test "bounded command submission benchmark" {
-    if (!@import("benchmark_options").enabled or @import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
+    if (!@import("benchmark_options").enabled or @import("builtin").mode != .fast) return error.SkipZigTest;
     try @import("world_data_service.zig").CommandSubmissionBenchmark.run();
 }
 

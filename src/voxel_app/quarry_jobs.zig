@@ -57,7 +57,7 @@ pub const Event = struct {
 
     fn less(a: Event, b: Event) bool {
         return a.at < b.at or (a.at == b.at and
-            (@intFromEnum(a.kind) < @intFromEnum(b.kind) or (a.kind == b.kind and a.id < b.id)));
+            (@backingInt(a.kind) < @backingInt(b.kind) or (a.kind == b.kind and a.id < b.id)));
     }
 };
 

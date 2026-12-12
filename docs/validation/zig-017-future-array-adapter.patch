@@ -1,0 +1,18 @@
+--- a/src/voxel_app/world_data_service.zig
++++ b/src/voxel_app/world_data_service.zig
+@@ -10500,7 +10500,14 @@
+     var locked = true;
+     defer if (locked) client.space_responses.mutex.unlock(io);
+     const canceled_id = client.requestStandingSpace(testSpaceQuery(.{ -0.05, -0.05 }));
+-    var task = try io.concurrent(Client.waitStandingSpace, .{ client, canceled_id });
++    const Task = struct {
++        // Zig 0.17.1 underallocates aligned Future results (ziglang/zig#37586).
++        // Keep the public SIMD result and use an array only at the task boundary.
++        fn wait(endpoint: *Client, id: u64) (Io.Cancelable || StandingSpaceError)![3]f64 {
++            return try endpoint.waitStandingSpace(id);
++        }
++    };
++    var task = try io.concurrent(Task.wait, .{ client, canceled_id });
+     const result = task.cancel(io);
+     client.space_responses.mutex.unlock(io);
+     locked = false;

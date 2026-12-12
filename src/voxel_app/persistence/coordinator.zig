@@ -460,7 +460,7 @@ fn encodeSource(allocator: std.mem.Allocator, uuid: [16]u8, source: Source) ![]u
     defer allocator.free(roads);
     for (sorted, roads) |road, *encoded| encoded.* = .{ .formation = if (road.slope) |slope| .{
         .high_endpoint = slope.high_endpoint,
-        .direction = @intCast(@intFromEnum(slope.downhill)),
+        .direction = @intCast(@backingInt(slope.downhill)),
         .length = slope.length,
         .section = slope.section,
     } else null };
@@ -469,10 +469,10 @@ fn encodeSource(allocator: std.mem.Allocator, uuid: [16]u8, source: Source) ![]u
     for (source.constructed, constructed) |cell, *encoded| encoded.* = cell;
     const timers = try allocator.alloc(format.Timer, source.events.len);
     defer allocator.free(timers);
-    for (source.events, timers) |event, *encoded| encoded.* = .{ .cell = event.block, .kind = @intFromEnum(event.kind), .deadline = event.due_tick };
+    for (source.events, timers) |event, *encoded| encoded.* = .{ .cell = event.block, .kind = @backingInt(event.kind), .deadline = event.due_tick };
     const encoded_metadata = try format.encodeMetadata(allocator, .{ .roads = roads, .construction = constructed, .timers = timers });
     defer allocator.free(encoded_metadata);
-    const air = [_]u8{0} ** 32768;
+    const air = @as([32768]u8, @splat(0));
     return format.encodeChunk(allocator, uuid, .{ .id = source.id, .revision = source.revision, .is_unreachable = source.is_unreachable, .blocks = if (source.blocks) |blocks| blocks else &air, .metadata = encoded_metadata });
 }
 

@@ -2576,7 +2576,7 @@ pub const WorldDataService = struct {
         errdefer self.allocator.free(pallets);
         var index: usize = 0;
         if (self.worker_state.modified_chunks.get(id)) |chunk| if (chunk.content == .blocks) {
-            for (std.mem.asBytes(&chunk.content.blocks.blocks), 0..) |material, cell| if (material == @intFromEnum(rules.BlockType.pallet)) {
+            for (std.mem.asBytes(&chunk.content.blocks.blocks), 0..) |material, cell| if (material == @backingInt(rules.BlockType.pallet)) {
                 pallets[index] = @intCast(cell);
                 index += 1;
             };
@@ -2612,7 +2612,7 @@ pub const WorldDataService = struct {
         var count: usize = 0;
         if (self.worker_state.modified_chunks.get(id)) |chunk| {
             if (chunk.content == .blocks)
-                count = std.mem.count(u8, std.mem.asBytes(&chunk.content.blocks.blocks), &.{@intFromEnum(rules.BlockType.pallet)});
+                count = std.mem.count(u8, std.mem.asBytes(&chunk.content.blocks.blocks), &.{@backingInt(rules.BlockType.pallet)});
         }
         if (self.worker_state.zoneChunk(self.layout.decodeChunkId(id))) |zone| count += zone.pallet_indices.items.len;
         return count;
@@ -3061,7 +3061,7 @@ pub const WorldDataService = struct {
                         // The player record exists and was checked before the terrain
                         // commit. This part of the same service turn cannot allocate.
                         const player = self.players.getPtr(transfer.id).?;
-                        player.inventory = if (edit.operation.action == .remove) if (result.diagnostics.mined_type) |item| @intFromEnum(item) else null else null;
+                        player.inventory = if (edit.operation.action == .remove) if (result.diagnostics.mined_type) |item| @backingInt(item) else null else null;
                         self.player_generation +%= 1;
                     }
                     self.lifecycle.unsaved_work = true;
@@ -3083,7 +3083,7 @@ pub const WorldDataService = struct {
                 if (edit.operation.player) |transfer| {
                     const player = self.players.get(transfer.id);
                     const material = if (player) |p| p.inventory else null;
-                    response.operation.?.player_inventory = .{ .player_id = transfer.id, .material = if (material) |raw| @enumFromInt(raw) else null };
+                    response.operation.?.player_inventory = .{ .player_id = transfer.id, .material = if (material) |raw| @fromBackingInt(@intCast(raw)) else null };
                 }
                 edit.client.pending.responses.appendAssumeCapacity(response);
                 edit.client.resolved_request = edit.request_id;
@@ -3312,10 +3312,16 @@ pub const WorldDataService = struct {
             self.extraction_support_stats.dependency_chunks = self.extraction_dependencies.count();
             if (!retain_dependencies) self.releaseExtractionDependencies();
         }
-        errdefer |err| switch (@as(anyerror, err)) {
-            error.DependencyPending, error.CapturePending, error.JournalBackpressure => retain_dependencies = true,
-            else => {},
+        return self.tryRegisterExtractionZoneInner(registration, failure) catch |err| {
+            retain_dependencies = switch (err) {
+                error.DependencyPending, error.CapturePending, error.JournalBackpressure => true,
+                else => false,
+            };
+            return err;
         };
+    }
+
+    fn tryRegisterExtractionZoneInner(self: *WorldDataService, registration: extraction_zone_commands.Registration, failure: *?rules.Failure) !extraction_zone_state.Record {
         if (self.is_shutting_down.load(.acquire)) return error.ServiceStopped;
         try self.extractionZoneRegistrationAllowed(registration);
         const state = &self.worker_state;
@@ -3461,7 +3467,7 @@ pub const WorldDataService = struct {
     }
 
     fn extractionSupportRoots(self: *const WorldDataService, id: ChunkId) !std.StaticBitSet(CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE) {
-        var roots = std.StaticBitSet(CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE).initEmpty();
+        var roots = std.StaticBitSet(CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE).empty;
         const state = &self.worker_state;
         if (state.modified_chunks.getPtr(id)) |chunk| for (chunk.metadata.constructed.items) |index| roots.set(index);
         for (state.zones.constructedInChunk(@bitCast(self.layout.decodeChunkId(id)))) |index| roots.set(index);
@@ -3534,7 +3540,7 @@ pub const WorldDataService = struct {
         const missing = std.math.maxInt(u32);
         var sample_index: [CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE]u32 = @splat(missing);
         for (std.mem.asBytes(&chunk.content.blocks.blocks), 0..) |raw, index| {
-            const material: rules.BlockType = @enumFromInt(raw);
+            const material: rules.BlockType = @fromBackingInt(@intCast(raw));
             if (material == .none) continue;
             const cell = absoluteCell(coords, @intCast(index));
             if (!bounds.contains(width, cell)) continue;
@@ -3671,7 +3677,7 @@ pub const WorldDataService = struct {
             if (action.target()) |identity| result.warehouse = self.worker_state.warehouses.get(identity);
         }
         if (edit.payload.actor.player_id) |id| if (self.players.get(id)) |player| {
-            result.player_inventory = .{ .player_id = id, .material = if (player.inventory) |raw| @enumFromInt(raw) else null };
+            result.player_inventory = .{ .player_id = id, .material = if (player.inventory) |raw| @fromBackingInt(@intCast(raw)) else null };
         };
         if (result.status == .success) self.lifecycle.unsaved_work = true;
         result.resolved_sequence = self.evaluatedCommandPrefixIncluding(edit.client, if (edit.command) |identity| identity.sequence else null);
@@ -3828,7 +3834,7 @@ pub const WorldDataService = struct {
                 var player: ?*format.Player = null;
                 if (payload.actor.player_id) |id| {
                     player = self.players.getPtr(id).?;
-                    const valid = if (transfer.direction == .put) player.?.inventory == @as(?u8, @intFromEnum(transfer.material)) else player.?.inventory == null;
+                    const valid = if (transfer.direction == .put) player.?.inventory == @as(?u8, @backingInt(transfer.material)) else player.?.inventory == null;
                     if (!valid) return error.InventoryMismatch;
                 }
                 if (transfer.direction == .put) {
@@ -3836,7 +3842,7 @@ pub const WorldDataService = struct {
                     if (player) |owner| owner.inventory = null;
                 } else {
                     const material = try record.take(1);
-                    if (player) |owner| owner.inventory = @intFromEnum(material);
+                    if (player) |owner| owner.inventory = @backingInt(material);
                 }
                 if (player) |_| self.player_generation +%= 1;
             },
@@ -4016,7 +4022,7 @@ pub const WorldDataService = struct {
                     if (resolved_sequence == null) resolved_sequence = self.evaluatedCommandPrefix(client);
                     var snapshot: warehouse_stream.Snapshot = .{ .identity = value.identity, .record = value, .subscription_id = known.token, .resolved_sequence = resolved_sequence.? };
                     if (client.registered_player_id) |id| if (self.players.get(id)) |player| {
-                        snapshot.player_inventory = .{ .player_id = id, .material = if (player.inventory) |material| @enumFromInt(material) else null };
+                        snapshot.player_inventory = .{ .player_id = id, .material = if (player.inventory) |material| @fromBackingInt(@intCast(material)) else null };
                     };
                     try self.queueWarehouseUpdate(client, .{ .snapshot = snapshot });
                     known.revision = value.revision;
@@ -5941,7 +5947,7 @@ pub const WorldDataService = struct {
             for (zones.records.items) |zone| {
                 var cells = zone.bounds.cells(world_size[0]);
                 while (cells.next()) |cell| {
-                    const raw: rules.BlockType = @enumFromInt(try terrain.get(cell));
+                    const raw: rules.BlockType = @fromBackingInt(@intCast(try terrain.get(cell)));
                     const immutable = self.worker_state.generator.isCanonicalDeeprock(cell);
                     if (immutable or raw != .none) return error.InvalidExtractionZoneTerrain;
                 }
@@ -6062,7 +6068,7 @@ pub const WorldDataService = struct {
         return switch (self.worker_state.blueprints.physicalAt(cell)) {
             .unknown => error.InvalidWarehouseTerrain,
             .material => |material| material,
-            .unowned => @enumFromInt(try terrain.get(cell)),
+            .unowned => @fromBackingInt(@intCast(try terrain.get(cell))),
         };
     }
 
@@ -6216,7 +6222,7 @@ pub const WorldDataService = struct {
         errdefer self.allocator.free(mask);
         var index = try source_index.clone(source_window.allocator());
         errdefer index.deinit(self.allocator);
-        var grow_grass: std.StaticBitSet(32768) = .initEmpty();
+        var grow_grass: std.StaticBitSet(32768) = .empty;
         for (chunk.metadata.timed.events.items) |event| if (event.kind == .grow_grass) {
             grow_grass.set(event.block);
         };
@@ -6488,7 +6494,7 @@ pub const WorldDataService = struct {
         var response: ChunkResponse = .{ .coords = coords, .subscription_id = if (edit.client.subscriptions.get(id)) |sub| sub.id else null, .chunk_revision = if (self.worker_state.modified_chunks.get(id)) |chunk| chunk.chunk_revision else 0, .surface_revision = self.worker_state.surfaceRevision(coords), .data = .acknowledgement, .operation = .{ .request_id = edit.request_id, .command = edit.command, .status = result.diagnostics.status, .failure = result.diagnostics.failure, .counted = edit.counted } };
         if (edit.operation.player) |transfer| {
             const material = if (self.players.get(transfer.id)) |player| player.inventory else null;
-            response.operation.?.player_inventory = .{ .player_id = transfer.id, .material = if (material) |raw| @enumFromInt(raw) else null };
+            response.operation.?.player_inventory = .{ .player_id = transfer.id, .material = if (material) |raw| @fromBackingInt(@intCast(raw)) else null };
         }
         edit.client.pending.responses.appendAssumeCapacity(response);
         edit.client.resolved_request = edit.request_id;
@@ -6984,7 +6990,7 @@ pub const WorldDataService = struct {
         var affected: [7]?ChunkCoords = @splat(null);
         affected[6] = coords;
         for (std.enums.values(Side)) |side| {
-            const i = @intFromEnum(side);
+            const i = @backingInt(side);
             if (local[i / 2] == (if (i % 2 == 0) @as(u5, 0) else CHUNK_SIZE - 1))
                 affected[i] = world_module.adjacentChunk(self.layout, coords, side);
         }
@@ -7540,8 +7546,8 @@ pub const WorldDataService = struct {
                 std.mem.copyForwards(blueprint_wire.Op, self.blueprint_journal.items[0..remaining_ops], self.blueprint_journal.items[committed_ops..]);
                 self.blueprint_journal.items.len = remaining_ops;
                 self.blueprint_journal_bytes -|= committed_bytes;
-                inline for (std.meta.fields(blueprint_wire.PrepareSummary)) |field| {
-                    @field(self.blueprint_journal_summary, field.name) -= @field(self.captured_blueprint_summary, field.name);
+                inline for (@typeInfo(blueprint_wire.PrepareSummary).@"struct".field_names) |field_name| {
+                    @field(self.blueprint_journal_summary, field_name) -= @field(self.captured_blueprint_summary, field_name);
                 }
                 self.captured_blueprint_summary = .{};
                 self.captured_blueprint_operations = 0;
@@ -7709,7 +7715,7 @@ pub const WorldDataService = struct {
             custom_index += 1;
             try chunk.metadata.roads.append(live, .{ .index = @intCast(cell), .slope = if (road.formation) |formation| .{
                 .high_endpoint = formation.high_endpoint,
-                .downhill = @enumFromInt(formation.direction),
+                .downhill = @fromBackingInt(@intCast(formation.direction)),
                 .length = formation.length,
                 .section = formation.section,
             } else null });
@@ -7718,7 +7724,7 @@ pub const WorldDataService = struct {
         // The decoder validated one event per cell; bulk import avoids the
         // replacement scans and shifts needed by interactive timer scheduling.
         try chunk.metadata.timed.reserve(live, decoded_metadata.timers.len);
-        for (decoded_metadata.timers) |timer| chunk.metadata.timed.events.appendAssumeCapacity(.{ .block = @intCast(timer.cell), .kind = @enumFromInt(timer.kind), .due_tick = timer.deadline });
+        for (decoded_metadata.timers) |timer| chunk.metadata.timed.events.appendAssumeCapacity(.{ .block = @intCast(timer.cell), .kind = @fromBackingInt(@intCast(timer.kind)), .due_tick = timer.deadline });
         std.mem.sort(transformations.Event, chunk.metadata.timed.events.items, {}, struct {
             fn less(_: void, a: transformations.Event, b: transformations.Event) bool {
                 return a.due_tick < b.due_tick or (a.due_tick == b.due_tick and a.block < b.block);
@@ -8077,7 +8083,7 @@ fn absoluteCell(coords: ChunkCoords, index: transformations.BlockIndex) [3]u32 {
 /// A decoded record must preserve the complete canonical mask before it can
 /// enter resident state. This applies equally to base and WAL-backed reads.
 fn validateRestoredFloor(generator: *const PreparedWorldGenerator, coords: ChunkCoords, blocks: []const u8, metadata: format.Metadata) !void {
-    const floor_id = @intFromEnum(@import("engine").voxel_chunk.BlockType.deeprock);
+    const floor_id = @backingInt(@import("engine").voxel_chunk.BlockType.deeprock);
     if (coords[2] != 0) {
         if (std.mem.indexOfScalar(u8, blocks, floor_id) != null) return error.InvalidWorldData;
         return;
@@ -8092,8 +8098,8 @@ fn validateRestoredFloor(generator: *const PreparedWorldGenerator, coords: Chunk
     };
     // Construction and timers on an otherwise valid protected material are
     // corruption too; restoration never repairs or silently regenerates records.
-    for (metadata.construction) |index| if (blocks[index] == @intFromEnum(@import("engine").voxel_chunk.BlockType.deeprock)) return error.InvalidWorldData;
-    for (metadata.timers) |timer| if (blocks[timer.cell] == @intFromEnum(@import("engine").voxel_chunk.BlockType.deeprock)) return error.InvalidWorldData;
+    for (metadata.construction) |index| if (blocks[index] == @backingInt(@import("engine").voxel_chunk.BlockType.deeprock)) return error.InvalidWorldData;
+    for (metadata.timers) |timer| if (blocks[timer.cell] == @backingInt(@import("engine").voxel_chunk.BlockType.deeprock)) return error.InvalidWorldData;
 }
 
 const ReadContext = struct {
@@ -8347,7 +8353,7 @@ const WorkerState = struct {
         var masks: BoundaryMasks = @splat(.{});
         for (std.enums.values(Side)) |side| {
             const adjacent = world_module.adjacentChunk(self.layout, coords, side) orelse continue;
-            masks[@intFromEnum(side)] = (try self.tryBoundariesAt(allocator, adjacent))[@intFromEnum(side.getOpposite())];
+            masks[@backingInt(side)] = (try self.tryBoundariesAt(allocator, adjacent))[@backingInt(side.getOpposite())];
         }
         return masks;
     }
@@ -8559,7 +8565,7 @@ const WorkerState = struct {
             const player = service.players.get(transfer.id);
             const matches = if (player) |p| switch (operation.action) {
                 .remove => p.inventory == null,
-                .put => |material| p.inventory == @as(?u8, @intFromEnum(material)),
+                .put => |material| p.inventory == @as(?u8, @backingInt(material)),
             } else false;
             if (!matches) {
                 diagnostics = .{ .status = .inventory_mismatch };
@@ -8606,7 +8612,7 @@ const WorkerState = struct {
         for (road_plan.chunk_ids) |id| try self.ensureResident(allocator, self.layout.decodeChunkId(id));
         var revealed: [6]?ChunkCoords = @splat(null);
         if (operation.action == .remove) for (std.enums.values(Side)) |side| {
-            const i = @intFromEnum(side);
+            const i = @backingInt(side);
             if (local[i / 2] != (if (i % 2 == 0) @as(u5, 0) else CHUNK_SIZE - 1) or !previous_flags.getSideSolidness(side)) continue;
             const neighbor = world_module.adjacentChunk(self.layout, coords, side) orelse continue;
             try self.ensureResident(allocator, neighbor);
@@ -8741,7 +8747,7 @@ const WorkerState = struct {
             if (!hasExecutableTimer(chunk.*)) _ = self.timed_chunks.remove(id) else self.timed_chunks.putAssumeCapacity(id, {});
         }
         for (std.enums.values(Side)) |side| {
-            const i = @intFromEnum(side);
+            const i = @backingInt(side);
             if (local[i / 2] != (if (i % 2 == 0) @as(u5, 0) else CHUNK_SIZE - 1)) continue;
             const neighbor = world_module.adjacentChunk(self.layout, coords, side) orelse continue;
             self.surface_revisions.putAssumeCapacity(self.layout.encodeChunkCoords(neighbor), next_surface);
@@ -8807,7 +8813,7 @@ const WorkerState = struct {
         if (operation.player) |transfer| {
             const service = self.persistence_service orelse return error.MissingPlayer;
             const player = service.players.get(transfer.id);
-            if (player == null or operation.action != .put or player.?.inventory != @as(?u8, @intFromEnum(operation.action.put))) diagnostics = .{ .status = .inventory_mismatch };
+            if (player == null or operation.action != .put or player.?.inventory != @as(?u8, @backingInt(operation.action.put))) diagnostics = .{ .status = .inventory_mismatch };
         }
         return diagnostics;
     }
@@ -9938,7 +9944,7 @@ test "interior edits expose no neighbors and a corner reveals three face neighbo
         .action = .remove,
     });
     defer opening.chunk.deinit(std.testing.allocator);
-    try std.testing.expectEqual(ChunkCoords{ 0, 2, 2 }, opening.revealed_neighbors[@intFromEnum(Side.left)].?);
+    try std.testing.expectEqual(ChunkCoords{ 0, 2, 2 }, opening.revealed_neighbors[@backingInt(Side.left)].?);
     const revealed = state.modified_chunks.get(test_layout.encodeChunkId(0, 2, 2)).?;
     try std.testing.expectEqual(3, revealed.chunk_revision);
     try std.testing.expect(!revealed.flags.is_unreachable);
@@ -10022,7 +10028,7 @@ test "boundary edits bundle blocks and neighbor surfaces with independent revisi
     try waitForResponses(client, &initial, 2);
     const surface = initial.items[1];
     try std.testing.expect(surface.data == .surface);
-    try std.testing.expectEqual(0, surface.data.surface.blocks_grouped_by_side[@intFromEnum(Side.right)].items.len);
+    try std.testing.expectEqual(0, surface.data.surface.blocks_grouped_by_side[@backingInt(Side.right)].items.len);
     try std.testing.expectEqual(0, surface.chunk_revision);
     const edit = client.submitOperation(.{ .block = .{ 0, 2 * CHUNK_SIZE + 8, 3 * CHUNK_SIZE + 8 }, .action = .remove });
     var packages = try takeTestPackages(client);
@@ -10036,8 +10042,8 @@ test "boundary edits bundle blocks and neighbor surfaces with independent revisi
     try std.testing.expectEqual(surface_token, updates[1].subscription_id);
     try std.testing.expectEqual(0, updates[1].chunk_revision);
     try std.testing.expect(updates[1].surface_revision > surface.surface_revision);
-    try std.testing.expectEqual(1, updates[1].data.surface.blocks_grouped_by_side[@intFromEnum(Side.right)].items.len);
-    try std.testing.expectEqual([3]u8{ 31, 8, 8 }, updates[1].data.surface.blocks_grouped_by_side[@intFromEnum(Side.right)].items[0].coords);
+    try std.testing.expectEqual(1, updates[1].data.surface.blocks_grouped_by_side[@backingInt(Side.right)].items.len);
+    try std.testing.expectEqual([3]u8{ 31, 8, 8 }, updates[1].data.surface.blocks_grouped_by_side[@backingInt(Side.right)].items[0].coords);
 
     const block_token = client.requestChunks(.{ neighbor[0], neighbor[1] }, 3, 4);
     client.evictChunk(test_layout.encodeChunkCoords(neighbor), surface_token);
@@ -10059,7 +10065,7 @@ test "boundary edits bundle blocks and neighbor surfaces with independent revisi
     try waitForResponses(client, &reloaded, 1);
     try std.testing.expectEqual(0, reloaded.items[0].chunk_revision);
     try std.testing.expect(reloaded.items[0].surface_revision > updates[1].surface_revision);
-    try std.testing.expectEqual(2, reloaded.items[0].data.surface.blocks_grouped_by_side[@intFromEnum(Side.right)].items.len);
+    try std.testing.expectEqual(2, reloaded.items[0].data.surface.blocks_grouped_by_side[@backingInt(Side.right)].items.len);
 }
 
 test "worker coalesces boundary surfaces while preserving all operation acknowledgments" {
@@ -10094,7 +10100,7 @@ test "worker coalesces boundary surfaces while preserving all operation acknowle
     try std.testing.expectEqual(0, updates[3].chunk_revision);
     // The interior edit does not invalidate the neighbor; only the two boundary edits do.
     try std.testing.expectEqual(2, updates[3].surface_revision);
-    try std.testing.expectEqual(0, updates[3].data.surface.blocks_grouped_by_side[@intFromEnum(Side.left)].items.len);
+    try std.testing.expectEqual(0, updates[3].data.surface.blocks_grouped_by_side[@backingInt(Side.left)].items.len);
 }
 
 test "unreachable surface subscriptions receive only metadata until reveal while block subscriptions receive blocks" {
@@ -10127,7 +10133,7 @@ test "unreachable surface subscriptions receive only metadata until reveal while
         if (response.subscription_id != token) continue;
         try std.testing.expectEqual(1, response.chunk_revision);
         try std.testing.expect(response.surface_revision > responses.items[0].surface_revision);
-        try std.testing.expectEqual(1, response.data.surface.blocks_grouped_by_side[@intFromEnum(Side.top)].items.len);
+        try std.testing.expectEqual(1, response.data.surface.blocks_grouped_by_side[@backingInt(Side.top)].items.len);
         revealed = true;
     }
     try std.testing.expect(revealed);
@@ -10178,8 +10184,8 @@ test "block subscriptions receive coalesced neighbor masks with surface updates 
     defer deinitResponses(&initial);
     try waitForResponses(client, &initial, 2);
     const masks = initial.items[0].data.blocks.neighbors.?;
-    try std.testing.expect(masks[@intFromEnum(Side.left)].contains(.left, .{ 0, 8, 8 }));
-    try std.testing.expect(!masks[@intFromEnum(Side.left)].contains(.left, .{ 0, 8, 24 }));
+    try std.testing.expect(masks[@backingInt(Side.left)].contains(.left, .{ 0, 8, 8 }));
+    try std.testing.expect(!masks[@backingInt(Side.left)].contains(.left, .{ 0, 8, 24 }));
 
     service.requests.mutex.lockUncancelable(service.io);
     for (8..10) |y| {
@@ -10282,10 +10288,10 @@ test "neighbor masks expose world edges and cache generated planes independently
     defer state.deinit(std.testing.allocator);
     const masks = state.neighborBoundaries(std.testing.allocator, .{ 0, 0, 0 });
     for ([_]Side{ .front, .bottom }) |side| {
-        for (masks[@intFromEnum(side)].rows) |row| try std.testing.expectEqual(0, row);
+        for (masks[@backingInt(side)].rows) |row| try std.testing.expectEqual(0, row);
     }
     for ([_]Side{ .left, .right, .back, .top }) |side| {
-        for (masks[@intFromEnum(side)].rows) |row| try std.testing.expectEqual(std.math.maxInt(u32), row);
+        for (masks[@backingInt(side)].rows) |row| try std.testing.expectEqual(std.math.maxInt(u32), row);
     }
     try std.testing.expectEqual(4, state.boundary_cache.count());
     try std.testing.expectEqual(0, state.modified_chunks.count());
@@ -10317,7 +10323,7 @@ test "boundary-only observers are notified before the edit reply without subscri
     try std.testing.expectEqual(@as(u64, 1), observed.items[0].chunk_revision);
     try std.testing.expectEqual(2, observed.items[0].surface_revision);
     try std.testing.expect(observed.items[0].composition != null);
-    try std.testing.expect(!observed.items[0].data.boundaries[@intFromEnum(Side.right)].contains(.right, .{ 31, 8, 8 }));
+    try std.testing.expect(!observed.items[0].data.boundaries[@backingInt(Side.right)].contains(.right, .{ 31, 8, 8 }));
 
     observer.evictChunk(test_layout.encodeChunkCoords(.{ 2, 2, 3 }), token);
     _ = editor.submitOperation(.{ .block = .{ 3 * CHUNK_SIZE, 2 * CHUNK_SIZE + 9, 3 * CHUNK_SIZE + 8 }, .action = .remove });
@@ -10494,7 +10500,14 @@ test "canceling a standing-space wait preserves the endpoint and ignores its lat
     var locked = true;
     defer if (locked) client.space_responses.mutex.unlock(io);
     const canceled_id = client.requestStandingSpace(testSpaceQuery(.{ -0.05, -0.05 }));
-    var task = try io.concurrent(Client.waitStandingSpace, .{ client, canceled_id });
+    const Task = struct {
+        // Zig 0.17.1 underallocates aligned Future results (ziglang/zig#37586).
+        // Keep the public SIMD result and use an array only at the task boundary.
+        fn wait(endpoint: *Client, id: u64) (Io.Cancelable || StandingSpaceError)![3]f64 {
+            return try endpoint.waitStandingSpace(id);
+        }
+    };
+    var task = try io.concurrent(Task.wait, .{ client, canceled_id });
     const result = task.cancel(io);
     client.space_responses.mutex.unlock(io);
     locked = false;
@@ -11095,7 +11108,7 @@ test "automatic construction quarry and warehouse haul share bounded admissions 
     const a = std.testing.allocator;
     const T = ConstructionJobAuthorityTest;
     var f: WarehouseAuthorityFixture = undefined;
-    const cells = [_]rules.BlockType{.planks} ** 100;
+    const cells = @as([100]rules.BlockType, @splat(.planks));
     try T.direct(&f, T.cell, .{ 100, 1, 1 }, &cells);
     defer f.deinit();
     const service = &f.service;
@@ -11139,7 +11152,7 @@ test "automatic construction quarry and warehouse haul share bounded admissions 
 }
 
 test "world clock live idle and gameplay waits stay at one x without automatic polling measurement" {
-    if (@import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
+    if (@import("builtin").mode != .fast) return error.SkipZigTest;
     const io = std.testing.io;
     const a = std.testing.allocator;
     const T = QuarryJobAuthorityTest;
@@ -11407,7 +11420,7 @@ test "world clock WAL capture freezes time terrain deadlines and inventory befor
         defer chunk.deinit(a);
         var metadata = try format.decodeMetadata(a, chunk.blocks, chunk.metadata, f.store.dimensions);
         defer metadata.deinit(a);
-        try std.testing.expectEqual(@intFromEnum(rules.BlockType.dirt), chunk.blocks[cell]);
+        try std.testing.expectEqual(@backingInt(rules.BlockType.dirt), chunk.blocks[cell]);
         try std.testing.expectEqual(@as(usize, 1), metadata.timers.len);
         try std.testing.expectEqual(transformations.transformation_delay, metadata.timers[0].deadline);
         try std.testing.expectEqual(@as(?u8, null), (try format.decodePlayer(f.store.players)).inventory);
@@ -11417,12 +11430,12 @@ test "world clock WAL capture freezes time terrain deadlines and inventory befor
     try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(true))).phase);
     try f.reopen();
     try std.testing.expectEqual(later, f.service.restoredTime());
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.dirt)), f.service.restoredPlayer(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.dirt)), f.service.restoredPlayer(1).?.inventory);
     const bytes = (try f.store.readChunk(a, id)).?;
     defer a.free(bytes);
     var chunk = try format.decodeChunk(a, f.store.world_uuid, bytes, f.store.dimensions);
     defer chunk.deinit(a);
-    try std.testing.expectEqual(@intFromEnum(rules.BlockType.none), chunk.blocks[cell]);
+    try std.testing.expectEqual(@backingInt(rules.BlockType.none), chunk.blocks[cell]);
     var metadata = try format.decodeMetadata(a, chunk.blocks, chunk.metadata, f.store.dimensions);
     defer metadata.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), metadata.timers.len);
@@ -11568,7 +11581,7 @@ test "batch checkpoint and final Save include every command while unread results
     defer std.testing.allocator.free(encoded);
     var saved = try format.decodeChunk(std.testing.allocator, f.store.world_uuid, encoded, f.store.dimensions);
     defer saved.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@intFromEnum(rules.BlockType.dirt), saved.blocks[transformations.index(.{ 10, 10, 16 })]);
+    try std.testing.expectEqual(@backingInt(rules.BlockType.dirt), saved.blocks[transformations.index(.{ 10, 10, 16 })]);
     var replies: std.ArrayList(ChunkResponse) = .empty;
     defer deinitResponses(&replies);
     client.takeResponses(&replies);
@@ -11942,10 +11955,10 @@ test "public service restores a dense timer chunk in deadline and cell order" {
     const a = std.testing.allocator;
     const timers = try a.alloc(format.Timer, format.cell_count);
     defer a.free(timers);
-    for (timers, 0..) |*timer, cell| timer.* = .{ .cell = @intCast(cell), .kind = @intFromEnum(transformations.Kind.grow_grass), .deadline = 1000 + (format.cell_count - cell) % 17 };
+    for (timers, 0..) |*timer, cell| timer.* = .{ .cell = @intCast(cell), .kind = @backingInt(transformations.Kind.grow_grass), .deadline = 1000 + (format.cell_count - cell) % 17 };
     const metadata = try format.encodeMetadata(a, .{ .timers = timers });
     defer a.free(metadata);
-    const blocks = [_]u8{@intFromEnum(rules.BlockType.dirt)} ** format.cell_count;
+    const blocks = @as([format.cell_count]u8, @splat(@backingInt(rules.BlockType.dirt)));
     const record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = f.layout.encodeChunkCoords(.{ 0, 0, 1 }), .revision = 7, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
     defer a.free(record);
     const global = format.encodeGlobal(.{});
@@ -11961,12 +11974,12 @@ test "public service restores a dense timer chunk in deadline and cell order" {
     try std.testing.expect(try client.waitResponses(&replies));
     const events = replies.items[0].data.blocks.chunk.metadata.timed.events.items;
     try std.testing.expectEqual(format.cell_count, events.len);
-    var seen = [_]bool{false} ** format.cell_count;
+    var seen = @as([format.cell_count]bool, @splat(false));
     for (events, 0..) |event, i| {
         try std.testing.expect(!seen[event.block]);
         seen[event.block] = true;
         try std.testing.expectEqual(timers[event.block].deadline, event.due_tick);
-        try std.testing.expectEqual(timers[event.block].kind, @intFromEnum(event.kind));
+        try std.testing.expectEqual(timers[event.block].kind, @backingInt(event.kind));
         if (i != 0) try std.testing.expect(events[i - 1].due_tick < event.due_tick or (events[i - 1].due_tick == event.due_tick and events[i - 1].block < event.block));
     }
 }
@@ -12108,7 +12121,7 @@ test "player transfers own inventory across checkpoints saves and game restarts"
     defer std.testing.allocator.free(encoded);
     var chunk = try format.decodeChunk(std.testing.allocator, f.store.world_uuid, encoded, f.store.dimensions);
     defer chunk.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u8, @intFromEnum(rules.BlockType.crushed_stone)), chunk.blocks[15 * 1024 + 10 * 32 + 10]);
+    try std.testing.expectEqual(@as(u8, @backingInt(rules.BlockType.crushed_stone)), chunk.blocks[15 * 1024 + 10 * 32 + 10]);
 }
 
 test "raw resource public mining preserves same type through zones retries placement and warehouse saves" {
@@ -12117,15 +12130,15 @@ test "raw resource public mining preserves same type through zones retries place
         const f = try PersistenceFixture.init(.{});
         defer f.deinit();
         f.service.destroy();
-        var blocks = [_]u8{0} ** format.cell_count;
+        var blocks = @as([format.cell_count]u8, @splat(0));
         const ordinary: [3]u32 = .{ 4, 5, 40 };
         const zoned: [3]u32 = .{ 5, 5, 40 };
         const occupied_target: [3]u32 = .{ 6, 5, 40 };
         const pallet: [3]u32 = .{ 12, 10, 40 };
         for ([_][3]u5{ .{ 4, 5, 8 }, .{ 5, 5, 8 }, .{ 6, 5, 8 } }) |cell|
-            blocks[transformations.index(cell)] = @intFromEnum(resource);
-        blocks[transformations.index(.{ 12, 10, 8 })] = @intFromEnum(rules.BlockType.pallet);
-        blocks[transformations.index(.{ 12, 10, 7 })] = @intFromEnum(rules.BlockType.stone);
+            blocks[transformations.index(cell)] = @backingInt(resource);
+        blocks[transformations.index(.{ 12, 10, 8 })] = @backingInt(rules.BlockType.pallet);
+        blocks[transformations.index(.{ 12, 10, 7 })] = @backingInt(rules.BlockType.stone);
         const metadata = try format.encodeMetadata(a, .{});
         defer a.free(metadata);
         const encoded = try format.encodeChunk(a, f.store.world_uuid, .{
@@ -12187,7 +12200,7 @@ test "raw resource public mining preserves same type through zones retries place
         try std.testing.expectError(error.StaleCommand, client.trySubmitOperationCommand(command, mine, null));
 
         try f.reopen();
-        try std.testing.expectEqual(@as(?u8, @intFromEnum(resource)), f.service.restoredPlayer(1).?.inventory);
+        try std.testing.expectEqual(@as(?u8, @backingInt(resource)), f.service.restoredPlayer(1).?.inventory);
         var saved = try warehouse_wire.decodeState(a, f.store.warehouses, @bitCast(f.layout.size_in_blocks), f.service.world_session, .{});
         defer saved.deinit(a);
         const restored_warehouse = saved.records.get(warehouse_id).?;
@@ -12318,12 +12331,12 @@ test "no-item foliage clearing preserves inventory and saved edits" {
     defer f.deinit();
     f.service.destroy();
     const a = std.testing.allocator;
-    var blocks = [_]u8{0} ** format.cell_count;
+    var blocks = @as([format.cell_count]u8, @splat(0));
     const leaf = [3]u32{ 1, 2, 40 };
     const snow = [3]u32{ 9, 2, 40 };
     const destination = [3]u32{ 10, 2, 40 };
-    blocks[transformations.index(.{ 1, 2, 8 })] = @intFromEnum(rules.BlockType.leaves);
-    blocks[transformations.index(.{ 9, 2, 8 })] = @intFromEnum(rules.BlockType.snow);
+    blocks[transformations.index(.{ 1, 2, 8 })] = @backingInt(rules.BlockType.leaves);
+    blocks[transformations.index(.{ 9, 2, 8 })] = @backingInt(rules.BlockType.snow);
     const metadata = try format.encodeMetadata(a, .{});
     defer a.free(metadata);
     const id = f.layout.encodeChunkId(0, 0, 1);
@@ -12424,10 +12437,10 @@ test "restored chunks preserve exact canonical floor and reject protected metada
     const metadata: format.Metadata = .{ .roads = &.{}, .construction = &.{}, .timers = &.{} };
     try validateRestoredFloor(&prepared, .{ 0, 0, 0 }, &blocks, metadata);
     // Valid edits above the mask survive; corrupt records are never repaired.
-    blocks[4 * 32 * 32] = @intFromEnum(@import("engine").voxel_chunk.BlockType.none);
+    blocks[4 * 32 * 32] = @backingInt(@import("engine").voxel_chunk.BlockType.none);
     try validateRestoredFloor(&prepared, .{ 0, 0, 0 }, &blocks, metadata);
     const original_floor = blocks[0];
-    blocks[0] = @intFromEnum(@import("engine").voxel_chunk.BlockType.stone);
+    blocks[0] = @backingInt(@import("engine").voxel_chunk.BlockType.stone);
     try std.testing.expectError(error.InvalidWorldData, validateRestoredFloor(&prepared, .{ 0, 0, 0 }, &blocks, metadata));
     blocks[0] = original_floor;
     blocks[3 * 32 * 32] = original_floor;
@@ -12471,8 +12484,8 @@ fn exerciseLazyFloorRestore(source: FloorRestoreSource, corrupt_floor: bool) !vo
     @memcpy(&blocks, std.mem.asBytes(&original.content.blocks.blocks));
     // This edit is deliberately outside every possible 1--3-block floor mask.
     const edited_cell = (8 * CHUNK_SIZE + 12) * CHUNK_SIZE + 10;
-    blocks[edited_cell] = @intFromEnum(rules.BlockType.none);
-    if (corrupt_floor) blocks[0] = @intFromEnum(rules.BlockType.stone);
+    blocks[edited_cell] = @backingInt(rules.BlockType.none);
+    if (corrupt_floor) blocks[0] = @backingInt(rules.BlockType.stone);
     const id = layout.encodeChunkCoords(.{ 0, 0, 0 });
     const encoded = try format.encodeChunk(a, uuid, .{ .id = id, .revision = 7, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
     defer a.free(encoded);
@@ -12658,7 +12671,7 @@ test "natural profile service saves mined starter sand and bottom edits across a
     var reopened_climate: @import("world_environment.zig").ClimateMap = undefined;
     reopened.fillClimateMap(.{ sand_coords[0], sand_coords[1] }, &reopened_climate);
     try std.testing.expectEqualDeep(climate, reopened_climate);
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.sand)), service.?.restoredPlayer(7).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.sand)), service.?.restoredPlayer(7).?.inventory);
     for ([_]ChunkCoords{ sand_coords, bottom_coords }, [_]WorldChunk{ expected_sand, expected_bottom }) |coords, expected| {
         const actual = try Test.load(client, coords);
         defer actual.deinit(a);
@@ -12857,7 +12870,7 @@ test "extraction intermediate support refuses unsupported authored soil before q
     chunk.metadata.timed.schedule(a, .{ .block = transformations.index(.{ 10, 10, 0 }), .kind = .initialize_grass, .due_tick = 31 });
     try service.construction_grass.append(a, .{ .instance = .{ .id = 31, .definition_id = 8, .owner = 1, .origin = root, .rotation = 0 }, .chunk_id = id, .completion_tick = 120 });
     const revision = chunk.chunk_revision;
-    service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.coal);
+    service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.coal);
     service.processExtractionZone(.{ .client = &fixture.client, .request_id = 1, .registration = .{ .bounds = .{ .min = root, .size = .{ 1, 1, 1 } } } });
     const result = fixture.client.extraction_zone_results.items.items[0];
     try std.testing.expectEqual(.would_remove_support, result.status);
@@ -12868,7 +12881,7 @@ test "extraction intermediate support refuses unsupported authored soil before q
     try std.testing.expectEqual(revision, state.modified_chunks.get(id).?.chunk_revision);
     try std.testing.expectEqual(@as(usize, 1), service.construction_grass.items.len);
     try std.testing.expectEqual(transformations.Kind.initialize_grass, state.modified_chunks.get(id).?.metadata.timed.events.items[0].kind);
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.coal)), service.players.get(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.coal)), service.players.get(1).?.inventory);
     try std.testing.expect(!service.lifecycle.unsaved_work);
 }
 
@@ -13409,7 +13422,7 @@ test "extraction external support rejects before queued soil work claims invento
     try service.construction_grass.append(a, .{ .instance = .{ .id = 31, .definition_id = 8, .owner = 1, .origin = source, .rotation = 0 }, .chunk_id = id, .completion_tick = 120 });
     const revision = chunk.chunk_revision;
     const history = chunk.cell_changes;
-    service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.coal);
+    service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.coal);
     service.processExtractionZone(.{ .client = &fixture.client, .request_id = 1, .registration = .{ .bounds = .{ .min = source, .size = .{ 1, 1, 1 } } } });
     const result = fixture.client.extraction_zone_results.items.items[0];
     try std.testing.expectEqual(.would_remove_support, result.status);
@@ -13424,7 +13437,7 @@ test "extraction external support rejects before queued soil work claims invento
     try std.testing.expectEqual(revision, state.modified_chunks.get(id).?.chunk_revision);
     try std.testing.expectEqualDeep(history, state.modified_chunks.get(id).?.cell_changes);
     try std.testing.expectEqual(rules.BlockType.dirt, state.modified_chunks.get(id).?.content.getBlock(.{ 10, 10, 0 }));
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.coal)), service.players.get(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.coal)), service.players.get(1).?.inventory);
     try std.testing.expect(!service.lifecycle.unsaved_work);
     try std.testing.expectEqual(@as(u32, 0), service.extraction_dependencies.count());
 }
@@ -13886,7 +13899,7 @@ test "extraction material rejection leaves queued soil work and wrapped source o
         obstacle.changeType(blocked_local, material);
         obstacle.metadata.markConstructed(a, transformations.index(blocked_local));
         obstacle.chunk_revision = 9;
-        service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.coal);
+        service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.coal);
         state.time = world_clock.Time.atTerrainTick(400);
 
         try std.testing.expectError(error.UnsupportedQuarryMaterial, service.tryRegisterExtractionZone(.{
@@ -13908,7 +13921,7 @@ test "extraction material rejection leaves queued soil work and wrapped source o
         }, unchanged_soil.metadata.timed.events.items[0]);
         try std.testing.expectEqual(material, state.modified_chunks.getPtr(blocked_id).?.content.getBlock(blocked_local));
         try std.testing.expectEqual(@as(u64, 9), state.modified_chunks.getPtr(blocked_id).?.chunk_revision);
-        try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.coal)), service.players.get(1).?.inventory);
+        try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.coal)), service.players.get(1).?.inventory);
         try std.testing.expectEqual(@as(u64, 0), state.next_surface_revision);
         try std.testing.expect(!service.lifecycle.unsaved_work);
     };
@@ -13933,9 +13946,9 @@ test "extraction public material rejection replays without changing mixed terrai
             // neither provenance exempts the same unsupported physical material.
             f.service.destroy();
             service_live = false;
-            var blocks = [_]u8{0} ** format.cell_count;
+            var blocks = @as([format.cell_count]u8, @splat(0));
             const index = transformations.index(blocked_local);
-            blocks[index] = @intFromEnum(material);
+            blocks[index] = @backingInt(material);
             const metadata = try format.encodeMetadata(a, .{ .construction = if (constructed) &.{index} else &.{} });
             defer a.free(metadata);
             const record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = blocked_id, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
@@ -13983,7 +13996,7 @@ test "extraction public material rejection replays without changing mixed terrai
         if (source_before) |bytes| try std.testing.expectEqualSlices(u8, bytes, source_after.?) else try std.testing.expectEqual(null, source_after);
         if (blocked_before) |bytes| try std.testing.expectEqualSlices(u8, bytes, blocked_after.?) else try std.testing.expectEqual(null, blocked_after);
         try f.reopen();
-        try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.crushed_stone)), f.service.restoredPlayer(1).?.inventory);
+        try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.crushed_stone)), f.service.restoredPlayer(1).?.inventory);
         // An ordinary supported sub-box still admits with a full player slot and
         // no registered warehouse, demand, or capacity reservation.
         try PersistenceFixture.registerZone(try f.service.createClient(), .{ .bounds = .{ .min = source, .size = .{ 1, 1, 1 } } });
@@ -14063,7 +14076,7 @@ test "extraction source cleanup preserves dirty WAL subscribed and borrowed data
     try std.testing.expect(!state.modified_chunks.contains(ids[0]));
     try std.testing.expect(!state.modified_chunks.contains(ids[1]));
     for (ids[2..]) |id| try std.testing.expect(state.modified_chunks.contains(id));
-    try std.testing.expectEqual(@intFromEnum(rules.BlockType.deeprock), borrowed.blocks.?[0]);
+    try std.testing.expectEqual(@backingInt(rules.BlockType.deeprock), borrowed.blocks.?[0]);
     try std.testing.expectEqual(@as(u64, 7), state.modified_chunks.get(ids[2]).?.chunk_revision);
     try std.testing.expectEqual(@as(u64, 8), state.modified_chunks.get(ids[3]).?.chunk_revision);
 }
@@ -14494,7 +14507,7 @@ test "certified quarry public top removal skips cold outside structural data and
     try std.testing.expectEqual(error.ChecksumMismatch, f.service.read_failed.get(outside_id).?);
     try std.testing.expectEqual(@as(?u32, 47), state.zones.highestOccupiedLayer(1));
     try std.testing.expectEqual(null, state.zones.cellAt(source));
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.planks)), f.service.players.get(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.planks)), f.service.players.get(1).?.inventory);
     const outside_after = (try f.store.readChunk(a, outside_id)).?;
     defer a.free(outside_after);
     try std.testing.expectEqualSlices(u8, outside_before, outside_after);
@@ -14506,7 +14519,7 @@ test "certified quarry public top removal skips cold outside structural data and
     _ = f.service.read_failed.remove(outside_id);
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
     try f.reopen();
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.planks)), f.service.restoredPlayer(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.planks)), f.service.restoredPlayer(1).?.inventory);
     try std.testing.expectEqual(@as(?u32, 47), f.service.worker_state.zones.highestOccupiedLayer(1));
     try std.testing.expectEqual(null, f.service.worker_state.zones.cellAt(source));
 }
@@ -14804,7 +14817,7 @@ test "Apply captures cavity index sources and retains every narrowed dependency 
         var chunk = WorldChunk.initEmpty();
         if (coords[2] == 1) {
             const data = try chunk.tryEnsureData(a);
-            @memset(std.mem.asBytes(&data.blocks), @intFromEnum(rules.BlockType.stone));
+            @memset(std.mem.asBytes(&data.blocks), @backingInt(rules.BlockType.stone));
         }
         chunk.chunk_revision = 1;
         try service.worker_state.modified_chunks.put(a, id, chunk);
@@ -15328,9 +15341,9 @@ fn exerciseBlueprintResponsePreparation(allocator: std.mem.Allocator) !void {
     defer task.release();
     const blocks = try allocator.create(@import("world_chunk_data.zig").WorldChunkData);
     blocks.* = @import("world_chunk_data.zig").WorldChunkData.initEmpty();
-    for (0..4) |level| @memset(std.mem.asBytes(&blocks.blocks[level]), @intFromEnum(rules.BlockType.stone));
+    for (0..4) |level| @memset(std.mem.asBytes(&blocks.blocks[level]), @backingInt(rules.BlockType.stone));
     blocks.blocks[3][10][10] = .grass;
-    var grow_grass: std.StaticBitSet(32768) = .initEmpty();
+    var grow_grass: std.StaticBitSet(32768) = .empty;
     grow_grass.set(transformations.index(.{ 10, 10, 3 }));
     task.snapshot.chunks.put(allocator, id, .{ .revision = 0, .blocks = blocks, .grow_grass = grow_grass }) catch |err| {
         allocator.destroy(blocks);
@@ -15432,7 +15445,7 @@ test "construction transport scopes surface cavity discovery and caches shared d
     var fixture: ConstructionTransportFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    var cells = [_]rules.BlockType{.none} ** 65;
+    var cells = @as([65]rules.BlockType, @splat(.none));
     cells[0] = .planks;
     cells[64] = .planks;
     try fixture.definition(&cells);
@@ -15507,7 +15520,7 @@ test "construction transport keeps building progress local and publishes lifecyc
     try fixture.init();
     defer fixture.deinit();
     const a = std.testing.allocator;
-    var cells = [_]rules.BlockType{.none} ** 129;
+    var cells = @as([129]rules.BlockType, @splat(.none));
     @memset(cells[0..4], .planks);
     cells[128] = .planks;
     try fixture.definition(&cells);
@@ -15965,7 +15978,7 @@ test "external command ledger replays a player resource outcome without revertin
     try std.testing.expectEqual(@as(usize, 1), batch.items.len);
     service.processRequest(batch.items[0]);
     try std.testing.expectEqual(OperationStatus.success, client.pending.responses.items[0].operation.?.status);
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.snow)), service.players.get(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.snow)), service.players.get(1).?.inventory);
     batch.clearRetainingCapacity();
     const place: BlockOperation = .{ .block = block, .action = .{ .put = .snow }, .player = .{ .id = 1, .expected_sequence = 1 } };
     _ = try client.trySubmitOperationCommand(client.nextExternalCommand(), place, null);
@@ -16193,7 +16206,7 @@ test "blueprint quarry support authority refuses player and simulation fills unt
         // Model an unfinished permissive site with one already fulfilled cell.
         try installFulfillmentTestSite(state, a, cell, .{ 1, 1, 2 }, &.{ .crushed_stone, .crushed_stone });
         try std.testing.expect(state.blueprints.fulfill(&test_layout, .{ .instance_id = 1, .cell_index = 1 }));
-        service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.crushed_stone);
+        service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.crushed_stone);
         const operation: BlockOperation = .{ .block = cell, .action = .{ .put = .crushed_stone }, .blueprint = .{ .instance_id = 1, .cell_index = 0 }, .player = if (simulation) null else .{ .id = 1, .expected_sequence = 0 } };
         const zone_revision = state.zones.revision;
         const overlay_revision = state.blueprints.revision;
@@ -16201,7 +16214,7 @@ test "blueprint quarry support authority refuses player and simulation fills unt
         const terrain_revision = state.modified_chunks.get(chunk_id).?.chunk_revision;
         service.processBlueprintFulfillment(.{ .client = &fixture.client, .request_id = 1, .operation = operation });
         try std.testing.expectEqual(OperationStatus.constraint_violation, fixture.client.pending.responses.items[0].operation.?.status);
-        try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.crushed_stone)), service.players.get(1).?.inventory);
+        try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.crushed_stone)), service.players.get(1).?.inventory);
         try std.testing.expectEqual(overlay_revision, state.blueprints.revision);
         try std.testing.expectEqual(@as(u32, 1), state.blueprints.instances.get(1).?.remaining);
         try std.testing.expect(state.blueprints.instances.get(1).?.isFulfilled(1));
@@ -16218,7 +16231,7 @@ test "blueprint quarry support authority refuses player and simulation fills unt
         service.processBlueprintFulfillment(.{ .client = &fixture.client, .request_id = 2, .operation = operation });
         try std.testing.expectEqual(OperationStatus.success, fixture.client.pending.responses.items[1].operation.?.status);
         try std.testing.expectEqual(@as(u32, 0), state.blueprints.instances.get(1).?.remaining);
-        try std.testing.expectEqual(if (simulation) @as(?u8, @intFromEnum(rules.BlockType.crushed_stone)) else null, service.players.get(1).?.inventory);
+        try std.testing.expectEqual(if (simulation) @as(?u8, @backingInt(rules.BlockType.crushed_stone)) else null, service.players.get(1).?.inventory);
         try std.testing.expectEqual(independent_revision, state.modified_chunks.get(chunk_id).?.chunk_revision);
         try std.testing.expectEqual(rules.BlockType.none, state.modified_chunks.get(chunk_id).?.content.getBlock(world_module.splitBlockCoords(cell)[1]));
         try std.testing.expectEqual(zone_revision, state.zones.revision);
@@ -16248,7 +16261,7 @@ test "authority blueprint batch streams progress without block payload and coupl
     defer observer.responses.deinit(a);
     service.worker_state.persistence_service = &service;
     try service.clients.appendSlice(a, &.{ &origin, &observer });
-    try service.players.put(a, 1, .{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = @intFromEnum(rules.BlockType.planks) });
+    try service.players.put(a, 1, .{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = @backingInt(rules.BlockType.planks) });
     const coords: ChunkCoords = .{ 0, 0, 2 };
     const id = test_layout.encodeChunkCoords(coords);
     var chunk = WorldChunk.initEmpty();
@@ -16259,7 +16272,7 @@ test "authority blueprint batch streams progress without block payload and coupl
     try installFulfillmentTestSite(&service.worker_state, a, .{ 10, 10, 70 }, .{ 2, 1, 1 }, &.{ .planks, .planks });
     service.processBlueprintFulfillment(.{ .client = &origin, .request_id = 1, .operation = .{ .block = .{ 10, 10, 70 }, .action = .{ .put = .sand }, .player = .{ .id = 1, .expected_sequence = 0 }, .blueprint = .{ .instance_id = 1, .cell_index = 0 } } });
     try std.testing.expectEqual(OperationStatus.inventory_mismatch, origin.pending.responses.items[0].operation.?.status);
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.planks)), service.players.get(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.planks)), service.players.get(1).?.inventory);
     // Establish each observer at revision zero. A rejected operation may send
     // a raw terrain rebase; drain that separately from successful progress.
     service.flushPackages();
@@ -16276,7 +16289,7 @@ test "authority blueprint batch streams progress without block payload and coupl
     const terrain_revision = service.worker_state.modified_chunks.get(id).?.chunk_revision;
     service.processBlueprintFulfillment(.{ .client = &origin, .request_id = 2, .operation = .{ .block = .{ 10, 10, 70 }, .action = .{ .put = .planks }, .player = .{ .id = 1, .expected_sequence = 0 }, .blueprint = .{ .instance_id = 1, .cell_index = 0 } } });
     try std.testing.expectEqual(@as(?u8, null), service.players.get(1).?.inventory);
-    service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.planks);
+    service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.planks);
     service.processBlueprintFulfillment(.{ .client = &origin, .request_id = 4, .operation = .{ .block = .{ 11, 10, 70 }, .action = .{ .put = .planks }, .player = .{ .id = 1, .expected_sequence = 0 }, .blueprint = .{ .instance_id = 1, .cell_index = 1 } } });
     try std.testing.expectEqual(@as(?u8, null), service.players.get(1).?.inventory);
     try std.testing.expectEqual(@as(usize, 0), service.blueprint_journal.items.len);
@@ -16338,7 +16351,7 @@ test "interleaved fulfillment across 128 sites keeps bounded support work and co
     for (0..2) |x| {
         var chunk = WorldChunk.initEmpty();
         const blocks = try chunk.tryEnsureData(a);
-        for (3..6) |z| @memset(std.mem.asBytes(&blocks.blocks[z]), @intFromEnum(rules.BlockType.stone));
+        for (3..6) |z| @memset(std.mem.asBytes(&blocks.blocks[z]), @backingInt(rules.BlockType.stone));
         const id = test_layout.encodeChunkCoords(.{ @intCast(x), 0, 2 });
         service.worker_state.modified_chunks.put(a, id, chunk) catch |err| {
             chunk.deinit(a);
@@ -16401,7 +16414,7 @@ test "interleaved fulfillment across 128 sites keeps bounded support work and co
     try std.testing.expectEqual(@as(usize, 8192), progress_cells);
     try std.testing.expectEqual(@as(usize, 8192), service.construction_publications.items.len);
     try std.testing.expectEqual(@as(usize, 8192), acknowledgments);
-    if (@import("builtin").mode == .ReleaseFast) std.debug.print("blueprint interleaved sites=128 fills=8192 fill_ms={d:.3} support_reads=8192 ordinary_calls=0 flush_ms={d:.3} block_snapshots=0 raw_block_bytes=0 progress_cells={d}\n", .{ @as(f64, @floatFromInt(fill_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(flush_ns)) / std.time.ns_per_ms, progress_cells });
+    if (@import("builtin").mode == .fast) std.debug.print("blueprint interleaved sites=128 fills=8192 fill_ms={d:.3} support_reads=8192 ordinary_calls=0 flush_ms={d:.3} block_snapshots=0 raw_block_bytes=0 progress_cells={d}\n", .{ @as(f64, @floatFromInt(fill_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(flush_ns)) / std.time.ns_per_ms, progress_cells });
 }
 
 const BlueprintRoadFixture = struct {
@@ -16565,7 +16578,7 @@ const BlueprintRoadThroughputTest = struct {
         const drain_cpu_start = if (cpu_clock_available) Io.Clock.cpu_thread.now(io).toNanoseconds() else 0;
         var turns: usize = 0;
         var work_units: usize = 0;
-        const batch_budget = if (@hasDecl(WorldDataService, "processBlueprintRoadUpdatesWithBudget")) WorldDataService.blueprint_road_work_per_turn else 1;
+        const batch_budget = WorldDataService.blueprint_road_work_per_turn;
         while (service.blueprint_road_queue.peek() != null) {
             try std.testing.expect(turns < site_count * 4 + chunk_count);
             try std.testing.expectEqual(has_road_capture_gate, !service.admissible(replay));
@@ -16574,12 +16587,7 @@ const BlueprintRoadThroughputTest = struct {
             try std.testing.expectEqual(retained_replays, service.pending.len);
             try std.testing.expectEqual(fills + @as(usize, if (has_road_capture_gate) 0 else 1), client.pending.responses.items.len);
             try std.testing.expectEqual(@as(usize, if (has_road_capture_gate) 0 else 1), npc.pending.responses.items.len);
-            const processed = if (@hasDecl(WorldDataService, "processBlueprintRoadUpdatesWithBudget"))
-                service.processBlueprintRoadUpdatesWithBudget(batch_budget)
-            else blk: {
-                service.processBlueprintRoadUpdates();
-                break :blk @as(usize, 1);
-            };
+            const processed = service.processBlueprintRoadUpdatesWithBudget(batch_budget);
             try std.testing.expect(processed > 0 and processed <= batch_budget);
             work_units += processed;
             try std.testing.expect(!service.blueprint_road_waiting);
@@ -16610,7 +16618,7 @@ const BlueprintRoadThroughputTest = struct {
                 try std.testing.expectEqualDeep(@as(?@import("road_data.zig").Slope, .{ .high_endpoint = .{ position[0] - 5, position[1], 70 }, .downhill = .positive_x, .length = 4, .section = @intCast(section) }), road.slope);
             }
         }
-        if (@import("builtin").mode == .ReleaseFast) std.debug.print("blueprint roads sites=128 fills=8192 queued_chunks={d} adaptive_cells=512 fill_ms={d:.3} fill_cpu_ms={d:.3} drain_ms={d:.3} drain_cpu_ms={d:.3} admission_road_delay_ms={d:.3} admission_gate={s} cpu_clock={s} road_seeds={d} road_work_units={d} batch_budget={d} road_turns={d} remaining_chunks=0 support_reads={d} ordinary_calls={d}\n", .{ queued_chunks, @as(f64, @floatFromInt(fill_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(fill_cpu_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(drain_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(drain_cpu_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(admission_road_delay_ns)) / std.time.ns_per_ms, if (has_road_capture_gate) "held" else "baseline_open", if (cpu_clock_available) "thread" else "unavailable", seeds, work_units, batch_budget, turns, service.worker_state.blueprint_support_reads, service.worker_state.ordinary_validation_calls });
+        if (@import("builtin").mode == .fast) std.debug.print("blueprint roads sites=128 fills=8192 queued_chunks={d} adaptive_cells=512 fill_ms={d:.3} fill_cpu_ms={d:.3} drain_ms={d:.3} drain_cpu_ms={d:.3} admission_road_delay_ms={d:.3} admission_gate={s} cpu_clock={s} road_seeds={d} road_work_units={d} batch_budget={d} road_turns={d} remaining_chunks=0 support_reads={d} ordinary_calls={d}\n", .{ queued_chunks, @as(f64, @floatFromInt(fill_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(fill_cpu_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(drain_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(drain_cpu_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(admission_road_delay_ns)) / std.time.ns_per_ms, if (has_road_capture_gate) "held" else "baseline_open", if (cpu_clock_available) "thread" else "unavailable", seeds, work_units, batch_budget, turns, service.worker_state.blueprint_support_reads, service.worker_state.ordinary_validation_calls });
     }
 };
 
@@ -16923,7 +16931,7 @@ const BlueprintJournalBudgetTest = struct {
             service.appendBlueprintJournal(operation);
         }
         service.blueprint_library_bytes = definition.name.len + definition.definition.cells.len + 128;
-        service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.planks);
+        service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.planks);
     }
 
     fn fill(fixture: *BlueprintSaveFixture, request_id: u64, index: u32, material: rules.BlockType) void {
@@ -17002,7 +17010,7 @@ test "blueprint journal memory backpressure preserves physical inventory and pro
     try std.testing.expectEqual(@as(usize, 0), fixture.client.pending.responses.items.len);
     try std.testing.expectEqualDeep(before, fixture.service.blueprint_journal_summary);
     try std.testing.expectEqual(@as(u32, 3), fixture.service.worker_state.blueprints.instances.get(1).?.remaining);
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.planks)), fixture.service.players.get(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.planks)), fixture.service.players.get(1).?.inventory);
     const chunk = fixture.service.worker_state.modified_chunks.get(test_layout.encodeChunkCoords(.{ 0, 0, 2 })).?;
     try std.testing.expectEqual(rules.BlockType.none, chunk.content.getBlock(.{ 10, 10, 6 }));
     try std.testing.expectEqual(@as(u64, 0), fixture.service.worker_state.blueprint_fulfillment_attempts);
@@ -17097,10 +17105,10 @@ test "budgeted blueprint writer drains prefixes retries fills and restores an at
     }
     try std.testing.expectEqual(@as(u32, 0), fixture.service.source_holds.count());
     fixture.service.limits.working_bytes = 64 * 1024 * 1024;
-    fixture.service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.planks);
+    fixture.service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.planks);
     BlueprintJournalBudgetTest.fill(&fixture, 2, 1, .planks);
     try std.testing.expectEqual(OperationStatus.success, fixture.client.pending.responses.items[1].operation.?.status);
-    fixture.service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.planks);
+    fixture.service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.planks);
     const accepted_suffix = fixture.service.blueprint_journal_summary;
     BlueprintJournalBudgetTest.fill(&fixture, 3, 2, .sand);
     try std.testing.expectEqual(OperationStatus.inventory_mismatch, fixture.client.pending.responses.items[2].operation.?.status);
@@ -17114,7 +17122,7 @@ test "budgeted blueprint writer drains prefixes retries fills and restores an at
     try std.testing.expectEqual(@as(usize, 1), fixture.service.pending.len);
     try std.testing.expectEqualDeep(accepted_suffix, fixture.service.blueprint_journal_summary);
     try std.testing.expectEqual(@as(u32, 1), fixture.service.worker_state.blueprints.instances.get(1).?.remaining);
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.planks)), fixture.service.players.get(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.planks)), fixture.service.players.get(1).?.inventory);
     try std.testing.expectEqual(rules.BlockType.none, fixture.service.worker_state.modified_chunks.get(source.id).?.content.getBlock(.{ 12, 10, 6 }));
     fixture.service.limits.working_bytes = 64 * 1024 * 1024;
     gate.released.set(io);
@@ -17228,7 +17236,7 @@ const PreparedBlueprintDrainTest = struct {
         var owns_chunk = true;
         defer if (owns_chunk) chunk.deinit(a);
         const data = try chunk.tryEnsureData(a);
-        for (0..6) |z| @memset(std.mem.asBytes(&data.blocks[z]), @intFromEnum(rules.BlockType.stone));
+        for (0..6) |z| @memset(std.mem.asBytes(&data.blocks[z]), @backingInt(rules.BlockType.stone));
         chunk.chunk_revision = 1;
         try service.worker_state.modified_chunks.put(a, chunk_id, chunk);
         owns_chunk = false;
@@ -17333,8 +17341,8 @@ const PreparedBlueprintDrainTest = struct {
         defer std.testing.allocator.free(bytes);
         var restored = try format.decodeChunk(std.testing.allocator, self.store.world_uuid, bytes, dimensions);
         defer restored.deinit(std.testing.allocator);
-        try std.testing.expectEqual(@intFromEnum(rules.BlockType.stone), restored.blocks[transformations.index(.{ 10, 10, 5 })]);
-        try std.testing.expectEqual(@intFromEnum(rules.BlockType.none), restored.blocks[transformations.index(.{ 10, 10, 6 })]);
+        try std.testing.expectEqual(@backingInt(rules.BlockType.stone), restored.blocks[transformations.index(.{ 10, 10, 5 })]);
+        try std.testing.expectEqual(@backingInt(rules.BlockType.none), restored.blocks[transformations.index(.{ 10, 10, 6 })]);
     }
 };
 
@@ -17501,7 +17509,7 @@ test "batched wrapped retained edits validate in order and Save freezes only its
     defer a.free(encoded);
     var saved = try format.decodeChunk(a, f.store.world_uuid, encoded, f.store.dimensions);
     defer saved.deinit(a);
-    try std.testing.expectEqual(@intFromEnum(rules.BlockType.snow), saved.blocks[transformations.index(.{ 10, 10, 6 })]);
+    try std.testing.expectEqual(@backingInt(rules.BlockType.snow), saved.blocks[transformations.index(.{ 10, 10, 6 })]);
 }
 
 test "coalesced ordinary Save retries a prepared blueprint without widening its original fence" {
@@ -17954,7 +17962,7 @@ fn exerciseReadySaveAfterOlderCaptureFailure(mode: enum { watchdog_cancel, io_fa
         defer std.testing.allocator.free(bytes);
         var restored = try format.decodeChunk(std.testing.allocator, f.store.world_uuid, bytes, f.store.dimensions);
         defer restored.deinit(std.testing.allocator);
-        try std.testing.expectEqual(@intFromEnum(rules.BlockType.snow), restored.blocks[transformations.index(.{ 10, 10, 16 })]);
+        try std.testing.expectEqual(@backingInt(rules.BlockType.snow), restored.blocks[transformations.index(.{ 10, 10, 16 })]);
     }
 }
 
@@ -19004,7 +19012,7 @@ pub const RegionalPublicationBenchmark = if (@import("builtin").is_test) struct 
         }
 
         pub fn add(self: *Work, other: Work) void {
-            inline for (std.meta.fields(Work)) |field| @field(self, field.name) += @field(other, field.name);
+            inline for (@typeInfo(Work).@"struct".field_names) |field_name| @field(self, field_name) += @field(other, field_name);
         }
     };
     pub const Packet = struct { envelopes: usize = 0, pages: usize = 0, rows: usize = 0, checks: usize = 0, owned_bytes: usize };
@@ -19434,7 +19442,7 @@ test "prepared soil masks cancel covered growth and retain holes and initializat
         .{ .block = initializing, .kind = .initialize_grass, .due_tick = 30 },
     };
     try chunk.metadata.timed.events.appendSlice(a, &events);
-    var mask: blueprint_soil.GrowthMask = .initEmpty();
+    var mask: blueprint_soil.GrowthMask = .empty;
     mask.set(removed);
     mask.set(initializing);
     WorldDataService.cancelBlueprintCoveredGrass(&chunk, &mask);
@@ -19954,7 +19962,7 @@ test "Apply soil effects and pending targets survive the same save and reopen" {
     defer lower.deinit(a);
     var lower_metadata = try format.decodeMetadata(a, lower.blocks, lower.metadata, durable.store.dimensions);
     defer lower_metadata.deinit(a);
-    try std.testing.expectEqual(@intFromEnum(rules.BlockType.dirt), lower.blocks[transformations.index(.{ 10, 10, 31 })]);
+    try std.testing.expectEqual(@backingInt(rules.BlockType.dirt), lower.blocks[transformations.index(.{ 10, 10, 31 })]);
     try std.testing.expectEqual(@as(usize, 0), lower_metadata.timers.len);
     try std.testing.expectEqual(@as(u64, 8), lower.revision);
     const upper_bytes = (try durable.store.readChunk(a, BlueprintSoilApplyTest.upper_id)).?;
@@ -19963,12 +19971,12 @@ test "Apply soil effects and pending targets survive the same save and reopen" {
     defer upper.deinit(a);
     var upper_metadata = try format.decodeMetadata(a, upper.blocks, upper.metadata, durable.store.dimensions);
     defer upper_metadata.deinit(a);
-    try std.testing.expectEqual(@intFromEnum(rules.BlockType.none), upper.blocks[transformations.index(.{ 10, 10, 0 })]);
-    try std.testing.expectEqual(@intFromEnum(rules.BlockType.dirt), upper.blocks[transformations.index(.{ 11, 10, 0 })]);
-    try std.testing.expectEqual(@intFromEnum(rules.BlockType.dirt), upper.blocks[transformations.index(.{ 12, 10, 0 })]);
-    try std.testing.expectEqual(@intFromEnum(rules.BlockType.grass), upper.blocks[transformations.index(.{ 13, 10, 0 })]);
+    try std.testing.expectEqual(@backingInt(rules.BlockType.none), upper.blocks[transformations.index(.{ 10, 10, 0 })]);
+    try std.testing.expectEqual(@backingInt(rules.BlockType.dirt), upper.blocks[transformations.index(.{ 11, 10, 0 })]);
+    try std.testing.expectEqual(@backingInt(rules.BlockType.dirt), upper.blocks[transformations.index(.{ 12, 10, 0 })]);
+    try std.testing.expectEqual(@backingInt(rules.BlockType.grass), upper.blocks[transformations.index(.{ 13, 10, 0 })]);
     try std.testing.expectEqual(@as(usize, 1), upper_metadata.timers.len);
-    try std.testing.expectEqual(@intFromEnum(transformations.Kind.grow_grass), upper_metadata.timers[0].kind);
+    try std.testing.expectEqual(@backingInt(transformations.Kind.grow_grass), upper_metadata.timers[0].kind);
     try std.testing.expectEqual(@as(u64, 400), upper_metadata.timers[0].deadline);
     try std.testing.expectEqual(@as(u64, 12), upper.revision);
 }
@@ -20849,7 +20857,7 @@ const ConstructionAuthorityMeasurement = struct {
 };
 
 test "construction authority representative workload measurement" {
-    if (@import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
+    if (@import("builtin").mode != .fast) return error.SkipZigTest;
     try ConstructionAuthorityMeasurement.run(false);
     try ConstructionAuthorityMeasurement.run(true);
 }
@@ -21038,7 +21046,7 @@ test "construction persisted quota rejects sparse Apply before publication and i
     saved.limits = .{ .blueprints = .{ .max_state_bytes = 1845 } };
     service.store = &saved;
     defer service.store = null;
-    service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.dirt);
+    service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.dirt);
     const revision = service.worker_state.blueprints.revision;
     const retained = service.constructionOwnedBytes();
     try std.testing.expectError(error.Capacity, service.tryBeginBlueprintApplication(.{ .client = &fixture.client, .request_id = 2, .owner = 1, .definition_id = 1, .origin = .{ 10, 10, 70 }, .rotation = 0 }));
@@ -21049,7 +21057,7 @@ test "construction persisted quota rejects sparse Apply before publication and i
     try std.testing.expectEqual(retained, service.constructionOwnedBytes());
     try std.testing.expectEqual(@as(u32, 0), service.worker_state.modified_chunks.count());
     try std.testing.expectEqual(@as(usize, 0), service.blueprint_journal.items.len);
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.dirt)), service.players.get(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.dirt)), service.players.get(1).?.inventory);
 }
 
 test "construction persisted quota reserves partial sites and grass obligations before Save" {
@@ -21291,7 +21299,7 @@ test "warehouse quarry support authority checks every member floor before regist
         if (chunk.content.getBlock(local) != .none) try std.testing.expectEqual(OperationStatus.success, try chunk.tryApply(a, local, .remove));
         const terrain_revision = chunk.chunk_revision;
         const zone_revision = state.zones.revision;
-        service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.dirt);
+        service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.dirt);
         var physical: ReadContext = .{ .state = state, .allocator = a };
         defer physical.deinit();
         try std.testing.expectEqual(rules.BlockType.stone, ReadContext.read(&physical, floor).?);
@@ -21318,7 +21326,7 @@ test "warehouse quarry support authority checks every member floor before regist
         try std.testing.expectEqual(terrain_revision, state.modified_chunks.get(id).?.chunk_revision);
         try std.testing.expectEqual(rules.BlockType.stone, ReadContext.read(&physical, floor).?);
         try std.testing.expectEqual(rules.BlockType.pallet, ReadContext.read(&physical, clicked).?);
-        try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.dirt)), service.players.get(1).?.inventory);
+        try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.dirt)), service.players.get(1).?.inventory);
     }
 }
 
@@ -21336,11 +21344,11 @@ test "warehouse authority manual transfer preserves player stock and accepted in
     try state.getPtr(destination.identity).?.put(.dirt, 4);
     state.commitChanged();
     _ = try state.startDelivery(a, 1, source.identity, destination.identity, .dirt, 2);
-    fixture.service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.dirt);
+    fixture.service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.dirt);
     const request: WarehouseRequest = .{ .client = &fixture.client, .request_id = 1, .payload = .{ .actor = .{ .player_id = 1, .viewpoint = WarehouseAuthorityFixture.view(.{ 10, 10, 70 }) }, .action = .{ .transfer = .{ .identity = destination.identity, .aim_cell = .{ 10, 10, 70 }, .material = .dirt, .direction = .put } } } };
     try std.testing.expectError(error.CapacityExceeded, fixture.service.tryWarehouseAction(request, null));
     try std.testing.expectEqual(@as(u16, 4), state.get(destination.identity).?.stock);
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.dirt)), fixture.service.players.get(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.dirt)), fixture.service.players.get(1).?.inventory);
     try state.ensureRevision();
     _ = try state.getPtr(destination.identity).?.setActive(0);
     _ = try state.getPtr(destination.identity).?.setEnabled(false);
@@ -21353,7 +21361,7 @@ test "warehouse authority manual transfer preserves player stock and accepted in
     take.payload.action.transfer.direction = .take;
     const outcome = try fixture.service.tryWarehouseAction(take, null);
     try std.testing.expectEqual(@as(u16, 5), outcome.warehouse.?.stock);
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.dirt)), fixture.service.players.get(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.dirt)), fixture.service.players.get(1).?.inventory);
     try std.testing.expect(!outcome.warehouse.?.enabled);
     try state.validate(a);
 }
@@ -21379,7 +21387,7 @@ test "warehouse role commands atomically register edit stopped obligations and r
     const state = &fixture.service.worker_state.warehouses;
     const cell: [3]u32 = .{ 10, 10, 70 };
     _ = try fixture.base(cell, .{ 1, 1 });
-    var payload: warehouse_commands.Payload = .{ .actor = .{ .player_id = 1, .viewpoint = WarehouseAuthorityFixture.view(cell) }, .action = .{ .register = .{ .aim_cell = cell, .material = .clay, .role = @enumFromInt(255) } } };
+    var payload: warehouse_commands.Payload = .{ .actor = .{ .player_id = 1, .viewpoint = WarehouseAuthorityFixture.view(cell) }, .action = .{ .register = .{ .aim_cell = cell, .material = .clay, .role = @fromBackingInt(@intCast(255)) } } };
     const invalid_registration = try T.send(&fixture, payload);
     try std.testing.expectEqual(.rejected, invalid_registration.status);
     try std.testing.expectEqual(warehouse_commands.Rejection.invalid_role, invalid_registration.rejection.?);
@@ -21408,7 +21416,7 @@ test "warehouse role commands atomically register edit stopped obligations and r
     try std.testing.expectEqual(revision + 1, state.revision);
     _ = try T.send(&fixture, payload);
     try std.testing.expectEqual(revision + 1, state.revision);
-    payload.action.set_role.role = @enumFromInt(3);
+    payload.action.set_role.role = @fromBackingInt(@intCast(3));
     const invalid_edit = try T.send(&fixture, payload);
     try std.testing.expectEqual(warehouse_commands.Rejection.invalid_role, invalid_edit.rejection.?);
     try std.testing.expectEqualDeep(expected, state.get(identity).?);
@@ -21716,7 +21724,7 @@ test "warehouse authority bounds full chunk pallet sources and retries after pub
     const id = test_layout.encodeChunkCoords(coords);
     var chunk = WorldChunk.initEmpty();
     const data = try chunk.tryEnsureData(a);
-    @memset(std.mem.asBytes(&data.blocks), @intFromEnum(rules.BlockType.pallet));
+    @memset(std.mem.asBytes(&data.blocks), @backingInt(rules.BlockType.pallet));
     chunk.chunk_revision = 1;
     try service.worker_state.modified_chunks.put(a, id, chunk);
     service.construction_publication_budget = try PublicationBudget.create(a, std.testing.io, 65536, service, WorldDataService.wakeConstructionPublication);
@@ -21735,7 +21743,7 @@ test "warehouse authority bounds full chunk pallet sources and retries after pub
     try service.composeResponse(&blocked);
     try std.testing.expectEqual(@as(usize, 65536), budget.peak.load(.acquire));
     service.clearResponseComposition(&blocked);
-    @memset(std.mem.asBytes(&data.blocks), @intFromEnum(rules.BlockType.none));
+    @memset(std.mem.asBytes(&data.blocks), @backingInt(rules.BlockType.none));
     service.worker_state.modified_chunks.getPtr(id).?.chunk_revision = 2;
     try service.composeResponse(&blocked);
     try std.testing.expectEqual(@as(usize, 0), blocked.pallet_visuals.?.len);
@@ -21750,7 +21758,7 @@ test "warehouse authority command retry result and publication share one invento
     defer fixture.deinit();
     const state = &fixture.service.worker_state.warehouses;
     const record = try state.register(a, try warehouse_layout.Geometry.fromMinimum(test_layout.size_in_blocks, .{ 10, 10, 70 }, .{ 1, 1 }), .dirt);
-    fixture.service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.dirt);
+    fixture.service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.dirt);
     const payload: warehouse_commands.Payload = .{ .actor = .{ .player_id = 1, .viewpoint = WarehouseAuthorityFixture.view(.{ 10, 10, 70 }) }, .action = .{ .transfer = .{ .identity = record.identity, .aim_cell = .{ 10, 10, 70 }, .material = .dirt, .direction = .put } } };
     const command = fixture.client.nextExternalCommand();
     _ = try fixture.client.tryWarehouseCommand(command, payload);
@@ -21979,7 +21987,7 @@ test "blueprint quarry support restores paid progress with an independent real s
         service.appendBlueprintJournal(op);
     }
     service.blueprint_library_bytes = definition.name.len + definition.definition.cells.len + 128;
-    service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.crushed_stone);
+    service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.crushed_stone);
     const saved_instance = state.blueprints.instances.get(1).?;
     const saved_revision = saved_instance.revision;
     try service.beginCapture(1, false);
@@ -21999,7 +22007,7 @@ test "blueprint quarry support restores paid progress with an independent real s
     mismatched.action = .{ .put = .planks };
     const refused = try PersistenceFixture.operationResult(client, mismatched);
     try std.testing.expectEqual(OperationStatus.inventory_mismatch, refused.status);
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.crushed_stone)), restored.players.get(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.crushed_stone)), restored.players.get(1).?.inventory);
     try std.testing.expectEqual(saved_revision, restored.worker_state.blueprints.instances.get(1).?.revision);
     try std.testing.expectEqual(@as(u64, 1), fixture.store.sequence);
     // The existing target progresses without reapplication or cancellation.
@@ -22069,7 +22077,7 @@ test "warehouse authority public dispatcher saves retried stock and player trans
     defer state.deinit(a);
     try std.testing.expectEqual(@as(u16, 0), state.records.get(identity.id).?.stock);
     var players: format.Reader = .{ .bytes = fixture.store.players };
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.pallet)), (try format.readPlayer(&players)).inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.pallet)), (try format.readPlayer(&players)).inventory);
     const replay = try client.tryWarehouseCommand(submitted.command, take);
     try std.testing.expectEqual(.replayed, replay.disposition);
     try std.testing.expectEqual(@as(u16, 0), replay.outcome.?.warehouse.warehouse.?.stock);
@@ -22096,7 +22104,7 @@ test "raw resource warehouse cargo and carried inventory survive coherent captur
             },
         }, null);
         try std.testing.expectEqual(@as(u16, 3), taken.warehouse.?.stock);
-        try std.testing.expectEqual(@as(?u8, @intFromEnum(resource)), service.players.get(1).?.inventory);
+        try std.testing.expectEqual(@as(?u8, @backingInt(resource)), service.players.get(1).?.inventory);
         const start: WorldDataService.WarehouseSimulationTransition = .{ .start = .{
             .id = 1,
             .source = source.identity,
@@ -22119,7 +22127,7 @@ test "raw resource warehouse cargo and carried inventory survive coherent captur
         try restored.restore(&fixture.store);
         defer restored.deinit();
         const restored_state = &restored.service.worker_state.warehouses;
-        try std.testing.expectEqual(@as(?u8, @intFromEnum(resource)), restored.service.players.get(1).?.inventory);
+        try std.testing.expectEqual(@as(?u8, @backingInt(resource)), restored.service.players.get(1).?.inventory);
         try std.testing.expectEqual(resource, restored_state.records.get(source.identity.id).?.material);
         try std.testing.expectEqual(@as(u16, 1), restored_state.records.get(source.identity.id).?.stock);
         try std.testing.expectEqual(@as(u16, 2), restored_state.records.get(destination.identity.id).?.incoming);
@@ -22149,7 +22157,7 @@ test "warehouse authority capture freezes cargo inventory and terrain while late
     const source = try state.register(a, try authority.base(.{ 10, 10, 70 }, .{ 2, 2 }), .dirt);
     const destination = try state.register(a, try authority.base(.{ 20, 10, 70 }, .{ 2, 2 }), .dirt);
     try state.getPtr(source.identity).?.put(.dirt, 7);
-    service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.dirt);
+    service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.dirt);
     service.processWarehouse(.{ .client = &authority.client, .request_id = 1, .payload = .{ .actor = .{ .player_id = 1, .viewpoint = WarehouseAuthorityFixture.view(.{ 10, 10, 70 }) }, .action = .{ .transfer = .{ .identity = source.identity, .aim_cell = .{ 10, 10, 70 }, .material = .dirt, .direction = .put } } } });
     var results: [1]WorldDataService.WarehouseSimulationResult = undefined;
     try service.applyWarehouseSimulationBatch(&.{.{ .start = .{ .id = 1, .source = source.identity, .destination = destination.identity, .material = .dirt, .quantity = 3 } }}, &results);
@@ -22174,7 +22182,7 @@ test "warehouse authority capture freezes cargo inventory and terrain while late
     defer a.free(saved_blocks);
     var terrain = try format.decodeChunk(a, fixture.store.world_uuid, saved_blocks, fixture.store.dimensions);
     defer terrain.deinit(a);
-    try std.testing.expectEqual(@intFromEnum(rules.BlockType.pallet), terrain.blocks[transformations.index(.{ 10, 10, 6 })]);
+    try std.testing.expectEqual(@backingInt(rules.BlockType.pallet), terrain.blocks[transformations.index(.{ 10, 10, 6 })]);
     try service.beginCapture(2, false);
     try BlueprintJournalBudgetTest.waitJob(service);
     try std.testing.expectEqual(state.revision, service.durable_warehouse_revision);
@@ -22205,7 +22213,7 @@ test "warehouse authority failed capture retains dirty generation and retries on
     const service = &authority.service;
     const state = &service.worker_state.warehouses;
     const record = try state.register(a, try authority.base(.{ 10, 10, 70 }, .{ 1, 1 }), .dirt);
-    service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.dirt);
+    service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.dirt);
     const request: WarehouseRequest = .{ .client = &authority.client, .request_id = 1, .payload = .{ .actor = .{ .player_id = 1, .viewpoint = WarehouseAuthorityFixture.view(.{ 10, 10, 70 }) }, .action = .{ .transfer = .{ .identity = record.identity, .aim_cell = .{ 10, 10, 70 }, .material = .dirt, .direction = .put } } } };
     const generation = state.revision;
     state.revision = std.math.maxInt(u64);
@@ -22278,7 +22286,7 @@ test "warehouse authority recovery composes partial construction with one frozen
     const source = try state.register(a, geometry, .dirt);
     const destination = try state.register(a, try fixture.authority.base(.{ 44, 10, 70 }, .{ 2, 1 }), .dirt);
     try state.getPtr(source.identity).?.put(.dirt, 7);
-    service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.dirt);
+    service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.dirt);
     const transfer: WarehouseRequest = .{ .client = &fixture.authority.client, .request_id = 1, .payload = .{ .actor = .{ .player_id = 1, .viewpoint = WarehouseAuthorityFixture.view(.{ 31, 10, 70 }) }, .action = .{ .transfer = .{ .identity = source.identity, .aim_cell = .{ 31, 10, 70 }, .material = .dirt, .direction = .put } } } };
     const put = try service.tryWarehouseAction(transfer, null);
     try std.testing.expectEqual(@as(u16, 8), put.warehouse.?.stock);
@@ -22347,7 +22355,7 @@ test "warehouse authority recovery composes partial construction with one frozen
             resumed_transfer.payload.action.transfer.direction = .take;
             const taken = try resumed.tryWarehouseAction(resumed_transfer, null);
             try std.testing.expectEqual(@as(u16, 4), taken.warehouse.?.stock);
-            try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.dirt)), resumed.players.get(1).?.inventory);
+            try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.dirt)), resumed.players.get(1).?.inventory);
             resumed_transfer.payload.action.transfer.direction = .put;
             const returned = try resumed.tryWarehouseAction(resumed_transfer, null);
             try std.testing.expectEqual(@as(u16, 5), returned.warehouse.?.stock);
@@ -22411,7 +22419,7 @@ test "warehouse authority soil cargo stays outside support and grass while real 
     const record = try state.warehouses.register(a, geometry, .dirt);
     try state.warehouses.getPtr(record.identity).?.put(.dirt, 2);
     try state.warehouses.touch();
-    service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.dirt);
+    service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.dirt);
     const stock_before = state.warehouses.records.get(record.identity.id).?;
     const generation_before = state.warehouses.revision;
     // Packed soil collides through its owner, but the shared physical reader
@@ -22452,7 +22460,7 @@ test "warehouse authority soil cargo stays outside support and grass while real 
     try std.testing.expectEqual(@as(usize, 0), grown.metadata.timed.events.items.len);
     try std.testing.expectEqualDeep(stock_before, state.warehouses.records.get(record.identity.id).?);
     try std.testing.expectEqual(generation_before, state.warehouses.revision);
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.dirt)), service.players.get(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.dirt)), service.players.get(1).?.inventory);
     try std.testing.expect(state.warehouses.claims.claimed(test_layout.size_in_blocks[0], .{ 9, 9, 75 }));
     try state.warehouses.validate(a);
 }
@@ -22478,7 +22486,7 @@ test "warehouse authority recovery rejects a missing member floor or obstructed 
             1 => .{ 10, 10, 6 },
             else => .{ 9, 9, 11 },
         };
-        terrain.blocks[transformations.index(local)] = if (case == 2) @intFromEnum(rules.BlockType.planks) else 0;
+        terrain.blocks[transformations.index(local)] = if (case == 2) @backingInt(rules.BlockType.planks) else 0;
         terrain.revision = case + 2;
         const corrupted_cut = try format.encodeChunk(a, fixture.store.world_uuid, terrain.view());
         defer a.free(corrupted_cut);
@@ -22639,7 +22647,7 @@ const WarehouseAuthorityMeasurement = struct {
 };
 
 test "warehouse authority representative workload measurement" {
-    if (@import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
+    if (@import("builtin").mode != .fast) return error.SkipZigTest;
     try WarehouseAuthorityMeasurement.run(false);
     try WarehouseAuthorityMeasurement.run(true);
 }
@@ -22694,8 +22702,8 @@ test "extraction zone service and client compose the same mixed chunk" {
     try std.testing.expectEqualSlices(rules.Cell, &.{ .{ 20, 10, 70 }, .{ 30, 10, 70 }, .{ 30, 11, 70 } }, deps);
     const boundaries = try state.tryBoundariesAt(a, coords);
     try std.testing.expectEqualDeep(chunk.boundaries, boundaries);
-    try std.testing.expect(boundaries[@intFromEnum(Side.right)].contains(.right, .{ 31, 10, 6 }));
-    try std.testing.expect(boundaries[@intFromEnum(Side.left)].contains(.left, .{ 0, 10, 6 }));
+    try std.testing.expect(boundaries[@backingInt(Side.right)].contains(.right, .{ 31, 10, 6 }));
+    try std.testing.expect(boundaries[@backingInt(Side.left)].contains(.left, .{ 0, 10, 6 }));
     try std.testing.expectEqual(rules.BlockType.none, terrain.content.getBlock(.{ 31, 10, 6 }));
 
     var client = try world_module.World.init(a, &test_layout);
@@ -22871,7 +22879,7 @@ test "extraction zone public mining retry saves protected air and exactly one in
 
     // Discard unsaved activity. Reopen the durable save made before the later placement.
     try f.reopen();
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.crushed_stone)), f.service.restoredPlayer(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.crushed_stone)), f.service.restoredPlayer(1).?.inventory);
     const reopened_client = try f.service.createClient();
     const viewer = try f.service.createClient();
     _ = viewer.requestChunks(.{ 0, 0 }, 0, 1);
@@ -23104,7 +23112,7 @@ test "extraction far surfaces coalesce ten removals and expose either owner acro
             if (which != @intFromBool(mine_zone)) continue;
             const side: Side = if (mine_zone) .left else .right;
             var exposed: usize = 0;
-            for (surface.blocks_grouped_by_side[@intFromEnum(side)].items) |face| {
+            for (surface.blocks_grouped_by_side[@backingInt(side)].items) |face| {
                 if (face.coords[0] == (if (mine_zone) @as(u8, 0) else 31) and face.coords[1] >= first_y and face.coords[1] < first_y + 10 and face.coords[2] == z % CHUNK_SIZE) exposed += 1;
             }
             try std.testing.expectEqual(@as(usize, 10), exposed);
@@ -23114,7 +23122,7 @@ test "extraction far surfaces coalesce ten removals and expose either owner acro
         fixture.client.pending = .{};
         service.dirty_surfaces.clearRetainingCapacity();
     };
-    if (@import("builtin").mode == .ReleaseFast)
+    if (@import("builtin").mode == .fast)
         std.debug.print("\nextraction far observer: 200 removals, 20 batches, 40 full surfaces, {d} geometry bytes, {d} ns surface build and copy\n", .{ payload_bytes, publication_ns });
 }
 
@@ -23142,7 +23150,7 @@ test "extraction zone baselines make progress after a lagging reader releases th
         try fixture.client.subscriptions.put(a, id, .{ .id = x + 1, .mode = .blocks, .blocks_pending = true });
     }
 
-    var seen: std.StaticBitSet(3) = .initEmpty();
+    var seen: std.StaticBitSet(3) = .empty;
     for (0..3) |_| {
         service.flushPackages();
         var packages: std.ArrayList(ResponsePackage) = .empty;
@@ -24061,7 +24069,7 @@ test "quarry mode public saves retain later toggles and same-chunk mining while 
         try std.testing.expectEqual(rules.BlockType.stone, cut.cellAt(peer).?.material);
         try std.testing.expect(!cut.get(1).?.enabled);
         var reader: format.Reader = .{ .bytes = f.store.players };
-        try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.crushed_stone)), (try format.readPlayer(&reader)).inventory);
+        try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.crushed_stone)), (try format.readPlayer(&reader)).inventory);
         try std.testing.expectEqual(@as(?u8, null), (try format.readPlayer(&reader)).inventory);
     }
     try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(true))).phase);
@@ -24074,13 +24082,13 @@ test "quarry mode public saves retain later toggles and same-chunk mining while 
     try std.testing.expectEqual(null, recovered.highestOccupiedLayer(1));
     try std.testing.expect(recovered.get(1).?.enabled);
     var reader: format.Reader = .{ .bytes = f.store.players };
-    for (0..2) |_| try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.crushed_stone)), (try format.readPlayer(&reader)).inventory);
+    for (0..2) |_| try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.crushed_stone)), (try format.readPlayer(&reader)).inventory);
     const raw = (try f.store.readChunk(a, f.layout.encodeChunkCoords(.{ 0, 0, 0 }))).?;
     defer a.free(raw);
     var decoded = try format.decodeChunk(a, f.store.world_uuid, raw, .{ 4, 4, 4 });
     defer decoded.deinit(a);
-    try std.testing.expectEqual(@as(u8, @intFromEnum(rules.BlockType.none)), decoded.blocks[transformations.index(.{ 10, 10, 20 })]);
-    try std.testing.expectEqual(@as(u8, @intFromEnum(rules.BlockType.none)), decoded.blocks[transformations.index(.{ 11, 10, 20 })]);
+    try std.testing.expectEqual(@as(u8, @backingInt(rules.BlockType.none)), decoded.blocks[transformations.index(.{ 10, 10, 20 })]);
+    try std.testing.expectEqual(@as(u8, @backingInt(rules.BlockType.none)), decoded.blocks[transformations.index(.{ 11, 10, 20 })]);
 }
 
 test "incremental extraction public save retries an explicit empty chunk after a partial WAL write" {
@@ -24111,7 +24119,7 @@ test "incremental extraction public save retries an explicit empty chunk after a
     try std.testing.expectEqual(@as(u64, 1), recovered.recordAt(cell).?.id);
     try std.testing.expectEqual(@as(usize, 0), f.store.zones.chunks.count());
     var reader: format.Reader = .{ .bytes = f.store.players };
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.crushed_stone)), (try format.readPlayer(&reader)).inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.crushed_stone)), (try format.readPlayer(&reader)).inventory);
 }
 
 const QuarryModeTest = struct {
@@ -24180,7 +24188,7 @@ test "quarry mode public Stop Enable and accepted jobs recover both phases while
     try std.testing.expect(!f.service.worker_state.zones.get(1).?.enabled);
     try std.testing.expectEqual(.extracting, f.service.worker_state.warehouses.delivery_state.records.get(1).?.work.quarry.phase);
     try std.testing.expectEqual(@as(u32, 1), f.service.worker_state.warehouses.quarry_work.get(1).extracting);
-    try std.testing.expectEqual(@as(u8, @intFromEnum(rules.BlockType.crushed_stone)), f.service.restoredPlayer(1).?.inventory.?);
+    try std.testing.expectEqual(@as(u8, @backingInt(rules.BlockType.crushed_stone)), f.service.restoredPlayer(1).?.inventory.?);
     try f.service.advanceTo(.{ .milliseconds = accepted.extraction_due_ms });
     try T.save(f);
     try f.reopen();
@@ -25601,15 +25609,15 @@ test "construction job exact claim protects player inventory while upper and adj
     try std.testing.expectEqual(.none, service.worker_state.blueprints.physicalAt(T.cell).material);
     try std.testing.expectError(error.TargetClaimed, service.tryStartConstructionJob(T.request(service, 2, 1, 0)));
     try std.testing.expectError(error.NoConstructionPlace, service.tryStartConstructionJob(T.request(service, 2, 1, 1)));
-    service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.planks);
+    service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.planks);
     service.processBlueprintFulfillment(.{ .client = &f.client, .request_id = 1, .operation = .{ .block = T.cell, .action = .{ .put = .planks }, .player = .{ .id = 1, .expected_sequence = 0 }, .blueprint = .{ .instance_id = 1, .cell_index = 0 } } });
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.planks)), service.players.get(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.planks)), service.players.get(1).?.inventory);
     try std.testing.expect(!service.worker_state.blueprints.instances.get(1).?.isFulfilled(0));
     try std.testing.expectEqual(.constraint_violation, f.client.pending.responses.items[0].operation.?.status);
     service.worker_state.time = .{ .milliseconds = job.arrival_ms + 1500 };
     service.processConstructionJobDeadlines();
     service.processBlueprintFulfillment(.{ .client = &f.client, .request_id = 2, .operation = .{ .block = .{ 10, 10, 71 }, .action = .{ .put = .planks }, .player = .{ .id = 1, .expected_sequence = 0 }, .blueprint = .{ .instance_id = 1, .cell_index = 2 } } });
-    try std.testing.expectEqual(@as(?u8, @intFromEnum(rules.BlockType.planks)), service.players.get(1).?.inventory);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.planks)), service.players.get(1).?.inventory);
     try std.testing.expect(!service.worker_state.blueprints.instances.get(1).?.isFulfilled(2));
     try seedQuarrySupportCell(service, .{ 9, 10, 71 }, .planks, true);
     service.processBlueprintFulfillment(.{ .client = &f.client, .request_id = 3, .operation = .{ .block = .{ 10, 10, 71 }, .action = .{ .put = .planks }, .player = .{ .id = 1, .expected_sequence = 0 }, .blueprint = .{ .instance_id = 1, .cell_index = 2 } } });
@@ -25787,7 +25795,7 @@ test "construction job earlier player fulfillment prevents dispatch without taki
     defer f.deinit();
     const service = &f.service;
     const request = T.request(service, 1, 1, 0);
-    service.players.getPtr(1).?.inventory = @intFromEnum(rules.BlockType.planks);
+    service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.planks);
     service.processBlueprintFulfillment(.{ .client = &f.client, .request_id = 1, .operation = .{ .block = T.cell, .action = .{ .put = .planks }, .player = .{ .id = 1, .expected_sequence = 0 }, .blueprint = .{ .instance_id = 1, .cell_index = 0 } } });
     try std.testing.expectEqual(@as(?u8, null), service.players.get(1).?.inventory);
     try std.testing.expectError(error.InvalidConstructionTarget, service.tryStartConstructionJob(request));
@@ -25839,7 +25847,7 @@ test "construction job many old failures cannot starve a younger ready site unde
     state.zones = .init(test_layout.size_in_blocks);
     const source = try state.warehouses.register(a, try f.base(T.pallet, .{ 5, 5 }), .planks);
     try state.warehouses.getPtr(source.identity).?.put(.planks, 150);
-    const cells = [_]rules.BlockType{.planks} ** 750;
+    const cells = @as([750]rules.BlockType, @splat(.planks));
     try installFulfillmentTestSite(state, a, .{ 10, 40, 64 }, .{ 5, 150, 1 }, &cells);
     for (0..30) |y| for (0..5) |x| try seedQuarrySupportCell(service, .{ 10 + @as(u32, @intCast(x)), 40 + @as(u32, @intCast(y)), 63 }, .stone, false);
     try state.blueprints.insertDefinition(a, .{ .id = 2, .owner = 1, .name = try a.dupe(u8, "Ready peer"), .definition = .{ .size = .{ 1, 1, 1 }, .cells = try a.dupe(rules.BlockType, &.{.planks}), .target_count = 1 } });
@@ -25925,7 +25933,7 @@ test "construction job explicit dispatch validates whole site range stock lifecy
     const T = ConstructionJobAuthorityTest;
     const a = std.testing.allocator;
     var f: WarehouseAuthorityFixture = undefined;
-    const cells = [_]rules.BlockType{.planks} ** 100;
+    const cells = @as([100]rules.BlockType, @splat(.planks));
     try T.direct(&f, .{ 100, 10, 70 }, .{ 100, 1, 1 }, &cells);
     defer f.deinit();
     const service = &f.service;
@@ -26018,7 +26026,7 @@ test "construction job rotated wrapped targets share the original footprint slot
     state.blueprints.deinit(a);
     state.blueprints = .{};
     const size: [3]u32 = .{ 4, 2, 1 };
-    const cells = [_]rules.BlockType{.planks} ** 8;
+    const cells = @as([8]rules.BlockType, @splat(.planks));
     try state.blueprints.insertDefinition(a, .{ .id = 1, .owner = 1, .name = try a.dupe(u8, "Rotated wrapped trip"), .definition = .{ .size = size, .cells = try a.dupe(rules.BlockType, &cells), .target_count = cells.len } });
     const width = test_layout.size_in_blocks[0];
     const instance = try state.blueprints.prepareInstance(a, &test_layout, 1, 1, 1, .{ width - 1, 10, 70 }, 1);
@@ -27964,10 +27972,10 @@ const AutomaticSharedStockTest = struct {
         while (sites.next()) |site| {
             const definition = f.store.blueprints.definitions.get(site.definition_id).?;
             const index = blueprint_runtime.definitionIndex(&f.layout, site.origin, definition.size, @intCast(site.rotation), cell) orelse continue;
-            if (definition.cells[index] == @intFromEnum(rules.BlockType.none)) continue;
+            if (definition.cells[index] == @backingInt(rules.BlockType.none)) continue;
             if (site.portionIndex(chunk_id)) |portion| if (site.portions[portion].terrain_revision != 0) continue;
             try std.testing.expect(site.isFulfilled(index));
-            try std.testing.expectEqual(@intFromEnum(rules.BlockType.planks), definition.cells[index]);
+            try std.testing.expectEqual(@backingInt(rules.BlockType.planks), definition.cells[index]);
             return;
         }
         // The committed chunk may still live in the WAL. readChunk deliberately
@@ -27978,7 +27986,7 @@ const AutomaticSharedStockTest = struct {
         try location.file.read(encoded, location.offset);
         var chunk = try format.decodeChunk(a, f.store.world_uuid, encoded, f.store.dimensions);
         defer chunk.deinit(a);
-        try std.testing.expectEqual(@intFromEnum(rules.BlockType.planks), chunk.blocks[transformations.index(split[1])]);
+        try std.testing.expectEqual(@backingInt(rules.BlockType.planks), chunk.blocks[transformations.index(split[1])]);
     }
 
     fn complete(f: *PersistenceFixture, source: warehouse_state.Record, delivery: Delivery) !void {
@@ -28040,7 +28048,7 @@ test "automatic shared stock gives a ten cell site and requester two of four sep
     const requester = try A.warehouse(client, .{ 84, 125, 49 }, .planks, .requesting);
     const origin: [3]u32 = .{ 20, 35, 49 };
     try C.foundation(client, origin, .{ 10, 1 });
-    const site = try C.apply(client, try C.definition(client, .{ 10, 1, 1 }, &(.{rules.BlockType.planks} ** 10)), origin);
+    const site = try C.apply(client, try C.definition(client, .{ 10, 1, 1 }, &(@as([10]rules.BlockType, @splat(.planks)))), origin);
     f.service.setClockPaused(false);
     try T.settle(f.service);
     var site_count: u16 = 0;
@@ -28088,7 +28096,7 @@ test "automatic shared stock rotates by site and requester object before normal 
     };
     const normal = try A.warehouse(client, .{ 45, 40, 49 }, .planks, .normal);
     const origins = [_][3]u32{ .{ 20, 10, 49 }, .{ 20, 20, 49 } };
-    const cells = [_]rules.BlockType{.planks} ** 10;
+    const cells = @as([10]rules.BlockType, @splat(.planks));
     var sites: [2]u64 = undefined;
     for (origins, 0..) |origin, index| {
         const width: u32 = if (index == 0) 10 else 3;
@@ -28097,7 +28105,7 @@ test "automatic shared stock rotates by site and requester object before normal 
     }
     f.service.setClockPaused(false);
     try T.settle(f.service);
-    var counts = [_]u16{0} ** 4;
+    var counts = @as([4]u16, @splat(0));
     for (1..9) |occasion| {
         const delivery = try T.restock(f, client, source, occasion);
         const slot: usize = if (delivery.work == .construction)
@@ -28272,7 +28280,7 @@ test "automatic shared stock preserves the actual nearest supplier with overlapp
         try W.put(client, requester, 3);
         const origin: [3]u32 = if (requester_has_nearer_source) .{ 20, 35, 49 } else .{ 20, 10, 49 };
         try C.foundation(client, origin, .{ 3, 1 });
-        const definition = try C.definition(client, .{ 3, 1, 1 }, &(.{rules.BlockType.planks} ** 3));
+        const definition = try C.definition(client, .{ 3, 1, 1 }, &(@as([3]rules.BlockType, @splat(.planks))));
         try std.testing.expectEqual(@as(u64, 1), construction_jobs.slotLimit(.{ 3, 1, 1 }));
         var site: u64 = 0;
         if (requester_has_nearer_source) site = try C.apply(client, definition, origin);

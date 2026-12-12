@@ -289,7 +289,7 @@ pub fn validateTopology(a: std.mem.Allocator, grid: TopologyGrid) TopologyError!
     @memset(visited, false);
     const queue = try a.alloc(usize, grid.columns.len);
     defer a.free(queue);
-    var owners = [_]bool{false} ** 256;
+    var owners = @as([256]bool, @splat(false));
     for (grid.columns, 0..) |column, start| {
         if (column.protected_water and column.isLand()) return error.ProtectedWaterLost;
         if (column.core and !column.isLand()) return error.MissingCore;
@@ -387,7 +387,7 @@ pub const SampleReport = struct {
 fn recordTemperateColumn(result: *SampleReport, e: environment.ColumnEnvironment) void {
     if (e.water_present or e.terrain_height < e.sea_level or e.climate != .temperate or e.mountain_strength != 0) return;
     const landform = e.temperate_landform orelse return;
-    const index = @intFromEnum(landform);
+    const index = @backingInt(landform);
     result.temperate_landforms[index] += 1;
     if (e.vegetation == .meadow or e.vegetation == .forest) {
         result.temperate_landform_vegetation[index][@intFromBool(e.vegetation == .forest)] += 1;
@@ -466,20 +466,20 @@ pub fn sampleEnvironment(prepared: *const generator.PreparedWorldGenerator, widt
         if (e.terrain_height >= e.sea_level) {
             result.land += 1;
             result.land_climate_belts[belt] += 1;
-            result.land_relief[@intFromEnum(e.relief)] += 1;
-            result.land_geology[@intFromEnum(e.geology)] += 1;
-            if (e.desert_biome) |biome| result.desert_biomes[@intFromEnum(biome)] += 1;
+            result.land_relief[@backingInt(e.relief)] += 1;
+            result.land_geology[@backingInt(e.geology)] += 1;
+            if (e.desert_biome) |biome| result.desert_biomes[@backingInt(biome)] += 1;
             recordTemperateColumn(&result, e);
             const top = e.terrain_height - @min(e.terrain_height, if (e.surface_cover == .sand) @as(u32, 5) else 0);
             const floor = prepared.deeprockThickness(x, y);
-            result.host_depth_by_relief_geology[@intFromEnum(e.relief)][@intFromEnum(e.geology)] += top - @min(top, floor);
+            result.host_depth_by_relief_geology[@backingInt(e.relief)][@backingInt(e.geology)] += top - @min(top, floor);
             if (e.landmass_id >= 128) result.island += 1 else result.mainland += 1;
         }
-        result.relief[@intFromEnum(e.relief)] += 1;
-        result.vegetation[@intFromEnum(e.vegetation)] += 1;
-        const desert_biome: u64 = if (e.desert_biome) |biome| @as(u64, @intFromEnum(biome)) + 1 else 0;
-        const temperate_landform: u64 = if (e.temperate_landform) |landform| @as(u64, @intFromEnum(landform)) + 1 else 0;
-        result.fingerprint = hash.mix(result.fingerprint ^ @as(u64, e.terrain_height) ^ (@as(u64, @intFromEnum(e.climate)) << 32) ^ (@as(u64, e.landmass_id) << 40) ^ (@as(u64, @intFromEnum(e.vegetation)) << 48) ^ (desert_biome << 56) ^ (temperate_landform << 58));
+        result.relief[@backingInt(e.relief)] += 1;
+        result.vegetation[@backingInt(e.vegetation)] += 1;
+        const desert_biome: u64 = if (e.desert_biome) |biome| @as(u64, @backingInt(biome)) + 1 else 0;
+        const temperate_landform: u64 = if (e.temperate_landform) |landform| @as(u64, @backingInt(landform)) + 1 else 0;
+        result.fingerprint = hash.mix(result.fingerprint ^ @as(u64, e.terrain_height) ^ (@as(u64, @backingInt(e.climate)) << 32) ^ (@as(u64, e.landmass_id) << 40) ^ (@as(u64, @backingInt(e.vegetation)) << 48) ^ (desert_biome << 56) ^ (temperate_landform << 58));
     };
     return result;
 }

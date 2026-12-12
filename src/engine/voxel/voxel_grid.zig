@@ -448,7 +448,7 @@ pub const VoxelGrid = struct {
                 const group: usize = @intFromBool(slope == null);
                 self.custom_upload.items[next[group]] = .{
                     .chunk_origin = chunk.chunk_origin,
-                    .direction = if (slope) |s| @intFromEnum(s.downhill) else 0,
+                    .direction = if (slope) |s| @backingInt(s.downhill) else 0,
                     .local_origin = .{ @floatFromInt(block.coords[0]), @floatFromInt(block.coords[1]), @floatFromInt(block.coords[2]) },
                     .adaptive = @intFromBool(slope == null),
                     .high = if (slope) |s| @floatCast(s.high) else 1,

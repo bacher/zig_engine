@@ -50,7 +50,7 @@ pub fn getFlags(masks: *const BoundaryMasks) @import("./world_chunk_data.zig").C
 pub fn extract(data: *const WorldChunkData) BoundaryMasks {
     var masks: BoundaryMasks = @splat(.{});
     for (std.enums.values(Side)) |side| {
-        const i = @intFromEnum(side);
+        const i = @backingInt(side);
         const axis = i / 2;
         for (0..CHUNK_SIZE) |row| {
             for (0..CHUNK_SIZE) |bit| {
@@ -68,7 +68,7 @@ pub fn extract(data: *const WorldChunkData) BoundaryMasks {
 /// Interior edits touch no planes; face, edge and corner edits touch one, two or three.
 pub fn update(masks: *BoundaryMasks, local: [3]u5, solid: bool) void {
     for (std.enums.values(Side)) |side| {
-        const i = @intFromEnum(side);
+        const i = @backingInt(side);
         if (local[i / 2] == (if (i % 2 == 0) @as(u5, 0) else CHUNK_SIZE - 1))
             masks[i].set(side, local, solid);
     }
@@ -87,16 +87,16 @@ test "boundary masks occupy 128 bytes per plane and preserve every face coordina
     }
     const masks = extract(&data);
     for (std.enums.values(Side)) |side| {
-        const axis = @intFromEnum(side) / 2;
+        const axis = @backingInt(side) / 2;
         for (0..CHUNK_SIZE) |a| {
             for (0..CHUNK_SIZE) |b| {
                 var local: [3]u5 = undefined;
-                local[axis] = if (@intFromEnum(side) % 2 == 0) 0 else CHUNK_SIZE - 1;
+                local[axis] = if (@backingInt(side) % 2 == 0) 0 else CHUNK_SIZE - 1;
                 local[(axis + 1) % 3] = @intCast(a);
                 local[(axis + 2) % 3] = @intCast(b);
                 const expected = data.blocks[local[2]][local[1]][local[0]] != .none;
-                try std.testing.expectEqual(expected, masks[@intFromEnum(side)].contains(side, local));
-                try std.testing.expectEqual(expected, masks[@intFromEnum(side)].contains(side.getOpposite(), local));
+                try std.testing.expectEqual(expected, masks[@backingInt(side)].contains(side, local));
+                try std.testing.expectEqual(expected, masks[@backingInt(side)].contains(side.getOpposite(), local));
             }
         }
     }

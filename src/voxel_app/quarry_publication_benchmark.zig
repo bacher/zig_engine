@@ -44,7 +44,7 @@ fn p(values: []const i96, percentile: usize) i96 {
 }
 
 test "regional quarry publication scale benchmark" {
-    if (@import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
+    if (@import("builtin").mode != .fast) return error.SkipZigTest;
     std.debug.print("regional_scale_after synthetic=true zig={s} arch={s} os={s} record_bytes={d} change_bytes={d} envelope_bytes={d} directory_slot_bytes={d} cursor_bytes={d} client_region_bytes={d} client_page_bytes={d} package_header_bytes={d} maximum_task_package_bytes={d}\n", .{
         @import("builtin").zig_version_string, @tagName(@import("builtin").cpu.arch), @tagName(@import("builtin").os.tag), @sizeOf(stream.Record), @sizeOf(stream.Change), @sizeOf(stream.Update), @sizeOf(stream.Page), @sizeOf(stream.Cursor), @sizeOf(client_module.Region), @sizeOf(client_module.Page), @sizeOf(service.ResponsePackage), @sizeOf(service.ResponsePackage) + stream.maximum_payload_bytes,
     });

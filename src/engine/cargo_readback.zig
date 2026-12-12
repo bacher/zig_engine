@@ -40,7 +40,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse) !voi
     defer reference.deinit(gctx);
 
     const zstbi = @import("zstbi");
-    zstbi.init(std.testing.io, allocator);
+    try zstbi.init(allocator);
     defer zstbi.deinit();
     var image = try @import("gltf_loader").StbiWrapper.loadTextureData(allocator, "content/minecraft.png", .{});
     defer image.deinit();
@@ -200,8 +200,8 @@ fn checkDepthAndCoexistence(fixture: *Fixture, camera: *const Camera, center: [3
     // One cached miniature sits inside the flying cube; the second remains
     // visible beside it. A selected capture frame exercises its own pipelines.
     try fixture.scenery.replaceMiniatureChunk(fixture.gctx, 1, .{ 2, 2, 2 }, 1, &.{
-        .{ .local = .{ 0, 5, 1 }, .material = @intFromEnum(BlockType.planks) },
-        .{ .local = .{ 2, 5, 1 }, .material = @intFromEnum(BlockType.rebar) },
+        .{ .local = .{ 0, 5, 1 }, .material = @backingInt(BlockType.planks) },
+        .{ .local = .{ 2, 5, 1 }, .material = @backingInt(BlockType.rebar) },
     });
     defer fixture.scenery.clearMiniatures(fixture.gctx);
     var frames: std.ArrayList(blueprint.Instance) = .empty;

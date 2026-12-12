@@ -4,13 +4,13 @@ const BindGroup = @import("../bind_group.zig").BindGroup;
 
 /// Keep the field order in sync with shaders/block_outline.wgsl.
 pub const GPU_Instance = extern struct {
-    clip_from_block: zmath.Mat,
-    block_from_clip: zmath.Mat,
+    clip_from_block: [4][4]f32 align(16),
+    block_from_clip: [4][4]f32 align(16),
     /// Viewport xy, stroke width, and a bit mask of camera-facing cube faces.
-    stroke: zmath.Vec,
-    color: zmath.Vec = .{ 0, 1, 0, 1 },
+    stroke: [4]f32 align(16),
+    color: [4]f32 align(16) = .{ 0, 1, 0, 1 },
     /// x: surface depth correction; y: eligible face mask; zw: reserved.
-    parameters: zmath.Vec = .{ 1, 63, 0, 0 },
+    parameters: [4]f32 align(16) = .{ 1, 63, 0, 0 },
 };
 
 /// 64 application overlays plus an optional ordinary focused cell.

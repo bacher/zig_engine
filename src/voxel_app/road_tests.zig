@@ -334,7 +334,7 @@ test "country roads form only 4 through 12 sections with saved orientation in ev
                 try std.testing.expectEqual(direction, current.slope.downhill);
                 try std.testing.expectApproxEqAbs(1 - @as(f64, @floatFromInt(i)) / @as(f64, @floatFromInt(n)), current.slope.high, 1e-10);
                 const coords, const local = world.splitBlockCoords(storage(&fixture, member));
-                try std.testing.expectEqual(@as(u8, 255), @intFromEnum(fixture.world.getChunk(coords).?.content.getBlock(local)));
+                try std.testing.expectEqual(@as(u8, 255), @backingInt(fixture.world.getChunk(coords).?.content.getBlock(local)));
             }
         }
     }
@@ -550,7 +550,7 @@ test "custom cells keep neighboring ordinary faces and produce separate draw rec
     const coords, const local = world.splitBlockCoords(storage(&fixture, .{ 0, 0, 0 }));
     const chunk = fixture.world.getChunk(coords).?;
     const side = engine.voxel_chunk.Side;
-    try std.testing.expect(!chunk.boundaries[@intFromEnum(side.left)].contains(.left, local));
+    try std.testing.expect(!chunk.boundaries[@backingInt(side.left)].contains(.left, local));
     var surface = @import("world_engine_glue.zig").extractChunkGeometry(std.testing.allocator, chunk, @splat(.{}));
     defer surface.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), surface.custom_blocks.items.len);
@@ -558,10 +558,10 @@ test "custom cells keep neighboring ordinary faces and produce separate draw rec
     // The ordinary block is in the adjacent chunk and must expose its right face.
     const other_coords, _ = world.splitBlockCoords(storage(&fixture, .{ -1, 0, 0 }));
     var neighbors: @import("boundary_mask.zig").BoundaryMasks = @splat(.{});
-    neighbors[@intFromEnum(side.right)] = chunk.boundaries[@intFromEnum(side.left)];
+    neighbors[@backingInt(side.right)] = chunk.boundaries[@backingInt(side.left)];
     var ordinary = @import("world_engine_glue.zig").extractChunkGeometry(std.testing.allocator, fixture.world.getChunk(other_coords).?, neighbors);
     defer ordinary.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(usize, 1), ordinary.blocks_grouped_by_side[@intFromEnum(side.right)].items.len);
+    try std.testing.expectEqual(@as(usize, 1), ordinary.blocks_grouped_by_side[@backingInt(side.right)].items.len);
 }
 
 test "grounded walking follows road surfaces uphill and downhill without climbing" {

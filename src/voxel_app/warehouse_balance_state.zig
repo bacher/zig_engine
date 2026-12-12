@@ -16,7 +16,7 @@ pub const Pair = struct {
 
     pub fn less(a: Identity, b: Identity) bool {
         if (a.world_session != b.world_session) return a.world_session < b.world_session;
-        if (a.kind != b.kind) return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+        if (a.kind != b.kind) return @backingInt(a.kind) < @backingInt(b.kind);
         if (a.id != b.id) return a.id < b.id;
         return a.lifetime < b.lifetime;
     }

@@ -30,7 +30,7 @@ pub fn tryExtractChunkSurfaceDataWithClimate(allocator: std.mem.Allocator, conte
                 if (!block.occludesFaces()) continue;
                 const local = [3]u5{ @intCast(x), @intCast(y), @intCast(z) };
                 for (std.enums.values(voxel.Side)) |side| {
-                    const index = @intFromEnum(side);
+                    const index = @backingInt(side);
                     const axis = index / 2;
                     const positive = index % 2 == 1;
                     var adjacent = local;
@@ -100,7 +100,7 @@ test "column climate changes covered soil appearance without changing saved mate
     climate[5] = @splat(.frozen);
     var surface = try tryExtractChunkSurfaceDataWithClimate(allocator, .{ .blocks = &data }, @splat(.{}), &climate);
     defer surface.deinit(allocator);
-    const tops = surface.blocks_grouped_by_side[@intFromEnum(voxel.Side.top)].items;
+    const tops = surface.blocks_grouped_by_side[@backingInt(voxel.Side.top)].items;
     for (appearances, 0..) |appearance, i| {
         try std.testing.expectEqual(appearance, tops[i].block_type);
         try std.testing.expectEqual(voxel.BlockType.grass, data.blocks[2][3][i * 2]);
@@ -115,17 +115,17 @@ test "neighbor masks cull matching faces and retain real exterior surfaces" {
     const WorldChunkData = @import("./world_chunk_data.zig").WorldChunkData;
     var solid = WorldChunkData.initSolid();
     var neighbors: BoundaryMasks = @splat(.{});
-    neighbors[@intFromEnum(voxel.Side.left)] = .{ .rows = @splat(std.math.maxInt(u32)) };
-    neighbors[@intFromEnum(voxel.Side.top)] = .{ .rows = @splat(std.math.maxInt(u32)) };
+    neighbors[@backingInt(voxel.Side.left)] = .{ .rows = @splat(std.math.maxInt(u32)) };
+    neighbors[@backingInt(voxel.Side.top)] = .{ .rows = @splat(std.math.maxInt(u32)) };
     var surface = extractChunkSurfaceData(allocator, .{ .blocks = &solid }, neighbors);
     defer surface.deinit(allocator);
     for (surface.blocks_grouped_by_side, 0..) |faces, i| {
-        const expected: usize = if (i == @intFromEnum(voxel.Side.left) or i == @intFromEnum(voxel.Side.top)) 0 else CHUNK_SIZE * CHUNK_SIZE;
+        const expected: usize = if (i == @backingInt(voxel.Side.left) or i == @backingInt(voxel.Side.top)) 0 else CHUNK_SIZE * CHUNK_SIZE;
         try std.testing.expectEqual(expected, faces.items.len);
     }
     var neighbor = WorldChunkData.initSolid();
     neighbor.blocks[7][8][CHUNK_SIZE - 1] = .none;
-    neighbors[0] = @import("./boundary_mask.zig").extract(&neighbor)[@intFromEnum(voxel.Side.right)];
+    neighbors[0] = @import("./boundary_mask.zig").extract(&neighbor)[@backingInt(voxel.Side.right)];
     var opened = extractChunkSurfaceData(allocator, .{ .blocks = &solid }, neighbors);
     defer opened.deinit(allocator);
     try std.testing.expectEqual(1, opened.blocks_grouped_by_side[0].items.len);

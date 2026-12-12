@@ -18,7 +18,7 @@ const compute =
 const Result = extern struct { color: [4]f32, uv: [2]f32, padding: [2]f32 };
 
 pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
-    const count: usize = (@intFromEnum(voxel.RenderMaterial.grass_frozen) + 1) * 6;
+    const count: usize = (@backingInt(voxel.RenderMaterial.grass_frozen) + 1) * 6;
     const bytes = count * @sizeOf(Result);
     const source = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ compute;
     const shader = zgpu.createWgslShaderModule(device, source, "material_readback");
@@ -57,21 +57,21 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
     for (results, 0..) |result, i| {
         const material = i / 6;
         const side = i % 6;
-        if (material == @intFromEnum(voxel.RenderMaterial.water)) {
+        if (material == @backingInt(voxel.RenderMaterial.water)) {
             try std.testing.expectEqual(@as(f32, 1), result.color[3]);
             try std.testing.expect(result.color[2] > result.color[1] and result.color[1] > result.color[0]);
-        } else if (material == @intFromEnum(voxel.RenderMaterial.leaves)) {
+        } else if (material == @backingInt(voxel.RenderMaterial.leaves)) {
             try std.testing.expectEqual(@as(f32, 1), result.color[3]);
             try std.testing.expect(result.color[1] > result.color[0] and result.color[1] > result.color[2]);
-        } else if (material >= @intFromEnum(voxel.RenderMaterial.metal_ore) and material <= @intFromEnum(voxel.RenderMaterial.deeprock)) {
+        } else if (material >= @backingInt(voxel.RenderMaterial.metal_ore) and material <= @backingInt(voxel.RenderMaterial.deeprock)) {
             try std.testing.expectEqual(@as(f32, 1), result.color[3]);
         } else {
             try std.testing.expectEqual(@as(f32, 0), result.color[3]);
         }
-        if (material == @intFromEnum(voxel.RenderMaterial.grass_steppe) and side == 5) {
+        if (material == @backingInt(voxel.RenderMaterial.grass_steppe) and side == 5) {
             try std.testing.expect(result.color[0] > result.color[1] and result.color[1] > result.color[2]);
         }
-        if (material == @intFromEnum(voxel.RenderMaterial.grass_frozen)) {
+        if (material == @backingInt(voxel.RenderMaterial.grass_frozen)) {
             const expected: [2]f32 = if (side == 5) .{ 0, 4 * 0.046875 } else .{ 2 * 0.046875, 0 };
             try std.testing.expectEqualSlices(f32, &expected, &result.uv);
         }

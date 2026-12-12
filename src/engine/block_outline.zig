@@ -95,8 +95,8 @@ pub fn focusedInstance(camera: *const Camera, block: [3]u32, viewport: @Vector(2
     const transform = clipFromPosition(camera, position);
     const eye = chunks.getLocalPosition(camera.position) - position;
     return .{
-        .clip_from_block = transform,
-        .block_from_clip = zmath.inverse(transform),
+        .clip_from_block = @bitCast(transform),
+        .block_from_clip = @bitCast(zmath.inverse(transform)),
         .stroke = .{ viewport[0], viewport[1], width_pixels, @floatFromInt(faceMask(eye)) },
     };
 }
@@ -107,8 +107,8 @@ pub fn overlayInstance(camera: *const Camera, overlay: Overlay, viewport: @Vecto
     const transform = clipFromPosition(camera, position);
     const eye = chunks.getLocalPosition(camera.position) - position;
     return .{
-        .clip_from_block = transform,
-        .block_from_clip = zmath.inverse(transform),
+        .clip_from_block = @bitCast(transform),
+        .block_from_clip = @bitCast(zmath.inverse(transform)),
         .stroke = .{ viewport[0], viewport[1], width_pixels, 63 },
         .color = overlay.color,
         .parameters = if (overlay.occupied) .{ 1, @floatFromInt(faceMask(eye)), 0, 0 } else @splat(0),

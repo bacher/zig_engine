@@ -864,7 +864,7 @@ test "quarry supply scoped discovery deduplicates multi-chunk warehouses includi
 }
 
 test "construction supply nearest lookup measurement" {
-    if (@import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
+    if (@import("builtin").mode != .fast) return error.SkipZigTest;
     const a = std.heap.smp_allocator;
     const io = std.testing.io;
     const Case = struct { name: []const u8, count: usize, size: Cell, bounds: zones.Bounds, first: Cell, columns: usize, pitch: u32, footprint: [2]u8 = .{ 1, 1 } };

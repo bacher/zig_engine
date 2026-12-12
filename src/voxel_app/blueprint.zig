@@ -429,7 +429,7 @@ fn compileTest(size: Size, cells: []const BlockType) !CompileResult {
 }
 
 test "compiler normalizes all source contents and compacts immutable x-fastest definitions" {
-    var source = [_]BlockType{.none} ** 27;
+    var source = @as([27]BlockType, @splat(.none));
     source[13] = .stone;
     var result = try compileTest(.{ 3, 3, 3 }, &source);
     try std.testing.expect(result == .valid);
@@ -473,7 +473,7 @@ test "laterally supported blueprint planks retain soil beneath them" {
 
 test "grass normalization certifies stacked soil on a six-cell footprint" {
     for ([_]BlockType{ .dirt, .grass }) |earth| {
-        var source = [_]BlockType{.none} ** 18;
+        var source = @as([18]BlockType, @splat(.none));
         @memset(source[3..9], earth);
         source[13] = earth;
         var result = try compileTest(.{ 3, 3, 2 }, &source);
@@ -486,18 +486,18 @@ test "grass normalization certifies stacked soil on a six-cell footprint" {
 }
 
 test "six stone cells pass and seven reject without introducing reinforced material" {
-    var six = try compileTest(.{ 1, 1, 6 }, &([_]BlockType{.stone} ** 6));
+    var six = try compileTest(.{ 1, 1, 6 }, &(@as([6]BlockType, @splat(.stone))));
     try std.testing.expect(six == .valid);
     defer six.valid.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 0), six.valid.substituted_count);
-    const seven = try compileTest(.{ 1, 1, 7 }, &([_]BlockType{.stone} ** 7));
+    const seven = try compileTest(.{ 1, 1, 7 }, &(@as([7]BlockType, @splat(.stone))));
     try std.testing.expectEqual(rules.Reason.crushed_column, seven.invalid.failure.?.reason);
     try std.testing.expectEqual(@as(u32, 7), seven.invalid.actual);
     try std.testing.expectEqual(@as(u16, 7), seven.invalid.highlight_count);
 }
 
 test "reinforced conflict permits only its necessary downward concrete cascade" {
-    var source = [_]BlockType{.stone} ** 8;
+    var source = @as([8]BlockType, @splat(.stone));
     source[7] = .rebar;
     var result = try compileTest(.{ 1, 1, 8 }, &source);
     try std.testing.expect(result == .valid);
@@ -506,7 +506,7 @@ test "reinforced conflict permits only its necessary downward concrete cascade" 
     for (result.valid.definition.cells[0..7]) |material| try std.testing.expectEqual(BlockType.reinforced_concrete, material);
     try std.testing.expectEqual(BlockType.rebar, result.valid.definition.cells[7]);
     try std.testing.expectEqual(BlockType.stone, source[0]);
-    var unrelated = [_]BlockType{.none} ** 21;
+    var unrelated = @as([21]BlockType, @splat(.none));
     for (0..7) |z| unrelated[z * 3] = .stone;
     unrelated[2] = .rebar;
     const rejected = try compileTest(.{ 3, 1, 7 }, &unrelated);
@@ -514,7 +514,7 @@ test "reinforced conflict permits only its necessary downward concrete cascade" 
 }
 
 test "valid platforms and independent lateral routes perform no concrete substitutions" {
-    var source = [_]BlockType{.none} ** 8;
+    var source = @as([8]BlockType, @splat(.none));
     source[0] = .crushed_stone;
     source[1] = .rebar;
     source[2] = .rebar;
@@ -526,7 +526,7 @@ test "valid platforms and independent lateral routes perform no concrete substit
     defer lateral.valid.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u32, 0), lateral.valid.substituted_count);
     try std.testing.expectEqual(BlockType.crushed_stone, lateral.valid.definition.cells[0]);
-    var platform = [_]BlockType{.crushed_stone} ** 36;
+    var platform = @as([36]BlockType, @splat(.crushed_stone));
     @memset(platform[27..], .none);
     platform[31] = .rebar;
     var supported = try compileTest(.{ 3, 3, 4 }, &platform);
@@ -536,7 +536,7 @@ test "valid platforms and independent lateral routes perform no concrete substit
 }
 
 test "conversion inherits mineral height 20 and prioritizes low supports at height 21" {
-    var source = [_]BlockType{.stone} ** 21;
+    var source = @as([21]BlockType, @splat(.stone));
     source[19] = .rebar;
     var twenty = try compileTest(.{ 1, 1, 20 }, source[0..20]);
     try std.testing.expect(twenty == .valid);
@@ -655,7 +655,7 @@ test "cancelled compilation releases allocations without publishing a candidate"
 }
 
 test "isolated virtual platforms agree across qualifying materials and never wrap geometry" {
-    var cells = [_]BlockType{.rebar} ** 20;
+    var cells = @as([20]BlockType, @splat(.rebar));
     var isolated = Isolated.init(.{ 1, 1, 20 }, &cells);
     for ([_]BlockType{ .stone, .dirt, .grass, .clay, .crushed_stone, .reinforced_concrete }) |material| {
         isolated.virtual_material = material;
@@ -670,7 +670,7 @@ test "isolated virtual platforms agree across qualifying materials and never wra
 }
 
 fn allocationFailureFixture(allocator: std.mem.Allocator) !void {
-    var source = [_]BlockType{.stone} ** 8;
+    var source = @as([8]BlockType, @splat(.stone));
     source[7] = .rebar;
     var result = try compile(allocator, .{ .size = .{ 1, 1, 8 }, .cells = &source }, .{ .horizontal_limit = 31 });
     if (result != .valid) return error.TestUnexpectedResult;
@@ -711,7 +711,7 @@ test "cancellation after helper allocations frees detached contents cache and ca
             std.testing.allocator.rawFree(memory, alignment, ra);
         }
     };
-    var source = [_]BlockType{.stone} ** 8;
+    var source = @as([8]BlockType, @splat(.stone));
     source[7] = .rebar;
     for (1..5) |trigger| {
         var token = std.atomic.Value(bool).init(false);

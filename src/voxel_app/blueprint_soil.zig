@@ -68,7 +68,7 @@ pub fn prepare(allocator: std.mem.Allocator, layout: *const engine.WorldLayout, 
         });
         const entry = try result.cancel_grow.getOrPut(allocator, id);
         if (!entry.found_existing) {
-            entry.value_ptr.* = .initEmpty();
+            entry.value_ptr.* = .empty;
             try result.chunk_ids.append(allocator, id);
         }
         if (change.cancel_grow) entry.value_ptr.set(transformations.index(.{ @truncate(block[0]), @truncate(block[1]), @truncate(block[2]) }));

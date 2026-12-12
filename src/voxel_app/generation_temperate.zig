@@ -141,7 +141,7 @@ test "temperate grades remain bounded through both selector transitions" {
             const x: u32 = @intCast(h % width);
             const y: u32 = @intCast((h >> 32) % 65536);
             const a = sample(seed, x, y, width, 1024);
-            landform_counts[@intFromEnum(a.landform)] += 1;
+            landform_counts[@backingInt(a.landform)] += 1;
             transition_counts[0] += @intFromBool(a.weights_q16[0] > 0 and a.weights_q16[0] < unit);
             transition_counts[1] += @intFromBool(a.weights_q16[2] > 0 and a.weights_q16[2] < unit);
             for ([_][2]u32{ .{ (x + 1) % width, y }, .{ x, y + 1 } }) |point| {
@@ -164,7 +164,7 @@ test "temperate selector targets a soft fifty thirty twenty ensemble mix" {
             const x: u32 = @intCast(ix * width / 64 + 17);
             const y: u32 = @intCast(iy * (width / 2) / 32 + 29);
             const result = sample(seed, x, y, width, 1024);
-            counts[@intFromEnum(result.landform)] += 1;
+            counts[@backingInt(result.landform)] += 1;
         };
         const count = 32 * 32 * 64;
         for (counts, [_]usize{ 50, 30, 20 }) |actual, target| {

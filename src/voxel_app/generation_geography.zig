@@ -489,8 +489,8 @@ test "mountain uplift fades at both polar boundaries in X and Y" {
 
 test "internal macro joins and wrapped mainland joins have no height cliff" {
     for (0..2) |fixture| {
-        var owners = [_]u8{0} ** 64;
-        var coarse = [_]u16{0} ** 64;
+        var owners = @as([64]u8, @splat(0));
+        var coarse = @as([64]u16, @splat(0));
         for (2..6) |y| for (0..4) |column| {
             const x = (column + (if (fixture == 0) @as(usize, 2) else 6)) % 8;
             owners[y * 8 + x] = 1;
@@ -548,7 +548,7 @@ test "cost limited continents are deterministic connected separated and vary in 
         }
         // An independent cardinal graph walk checks each owner reaches its root.
         for (first.core_seeds[0..first.continent_count], 0..) |root, owner_index| {
-            var visited = [_]bool{false} ** 256;
+            var visited = @as([256]bool, @splat(false));
             var queue: [256]u32 = undefined;
             const start = root[1] * mw + root[0];
             queue[0] = start;
@@ -751,8 +751,8 @@ test "shared bilinear coast extension has bounded interior and capped gradients"
 }
 
 test "gentle mountain feet retain climate cover and upper faces expose stone" {
-    var owners = [_]u8{1} ** 64;
-    var coasts = [_]u16{6} ** 64;
+    var owners = @as([64]u8, @splat(1));
+    var coasts = @as([64]u16, @splat(6));
     var g = Geography{ .seed = 12345, .width = 1024, .height = 1024, .depth = 1024, .sea_level = 512, .continent_count = 1, .island_count = 0, .macro_width = 8, .macro_height = 8, .owners = &owners, .coastal_distance = &coasts };
     try g.prepareCoast(std.testing.allocator);
     defer g.coast_field.deinit(std.testing.allocator);

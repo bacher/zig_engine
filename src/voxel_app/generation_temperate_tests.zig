@@ -202,8 +202,8 @@ test "temperate integration forests cross landforms and mountain classification 
         const a = g.at(.temperate, x, y);
         const landform = a.temperate_landform orelse continue;
         switch (a.vegetation) {
-            .forest => forest[@intFromEnum(landform)] += 1,
-            .meadow => meadow[@intFromEnum(landform)] += 1,
+            .forest => forest[@backingInt(landform)] += 1,
+            .meadow => meadow[@backingInt(landform)] += 1,
             else => return error.UnexpectedTemperateVegetation,
         }
         const b = g.at(.temperate, x + 128, y);

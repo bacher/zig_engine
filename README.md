@@ -4,7 +4,9 @@ A Zig 3D engine with a demo application and a voxel-world application. The engin
 
 ## Build and run
 
-The package declares Zig 0.16.0 as its minimum version. External dependencies are pinned in `build.zig.zon`; the glTF loader is a local package.
+This migration branch targets Zig 0.17.1. Both applications build and GPU validation passes. A local array adapter in the cancellation regression test works around a known standard-library allocation bug; see the [migration report and standalone reproducer](docs/validation/zig-017-migration.md) for validation status.
+
+Dependencies are pinned in `build.zig.zon`, including temporary `bacher/zgpu` and `bacher/zgui` forks. The glTF loader uses the ported local `gltf_loader/` package. No external checkout or `--fork` option is required. `upgrade-deps.sh` refreshes these explicit pins; change revisions deliberately after validation.
 
 ```shell
 zig build             # Build/install the library, both applications, and content

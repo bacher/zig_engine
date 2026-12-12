@@ -106,9 +106,9 @@ fn encodePairs(a: std.mem.Allocator, bytes: []u8, state: *const model.State, ids
         if (first >= second) return error.InvalidBalancePair;
         if (encoding.dense) {
             const index = pairIndex(ids.len, first, second);
-            bytes[index / 4] |= @as(u8, @intFromEnum(direction)) << @as(u3, @intCast(index % 4 * 2));
+            bytes[index / 4] |= @as(u8, @backingInt(direction)) << @as(u3, @intCast(index % 4 * 2));
         } else {
-            sparse[count] = @as(u32, @intCast(first)) << 13 | @as(u32, @intCast(second)) << 1 | (@intFromEnum(direction) - 1);
+            sparse[count] = @as(u32, @intCast(first)) << 13 | @as(u32, @intCast(second)) << 1 | (@backingInt(direction) - 1);
         }
         count += 1;
     }
@@ -150,14 +150,14 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
         putIdentity(bytes, &pos, record.identity);
         for (record.geometry.origin) |coordinate| format.put(u32, bytes, &pos, coordinate);
         inline for (.{ "xmin", "xmax", "ymin", "ymax" }) |field| format.put(i8, bytes, &pos, @field(record.geometry.bounds, field));
-        format.put(u8, bytes, &pos, @intFromEnum(record.material));
+        format.put(u8, bytes, &pos, @backingInt(record.material));
         format.put(u16, bytes, &pos, record.stock);
         format.put(u16, bytes, &pos, record.incoming);
         format.put(u8, bytes, &pos, record.active);
         format.put(u8, bytes, &pos, @intFromBool(record.enabled));
         format.put(u32, bytes, &pos, record.obligations);
         format.put(u64, bytes, &pos, record.revision);
-        format.put(u8, bytes, &pos, @intFromEnum(record.role));
+        format.put(u8, bytes, &pos, @backingInt(record.role));
         format.put(u64, bytes, &pos, record.next_warehouse_dispatch_ms);
     }
     for (tasks) |id| {
@@ -166,16 +166,16 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
         format.put(u8, bytes, &pos, if (task.warehouseHaulSchedule() != null) 3 else if (task.constructionSchedule() != null) 2 else if (task.quarrySchedule() != null) 1 else 0);
         putIdentity(bytes, &pos, task.intent.source);
         putIdentity(bytes, &pos, task.intent.destination);
-        format.put(u8, bytes, &pos, @intFromEnum(task.intent.material));
+        format.put(u8, bytes, &pos, @backingInt(task.intent.material));
         format.put(u16, bytes, &pos, task.intent.quantity);
         format.put(u16, bytes, &pos, task.cargo);
         format.put(u16, bytes, &pos, task.remaining_promise);
         if (task.quarrySchedule()) |job| {
-            format.put(u8, bytes, &pos, @intFromEnum(job.source_material));
+            format.put(u8, bytes, &pos, @backingInt(job.source_material));
             for (job.source_cell) |coordinate| format.put(u32, bytes, &pos, coordinate);
             for (job.endpoint) |coordinate| format.put(u32, bytes, &pos, coordinate);
             inline for (.{ "actual_start_ms", "assigned_start_ms", "extraction_due_ms", "arrival_due_ms", "haul_ms", "food_cost" }) |field| format.put(u64, bytes, &pos, @field(job, field));
-            format.put(u8, bytes, &pos, @intFromEnum(job.phase));
+            format.put(u8, bytes, &pos, @backingInt(job.phase));
         } else if (task.constructionSchedule()) |job| {
             for (job.target_cell) |coordinate| format.put(u32, bytes, &pos, coordinate);
             format.put(u32, bytes, &pos, job.cell_index);
@@ -203,7 +203,7 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
 fn readMaterial(reader: *format.Reader) !model.BlockType {
     const raw = try reader.int(u8);
     if (!format.validBlockMaterial(raw)) return error.InvalidWarehouse;
-    const material: model.BlockType = @enumFromInt(raw);
+    const material: model.BlockType = @fromBackingInt(@intCast(raw));
     if (!material.canStoreInWarehouse()) return error.InvalidWarehouse;
     return material;
 }
@@ -320,7 +320,7 @@ fn readWarehouse(reader: *format.Reader, session: u64, header: Header) !model.Re
     record.obligations = try reader.int(u32);
     record.revision = try reader.int(u64);
     if (header.has_roles) {
-        record.role = @enumFromInt(try reader.int(u8));
+        record.role = @fromBackingInt(@intCast(try reader.int(u8)));
         if (!record.role.isValid()) return error.InvalidRole;
     }
     if (header.has_warehouse_hauls) record.next_warehouse_dispatch_ms = try reader.int(u64);
@@ -343,7 +343,7 @@ fn readDelivery(reader: *format.Reader, session: u64, header: Header) !deliverie
         const raw = try reader.int(u8);
         if (!format.validBlockMaterial(raw)) return error.InvalidWarehouse;
         var job: quarry_jobs.Schedule = undefined;
-        job.source_material = @enumFromInt(raw);
+        job.source_material = @fromBackingInt(@intCast(raw));
         for (&job.source_cell) |*coordinate| coordinate.* = try reader.int(u32);
         for (&job.endpoint) |*coordinate| coordinate.* = try reader.int(u32);
         inline for (.{ "actual_start_ms", "assigned_start_ms", "extraction_due_ms", "arrival_due_ms", "haul_ms", "food_cost" }) |field| @field(job, field) = try reader.int(u64);
@@ -1010,7 +1010,7 @@ fn quarryRoundtrip(a: std.mem.Allocator, malformed_checks: bool) !void {
         malformed[start + 8] = 4; // Unknown delivery kind.
         try std.testing.expectError(error.InvalidWarehouse, decodeState(a, malformed, state.world_size, 9, .{}));
         @memcpy(malformed, bytes);
-        malformed[start + 48] = @intFromEnum(model.BlockType.water);
+        malformed[start + 48] = @backingInt(model.BlockType.water);
         try std.testing.expectError(error.InvalidJobSchedule, decodeState(a, malformed, state.world_size, 9, .{}));
         @memcpy(malformed, bytes);
         malformed[start + 121] = 2;
@@ -1320,7 +1320,7 @@ test "warehouse codec material bytes accept only supported cargo including raw r
         const bytes = [_]u8{@intCast(raw)};
         var reader: format.Reader = .{ .bytes = &bytes };
         switch (raw) {
-            2, 5, 6, 8...14, 16...19, 23 => try std.testing.expectEqual(raw, @intFromEnum(try readMaterial(&reader))),
+            2, 5, 6, 8...14, 16...19, 23 => try std.testing.expectEqual(raw, @backingInt(try readMaterial(&reader))),
             else => try std.testing.expectError(error.InvalidWarehouse, readMaterial(&reader)),
         }
     }
@@ -1764,7 +1764,7 @@ test "warehouse balance sparse and dense images reject invalid directions paddin
         changed[payload] = if (count == 2) 2 else bytes[payload] ^ 1;
         try expectImageError(error.InvalidBalancePair, changed, state.world_size);
         @memcpy(changed, bytes);
-        changed[header_size + legacy_record_size] = @intFromEnum(model.Role.requesting);
+        changed[header_size + legacy_record_size] = @backingInt(model.Role.requesting);
         try expectImageError(error.InvalidBalancePair, changed, state.world_size);
         @memcpy(changed, bytes);
         changed[header_size + 37] = 0; // Zero-active endpoint.

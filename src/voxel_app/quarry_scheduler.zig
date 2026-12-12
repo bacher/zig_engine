@@ -65,7 +65,7 @@ pub const Attempt = union(enum) {
 pub const Wait = enum(u8) { idle, ready, read, retry, capacity, failed };
 pub const OfferQuery = struct { destination: warehouses.Identity, cursor: usize = 0 };
 pub const OfferStep = union(enum) { candidate: jobs.Start, skipped, done };
-const wait_count = @typeInfo(Wait).@"enum".fields.len;
+const wait_count = @typeInfo(Wait).@"enum".field_names.len;
 const Queue = struct { head: u32 = nil, tail: u32 = nil };
 const Link = struct { linked: bool = false, previous: u32 = nil, next: u32 = nil };
 const Source = struct {
@@ -87,8 +87,8 @@ const Quarry = struct {
     sources: std.ArrayList(Source) = .empty,
     heads: [material_count]u32 = @splat(nil),
     tails: [material_count]u32 = @splat(nil),
-    seen: Materials = .initEmpty(),
-    awake: Materials = .initEmpty(),
+    seen: Materials = .empty,
+    awake: Materials = .empty,
     material_cursor: usize = 0,
     queue: Wait = .idle,
     ready_stamp_ms: u64 = 0,
@@ -113,8 +113,8 @@ const Quarry = struct {
         self.sources.clearRetainingCapacity();
         self.heads = @splat(nil);
         self.tails = @splat(nil);
-        self.seen = .initEmpty();
-        self.awake = .initEmpty();
+        self.seen = .empty;
+        self.awake = .empty;
     }
 
     fn append(self: *Quarry, a: std.mem.Allocator, cell: zones.Cell, material: Material) !void {
@@ -295,7 +295,7 @@ pub const Scheduler = struct {
         if (id == 0 or id > self.quarries.items.len) return; // Bootstrap owns it.
         const slot: u32 = @intCast(id - 1);
         if (all_materials) {
-            self.quarries.items[slot].awake = .initFull();
+            self.quarries.items[slot].awake = .full;
             self.quarries.items[slot].force_sources_through = self.wait_serial;
         }
         self.moveQuarry(slot, .ready);
@@ -311,7 +311,7 @@ pub const Scheduler = struct {
     }
 
     pub fn wakeWaiters(self: *Scheduler, wait: Wait) void {
-        const reason = @intFromEnum(wait);
+        const reason = @backingInt(wait);
         self.wake_through[reason] = self.wait_serial;
         self.source_seed_remaining[reason] = self.source_quarry_counts[reason];
     }
@@ -325,7 +325,7 @@ pub const Scheduler = struct {
 
     fn waitingWakeReady(self: *const Scheduler) bool {
         for (self.queues, 0..) |queue, index| {
-            if (index <= @intFromEnum(Wait.ready) or queue.head == nil) continue;
+            if (index <= @backingInt(Wait.ready) or queue.head == nil) continue;
             if (self.quarries.items[queue.head].wait_serial <= self.wake_through[index]) return true;
         }
         for (self.source_wake_queues, 0..) |queue, reason| {
@@ -343,11 +343,11 @@ pub const Scheduler = struct {
     pub fn ready(self: *const Scheduler, state: *const zones.State) bool {
         return (!self.bootstrap_retry and self.quarries.items.len < state.records.items.len) or self.sweep_cursor != null or
             self.destination_ready.head != nil or self.destinationRetryReady() or
-            self.queues[@intFromEnum(Wait.ready)].head != nil or self.waitingWakeReady();
+            self.queues[@backingInt(Wait.ready)].head != nil or self.waitingWakeReady();
     }
 
     pub fn oldestReadyStamp(self: *const Scheduler) ?u64 {
-        const quarry = self.queues[@intFromEnum(Wait.ready)].head;
+        const quarry = self.queues[@backingInt(Wait.ready)].head;
         const destination = self.destination_ready.head;
         const first: ?u64 = if (quarry == nil) null else self.quarries.items[quarry].ready_stamp_ms;
         const second: ?u64 = if (destination == nil) null else self.destinations[destination].ready_stamp_ms;
@@ -501,7 +501,7 @@ pub const Scheduler = struct {
                         for (0..wait_count) |_| {
                             const index = self.wait_cursor;
                             self.wait_cursor = (index + 1) % wait_count;
-                            if (index <= @intFromEnum(Wait.ready)) continue;
+                            if (index <= @backingInt(Wait.ready)) continue;
                             const active = self.source_wake_queues[index].head;
                             if (self.source_seed_remaining[index] != 0 and (active == nil or self.seed_next)) {
                                 self.source_seed_remaining[index] -= 1;
@@ -532,8 +532,8 @@ pub const Scheduler = struct {
                         }
                     }
                 },
-                3 => if (self.queues[@intFromEnum(Wait.ready)].head != nil and starts < budget.starts) {
-                    const slot = self.queues[@intFromEnum(Wait.ready)].head;
+                3 => if (self.queues[@backingInt(Wait.ready)].head != nil and starts < budget.starts) {
+                    const slot = self.queues[@backingInt(Wait.ready)].head;
                     self.moveQuarry(slot, .idle);
                     self.stats.quarry_turns +|= 1;
                     const result = self.stepQuarry(a, state, storage, slot, &examinations, budget.examinations, context, start) catch {
@@ -734,7 +734,7 @@ pub const Scheduler = struct {
 
     fn waitSource(self: *Scheduler, slot: u32, source_index: u32, wait: Wait) void {
         const quarry = &self.quarries.items[slot];
-        const reason = @intFromEnum(wait);
+        const reason = @backingInt(wait);
         const source = &quarry.sources.items[source_index];
         self.wait_serial +|= 1;
         source.wait_serial = self.wait_serial;
@@ -828,7 +828,7 @@ pub const Scheduler = struct {
         const quarry = &self.quarries.items[slot];
         if (quarry.queue == target) return;
         if (quarry.queue != .idle) {
-            const queue = &self.queues[@intFromEnum(quarry.queue)];
+            const queue = &self.queues[@backingInt(quarry.queue)];
             if (quarry.previous != nil) self.quarries.items[quarry.previous].next = quarry.next else queue.head = quarry.next;
             if (quarry.next != nil) self.quarries.items[quarry.next].previous = quarry.previous else queue.tail = quarry.previous;
         }
@@ -837,7 +837,7 @@ pub const Scheduler = struct {
         quarry.previous = nil;
         quarry.next = nil;
         if (target == .idle) return;
-        const queue = &self.queues[@intFromEnum(target)];
+        const queue = &self.queues[@backingInt(target)];
         quarry.previous = queue.tail;
         if (queue.tail != nil) self.quarries.items[queue.tail].next = slot else queue.head = slot;
         queue.tail = slot;

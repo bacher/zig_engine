@@ -121,7 +121,7 @@ pub fn validateMetadata(blocks: []const u8, metadata: []const u8, dimensions: [3
             2, 3 => {
                 const stride: usize = if (kind == 2) 2 else 11;
                 if (length % stride != 0 or length / stride > cell_count) return error.InvalidMetadata;
-                var seen = [_]bool{false} ** cell_count;
+                var seen = @as([cell_count]bool, @splat(false));
                 for (0..length / stride) |_| {
                     const index = try payload.int(u16);
                     if (index >= cell_count or seen[index]) return error.InvalidMetadata;
@@ -356,13 +356,13 @@ pub const descriptor_fixed_size: usize = 41;
 pub const Profile = enum(u8) { natural = 0, flat = 1 };
 pub const NaturalSettings = generation_settings.NaturalSettings;
 pub const GeneratorSettings = union(Profile) { natural: NaturalSettings, flat };
-pub const flat_settings = [_]u8{@intFromEnum(Profile.flat)};
+pub const flat_settings = [_]u8{@backingInt(Profile.flat)};
 pub const natural_settings_size: usize = 9;
 
 pub fn encodeNaturalSettings(settings: NaturalSettings) [natural_settings_size]u8 {
     var out: [natural_settings_size]u8 = undefined;
     var p: usize = 0;
-    put(u8, &out, &p, @intFromEnum(Profile.natural));
+    put(u8, &out, &p, @backingInt(Profile.natural));
     put(u8, &out, &p, @intFromBool(settings.beaches));
     // Zero selects the height-scaled climate amplitude; nonzero is in blocks.
     put(u16, &out, &p, settings.climate_displacement);
@@ -376,8 +376,8 @@ pub fn encodeNaturalSettings(settings: NaturalSettings) [natural_settings_size]u
 pub fn decodeGeneratorSettings(bytes: []const u8) Error!GeneratorSettings {
     if (bytes.len == 0) return error.InvalidDescriptor;
     return switch (bytes[0]) {
-        @intFromEnum(Profile.flat) => if (bytes.len == flat_settings.len) .flat else error.InvalidDescriptor,
-        @intFromEnum(Profile.natural) => blk: {
+        @backingInt(Profile.flat) => if (bytes.len == flat_settings.len) .flat else error.InvalidDescriptor,
+        @backingInt(Profile.natural) => blk: {
             if (bytes.len != natural_settings_size) return error.InvalidDescriptor;
             var r: Reader = .{ .bytes = bytes[1..] };
             const beaches = try r.int(u8);
@@ -482,7 +482,7 @@ pub fn encodeMetadata(allocator: std.mem.Allocator, view: MetadataView) ![]u8 {
             if (f.direction > 3 or f.length == 0 or f.section >= f.length) return error.InvalidMetadata;
         }
     }
-    var seen = [_]bool{false} ** cell_count;
+    var seen = @as([cell_count]bool, @splat(false));
     for (view.construction) |cell| {
         if (cell >= cell_count or seen[cell]) return error.InvalidMetadata;
         seen[cell] = true;
@@ -531,8 +531,8 @@ fn sectionHeader(out: []u8, p: *usize, kind: u16, size: usize) void {
 
 test "chunk codecs roundtrip air, deferred trailing air, raw fallback and corruption" {
     const a = std.testing.allocator;
-    const uuid = [_]u8{7} ** 16;
-    var blocks = [_]u8{0} ** cell_count;
+    const uuid = @as([16]u8, @splat(7));
+    var blocks = @as([cell_count]u8, @splat(0));
     const scenarios = [_]usize{ 0, 1, cell_count };
     for (scenarios) |n| {
         @memset(&blocks, 0);
@@ -552,7 +552,7 @@ test "chunk codecs roundtrip air, deferred trailing air, raw fallback and corrup
 }
 test "metadata validates custom correspondence and independent section identities" {
     const a = std.testing.allocator;
-    var blocks = [_]u8{0} ** cell_count;
+    var blocks = @as([cell_count]u8, @splat(0));
     blocks[9] = 255;
     const bytes = try encodeMetadata(a, .{ .roads = &.{.{}}, .construction = &.{9}, .timers = &.{.{ .cell = 9, .kind = 1, .deadline = 99 }} });
     defer a.free(bytes);
@@ -644,22 +644,22 @@ test "generator descriptors reject legacy unsupported and malformed profile payl
     bytes[21] = generator_version;
     bytes[37] = 255;
     try std.testing.expectError(error.UnsupportedGenerator, decodeDescriptor(bytes));
-    bytes[37] = @intFromEnum(Profile.natural);
+    bytes[37] = @backingInt(Profile.natural);
     try std.testing.expectError(error.InvalidDescriptor, decodeDescriptor(bytes));
 
     try std.testing.expectError(error.InvalidDescriptor, decodeGeneratorSettings(&.{}));
-    try std.testing.expectError(error.InvalidDescriptor, decodeGeneratorSettings(&.{ @intFromEnum(Profile.flat), 0 }));
+    try std.testing.expectError(error.InvalidDescriptor, decodeGeneratorSettings(&.{ @backingInt(Profile.flat), 0 }));
     var natural = encodeNaturalSettings(.{});
-    natural[0] = @intFromEnum(Profile.flat);
+    natural[0] = @backingInt(Profile.flat);
     try std.testing.expectError(error.InvalidDescriptor, decodeGeneratorSettings(&natural));
-    natural[0] = @intFromEnum(Profile.natural);
+    natural[0] = @backingInt(Profile.natural);
     natural[1] = 2;
     try std.testing.expectError(error.InvalidDescriptor, decodeGeneratorSettings(&natural));
     const invalid = encodeNaturalSettings(.{ .large_deposits_per_resource = 0 });
     try std.testing.expectError(error.InvalidDescriptor, validateDescriptor(.{ .dimensions = .{ 2048, 1024, 32 }, .generator_id = generator_id, .seed = 1, .settings = &invalid }));
-    const oversized = [_]u8{0} ** (maximum_descriptor_size + 1);
+    const oversized = @as([maximum_descriptor_size + 1]u8, @splat(0));
     try std.testing.expectError(error.InvalidDescriptor, decodeDescriptor(&oversized));
-    const excessive_settings = [_]u8{0} ** (maximum_descriptor_size - descriptor_fixed_size + 1);
+    const excessive_settings = @as([maximum_descriptor_size - descriptor_fixed_size + 1]u8, @splat(0));
     descriptor.settings = &excessive_settings;
     try std.testing.expectError(error.InvalidDescriptor, validateDescriptor(descriptor));
     for ([_][3]u32{ .{ 1, 2, 2 }, .{ 3, 2, 2 }, .{ 134217728, 2, 2 }, .{ 65536, 65536, 2 } }) |dimensions| {
@@ -671,8 +671,8 @@ test "generator descriptors reject legacy unsupported and malformed profile payl
 
 test "natural materials persist as blocks while foliage and deeprock remain outside inventory" {
     const allocator = std.testing.allocator;
-    const uuid = [_]u8{42} ** 16;
-    var blocks = [_]u8{0} ** cell_count;
+    const uuid = @as([16]u8, @splat(42));
+    var blocks = @as([cell_count]u8, @splat(0));
     for (15..21) |material| blocks[material] = @intCast(material);
     const encoded = try encodeChunk(allocator, uuid, .{ .id = 1, .revision = 3, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
     defer allocator.free(encoded);
@@ -693,13 +693,13 @@ test "natural materials persist as blocks while foliage and deeprock remain outs
 }
 
 fn allocationScenario(a: std.mem.Allocator) !void {
-    var blocks = [_]u8{0} ** cell_count;
+    var blocks = @as([cell_count]u8, @splat(0));
     blocks[0] = 255;
     const metadata = try encodeMetadata(a, .{ .roads = &.{.{}} });
     defer a.free(metadata);
-    const bytes = try encodeChunk(a, [_]u8{0} ** 16, .{ .id = 0, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
+    const bytes = try encodeChunk(a, @as([16]u8, @splat(0)), .{ .id = 0, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
     defer a.free(bytes);
-    var decoded = try decodeChunk(a, [_]u8{0} ** 16, bytes, .{ 1, 1, 1 });
+    var decoded = try decodeChunk(a, @as([16]u8, @splat(0)), bytes, .{ 1, 1, 1 });
     defer decoded.deinit(a);
     var restored = try decodeMetadata(a, decoded.blocks, decoded.metadata, .{ 2, 2, 2 });
     defer restored.deinit(a);
@@ -772,18 +772,18 @@ pub fn decodeMetadata(allocator: std.mem.Allocator, blocks: []const u8, bytes: [
 
 test "exact air record framing and hash domain binds world identity" {
     const a = std.testing.allocator;
-    const uuid = [_]u8{0} ** 16;
-    const blocks = [_]u8{0} ** cell_count;
+    const uuid = @as([16]u8, @splat(0));
+    const blocks = @as([cell_count]u8, @splat(0));
     const record = try encodeChunk(a, uuid, .{ .id = 0x78563412, .revision = 0x0807060504030201, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
     defer a.free(record);
     try std.testing.expectEqual(@as(usize, 58), record.len);
     try std.testing.expectEqualSlices(u8, &.{ 58, 0, 0, 0, 0x12, 0x34, 0x56, 0x78, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0 }, record[0..26]);
-    try std.testing.expectError(error.ChecksumMismatch, validateChunkRecord([_]u8{1} ** 16, record, .{ 512, 256, 8 }));
+    try std.testing.expectError(error.ChecksumMismatch, validateChunkRecord(@as([16]u8, @splat(1)), record, .{ 512, 256, 8 }));
     const wrong = hash("ZGW-CHUNK-1", &.{ &uuid, record[0..26] });
     try std.testing.expect(!std.mem.eql(u8, &wrong, record[26..]));
 }
 test "metadata sections reject unknown flags schemas duplicates and truncation" {
-    var blocks = [_]u8{0} ** cell_count;
+    var blocks = @as([cell_count]u8, @splat(0));
     for ([_]u16{ 0, 4, 65535 }) |kind| {
         var bytes: [11]u8 = undefined;
         var p: usize = 0;
@@ -811,8 +811,8 @@ fn resealChunk(uuid: Uuid, bytes: []u8) void {
 }
 test "structurally invalid RLE is rejected even with matching checksum" {
     const a = std.testing.allocator;
-    const uuid = [_]u8{0} ** 16;
-    var blocks = [_]u8{0} ** cell_count;
+    const uuid = @as([16]u8, @splat(0));
+    var blocks = @as([cell_count]u8, @splat(0));
     blocks[0] = 1;
     const bytes = try encodeChunk(a, uuid, .{ .id = 0, .revision = 0, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
     defer a.free(bytes);
@@ -848,7 +848,7 @@ test "all metadata sections may reach independent bounds and full wire record ca
     const metadata = try encodeMetadata(a, .{ .roads = roads, .construction = construction, .timers = timers });
     defer a.free(metadata);
     try std.testing.expectEqual(@as(usize, maximum_metadata_size), metadata.len);
-    const blocks = [_]u8{255} ** cell_count;
+    const blocks = @as([cell_count]u8, @splat(255));
     try validateMetadata(&blocks, metadata, .{ 2, 2, 2 });
     var decoded = try decodeMetadata(a, &blocks, metadata, .{ 2, 2, 2 });
     defer decoded.deinit(a);
@@ -868,8 +868,8 @@ test "all metadata sections may reach independent bounds and full wire record ca
     p += cell_count;
     put(u32, bytes, &p, maximum_metadata_size);
     @memcpy(bytes[p..][0..metadata.len], metadata);
-    resealChunk([_]u8{0} ** 16, bytes);
-    try validateChunkRecord([_]u8{0} ** 16, bytes, .{ 2, 2, 2 });
+    resealChunk(@as([16]u8, @splat(0)), bytes);
+    try validateChunkRecord(@as([16]u8, @splat(0)), bytes, .{ 2, 2, 2 });
     metadata[11] = 64;
     try std.testing.expectError(error.InvalidMetadata, validateMetadata(&blocks, metadata, .{ 2, 2, 2 }));
 }

@@ -15,7 +15,7 @@
     // This field is optional.
     // This is currently advisory only; Zig does not yet do anything
     // with this value.
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
 
     // This field is optional.
     // Each dependency must either provide a `url` and `hash`, or a `path`.
@@ -53,13 +53,14 @@
         //},
 
         .zglfw = .{
-            .url = "git+https://github.com/zig-gamedev/zglfw#51003c105d23db378bb59ce415a387b22f1b0892",
-            .hash = "zglfw-0.10.0-dev-zgVDNIy4IQDJNRy4jrP1As-SZxfJpuWhU1iJ-wBab_VD",
+            .url = "https://github.com/zig-gamedev/zglfw/archive/09da5a3e4b4a7837a3b68a709786c3dd96f92005.tar.gz",
+            .hash = "zglfw-0.10.0-dev-zgVDNKO8IQAbkQrglgCNknVxpoBaT_vIk3j6UQw4m2es",
         },
 
         .zgpu = .{
-            .url = "git+https://github.com/zig-gamedev/zgpu#e6d8103b3c34ce1d6aab4db86dedf9ac889b4e67",
-            .hash = "zgpu-0.12.0-dev-nqFT5DSoCACIu3-Gnwlg3Gv1if5vU5RBhpk8o6r6-vqk",
+            // Temporary Zig 0.17 fixes: https://github.com/zig-gamedev/zgpu/pull/33
+            .url = "https://github.com/bacher/zgpu/archive/61fb7c2a894dbc2a285512c1b0d40deabec4827b.tar.gz",
+            .hash = "zgpu-0.12.0-dev-nqFT5PyuCAALtEEo5moEeH_ymxNgVLJ0G9PAdmCuGe0Y",
         },
         .dawn_aarch64_macos = .{
             .url = "https://github.com/michal-z/webgpu_dawn-aarch64-macos/archive/d2360cdfff0cf4a780cb77aa47c57aca03cc6dfe.tar.gz",
@@ -68,27 +69,28 @@
         },
 
         .zgui = .{
-            .url = "git+https://github.com/zig-gamedev/zgui#a25eb0434a3e032e44e2e40238cd9a390aeec028",
-            .hash = "zgui-0.6.0-dev--L6sZMdHbgDGyf0mWBzn0LjGig6LuanLqohxml6sZiPG",
+            // Uses the same patched zgpu and zglfw; fixes removed sentinel formatting API.
+            .url = "https://github.com/bacher/zgui/archive/4e5cfcac3bf57d848dc7432868b085d9f649c64b.tar.gz",
+            .hash = "zgui-0.6.0-dev--L6sZINTbgA_PSSM8J6Cbp3KiPAkIbGo0BzamFfbfu1f",
         },
 
         .zmath = .{
-            .url = "git+https://github.com/zig-gamedev/zmath#9e42b04a24c970a297b365f3d3022f92dbf3219d",
-            .hash = "zmath-0.11.0-dev-wjwivTwtAwDOjG2_KGP-HLtHrONfsFfHttalmxFAGVAK",
+            .url = "https://github.com/zig-gamedev/zmath/archive/43250209495cfb8a1a8d56c2977c563139c6eafe.tar.gz",
+            .hash = "zmath-0.11.0-dev-wjwivaAtAwA7W0_rRXAqdwjWGigw6_pxgsYtAdjUbqUj",
         },
 
         .zstbi = .{
-            .url = "git+https://github.com/zig-gamedev/zstbi#3813f5f113b26f644cfa01a30155cc76b3526e91",
-            .hash = "zstbi-0.11.0-dev-L0Ea_3GWBwAh7m54XX055vwLKPTPij5hyqyeq92MXPE2",
+            .url = "https://github.com/zig-gamedev/zstbi/archive/6b9bea1fd13eb7c8299f23605b4c6b04fccd9aa7.tar.gz",
+            .hash = "zstbi-0.11.0-dev-L0Ea_wGXBwCvXIzUWRNZe-6FpofI_nz4uAOQ4O0Fuxko",
         },
 
         .gltf_loader = .{
-            // For local dev:
+            // Ported here; publish the standalone repository separately.
             .path = "./gltf_loader",
-            // or use the new --fork=<path> flag:
-            // `zig build --fork=../gltf_loader run`
-            // .url = "git+https://github.com/bacher/gltf_loader#8cde5922370f6e6931de26afa30a039e496895fd",
-            // .hash = "gltf_loader-0.1.3-bMyl_KyAAAC7wJ9mDHYkUr3qEWf74obI6o3F1bLLw9uV",
+        },
+        .translate_c = .{
+            .url = "git+https://codeberg.org/ziglang/translate-c?ref=zig-0.17.x#cfac21f3199b2b02ce3fd7db652aa456421fe4ab",
+            .hash = "translate_c-2.0.2-Q_BUWvBNBwDnyehSiuAJmdFcMYHYGA-Jc3KiYdrV2Dqx",
         },
     },
 

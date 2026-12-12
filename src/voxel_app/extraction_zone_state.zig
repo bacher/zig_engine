@@ -447,7 +447,7 @@ pub const State = struct {
         if (!try self.canRegister(bounds, budgets)) return error.ConflictingClaim;
         if (source.len > try bounds.volume()) return error.InvalidCell;
         const SourceChunk = struct {
-            seen: std.StaticBitSet(1 << @bitSizeOf(BlockIndex)) = .initEmpty(),
+            seen: std.StaticBitSet(1 << @bitSizeOf(BlockIndex)) = .empty,
             occupied: u32 = 0,
             constructed: usize = 0,
             roads: usize = 0,

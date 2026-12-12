@@ -267,7 +267,7 @@ pub const Engine = struct {
             @panic("Engine is already initialized");
         }
 
-        zstbi.init(io, allocator);
+        zstbi.init(allocator) catch @panic("Failed to initialize image loader");
 
         const window_context = options.window_context;
         const gctx = window_context.gctx;
@@ -888,7 +888,7 @@ pub const Engine = struct {
 
                     const light = &scene.directional_light.?;
                     for (&light.cascades) |*cascade| {
-                        const shadow_map_view = engine.shadow_map_texture.layers_views[@intFromEnum(cascade.layer)].view;
+                        const shadow_map_view = engine.shadow_map_texture.layers_views[@backingInt(cascade.layer)].view;
 
                         const shadow_map_attachments = [_]wgpu.RenderPassColorAttachment{.{
                             .view = shadow_map_view,
@@ -1546,7 +1546,7 @@ pub const Engine = struct {
             .skeletal_animation_data = skeletal_animation_data,
         };
 
-        const loaded_model_id: LoadedModelId = @enumFromInt(Engine.next_loaded_model_id);
+        const loaded_model_id: LoadedModelId = @fromBackingInt(@intCast(Engine.next_loaded_model_id));
         try engine.models_hash.put(loaded_model_id, model);
         Engine.next_loaded_model_id += 1;
 

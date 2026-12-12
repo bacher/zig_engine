@@ -4,15 +4,7 @@ const builtin = @import("builtin");
 pub const Model = @import("io_model.zig").Model;
 /// Tests select a backend before opening a Store. Existing handles retain theirs.
 pub threadlocal var test_model: ?*Model = null;
-const c = @cImport({
-    @cInclude("sys/file.h");
-    @cInclude("sys/stat.h");
-    @cInclude("fcntl.h");
-    @cInclude("unistd.h");
-    @cInclude("stdio.h");
-    @cInclude("dirent.h");
-    @cInclude("errno.h");
-});
+const c = @import("persistence_c");
 pub const Error = error{ Io, Busy, UnsupportedDurability, UnexpectedEof, AlreadyExists, MissingWorld, InvalidPath, Cancelled };
 pub const Operation = enum { read, write, truncate, full_sync, directory_sync, rename, remove, make_directory };
 /// Deterministic, bounded per-store fault script; useful without crashing or
@@ -268,7 +260,7 @@ pub const CreationPath = struct {
         var first_created: ?usize = null;
         var components = std.mem.tokenizeScalar(u8, path, '/');
         while (components.next()) |component| {
-            const name = try a.dupeZ(u8, component);
+            const name = try a.dupeSentinel(u8, component, 0);
             defer a.free(name);
             try self.directories.ensureUnusedCapacity(a, 1);
             const parent = self.directories.items[self.directories.items.len - 1];

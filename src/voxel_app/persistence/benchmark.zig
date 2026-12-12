@@ -5,9 +5,7 @@ const std = @import("std");
 const format = @import("format.zig");
 const storage = @import("storage.zig");
 const coordinator = @import("coordinator.zig");
-const c = @cImport({
-    @cInclude("sys/resource.h");
-});
+const c = @import("persistence_c");
 pub const Workload = enum { terrain, raw, heavy };
 pub const Config = struct {
     path: [:0]const u8,
