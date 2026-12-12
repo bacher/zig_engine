@@ -7,7 +7,7 @@ const zgpu = engine.zgpu;
 const generation = @import("world_generator.zig");
 const data = @import("world_map_data.zig");
 
-pub const debug_teleport_enabled = @import("builtin").mode == .Debug;
+pub const debug_teleport_enabled = @import("builtin").mode == .debug;
 pub const Pose = struct { position: engine.world_math.Position, yaw: f32 };
 pub const View = struct {
     player: ?Pose = null,
@@ -40,7 +40,7 @@ pub const State = struct {
             };
         }
         const texture_ref: ?zgui.TextureRef = if (self.texture) |texture|
-            .{ .tex_data = null, .tex_id = @enumFromInt(@intFromPtr(texture.view)) }
+            .{ .tex_data = null, .tex_id = @fromBackingInt(@intCast(@intFromPtr(texture.view))) }
         else
             null;
         return drawPanel(texture_ref, prepared.layout, view);
@@ -224,7 +224,7 @@ test "world map close button and directional overlays render at normal and Retin
     const Probe = struct {
         fn frame(world_layout: *const engine.WorldLayout, view: View) Action {
             zgui.newFrame();
-            const action = drawPanel(.{ .tex_data = null, .tex_id = @enumFromInt(1) }, world_layout, view);
+            const action = drawPanel(.{ .tex_data = null, .tex_id = @fromBackingInt(@intCast(1)) }, world_layout, view);
             zgui.render();
             return action;
         }
@@ -255,7 +255,7 @@ test "world map teleport accepts only Debug terrain presses once at normal and R
     const Probe = struct {
         fn frame(world_layout: *const engine.WorldLayout, available: bool) Action {
             zgui.newFrame();
-            const action = drawPanel(if (available) .{ .tex_data = null, .tex_id = @enumFromInt(1) } else null, world_layout, .{});
+            const action = drawPanel(if (available) .{ .tex_data = null, .tex_id = @fromBackingInt(@intCast(1)) } else null, world_layout, .{});
             zgui.render();
             return action;
         }
@@ -331,7 +331,7 @@ test "world map pending teleport disables Close and terrain clicks until failure
     const Probe = struct {
         fn frame(world_layout: *const engine.WorldLayout, view: View) Action {
             zgui.newFrame();
-            const action = drawPanel(.{ .tex_data = null, .tex_id = @enumFromInt(1) }, world_layout, view);
+            const action = drawPanel(.{ .tex_data = null, .tex_id = @fromBackingInt(@intCast(1)) }, world_layout, view);
             zgui.render();
             return action;
         }

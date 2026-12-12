@@ -851,7 +851,7 @@ test "seeded flat floor is complete irregular periodic and reproducible across r
     defer prepared.deinit(a);
     var reopened = try WorldGenerator.prepare(.{ .flat_seeded = 12345 }, a, &test_layout);
     defer reopened.deinit(a);
-    var thicknesses = [_]bool{false} ** 3;
+    var thicknesses = @as([3]bool, @splat(false));
     for ([_]@Vector(2, i32){ .{ 0, 0 }, .{ WORLD_SIZE[0] - 1, WORLD_SIZE[1] - 1 } }) |coords| {
         const column = ColumnGenerator.init(&prepared, coords);
         const chunk = try column.tryGenerateChunk(a, 0);

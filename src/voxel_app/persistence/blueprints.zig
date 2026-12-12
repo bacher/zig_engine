@@ -257,7 +257,7 @@ fn validateDefinition(d: DefinitionView, dimensions: [3]u32, limits: Limits) !vo
     const volume = try wire.mul(try wire.mul(d.size[0], d.size[1]), d.size[2]);
     if (volume > limits.max_cells or volume != d.cells.len) return error.Capacity;
     var count: u32 = 0;
-    var faces = [_]bool{false} ** 6;
+    var faces = @as([6]bool, @splat(false));
     for (d.cells, 0..) |material, i| {
         if (!validMaterial(material)) return error.InvalidBlueprint;
         if (material == 0) continue;
@@ -902,7 +902,7 @@ pub fn encodeState(a: Allocator, state: *const State) ![]u8 {
         const i = state.instances.get(id).?;
         try writeInstance(a, &out, i.view());
         try appendInt(a, &out, u32, i.remaining);
-        try appendInt(a, &out, u8, @intFromEnum(i.phase));
+        try appendInt(a, &out, u8, @backingInt(i.phase));
         try appendInt(a, &out, u64, i.revision);
         try out.appendSlice(a, i.fulfilled);
         try appendInt(a, &out, u32, @intCast(i.portions.len));
@@ -1039,7 +1039,7 @@ test "names count Unicode scalars and trim Unicode whitespace" {
     try std.testing.expectError(error.InvalidBlueprintName, trimmedName(" \t"));
     try std.testing.expectError(error.InvalidBlueprintName, trimmedName("a\nb"));
     try std.testing.expectError(error.InvalidBlueprintName, trimmedName("\xff"));
-    try std.testing.expectError(error.InvalidBlueprintName, trimmedName("a" ** 101));
+    try std.testing.expectError(error.InvalidBlueprintName, trimmedName(&@as([101]u8, @splat('a'))));
 }
 test "incremental fulfillment preflight is atomic, checkpoints retain progress and retired ID" {
     const a = std.testing.allocator;

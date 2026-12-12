@@ -1,4 +1,5 @@
 //! Block outlines and translucent cell hints, independent of voxel face rendering.
+const GPU_Mat = @import("gpu_types.zig").GPU_Mat;
 const std = @import("std");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
@@ -95,8 +96,8 @@ pub fn focusedInstance(camera: *const Camera, block: [3]u32, viewport: @Vector(2
     const transform = clipFromPosition(camera, position);
     const eye = chunks.getLocalPosition(camera.position) - position;
     return .{
-        .clip_from_block = transform,
-        .block_from_clip = zmath.inverse(transform),
+        .clip_from_block = GPU_Mat.init(transform),
+        .block_from_clip = GPU_Mat.init(zmath.inverse(transform)),
         .stroke = .{ viewport[0], viewport[1], width_pixels, @floatFromInt(faceMask(eye)) },
     };
 }
@@ -107,8 +108,8 @@ pub fn overlayInstance(camera: *const Camera, overlay: Overlay, viewport: @Vecto
     const transform = clipFromPosition(camera, position);
     const eye = chunks.getLocalPosition(camera.position) - position;
     return .{
-        .clip_from_block = transform,
-        .block_from_clip = zmath.inverse(transform),
+        .clip_from_block = GPU_Mat.init(transform),
+        .block_from_clip = GPU_Mat.init(zmath.inverse(transform)),
         .stroke = .{ viewport[0], viewport[1], width_pixels, 63 },
         .color = overlay.color,
         .parameters = if (overlay.occupied) .{ 1, @floatFromInt(faceMask(eye)), 0, 0 } else @splat(0),

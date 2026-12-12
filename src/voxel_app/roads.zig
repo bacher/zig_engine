@@ -291,7 +291,7 @@ pub const Context = struct {
     }
 
     fn ambiguous(self: Context, slope: data.Slope) bool {
-        const other_axis: usize = if (@intFromEnum(slope.downhill) < 2) 1 else 0;
+        const other_axis: usize = if (@backingInt(slope.downhill) < 2) 1 else 0;
         for (0..slope.length) |i| if (self.candidate(self.sectionCell(slope, @intCast(i)), other_axis) != null) return true;
         return false;
     }
@@ -331,7 +331,7 @@ pub const Context = struct {
         var candidate_count: usize = 0;
         for (0..2) |level| {
             for (0..5) |neighbor| {
-                const seed = target + Cell{ 0, 0, @intCast(level) } + (if (neighbor == 4) @as(Cell, @splat(0)) else @as(custom.Direction, @enumFromInt(neighbor)).offset());
+                const seed = target + Cell{ 0, 0, @intCast(level) } + (if (neighbor == 4) @as(Cell, @splat(0)) else @as(custom.Direction, @fromBackingInt(@intCast(neighbor))).offset());
                 for (0..2) |axis| {
                     const slope = self.candidate(seed, axis) orelse continue;
                     var seen = false;

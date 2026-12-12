@@ -42,7 +42,7 @@ const Result = struct {
 /// deinit(state, allocator), and fulfill(state, allocator, operation).
 pub fn run(comptime Adapter: type) !void {
     const layout = try engine.WorldLayout.init(.{ .size_in_chunks = .{ 2048, 1024, 32 } });
-    const rounds = if (@import("builtin").mode == .ReleaseFast) 3 else 1;
+    const rounds = if (@import("builtin").mode == .fast) 3 else 1;
     var expected_digest: ?u64 = null;
     for (0..rounds) |round| {
         // Reverse the middle pair so timed cases do not always favor one order.
@@ -65,7 +65,7 @@ pub fn run(comptime Adapter: type) !void {
         try std.testing.expectEqual(@as(u64, 0), cached.evictions);
         try std.testing.expectEqual(@as(usize, support_chunk_count), cached.cache_entries);
         try std.testing.expectEqual(@as(usize, support_chunk_count * @sizeOf(WorldChunkData)), cached.cache_block_bytes);
-        if (@import("builtin").mode == .ReleaseFast) {
+        if (@import("builtin").mode == .fast) {
             std.debug.print("blueprint cold_support comparison sample={d} generation_reduction={d:.2}x fill_speedup={d:.2}x baseline_cpu_ms={d:.3} cached_cpu_ms={d:.3}\n", .{
                 round + 1,
                 @as(f64, @floatFromInt(baseline.generations)) / @as(f64, @floatFromInt(cached.generations)),
@@ -129,7 +129,7 @@ fn hasNaturalStonePlatform(prepared: *const generation.PreparedWorldGenerator, o
 }
 
 fn installSites(state: anytype, allocator: std.mem.Allocator, origins: *const [site_count][3]u32) !void {
-    const materials = [_]BlockType{.planks} ** fills_per_site;
+    const materials = @as([fills_per_site]BlockType, @splat(.planks));
     const compiled = try blueprint.compile(allocator, .{ .size = floor_size, .cells = &materials }, .{ .horizontal_limit = blueprint.horizontalLimit(state.layout) });
     try std.testing.expect(compiled == .valid);
     var certified = compiled.valid;
@@ -225,7 +225,7 @@ fn runTrial(comptime Adapter: type, layout: *const engine.WorldLayout, capacity:
             try std.testing.expect(physical == .material);
             const material = physical.material;
             try std.testing.expectEqual(BlockType.planks, material);
-            const encoded = [_]u8{@intFromEnum(material)};
+            const encoded = [_]u8{@backingInt(material)};
             digest.update(&encoded);
         }
     }
@@ -247,7 +247,7 @@ fn runTrial(comptime Adapter: type, layout: *const engine.WorldLayout, capacity:
         try std.testing.expectEqual(@as(usize, 0), result.cache_entries);
         try std.testing.expectEqual(@as(usize, 0), result.cache_block_bytes);
     }
-    if (@import("builtin").mode == .ReleaseFast) {
+    if (@import("builtin").mode == .fast) {
         std.debug.print("blueprint cold_support profile=natural seed=12345 sample={d} capacity={d} sites={d} fills={d} support_chunks={d} resident_target_chunks={d} fill_ms={d:.3} fill_cpu_ms={d:.3} cpu_clock={s} generations={d} hits={d} misses={d} evictions={d} cache_entries={d} peak_cache_entries={d} cache_block_bytes={d} support_reads={d} ordinary_calls={d} digest={x}\n", .{
             sample + 1, capacity, site_count, fill_count, support_chunk_count, state.modified_chunks.count(), milliseconds(result.wall_ns), milliseconds(result.cpu_ns), if (result.cpu_clock_available) "thread" else "unavailable", result.generations, result.hits, result.misses, result.evictions, result.cache_entries, result.peak_cache_entries, result.cache_block_bytes, state.blueprint_support_reads, state.ordinary_validation_calls, result.digest,
         });

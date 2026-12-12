@@ -85,7 +85,7 @@ const Site = struct {
     // One material head represents a site, regardless of its number of cells.
     opportunities: [material_count]OpportunityQueue = @splat(.{}),
     pending_stock: ?struct { target_ref: u64, source: jobs.Identity } = null,
-    awake: Materials = .initEmpty(),
+    awake: Materials = .empty,
     material_cursor: usize = 0,
     discover_next: bool = true,
     full: bool = false,

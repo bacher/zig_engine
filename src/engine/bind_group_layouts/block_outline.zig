@@ -1,17 +1,31 @@
+const std = @import("std");
+const GPU_Mat = @import("../gpu_types.zig").GPU_Mat;
 const zgpu = @import("zgpu");
 const zmath = @import("zmath");
 const BindGroup = @import("../bind_group.zig").BindGroup;
 
 /// Keep the field order in sync with shaders/block_outline.wgsl.
 pub const GPU_Instance = extern struct {
-    clip_from_block: zmath.Mat,
-    block_from_clip: zmath.Mat,
+    clip_from_block: GPU_Mat,
+    block_from_clip: GPU_Mat,
     /// Viewport xy, stroke width, and a bit mask of camera-facing cube faces.
-    stroke: zmath.Vec,
-    color: zmath.Vec = .{ 0, 1, 0, 1 },
+    stroke: [4]f32 align(16),
+    color: [4]f32 align(16) = .{ 0, 1, 0, 1 },
     /// x: surface depth correction; y: eligible face mask; zw: reserved.
-    parameters: zmath.Vec = .{ 1, 63, 0, 0 },
+    parameters: [4]f32 align(16) = .{ 1, 63, 0, 0 },
 };
+
+comptime {
+    // Match Outline and its storage-buffer array stride in shaders/block_outline.wgsl.
+    std.debug.assert(@sizeOf(GPU_Instance) == 176);
+    std.debug.assert(@alignOf(GPU_Instance) == 16);
+    std.debug.assert(@offsetOf(GPU_Instance, "clip_from_block") == 0);
+    std.debug.assert(@offsetOf(GPU_Instance, "block_from_clip") == 64);
+    std.debug.assert(@offsetOf(GPU_Instance, "stroke") == 128);
+    std.debug.assert(@offsetOf(GPU_Instance, "color") == 144);
+    std.debug.assert(@offsetOf(GPU_Instance, "parameters") == 160);
+    std.debug.assert(@sizeOf([2]GPU_Instance) == 352);
+}
 
 /// 64 application overlays plus an optional ordinary focused cell.
 pub const instance_capacity = 65;

@@ -203,8 +203,8 @@ pub const NaturalWorld = struct {
         };
         for (self.deposits.items[0..self.deposits.count]) |deposit| {
             fingerprintScalar(&digest, deposit.id);
-            fingerprintScalar(&digest, @intFromEnum(deposit.resource));
-            fingerprintScalar(&digest, @intFromEnum(deposit.size_class));
+            fingerprintScalar(&digest, @backingInt(deposit.resource));
+            fingerprintScalar(&digest, @backingInt(deposit.size_class));
             fingerprintScalar(&digest, deposit.priority);
             for (deposit.center) |coordinate| fingerprintScalar(&digest, coordinate);
             for (deposit.radii) |radius| fingerprintScalar(&digest, radius);
@@ -415,7 +415,7 @@ test "finite resource populations have exact retained quantities and large sourc
     var population: [5]u32 = @splat(0);
     var large_enumerated = false;
     for (world.deposits.items[0..world.deposits.count]) |d| {
-        const resource = @intFromEnum(d.resource);
+        const resource = @backingInt(d.resource);
         try std.testing.expect(d.effective_blocks > 0);
         if (d.size_class == .large) {
             large[resource] += d.effective_blocks;
@@ -520,8 +520,8 @@ test "trees retain complete nonintersecting shapes and climate clearance" {
 test "whole trees reconstruct across the X seam on protected mainland" {
     const allocator = std.testing.allocator;
     const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 64, 64, 4 } });
-    var owners = [_]u8{0} ** 256;
-    var coarse = [_]u16{0} ** 256;
+    var owners = @as([256]u8, @splat(0));
+    var coarse = @as([256]u16, @splat(0));
     for (2..14) |y| for (0..8) |column| {
         const x = (column + 12) % 16;
         owners[y * 16 + x] = 1;

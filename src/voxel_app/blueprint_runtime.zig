@@ -680,7 +680,7 @@ pub const State = struct {
         if (definition.owner != prepared.instance.owner) return error.ConflictingSnapshot;
         const old = self.instances.get(prepared.instance.id) orelse return self.reservePublication(allocator, layout, prepared);
         if (prepared.published or old.definition_id != prepared.instance.definition_id or old.owner != prepared.instance.owner or old.rotation != prepared.instance.rotation or !std.mem.eql(u32, &old.origin, &prepared.instance.origin) or old.lifetime != prepared.instance.lifetime or prepared.instance.revision <= old.revision) return error.ConflictingSnapshot;
-        if (old.phase == .complete or @intFromEnum(prepared.instance.phase) < @intFromEnum(old.phase)) return error.ConflictingSnapshot;
+        if (old.phase == .complete or @backingInt(prepared.instance.phase) < @backingInt(old.phase)) return error.ConflictingSnapshot;
         for (old.fulfilled, prepared.instance.fulfilled) |before, after| if (before & after != before) return error.ConflictingSnapshot;
         for (old.target_groups, prepared.instance.target_groups) |before, after| if (before.transferred and (!after.transferred or before.terrain_revision != after.terrain_revision)) return error.ConflictingSnapshot;
         self.layout = layout;

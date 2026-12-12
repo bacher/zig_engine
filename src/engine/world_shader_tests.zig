@@ -280,8 +280,8 @@ test "GPU oversized construction surface keeps packed face addresses through ter
 }
 
 fn expectPipelineHandles(gctx: *zgpu.GraphicsContext, pipelines: WorldPipelines, valid: bool) !void {
-    inline for (std.meta.fields(WorldPipelines)) |field| {
-        try std.testing.expectEqual(valid, gctx.isResourceValid(@field(pipelines, field.name).pipeline_handle));
+    inline for (@typeInfo(WorldPipelines).@"struct".field_names) |field_name| {
+        try std.testing.expectEqual(valid, gctx.isResourceValid(@field(pipelines, field_name).pipeline_handle));
     }
 }
 
@@ -374,8 +374,8 @@ fn checkAllocationCleanup(allocator: std.mem.Allocator, gctx: *zgpu.GraphicsCont
     // partially constructed pipeline before returning the allocation error.
     {
         defer std.debug.assert(gctx.render_pipeline_pool.pool.liveHandleCount() == 8);
-        defer inline for (std.meta.fields(WorldPipelines)) |field| {
-            std.debug.assert(gctx.isResourceValid(@field(pipelines, field.name).pipeline_handle));
+        defer inline for (@typeInfo(WorldPipelines).@"struct".field_names) |field_name| {
+            std.debug.assert(gctx.isResourceValid(@field(pipelines, field_name).pipeline_handle));
         };
         const different = try WorldLayout.init(.{ .size_in_chunks = .{ 128, 64, 16 } });
         const other = try cache.acquire(layouts, &different);

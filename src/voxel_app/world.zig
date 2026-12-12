@@ -759,7 +759,7 @@ pub const World = struct {
         valid: bool = true,
         // Material and shapes live in the composed client cache. This mask
         // identifies which baseline cells to retain across raw terrain updates.
-        occupied: ZoneCells = .initEmpty(),
+        occupied: ZoneCells = .empty,
     };
 
     layout: *const WorldLayout,
@@ -895,7 +895,7 @@ pub const World = struct {
         errdefer self.replayPending();
 
         if (snapshot) |value| {
-            var occupied: ZoneCells = .initEmpty();
+            var occupied: ZoneCells = .empty;
             var capacity: WorldChunk.ZoneCapacity = .{};
             for (value.cells) |cell| {
                 if (occupied.isSet(cell.index) or claims.len == 0 or
@@ -1592,7 +1592,7 @@ pub const World = struct {
             const changed, const local = splitBlockCoords(pending.operation.block);
             if (@reduce(.And, changed == coords)) return true;
             for (std.enums.values(Side)) |side| {
-                const i = @intFromEnum(side);
+                const i = @backingInt(side);
                 if (local[i / 2] != (if (i % 2 == 0) @as(u5, 0) else CHUNK_SIZE - 1)) continue;
                 const neighbor = adjacentChunk(self.layout, changed, side) orelse continue;
                 if (@reduce(.And, neighbor == coords)) return true;
@@ -1987,8 +1987,8 @@ fn createSolidChunk(revision: u64) WorldChunk {
 test "empty chunk has no solid blocks and no solid sides" {
     const empty = WorldChunk.initEmpty();
 
-    inline for (std.meta.fields(ChunkFlags)) |field| {
-        try std.testing.expect(!@field(empty.flags, field.name));
+    inline for (@typeInfo(ChunkFlags).@"struct".field_names) |field_name| {
+        try std.testing.expect(!@field(empty.flags, field_name));
     }
     try std.testing.expectEqual(WorldChunkData.initEmpty().getMetaFlags(), empty.flags);
     try std.testing.expect(!empty.isDirty());
@@ -2887,7 +2887,7 @@ test "ordinary put preview work is independent of dense construction and pending
             const coords, const local = splitBlockCoords(cell);
             try world.chunks.getPtr(world.layout.encodeChunkCoords(coords)).?.metadata.tryMarkConstructed(a, transformations.index(local));
         };
-        if (with_sites) try insertTestBlueprint(&world, 2, .{ 12, 12, 74 }, .{ 8, 8, 4 }, &([_]BlockType{.water} ** 256));
+        if (with_sites) try insertTestBlueprint(&world, 2, .{ 12, 12, 74 }, .{ 8, 8, 4 }, &(@as([256]BlockType, @splat(.water))));
         const dense = try Metrics.measure(&world, operation);
         try std.testing.expectEqualDeep(sparse, dense);
         try std.testing.expectEqual(BlockType.none, world.reader().get(.{ target[0], target[1], target[2] }).?);
@@ -2919,7 +2919,7 @@ test "ordinary puts check physical and completed targets without reading constru
     // Limestone retains a single-cell reset so each proof has one foundation probe.
     try setTestPhysical(&world, .{ 10, 10, 69 }, .limestone);
     try setTestPhysical(&world, .{ 10, 10, 71 }, .water);
-    try insertTestBlueprint(&world, 1, .{ 12, 12, 74 }, .{ 8, 8, 4 }, &([_]BlockType{.water} ** 256));
+    try insertTestBlueprint(&world, 1, .{ 12, 12, 74 }, .{ 8, 8, 4 }, &(@as([256]BlockType, @splat(.water))));
     const operation: BlockOperation = .{ .block = .{ 10, 10, 70 }, .action = .{ .put = .tree_trunk } };
     const constructed = [_]block_rules.Cell{.{ 10, 10, 71 }};
     var probe: Probe = .{ .world = &world };
@@ -3174,7 +3174,7 @@ test "ordinary bridge placement commits above a pending crushed column and prote
     var client = try World.init(std.testing.allocator, &layout);
     defer client.deinit();
     for (1..3) |z| for (1..3) |y| for (1..3) |x| try client.insertChunk(.{ @intCast(x), @intCast(y), @intCast(z) }, WorldChunk.initEmpty());
-    try insertTestBlueprint(&client, 1, .{ 64, 64, 60 }, .{ 1, 1, 6 }, &([_]BlockType{.crushed_stone} ** 6));
+    try insertTestBlueprint(&client, 1, .{ 64, 64, 60 }, .{ 1, 1, 6 }, &(@as([6]BlockType, @splat(.crushed_stone))));
     for (57..60) |z| for (63..66) |y| for (63..66) |x| try setTestPhysical(&client, .{ @intCast(x), @intCast(y), @intCast(z) }, .stone);
     for ([_]u32{ 63, 65 }) |x| {
         try setTestPhysical(&client, .{ x, 64, 65 }, .stone);
@@ -3513,7 +3513,7 @@ test "ordinary removal still checks planned dependents and their planned support
 test "remote pending targets cannot bypass active cavity extraction guards" {
     var world = try World.init(std.testing.allocator, &test_layout);
     defer world.deinit();
-    var cells = [_]BlockType{.none} ** 128;
+    var cells = @as([128]BlockType, @splat(.none));
     cells[0] = .planks;
     cells[127] = .planks;
     try insertTestBlueprint(&world, 1, .{ 0, 10, 10 }, .{ 128, 1, 1 }, &cells);
@@ -3702,7 +3702,7 @@ test "construction snapshot cleanup restarts for the client's full footprint" {
     const a = std.testing.allocator;
     var publisher = try World.init(a, &test_layout);
     defer publisher.deinit();
-    const cells = [_]BlockType{.planks} ** 129;
+    const cells = @as([129]BlockType, @splat(.planks));
     try insertTestBlueprint(&publisher, 1, .{ 31, 10, 10 }, .{ 129, 1, 1 }, &cells);
     for (0..cells.len) |index| try std.testing.expect(publisher.blueprints.fulfill(publisher.layout, .{ .instance_id = 1, .cell_index = @intCast(index) }));
     for (publisher.blueprints.instances.get(1).?.target_groups) |group|

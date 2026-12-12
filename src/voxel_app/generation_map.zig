@@ -29,12 +29,12 @@ fn resourceDistribution(prepared: *const generation.PreparedWorldGenerator, pass
             const z = deposit.center[2] - deposit.radii[2] + @as(u32, @intCast((h >> 42) % (deposit.radii[2] * 2 + 1)));
             result.total_samples += 1;
             if (!deposit.contains(x, y, z, size[0])) continue;
-            if (prepared.referenceMaterialAt(x, y, z) != deposits.definitions[@intFromEnum(deposit.resource)].block) continue;
+            if (prepared.referenceMaterialAt(x, y, z) != deposits.definitions[@backingInt(deposit.resource)].block) continue;
             const e = prepared.columnEnvironmentAt(x, y);
-            counts[@intFromEnum(e.relief)][@intFromEnum(e.geology)] += 1;
+            counts[@backingInt(e.relief)][@backingInt(e.geology)] += 1;
             accepted += 1;
         }
-        const r = @intFromEnum(deposit.resource);
+        const r = @backingInt(deposit.resource);
         result.accepted_samples[r] += accepted;
         if (accepted == 0) continue;
         for (0..2) |relief| for (0..2) |geology| {
@@ -55,7 +55,7 @@ fn exportMap(init: std.process.Init, path: []const u8, prepared: *const generati
         const e = prepared.columnEnvironmentAt(x, y);
         const colors = [_][3]u8{ .{ 205, 220, 232 }, .{ 185, 169, 83 }, .{ 85, 150, 76 }, .{ 219, 184, 113 } };
         const land_color: [3]u8 = if (e.water_present) water else if (e.landmass_id >= 128) .{ 232, 210, 116 } else .{ 82 + e.landmass_id * 17, 143 + e.landmass_id * 8, 76 };
-        var climate_color = colors[@intFromEnum(e.climate)];
+        var climate_color = colors[@backingInt(e.climate)];
         if (e.water_present) {
             for (&climate_color, water) |*component, blue| component.* = @intCast((@as(u16, component.*) + blue) / 2);
         }
@@ -87,7 +87,7 @@ fn exportMap(init: std.process.Init, path: []const u8, prepared: *const generati
             var dx = -radius;
             while (dx <= radius) : (dx += 1) {
                 const offset = header.len + ((3 * height + @as(usize, @intCast(py + dy))) * width + @as(usize, @intCast(@mod(px + dx, width)))) * 3;
-                @memcpy(bytes[offset..][0..3], &resource_colors[@intFromEnum(deposit.resource)]);
+                @memcpy(bytes[offset..][0..3], &resource_colors[@backingInt(deposit.resource)]);
             }
         }
     }
@@ -271,7 +271,7 @@ fn findTemperateDetailTiles(prepared: *const generation.PreparedWorldGenerator, 
         probes += 1;
         const landform = e.temperate_landform orelse continue;
         if (only) |wanted| if (landform != wanted) continue;
-        const index = @intFromEnum(landform);
+        const index = @backingInt(landform);
         const tile = &tiles[index];
         const half = tile.extent_blocks / 2;
         if (y < half or y + half > size[1]) continue;
@@ -385,7 +385,7 @@ fn exportTemperateDetail(init: std.process.Init, path: []const u8, prepared: *co
             vegetation[index] = e.vegetation;
             submerged[index] = e.water_present;
             tile.sampled_columns += 1;
-            if (e.temperate_landform) |landform| tile.sampled_landforms[@intFromEnum(landform)] += 1;
+            if (e.temperate_landform) |landform| tile.sampled_landforms[@backingInt(landform)] += 1;
             tile.sampled_water_columns += @intFromBool(e.water_present);
             tile.sampled_mountain_columns += @intFromBool(e.mountain_strength != 0);
             tile.sampled_full_temperate_interior_columns += @intFromBool(e.temperate_landform != null and temperateBoundaryDistance(prepared, x, y) >= 1792);
@@ -635,8 +635,8 @@ pub fn main(init: std.process.Init) !void {
         var mountains: [5]u32 = @splat(0);
         var sedimentary: [5]u32 = @splat(0);
         for (prepared.kind.natural.deposits.items[0..prepared.kind.natural.deposits.count]) |deposit| {
-            const r = @intFromEnum(deposit.resource);
-            const s = @intFromEnum(deposit.size_class);
+            const r = @backingInt(deposit.resource);
+            const s = @backingInt(deposit.size_class);
             populations[r][s] += 1;
             effective_blocks[r][s] += deposit.effective_blocks;
             if (prepared.referenceMaterialAt(deposit.center[0], deposit.center[1], deposit.center[2]) == deposits.definitions[r].block) center_effective[r][s] += 1;

@@ -32,7 +32,7 @@ pub const Bounds = struct {
     hi: zm.Vec,
 
     pub fn init(transform: Transform, local: Local, options: struct { animated: bool = false, billboard: bool = false }) Bounds {
-        const matrix = world.fromFloat32(transform.chunk_from_model);
+        const matrix = world.fromFloat32(transform.chunk_from_model.toMath());
         const sphere = Sphere.animated(local);
         const half: world.Vec = .{
             (@as(f64, local.max[0]) - local.min[0]) * 0.5,

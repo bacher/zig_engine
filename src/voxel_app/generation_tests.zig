@@ -107,7 +107,7 @@ test "generated desert upper mountains expose rock while lowlands and gentle fee
             try std.testing.expect(top != .sand and !top.isEarth());
             rock_seen = rock_seen or top == .stone;
         } else if (e.desert_biome) |biome| {
-            biomes[@intFromEnum(biome)] = true;
+            biomes[@backingInt(biome)] = true;
             try std.testing.expectEqual(environment.SurfaceCover.sand, e.surface_cover);
             try std.testing.expectEqual(engine.voxel_chunk.BlockType.sand, prepared.referenceMaterialAt(x, y, e.terrain_height - 1));
         }
@@ -193,8 +193,8 @@ test "actual refined geography columns retain protected core and seam-island mem
     const a = std.testing.allocator;
     const width = 512;
     const height = 512;
-    var owners = [_]u8{0} ** 16;
-    var coast = [_]u16{0} ** 16;
+    var owners = @as([16]u8, @splat(0));
+    var coast = @as([16]u16, @splat(0));
     owners[1 * 4 + 1] = 1;
     owners[1 * 4 + 2] = 1;
     owners[2 * 4 + 1] = 1;
@@ -543,11 +543,11 @@ test "accepted natural climate maps material oracle and regenerated derived data
         const point = [2]u32{ @intCast(index % natural.geography.macro_width * 128 + 64), @intCast(index / natural.geography.macro_width * 128 + 64) };
         const at = prepared.columnEnvironmentAt(point[0], point[1]);
         if (at.vegetation != .forest) continue;
-        if (forest != null and (at.temperate_landform == null or temperate_forests[@intFromEnum(at.temperate_landform.?)] != null)) continue;
+        if (forest != null and (at.temperate_landform == null or temperate_forests[@backingInt(at.temperate_landform.?)] != null)) continue;
         const column = generator.ColumnGenerator.init(&prepared, .{ @intCast(point[0] / 32), @intCast(point[1] / 32) });
         if (column.column.natural.tree_count == 0) continue;
         if (forest == null) forest = point;
-        if (at.temperate_landform) |landform| temperate_forests[@intFromEnum(landform)] = point;
+        if (at.temperate_landform) |landform| temperate_forests[@backingInt(landform)] = point;
         if (temperate_forests[0] != null and temperate_forests[1] != null and temperate_forests[2] != null) break;
     }
     try std.testing.expect(forest != null);

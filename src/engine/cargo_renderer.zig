@@ -1,4 +1,5 @@
 //! Ordinary depth-tested cargo cubes, independent of gameplay and blueprints.
+const GPU_Mat = @import("gpu_types.zig").GPU_Mat;
 const std = @import("std");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
@@ -16,7 +17,7 @@ pub const GPU_Instance = extern struct {
     center: [3]f32,
     material: u32,
 };
-pub const GPU_Transform = extern struct { clip_from_chunk: zmath.Mat };
+pub const GPU_Transform = extern struct { clip_from_chunk: GPU_Mat };
 
 comptime {
     std.debug.assert(@sizeOf(GPU_Instance) == 16);
@@ -35,7 +36,7 @@ pub fn cubeInstance(camera: *const Camera, center: [3]f64, material: BlockType) 
         local[axis] = center[axis] - coordinate * chunks.CHUNK_SIZE;
     }
     const delta = camera.layout.getChunkDelta(chunk, camera.chunk);
-    var result: GPU_Instance = .{ .center = undefined, .material = @intFromEnum(material) };
+    var result: GPU_Instance = .{ .center = undefined, .material = @backingInt(material) };
     inline for (0..3) |axis| result.center[axis] = @floatCast(@as(f64, @floatFromInt(delta[axis])) * chunks.CHUNK_SIZE + local[axis]);
     return result;
 }
@@ -114,7 +115,7 @@ pub const Renderer = struct {
             self.binding = binding;
             self.allocated_capacity = capacity;
         }
-        const transform: GPU_Transform = .{ .clip_from_chunk = camera.clip_from_world_chunked };
+        const transform: GPU_Transform = .{ .clip_from_chunk = GPU_Mat.init(camera.clip_from_world_chunked) };
         gctx.queue.writeBuffer(gctx.lookupResource(self.uniform).?, 0, GPU_Transform, &.{transform});
         gctx.queue.writeBuffer(gctx.lookupResource(self.instances).?, 0, GPU_Instance, values);
         pass.setPipeline(gctx.lookupResource(self.pipeline).?);
@@ -133,7 +134,7 @@ test "cargo cubes retain fractional storage centers near large coordinates and t
         const center: [3]f64 = .{ offset + @as(f64, @floatFromInt(layout.origin_chunk[0])) * 32 + 0.625, 64.75, 64.875 };
         const instance = cubeInstance(&camera, center, .crushed_stone);
         try std.testing.expectEqual([3]f32{ 0.625, 0.75, 0.875 }, instance.center);
-        try std.testing.expectEqual(@intFromEnum(BlockType.crushed_stone), instance.material);
+        try std.testing.expectEqual(@backingInt(BlockType.crushed_stone), instance.material);
     }
     if (comptime WorldLayout.wrap_x) {
         camera.updatePosition(.{ -@as(f64, @floatFromInt(layout.size_in_blocks[0])) / 2 + 0.125, 0, 0 });
@@ -158,7 +159,7 @@ test "cargo frustum retains the far face accepted by shader clip rounding" {
     camera.updatePosition(.{ 0, 0, 0 });
     // The old unpadded center/radius test rejected this cube even though its
     // closest face rounds to z == w in the shader's clip transform.
-    const instance: GPU_Instance = .{ .center = .{ 0, 200.46550, 0 }, .material = @intFromEnum(BlockType.planks) };
+    const instance: GPU_Instance = .{ .center = .{ 0, 200.46550, 0 }, .material = @backingInt(BlockType.planks) };
     const closest_corner = zmath.mul(zmath.Vec{ -side / 2, instance.center[1] - side / 2, -side / 2, 1 }, camera.clip_from_world_chunked);
     try std.testing.expectEqual(closest_corner[3], closest_corner[2]);
     try std.testing.expect(@abs(closest_corner[0]) <= closest_corner[3] and @abs(closest_corner[1]) <= closest_corner[3] and closest_corner[2] >= 0);

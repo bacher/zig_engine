@@ -158,7 +158,7 @@ pub const SkeletalAnimationData = struct {
         }
 
         const mesh_node = object.node_index orelse return error.MissingMeshNodeIndex;
-        const mesh_node_index: usize = @intFromEnum(mesh_node);
+        const mesh_node_index: usize = @backingInt(mesh_node);
 
         var data = SkeletalAnimationData{
             .allocator = allocator,
@@ -210,7 +210,7 @@ pub const SkeletalAnimationData = struct {
 
             if (node.children) |children| {
                 for (children) |child_node_index| {
-                    data.parent_node_indices[@intFromEnum(child_node_index)] = node_index;
+                    data.parent_node_indices[@backingInt(child_node_index)] = node_index;
                 }
             }
         }
@@ -225,7 +225,7 @@ pub const SkeletalAnimationData = struct {
 
         data.joint_node_indices = try data.allocator.alloc(usize, skin.joints.len);
         for (skin.joints, 0..) |joint_node_index, index| {
-            data.joint_node_indices[index] = @intFromEnum(joint_node_index);
+            data.joint_node_indices[index] = @backingInt(joint_node_index);
         }
 
         const inverse_bind_buffer = try loader.loadAccessorBuffer(data.allocator, skin.inverseBindMatrices);
@@ -322,7 +322,7 @@ pub const SkeletalAnimationData = struct {
             end_time = @max(end_time, times[times.len - 1]);
 
             channels[channels_count] = .{
-                .target_node_index = @intFromEnum(channel.target.node),
+                .target_node_index = @backingInt(channel.target.node),
                 .path = path,
                 .interpolation = sampler.interpolation,
                 .times = times,

@@ -1,3 +1,4 @@
+const GPU_Mat = @import("gpu_types.zig").GPU_Mat;
 const layout = @import("test_world.zig").layout;
 const WorldLayout = @import("world_layout.zig").WorldLayout;
 const std = @import("std");
@@ -22,7 +23,7 @@ fn expectVector(expected: zmath.Vec, actual: zmath.Vec, tolerance: f32) !void {
 
 test "f64 world translations are rebased before narrowing to the GPU matrix" {
     const object = GPU_ChunkTransform.init(&layout, world_math.translation(1e9 + 0.125, -1e9 - 0.25, 1e9 + 31.875));
-    try expectVector(.{ 0.125, 31.75, 31.875, 1 }, object.chunk_from_model[3], 0.000001);
+    try expectVector(.{ 0.125, 31.75, 31.875, 1 }, object.chunk_from_model.columns[3], 0.000001);
     try expectVector(.{ 0.125, -0.25, 31.875, 1 }, object.relativeTo(&layout, layout.getChunkCoords(.{ 1e9, -1e9, 1e9 }))[3], 0.000001);
     // The lost offset is observable if a caller narrows the absolute position first.
     const rounded_world: f32 = @floatCast(@as(f64, 1e9 + 0.125));
@@ -46,7 +47,7 @@ test "x wraps before conversion to the GPU integer chunk range" {
     try std.testing.expectEqual(layout.getChunkCoords(.{ 0.125, 0, 0 }), layout.getChunkCoords(.{ repeated_worlds + 0.125, 0, 0 }));
     try std.testing.expectEqual(layout.getChunkCoords(.{ -0.125, 0, 0 }), layout.getChunkCoords(.{ -repeated_worlds - 0.125, 0, 0 }));
     const transform = GPU_ChunkTransform.init(&layout, world_math.translation(repeated_worlds + 0.125, 0, 0));
-    try expectVector(.{ 0.125, 0, 0, 1 }, transform.chunk_from_model[3], 0.000001);
+    try expectVector(.{ 0.125, 0, 0, 1 }, transform.chunk_from_model.columns[3], 0.000001);
 }
 
 test "chunk-local transforms preserve tiny vertices in far neighboring chunks" {
@@ -56,7 +57,7 @@ test "chunk-local transforms preserve tiny vertices in far neighboring chunks" {
     try std.testing.expectEqual(64, @offsetOf(GPU_ChunkTransform, "chunk"));
     const object: GPU_ChunkTransform = .{
         .chunk = .{ 301, 16777219, -16777219, 0 },
-        .chunk_from_model = zmath.translation(0.125, 0.25, 0.5),
+        .chunk_from_model = GPU_Mat.init(zmath.translation(0.125, 0.25, 0.5)),
     };
     const relative = object.relativeTo(&layout, .{ 300, 16777218, -16777220 });
     try expectVector(.{ 32.125, 32.25, 32.5, 1 }, relative[3], 0.00001);
@@ -74,7 +75,7 @@ test "signed chunk differences span the full i32 range and wrap repeated x world
 
     const object: GPU_ChunkTransform = .{
         .chunk = .{ -513, high, low, 0 },
-        .chunk_from_model = zmath.translation(0.125, 0.25, 0.5),
+        .chunk_from_model = GPU_Mat.init(zmath.translation(0.125, 0.25, 0.5)),
     };
     try expectVector(.{ if (WorldLayout.wrap_x) -31.875 else -16415.875, 32.25, -31.5, 1 }, object.relativeTo(&layout, .{ 0, high - 1, low + 1 })[3], 0.00001);
 }
@@ -96,7 +97,7 @@ test "camera supports the signed chunk limits after applying the world offset" {
 test "negative boundaries and the x seam use the same local frame" {
     const negative = GPU_ChunkTransform.init(&layout, world_math.translation(-0.25, -32.25, -64));
     try std.testing.expectEqual(@Vector(4, i32){ 255, 126, 2, 0 }, negative.chunk);
-    try expectVector(.{ 31.75, 31.75, 0, 1 }, negative.chunk_from_model[3], 0.00001);
+    try expectVector(.{ 31.75, 31.75, 0, 1 }, negative.chunk_from_model.columns[3], 0.00001);
     const across_seam = GPU_ChunkTransform.init(&layout, world_math.translation(-8191.75, 0, 0));
     const camera_chunk = layout.getChunkCoords(.{ 8191.75, 0, 0 });
     try expectVector(.{ if (WorldLayout.wrap_x) 32.25 else -16351.75, 0, 0, 1 }, across_seam.relativeTo(&layout, camera_chunk)[3], 0.00001);
@@ -175,7 +176,7 @@ test "camera and object projections use the application topology at runtime-sele
         const delta = small.getChunkDelta(.{ high, low, high }, .{ low, high, low });
         try std.testing.expectEqual(@Vector(3, i64){ 4294967295, -4294967295, 4294967295 }, delta);
         const adjacent = GPU_ChunkTransform{
-            .chunk_from_model = zmath.translation(0.125, 0.25, 0.5),
+            .chunk_from_model = GPU_Mat.init(zmath.translation(0.125, 0.25, 0.5)),
             .chunk = .{ high, low, high, 0 },
         };
         try expectVector(.{ 32.125, -31.75, 32.5, 1 }, adjacent.relativeTo(&small, .{ high - 1, low + 1, high - 1 })[3], 0.00001);
@@ -230,11 +231,11 @@ test "chunk visibility matches homogeneous corner clipping for camera and each l
         index.add(coord.*, id);
     }
     index.finish();
-    var camera_hits = std.StaticBitSet(coords.len).initEmpty();
+    var camera_hits = std.StaticBitSet(coords.len).empty;
     var offscreen_casters: usize = 0;
     for (matrices, 0..) |matrix, pass| {
         const view = visibility.View.init(&small, camera.chunk, matrix);
-        var actual = std.StaticBitSet(coords.len).initEmpty();
+        var actual = std.StaticBitSet(coords.len).empty;
         for (index.query(&view)) |id| {
             try std.testing.expect(!actual.isSet(id));
             actual.set(id);

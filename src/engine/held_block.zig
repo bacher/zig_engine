@@ -1,4 +1,5 @@
 //! Camera-space block drawn in the application's depth-tested 3D overlay pass.
+const GPU_Mat = @import("gpu_types.zig").GPU_Mat;
 const std = @import("std");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
@@ -18,16 +19,16 @@ pub const Pose = @import("held_item_pose.zig").Pose;
 
 /// Field order matches shaders/held_block.wgsl.
 pub const GPU_Uniform = extern struct {
-    clip_from_block: zmath.Mat,
-    view_from_block: zmath.Mat,
+    clip_from_block: GPU_Mat,
+    view_from_block: GPU_Mat,
     material: [4]u32,
 
     pub fn init(projection: zmath.Mat, block: BlockType, pose: Pose) GPU_Uniform {
         const view = pose.viewFromItem(projection);
         return .{
-            .clip_from_block = utils.matMul(projection, view),
-            .view_from_block = view,
-            .material = .{ @intFromEnum(block), 0, 0, 0 },
+            .clip_from_block = GPU_Mat.init(utils.matMul(projection, view)),
+            .view_from_block = GPU_Mat.init(view),
+            .material = .{ @backingInt(block), 0, 0, 0 },
         };
     }
 };
@@ -101,16 +102,16 @@ test "held block pose is centred below the crosshair and clipped by the bottom e
     for ([_]f32{ 1, 4.0 / 3.0, 16.0 / 9.0, 21.0 / 9.0 }) |aspect| {
         const projection = zmath.perspectiveFovRh(std.math.pi / 4.0, aspect, 0.01, 200);
         const uniform = GPU_Uniform.init(projection, .tree_trunk, pose);
-        const centre = utils.resolvePosition(utils.matApply(uniform.clip_from_block, .{ 0.5, 0.5, 0.5, 1 }));
+        const centre = utils.resolvePosition(utils.matApply(uniform.clip_from_block.toMath(), .{ 0.5, 0.5, 0.5, 1 }));
         try std.testing.expectApproxEqAbs(pose.screen_position[0], centre[0], 0.00001);
         try std.testing.expectApproxEqAbs(pose.screen_position[1], centre[1], 0.00001);
         // The block's upright edges should lean only by the requested roll.
-        const up = utils.matApply(uniform.view_from_block, .{ 0, 0, 1, 0 });
+        const up = utils.matApply(uniform.view_from_block.toMath(), .{ 0, 0, 1, 0 });
         try std.testing.expectApproxEqAbs(-pose.rotation_degrees[2] * std.math.pi / 180.0, std.math.atan2(up[0], up[1]), 0.00001);
         var visible_corners: usize = 0;
         var clipped_corners: usize = 0;
         for (0..8) |corner| {
-            const position = utils.resolvePosition(utils.matApply(uniform.clip_from_block, .{
+            const position = utils.resolvePosition(utils.matApply(uniform.clip_from_block.toMath(), .{
                 @floatFromInt(corner & 1),
                 @floatFromInt((corner >> 1) & 1),
                 @floatFromInt((corner >> 2) & 1),

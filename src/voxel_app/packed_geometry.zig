@@ -75,8 +75,8 @@ pub fn buildChunk(allocator: std.mem.Allocator, cache: *const client.Cache, id: 
 pub fn buildReferences(allocator: std.mem.Allocator, cache: *const client.Cache, references: []const stream.Reference, chunk: engine.ChunkCoords, pallet_indices: []const u16, extra_pallets: []const u16, filter: PalletFilter) !Geometry {
     var result: Geometry = .{};
     errdefer result.deinit(allocator);
-    var pallets = std.StaticBitSet(32768).initEmpty();
-    var cargo = std.StaticBitSet(32768).initEmpty();
+    var pallets = std.StaticBitSet(32768).empty;
+    var cargo = std.StaticBitSet(32768).empty;
     for ([_][]const u16{ pallet_indices, extra_pallets }) |indices| for (indices) |index| {
         if (index >= 32768) return error.InvalidPalletSource;
         const local = localCell(index);
@@ -116,7 +116,7 @@ pub fn buildReferences(allocator: std.mem.Allocator, cache: *const client.Cache,
             const local = toLocal(cell);
             cargo.set(localIndex(local));
             if (irregular) {
-                const instance: renderer.Instance = .{ .local = local, .material = @intFromEnum(record.material) };
+                const instance: renderer.Instance = .{ .local = local, .material = @backingInt(record.material) };
                 try result.models.append(allocator, instance);
                 try result.packaging.append(allocator, instance);
                 continue;
@@ -127,7 +127,7 @@ pub fn buildReferences(allocator: std.mem.Allocator, cache: *const client.Cache,
                 const y: usize = @intCast(@as(i32, offset[1] - record.geometry.bounds.ymin) + direction[1] + 1);
                 const z: usize = @intCast(@as(i32, offset[2]) + direction[2] + 1);
                 if (occupied[z][y][x]) continue;
-                try result.faces.append(allocator, .{ .local = local, .material = @intFromEnum(record.material), .direction = @intFromEnum(side) });
+                try result.faces.append(allocator, .{ .local = local, .material = @backingInt(record.material), .direction = @backingInt(side) });
             }
         }
         for (order.columns[0..order.count], 0..) |column, rank| {
@@ -136,14 +136,14 @@ pub fn buildReferences(allocator: std.mem.Allocator, cache: *const client.Cache,
             if (!inChunk(cell, chunk)) continue;
             const local = toLocal(cell);
             if (!pallets.isSet(localIndex(local))) continue;
-            try result.markers.append(allocator, .{ .local = local, .material = @intFromEnum(record.material), .disabled = @intFromBool(rank >= record.active) });
+            try result.markers.append(allocator, .{ .local = local, .material = @backingInt(record.material), .disabled = @intFromBool(rank >= record.active) });
         }
     }
     // An occupied base already contains its packaging pallet. The real terrain
     // pallet remains authoritative and becomes visible again when the slot empties.
     var visible_pallets = pallets.differenceWith(cargo);
     var iterator = visible_pallets.iterator(.{});
-    while (iterator.next()) |index| try result.pallets.append(allocator, .{ .local = localCell(@intCast(index)), .material = @intFromEnum(voxel.BlockType.pallet) });
+    while (iterator.next()) |index| try result.pallets.append(allocator, .{ .local = localCell(@intCast(index)), .material = @backingInt(voxel.BlockType.pallet) });
     return result;
 }
 

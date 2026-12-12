@@ -102,7 +102,7 @@ fn createEngine(gctx: *zgpu.GraphicsContext) !*Engine {
     engine.bind_group_minecraft_texture = layouts.regular.createBindGroup(gctx, engine.texture_repeat_sampler, engine.minecraft_texture);
     engine.identity_joint_matrix_buffer = try SkeletalAnimation.createIdentityJointMatrixBuffer(gctx);
     engine.cube_wireframe_model = try engine.loadCubeWireframeModel();
-    zstbi.init(std.testing.io, allocator);
+    try zstbi.init(allocator);
     return engine;
 }
 
@@ -143,7 +143,7 @@ pub fn check(device: wgpu.Device) !void {
     // Mipmap scratch resources belong to the graphics context and are retained across engines.
     // Warm the cache before measuring engine-owned resources or injecting allocation failures.
     {
-        zstbi.init(std.testing.io, allocator);
+        try zstbi.init(allocator);
         defer zstbi.deinit();
         var image = try @import("texture_loader.zig").loadTextureData(allocator, "content/window-block/wb-texture.png");
         defer image.deinit();

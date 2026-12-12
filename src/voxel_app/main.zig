@@ -655,7 +655,7 @@ const Game = struct {
 
     fn blueprintChoiceButton(id: u64, name: []const u8) bool {
         var id_buffer: [40]u8 = undefined;
-        const label = std.fmt.bufPrintZ(&id_buffer, "##blueprint-{d}", .{id}) catch unreachable;
+        const label = std.mem.printSentinel(&id_buffer, "##blueprint-{d}", .{id}, 0) catch unreachable;
         const style = zgui.getStyle();
         const size = zgui.calcTextSize(name, .{ .hide_text_after_double_hash = false });
         const pressed = zgui.button(label, .{
@@ -1201,7 +1201,7 @@ const Game = struct {
 
     fn drawQuarryModeButton(game: *Game, record: extraction_stream.Record) void {
         var label_buffer: [80]u8 = undefined;
-        const label = std.fmt.bufPrintZ(&label_buffer, "{s} automatic work##quarry-{d}", .{ if (record.enabled) @as([]const u8, "Stop") else "Enable", record.id }) catch unreachable;
+        const label = std.mem.printSentinel(&label_buffer, "{s} automatic work##quarry-{d}", .{ if (record.enabled) @as([]const u8, "Stop") else "Enable", record.id }, 0) catch unreachable;
         zgui.beginDisabled(.{ .disabled = game.quarry_mode_pending != null });
         if (zgui.button(label, .{})) game.submitQuarryMode(record.id, !record.enabled);
         zgui.endDisabled();
@@ -2298,7 +2298,7 @@ const Game = struct {
         if (chunk.flags.is_unreachable) return false;
         for (std.enums.values(Side)) |side| {
             if (game.localSurfaceNeighbor(coords, side) != null) continue;
-            const i = @intFromEnum(side);
+            const i = @backingInt(side);
             for (chunk.boundaries[i].rows, previous[i].rows, updated[i].rows) |own, before, after| {
                 if (own & (before ^ after) != 0) return true;
             }
@@ -2365,7 +2365,7 @@ const Game = struct {
             const coords, const local = world_module.splitBlockCoords(pending.operation.block);
             game.pinned_chunks.put(game.allocator, game.layout().encodeChunkCoords(coords), {}) catch @panic("OOM");
             for (std.enums.values(Side)) |side| {
-                const i = @intFromEnum(side);
+                const i = @backingInt(side);
                 if (local[i / 2] != (if (i % 2 == 0) @as(u5, 0) else consts.CHUNK_SIZE - 1)) continue;
                 const neighbor = world_module.adjacentChunk(game.layout(), coords, side) orelse continue;
                 game.pinned_chunks.put(game.allocator, game.layout().encodeChunkCoords(neighbor), {}) catch @panic("OOM");
@@ -2677,7 +2677,7 @@ const Game = struct {
         game.markChunkDirtyIfLoaded(chunk_coords);
 
         for (std.enums.values(Side)) |side| {
-            const i = @intFromEnum(side);
+            const i = @backingInt(side);
             if (local[i / 2] != (if (i % 2 == 0) @as(u5, 0) else consts.CHUNK_SIZE - 1)) continue;
             const neighbor = world_module.adjacentChunk(game.layout(), chunk_coords, side) orelse continue;
             game.markChunkDirtyIfLoaded(neighbor);
@@ -2693,7 +2693,7 @@ const Game = struct {
         game.markChunkDirtyIfLoaded(chunk_coords);
         const updated = game.world.?.getChunk(chunk_coords).?.boundaries;
         for (std.enums.values(Side)) |side| {
-            const i = @intFromEnum(side);
+            const i = @backingInt(side);
             if (previous) |masks| {
                 if (std.meta.eql(masks[i], updated[i])) continue;
             }
@@ -2906,7 +2906,7 @@ const Game = struct {
             const target = world.blueprints.targetAt(block) orelse continue;
             if (world.isBlockSolid(block) catch false) continue;
             const local = world_module.splitBlockCoords(block)[1];
-            game.miniature_cells.appendAssumeCapacity(.{ .local = .{ local[0], local[1], local[2] }, .material = @intFromEnum(target.material) });
+            game.miniature_cells.appendAssumeCapacity(.{ .local = .{ local[0], local[1], local[2] }, .material = @backingInt(target.material) });
         }
         return game.miniature_cells.items;
     }
@@ -3094,7 +3094,7 @@ const Game = struct {
         var neighbors: world_engine.BoundaryMasks = if (cached) |snapshot| snapshot.masks else @splat(.{});
         for (std.enums.values(Side)) |side| {
             if (game.localSurfaceNeighbor(coords, side)) |neighbor| {
-                neighbors[@intFromEnum(side)] = neighbor.boundaries[@intFromEnum(side.getOpposite())];
+                neighbors[@backingInt(side)] = neighbor.boundaries[@backingInt(side.getOpposite())];
             }
         }
         return neighbors;
@@ -3205,7 +3205,7 @@ fn getSurroundingChunks(world: *const World, coords: ChunkCoords) ?[6]?WorldChun
     var result: [6]?WorldChunk = @splat(null);
     for (std.enums.values(Side)) |side| {
         const neighbor = world_module.adjacentChunk(world.layout, coords, side) orelse continue;
-        result[@intFromEnum(side)] = world.getChunk(neighbor) orelse return null;
+        result[@backingInt(side)] = world.getChunk(neighbor) orelse return null;
     }
     return result;
 }
@@ -3254,7 +3254,7 @@ pub fn main(init: std.process.Init) !void {
     defer allocator.free(original_cwd);
     const resolved_path = try std.fs.path.resolve(allocator, &.{ original_cwd, options.path });
     defer allocator.free(resolved_path);
-    const save_path = try allocator.dupeZ(u8, resolved_path);
+    const save_path = try allocator.dupeSentinel(u8, resolved_path, 0);
     defer allocator.free(save_path);
     var store: ?persistence_storage.Store = if (options.mode == .ephemeral) null else openSelectedWorld(init, options, save_path) catch |err| {
         std.debug.print("Cannot {s} world at {s}: {s}. Existing save files are retained.\nUse --create-world PATH only to create a new world.\n", .{ if (options.mode == .create) "create" else "open", save_path, @errorName(err) });
@@ -3267,7 +3267,7 @@ pub fn main(init: std.process.Init) !void {
     {
         const path = std.process.executableDirPathAlloc(init.io, allocator) catch ".";
         defer allocator.free(path);
-        const pathz = try allocator.dupeZ(u8, path);
+        const pathz = try allocator.dupeSentinel(u8, path, 0);
         defer allocator.free(pathz);
         const result = std.posix.system.chdir(pathz);
         if (result != 0) {
@@ -3365,7 +3365,7 @@ pub fn main(init: std.process.Init) !void {
     if (saved_player) |saved| {
         game.player.?.yaw = saved.yaw;
         game.player.?.pitch = saved.pitch;
-        game.block_interaction.inventory = if (saved.inventory) |raw| @enumFromInt(raw) else null;
+        game.block_interaction.inventory = if (saved.inventory) |raw| @fromBackingInt(@intCast(raw)) else null;
         // Fresh controller state discards velocity, climbing, and transient history.
     } else game.player.?.grounded = true;
     game.checkpoint();
@@ -6220,7 +6220,7 @@ test "unreachable chunks keep CPU blocks and queue a surface immediately after a
     try std.testing.expectEqual(coords, grid.chunks_to_upload.items[0].chunk_coords);
     for (grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side, 0..) |side, i| {
         // The neighboring chunk above now exposes only the single removed wall block.
-        try std.testing.expectEqual(if (i == @intFromEnum(Side.top)) @as(usize, 1) else consts.CHUNK_SIZE * consts.CHUNK_SIZE, side.items.len);
+        try std.testing.expectEqual(if (i == @backingInt(Side.top)) @as(usize, 1) else consts.CHUNK_SIZE * consts.CHUNK_SIZE, side.items.len);
     }
     grid.clearChunks();
 
@@ -6518,7 +6518,7 @@ test "near extraction composes terrain, preserves optimistic inventory, and reco
     }});
     try std.testing.expectEqual(.stone, world.physicalBlock(face).?);
     try std.testing.expect(try world.isBlockSolid(face));
-    try std.testing.expect(world.getChunk(coords).?.boundaries[@intFromEnum(Side.right)].contains(.right, face_local));
+    try std.testing.expect(world.getChunk(coords).?.boundaries[@backingInt(Side.right)].contains(.right, face_local));
     try std.testing.expectEqualSlices(u15, &.{owned[1].index}, world.getChunk(coords).?.metadata.constructed.items);
 
     // The next ordinary terrain snapshot excludes all zone-owned material.
@@ -6547,11 +6547,11 @@ test "near extraction composes terrain, preserves optimistic inventory, and reco
     try std.testing.expectEqual(.crushed_stone, game.block_interaction.inventory.?);
     try std.testing.expectEqual(null, game.block_interaction.pending);
     try std.testing.expect(!try world.isBlockSolid(face));
-    try std.testing.expect(!world.getChunk(coords).?.boundaries[@intFromEnum(Side.right)].contains(.right, face_local));
+    try std.testing.expect(!world.getChunk(coords).?.boundaries[@backingInt(Side.right)].contains(.right, face_local));
     try std.testing.expectEqualDeep(history, world.getChunk(coords).?.cell_changes);
     try std.testing.expectEqual(.extraction_zone_claim, world.previewOperation(.{ .block = face, .action = .{ .put = .water } }).failure.?.reason);
     game.rebuildDirtyChunks();
-    for (fixture.upload(coords).chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.right)].items) |rendered| {
+    for (fixture.upload(coords).chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.right)].items) |rendered| {
         try std.testing.expect(rendered.coords[0] != 31 or rendered.coords[1] != face_local[1] or rendered.coords[2] != face_local[2]);
     }
 
@@ -6718,7 +6718,7 @@ test "block snapshots rebuild only the chunk and changed face neighbors" {
             try fixture.apply(&.{.{ .coords = coords, .subscription_id = 1, .chunk_revision = snapshot.chunk_revision, .data = .{ .blocks = .{ .chunk = snapshot } } }});
             try std.testing.expectEqual(case.uploads, fixture.game.dirty_chunk_ids.count());
             for (std.enums.values(Side)) |side| {
-                const i = @intFromEnum(side);
+                const i = @backingInt(side);
                 const neighbor = world_module.adjacentChunk(&test_layout, coords, side).?;
                 const touches = case.local[i / 2] == (if (i % 2 == 0) @as(u5, 0) else consts.CHUNK_SIZE - 1);
                 try std.testing.expectEqual(touches, fixture.game.dirty_chunk_ids.contains(test_layout.encodeChunkCoords(neighbor)));
@@ -6816,15 +6816,15 @@ test "material-only boundary snapshots leave neighboring geometry unchanged" {
         .{ .coords = neighbor, .subscription_id = 2, .data = .{ .blocks = .{ .chunk = singleTestBlock(.{ 0, 8, 8 }, 0) } } },
     });
     fixture.game.rebuildDirtyChunks();
-    const neighbor_faces = fixture.upload(neighbor).chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.bottom)].items.ptr;
+    const neighbor_faces = fixture.upload(neighbor).chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.bottom)].items.ptr;
     var snapshot = singleTestBlock(local, 1);
     snapshot.changeType(local, .grass);
     try fixture.apply(&.{.{ .coords = coords, .subscription_id = 1, .chunk_revision = 1, .data = .{ .blocks = .{ .chunk = snapshot } } }});
     try std.testing.expectEqual(1, fixture.game.dirty_chunk_ids.count());
     try std.testing.expect(!fixture.game.dirty_chunk_ids.contains(neighbor_id));
     fixture.game.rebuildDirtyChunks();
-    try std.testing.expectEqual(neighbor_faces, fixture.upload(neighbor).chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.bottom)].items.ptr);
-    try std.testing.expectEqual(voxel_chunk_module.RenderMaterial.grass, fixture.upload(coords).chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.bottom)].items[0].block_type);
+    try std.testing.expectEqual(neighbor_faces, fixture.upload(neighbor).chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.bottom)].items.ptr);
+    try std.testing.expectEqual(voxel_chunk_module.RenderMaterial.grass, fixture.upload(coords).chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.bottom)].items[0].block_type);
 }
 
 test "snapshot boundary invalidation follows optimistic replay and failed edit rollback" {
@@ -6847,7 +6847,7 @@ test "snapshot boundary invalidation follows optimistic replay and failed edit r
     fixture.game.world.?.pending_operations.items[0].request_id = 7;
     fixture.game.markChunksAroundBlockDirty(block);
     fixture.game.rebuildDirtyChunks();
-    try std.testing.expectEqual(1, fixture.upload(neighbor).chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.left)].items.len);
+    try std.testing.expectEqual(1, fixture.upload(neighbor).chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.left)].items.len);
 
     // An older authority snapshot still contains the block; pending removal is replayed.
     try fixture.apply(&.{.{ .coords = coords, .subscription_id = 1, .data = .{ .blocks = .{ .chunk = singleTestBlock(local, 0) } } }});
@@ -6860,7 +6860,7 @@ test "snapshot boundary invalidation follows optimistic replay and failed edit r
     try std.testing.expectEqual(0, fixture.game.world.?.pending_operations.items.len);
     try std.testing.expect(fixture.game.dirty_chunk_ids.contains(neighbor_id));
     fixture.game.rebuildDirtyChunks();
-    try std.testing.expectEqual(0, fixture.upload(neighbor).chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.left)].items.len);
+    try std.testing.expectEqual(0, fixture.upload(neighbor).chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.left)].items.len);
 }
 
 test "canceled demotion and re-promotion reload neighboring surface dependencies" {
@@ -6870,7 +6870,7 @@ test "canceled demotion and re-promotion reload neighboring surface dependencies
         defer fixture.deinit();
         const coords = ChunkCoords{ 1, 1, 1 };
         const neighbor = ChunkCoords{ 2, 1, 1 };
-        const i = @intFromEnum(Side.right);
+        const i = @backingInt(Side.right);
         var solid_masks: world_engine.BoundaryMasks = @splat(.{});
         solid_masks[i].set(.right, .{ 31, 8, 8 }, true);
         try fixture.subscribe(coords, 1, .blocks);
@@ -6930,7 +6930,7 @@ test "promotion reuses matching authoritative surface but rejects a neighbor-onl
     fixture.game.rebuildDirtyChunks();
     try std.testing.expect(!fixture.game.surface_versions.contains(id));
     try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items.len);
-    try std.testing.expectEqual(0, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.right)].items.len);
+    try std.testing.expectEqual(0, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.right)].items.len);
 }
 
 test "pending neighboring edit prevents canonical surface reuse and mode tokens reject late payloads" {
@@ -6948,7 +6948,7 @@ test "pending neighboring edit prevents canonical surface reuse and mode tokens 
     try fixture.subscribe(coords, 2, .blocks);
     try fixture.apply(&.{.{ .coords = coords, .subscription_id = 2, .chunk_revision = 1, .surface_revision = 4, .data = .{ .blocks = .{ .chunk = chunk.clone(std.testing.allocator) } } }});
     fixture.game.rebuildDirtyChunks();
-    try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.right)].items.len);
+    try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.right)].items.len);
     // Even a numerically newer surface cannot cross an obsolete subscription generation.
     try fixture.apply(&.{.{ .coords = coords, .subscription_id = 1, .chunk_revision = 100, .surface_revision = 100, .data = .{ .surface = .{} } }});
     try std.testing.expect(fixture.game.world.?.hasChunk(coords));
@@ -6963,27 +6963,27 @@ test "outward faces follow remote masks while local optimistic neighbors take pr
     const coords = ChunkCoords{ 2, 1, 1 };
     fixture.game.last_camera_chunk_coords = .{ 1, 1, 1 };
     var masks: world_engine.BoundaryMasks = @splat(.{});
-    masks[@intFromEnum(Side.right)] = .{ .rows = @splat(std.math.maxInt(u32)) };
+    masks[@backingInt(Side.right)] = .{ .rows = @splat(std.math.maxInt(u32)) };
     try fixture.subscribe(coords, 1, .blocks);
     try fixture.apply(&.{.{ .coords = coords, .subscription_id = 1, .data = .{ .blocks = .{ .chunk = singleTestBlock(.{ 31, 8, 8 }, 0), .neighbors = masks } } }});
     fixture.game.rebuildDirtyChunks();
-    try std.testing.expectEqual(0, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.right)].items.len);
+    try std.testing.expectEqual(0, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.right)].items.len);
     // A neighbor-only update exposes this outward face without loading distant blocks.
     try fixture.apply(&.{.{ .coords = coords, .subscription_id = 1, .surface_revision = 1, .data = .{ .boundaries = @splat(.{}) } }});
     fixture.game.rebuildDirtyChunks();
-    try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.right)].items.len);
+    try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.right)].items.len);
     try std.testing.expect(!fixture.game.world.?.hasChunk(.{ 3, 1, 1 }));
     try fixture.game.world.?.insertChunk(.{ 3, 1, 1 }, singleTestBlock(.{ 0, 8, 8 }, 0));
     fixture.game.markChunkAndNeighborsDirty(.{ 3, 1, 1 });
     fixture.game.rebuildDirtyChunks();
-    try std.testing.expectEqual(0, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.right)].items.len);
+    try std.testing.expectEqual(0, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.right)].items.len);
     const edited = [3]u32{ 3 * consts.CHUNK_SIZE, consts.CHUNK_SIZE + 8, consts.CHUNK_SIZE + 8 };
     fixture.game.world.?.setBlockUnchecked(edited, .none);
     fixture.game.markChunksAroundBlockDirty(edited);
     // The authoritative fallback still contains the block we just removed optimistically.
     try fixture.apply(&.{.{ .coords = coords, .subscription_id = 1, .surface_revision = 2, .data = .{ .boundaries = masks } }});
     fixture.game.rebuildDirtyChunks();
-    try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.right)].items.len);
+    try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.right)].items.len);
 }
 
 test "mixed packages retire all commands and produce one final optimistic surface" {
@@ -7098,14 +7098,14 @@ test "demotion retains complete local geometry and masks until the service surfa
     fixture.game.loadChunkIfNeeded(2, 2, 2);
     fixture.game.installBoundaries(coords, @splat(.{}), 0);
     fixture.game.rebuildDirtyChunks();
-    try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.left)].items.len);
+    try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.left)].items.len);
     const original_faces = fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[0].items.ptr;
     fixture.game.last_camera_chunk_coords = .{ 0, 2, 2 };
     try fixture.subscribe(coords, 2, .surface);
     fixture.game.rebuildDirtyChunks();
     try std.testing.expectEqual(original_faces, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[0].items.ptr);
     try std.testing.expect(fixture.game.boundary_snapshots.contains(test_layout.encodeChunkCoords(coords)));
-    try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.left)].items.len);
+    try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.left)].items.len);
     try std.testing.expect(fixture.game.world.?.hasChunk(coords));
     try fixture.apply(&.{.{ .coords = coords, .subscription_id = 2, .data = .{ .surface = .{} } }});
     try std.testing.expect(!fixture.game.world.?.hasChunk(coords));
@@ -7183,7 +7183,7 @@ test "movement retains certified surfaces and remote boundary changes invalidate
     const chunk = singleTestBlock(.{ 31, 8, 8 }, 1);
     defer chunk.deinit(std.testing.allocator);
     var neighbors: world_engine.BoundaryMasks = @splat(.{});
-    neighbors[@intFromEnum(Side.right)] = .{ .rows = @splat(std.math.maxInt(u32)) };
+    neighbors[@backingInt(Side.right)] = .{ .rows = @splat(std.math.maxInt(u32)) };
     try fixture.subscribe(coords, 1, .surface);
     try fixture.apply(&.{.{ .coords = coords, .subscription_id = 1, .chunk_revision = 1, .surface_revision = 1, .data = .{ .surface = world_engine.extractChunkSurfaceData(std.testing.allocator, chunk.content, neighbors) } }});
     try fixture.subscribe(coords, 2, .blocks);
@@ -7197,7 +7197,7 @@ test "movement retains certified surfaces and remote boundary changes invalidate
     try fixture.apply(&.{.{ .coords = coords, .subscription_id = 2, .surface_revision = 2, .data = .{ .boundaries = @splat(.{}) } }});
     try std.testing.expect(fixture.game.dirty_chunk_ids.contains(id));
     fixture.game.rebuildDirtyChunks();
-    try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.right)].items.len);
+    try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.right)].items.len);
 }
 
 test "composed service boundary updates retain edited terrain and wait for new geometry" {
@@ -7226,7 +7226,7 @@ test "composed service boundary updates retain edited terrain and wait for new g
     try std.testing.expect(game.construction_cache.geometryInstalled(id, previous));
     try fixture.grid.chunks.append(a, .{ .chunk_origin = coords, .geometry_stamp = previous });
     game.rebuildDirtyChunks();
-    const previous_right_faces = fixture.upload(coords).chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.right)].items.len;
+    const previous_right_faces = fixture.upload(coords).chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.right)].items.len;
     fixture.grid.cancelPendingChunkLayer(coords, .terrain);
 
     const neighbor_edit = try StreamingTest.serviceOperation(editor, .{
@@ -7250,7 +7250,7 @@ test "composed service boundary updates retain edited terrain and wait for new g
     try std.testing.expectEqual(@as(u64, 2), game.boundary_snapshots.get(id).?.surface_revision);
     try std.testing.expectEqual(previous.chunk_revision, terrain_revision);
     try std.testing.expectEqual(previous.chunk_revision, game.world.?.getChunk(coords).?.chunk_revision);
-    try std.testing.expect(!game.boundary_snapshots.get(id).?.masks[@intFromEnum(Side.right)].contains(.right, .{ 31, 8, 8 }));
+    try std.testing.expect(!game.boundary_snapshots.get(id).?.masks[@backingInt(Side.right)].contains(.right, .{ 31, 8, 8 }));
     const current = game.construction_cache.geometryStamp(id).?;
     try std.testing.expectEqual(previous.chunk_revision, current.chunk_revision);
     try std.testing.expectEqual(@as(u64, 2), current.surface_revision);
@@ -7260,7 +7260,7 @@ test "composed service boundary updates retain edited terrain and wait for new g
     try std.testing.expect(game.dirty_chunk_ids.contains(id));
     game.rebuildDirtyChunks();
     try std.testing.expectEqual(current, fixture.upload(coords).geometry_stamp);
-    try std.testing.expectEqual(previous_right_faces + 1, fixture.upload(coords).chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.right)].items.len);
+    try std.testing.expectEqual(previous_right_faces + 1, fixture.upload(coords).chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.right)].items.len);
 }
 
 test "newer boundary inputs prevent promotion reuse in either package order and reject stale planes" {
@@ -7276,16 +7276,16 @@ test "newer boundary inputs prevent promotion reuse in either package order and 
         try fixture.apply(&.{.{ .coords = coords, .subscription_id = 1, .chunk_revision = 1, .surface_revision = 8, .data = .{ .surface = world_engine.extractChunkSurfaceData(std.testing.allocator, chunk.content, @splat(.{})) } }});
         try fixture.subscribe(coords, 2, .blocks);
         var masks: world_engine.BoundaryMasks = @splat(.{});
-        masks[@intFromEnum(Side.right)].set(.right, .{ 31, 8, 8 }, true);
+        masks[@backingInt(Side.right)].set(.right, .{ 31, 8, 8 }, true);
         const block_response: ChunkResponse = .{ .coords = coords, .subscription_id = 2, .chunk_revision = 1, .surface_revision = 8, .data = .{ .blocks = .{ .chunk = chunk.clone(std.testing.allocator), .neighbors = @splat(.{}) } } };
         const mask_response: ChunkResponse = .{ .coords = coords, .subscription_id = 2, .surface_revision = 9, .data = .{ .boundaries = masks } };
         try fixture.apply(if (boundaries_first) &.{ mask_response, block_response } else &.{ block_response, mask_response });
         try std.testing.expectEqual(9, fixture.game.boundary_snapshots.get(id).?.surface_revision);
         try std.testing.expect(fixture.game.dirty_chunk_ids.contains(id));
         // Applying a package never uploads intermediate local geometry.
-        try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.right)].items.len);
+        try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.right)].items.len);
         fixture.game.rebuildDirtyChunks();
-        try std.testing.expectEqual(0, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.right)].items.len);
+        try std.testing.expectEqual(0, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.right)].items.len);
         try fixture.apply(&.{
             .{ .coords = coords, .subscription_id = 2, .surface_revision = 8, .data = .{ .boundaries = @splat(.{}) } },
             .{ .coords = coords, .subscription_id = 1, .surface_revision = 100, .data = .{ .boundaries = @splat(.{}) } },
@@ -7307,12 +7307,12 @@ test "fresh remote masks override unsubscribed blocks retained during neighbor d
     try fixture.game.world.?.insertChunk(neighbor, singleTestBlock(.{ 0, 8, 8 }, 0));
     fixture.game.loadChunkIfNeeded(1, 1, 1);
     fixture.game.rebuildDirtyChunks();
-    try std.testing.expectEqual(0, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.right)].items.len);
+    try std.testing.expectEqual(0, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.right)].items.len);
     try fixture.subscribe(neighbor, 3, .surface);
     try fixture.apply(&.{.{ .coords = coords, .subscription_id = 1, .surface_revision = 1, .data = .{ .boundaries = @splat(.{}) } }});
     fixture.game.rebuildDirtyChunks();
     try std.testing.expect(fixture.game.world.?.hasChunk(neighbor));
-    try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@intFromEnum(Side.right)].items.len);
+    try std.testing.expectEqual(1, fixture.grid.chunks_to_upload.items[0].chunk_surface_data.blocks_grouped_by_side[@backingInt(Side.right)].items.len);
 }
 
 test "boundary changes opposite air retain masks without rebuilding and affect later optimistic placement" {
@@ -7322,7 +7322,7 @@ test "boundary changes opposite air retain masks without rebuilding and affect l
         defer fixture.deinit();
         const coords = ChunkCoords{ 2, 2, 2 };
         const id = test_layout.encodeChunkCoords(coords);
-        const i = @intFromEnum(side);
+        const i = @backingInt(side);
         const axis = i / 2;
         var local = [3]u5{ 8, 11, 15 };
         local[axis] = if (i % 2 == 0) 0 else consts.CHUNK_SIZE - 1;
@@ -7374,7 +7374,7 @@ test "authoritative fallback changes do not rebuild faces supplied by an optimis
     const coords = ChunkCoords{ 1, 1, 1 };
     const neighbor = ChunkCoords{ 2, 1, 1 };
     const id = test_layout.encodeChunkCoords(coords);
-    const i = @intFromEnum(Side.right);
+    const i = @backingInt(Side.right);
     var masks: world_engine.BoundaryMasks = @splat(.{});
     masks[i].set(.right, .{ 31, 8, 8 }, true);
     try fixture.subscribe(coords, 1, .blocks);
@@ -9792,7 +9792,7 @@ test "world update retires a completed client site without packages and ignores 
     // physical-world validation path after the last site is reclaimed.
     try world.insertChunk(.{ 0, 0, 0 }, WorldChunk.initEmpty());
     const data = try world.chunks.getPtr(test_layout.encodeChunkCoords(.{ 0, 0, 0 })).?.tryEnsureData(a);
-    for (0..4) |z| @memset(std.mem.asBytes(&data.blocks[z]), @intFromEnum(voxel_chunk_module.BlockType.stone));
+    for (0..4) |z| @memset(std.mem.asBytes(&data.blocks[z]), @backingInt(voxel_chunk_module.BlockType.stone));
     const operation: world_module.BlockOperation = .{ .block = .{ 10, 10, 4 }, .action = .{ .put = .planks } };
     var reads: usize = 0;
     world.physical_read_counter = &reads;
@@ -10517,7 +10517,7 @@ test "construction progress stays local through actual service packages and resy
     defer service.destroy();
     const editor = try service.createClient();
     editor.publishCheckpoint(.{ .id = 1, .feet = .{ 64.5, 72.5, 112 }, .yaw = 0, .pitch = 0 });
-    var cells = [_]voxel_chunk_module.BlockType{.none} ** 129;
+    var cells = @as([129]voxel_chunk_module.BlockType, @splat(.none));
     @memset(cells[0..4], .planks);
     cells[128] = .planks;
     const compiled = try blueprint.compile(a, .{ .size = .{ 129, 1, 1 }, .cells = &cells }, .{ .horizontal_limit = blueprint.horizontalLimit(&test_layout) });
@@ -12389,7 +12389,7 @@ const CargoGameTest = struct {
         game.buildCargoRenderInstances();
         try std.testing.expectEqual(@as(usize, 1), game.cargo_render_instances.items.len);
         const instance = game.cargo_render_instances.items[0];
-        try std.testing.expectEqual(@as(u32, @intFromEnum(material)), instance.material);
+        try std.testing.expectEqual(@as(u32, @backingInt(material)), instance.material);
         inline for (0..3) |axis| {
             var relative = storage[axis] - @as(f64, @floatFromInt(camera.chunk[axis] * consts.CHUNK_SIZE));
             if (axis == 0 and WorldLayout.wrap_x) {

@@ -74,7 +74,7 @@ fn endpoints(world: *const engine.WorldLayout, i: usize, shape: Shape) [2]Cell {
 }
 
 test "cargo transit index scale benchmark" {
-    if (@import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
+    if (@import("builtin").mode != .fast) return error.SkipZigTest;
     const world = try engine.WorldLayout.init(@import("consts.zig").WORLD_SETTINGS);
     std.debug.print("cargo_transit_scale synthetic=true zig={s} arch={s} os={s} record_bytes={d} reference_bytes={d} directory_slot_bytes={d} page_size={d} region_envelopes_per_package={d} maximum_task_payload_bytes={d}\n", .{
         @import("builtin").zig_version_string, @tagName(@import("builtin").cpu.arch), @tagName(@import("builtin").os.tag), @sizeOf(stream.Record), @sizeOf(u64), @sizeOf(stream.Page), stream.page_size, stream.regions_per_package, stream.maximum_payload_bytes,

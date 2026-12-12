@@ -495,7 +495,7 @@ test "startup rejects checksum-valid blueprint progress that disagrees with pend
         const index = 16 * 1024 + 8 * 32 + 8;
         // Both pending and simulation-owned fulfilled targets persist as air.
         try std.testing.expectEqual(@as(u8, 0), blocks[index]);
-        blocks[index] = @intFromEnum(blueprint.BlockType.planks);
+        blocks[index] = @backingInt(blueprint.BlockType.planks);
         const encoded = try format.encodeChunk(a, f.store.world_uuid, .{ .id = chunk_id, .revision = revision, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
         defer a.free(encoded);
         try f.store.beginSnapshot(f.store.sequence + 1, f.store.global, f.store.players, f.store.player_count, 1);

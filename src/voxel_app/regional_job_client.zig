@@ -367,7 +367,7 @@ pub const Cache = struct {
                     .observed_at = self.time_reference,
                 };
                 if (!page.records.contains(record.identity.id)) found.value_ptr.references += 1;
-                if (@intFromEnum(record.status) >= @intFromEnum(found.value_ptr.record.status)) found.value_ptr.record = record.*;
+                if (@backingInt(record.status) >= @backingInt(found.value_ptr.record.status)) found.value_ptr.record = record.*;
             }
             page.records.deinit(a);
             page.* = .{ .epoch = update.epoch, .revision = update.page_revision, .fence_revision = update.page_revision, .records = replacement };

@@ -20,7 +20,7 @@ pub const Tag = enum(u64) {
 };
 
 pub fn stream(seed: u64, tag: Tag, attempt: u8) u64 {
-    return mix(seed ^ @intFromEnum(tag) ^ mix(attempt));
+    return mix(seed ^ @backingInt(tag) ^ mix(attempt));
 }
 
 pub fn at(seed: u64, x: i64, y: i64) u64 {

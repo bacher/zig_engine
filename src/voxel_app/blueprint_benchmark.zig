@@ -183,7 +183,7 @@ const Resident = struct {
         for (0..6) |z| for (0..8) |y| for (0..8) |x| {
             const blocks = try allocator.create(WorldChunkData);
             blocks.* = WorldChunkData.initEmpty();
-            if (z == 2) for (20..23) |level| @memset(std.mem.asBytes(&blocks.blocks[level]), @intFromEnum(BlockType.stone));
+            if (z == 2) for (20..23) |level| @memset(std.mem.asBytes(&blocks.blocks[level]), @backingInt(BlockType.stone));
             const id = result.layout.encodeChunkCoords(.{ @intCast(x), @intCast(y), @intCast(z) });
             result.chunks.put(allocator, id, .{ .blocks = blocks }) catch |err| {
                 allocator.destroy(blocks);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const Translator = @import("translate_c").Translator;
 
 pub fn build(b: *std.Build) void {
     const test_filter = b.option([]const u8, "test-filter", "Run only tests whose names contain this substring");
@@ -13,6 +14,12 @@ pub fn build(b: *std.Build) void {
     // between Debug, ReleaseSafe, ReleaseFast, and ReleaseSmall. Here we do not
     // set a preferred release mode, allowing the user to decide how to optimize.
     const optimize = b.standardOptimizeOption(.{});
+
+    const persistence_c: Translator = .init(b.dependency("translate_c", .{}), .{
+        .c_source_file = b.path("src/voxel_app/persistence/libc.h"),
+        .target = target,
+        .optimize = optimize,
+    });
 
     // Compile out cumulative renderer counters unless explicitly requested.
     // Test artifacts always collect them for their lifecycle assertions.
@@ -56,6 +63,7 @@ pub fn build(b: *std.Build) void {
 
     voxel_exe.root_module.linkLibrary(voxel_engine_lib);
     voxel_exe.root_module.addImport("engine", voxel_engine_lib.root_module);
+    voxel_exe.root_module.addImport("persistence_c", persistence_c.mod);
 
     // Deps start
 
@@ -149,7 +157,7 @@ pub fn build(b: *std.Build) void {
     // such a dependency.
     const run_cmd = b.addRunArtifact(demo_exe);
     const run_voxel_cmd = b.addRunArtifact(voxel_exe);
-    if (b.args) |args| run_voxel_cmd.addArgs(args);
+    run_voxel_cmd.addPassthruArgs();
 
     // By making the run step depend on the install step, it will be run from the
     // installation directory rather than directly from within the cache directory.
@@ -160,9 +168,7 @@ pub fn build(b: *std.Build) void {
 
     // This allows the user to pass arguments to the application in the build
     // command itself, like this: `zig build run -- arg1 arg2 etc`
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    run_cmd.addPassthruArgs();
 
     const run_step = b.step("run", "Run the demo app");
     run_step.dependOn(&run_cmd.step);
@@ -181,8 +187,9 @@ pub fn build(b: *std.Build) void {
     });
     persistence_benchmark.root_module.linkLibrary(voxel_engine_lib);
     persistence_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    persistence_benchmark.root_module.addImport("persistence_c", persistence_c.mod);
     const persistence_run = b.addRunArtifact(persistence_benchmark);
-    if (b.args) |args| persistence_run.addArgs(args);
+    persistence_run.addPassthruArgs();
     b.step("bench-persistence", "Measure bounded capture, WAL, and compaction on a new disposable world").dependOn(&persistence_run.step);
 
     const placement_benchmark = b.addExecutable(.{
@@ -195,6 +202,7 @@ pub fn build(b: *std.Build) void {
     });
     placement_benchmark.root_module.linkLibrary(voxel_engine_lib);
     placement_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    placement_benchmark.root_module.addImport("persistence_c", persistence_c.mod);
     const benchmark_step = b.step("bench-placement", "Benchmark structural validation beside a 200-block plank building");
     benchmark_step.dependOn(&b.addRunArtifact(placement_benchmark).step);
 
@@ -208,6 +216,7 @@ pub fn build(b: *std.Build) void {
     });
     outline_benchmark.root_module.linkLibrary(voxel_engine_lib);
     outline_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    outline_benchmark.root_module.addImport("persistence_c", persistence_c.mod);
     const outline_benchmark_step = b.step("bench-outlines", "Measure outline instance preparation and individual versus instanced CPU command encoding");
     outline_benchmark_step.dependOn(&b.addRunArtifact(outline_benchmark).step);
 
@@ -232,6 +241,7 @@ pub fn build(b: *std.Build) void {
     });
     world_unit_tests.root_module.linkLibrary(voxel_engine_lib);
     world_unit_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    world_unit_tests.root_module.addImport("persistence_c", persistence_c.mod);
     world_unit_tests.root_module.addImport("zmath", zmath.module("root"));
     b.step("test-world", "Run chunk, road, timer, and optimistic world tests without the application lifecycle").dependOn(&b.addRunArtifact(world_unit_tests).step);
 
@@ -245,6 +255,7 @@ pub fn build(b: *std.Build) void {
     });
     blueprint_unit_tests.root_module.linkLibrary(voxel_engine_lib);
     blueprint_unit_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    blueprint_unit_tests.root_module.addImport("persistence_c", persistence_c.mod);
     b.step("test-blueprint", "Run isolated blueprint compilation and bounded fulfillment tests").dependOn(&b.addRunArtifact(blueprint_unit_tests).step);
 
     const warehouse_tests = b.addTest(.{
@@ -257,6 +268,7 @@ pub fn build(b: *std.Build) void {
     });
     warehouse_tests.root_module.linkLibrary(voxel_engine_lib);
     warehouse_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    warehouse_tests.root_module.addImport("persistence_c", persistence_c.mod);
     const run_warehouse_tests = b.addRunArtifact(warehouse_tests);
     b.step("test-warehouse", "Run warehouse layout, recognition, claims, inventory and accepted delivery tests").dependOn(&run_warehouse_tests.step);
 
@@ -270,6 +282,7 @@ pub fn build(b: *std.Build) void {
     });
     quarry_supply_tests.root_module.linkLibrary(voxel_engine_lib);
     quarry_supply_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    quarry_supply_tests.root_module.addImport("persistence_c", persistence_c.mod);
     const run_quarry_supply_tests = b.addRunArtifact(quarry_supply_tests);
     b.step("test-quarry-supply", "Run whole-quarry supply geometry and current destination selection tests").dependOn(&run_quarry_supply_tests.step);
 
@@ -283,6 +296,7 @@ pub fn build(b: *std.Build) void {
     });
     quarry_scheduler_tests.root_module.linkLibrary(voxel_engine_lib);
     quarry_scheduler_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    quarry_scheduler_tests.root_module.addImport("persistence_c", persistence_c.mod);
     const run_quarry_scheduler_tests = b.addRunArtifact(quarry_scheduler_tests);
     b.step("test-quarry-scheduler", "Run bounded event-driven quarry opportunity and fairness tests").dependOn(&run_quarry_scheduler_tests.step);
 
@@ -296,6 +310,7 @@ pub fn build(b: *std.Build) void {
     });
     warehouse_haul_scheduler_tests.root_module.linkLibrary(voxel_engine_lib);
     warehouse_haul_scheduler_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    warehouse_haul_scheduler_tests.root_module.addImport("persistence_c", persistence_c.mod);
     const run_warehouse_haul_scheduler_tests = b.addRunArtifact(warehouse_haul_scheduler_tests);
     b.step("test-warehouse-haul-scheduler", "Run bounded retained warehouse redistribution matching tests").dependOn(&run_warehouse_haul_scheduler_tests.step);
 
@@ -309,6 +324,7 @@ pub fn build(b: *std.Build) void {
     });
     construction_scheduler_tests.root_module.linkLibrary(voxel_engine_lib);
     construction_scheduler_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    construction_scheduler_tests.root_module.addImport("persistence_c", persistence_c.mod);
     const run_construction_scheduler_tests = b.addRunArtifact(construction_scheduler_tests);
     b.step("test-construction-scheduler", "Run event-driven construction matching, wake and fairness tests").dependOn(&run_construction_scheduler_tests.step);
 
@@ -322,6 +338,7 @@ pub fn build(b: *std.Build) void {
     });
     warehouse_client_tests.root_module.linkLibrary(voxel_engine_lib);
     warehouse_client_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    warehouse_client_tests.root_module.addImport("persistence_c", persistence_c.mod);
     const run_warehouse_client_tests = b.addRunArtifact(warehouse_client_tests);
     b.step("test-warehouse-client", "Run warehouse subscription, prediction and logical collision tests").dependOn(&run_warehouse_client_tests.step);
 
@@ -335,6 +352,7 @@ pub fn build(b: *std.Build) void {
     });
     regional_job_client_tests.root_module.linkLibrary(voxel_engine_lib);
     regional_job_client_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    regional_job_client_tests.root_module.addImport("persistence_c", persistence_c.mod);
     const run_regional_job_client_tests = b.addRunArtifact(regional_job_client_tests);
     b.step("test-quarry-observation", "Run regional job membership, recovery and client replica tests").dependOn(&run_regional_job_client_tests.step);
     b.step("test-regional-observation", "Run shared quarry/construction regional observation tests").dependOn(&run_regional_job_client_tests.step);
@@ -350,6 +368,7 @@ pub fn build(b: *std.Build) void {
     });
     quarry_publication_benchmark.root_module.linkLibrary(voxel_engine_lib);
     quarry_publication_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    quarry_publication_benchmark.root_module.addImport("persistence_c", persistence_c.mod);
     quarry_publication_benchmark.root_module.addImport("zmath", zmath.module("root"));
     const run_quarry_publication_benchmark = b.addRunArtifact(quarry_publication_benchmark);
     run_quarry_publication_benchmark.has_side_effects = true; // Timings must execute on every invocation.
@@ -366,6 +385,7 @@ pub fn build(b: *std.Build) void {
     });
     cargo_transit_benchmark.root_module.linkLibrary(voxel_engine_lib);
     cargo_transit_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    cargo_transit_benchmark.root_module.addImport("persistence_c", persistence_c.mod);
     const run_cargo_transit_benchmark = b.addRunArtifact(cargo_transit_benchmark);
     run_cargo_transit_benchmark.has_side_effects = true;
     b.step("bench-cargo-transit", "Measure mixed 100k worldwide cargo indexing, 5km routes and middle-only CPU preparation (ReleaseFast; synthetic)").dependOn(&run_cargo_transit_benchmark.step);
@@ -380,6 +400,7 @@ pub fn build(b: *std.Build) void {
     });
     packed_geometry_tests.root_module.linkLibrary(voxel_engine_lib);
     packed_geometry_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    packed_geometry_tests.root_module.addImport("persistence_c", persistence_c.mod);
     const run_packed_geometry_tests = b.addRunArtifact(packed_geometry_tests);
     b.step("test-packed-geometry", "Run packed cargo external-face, marker and auxiliary-source tests").dependOn(&run_packed_geometry_tests.step);
 
@@ -393,6 +414,7 @@ pub fn build(b: *std.Build) void {
     });
     packed_benchmark.root_module.linkLibrary(voxel_engine_lib);
     packed_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    packed_benchmark.root_module.addImport("persistence_c", persistence_c.mod);
     b.step("bench-packed-geometry", "Measure observed and unobserved warehouse presentation source work").dependOn(&b.addRunArtifact(packed_benchmark).step);
 
     const construction_client_tests = b.addTest(.{
@@ -405,6 +427,7 @@ pub fn build(b: *std.Build) void {
     });
     construction_client_tests.root_module.linkLibrary(voxel_engine_lib);
     construction_client_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    construction_client_tests.root_module.addImport("persistence_c", persistence_c.mod);
     const run_construction_client_tests = b.addRunArtifact(construction_client_tests);
     b.step("test-construction-client", "Run construction stream, discovery and render readiness tests").dependOn(&run_construction_client_tests.step);
 
@@ -418,6 +441,7 @@ pub fn build(b: *std.Build) void {
     });
     construction_geometry_tests.root_module.linkLibrary(voxel_engine_lib);
     construction_geometry_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    construction_geometry_tests.root_module.addImport("persistence_c", persistence_c.mod);
     construction_geometry_tests.root_module.addImport("zmath", zmath.module("root"));
     const run_construction_geometry_tests = b.addRunArtifact(construction_geometry_tests);
     b.step("test-construction-geometry", "Run culled construction geometry and boundary tests").dependOn(&run_construction_geometry_tests.step);
@@ -432,6 +456,7 @@ pub fn build(b: *std.Build) void {
     });
     blueprint_ui_tests.root_module.linkLibrary(voxel_engine_lib);
     blueprint_ui_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    blueprint_ui_tests.root_module.addImport("persistence_c", persistence_c.mod);
     b.step("test-blueprint-ui", "Run blueprint controller, selection, input, and capture worker lifecycle tests").dependOn(&b.addRunArtifact(blueprint_ui_tests).step);
 
     const blueprint_admission_tests = b.addTest(.{
@@ -444,6 +469,7 @@ pub fn build(b: *std.Build) void {
     });
     blueprint_admission_tests.root_module.linkLibrary(voxel_engine_lib);
     blueprint_admission_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    blueprint_admission_tests.root_module.addImport("persistence_c", persistence_c.mod);
     b.step("test-blueprint-admission", "Run detached blueprint destination admission and publication tests").dependOn(&b.addRunArtifact(blueprint_admission_tests).step);
 
     const blueprint_service_tests = b.addTest(.{
@@ -457,6 +483,7 @@ pub fn build(b: *std.Build) void {
     });
     blueprint_service_tests.root_module.linkLibrary(voxel_engine_lib);
     blueprint_service_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    blueprint_service_tests.root_module.addImport("persistence_c", persistence_c.mod);
     blueprint_service_tests.root_module.addImport("zmath", zmath.module("root"));
     const run_blueprint_service_tests = b.addRunArtifact(blueprint_service_tests);
     b.step("test-blueprint-service", "Run blueprint authority, inventory, transaction, and restart tests").dependOn(&run_blueprint_service_tests.step);
@@ -472,6 +499,7 @@ pub fn build(b: *std.Build) void {
     });
     world_service_tests.root_module.linkLibrary(voxel_engine_lib);
     world_service_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    world_service_tests.root_module.addImport("persistence_c", persistence_c.mod);
     world_service_tests.root_module.addImport("zmath", zmath.module("root"));
     b.step("test-world-service", "Run authority tests directly, including filtered internal regressions").dependOn(&b.addRunArtifact(world_service_tests).step);
 
@@ -486,6 +514,7 @@ pub fn build(b: *std.Build) void {
     });
     extraction_save_benchmark.root_module.linkLibrary(voxel_engine_lib);
     extraction_save_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    extraction_save_benchmark.root_module.addImport("persistence_c", persistence_c.mod);
     extraction_save_benchmark.root_module.addImport("zmath", zmath.module("root"));
     b.step("bench-extraction-save", "Measure single-edit saves and recovery at several extraction-zone sizes (use ReleaseFast)").dependOn(&b.addRunArtifact(extraction_save_benchmark).step);
 
@@ -522,6 +551,7 @@ pub fn build(b: *std.Build) void {
     quarry_workload_benchmark.root_module.addOptions("quarry_workload_options", quarry_workload_options);
     quarry_workload_benchmark.root_module.linkLibrary(voxel_engine_lib);
     quarry_workload_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    quarry_workload_benchmark.root_module.addImport("persistence_c", persistence_c.mod);
     quarry_workload_benchmark.root_module.addImport("zmath", zmath.module("root"));
     const run_quarry_workload_benchmark = b.addRunArtifact(quarry_workload_benchmark);
     run_quarry_workload_benchmark.has_side_effects = true; // A benchmark must not replay cached test output.
@@ -539,6 +569,7 @@ pub fn build(b: *std.Build) void {
     quarry_workload_tests.root_module.addOptions("quarry_workload_options", quarry_workload_options);
     quarry_workload_tests.root_module.linkLibrary(voxel_engine_lib);
     quarry_workload_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    quarry_workload_tests.root_module.addImport("persistence_c", persistence_c.mod);
     quarry_workload_tests.root_module.addImport("zmath", zmath.module("root"));
     b.step("test-quarry-workload", "Run fast clock/capture/geometry regressions for the opt-in workload harness").dependOn(&b.addRunArtifact(quarry_workload_tests).step);
 
@@ -554,6 +585,7 @@ pub fn build(b: *std.Build) void {
     });
     generated_support_benchmark.root_module.linkLibrary(voxel_engine_lib);
     generated_support_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    generated_support_benchmark.root_module.addImport("persistence_c", persistence_c.mod);
     generated_support_benchmark.root_module.addImport("zmath", zmath.module("root"));
     b.step("bench-generated-support", "Compare repeated blueprint fills with nonresident natural support and bounded caching").dependOn(&b.addRunArtifact(generated_support_benchmark).step);
 
@@ -572,6 +604,7 @@ pub fn build(b: *std.Build) void {
     pending_command_benchmark.root_module.addOptions("benchmark_options", pending_command_benchmark_options);
     pending_command_benchmark.root_module.linkLibrary(voxel_engine_lib);
     pending_command_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    pending_command_benchmark.root_module.addImport("persistence_c", persistence_c.mod);
     pending_command_benchmark.root_module.addImport("zmath", zmath.module("root"));
     b.step("bench-pending-commands", "Compare retained-command ArrayList and deque overhead (use ReleaseFast)").dependOn(&b.addRunArtifact(pending_command_benchmark).step);
 
@@ -588,6 +621,7 @@ pub fn build(b: *std.Build) void {
     command_submission_benchmark.root_module.addOptions("benchmark_options", pending_command_benchmark_options);
     command_submission_benchmark.root_module.linkLibrary(voxel_engine_lib);
     command_submission_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    command_submission_benchmark.root_module.addImport("persistence_c", persistence_c.mod);
     command_submission_benchmark.root_module.addImport("zmath", zmath.module("root"));
     b.step("bench-command-submission", "Compare single and bounded batch endpoint submission (use ReleaseFast)").dependOn(&b.addRunArtifact(command_submission_benchmark).step);
 
@@ -601,8 +635,9 @@ pub fn build(b: *std.Build) void {
     });
     blueprint_benchmark.root_module.linkLibrary(voxel_engine_lib);
     blueprint_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    blueprint_benchmark.root_module.addImport("persistence_c", persistence_c.mod);
     const blueprint_benchmark_run = b.addRunArtifact(blueprint_benchmark);
-    if (b.args) |args| blueprint_benchmark_run.addArgs(args);
+    blueprint_benchmark_run.addPassthruArgs();
     b.step("bench-blueprint", "Measure detached blueprint compilation and working allocations").dependOn(&blueprint_benchmark_run.step);
 
     const capture_unit_tests = b.addTest(.{
@@ -616,6 +651,7 @@ pub fn build(b: *std.Build) void {
     });
     capture_unit_tests.root_module.linkLibrary(voxel_engine_lib);
     capture_unit_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    capture_unit_tests.root_module.addImport("persistence_c", persistence_c.mod);
     capture_unit_tests.root_module.addImport("zmath", zmath.module("root"));
     b.step("test-capture", "Run capture concurrency and storage lifecycle tests without application startup").dependOn(&b.addRunArtifact(capture_unit_tests).step);
 
@@ -706,6 +742,7 @@ pub fn build(b: *std.Build) void {
     });
     generation_tests.root_module.linkLibrary(voxel_engine_lib);
     generation_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    generation_tests.root_module.addImport("persistence_c", persistence_c.mod);
     generation_tests.root_module.addImport("zmath", zmath.module("root"));
     const run_generation_tests = b.addRunArtifact(generation_tests);
     b.step("test-generation", "Validate generation, topology, failure traces, and regeneration").dependOn(&run_generation_tests.step);
@@ -727,9 +764,10 @@ pub fn build(b: *std.Build) void {
         });
         executable.root_module.linkLibrary(voxel_engine_lib);
         executable.root_module.addImport("engine", voxel_engine_lib.root_module);
+        executable.root_module.addImport("persistence_c", persistence_c.mod);
         executable.root_module.addImport("zmath", zmath.module("root"));
         const run = b.addRunArtifact(executable);
-        if (b.args) |args| run.addArgs(args);
+        run.addPassthruArgs();
         b.step(tool.name, tool.description).dependOn(&run.step);
     }
     const persistence_tests = b.addTest(.{
@@ -742,6 +780,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     persistence_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    persistence_tests.root_module.addImport("persistence_c", persistence_c.mod);
     const run_persistence_tests = b.addRunArtifact(persistence_tests);
     b.step("test-persistence", "Run CPU persistence format, storage, and launch tests").dependOn(&run_persistence_tests.step);
     test_step.dependOn(&run_persistence_tests.step);
@@ -767,7 +806,7 @@ pub fn build(b: *std.Build) void {
     @import("zgpu").addLibraryPathsTo(blueprint_visual_benchmark);
     blueprint_visual_benchmark.root_module.linkLibrary(voxel_engine_lib);
     const run_blueprint_visual_benchmark = b.addRunArtifact(blueprint_visual_benchmark);
-    if (b.args) |args| run_blueprint_visual_benchmark.addArgs(args);
+    run_blueprint_visual_benchmark.addPassthruArgs();
     b.step("bench-blueprint-visual-gpu", "Measure offscreen miniature packing, uploads, encoding and serialized completion waits").dependOn(&run_blueprint_visual_benchmark.step);
 
     const gpu_test_step = b.step("test-gpu", "Validate world pipelines and coordinate arithmetic for both compiled wrapping modes with headless Dawn");
@@ -847,7 +886,7 @@ pub fn build(b: *std.Build) void {
 fn createEngineLibrary(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
     name: []const u8,
     config_path: []const u8,
 ) *std.Build.Step.Compile {

@@ -8,7 +8,7 @@ pub const Key = struct { kind: Kind, chunk_id: u32 };
 pub const record_size: usize = 5;
 
 pub fn lessThan(_: void, a: Key, b: Key) bool {
-    return @intFromEnum(a.kind) < @intFromEnum(b.kind) or
+    return @backingInt(a.kind) < @backingInt(b.kind) or
         (a.kind == b.kind and a.chunk_id < b.chunk_id);
 }
 
@@ -64,7 +64,7 @@ pub fn encode(allocator: std.mem.Allocator, keys: []const Key, dimensions: [3]u3
     }
     const bytes = try allocator.alloc(u8, try encodedSize(keys.len));
     for (keys, 0..) |key, index| {
-        bytes[index * record_size] = @intFromEnum(key.kind);
+        bytes[index * record_size] = @backingInt(key.kind);
         std.mem.writeInt(u32, bytes[index * record_size + 1 ..][0..4], key.chunk_id, .little);
     }
     return bytes;

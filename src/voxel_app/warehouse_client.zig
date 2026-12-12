@@ -18,7 +18,7 @@ pub const Entry = struct {
     record: ?state.Record = null,
     resolved_sequence: u64 = 0,
     references: usize = 0,
-    dependencies: std.EnumSet(Dependency) = .initEmpty(),
+    dependencies: std.EnumSet(Dependency) = .empty,
     resync: bool = true,
     retired: bool = false,
     control_queued: bool = false,
@@ -439,7 +439,7 @@ test "warehouse client installs authoritative roles and rejects unknown role sna
     value.revision += 1;
     try std.testing.expect(cache.apply(.{ .snapshot = .{ .identity = value.identity, .record = value, .subscription_id = 7, .resolved_sequence = 2 } }));
     try std.testing.expectEqual(state.Role.requesting, cache.record(value.identity).?.role);
-    value.role = @enumFromInt(255);
+    value.role = @fromBackingInt(@intCast(255));
     value.revision += 1;
     try std.testing.expect(!cache.apply(.{ .snapshot = .{ .identity = value.identity, .record = value, .subscription_id = 7, .resolved_sequence = 3 } }));
     try std.testing.expectEqual(state.Role.requesting, cache.record(value.identity).?.role);

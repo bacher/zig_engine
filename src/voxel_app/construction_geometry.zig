@@ -72,7 +72,7 @@ pub fn buildChunk(allocator: std.mem.Allocator, world: *const World, id: ChunkId
                 const offset = side.getOffset();
                 const adjacent = coordinates.fromStorage(world.layout, @as(coordinates.Cell, .{ cell[0], cell[1], cell[2] }) + @as(coordinates.Cell, @intCast(offset)));
                 if (adjacent) |neighbor| if (try occludes(world, neighbor, selection, &predictions)) continue;
-                try result.blocks_grouped_by_side[@intFromEnum(side)].append(allocator, .{ .coords = local, .block_type = voxel.RenderMaterial.fromBlock(material) });
+                try result.blocks_grouped_by_side[@backingInt(side)].append(allocator, .{ .coords = local, .block_type = voxel.RenderMaterial.fromBlock(material) });
             }
         }
     }

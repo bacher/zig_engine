@@ -55,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
     {
         const path = std.process.executableDirPathAlloc(init.io, allocator) catch ".";
         defer allocator.free(path);
-        const pathz = try allocator.dupeZ(u8, path);
+        const pathz = try allocator.dupeSentinel(u8, path, 0);
         defer allocator.free(pathz);
         const result = std.posix.system.chdir(pathz);
         if (result != 0) {

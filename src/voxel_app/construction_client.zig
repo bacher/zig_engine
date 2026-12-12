@@ -780,6 +780,6 @@ test "construction retirement allocation failures preserve a retryable source" {
 }
 
 test "construction snapshot payload benchmark" {
-    if (@import("builtin").mode != .ReleaseFast) return error.SkipZigTest;
+    if (@import("builtin").mode != .fast) return error.SkipZigTest;
     try @import("construction_snapshot_benchmark.zig").run();
 }

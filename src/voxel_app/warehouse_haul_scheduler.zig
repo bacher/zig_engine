@@ -247,7 +247,7 @@ pub const Scheduler = struct {
         return self.nodes.len * @sizeOf(Node) + (self.forward.len + self.reverse.len + self.ranking_dirty.len + self.source_roles.len) * @sizeOf(u64) + self.free.capacity * @sizeOf(u32) + self.deadlines.capacity * @sizeOf(u32) + self.by_id.capacity() * (@sizeOf(u64) + @sizeOf(u32) + 1);
     }
     fn queue(self: *Scheduler, wait: Wait) *Queue {
-        return &self.queues[@intFromEnum(wait)];
+        return &self.queues[@backingInt(wait)];
     }
     fn move(self: *Scheduler, slot: u32, wait: Wait) void {
         const node = &self.nodes[slot];
@@ -388,9 +388,9 @@ pub const Scheduler = struct {
         const before = node.record;
         if (before != null and std.meta.eql(before.?, record)) return;
         if (before) |old| if (old.role == .requesting and directedReceiverReady(old)) {
-            self.ready_requesters[@intFromEnum(old.material)] -= 1;
+            self.ready_requesters[@backingInt(old.material)] -= 1;
         };
-        if (record.role == .requesting and directedReceiverReady(record)) self.ready_requesters[@intFromEnum(record.material)] += 1;
+        if (record.role == .requesting and directedReceiverReady(record)) self.ready_requesters[@backingInt(record.material)] += 1;
         node.record = record;
         self.stockVerifierReceiverChanged(slot);
         self.sourceChanged(slot, before, record);
@@ -434,7 +434,7 @@ pub const Scheduler = struct {
         const slot = self.by_id.get(identity.id) orelse return;
         if (self.nodes[slot].record == null or !self.nodes[slot].record.?.identity.eql(identity)) return;
         const before = self.nodes[slot].record.?;
-        if (before.role == .requesting and directedReceiverReady(before)) self.ready_requesters[@intFromEnum(before.material)] -= 1;
+        if (before.role == .requesting and directedReceiverReady(before)) self.ready_requesters[@backingInt(before.material)] -= 1;
         self.sourceChanged(slot, self.nodes[slot].record, null);
         self.removeOffer(slot);
         self.removeDeadline(slot);
@@ -464,7 +464,7 @@ pub const Scheduler = struct {
         const receiver = self.by_id.get(query.destination.id) orelse return .done;
         const destination = self.nodes[receiver].record orelse return .done;
         if (!destination.identity.eql(query.destination) or destination.role != .normal or !directedReceiverReady(destination)) return .done;
-        if (self.source_counts[@intFromEnum(destination.material)][1] == 0) return .done;
+        if (self.source_counts[@backingInt(destination.material)][1] == 0) return .done;
         if (query.offer_revision == null or query.offer_revision.? != self.nodes[receiver].arrival_provider_revision) {
             query.offer_revision = self.nodes[receiver].arrival_provider_revision;
             self.stats.arrival_offer_examinations +|= 1;
@@ -501,7 +501,7 @@ pub const Scheduler = struct {
         }
         if (query.cursor == self.words) return .done;
         self.stats.arrival_offer_examinations +|= 1;
-        query.pending = self.reverse[@as(usize, receiver) * self.words + query.cursor] & self.source_roles[(@as(usize, @intFromEnum(destination.material)) * 2 + 1) * self.words + query.cursor];
+        query.pending = self.reverse[@as(usize, receiver) * self.words + query.cursor] & self.source_roles[(@as(usize, @backingInt(destination.material)) * 2 + 1) * self.words + query.cursor];
         query.cursor += 1;
         return .skipped;
     }
@@ -549,13 +549,13 @@ pub const Scheduler = struct {
     pub fn hasStockRequesters(self: *const Scheduler, identity: Identity) bool {
         const slot = self.by_id.get(identity.id) orelse return false;
         const source = self.nodes[slot].record orelse return false;
-        return source.identity.eql(identity) and self.ready_requesters[@intFromEnum(source.material)] != 0;
+        return source.identity.eql(identity) and self.ready_requesters[@backingInt(source.material)] != 0;
     }
 
     pub fn multipleStockRequesters(self: *const Scheduler, identity: Identity) bool {
         const slot = self.by_id.get(identity.id) orelse return false;
         const source = self.nodes[slot].record orelse return false;
-        return source.identity.eql(identity) and self.ready_requesters[@intFromEnum(source.material)] > 1;
+        return source.identity.eql(identity) and self.ready_requesters[@backingInt(source.material)] > 1;
     }
 
     pub fn stockSpan(self: *const Scheduler) usize {
@@ -576,7 +576,7 @@ pub const Scheduler = struct {
         const slot = self.by_id.get(query.source.id) orelse return .done;
         const node = &self.nodes[slot];
         const source = node.record orelse return .done;
-        if (self.ready_requesters[@intFromEnum(source.material)] == 0) return .done;
+        if (self.ready_requesters[@backingInt(source.material)] == 0) return .done;
         if (!source.identity.eql(query.source) or !source.enabled or source.role == .requesting or source.next_warehouse_dispatch_ms > now_ms or
             node.queue == .capacity or node.queue == .retry or node.queue == .failed or
             source.revision == std.math.maxInt(u64) or source.obligations == std.math.maxInt(u32) or
@@ -686,7 +686,7 @@ pub const Scheduler = struct {
     pub fn stepStockSourcePreferred(self: *Scheduler, storage: *const warehouses.State, now_ms: u64, candidate: StockCandidate) StockPreferenceStep {
         if (self.stock_verifier == null) {
             if (!self.stockCandidateReady(storage, now_ms, candidate)) return .{ .rejected = candidate };
-            const material: usize = @intFromEnum(self.nodes[self.by_id.get(candidate.start.source.id).?].record.?.material);
+            const material: usize = @backingInt(self.nodes[self.by_id.get(candidate.start.source.id).?].record.?.material);
             if (@as(usize, self.source_counts[material][0]) + self.source_counts[material][1] <= 1) return .{ .preferred = candidate };
             self.stock_verifier = .{ .candidate = candidate, .topology_generation = storage.balance_topology.generation, .storage = storage, .checked_ms = now_ms };
         }
@@ -712,7 +712,7 @@ pub const Scheduler = struct {
             self.stock_verifier = null;
             return .{ .preferred = chosen };
         }
-        const material: usize = @intFromEnum(source.material);
+        const material: usize = @backingInt(source.material);
         verifier.pending = self.source_roles[material * 2 * self.words + verifier.cursor] | self.source_roles[(material * 2 + 1) * self.words + verifier.cursor];
         if (owner / 64 == verifier.cursor) verifier.pending &= ~mask(owner);
         verifier.cursor += 1;
@@ -739,7 +739,7 @@ pub const Scheduler = struct {
         if (tail != nil) self.capacity_through = self.nodes[tail].serial;
     }
     pub fn currentError(self: *const Scheduler) ?anyerror {
-        const head = self.queues[@intFromEnum(Wait.failed)].head;
+        const head = self.queues[@backingInt(Wait.failed)].head;
         return if (head != nil) self.nodes[head].failure else null;
     }
     pub fn nextDeadline(self: *const Scheduler) ?u64 {
@@ -747,11 +747,11 @@ pub const Scheduler = struct {
         return self.nodes[self.deadlines.items[0]].record.?.next_warehouse_dispatch_ms;
     }
     pub fn ready(self: *const Scheduler, now_ms: u64) bool {
-        return self.topology_cursor != null or self.wakes.head != nil or self.queues[@intFromEnum(Wait.current)].head != nil or self.queues[@intFromEnum(Wait.next)].head != nil or self.offers.head != nil or self.retry_through != null or self.capacity_through != null or self.promote_through != null or (self.nextDeadline() != null and self.nextDeadline().? <= now_ms);
+        return self.topology_cursor != null or self.wakes.head != nil or self.queues[@backingInt(Wait.current)].head != nil or self.queues[@backingInt(Wait.next)].head != nil or self.offers.head != nil or self.retry_through != null or self.capacity_through != null or self.promote_through != null or (self.nextDeadline() != null and self.nextDeadline().? <= now_ms);
     }
     pub fn oldestReadyStamp(self: *const Scheduler) ?u64 {
         var result: ?u64 = null;
-        for ([_]u32{ self.queues[@intFromEnum(Wait.current)].head, self.queues[@intFromEnum(Wait.next)].head, self.offers.head, self.wakes.head }) |slot| {
+        for ([_]u32{ self.queues[@backingInt(Wait.current)].head, self.queues[@backingInt(Wait.next)].head, self.offers.head, self.wakes.head }) |slot| {
             if (slot != nil) result = if (result) |old| @min(old, self.nodes[slot].stamp) else self.nodes[slot].stamp;
         }
         return result orelse if (self.topology_cursor != null) self.ready_stamp_ms else null;
@@ -1225,12 +1225,12 @@ pub const Scheduler = struct {
         const new_role = if (after) |record| sourceRole(record) else null;
         if (old_role != new_role or (before != null and after != null and before.?.material != after.?.material)) {
             if (old_role) |role| {
-                const material: usize = @intFromEnum(before.?.material);
+                const material: usize = @backingInt(before.?.material);
                 self.source_roles[(material * 2 + role) * self.words + slot / 64] &= ~mask(slot);
                 self.source_counts[material][role] -= 1;
             }
             if (new_role) |role| {
-                const material: usize = @intFromEnum(after.?.material);
+                const material: usize = @backingInt(after.?.material);
                 self.source_roles[(material * 2 + role) * self.words + slot / 64] |= mask(slot);
                 self.source_counts[material][role] += 1;
             }
@@ -1275,7 +1275,7 @@ pub const Scheduler = struct {
     fn sourceQuery(self: *const Scheduler, storage: *const warehouses.State, owner: u32, now_ms: u64) SourceQuery {
         const source = self.nodes[owner].record.?;
         const destination = self.nodes[self.nodes[owner].offer].record.?;
-        const material: usize = @intFromEnum(destination.material);
+        const material: usize = @backingInt(destination.material);
         const roles: u2 = if (destination.role == .normal and source.role == .providing) 2 else 3;
         var count: usize = 0;
         for (0..2) |role| if (roles & (@as(u2, 1) << @as(u1, @intCast(role))) != 0) {
@@ -2697,7 +2697,7 @@ test "warehouse haul scheduler fixed seed edits conserve cargo and drain after i
                 },
                 2 => changed = try record.setActive(if (record.active == 0) 1 else 0),
                 3 => changed = try record.setEnabled(!record.enabled),
-                4 => changed = try record.setRole(@enumFromInt(Driver.random(&random) % 3)),
+                4 => changed = try record.setRole(@fromBackingInt(@intCast(Driver.random(&random) % 3))),
                 5 => world.now_ms += Driver.random(&random) % 401,
                 else => unreachable,
             }

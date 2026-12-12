@@ -178,7 +178,7 @@ fn orderedFailureScenario(a: Allocator) !void {
     const limits: blueprints.Limits = .{ .max_instances = 1 };
     var state = blueprints.State.init(a);
     defer state.deinit();
-    const cells = [_]u8{10} ** 256;
+    const cells = @as([256]u8, @splat(10));
     const initial = try blueprints.encodeOps(fixtures, &.{.{ .definition = .{ .id = 1, .owner = 7, .name = "Dense", .size = .{ 32, 8, 1 }, .cells = &cells, .target_count = cells.len } }});
     defer fixtures.free(initial);
     {
@@ -255,7 +255,7 @@ fn checkGrowthBound(count: usize, kind: GrowthCase) !GrowthResult {
         const created = if (kind == .progress) 0 else count;
         const final_count = existing + created;
         const limits: blueprints.Limits = .{ .max_definitions = final_count, .max_instances = final_count, .max_cells = 65 };
-        const cells = [_]u8{10} ** 65;
+        const cells = @as([65]u8, @splat(10));
         var ops: std.ArrayList(blueprints.Op) = .empty;
         defer ops.deinit(a);
         if (existing != 0) {

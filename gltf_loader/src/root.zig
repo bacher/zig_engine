@@ -483,7 +483,7 @@ pub const GltfLoader = struct {
 
 pub const StbiWrapper = struct {
     pub fn loadTextureData(allocator: std.mem.Allocator, file_path: []const u8, options: struct { forced_num_components: u32 = 4 }) !zstbi.Image {
-        const file_path_z = try allocator.dupeZ(u8, file_path);
+        const file_path_z = try allocator.dupeSentinel(u8, file_path, 0);
         defer allocator.free(file_path_z);
         return try zstbi.Image.loadFromFile(file_path_z, options.forced_num_components);
     }
@@ -498,43 +498,43 @@ const GltfWrapper = struct {
     gltf_root: t.GltfRoot,
 
     fn getNodeByIndex(self: *const GltfWrapper, node_index: t.NodeIndex) t.Node {
-        return self.gltf_root.nodes[@intFromEnum(node_index)];
+        return self.gltf_root.nodes[@backingInt(node_index)];
     }
 
     fn getMeshByIndex(self: *const GltfWrapper, mesh_index: t.MeshIndex) t.Mesh {
-        return self.gltf_root.meshes[@intFromEnum(mesh_index)];
+        return self.gltf_root.meshes[@backingInt(mesh_index)];
     }
 
     fn getSkinByIndex(self: *const GltfWrapper, skin_index: t.SkinIndex) t.Skin {
-        return self.gltf_root.skins[@intFromEnum(skin_index)];
+        return self.gltf_root.skins[@backingInt(skin_index)];
     }
 
     fn getAccessorByIndex(self: *const GltfWrapper, accessor_index: t.AccessorIndex) t.Accessor {
-        return self.gltf_root.accessors[@intFromEnum(accessor_index)];
+        return self.gltf_root.accessors[@backingInt(accessor_index)];
     }
 
     fn getBufferViewByIndex(self: *const GltfWrapper, buffer_view_index: t.BufferViewIndex) t.BufferView {
-        return self.gltf_root.bufferViews[@intFromEnum(buffer_view_index)];
+        return self.gltf_root.bufferViews[@backingInt(buffer_view_index)];
     }
 
     fn getBufferByIndex(self: *const GltfWrapper, buffer_index: t.BufferIndex) t.Buffer {
-        return self.gltf_root.buffers[@intFromEnum(buffer_index)];
+        return self.gltf_root.buffers[@backingInt(buffer_index)];
     }
 
     fn getMatrialByIndex(self: *const GltfWrapper, material_index: t.MaterialIndex) t.Material {
-        return self.gltf_root.materials[@intFromEnum(material_index)];
+        return self.gltf_root.materials[@backingInt(material_index)];
     }
 
     fn getTextureByIndex(self: *const GltfWrapper, texture_index: t.TextureIndex) t.Texture {
-        return self.gltf_root.textures[@intFromEnum(texture_index)];
+        return self.gltf_root.textures[@backingInt(texture_index)];
     }
 
     fn getSamplerByIndex(self: *const GltfWrapper, sampler_index: t.SamplerIndex) t.Sampler {
-        return self.gltf_root.samplers[@intFromEnum(sampler_index)];
+        return self.gltf_root.samplers[@backingInt(sampler_index)];
     }
 
     fn getImageByIndex(self: *const GltfWrapper, image_index: t.ImageIndex) t.Image {
-        return self.gltf_root.images[@intFromEnum(image_index)];
+        return self.gltf_root.images[@backingInt(image_index)];
     }
 
     fn getGeometryBounds(self: *const GltfWrapper, primitive: *t.Primitive) !GeometryBounds {
@@ -628,7 +628,7 @@ test "GltfLoader can load model" {
     const test_allocator = std.testing.allocator;
     const test_io = std.testing.io;
 
-    zstbi.init(test_io, test_allocator);
+    try zstbi.init(test_allocator);
     defer zstbi.deinit();
 
     const loader = try GltfLoader.init(
@@ -655,7 +655,7 @@ test "GltfLoader can load skeletal animation data" {
     const test_allocator = std.testing.allocator;
     const test_io = std.testing.io;
 
-    zstbi.init(test_io, test_allocator);
+    try zstbi.init(test_allocator);
     defer zstbi.deinit();
 
     const loader = try GltfLoader.init(
@@ -690,7 +690,7 @@ test "GltfLoader can load scene" {
     const test_allocator = std.testing.allocator;
     const test_io = std.testing.io;
 
-    zstbi.init(test_io, test_allocator);
+    try zstbi.init(test_allocator);
     defer zstbi.deinit();
 
     const loader = try GltfLoader.init(
@@ -717,7 +717,7 @@ test "GltfLoader getObjectByName works" {
     const test_allocator = std.testing.allocator;
     const test_io = std.testing.io;
 
-    zstbi.init(test_io, test_allocator);
+    try zstbi.init(test_allocator);
     defer zstbi.deinit();
 
     const loader = try GltfLoader.init(
@@ -735,7 +735,7 @@ test "GltfLoader can load model with odd number of triangles" {
     const test_allocator = std.testing.allocator;
     const test_io = std.testing.io;
 
-    zstbi.init(test_io, test_allocator);
+    try zstbi.init(test_allocator);
     defer zstbi.deinit();
 
     const loader = try GltfLoader.init(
@@ -762,7 +762,7 @@ test "GltfLoader can load model texture" {
     const test_allocator = std.testing.allocator;
     const test_io = std.testing.io;
 
-    zstbi.init(test_io, test_allocator);
+    try zstbi.init(test_allocator);
     defer zstbi.deinit();
 
     const loader = try GltfLoader.init(
@@ -783,7 +783,7 @@ test "GltfLoader can load scene with several objects" {
     const test_allocator = std.testing.allocator;
     const test_io = std.testing.io;
 
-    zstbi.init(test_io, test_allocator);
+    try zstbi.init(test_allocator);
     defer zstbi.deinit();
 
     const loader = try GltfLoader.init(
@@ -811,7 +811,7 @@ test "GltfLoader more complex flow" {
     const test_allocator = std.testing.allocator;
     const test_io = std.testing.io;
 
-    zstbi.init(test_io, test_allocator);
+    try zstbi.init(test_allocator);
     defer zstbi.deinit();
 
     const loader = try GltfLoader.init(

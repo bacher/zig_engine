@@ -123,11 +123,11 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse) !void
             .depths = readback.getConstMappedRange(f32, offset + image_bytes, pixel_count) orelse return error.NoMappedGpuResults,
         };
     }
-    const visible = images[@intFromEnum(Case.visible)];
-    const visible_selected = images[@intFromEnum(Case.visible_selected)];
-    const hidden = images[@intFromEnum(Case.hidden)];
-    const selected = images[@intFromEnum(Case.hidden_selected)];
-    const reference = images[@intFromEnum(Case.hidden_reference)];
+    const visible = images[@backingInt(Case.visible)];
+    const visible_selected = images[@backingInt(Case.visible_selected)];
+    const hidden = images[@backingInt(Case.hidden)];
+    const selected = images[@backingInt(Case.hidden_selected)];
+    const reference = images[@backingInt(Case.hidden_reference)];
     // Adding occluded-only rendering cannot change any visible surface or depth.
     try std.testing.expectEqualSlices([4]u8, visible.pixels, visible_selected.pixels);
     try std.testing.expectEqualSlices(f32, visible.depths, visible_selected.depths);
@@ -208,7 +208,7 @@ fn checkCachedMiniatures(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRes
             }
             if (WorldLayout.wrap_x) next_chunk[0] = @intCast(@as(u32, @bitCast(next_chunk[0])) & layout.id_masks[0]);
             if (index == 0) chunk = next_chunk;
-            cell.material = @intFromEnum(if (index == 0) BlockType.planks else BlockType.rebar);
+            cell.material = @backingInt(if (index == 0) BlockType.planks else BlockType.rebar);
         }
         const split = !@reduce(.And, chunk == next_chunk);
         const revision: u64 = @intCast(scene_index + 1);
@@ -242,8 +242,8 @@ fn checkCachedMiniatures(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRes
     renderer.clearMiniatures(gctx);
     const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 8, 8, 8 } });
     const camera = previewCamera(&layout, preview_scenes[0]);
-    const original = [_]blueprint.MiniatureCell{.{ .local = .{ 0, 0, 0 }, .material = @intFromEnum(BlockType.planks) }};
-    const replacement = [_]blueprint.MiniatureCell{.{ .local = .{ 1, 0, 0 }, .material = @intFromEnum(BlockType.rebar) }};
+    const original = [_]blueprint.MiniatureCell{.{ .local = .{ 0, 0, 0 }, .material = @backingInt(BlockType.planks) }};
+    const replacement = [_]blueprint.MiniatureCell{.{ .local = .{ 1, 0, 0 }, .material = @backingInt(BlockType.rebar) }};
     for (0..4) |stage| {
         switch (stage) {
             0 => try renderer.replaceMiniatureChunk(gctx, 0, .{ 4, 4, 4 }, 100, &original),
@@ -285,7 +285,7 @@ fn checkCachedMiniatures(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRes
     const chunk_volume = 32 * 32 * 32;
     const dense = try allocator.alloc(blueprint.MiniatureCell, chunk_volume);
     defer allocator.free(dense);
-    for (dense, 0..) |*cell, index| cell.* = .{ .local = .{ @intCast(index % 32), @intCast((index / 32) % 32), @intCast(index / (32 * 32)) }, .material = @intFromEnum(BlockType.planks) };
+    for (dense, 0..) |*cell, index| cell.* = .{ .local = .{ @intCast(index % 32), @intCast((index / 32) % 32), @intCast(index / (32 * 32)) }, .material = @backingInt(BlockType.planks) };
     const dense_chunk_count = (blueprint.capacity + chunk_volume - 1) / chunk_volume;
     for (0..dense_chunk_count) |index| {
         const count = @min(chunk_volume, blueprint.capacity - index * chunk_volume);
@@ -308,7 +308,7 @@ fn checkCachedMiniatures(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRes
     // allocation to zero in ReleaseFast (and overflowed in checked builds).
     const large = try allocator.alloc(blueprint.Instance, 320_000);
     defer allocator.free(large);
-    @memset(large, .{ .position = .{ 10000, 10000, 10000, 0 }, .scale = .{ 0.25, 0.25, 0.25, 0 }, .material = .{ @intFromEnum(BlockType.planks), 0, 0, 0 } });
+    @memset(large, .{ .position = .{ 10000, 10000, 10000, 0 }, .scale = .{ 0.25, 0.25, 0.25, 0 }, .material = .{ @backingInt(BlockType.planks), 0, 0, 0 } });
     large[0] = blueprint.blockInstance(&camera, .{ 128, 128, 128 }, .planks, true, false);
     large[1] = blueprint.blockInstance(&camera, .{ 129, 128, 128 }, .rebar, true, false);
     try target.draw(gctx, &reference, atlas_binding, &camera, large[0..2], null, null, false, allocator, 1, pair_index * 2);

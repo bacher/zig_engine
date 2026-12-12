@@ -1,4 +1,5 @@
 //! Noncolliding instanced blueprint blocks and twelve square-section hazard rails.
+const GPU_Mat = @import("gpu_types.zig").GPU_Mat;
 const std = @import("std");
 const builtin = @import("builtin");
 /// Tests always collect lifecycle counters. Ordinary builds opt in explicitly;
@@ -51,7 +52,7 @@ fn relativePosition(camera: *const Camera, cell: Cell) @Vector(3, f32) {
 pub fn blockInstance(camera: *const Camera, cell: Cell, material: BlockType, miniature: bool, invalid: bool) Instance {
     const scale: f32 = if (miniature) 0.25 else 1;
     const position = relativePosition(camera, cell) + @as(@Vector(3, f32), @splat((1 - scale) / 2));
-    return .{ .position = .{ position[0], position[1], position[2], 0 }, .scale = .{ scale, scale, scale, 0 }, .material = .{ @intFromEnum(material), if (invalid) 2 else 0, 0, 0 } };
+    return .{ .position = .{ position[0], position[1], position[2], 0 }, .scale = .{ scale, scale, scale, 0 }, .material = .{ @backingInt(material), if (invalid) 2 else 0, 0, 0 } };
 }
 pub fn appendFrame(list: *std.ArrayList(Instance), allocator: std.mem.Allocator, camera: *const Camera, minimum: Cell, size: [3]u32) !void {
     // Pick one periodic image from the middle cell, rather than a potentially
@@ -93,7 +94,7 @@ const PreviewInstance = extern struct {
     material: u32,
 };
 const Transform = extern struct {
-    clip_from_chunk: zmath.Mat,
+    clip_from_chunk: GPU_Mat,
     origin_chunk: [4]i32 = .{ 0, 0, 0, 0 },
     camera_chunk: [4]i32 = .{ 0, 0, 0, 0 },
     origin_local_and_width: [4]u32 = .{ 0, 0, 0, 0 },
@@ -145,7 +146,7 @@ const MiniatureChunkCache = struct {
 };
 fn miniatureTransform(camera: *const Camera, chunk: @Vector(3, i32)) Transform {
     return .{
-        .clip_from_chunk = camera.clip_from_world_chunked,
+        .clip_from_chunk = GPU_Mat.init(camera.clip_from_world_chunked),
         .origin_chunk = .{ chunk[0], chunk[1], chunk[2], 0 },
         .camera_chunk = .{ camera.chunk[0], camera.chunk[1], camera.chunk[2], 0 },
         .origin_local_and_width = .{ 0, 0, 0, @intCast(camera.layout.size_in_chunks[0]) },
@@ -154,7 +155,7 @@ fn miniatureTransform(camera: *const Camera, chunk: @Vector(3, i32)) Transform {
 
 fn previewTransform(camera: *const Camera, preview: Preview) Transform {
     const origin = preview.origin.?;
-    var result: Transform = .{ .clip_from_chunk = camera.clip_from_world_chunked };
+    var result: Transform = .{ .clip_from_chunk = GPU_Mat.init(camera.clip_from_world_chunked) };
     inline for (0..3) |axis| {
         // u32 block coordinates, including a full blueprint offset, fit signed
         // chunk coordinates; never subtract the camera into a narrowed i32.
@@ -194,7 +195,7 @@ fn previewSource(allocator: std.mem.Allocator, preview: Preview) PreviewError![]
         if (count == result.len) return error.InvalidPreviewDefinition;
         result[count] = .{
             .local = .{ @intCast(index % preview.size[0]), @intCast((index / preview.size[0]) % preview.size[1]), @intCast(index / plane) },
-            .material = @intFromEnum(material),
+            .material = @backingInt(material),
         };
         count += 1;
     }
@@ -457,7 +458,7 @@ pub const Renderer = struct {
                 self.binding = gctx.createBindGroup(self.layout, &.{ .{ .binding = 0, .buffer_handle = self.uniform, .size = @sizeOf(Transform) }, .{ .binding = 1, .buffer_handle = self.instances, .size = @sizeOf(Instance) * next_capacity } });
                 self.allocated_capacity = next_capacity;
             }
-            const transform: Transform = .{ .clip_from_chunk = camera.clip_from_world_chunked };
+            const transform: Transform = .{ .clip_from_chunk = GPU_Mat.init(camera.clip_from_world_chunked) };
             gctx.queue.writeBuffer(gctx.lookupResource(self.uniform).?, 0, Transform, &.{transform});
             gctx.queue.writeBuffer(gctx.lookupResource(self.instances).?, 0, Instance, instances);
             pass.setBindGroup(0, gctx.lookupResource(self.binding).?, null);
@@ -570,7 +571,7 @@ test "preview source is compact local occupied cells and allocation failure is r
     try std.testing.expectEqualDeep([3]u32{ 0, 0, 0 }, source[0].local);
     try std.testing.expectEqualDeep([3]u32{ 0, 1, 0 }, source[1].local);
     try std.testing.expectEqualDeep([3]u32{ 1, 1, 0 }, source[2].local);
-    try std.testing.expectEqual(@intFromEnum(BlockType.sand), source[2].material);
+    try std.testing.expectEqual(@backingInt(BlockType.sand), source[2].material);
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, previewSource(failing.allocator(), selected));
     var malformed = selected;
