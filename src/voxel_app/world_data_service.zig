@@ -3191,10 +3191,12 @@ pub const WorldDataService = struct {
             .blueprint_prepared => |task| self.finishBlueprintApplication(task),
             .register_player => |registration| {
                 self.operation_deferred = false;
+                self.read_discovered = false;
                 const initial = registration.player;
                 if (!self.players.contains(initial.id)) {
                     if (self.store) |store| if (53 > store.limits.max_players_bytes -| self.playerEncodedBytes()) {
                         self.finishPlayerRegistration(registration.client, initial.id, false);
+                        if (registration.client) |client| self.applyEligibleCheckpoint(client);
                         self.failPersistence(error.Capacity);
                         return;
                     };
@@ -3215,6 +3217,7 @@ pub const WorldDataService = struct {
                     self.lifecycle.unsaved_work = true;
                 }
                 self.finishPlayerRegistration(registration.client, initial.id, true);
+                if (registration.client) |client| self.applyEligibleCheckpoint(client);
                 self.publishPlayerState(initial.id);
             },
             .chunk_loaded => |loaded| {
@@ -7362,13 +7365,21 @@ pub const WorldDataService = struct {
 
     fn applyEligibleCheckpoint(self: *WorldDataService, client: *Client) void {
         const checkpoint = client.eligible_checkpoint orelse return;
-        if (client.resolved_request < checkpoint.after_request) return;
+        client.checkpoint_mutex.lockUncancelable(self.io);
+        defer client.checkpoint_mutex.unlock(self.io);
+        const matches = client.registered_player_id == checkpoint.player.id;
+        const registering = matches and client.registered_player_queued;
+        if (!matches) {
+            client.eligible_checkpoint = null;
+            return;
+        }
         // Registration is the only creation path and owns its byte-capacity
         // admission. A movement checkpoint cannot bypass a rejected registration.
         const old = self.players.get(checkpoint.player.id) orelse {
-            client.eligible_checkpoint = null;
+            if (!registering) client.eligible_checkpoint = null;
             return;
         };
+        if (client.resolved_request < checkpoint.after_request) return;
         var player = checkpoint.player;
         // Checkpoints publish movement only. A delayed optimistic client checkpoint
         // must never overwrite inventory owned by accepted world operations.
@@ -7719,7 +7730,7 @@ pub const WorldDataService = struct {
             client.checkpoint_mutex.unlock(self.io);
             self.applyEligibleCheckpoint(client);
             if (client.eligible_checkpoint) |checkpoint| {
-                if (client.resolved_request >= checkpoint.after_request) return error.OutOfMemory;
+                if (self.players.contains(checkpoint.player.id) and client.resolved_request >= checkpoint.after_request) return error.OutOfMemory;
             }
         }
         var source_count: usize = 0;
@@ -15464,6 +15475,7 @@ test "batch submission copies caller intents and preserves mixed single and chec
     try std.testing.expectEqual(@as(u64, 2), batch.requestId(0));
     try std.testing.expectEqual(@as(u64, 3), batch.requestId(1));
     f.client.registered_player_id = 1;
+    f.client.registered_player_ready = true;
     f.client.publishCheckpoint(.{ .id = 1, .feet = .{ 1, 2, 3 }, .yaw = 0, .pitch = 0 });
     try std.testing.expectEqual(@as(u64, 3), f.client.latest_checkpoint.?.after_request);
     try std.testing.expectEqual(@as(u64, 4), try f.client.trySubmitOperation(op));
@@ -21489,7 +21501,7 @@ const WarehouseAuthorityFixture = struct {
 
     fn initWithAllocator(self: *@This(), a: std.mem.Allocator) !void {
         self.service = .{ .world_session = 73, .layout = &test_layout, .io = std.testing.io, .allocator = a, .worker = undefined, .worker_state = .{ .layout = &test_layout, .generator = try WorldGenerator.prepare(.flat, a, &test_layout), .warehouses = warehouse_state.State.init(73, test_layout.size_in_blocks) } };
-        self.client = .{ .service = &self.service, .registered_player_id = 1 };
+        self.client = .{ .service = &self.service, .registered_player_id = 1, .registered_player_ready = true };
         errdefer self.deinit();
         try self.service.clients.append(a, &self.client);
         try self.service.players.put(a, 1, .{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
@@ -30884,10 +30896,11 @@ test "hand craft rejected player registration cannot be recreated by its queued 
 
 test "hand craft registration allocation failure retries before the earliest player action without duplicate bindings" {
     const a = std.testing.allocator;
-    var f: WarehouseAuthorityFixture = undefined;
-    try f.init();
-    defer f.deinit();
-    defer HandCraftTest.directCleanup(&f);
+    var persisted: WarehousePersistenceTest = undefined;
+    try persisted.init();
+    defer persisted.deinit();
+    const f = &persisted.authority;
+    defer HandCraftTest.directCleanup(f);
     const service = &f.service;
     service.worker_state.persistence_service = service;
     try service.pending.ensureTotalCapacityPrecise(a, 4);
@@ -30920,6 +30933,13 @@ test "hand craft registration allocation failure retries before the earliest pla
     for (0..10) |_| f.client.publishCheckpoint(.{ .id = 1, .feet = .{ 1, 2, 3 }, .yaw = 1, .pitch = 0 });
     try std.testing.expectEqual(@as(usize, 1), service.requests.items.items.len);
     try std.testing.expect(service.requests.items.items[0] == .checkpoint);
+    f.drainRequests();
+    try std.testing.expect(f.client.eligible_checkpoint != null);
+    _ = service.lifecycle.request(.{ .id = 100, .final = true }, service.pending.len);
+    service.selectSaveDrain();
+    try std.testing.expectEqual(@as(usize, 2), service.lifecycle.queued.?.fence_remaining);
+    // A previous unrelated read must not make a successful registration look deferred.
+    service.read_discovered = true;
     service.construction_retry_deadline = persistence.now(std.testing.io) - 1;
     service.checkWatchdog();
     try std.testing.expectEqual(@as(usize, 0), service.pending.len);
@@ -30928,7 +30948,31 @@ test "hand craft registration allocation failure retries before the earliest pla
     try std.testing.expectEqual(OperationStatus.success, f.client.pending.responses.items[0].operation.?.status);
     try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.tree_trunk)), service.players.get(1).?.inventory);
     try std.testing.expectEqual(@as(u64, 1), service.players.get(1).?.inventory_revision);
-    f.drainRequests();
     try std.testing.expectEqual([3]f64{ 1, 2, 3 }, service.players.get(1).?.feet);
     try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.tree_trunk)), service.players.get(1).?.inventory);
+    try std.testing.expect(service.job != null);
+    try std.testing.expectEqual([3]f64{ 1, 2, 3 }, (try format.decodePlayer(service.job.?.players)).feet);
+    try BlueprintJournalBudgetTest.waitJob(service);
+    try std.testing.expectEqual(persistence.Phase.complete, service.status.phase);
+    try std.testing.expectEqual([3]f64{ 1, 2, 3 }, (try format.decodePlayer(persisted.store.players)).feet);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.tree_trunk)), (try format.decodePlayer(persisted.store.players)).inventory);
+}
+
+test "hand craft pending later registration does not fail an earlier coherent save cut" {
+    var persisted: WarehousePersistenceTest = undefined;
+    try persisted.init();
+    defer persisted.deinit();
+    const f = &persisted.authority;
+    f.client.registered_player_id = 2;
+    f.client.registered_player_ready = false;
+    f.client.registered_player_queued = true;
+    f.client.eligible_checkpoint = .{ .player = .{ .id = 2, .feet = .{ 1, 2, 3 }, .yaw = 1, .pitch = 0 }, .after_request = 0 };
+    // An internal prefix or an older resolved Save can freeze before this later
+    // registration joins its cut. Retaining its movement is not a capture error.
+    try f.service.beginCapture(100, false);
+    try std.testing.expect(f.service.job != null);
+    try std.testing.expectEqual(@as(u64, 1), f.service.job.?.player_count);
+    try std.testing.expectEqual(@as(u64, 1), (try format.decodePlayer(f.service.job.?.players)).id);
+    try std.testing.expect(f.client.eligible_checkpoint != null);
+    try BlueprintJournalBudgetTest.waitJob(&f.service);
 }
