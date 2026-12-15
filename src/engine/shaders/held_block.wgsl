@@ -27,7 +27,7 @@ struct HeldVertex {
 }
 
 @fragment fn fs(input: HeldVertex) -> @location(0) vec4f {
-    let color = materialColor(input.material_and_side, textureSample(atlas, atlas_sampler, input.uv));
+    let color = materialColor(input.material_and_side, textureSample(atlas, atlas_sampler, input.uv), input.uv);
     if color.a < 0.25 { discard; }
     // A steady light above and to the left keeps the held material readable.
     let diffuse = max(dot(normalize(input.normal), normalize(vec3f(-0.4, 0.7, 0.6))), 0.0);

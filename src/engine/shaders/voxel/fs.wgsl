@@ -20,7 +20,7 @@ struct FragmentOut {
     @location(5) @interpolate(flat) material_and_side: vec2u,
 ) -> FragmentOut {
     let normal_rgb_encoded = vec4f((normalize(normal) + 1.0) * 0.5, 0); // [-1..1] -> [0..1] encoding
-    let color = materialColor(material_and_side, textureSample(color_texture, texture_sampler, uv));
+    let color = materialColor(material_and_side, textureSample(color_texture, texture_sampler, uv), uv);
 
     if (color.a < 0.25) {
         discard;

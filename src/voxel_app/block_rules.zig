@@ -161,7 +161,7 @@ pub const Reader = struct {
 
 /// Road support is independent of full-cube collision.
 pub fn supportsRoad(material: BlockType) bool {
-    return material != .none and material != .sand and material != .leaves and material != .packed_dirt and material != .pallet;
+    return material != .none and !material.providesNoStructuralSupport() and material != .sand and material != .leaves and material != .packed_dirt;
 }
 
 /// Ordinary stone needs a complete platform; other geological foundations
@@ -706,7 +706,7 @@ pub const Validator = struct {
     }
 
     fn evaluateUncached(self: *Validator, cell: Cell, material: BlockType) ReadError!Evaluation {
-        if (material == .pallet) {
+        if (material.requiresDirectFloor()) {
             const below_cell = cell - Cell{ 0, 0, 1 };
             const below = try self.get(below_cell);
             if (below.canSupportPallet()) return .{ .supported = .{} };
@@ -800,7 +800,7 @@ pub const Validator = struct {
         if (depth < 0) return false;
         self.beginCheck(cell);
         const material = try self.get(cell);
-        if (material.isRoad() or material == .pallet) {
+        if (material.isRoad() or material.requiresDirectFloor()) {
             const delta = self.reader.displacement(cell, edit.cell);
             return depth == 1 and delta[0] == 0 and delta[1] == 0;
         }
@@ -1094,23 +1094,25 @@ test "soil and sand footprint rules match every 3x3 gap pattern" {
     }
 }
 
-test "pallets require exactly one eligible real floor and supply no construction support" {
-    const cell: Cell = .{ 20, 20, 20 };
-    for (std.enums.values(BlockType)) |floor| {
+test "pallets and toolboxes require exactly one eligible real floor and supply no construction support" {
+    for ([_]BlockType{ .pallet, .toolbox }) |fixture_material| {
+        const cell: Cell = .{ 20, 20, 20 };
+        for (std.enums.values(BlockType)) |floor| {
+            var fixture: Fixture = .{};
+            defer fixture.deinit();
+            try fixture.raw(cell - Cell{ 0, 0, 1 }, floor);
+            fixture.read_calls = 0;
+            try std.testing.expectEqual(floor.canSupportPallet(), fixture.check(cell, fixture_material) == null);
+            try std.testing.expectEqual(@as(usize, 1), fixture.read_calls);
+        }
+        try std.testing.expect(!fixture_material.isStructural());
+        try std.testing.expect(!fixture_material.isStablePlatformMaterial());
+        try std.testing.expect(!supportsRoad(fixture_material));
         var fixture: Fixture = .{};
         defer fixture.deinit();
-        try fixture.raw(cell - Cell{ 0, 0, 1 }, floor);
-        fixture.read_calls = 0;
-        try std.testing.expectEqual(floor.canSupportPallet(), fixture.check(cell, .pallet) == null);
-        try std.testing.expectEqual(@as(usize, 1), fixture.read_calls);
+        fixture.missing = cell - Cell{ 0, 0, 1 };
+        try std.testing.expectEqual(Reason.missing_data, fixture.check(cell, fixture_material).?.reason);
     }
-    try std.testing.expect(!BlockType.pallet.isStructural());
-    try std.testing.expect(!BlockType.pallet.isStablePlatformMaterial());
-    try std.testing.expect(!supportsRoad(.pallet));
-    var fixture: Fixture = .{};
-    defer fixture.deinit();
-    fixture.missing = cell - Cell{ 0, 0, 1 };
-    try std.testing.expectEqual(Reason.missing_data, fixture.check(cell, .pallet).?.reason);
 }
 
 test "loose pallet ordinary dependency survives unregister and protects direct support" {

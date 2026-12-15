@@ -10,16 +10,25 @@ const compute =
     \\@group(0) @binding(0) var<storage, read_write> results: array<MaterialResult>;
     \\@compute @workgroup_size(1)
     \\fn main(@builtin(global_invocation_id) id: vec3u) {
+    \\    if id.x >= 150u {
+    \\        let points = array<vec2f, 5>(vec2f(0.5, 0.7), vec2f(0.25, 0.31), vec2f(0.5, 0.35), vec2f(0.5, 0.5), vec2f(0.5, 0.29));
+    \\        let sides = array<u32, 5>(2u, 2u, 5u, 5u, 2u);
+    \\        let p = id.x - 150u;
+    \\        let uv = points[p] * ATLAS_SLOT;
+    \\        results[id.x] = MaterialResult(materialColor(vec2u(24u, sides[p]), vec4f(0.0), uv), uv, vec2f(0.0));
+    \\        return;
+    \\    }
     \\    let material = id.x / 6u;
     \\    let side = id.x % 6u;
-    \\    results[id.x] = MaterialResult(materialColor(vec2u(material, side), vec4f(0.2, 0.4, 0.6, 0.0)), getUv(side, 2u, material), vec2f(0.0));
+    \\    results[id.x] = MaterialResult(materialColor(vec2u(material, side), vec4f(0.2, 0.4, 0.6, 0.0), getUv(side, 2u, material)), getUv(side, 2u, material), vec2f(0.0));
     \\}
 ;
 const Result = extern struct { color: [4]f32, uv: [2]f32, padding: [2]f32 };
 
 pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
-    const count: usize = (@backingInt(voxel.RenderMaterial.grass_frozen) + 1) * 6;
-    const bytes = count * @sizeOf(Result);
+    const count: usize = (@backingInt(voxel.RenderMaterial.toolbox) + 1) * 6;
+    const result_count = count + 5;
+    const bytes = result_count * @sizeOf(Result);
     const source = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ compute;
     const shader = zgpu.createWgslShaderModule(device, source, "material_readback");
     defer shader.release();
@@ -42,7 +51,7 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
     defer pass.release();
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, bindings, null);
-    pass.dispatchWorkgroups(count, 1, 1);
+    pass.dispatchWorkgroups(result_count, 1, 1);
     pass.end();
     encoder.copyBufferToBuffer(output, 0, mapped, 0, bytes);
     const commands = encoder.finish(null);
@@ -53,8 +62,8 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
     defer mapped.unmap();
     try readback.waitForCallback(device, &mapping.done);
     try std.testing.expectEqual(wgpu.BufferMapAsyncStatus.success, mapping.status);
-    const results = mapped.getConstMappedRange(Result, 0, count) orelse return error.NoMappedGpuResults;
-    for (results, 0..) |result, i| {
+    const results = mapped.getConstMappedRange(Result, 0, result_count) orelse return error.NoMappedGpuResults;
+    for (results[0..count], 0..) |result, i| {
         const material = i / 6;
         const side = i % 6;
         if (material == @backingInt(voxel.RenderMaterial.water)) {
@@ -64,6 +73,8 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
             try std.testing.expectEqual(@as(f32, 1), result.color[3]);
             try std.testing.expect(result.color[1] > result.color[0] and result.color[1] > result.color[2]);
         } else if (material >= @backingInt(voxel.RenderMaterial.metal_ore) and material <= @backingInt(voxel.RenderMaterial.deeprock)) {
+            try std.testing.expectEqual(@as(f32, 1), result.color[3]);
+        } else if (material == @backingInt(voxel.RenderMaterial.toolbox)) {
             try std.testing.expectEqual(@as(f32, 1), result.color[3]);
         } else {
             try std.testing.expectEqual(@as(f32, 0), result.color[3]);
@@ -76,4 +87,14 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
             try std.testing.expectEqualSlices(f32, &expected, &result.uv);
         }
     }
+    const body = results[count].color;
+    const latch = results[count + 1].color;
+    const handle = results[count + 2].color;
+    const lid = results[count + 3].color;
+    const seam = results[count + 4].color;
+    try std.testing.expect(body[0] > body[1] * 4 and body[0] > body[2] * 4);
+    try std.testing.expect(latch[0] > 0.7 and latch[1] > 0.7 and latch[2] > 0.7);
+    try std.testing.expect(handle[0] < 0.12 and handle[1] < 0.12 and handle[2] < 0.12);
+    try std.testing.expect(lid[0] > body[0]);
+    try std.testing.expect(seam[0] < body[0] / 2);
 }

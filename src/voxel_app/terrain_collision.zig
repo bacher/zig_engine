@@ -374,3 +374,22 @@ test "warehouse cargo collision and halo recovery use logical state before graph
     try std.testing.expectEqual(Overlap.missing, query.overlap(.{ 0.5, 0.5, 0 }, false));
     try std.testing.expect(query.warehouseHalo(.{ 0.5, 0.5, 0 }) == null);
 }
+
+test "toolbox placed through ordinary edits blocks movement and supports standing until recovered" {
+    const std = @import("std");
+    var fixture = try @import("terrain_test_fixture.zig").Fixture.init();
+    defer fixture.deinit();
+    fixture.set(.{ 0, 0, -1 }, .limestone);
+    const cell = coordinates.fromWorld(fixture.world.layout, .{ 0, 0, 0 }).?;
+    try std.testing.expectEqual(@import("world.zig").OperationStatus.success, fixture.world.tryOperation(.{ .block = cell, .action = .{ .put = .toolbox } }).status);
+    var query: Query = .{ .world = &fixture.world, .body = .{} };
+    try std.testing.expectEqual(Overlap.solid, query.overlap(.{ 0.5, 0.5, 0 }, false));
+    const horizontal = query.moveAxis(.{ -1, 0.5, 0 }, 0, 2);
+    try std.testing.expect(horizontal.collided);
+    try std.testing.expectApproxEqAbs(@as(f64, -0.3), horizontal.position[0], epsilon);
+    const vertical = query.moveAxis(.{ 0.5, 0.5, 2 }, 2, -2);
+    try std.testing.expect(vertical.collided);
+    try std.testing.expectApproxEqAbs(@as(f64, 1), vertical.position[2], epsilon);
+    try std.testing.expectEqual(engine.voxel_chunk.BlockType.toolbox, fixture.world.tryOperation(.{ .block = cell, .action = .remove }).mined_type.?);
+    try std.testing.expectEqual(Overlap.clear, query.overlap(.{ 0.5, 0.5, 0 }, false));
+}
