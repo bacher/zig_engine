@@ -1332,6 +1332,7 @@ pub const WorldDataService = struct {
     clock_overload: world_clock.Overload = .{}, // guarded by clock_mutex
     clock_view: std.atomic.Value(u16) = .init(@bitCast(world_clock.View{})),
     clock_presentation_rate: std.atomic.Value(u16) = .init(0),
+    clock_presentation_milliseconds: std.atomic.Value(u64) = .init(0),
     clock_feedback: world_clock.Feedback = .{}, // guarded by requests.mutex
     clock_feedback_sample_ns: i96 = 0, // latest producer stamp, guarded by requests.mutex
     clock_feedback_reset: bool = false, // consumed by the producer, guarded by requests.mutex
@@ -1566,6 +1567,7 @@ pub const WorldDataService = struct {
             self.initial_time = try format.decodeGlobal(saved.global);
             self.worker_state.time = self.initial_time;
             self.clock_driver.time = self.initial_time;
+            self.clock_presentation_milliseconds.store(self.initial_time.milliseconds, .monotonic);
             self.pending_time = self.initial_time;
             self.worker_state.persistence_service = self;
             self.status.sequence = saved.sequence;
@@ -1772,6 +1774,12 @@ pub const WorldDataService = struct {
         return self.clock_driver.time;
     }
 
+    /// Whole milliseconds of the latest admitted common time, for visual progress.
+    /// One atomic load; no clock/mailbox lock, time sampling or simulation work.
+    pub fn presentationMilliseconds(self: *const WorldDataService) u64 {
+        return self.clock_presentation_milliseconds.load(.monotonic);
+    }
+
     /// Aggregate diagnostics; the requested rate and measured advancement differ
     /// during transitions. Presentation uses the independent atomic view below.
     pub fn clockStatus(self: *WorldDataService) world_clock.Status {
@@ -1963,6 +1971,9 @@ pub const WorldDataService = struct {
     /// Called under clock_mutex. One allocation-free slot replaces per-tick commands.
     fn submitClock(self: *WorldDataService, previous: world_clock.Time) void {
         if (world_clock.Time.order(previous, self.clock_driver.time) == .eq) return;
+        if (previous.milliseconds != self.clock_driver.time.milliseconds) {
+            self.clock_presentation_milliseconds.store(self.clock_driver.time.milliseconds, .monotonic);
+        }
         self.requests.mutex.lockUncancelable(self.io);
         defer self.requests.mutex.unlock(self.io);
         if (world_clock.Time.order(self.pending_time, self.clock_driver.time) != .lt) return;
@@ -11315,6 +11326,68 @@ test "world clock controlled headless saves retain fractional boundaries and no 
     try std.testing.expectEqual(world_clock.Time{ .milliseconds = 50, .sub_ms_ns = 1 }, f.service.worldTime());
 }
 
+test "world clock presentation milliseconds retain controlled advances pause and restore" {
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    try std.testing.expectEqual(@as(u64, 0), f.service.presentationMilliseconds());
+    try f.service.advanceBy(std.time.ns_per_ms - 1);
+    try std.testing.expectEqual(@as(u64, 0), f.service.presentationMilliseconds());
+    try f.service.advanceBy(1);
+    try std.testing.expectEqual(f.service.worldTime().milliseconds, f.service.presentationMilliseconds());
+    try std.testing.expectEqual(@as(u64, 1), f.service.presentationMilliseconds());
+    const time: world_clock.Time = .{ .milliseconds = 42, .sub_ms_ns = std.time.ns_per_ms - 1 };
+    try f.service.advanceTo(time);
+    try f.service.advanceTo(.{}); // An older sample cannot rewind presentation.
+    try std.testing.expectError(error.InvalidClockTime, f.service.advanceTo(.{ .milliseconds = 100, .sub_ms_ns = std.time.ns_per_ms }));
+    try std.testing.expectEqual(time.milliseconds, f.service.presentationMilliseconds());
+    f.service.setClockPaused(true);
+    try f.service.advanceBy(100 * std.time.ns_per_s);
+    try f.service.advanceTo(.{ .milliseconds = 1_000 });
+    try std.testing.expectEqual(f.service.worldTime().milliseconds, f.service.presentationMilliseconds());
+    try std.testing.expectEqual(time.milliseconds, f.service.presentationMilliseconds());
+    f.service.setClockPaused(false);
+    try std.testing.expectEqual(time.milliseconds, f.service.presentationMilliseconds());
+    try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    try std.testing.expectEqual(time, f.service.restoredTime());
+    try std.testing.expectEqual(time.milliseconds, f.service.presentationMilliseconds());
+    try std.testing.expectEqual(f.service.worldTime().milliseconds, f.service.presentationMilliseconds());
+    // The saved fractional remainder still determines the next whole boundary.
+    try f.service.advanceBy(1);
+    try std.testing.expectEqual(@as(u64, 43), f.service.presentationMilliseconds());
+    try std.testing.expectEqual(f.service.worldTime().milliseconds, f.service.presentationMilliseconds());
+}
+
+test "world clock presentation milliseconds follow slowed live samples without locks" {
+    var fixture: WarehouseAuthorityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    service.clock_mode = .realtime; // Deterministic live producer without a task.
+    service.clock_driver.rate_per_mille = 250;
+    service.clock_overload.rate_per_mille = 250;
+    service.sampleRealtimeClock(0);
+    service.sampleRealtimeClock(50 * std.time.ns_per_ms + 3);
+    try std.testing.expectEqual(world_clock.Time{ .milliseconds = 12, .sub_ms_ns = 500_000 }, service.worldTime());
+    try std.testing.expectEqual(@as(u64, 12), service.presentationMilliseconds());
+    service.sampleRealtimeClock(100 * std.time.ns_per_ms + 4);
+    const time = service.worldTime();
+    try std.testing.expectEqual(world_clock.Time{ .milliseconds = 25, .sub_ms_ns = 1 }, time);
+    try std.testing.expectEqual(time.milliseconds, service.presentationMilliseconds());
+    // A discarded process gap cannot earn visual progress either.
+    service.sampleRealtimeClock(2 * std.time.ns_per_s);
+    try std.testing.expectEqual(time.milliseconds, service.presentationMilliseconds());
+    const speed = service.clock_driver.speed;
+    service.clock_mutex.lockUncancelable(service.io);
+    defer service.clock_mutex.unlock(service.io);
+    service.requests.mutex.lockUncancelable(service.io);
+    defer service.requests.mutex.unlock(service.io);
+    const presentation: *const WorldDataService = service;
+    for (0..10_000) |_| try std.testing.expectEqual(time.milliseconds, presentation.presentationMilliseconds());
+    try std.testing.expectEqual(time, service.clock_driver.time);
+    try std.testing.expectEqualDeep(speed, service.clock_driver.speed);
+}
+
 test "world clock live heartbeat advances without observers across a long authority frame and fences pause and teardown" {
     const io = std.testing.io;
     const service = try WorldDataService.createRealtime(io, std.testing.allocator, &test_layout, .flat);
@@ -11338,8 +11411,10 @@ test "world clock live heartbeat advances without observers across a long author
         service.setClockPaused(true);
         try std.testing.expectEqual(.paused, service.clockView().state);
         const paused = service.worldTime();
+        try std.testing.expectEqual(paused.milliseconds, service.presentationMilliseconds());
         try Io.sleep(io, .fromMilliseconds(100), .awake);
         try std.testing.expectEqual(paused, service.worldTime());
+        try std.testing.expectEqual(paused.milliseconds, service.presentationMilliseconds());
         service.requests.mutex.lockUncancelable(io);
         defer service.requests.mutex.unlock(io);
         try std.testing.expectEqual(@as(usize, 0), service.requests.items.items.len);

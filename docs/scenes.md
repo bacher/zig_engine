@@ -103,6 +103,8 @@ Voxels use a separate residency loop, chunk visibility index, and directional fa
 
 ## Input and camera controls
 
+Player-facing interface text is written in English. User-generated names retain their original text.
+
 The camera uses a right-handed view with engine Z as up. Its current projection is a 45-degree vertical field of view, near distance 0.01, and far distance 200. Aspect ratio changes rebuild projection matrices.
 
 The default scene has a spectator controller:
@@ -118,6 +120,7 @@ The default scene has a spectator controller:
 | Ctrl+R | Toggle SSAO debug display, enabling SSAO when entering it. |
 | Ctrl+B | Toggle SSAO blur; bare B is reserved for the voxel app's blueprint chooser. |
 | B in the voxel app | Open the chooser from ordinary play or unanchored capture; dismiss it back to that mode, or dismiss placement preview. Ignored after anchor selection outside name entry. |
+| F in ordinary player control | Open hand recipes or active crafting; Escape dismisses the dialog, and Cancel discards progress and immediately returns to recipes. No binding in spectator control or other foreground tools. |
 | Z in the voxel app | Enter blueprint capture with empty hands, or exit capture; type Z normally in the name dialog. |
 | Enter in blueprint capture | Open the name dialog only after successful validation; Enter in the dialog confirms the name and saves. |
 | 1-6 in the voxel app | Select soil, crushed stone, trunk, planks, rebar, or reinforced concrete. |
@@ -131,6 +134,21 @@ Movement uses a base speed of 5 world units per second and elapsed frame time. T
 `InputController` retains held keys. Press/repeat events update that state, but the application key-press callback fires only for a press. Released keys are excluded from held-key queries immediately and removed from storage at frame end. Press edges survive a same-frame release, so short taps remain visible to frame-based consumers. The application handles Escape through `onUIKeyPress`, which runs before gameplay filtering and can consume the event even while gameplay input is blocked; repeats do not toggle the menu. The menu releases cursor capture and blocks gameplay presses, player movement, and spectator movement. Resume or another Escape restores cursor capture and clears pending tool/jump input. Pausing is separate from blocking input: single-player pause transitions discard the transition frame interval, while future multiplayer menu transitions preserve simulation time. Single-player gameplay time, block timers, and simulation dispatch pause while rendering and asynchronous persistence continue. Exit uses the same close callback as the window close button. Held mouse state is polled each frame; mouse press callbacks run in arrival order, including complete clicks between frames. The voxel app queues keyboard and mouse tool commands together, captures the selected material for each placement, and drains every command after the current camera update. Cursor capture can follow the left button or remain enabled continuously; supported platforms use raw mouse motion while captured. Capture/focus transitions reset cursor deltas, and focus loss clears held keys.
 
 Blueprint input follows the [foreground-state table in Q24](../specs/features/blueprints.md#map-and-blueprint-tool-transitions). Map/menu and blueprint tools are exclusive: tools consume M, map/menu consume Z/B, and name entry treats those letters as text. B opens the saved-blueprint chooser from ordinary play or capture awaiting its first anchor. A chooser over capture keeps its mode/selection/generation: Cancel/Escape/B closes only the chooser, selecting a definition exits capture into placement preview, and an empty library leaves the mode unchanged. Z controls capture, and Enter opens validated capture name entry and then confirms the name. F has no blueprint-tool binding. Ctrl+B retains the SSAO blur debug toggle during ordinary play, capture outside name entry, and placement preview; chooser/name dialogs and map/menu retain their existing input blocking. With the chooser closed, Escape opens the ordinary game menu and leaves capture while awaiting the first anchor, including while an unconfirmed anchor frame is visible or after a draft reset; Resume returns to ordinary play. After an anchor is selected, Escape discards the whole draft and stays in capture awaiting an anchor, so a subsequent fresh Escape with the chooser closed opens the menu. In other foreground states, Escape dismisses chooser/preview, closes the map when its existing teleport policy permits, or uses ordinary menu behavior. Submitted blueprint commands outlive dismissed UI, and late replies cannot restore that UI or change a newer foreground state.
+
+Hand crafting uses a non-pausing dialog: its cursor, movement and world-edit routing follow
+other foreground dialogs, and a recipe click cannot also act on terrain. Selecting a recipe
+returns to ordinary controls. Its separate long bottom progress bar remains alongside the
+crosshair placement hold. The accepted inventory schedule and common world clock drive the
+bar, so walking, looking, map use and spectator excursions preserve progress; menu pause
+stops it. An admitted cancellation immediately displays disabled recipes until its result
+arrives. Admission/rejection errors remain visible in the dialog and clear on retry or reopening.
+Predicted terrain and warehouse acquisitions keep recipes disabled until the observed
+slot revision agrees with the settled transfer. Every reply updates values without
+reopening a dismissed dialog. HUD and active details share one atomic common-time sample
+per rendered frame, and placement diagnostics clear the progress bar at both DPIs.
+The crafting dialog and action feedback use the game's existing font and Dear ImGui
+render path. See the
+[crafting contract](../specs/features/hand-crafting.md).
 
 ## Player controls and timing
 
