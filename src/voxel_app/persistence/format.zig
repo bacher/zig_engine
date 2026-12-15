@@ -278,14 +278,18 @@ test "world clock global schema rejects old ticks and invalid fractional remaind
 const crafting = @import("../hand_crafting.zig");
 pub const player_record_size = 102;
 pub const Player = struct {
-    id: u64, feet: [3]f64, yaw: f32, pitch: f32, inventory: ?u8 = null,
+    id: u64,
+    feet: [3]f64,
+    yaw: f32,
+    pitch: f32,
+    inventory: ?u8 = null,
     inventory_revision: u64 = 0,
     craft_generation: u64 = 0,
     craft: ?crafting.Schedule = null,
 };
 fn validatePlayer(player: Player) Error!void {
     if (player.craft) |craft| {
-        if (player.inventory != 9 or craft.generation == 0 or craft.generation != player.craft_generation or craft.input_revision != player.inventory_revision or !craft.started.isValid() or !craft.deadline.isValid()) return error.InvalidFormat;
+        if (player.inventory != 9 or player.inventory_revision == std.math.maxInt(u64) or craft.generation == 0 or craft.generation != player.craft_generation or craft.input_revision != player.inventory_revision or !craft.started.isValid() or !craft.deadline.isValid()) return error.InvalidFormat;
         const deadline_ms = std.math.add(u64, craft.started.milliseconds, craft.recipe.durationMilliseconds()) catch return error.InvalidFormat;
         if (craft.deadline.milliseconds != deadline_ms or craft.deadline.sub_ms_ns != craft.started.sub_ms_ns) return error.InvalidFormat;
     }
@@ -324,6 +328,24 @@ pub fn encodePlayer(player: Player) Error![player_record_size]u8 {
     std.debug.assert(p == out.len);
     return out;
 }
+/// Untouched legacy-equivalent players need no larger record merely to save.
+/// Once an item or craft has a generation it must never be omitted/reset.
+pub fn encodedPlayerSize(player: Player) usize {
+    return if (player.inventory_revision == 0 and player.craft_generation == 0 and player.craft == null) 53 else player_record_size;
+}
+pub fn writePlayer(player: Player, out: []u8) Error!void {
+    if (out.len != encodedPlayerSize(player)) return error.InvalidFormat;
+    const encoded = try encodePlayer(player);
+    @memcpy(out, encoded[0..out.len]);
+    if (out.len == 53) {
+        var pos: usize = 0;
+        put(u32, out, &pos, 53);
+        pos = 46;
+        put(u16, out, &pos, 1);
+        put(u32, out, &pos, 1);
+    }
+}
+
 pub fn decodePlayer(bytes: []const u8) Error!Player {
     var r: Reader = .{ .bytes = bytes };
     if (try r.int(u32) != bytes.len) return error.InvalidFormat;
@@ -969,4 +991,34 @@ test "initialization markers persist only on bare soil with a live token" {
     try std.testing.expectError(error.InvalidMetadata, encodeMetadata(a, .{ .timers = &.{.{ .cell = 9, .kind = 2, .deadline = 0 }} }));
     try std.testing.expectError(error.InvalidMetadata, encodeMetadata(a, .{ .timers = &.{.{ .cell = 9, .kind = 0, .deadline = 7 }} }));
     try std.testing.expect(!validBlockMaterial(7));
+}
+
+test "hand craft player wire preserves exact schedules rejects malformed fields and reads mixed legacy records" {
+    const player: Player = .{ .id = 1, .feet = .{ 1, 2, 3 }, .yaw = 1, .pitch = 0, .inventory = 9, .inventory_revision = 7, .craft_generation = 4, .craft = .{ .generation = 4, .input_revision = 7, .recipe = .toolbox, .started = .{ .milliseconds = 123, .sub_ms_ns = 999_999 }, .deadline = .{ .milliseconds = 20_123, .sub_ms_ns = 999_999 } } };
+    const encoded = try encodePlayer(player);
+    try std.testing.expectEqualDeep(player, try decodePlayer(&encoded));
+    for ([_]usize{ 69, 70, 94 }) |offset| {
+        var invalid = encoded;
+        invalid[offset] ^= 0x80;
+        try std.testing.expectError(error.InvalidFormat, decodePlayer(&invalid));
+    }
+    var wrong_input = player;
+    wrong_input.inventory = 10;
+    try std.testing.expectError(error.InvalidFormat, encodePlayer(wrong_input));
+    var wrong_generation = player;
+    wrong_generation.craft.?.generation -= 1;
+    try std.testing.expectError(error.InvalidFormat, encodePlayer(wrong_generation));
+    var legacy: [53]u8 = undefined;
+    try writePlayer(.{ .id = 2, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = 9 }, &legacy);
+    const restored_legacy = try decodePlayer(&legacy);
+    try std.testing.expectEqual(@as(u64, 0), restored_legacy.inventory_revision);
+    try std.testing.expectEqual(null, restored_legacy.craft);
+    var mixed: [player_record_size + 53]u8 = undefined;
+    @memcpy(mixed[0..player_record_size], &encoded);
+    @memcpy(mixed[player_record_size..], &legacy);
+    try validatePlayers(&mixed, 2);
+    var reader: Reader = .{ .bytes = &mixed };
+    try std.testing.expectEqualDeep(player, try readPlayer(&reader));
+    try std.testing.expectEqualDeep(restored_legacy, try readPlayer(&reader));
+    try reader.done();
 }

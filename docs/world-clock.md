@@ -1,7 +1,7 @@
 # The common world clock
 
-The world-data service admits one simulation timeline for terrain and quarry task
-deadlines. `world_clock.Time` expresses time as `u64` milliseconds and retains a
+The world-data service admits one simulation timeline for terrain, automatic task
+deadlines and player hand crafting. `world_clock.Time` expresses time as `u64` milliseconds and retains a
 `u32` nanosecond remainder below one millisecond. Task timestamps can use its
 `milliseconds` value without rounding every input interval. The remainder survives
 saves, so frequent saves and reopenings cannot repeatedly discard fractional progress.
@@ -287,3 +287,11 @@ FIFO tests distinguish an ageing entry from continuous service and coalesced wak
 The opt-in live harness constrains actual start/event opportunities using the
 existing heartbeat, automatically restores normal capacity, checks client edits,
 and verifies coherent saved/reopened resources and canonical accepted schedules.
+
+Hand crafting uses exact `Time` start/deadline values on this same timeline. The
+accepted schedule adds 10 or 20 seconds without rounding the remainder. A due craft
+settles before any use/cancel for that player at the same authority time. Saves retain
+the schedule with its inventory and clock cut, so pauses and closed worlds earn no
+progress. `zig build test-world-service test-app -Dtest-filter='hand craft'` covers
+fixed fractional deadlines, cancellation and retry identities, terrain/construction/warehouse
+races, coalesced observation and stale reconciliation, bounded deadlines and save/reopen.

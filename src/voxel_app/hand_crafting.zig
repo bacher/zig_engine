@@ -5,8 +5,18 @@ const BlockType = @import("block_rules.zig").BlockType;
 pub const Recipe = enum(u8) {
     planks = 1,
     toolbox = 2,
-    pub fn durationMilliseconds(self: Recipe) u64 { return switch (self) { .planks => 10_000, .toolbox => 20_000 }; }
-    pub fn output(self: Recipe) BlockType { return switch (self) { .planks => .planks, .toolbox => .toolbox }; }
+    pub fn durationMilliseconds(self: Recipe) u64 {
+        return switch (self) {
+            .planks => 10_000,
+            .toolbox => 20_000,
+        };
+    }
+    pub fn output(self: Recipe) BlockType {
+        return switch (self) {
+            .planks => .planks,
+            .toolbox => .toolbox,
+        };
+    }
 };
 pub const Schedule = struct {
     generation: u64,
@@ -14,7 +24,9 @@ pub const Schedule = struct {
     recipe: Recipe,
     started: clock.Time,
     deadline: clock.Time,
-    pub fn isDue(self: Schedule, time: clock.Time) bool { return clock.Time.order(time, self.deadline) != .lt; }
+    pub fn isDue(self: Schedule, time: clock.Time) bool {
+        return clock.Time.order(time, self.deadline) != .lt;
+    }
 };
 pub const Inventory = struct { player_id: u64, material: ?BlockType, revision: u64 = 0 };
 pub const State = struct {
@@ -48,9 +60,17 @@ pub const Deadlines = struct {
     pub const Event = struct { player_id: u64, deadline: clock.Time };
     events: std.ArrayList(Event) = .empty,
     indices: std.AutoHashMapUnmanaged(u64, usize) = .empty,
-    pub fn deinit(self: *Deadlines, allocator: std.mem.Allocator) void { self.events.deinit(allocator); self.indices.deinit(allocator); }
-    pub fn first(self: *const Deadlines) ?Event { return if (self.events.items.len == 0) null else self.events.items[0]; }
-    fn before(a: Event, b: Event) bool { const order = clock.Time.order(a.deadline, b.deadline); return order == .lt or (order == .eq and a.player_id < b.player_id); }
+    pub fn deinit(self: *Deadlines, allocator: std.mem.Allocator) void {
+        self.events.deinit(allocator);
+        self.indices.deinit(allocator);
+    }
+    pub fn first(self: *const Deadlines) ?Event {
+        return if (self.events.items.len == 0) null else self.events.items[0];
+    }
+    fn before(a: Event, b: Event) bool {
+        const order = clock.Time.order(a.deadline, b.deadline);
+        return order == .lt or (order == .eq and a.player_id < b.player_id);
+    }
     fn swap(self: *Deadlines, a: usize, b: usize) void {
         std.mem.swap(Event, &self.events.items[a], &self.events.items[b]);
         self.indices.getPtr(self.events.items[a].player_id).?.* = a;
@@ -58,12 +78,23 @@ pub const Deadlines = struct {
     }
     fn up(self: *Deadlines, start: usize) usize {
         var i = start;
-        while (i != 0) { const parent = (i-1)/2; if (!before(self.events.items[i], self.events.items[parent])) break; self.swap(i, parent); i = parent; }
+        while (i != 0) {
+            const parent = (i - 1) / 2;
+            if (!before(self.events.items[i], self.events.items[parent])) break;
+            self.swap(i, parent);
+            i = parent;
+        }
         return i;
     }
     fn down(self: *Deadlines, start: usize) void {
         var i = start;
-        while (i*2+1 < self.events.items.len) { var child = i*2+1; if (child+1 < self.events.items.len and before(self.events.items[child+1], self.events.items[child])) child += 1; if (!before(self.events.items[child], self.events.items[i])) break; self.swap(i, child); i = child; }
+        while (i * 2 + 1 < self.events.items.len) {
+            var child = i * 2 + 1;
+            if (child + 1 < self.events.items.len and before(self.events.items[child + 1], self.events.items[child])) child += 1;
+            if (!before(self.events.items[child], self.events.items[i])) break;
+            self.swap(i, child);
+            i = child;
+        }
     }
     pub fn insert(self: *Deadlines, allocator: std.mem.Allocator, event: Event) !void {
         std.debug.assert(!self.indices.contains(event.player_id));
@@ -71,7 +102,7 @@ pub const Deadlines = struct {
         try self.indices.ensureUnusedCapacity(allocator, 1);
         self.indices.putAssumeCapacity(event.player_id, self.events.items.len);
         self.events.appendAssumeCapacity(event);
-        _ = self.up(self.events.items.len-1);
+        _ = self.up(self.events.items.len - 1);
     }
     pub fn remove(self: *Deadlines, player_id: u64) void {
         const found = self.indices.fetchRemove(player_id) orelse return;
