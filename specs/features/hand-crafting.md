@@ -189,14 +189,15 @@ late results update values without reopening dismissed or replaced UI.
 Additional Game regressions drop a result notification and recover through the retained
 command, show Busy/session errors and a rejected deadline-racing Cancel in the modal,
 block clicks during predicted acquisitions, and check diagnostic/bar/hold geometry at
-1× and 2× DPI. The existing bundled Apache-2.0 Roboto Medium font supplies Cyrillic;
+1× and 2× DPI. Narrow-window checks keep wrapped messages and recipe click rectangles
+inside the capped dialog, including the first frame after cancellation. The existing bundled Apache-2.0 Roboto Medium font supplies Cyrillic;
 actual Dear ImGui glyph quads have distinct nonempty atlas UVs for every Russian letter,
 and local overlay raster captures were visually checked for the dialog, active view,
 progress bars and specified action error. No new font asset or dependency was required.
 
 Validation uses Zig 0.17.1 and
 `env ZIG_GLOBAL_CACHE_DIR=/private/tmp/zig-engine-global-cache zig build … -j3`:
-production build passed; `test-app -Dtest-filter='hand crafting'` passed all 19 selected
+production build passed; `test-app -Dtest-filter='hand crafting'` passed all 20 selected
 tests, and the existing blueprint foreground-routing selection passed. UI and visual
 checks used automated real Game/ImGui frames and overlay raster captures; they do not
 represent a manual play session.
