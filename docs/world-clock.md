@@ -153,6 +153,13 @@ diagnostic cut includes a `View` with lifecycle, measured speed and episode stat
 the workload report takes all clock fields from this one snapshot. The ordinary
 game uses `clockView()`, a compact read-only atomic presentation value.
 
+Visual progress uses `presentationMilliseconds()`, one atomic load of the latest
+admitted common time's whole milliseconds. Restore initializes it before starting
+the service; the existing controlled, live and pause transitions publish advances.
+It follows slowdown and pause without sampling another clock or taking a producer
+or mailbox lock. Its omitted remainder is always less than one millisecond; visual
+readers cannot advance time or schedule simulation work.
+
 Coverage is specific to the current quarry proxy. Queue-head age measures delayed
 processing opportunities, not total time to finish discovery, establish supply
 links or accept a job. Bootstrap, source-wake fanout and read/retry queues have no

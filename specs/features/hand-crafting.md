@@ -1,7 +1,7 @@
 ---
 service: zig_engine
 created: 2026-12-11
-status: approved
+status: implemented
 ---
 
 # Craft a block in the player's hands
@@ -145,8 +145,8 @@ production belong to later features.
 
 - [x] T1. Verify the toolbox material through placement, recovery and storage (AC9–AC11).
 - [x] T2. Implement inventory crafting, deadline ordering and persistence (AC3–AC8).
-- [ ] T3. Implement the recipe and active views, error, input routing and HUD (AC1–AC5, AC7, AC12).
-- [ ] T-val. Run the acceptance scenarios, including both recipes through the player UI.
+- [x] T3. Implement the recipe and active views, error, input routing and HUD (AC1–AC5, AC7, AC12).
+- [x] T-val. Run the acceptance scenarios, including both recipes through the player UI.
   Check the Cyrillic messages and button label in the rendered dialog and action error.
 
 ### T2 authority boundary
@@ -159,6 +159,44 @@ retained command retries and an executor deadline backlog. Inventory schema 2 in
 20 persists slot revision, craft generation and exact common-clock schedule. Formats
 16–19 remain readable with revision zero and no active craft. No offline time is added.
 
-T2 tests exercise authority behavior and minimal existing interaction/reconciliation
-plumbing. Dialog rows, F routing, HUD rendering and their complete UI acceptance scenarios
-remain T3/T-val work. See [authority and observation APIs](../../docs/persistence.md#hand-crafting-authority).
+See [authority and observation APIs](../../docs/persistence.md#hand-crafting-authority).
+
+### T3 and acceptance validation
+
+Implemented 2026-12-15 in [the Game client](../../src/voxel_app/main.zig). F uses ordinary
+player input; recipe selection releases the cursor dialog, while Escape dismisses it
+without changing authority. An admitted Cancel immediately shows disabled recipes until
+its result arrives. Delayed terrain/warehouse acquisitions keep recipes disabled until
+the observed material and revision agree with the settled carried slot. Admission and
+rejection errors remain visible inside the dialog and clear on retry or reopening.
+
+The HUD and active view share one lock-free sample of published common world time per
+rendered frame. The lower white bar reserves its own lane above simulation feedback;
+placement diagnostics move above it, and the crosshair hold remains available. Neither
+rendering nor client prediction completes a craft or changes the authoritative slot.
+One retained command identity is retried at a bounded rate and acknowledged on delivery;
+late results update values without reopening dismissed or replaced UI.
+
+| Acceptance | Verification |
+| --- | --- |
+| AC1–AC5 | `hand crafting real F and ImGui clicks both recipes cancel escape completion and bottom HUD` runs both recipes through F and actual ImGui button clicks, walks, checks retained input, remaining time, immediate cancellation view, restart at zero, pause and completion with the dialog open. `hand crafting empty error Cyrillic glyphs and no recipes render through the game font` checks empty hands and both finished materials. |
+| AC6 | Service tests `hand craft successful terrain construction and warehouse uses cancel atomically and old uses cannot spend another log` and `hand craft equal timestamp use ordering and rejected uses preserve original deadline`; the Game scenario also releases a placement hold early. |
+| AC7 | `hand crafting completion clears an obsolete real E placement hold until a fresh press`, plus the service's equal-timestamp ordering regression. |
+| AC8 | Service regression `hand craft cancellation discards progress fences newer craft and reopens with thirteen world seconds remaining` covers pause/save/reopen, while the published-clock regressions cover fractional input, slowdown and paused reads. |
+| AC9–AC11 | Existing `toolbox public placement recovery warehouse transfer and save reopen retain exactly one item`, `toolbox authority ordinary and blueprint support reject the fixture and accept real lateral planks`, and toolbox terrain-collision tests. |
+| AC12 | `hand crafting F respects all foreground and spectator gates and stale replies cannot reopen`, plus the existing blueprint foreground-routing regression. |
+
+Additional Game regressions drop a result notification and recover through the retained
+command, show Busy/session errors and a rejected deadline-racing Cancel in the modal,
+block clicks during predicted acquisitions, and check diagnostic/bar/hold geometry at
+1× and 2× DPI. The existing bundled Apache-2.0 Roboto Medium font supplies Cyrillic;
+actual Dear ImGui glyph quads have distinct nonempty atlas UVs for every Russian letter,
+and local overlay raster captures were visually checked for the dialog, active view,
+progress bars and specified action error. No new font asset or dependency was required.
+
+Validation uses Zig 0.17.1 and
+`env ZIG_GLOBAL_CACHE_DIR=/private/tmp/zig-engine-global-cache zig build … -j3`:
+production build passed; `test-app -Dtest-filter='hand crafting'` passed all 19 selected
+tests, and the existing blueprint foreground-routing selection passed. UI and visual
+checks used automated real Game/ImGui frames and overlay raster captures; they do not
+represent a manual play session.

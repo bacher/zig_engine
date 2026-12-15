@@ -139,7 +139,11 @@ returns to ordinary controls. Its separate long bottom progress bar remains alon
 crosshair placement hold. The accepted inventory schedule and common world clock drive the
 bar, so walking, looking, map use and spectator excursions preserve progress; menu pause
 stops it. An admitted cancellation immediately displays disabled recipes until its result
-arrives. Every reply updates values without reopening a dismissed dialog. The bundled
+arrives. Admission/rejection errors remain visible in the dialog and clear on retry or reopening.
+Predicted terrain and warehouse acquisitions keep recipes disabled until the observed
+slot revision agrees with the settled transfer. Every reply updates values without
+reopening a dismissed dialog. HUD and active details share one atomic common-time sample
+per rendered frame, and placement diagnostics clear the progress bar at both DPIs. The bundled
 Apache-2.0 Roboto Medium font supplies the Russian action error, recipe messages and
 Отмена label through Dear ImGui's dynamic glyph atlas. See the
 [crafting contract](../specs/features/hand-crafting.md).

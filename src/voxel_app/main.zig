@@ -120,6 +120,7 @@ const Game = struct {
     block_mode: block_targeting.Mode = .removing,
     block_interaction: player_interaction.Interaction = .{},
     hand_craft_open: bool = false,
+    hand_craft_error: ?[]const u8 = null,
     hand_craft_state: ?hand_crafting.State = null,
     hand_craft_pending: ?struct {
         request_id: u64,
@@ -238,6 +239,7 @@ const Game = struct {
             game.block_action_error.show(hand_craft_empty_message, game.engine.time);
             return;
         }
+        game.clearHandCraftError();
         game.hand_craft_open = true;
         game.updateBlueprintInputBlock();
     }
@@ -245,6 +247,18 @@ const Game = struct {
     fn closeHandCraft(game: *Game) void {
         game.hand_craft_open = false;
         game.updateBlueprintInputBlock();
+    }
+
+    fn clearHandCraftError(game: *Game) void {
+        game.hand_craft_error = null;
+        if (game.block_action_error.message(game.engine.time)) |message| {
+            if (std.mem.eql(u8, message, hand_craft_unavailable_message)) game.block_action_error.len = 0;
+        }
+    }
+
+    fn showHandCraftError(game: *Game) void {
+        game.hand_craft_error = hand_craft_unavailable_message;
+        if (!game.hand_craft_open) game.block_action_error.show(hand_craft_unavailable_message, game.engine.time);
     }
 
     fn acceptHandCraftState(game: *Game, state: hand_crafting.State) void {
@@ -268,7 +282,7 @@ const Game = struct {
         game.hand_craft_pending = null;
         // A reply updates values only. Escape and replacement foreground input
         // remain final even when delivery was delayed or the command was retried.
-        if (result.status != .success) game.block_action_error.show("Производство недоступно. Попробуйте снова.", game.engine.time);
+        if (result.status != .success) game.showHandCraftError();
     }
 
     fn updateHandCraft(game: *Game) void {
@@ -283,6 +297,7 @@ const Game = struct {
         const submission = client.tryHandCraftCommand(pending.command, pending.payload) catch |err| {
             if (err == error.Busy or err == error.OutOfMemory) return;
             game.hand_craft_pending = null;
+            game.showHandCraftError();
             return;
         };
         if (submission.outcome) |outcome| {
@@ -293,18 +308,29 @@ const Game = struct {
 
     fn submitHandCraft(game: *Game, action: @FieldType(hand_crafting.Payload, "action")) bool {
         if (game.hand_craft_pending != null) return false;
-        const client = game.world_client orelse return false;
+        game.clearHandCraftError();
+        const client = game.world_client orelse {
+            game.showHandCraftError();
+            return false;
+        };
         const payload: hand_crafting.Payload = .{ .player_id = game.player_id, .action = action };
         const submission = client.tryHandCraft(payload) catch {
-            game.block_action_error.show("Производство недоступно. Попробуйте снова.", game.engine.time);
+            game.showHandCraftError();
             return false;
         };
         game.hand_craft_pending = .{ .request_id = submission.request_id, .command = submission.command, .payload = payload, .retry_at = game.engine.real_time + 0.25 };
         return true;
     }
 
+    fn handCraftInventoryReady(game: *const Game) bool {
+        const state = game.hand_craft_state orelse return false;
+        return game.block_interaction.pending == null and game.warehouse_tool.pending_player == null and
+            state.inventory == game.block_interaction.inventory and
+            state.inventory_revision == game.block_interaction.inventory_revision;
+    }
+
     fn selectHandRecipe(game: *Game, recipe: hand_crafting.Recipe) void {
-        if (!game.hand_craft_open or game.block_interaction.inventory != .tree_trunk) return;
+        if (!game.hand_craft_open or game.block_interaction.inventory != .tree_trunk or !game.handCraftInventoryReady()) return;
         if (game.submitHandCraft(.{ .start = .{ .recipe = recipe, .inventory_revision = game.block_interaction.inventory_revision } })) game.closeHandCraft();
     }
 
@@ -315,11 +341,15 @@ const Game = struct {
         _ = game.submitHandCraft(.{ .cancel = .{ .generation = craft.generation } });
     }
 
-    fn handCraftProgress(game: *const Game) ?struct { fraction: f32, remaining: f64 } {
+    const HandCraftProgress = struct { fraction: f32, remaining: f64 };
+
+    fn handCraftProgress(game: *const Game) ?HandCraftProgress {
         const state = game.hand_craft_state orelse return null;
         const craft = state.craft orelse return null;
-        const now = if (game.world_data) |service| service.worldTime() else state.time;
-        const now_ns = @as(u128, now.milliseconds) * std.time.ns_per_ms + now.sub_ms_ns;
+        const now_ns = if (game.world_data) |service|
+            @as(u128, service.presentationMilliseconds()) * std.time.ns_per_ms
+        else
+            @as(u128, state.time.milliseconds) * std.time.ns_per_ms + state.time.sub_ms_ns;
         const start_ns = @as(u128, craft.started.milliseconds) * std.time.ns_per_ms + craft.started.sub_ms_ns;
         const due_ns = @as(u128, craft.deadline.milliseconds) * std.time.ns_per_ms + craft.deadline.sub_ms_ns;
         const duration_ns = craft.recipe.durationMilliseconds() * std.time.ns_per_ms;
@@ -329,7 +359,7 @@ const Game = struct {
         };
     }
 
-    fn drawHandCraftUI(game: *Game) void {
+    fn drawHandCraftUI(game: *Game, progress: ?HandCraftProgress) void {
         if (!game.hand_craft_open) return;
         const screen = zgui.io.getDisplaySize();
         const scale = zgui.getStyle().font_scale_dpi;
@@ -340,13 +370,15 @@ const Game = struct {
         const craft = if (!cancelling) (if (game.hand_craft_state) |state| state.craft else null) else null;
         if (craft) |active| {
             zgui.text("Результат: {s} (1 блок)", .{handRecipeName(active.recipe)});
-            if (game.handCraftProgress()) |progress| zgui.text("Осталось: {d:.1} с", .{progress.remaining});
+            if (progress) |current| zgui.text("Осталось: {d:.1} с", .{current.remaining});
             zgui.beginDisabled(.{ .disabled = game.hand_craft_pending != null });
             if (zgui.button("Отмена", .{ .w = 160 * scale })) game.cancelHandCraft();
             zgui.endDisabled();
         } else if (game.block_interaction.inventory == .tree_trunk) {
             zgui.textUnformatted("Из бревна — один блок:");
-            zgui.beginDisabled(.{ .disabled = game.hand_craft_pending != null });
+            const ready = game.handCraftInventoryReady();
+            if (!ready) zgui.textUnformatted(hand_craft_inventory_wait_message);
+            zgui.beginDisabled(.{ .disabled = game.hand_craft_pending != null or !ready });
             for ([_]hand_crafting.Recipe{ .planks, .toolbox }) |recipe| {
                 var label: [160]u8 = undefined;
                 const text = std.fmt.bufPrintSentinel(&label, "{s} (1 блок) — {d} с", .{ handRecipeName(recipe), recipe.durationMilliseconds() / 1000 }, 0) catch unreachable;
@@ -357,20 +389,23 @@ const Game = struct {
             zgui.textUnformatted(hand_craft_no_recipes_message);
         }
         if (game.hand_craft_pending != null) zgui.textUnformatted("Ожидание...");
+        if (game.hand_craft_error) |message| zgui.textUnformattedColored(.{ 1, 0.35, 0.25, 1 }, message);
         zgui.textDisabled("Escape — закрыть", .{});
     }
 
-    fn drawHandCraftProgress(game: *const Game, bottom_inset: f32) void {
-        const progress = game.handCraftProgress() orelse return;
+    fn drawHandCraftProgress(progress: ?HandCraftProgress, bottom_inset: f32) void {
+        const current = progress orelse return;
         const screen = zgui.io.getDisplaySize();
         if (screen[0] <= 0 or screen[1] <= 0) return;
         const scale = zgui.getStyle().font_scale_dpi;
         const width = @min(440 * scale, screen[0] - 32 * scale);
         zgui.setNextWindowPos(.{ .x = screen[0] / 2, .y = screen[1] - bottom_inset - 20 * scale, .pivot_x = 0.5, .pivot_y = 1 });
-        zgui.setNextWindowSize(.{ .w = width, .h = 36 * scale });
-        _ = zgui.begin("##hand-craft-progress", .{ .flags = .{ .no_title_bar = true, .no_resize = true, .no_move = true, .no_collapse = true, .no_saved_settings = true, .no_mouse_inputs = true, .no_nav_inputs = true, .no_nav_focus = true, .no_focus_on_appearing = true, .no_bring_to_front_on_focus = true } });
+        zgui.setNextWindowSize(.{ .w = width, .h = 32 * scale });
+        zgui.pushStyleColor4f(.{ .idx = .plot_histogram, .c = .{ 1, 1, 1, 1 } });
+        defer zgui.popStyleColor(.{});
+        _ = zgui.begin("##hand-craft-progress", .{ .flags = .{ .no_scrollbar = true, .no_scroll_with_mouse = true, .no_title_bar = true, .no_resize = true, .no_move = true, .no_collapse = true, .no_saved_settings = true, .no_mouse_inputs = true, .no_nav_inputs = true, .no_nav_focus = true, .no_focus_on_appearing = true, .no_bring_to_front_on_focus = true } });
         defer zgui.end();
-        zgui.progressBar(.{ .fraction = progress.fraction, .w = -1, .h = 0, .overlay = "" });
+        zgui.progressBar(.{ .fraction = current.fraction, .w = -1, .h = 10 * scale, .overlay = "" });
     }
 
     fn enterExtractionDraft(game: *Game) void {
@@ -3917,7 +3952,9 @@ fn onRenderOverlay3D(engine: *Engine, pass: wgpu.RenderPassEncoder, game_opaque:
 fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque) void {
     const game: *Game = @ptrCast(@alignCast(game_opaque));
     const simulation_inset = if (game.world_data) |service| simulation_hud.draw(service.clockView(), !game.world_clock_ready) else 0;
-    if (game.overlay == .none and (!engine.gameplay_input_blocked or game.extraction_draft.active())) block_messages.drawAbove(game.current_placement_preview, &game.block_action_error, engine.time, simulation_inset);
+    const craft_progress = game.handCraftProgress();
+    const crafting_inset: f32 = if (craft_progress != null) 40 * zgui.getStyle().font_scale_dpi else 0;
+    if (game.overlay == .none and (!engine.gameplay_input_blocked or game.extraction_draft.active())) block_messages.drawAbove(game.current_placement_preview, &game.block_action_error, engine.time, simulation_inset + crafting_inset);
     if (game.overlay == .none and !engine.gameplay_input_blocked) {
         if (game.extraction_draft.active()) {
             if (game.extraction_draft.aims()) drawCrosshair();
@@ -3937,8 +3974,8 @@ fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque)
     game.drawExtractionUI();
     game.drawQuarryManagement();
     game.drawWarehouseUI();
-    if (game.overlay == .none) game.drawHandCraftProgress(simulation_inset);
-    game.drawHandCraftUI();
+    if (game.overlay == .none) Game.drawHandCraftProgress(craft_progress, simulation_inset);
+    game.drawHandCraftUI(craft_progress);
     drawPersistence(game);
     if (game.overlay == .menu) if (menu.draw(engine.paused)) |action| game.handleMenuAction(action);
 }
@@ -5135,6 +5172,8 @@ test "held material follows player inventory and observer selection without a ta
 }
 
 const hand_craft_empty_message = "для производства необходим блок в руках";
+const hand_craft_unavailable_message = "Производство недоступно. Попробуйте снова.";
+const hand_craft_inventory_wait_message = "Ожидание подтверждения блока...";
 const hand_craft_no_recipes_message = "Для этого блока нет рецептов ручного производства";
 const hand_craft_title = "Ручное производство";
 
@@ -5178,7 +5217,7 @@ const HandCraftUITest = struct {
         const list = window(hand_craft_title) orelse return error.DialogNotDrawn;
         const color = zgui.colorConvertFloat4ToU32(zgui.getStyle().colors[@backingInt(zgui.StyleCol.button)]);
         var bounds: SimulationHudTest.Bounds = .{};
-        for (list.getVertexBuffer()) |vertex| if (vertex.color == color) bounds.add(vertex.pos);
+        for (list.getVertexBuffer()) |vertex| if (vertex.color & 0x00ffffff == color & 0x00ffffff) bounds.add(vertex.pos);
         try bounds.expectDrawn();
         const spacing = zgui.getStyle().item_spacing[1];
         const height = (bounds.max[1] - bounds.min[1] - spacing * @as(f32, @floatFromInt(count - 1))) / @as(f32, @floatFromInt(count));
@@ -5190,6 +5229,17 @@ const HandCraftUITest = struct {
         zgui.io.addMouseButtonEvent(.left, false);
         handleMouseButtonRelease(game, .{ .button = .left, .mods = .{} });
         frame(game);
+    }
+
+    fn expectDialogError() !void {
+        const list = window(hand_craft_title) orelse return error.DialogNotDrawn;
+        const color = zgui.colorConvertFloat4ToU32(.{ 1, 0.35, 0.25, 1 });
+        var count: usize = 0;
+        for (list.getVertexBuffer()) |vertex| if (vertex.color == color) {
+            count += 1;
+        };
+        const glyphs = (try std.unicode.utf8CountCodepoints(hand_craft_unavailable_message)) - std.mem.count(u8, hand_craft_unavailable_message, " ");
+        try std.testing.expectEqual(glyphs * 4, count);
     }
 
     fn acquire(game: *Game) !void {
@@ -5379,6 +5429,184 @@ test "hand crafting retained command retries a dropped result without reopening 
     obsolete.inventory_revision -|= 1;
     game.acceptHandCraftState(obsolete);
     try std.testing.expectEqualDeep(active, game.hand_craft_state.?.craft.?);
+}
+
+test "hand crafting failure and rejected cancel remain visible in the open dialog and clear on retry" {
+    HandCraftUITest.initGUI();
+    defer zgui.deinit();
+    const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, .flat);
+    defer service.destroy();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    game.world_data = service;
+    const client = try service.createClient();
+    game.world_client = client;
+    try HandCraftUITest.acquire(game);
+    try HandCraftUITest.open(game);
+    service.requests.mutex.lockUncancelable(std.testing.io);
+    const limit = service.limits.pending_commands;
+    service.limits.pending_commands = 0;
+    service.requests.mutex.unlock(std.testing.io);
+    try HandCraftUITest.click(game, 0, 2);
+    try std.testing.expect(game.hand_craft_open and game.hand_craft_pending == null);
+    try std.testing.expectEqualStrings(hand_craft_unavailable_message, game.hand_craft_error.?);
+    HandCraftUITest.frame(game);
+    try HandCraftUITest.expectDialogError();
+    service.requests.mutex.lockUncancelable(std.testing.io);
+    service.limits.pending_commands = limit;
+    client.command_session_ready = false; // A distinct admission error, requiring session resync.
+    service.requests.mutex.unlock(std.testing.io);
+    try HandCraftUITest.click(game, 1, 2);
+    try std.testing.expect(game.hand_craft_open and game.hand_craft_pending == null);
+    HandCraftUITest.frame(game);
+    try HandCraftUITest.expectDialogError();
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
+    try HandCraftUITest.open(game);
+    try std.testing.expectEqual(null, game.hand_craft_error);
+    service.requests.mutex.lockUncancelable(std.testing.io);
+    client.command_session_ready = true;
+    service.requests.mutex.unlock(std.testing.io);
+    try HandCraftUITest.click(game, 0, 2);
+    try std.testing.expectEqual(null, game.hand_craft_error);
+    try HandCraftUITest.settle(game, true);
+    const deadline = game.hand_craft_state.?.craft.?.deadline;
+    try HandCraftUITest.open(game);
+    // Completion races the already-visible Cancel, so authority rejects that old generation.
+    try service.advanceTo(deadline);
+    try HandCraftUITest.click(game, 0, 1);
+    try HandCraftUITest.settle(game, false);
+    try std.testing.expect(game.hand_craft_open and game.hand_craft_error != null);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.planks, game.heldMaterial().?);
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    try HandCraftUITest.expectDialogError();
+    try std.testing.expectEqual(null, game.hand_craft_pending);
+}
+
+test "hand crafting predicted terrain and warehouse acquisitions wait for confirmed inventory before a recipe click" {
+    HandCraftUITest.initGUI();
+    defer zgui.deinit();
+    for ([_]bool{ false, true }) |warehouse| {
+        var fixture: StreamingTest = .{};
+        fixture.init();
+        defer fixture.deinit();
+        try fixture.preparePlayerToolTest();
+        const game = &fixture.game;
+        if (warehouse) {
+            // The ordinary warehouse take prediction shares the carried pending gate.
+            game.block_interaction.inventory = .tree_trunk;
+            game.block_interaction.pending = .{ .request_id = 7 };
+            game.warehouse_tool.pending_player = 7;
+        } else {
+            fixture.changeToolMaterial(.tree_trunk);
+            handleKeyPress(game, .{ .key = .e, .mods = .{} });
+            game.updateBlockTool();
+            fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
+            game.updateBlockTool();
+            try std.testing.expectEqual(voxel_chunk_module.BlockType.tree_trunk, game.heldMaterial().?);
+            try std.testing.expect(game.block_interaction.pending != null);
+        }
+        try HandCraftUITest.open(game);
+        try std.testing.expect(!game.handCraftInventoryReady());
+        try HandCraftUITest.click(game, 0, 2);
+        try std.testing.expect(game.hand_craft_open and game.hand_craft_pending == null);
+        // Once an actual authority owns the matching item/revision, the same
+        // open dialog enables recipes; delayed predicted input was never queued.
+        const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, .flat);
+        defer service.destroy();
+        game.world_data = service;
+        game.world_client = try service.createClient();
+        game.block_interaction.inventory = null;
+        game.block_interaction.pending = null;
+        game.warehouse_tool.pending_player = null;
+        game.world.?.pending_operations.clearRetainingCapacity();
+        try HandCraftUITest.acquire(game);
+        try std.testing.expect(game.handCraftInventoryReady());
+        try std.testing.expectEqual(null, game.hand_craft_pending);
+        try HandCraftUITest.click(game, 0, 2);
+        try HandCraftUITest.settle(game, true);
+        try std.testing.expect(!game.hand_craft_open);
+    }
+}
+
+test "hand crafting lower bar clears placement diagnostics and preserves the crosshair hold at both DPIs" {
+    HandCraftUITest.initGUI();
+    defer zgui.deinit();
+    var dpi = zgui_utils.DpiScaling.init();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    try fixture.preparePlayerToolTest();
+    const game = &fixture.game;
+    game.block_interaction.inventory = .tree_trunk;
+    game.hand_craft_state = .{ .world_session = 1, .revision = 1, .player_id = 1, .time = .{ .milliseconds = 5_000 }, .inventory = .tree_trunk, .inventory_revision = 1, .craft_generation = 1, .craft = .{ .generation = 1, .input_revision = 1, .recipe = .planks, .started = .{}, .deadline = .{ .milliseconds = 10_000 } } };
+    handleKeyPress(game, .{ .key = .e, .mods = .{} });
+    game.updateBlockTool();
+    try std.testing.expect(game.block_interaction.holding != null);
+    game.current_placement_preview = .{ .block = .{ 0, 0, 0 }, .material = .dirt, .result = .{ .status = .constraint_violation, .failure = .{ .reason = .would_invalidate_structure, .cause = .earth_footprint, .subject = .{ 0, 0, 0 }, .actual = 1, .limit = 9 } } };
+    for ([_]f32{ 1, 2 }) |scale| {
+        dpi.update(.{ scale, scale });
+        zgui.io.setDisplaySize(1280 * scale, 720 * scale);
+        HandCraftUITest.frame(game);
+        HandCraftUITest.frame(game);
+        var bar: SimulationHudTest.Bounds = .{};
+        var preview: SimulationHudTest.Bounds = .{};
+        const bar_list = HandCraftUITest.window("##hand-craft-progress").?;
+        const scroll_color = zgui.colorConvertFloat4ToU32(zgui.getStyle().colors[@backingInt(zgui.StyleCol.scrollbar_grab)]);
+        for (bar_list.getVertexBuffer()) |vertex| {
+            bar.add(vertex.pos);
+            try std.testing.expect(vertex.color != scroll_color);
+        }
+        for (HandCraftUITest.window("##placement-preview-error").?.getVertexBuffer()) |vertex| preview.add(vertex.pos);
+        try bar.expectDrawn();
+        try preview.expectDrawn();
+        try std.testing.expect(preview.max[1] + 8 * scale <= bar.min[1]);
+        try std.testing.expect(bar.max[0] - bar.min[0] >= 400 * scale);
+        var hold_vertices: usize = 0;
+        for (HandCraftUITest.window("##Foreground").?.getVertexBuffer()) |vertex| if (vertex.pos[1] >= 376 * scale and vertex.pos[1] <= 384 * scale) {
+            hold_vertices += 1;
+        };
+        try std.testing.expect(hold_vertices >= 8);
+    }
+}
+
+test "hand crafting completion clears an obsolete real E placement hold until a fresh press" {
+    HandCraftUITest.initGUI();
+    defer zgui.deinit();
+    const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, .flat);
+    defer service.destroy();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    try fixture.preparePlayerToolTest();
+    const game = &fixture.game;
+    game.world_data = service;
+    game.world_client = try service.createClient();
+    try HandCraftUITest.acquire(game);
+    try HandCraftUITest.open(game);
+    try HandCraftUITest.click(game, 0, 2);
+    try HandCraftUITest.settle(game, true);
+    handleKeyPress(game, .{ .key = .e, .mods = .{} });
+    game.updateBlockTool();
+    fixture.engine.frame_delta = 0.75;
+    game.updateBlockTool();
+    try std.testing.expect(game.block_interaction.holding != null);
+    const target = game.block_interaction.holding.?.operation.block;
+    const previous = game.world.?.physicalBlock(target).?;
+    try service.advanceTo(game.hand_craft_state.?.craft.?.deadline);
+    try HandCraftUITest.settle(game, false);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.planks, game.heldMaterial().?);
+    try std.testing.expect(game.block_interaction.holding == null and game.block_interaction.key_down);
+    game.updateBlockTool();
+    try std.testing.expectEqual(previous, game.world.?.physicalBlock(target).?);
+    try std.testing.expectEqual(0, game.world.?.pending_operations.items.len);
+    handleKeyRelease(game, .{ .key = .e, .mods = .{} });
+    fixture.engine.frame_delta = 0;
+    handleKeyPress(game, .{ .key = .e, .mods = .{} });
+    game.updateBlockTool();
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.planks, game.block_interaction.holding.?.operation.action.put);
 }
 
 test "hand crafting empty error Cyrillic glyphs and no recipes render through the game font" {
