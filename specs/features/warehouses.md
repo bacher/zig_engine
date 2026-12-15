@@ -466,10 +466,10 @@ resource accounting; no client is required for dispatch or handover.
 
 ### Stored materials
 
-- R44: Allow fifteen cargo materials: `dirt`, `sand`, `snow`, `crushed_stone`, `tree_trunk`, `planks`,
+- R44: Allow sixteen cargo materials: `dirt`, `sand`, `snow`, `crushed_stone`, `tree_trunk`, `planks`,
   `rebar`, `reinforced_concrete`, `country_road_solid`, `country_road_adaptive`,
-  `metal_ore`, `limestone`, `clay`, `coal`, and the
-  `pallet` item as stored cargo. Exclude `water`: liquid storage/handling is deferred until those mechanics are
+  `metal_ore`, `limestone`, `clay`, `coal`, `pallet`, and `toolbox`
+  as stored cargo. Exclude `water`: liquid storage/handling is deferred until those mechanics are
   designed. Apply the same eligibility contract to material selection, registration,
   material changes, manual transfers, and delivery admission; hiding water in the chooser
   alone is insufficient. Storage eligibility is an explicit material capability, separate
@@ -1340,8 +1340,9 @@ future packed-block owners or ordinary terrain placement.
 ### Q10 — Allowed materials and pallet selection
 
 **CONFIRMED 2026-11-11; expanded 2026-12-01:** the original eleven cargo materials included
-pallets and excluded water. Metal ore, limestone, clay, and coal extend the current list
-to fifteen. Liquid mechanics have not yet been designed. The current list is:
+pallets and excluded water. Metal ore, limestone, clay, and coal extended the list
+to fifteen on 2026-12-01. The [hand-crafting](hand-crafting.md) toolbox brings the current
+list to sixteen. Liquid mechanics have not yet been designed. The current list is:
 
 | Cargo group | Terrain/item IDs |
 | --- | --- |
@@ -1351,6 +1352,7 @@ to fifteen. Liquid mechanics have not yet been designed. The current list is:
 | Wood | `tree_trunk`, `planks` |
 | Roads | `country_road_solid`, `country_road_adaptive` |
 | New pallet item | `pallet` |
+| Hand-crafted item | `toolbox` |
 
 The 2026-11-11 baseline comprised ten placeable item types other than `water`, plus
 the pallet (ID 23). The four raw items were added on 2026-12-01. This is an explicit
@@ -2402,7 +2404,7 @@ that runtime implementation or performance validation has been completed.
   put/take targeting evaluate a warehouse target THEN they agree on the first shape hit
   and its reach result; an intervening unknown cell prevents targeting through it.
 - AC82: GIVEN the initial warehouse material chooser WHEN listing allowed cargo THEN it
-  offers exactly Q10's fifteen confirmed materials, including the four raw resources, pallets, sand, snow, and adaptive-road
+  offers exactly Q10's sixteen confirmed materials, including toolboxes, the four raw resources, pallets, sand, snow, and adaptive-road
   items, and excludes water regardless of its existing terrain placeability.
 - AC83: GIVEN a request involving water as warehouse cargo WHEN registration, material
   change, manual put, or new delivery admission validates it THEN authority rejects it
@@ -2806,7 +2808,7 @@ Implementation sequence under the agreed contracts:
    Q7 direct pallet support and its material allowlist, and Q8 shared warehouse clearance.
    Q2 completes this with 4A target, 6A new admission, preserved promises within 6N,
    and active-before-disabled packing without persistent column heights.
-2. Review integration while preserving Q10's fifteen-material cargo
+2. Review integration while preserving Q10's sixteen-material cargo
    list, the support allowlist, and shared-air rules. Q12 selects envelope-wide chunk references
    and unknown-data guards; Q24 selects independent object subscriptions with full snapshots.
    Finalize concrete subscription/retention mechanics during implementation.
@@ -2963,7 +2965,7 @@ late replies, floor changes, and restored claims require explicit ownership/avai
   reach. Observer edits are instant one-unit operations using the selected material and
   the same mismatch error as players; Q26 resolves the recovery destination, with detailed
   input/recovery integration left to implementation review.
-  Q10 confirms the fifteen-material cargo allowlist, including the four raw resources added
+  Q10 confirms the sixteen-material cargo allowlist, including toolboxes, the four raw resources added
   on 2026-12-01 and pallets, defers liquids, and
   permits ordinary three-second pallet recovery/one-second reinstallation plus fast pallet
   cargo transfers. Key 9 selects pallets; the general observer selection menu is deferred.
