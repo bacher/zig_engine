@@ -35,6 +35,7 @@ fn getUv(side: u32, vertex_index: u32, block_type: u32) -> vec2f {
         case 15:         { /* opaque foliage */ shift = vec2(2.0, 0.0); }
         case 16, 17, 19, 20: { /* geological rock */ shift = vec2(1.0, 0.0); }
         case 18:         { /* cohesive clay */ shift = vec2(2.0, 0.0); }
+        case 24:         { /* toolbox artwork uses local UVs */ shift = vec2(0.0, 0.0); }
         case 21:         { /* yellow climate cover */
             shift = select(vec2(2.0, 0.0), vec2(12.0, 12.0), side == 5u);
         }

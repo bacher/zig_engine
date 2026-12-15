@@ -95,7 +95,7 @@ fn frameColor(input: Vertex) -> vec3f {
     let light = surfaceLight(input.normal);
     if input.mode == 1u { return vec4f(frameColor(input), 1); }
     if input.mode == 2u { return vec4f(1, 0.08, 0.06, 1); }
-    let color = materialColor(input.material_side, sampled);
+    let color = materialColor(input.material_side, sampled, input.uv);
     if color.a < 0.25 { discard; }
     return vec4f(color.rgb * light, 1);
 }

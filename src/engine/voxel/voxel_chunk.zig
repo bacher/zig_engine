@@ -72,6 +72,7 @@ pub const BlockType = enum(u8) {
     coal = 19,
     deeprock = 20,
     pallet = 23,
+    toolbox = 24,
     custom = 255,
 
     pub fn occludesFaces(self: BlockType) bool {
@@ -116,7 +117,7 @@ pub const BlockType = enum(u8) {
     /// Cargo eligibility is independent of terrain shape and floor support.
     pub fn canStoreInWarehouse(self: BlockType) bool {
         return switch (self) {
-            .dirt, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet => true,
+            .dirt, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet, .toolbox => true,
             else => false,
         };
     }
@@ -126,14 +127,23 @@ pub const BlockType = enum(u8) {
         return self.isPlaceable();
     }
 
-    /// Pallets use one real, eligible material directly below them (Q7).
+    /// Pallets and toolboxes use one real, eligible material directly below them.
     pub fn canSupportPallet(self: BlockType) bool {
         return self.isStructural() or self == .country_road_solid;
     }
 
+    pub fn requiresDirectFloor(self: BlockType) bool {
+        return self == .pallet or self == .toolbox;
+    }
+
+    /// These fixtures have collision/occupancy but never support other blocks.
+    pub fn providesNoStructuralSupport(self: BlockType) bool {
+        return self == .pallet or self == .toolbox;
+    }
+
     pub fn isPlaceable(self: BlockType) bool {
         return switch (self) {
-            .dirt, .water, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet => true,
+            .dirt, .water, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet, .toolbox => true,
             else => false,
         };
     }
@@ -144,7 +154,7 @@ pub const BlockType = enum(u8) {
             .stone => .{ .yields = .crushed_stone },
             .dirt, .grass => .{ .yields = .dirt },
             .custom => .{ .yields = .country_road_adaptive },
-            .water, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet => .{ .yields = self },
+            .water, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet, .toolbox => .{ .yields = self },
             .leaves => .remove_without_item,
             else => .forbidden,
         };
@@ -190,6 +200,7 @@ pub const RenderMaterial = enum(u8) {
     grass_steppe = 21,
     grass_frozen = 22,
     pallet = 23,
+    toolbox = 24,
     custom = 255,
 
     pub fn fromBlock(block: BlockType) RenderMaterial {

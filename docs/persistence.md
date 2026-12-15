@@ -51,6 +51,10 @@ inventory, warehouse stock, and accepted delivery cargo. This extends the allowe
 values without changing inventory schema 1. The extension originally landed in format 9;
 format 15 keeps those IDs and their ordinary placement/support rules.
 
+Toolbox uses ID 24 in terrain, the carried slot and warehouse cargo. Its addition extends
+material allowlists without changing the byte layouts, inventory schema, write version or
+minimum readable version. Existing supported worlds retain the same gameplay rules.
+
 Version 19 uses `ZGWARE07` to retain active Normal-pair directions after cargo
 arrives. A reopened pair whose fill gap remains above five and at most ten percentage
 points continues its active direction; absent pairs and format-16–18 images begin

@@ -8153,17 +8153,17 @@ const ReadContext = struct {
             const existing = self.readForMutation(block) orelse return .{ .reason = .missing_data, .subject = cell };
             return if (existing == replacement) null else .{ .reason = .would_invalidate_structure, .subject = cell };
         }
-        // A certified top-layer source cannot support a surviving pallet above
+        // A certified top-layer source cannot support a surviving floor-dependent fixture above
         // it: admission and subsequent writers already proved that obligation.
         // Keep immutable and owner guards, without an outside structural read.
         if (replacement == .none and self.state.zones.isTopLayerSource(block)) return null;
-        // An eligible replacement preserves any pallet support without needing
+        // An eligible replacement preserves any pallet or toolbox support without needing
         // to read the cell above. This is the common construction fill path.
         if (!replacement.canSupportPallet() and block[2] + 1 < self.state.layout.size_in_blocks[2]) {
             var above = block;
             above[2] += 1;
             const material = self.readForMutation(above) orelse return .{ .reason = .missing_data, .subject = .{ above[0], above[1], above[2] } };
-            if (material == .pallet) return .{ .reason = .would_remove_support, .subject = cell };
+            if (material.requiresDirectFloor()) return .{ .reason = .would_remove_support, .subject = cell };
         }
         return null;
     }
@@ -29929,4 +29929,111 @@ test "regional warehouse haul projection OOM recovers saved endpoints without a 
     try std.testing.expectEqual(@as(u16, 1), state.get(request.destination).?.stock);
     try std.testing.expectEqual(@as(u64, 1), state.delivery_state.retired_count);
     try state.validate(a);
+}
+
+test "toolbox public placement recovery warehouse transfer and save reopen retain exactly one item" {
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    var client = try f.service.createClient();
+    client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    const cell: [3]u32 = .{ 10, 10, 48 };
+    const floor: [3]u32 = .{ 10, 10, 47 };
+    const pallet: [3]u32 = .{ 20, 10, 48 };
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = .toolbox } }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = pallet, .action = .{ .put = .pallet } }));
+    // Reject both the ordinary edit and quarry admission that would spend its floor.
+    const protected = try PersistenceFixture.operationResult(client, .{ .block = floor, .action = .remove });
+    try std.testing.expectEqual(.constraint_violation, protected.status);
+    try std.testing.expectEqual(rules.Reason.would_remove_support, protected.failure.?.reason);
+    const zone: extraction_zone_commands.Registration = .{ .bounds = .{ .min = floor, .size = .{ 1, 1, 1 } } };
+    const zone_command = try client.tryRegisterExtractionZone(zone);
+    const rejected = try PersistenceFixture.waitZoneResult(client, zone_command.command, zone);
+    try std.testing.expectEqual(.would_remove_support, rejected.status);
+    try std.testing.expect(client.acknowledgeExternalCommand(zone_command.command));
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    client = try f.service.createClient();
+    client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    const recovered = try PersistenceFixture.operationResult(client, .{ .block = cell, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } });
+    try std.testing.expectEqual(.success, recovered.status);
+    try std.testing.expectEqual(rules.BlockType.toolbox, recovered.mined_type.?);
+    try std.testing.expectEqual(rules.BlockType.toolbox, recovered.player_inventory.?.material.?);
+    try std.testing.expectEqual(.already_removed, try PersistenceFixture.operation(client, .{ .block = cell, .action = .remove }));
+    try std.testing.expectEqual(.constraint_violation, try PersistenceFixture.operation(client, .{ .block = .{ 10, 10, 50 }, .action = .{ .put = .toolbox }, .player = .{ .id = 1, .expected_sequence = 0 } }));
+    // The exact last option exposed by the ordinary warehouse chooser is stored.
+    const chosen = @import("warehouse_tool.zig").materials[15];
+    try std.testing.expectEqual(rules.BlockType.toolbox, chosen);
+    var viewpoint: [3]f64 = undefined;
+    inline for (0..3) |axis| viewpoint[axis] = @as(f64, @floatFromInt(pallet[axis])) - @as(f64, @floatFromInt(f.layout.origin_chunk[axis] * CHUNK_SIZE)) + 0.5;
+    const registration: warehouse_commands.Payload = .{ .actor = .{ .player_id = 1, .viewpoint = viewpoint }, .action = .{ .register = .{ .aim_cell = pallet, .material = chosen } } };
+    const registration_command = try client.trySubmitWarehouse(registration);
+    const registered = try waitWarehouseCommand(client, registration_command, registration);
+    try std.testing.expect(client.acknowledgeExternalCommand(registration_command.command));
+    try std.testing.expectEqual(.success, registered.status);
+    const warehouse_id = registered.warehouse.?.identity.id;
+    var transfer: warehouse_commands.Payload = .{ .actor = .{ .player_id = 1, .viewpoint = viewpoint }, .action = .{ .transfer = .{ .identity = registered.warehouse.?.identity, .aim_cell = pallet, .material = .toolbox, .direction = .put } } };
+    const deposit_command = try client.trySubmitWarehouse(transfer);
+    const deposited = try waitWarehouseCommand(client, deposit_command, transfer);
+    try std.testing.expect(client.acknowledgeExternalCommand(deposit_command.command));
+    try std.testing.expectEqual(.success, deposited.status);
+    try std.testing.expectEqual(@as(u16, 1), deposited.warehouse.?.stock);
+    try std.testing.expectEqual(null, deposited.player_inventory.?.material);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    try std.testing.expectEqual(null, f.service.restoredPlayer(1).?.inventory);
+    var saved = try warehouse_wire.decodeState(a, f.store.warehouses, @bitCast(f.layout.size_in_blocks), f.service.world_session, .{});
+    defer saved.deinit(a);
+    const restored = saved.records.get(warehouse_id).?;
+    try std.testing.expectEqual(rules.BlockType.toolbox, restored.material);
+    try std.testing.expectEqual(@as(u16, 1), restored.stock);
+    client = try f.service.createClient();
+    client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    transfer.action.transfer.identity = restored.identity;
+    transfer.action.transfer.direction = .take;
+    const take_command = try client.trySubmitWarehouse(transfer);
+    const taken = try waitWarehouseCommand(client, take_command, transfer);
+    try std.testing.expect(client.acknowledgeExternalCommand(take_command.command));
+    try std.testing.expectEqual(.success, taken.status);
+    try std.testing.expectEqual(@as(u16, 0), taken.warehouse.?.stock);
+    try std.testing.expectEqual(rules.BlockType.toolbox, taken.player_inventory.?.material.?);
+    const placed = try PersistenceFixture.operationResult(client, .{ .block = cell, .action = .{ .put = .toolbox }, .player = .{ .id = 1, .expected_sequence = 0 } });
+    try std.testing.expectEqual(.success, placed.status);
+    try std.testing.expectEqual(null, placed.player_inventory.?.material);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    const final = try PersistenceFixture.operationResult(try f.service.createClient(), .{ .block = cell, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } });
+    try std.testing.expectEqual(.success, final.status);
+    try std.testing.expectEqual(rules.BlockType.toolbox, final.player_inventory.?.material.?);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.toolbox)), f.service.restoredPlayer(1).?.inventory);
+}
+
+test "toolbox authority ordinary and blueprint support reject the fixture and accept real lateral planks" {
+    const a = std.testing.allocator;
+    for ([_]bool{ false, true }) |target| {
+        var fixture: BlueprintSaveFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const service = &fixture.service;
+        const state = &service.worker_state;
+        defer service.dirty_surfaces.deinit(a);
+        defer service.blueprint_road_queue.deinit(a);
+        state.persistence_service = service;
+        const cell: [3]u32 = .{ 10, 10, 161 };
+        try seedQuarrySupportCell(service, .{ 10, 10, 159 }, .limestone, false);
+        try seedQuarrySupportCell(service, .{ 10, 10, 160 }, .toolbox, true);
+        if (target) try installFulfillmentTestSite(state, a, cell, .{ 1, 1, 1 }, &.{.planks});
+        service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.planks);
+        const operation: BlockOperation = .{ .block = cell, .action = .{ .put = .planks }, .blueprint = if (target) .{ .instance_id = 1, .cell_index = 0 } else null, .player = .{ .id = 1, .expected_sequence = 0 } };
+        service.processAdmitted(.{ .operation = .{ .client = &fixture.client, .request_id = 1, .operation = operation } });
+        try std.testing.expectEqual(OperationStatus.constraint_violation, fixture.client.pending.responses.items[0].operation.?.status);
+        try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.planks)), service.players.get(1).?.inventory);
+        try seedQuarrySupportCell(service, .{ 9, 10, 160 }, .limestone, false);
+        try seedQuarrySupportCell(service, .{ 9, 10, 161 }, .planks, true);
+        service.processAdmitted(.{ .operation = .{ .client = &fixture.client, .request_id = 2, .operation = operation } });
+        try std.testing.expectEqual(OperationStatus.success, fixture.client.pending.responses.items[1].operation.?.status);
+        try std.testing.expectEqual(null, service.players.get(1).?.inventory);
+    }
 }

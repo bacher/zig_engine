@@ -33,7 +33,7 @@ pub fn materialMatches(required: BlockType, actual: BlockType) bool {
 }
 
 pub fn eligibleHorizontalSupport(required: BlockType, neighbor: BlockType) bool {
-    return neighbor != .none and neighbor != .pallet and (materialMatches(required, neighbor) or
+    return neighbor != .none and !neighbor.providesNoStructuralSupport() and (materialMatches(required, neighbor) or
         (required.isReinforced() and neighbor.isReinforced()) or
         (required == .crushed_stone and neighbor.isNaturalRock()));
 }
@@ -43,7 +43,7 @@ pub fn eligibleHorizontalSupport(required: BlockType, neighbor: BlockType) bool 
 /// miniatures and unknown data supply no proof. Occupancy is checked separately.
 pub fn checkFulfillment(physical: rules.Reader, cell: rules.Cell, required: BlockType) bool {
     const below = physical.get(cell - rules.Cell{ 0, 0, 1 }) orelse return false;
-    if (below != .none and below != .pallet) return true;
+    if (below != .none and !below.providesNoStructuralSupport()) return true;
     for (directions) |direction| {
         if (physical.get(cell + direction)) |neighbor| {
             if (eligibleHorizontalSupport(required, neighbor)) return true;

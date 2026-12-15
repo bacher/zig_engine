@@ -169,7 +169,7 @@ four, or eight contiguous base spans as one allocation, supporting every culled 
 32³ chunk without changing the packed shader layout. These ranges can fail under
 contiguous-space fragmentation; capacity preflight preserves resident geometry for retry.
 
-World storage uses [`BlockType`](../src/engine/voxel/voxel_chunk.zig), with IDs 0–20 (7 reserved), `pallet = 23`, and
+World storage uses [`BlockType`](../src/engine/voxel/voxel_chunk.zig), with IDs 0–20 (7 reserved), `pallet = 23`, `toolbox = 24`, and
 `custom = 255`; carried items have a narrower persistence schema. `GPU_BlockInfo.block_type`
 uses the separate `RenderMaterial` enum. Shared IDs retain the same meanings, and surface extraction
 adds two climate appearances for saved `grass = 3` cells:
@@ -191,7 +191,9 @@ world/held-block colors. Water (ID 4) is opaque blue and leaves (ID 15) are opaq
 both return alpha 1 before the visible shader's alpha-discard check, even when the sampled
 atlas texel is transparent. Their cube faces write depth and cast solid shadows. Geological
 materials (IDs 16–20) use tinted existing atlas tiles. Climate cover changes the top
-appearance without changing stored soil or its interaction rules.
+appearance without changing stored soil or its interaction rules. Toolbox (ID 24) uses opaque
+procedural face artwork: a red case, lid seam, silver latches/corner guards and a dark top
+handle. Terrain, held blocks and packed warehouse goods share that same material function.
 
 Chunk metadata describes eight combinations of three directions, one direction from each axis.
 The instance index encodes the chunk metadata slot and a four-bit mode. The forward pass

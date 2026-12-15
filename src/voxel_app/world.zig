@@ -4043,7 +4043,7 @@ test "ordinary quarry placement masks support on every shared fast path while re
         var cells = record.bounds.cells(world.layout.size_in_blocks[0]);
         while (cells.next()) |cell| try setTestPhysical(&world, cell, .limestone);
         if (sites != 0) try insertTestBlueprint(&world, 1, if (sites == 1) .{ 200, 200, 70 } else .{ 25, 25, 74 }, .{ 1, 1, 1 }, &.{.water});
-        const materials = [_]BlockType{ .dirt, .sand, .tree_trunk, .planks, .crushed_stone, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet };
+        const materials = [_]BlockType{ .dirt, .sand, .tree_trunk, .planks, .crushed_stone, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet, .toolbox };
         for (materials) |material| try std.testing.expectEqual(OperationStatus.success, world.previewOperation(.{ .block = target, .action = .{ .put = material } }).status);
 
         const coords, _ = splitBlockCoords(target);
@@ -4833,4 +4833,44 @@ test "quarry mode metadata after mining retains the newer composed chunk and nee
     try std.testing.expectEqual(@as(u64, 6), world.getChunk(coords).?.chunk_revision);
     try std.testing.expect(!world.quarryRecord(1).?.enabled);
     try std.testing.expectEqual(BlockType.none, world.physicalBlock(cell).?);
+}
+
+test "toolbox ordinary edits require a real floor protect it and recover one solid toolbox" {
+    var world = try World.init(std.testing.allocator, &test_layout);
+    defer world.deinit();
+    const floor: [3]u32 = .{ 10, 10, 9 };
+    const cell: [3]u32 = .{ 10, 10, 10 };
+    try setTestPhysical(&world, .{ 10, 10, 8 }, .limestone);
+    try std.testing.expectEqual(OperationStatus.success, world.tryOperation(.{ .block = floor, .action = .{ .put = .planks } }).status);
+    try std.testing.expectEqual(OperationStatus.constraint_violation, world.tryOperation(.{ .block = .{ 12, 10, 10 }, .action = .{ .put = .toolbox } }).status);
+    try std.testing.expectEqual(OperationStatus.success, world.tryOperation(.{ .block = cell, .action = .{ .put = .toolbox } }).status);
+    try std.testing.expectEqual(OperationStatus.constraint_violation, world.tryOperation(.{ .block = .{ 10, 10, 11 }, .action = .{ .put = .toolbox } }).status);
+    const protected = world.tryOperation(.{ .block = floor, .action = .remove });
+    try std.testing.expectEqual(OperationStatus.constraint_violation, protected.status);
+    try std.testing.expectEqual(block_rules.Reason.would_remove_support, protected.failure.?.reason);
+    for ([_]BlockType{ .planks, .tree_trunk, .reinforced_concrete, .crushed_stone, .country_road_solid, .country_road_adaptive }) |material|
+        try std.testing.expectEqual(OperationStatus.constraint_violation, world.tryOperation(.{ .block = .{ 10, 10, 11 }, .action = .{ .put = material } }).status);
+    const recovered = world.tryOperation(.{ .block = cell, .action = .remove });
+    try std.testing.expectEqual(OperationStatus.success, recovered.status);
+    try std.testing.expectEqual(BlockType.toolbox, recovered.mined_type.?);
+    try std.testing.expectEqual(OperationStatus.already_removed, world.tryOperation(.{ .block = cell, .action = .remove }).status);
+    try std.testing.expectEqual(OperationStatus.success, world.tryOperation(.{ .block = floor, .action = .remove }).status);
+}
+
+test "toolbox supports neither ordinary nor blueprint planks but preserves real lateral fallback" {
+    for ([_]bool{ false, true }) |target| {
+        var world = try World.init(std.testing.allocator, &test_layout);
+        defer world.deinit();
+        const cell: [3]u32 = .{ 10, 10, 11 };
+        try setTestPhysical(&world, .{ 10, 10, 9 }, .limestone);
+        try std.testing.expectEqual(OperationStatus.success, world.tryOperation(.{ .block = .{ 10, 10, 10 }, .action = .{ .put = .toolbox } }).status);
+        if (target) try insertTestBlueprint(&world, 1, cell, .{ 1, 1, 1 }, &.{.planks});
+        const operation: BlockOperation = .{ .block = cell, .action = .{ .put = .planks }, .blueprint = if (target) .{ .instance_id = 1, .cell_index = 0 } else null };
+        try std.testing.expectEqual(OperationStatus.constraint_violation, world.previewOperation(operation).status);
+        try std.testing.expectEqual(OperationStatus.constraint_violation, world.tryOperation(operation).status);
+        try setTestPhysical(&world, .{ 9, 10, 10 }, .limestone);
+        try std.testing.expectEqual(OperationStatus.success, world.tryOperation(.{ .block = .{ 9, 10, 11 }, .action = .{ .put = .planks } }).status);
+        try std.testing.expectEqual(OperationStatus.success, world.previewOperation(operation).status);
+        try std.testing.expectEqual(OperationStatus.success, world.tryOperation(operation).status);
+    }
 }

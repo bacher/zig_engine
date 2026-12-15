@@ -18,6 +18,7 @@ client data produces `missing_data`, never an assumption that the missing cells 
 | Rebar and reinforced concrete | Share horizontal support and the mineral height group. |
 | Solid country road | Ordinary cube; requires solid support directly below. |
 | Adaptive country road | Custom cell (255); full-cube collision until a supported 4–12-section run forms a slope. |
+| Toolbox | Red metal case with lid, latches and a handle; a colliding full cube. Needs an eligible real floor directly below and supplies no structural support. Mining returns one toolbox; matching warehouses can store it. Excluded from blueprint capture. |
 | Pallet | Walk-through, approximately 0.2 blocks high; needs an eligible real block directly below, cannot support construction or another pallet. Recoverable, but excluded from blueprint capture. |
 | Sand | Placeable/minable; retains a filled 3×3 footprint, has no soil timers, and fills soil/sand footprints without providing construction support. |
 | Leaves | Opaque colliding foliage; removable without an item, with no structural support or decay. |
@@ -62,10 +63,17 @@ player duration; automatic quarry jobs use this same source-material timing.
 
 A loose pallet needs a direct floor from `canSupportPallet()`: natural rock, soil with or
 without grass, clay, crushed stone, trunk, planks, rebar/concrete or solid country-road blocks.
-Adaptive roads, water, sand, snow, leaves, air and pallets cannot support it. Eligible fulfilled construction
+Adaptive roads, water, sand, snow, leaves, air, pallets and toolboxes cannot support it. Eligible fulfilled construction
 targets count as real floor; miniatures and packed cargo do not. Ordinary dependency checks
 protect that floor while a pallet survives, including after warehouse unregister. Pallets
 supply no structural support, so pallet-on-pallet placement is rejected.
+
+A toolbox uses the same eligible direct floor and protects it from removal or an incompatible
+replacement. Toolboxes cannot rest on air or another toolbox. They provide no road, ordinary
+construction or blueprint-fulfillment support. Planks above a toolbox may still be placed or
+fulfilled when already-real lateral planks independently satisfy that path's support rules.
+Toolboxes collide as full cubes and share the same red case artwork in hand, terrain and
+warehouse goods. The warehouse material chooser includes toolbox as its sixteenth option.
 
 Registered warehouses protect member pallets and their reserved air against ordinary edits
 and future construction targets. Empty clearance halos may share a one-cell aisle. Registration
@@ -80,7 +88,7 @@ for material eligibility, fast interaction, capacity and lifecycle rules.
 
 ### Quarry support for new ordinary placement
 
-New ordinary outside placements, including loose pallets, treat every designated quarry
+New ordinary outside placements, including loose pallets and toolboxes, treat every designated quarry
 volume as air for structural support while its physical blocks remain. Player and observer
 tools, client prediction, and authoritative service submissions share this rule. A legal
 independent support route still permits placement. Occupancy, collision, targeting, visual

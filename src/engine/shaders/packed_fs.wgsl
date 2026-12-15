@@ -5,7 +5,7 @@
 struct FragmentOut { @location(0) color: vec4f, @location(1) normal: vec4f, }
 
 @fragment fn main(input: PackedOutput, @builtin(front_facing) front: bool) -> FragmentOut {
-    let sampled = materialColor(input.material_and_side, textureSample(color_texture, texture_sampler, input.uv));
+    let sampled = materialColor(input.material_and_side, textureSample(color_texture, texture_sampler, input.uv), input.uv);
     let side = input.material_and_side.y;
     // Derivatives are evaluated uniformly before coverage decisions.
     let wood = textureSample(color_texture, texture_sampler, (vec2f(4.0, 0.0) + input.cell_position.xy) * ATLAS_SLOT);

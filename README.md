@@ -104,7 +104,9 @@ goods to manage capacity, stop/enable automatic work, or change material/unregis
 empty and free of obligations. Each fresh player Mouse1/E press transfers one item after about
 100 ms; observer transfers are instant and require the selected material to match when adding.
 Capacity changes repack stock and may displace an overlapping player. Pallets are currently
-supplied through observer key 9, with no crafting recipe. See the [warehouse spec](specs/features/warehouses.md).
+supplied through observer key 9, with no crafting recipe. Toolbox is the sixteenth warehouse
+material. A toolbox is a solid red case that can be recovered and stored; placing it needs
+an eligible floor directly below, and it supplies no structural support. See the [warehouse spec](specs/features/warehouses.md).
 
 To try automatic delivery, press Q for the debug spectator, select pallets with 9, switch to
 putting with Tab, and place a pallet on an eligible floor with the clearance described above.
