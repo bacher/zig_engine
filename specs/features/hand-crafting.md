@@ -1,0 +1,148 @@
+---
+service: zig_engine
+created: 2026-12-11
+status: approved
+---
+
+# Craft a block in the player's hands
+
+## Intent
+
+Let a player turn a carried log into planks or a toolbox while walking around the world.
+Both recipes use the single carried slot and can be started anywhere.
+
+## Context
+
+Mining a tree trunk already yields one `tree_trunk`. Planks already have a material,
+appearance and placement rules. The toolbox is a new material. The world-data service
+owns the carried slot and commits its changes together with terrain edits and manual
+warehouse transfers. [Material definitions](../../src/engine/voxel/voxel_chunk.zig) ·
+[Player inventory authority](warehouses.md#player-inventory-authority)
+
+Player placement uses a timed hold with its own progress bar below the crosshair. The
+game also has modal dialogs with a free cursor, and a world clock that can slow down or
+pause independently of rendering. [Player interaction](../../src/voxel_app/player_interaction.zig) ·
+[Input and dialogs](../../docs/scenes.md) · [World clock](../../docs/world-clock.md)
+
+## Requirements
+
+- R1. Offer these two hand recipes. Each consumes one carried input and produces one carried
+  output. The input occupies the slot and remains usable until completion.
+
+  | Input | Output | World time |
+  | --- | --- | ---: |
+  | Log (`tree_trunk`) | Planks (`planks`) | 10 s |
+  | Log (`tree_trunk`) | Toolbox | 20 s |
+
+- R2. A fresh `F` press in ordinary player control opens the crafting dialog for the carried
+  material. With empty hands, show the action error `для производства необходим блок в руках`
+  and keep the game view active. With an item, show the available outputs and the duration
+  of each recipe. For an item with zero recipes, keep the dialog open and display
+  `Для этого блока нет рецептов ручного производства`.
+- R3. Selecting a recipe starts one craft for that player and closes the dialog. Walking,
+  looking around and opening or closing a non-pausing interface allow the craft to continue.
+  Show a long progress bar at the bottom of the game view while crafting. Keep the existing
+  hold indicator available when the player also attempts placement.
+- R4. Pressing `F` during a craft opens its active view with the output, time remaining and
+  an `Отмена` button. Cancel keeps the input, discards elapsed progress and immediately
+  shows the recipes for the item now in hand in the same dialog. Escape dismisses either
+  view and preserves the craft. If it finishes with the dialog open, refresh the view
+  for the actual output. A recipe click must not also start a world interaction.
+- R5. Measure from the accepted start on the common world clock. At the deadline,
+  replace the original input with exactly one output and clear the craft together.
+  Save the accepted craft with the player's inventory and restore its remaining world
+  time. A paused or closed world earns zero progress.
+- R6. A successful action that spends the input before the deadline cancels the craft
+  in the same inventory change. This includes ordinary placement, filling a construction
+  target, or depositing at a warehouse. Interrupted holds and rejected commands preserve
+  the craft. Taking another log after spending the first starts with no progress.
+  If crafting finishes during a hold, discard the obsolete hold. Acting on the new
+  item requires a fresh press.
+- R7. The toolbox has a distinct appearance in hand and in the world. A player can place
+  it on an eligible floor directly below, recover it as one toolbox, and deposit or take
+  one at a matching warehouse. A placed toolbox has collision and provides zero structural
+  support. Check dependencies when its floor is edited. A block above may still be legal
+  if it has independent support. Existing plank behavior applies to crafted planks.
+
+## Clarifications
+
+- Q1. Which clock sets the pace? Use world time for both recipes. Seven world seconds
+  into crafting a toolbox, the player has thirteen left, including after a save and reopen.
+- Q2. How should simultaneous use be resolved? Resolve a due craft before
+  processing an inventory use or cancellation at the same
+  world timestamp. Before the deadline, an accepted use or cancellation wins. A delayed
+  request targeting the old item or craft cannot act on its replacement.
+- Q3. Which surfaces support the toolbox? The toolbox uses the existing pallet
+  floor eligibility for the cell below. This permits ordinary planks as a floor and
+  excludes putting one toolbox on another. Give the toolbox its own appearance and
+  collision. [Floor eligibility](../../docs/block-placement.md#pallets-and-packed-warehouse-cargo)
+- Q4. Where does the shortcut apply? Use ordinary player input. Text entry, the map,
+  other foreground tools and their dialogs keep control of their own keys. The observer's
+  selected material is separate from the player's carried item. Switching to spectator
+  view after starting a craft leaves it on the same world schedule.
+
+## Acceptance Criteria
+
+- AC1. GIVEN empty hands WHEN the player presses `F` THEN the specified error appears
+  and the crafting dialog stays closed. [R2]
+- AC2. GIVEN a log WHEN the player opens crafting THEN the two rows offer one block
+  of planks in 10 s and one toolbox in 20 s. GIVEN carried planks or a toolbox WHEN the
+  player opens crafting THEN the dialog displays the no-recipes message. [R1, R2]
+- AC3. GIVEN either recipe WHEN the player selects it and walks away THEN the dialog
+  closes, the bottom bar advances, the hand retains the log until the deadline and
+  then holds one chosen output. The bar disappears. [R1, R3, R5]
+- AC4. GIVEN an active craft WHEN the player opens it, presses Escape, reopens it and
+  clicks `Отмена` before the deadline THEN Escape preserved progress, cancellation
+  leaves the log and recipe rows visible, and a newly selected recipe starts from zero. [R4]
+- AC5. GIVEN an active craft visible in the dialog WHEN it finishes THEN the dialog
+  shows the output's no-recipes view and the old Cancel action cannot undo completion. [R4, R5]
+- AC6. GIVEN an active craft WHEN a placement hold is released early or a warehouse
+  rejects a deposit THEN the log and original deadline survive. WHEN terrain placement,
+  construction fulfillment or a deposit succeeds before the deadline THEN that destination
+  receives the log once and the old craft produces nothing, even after another log is taken. [R6]
+- AC7. GIVEN a placement hold for the original log WHEN crafting finishes before the
+  hold commits, including at the same timestamp under Q2, THEN the product stays in
+  hand and the target stays unchanged until a new action. [R5, R6]
+- AC8. GIVEN a toolbox recipe with 7 s elapsed WHEN the world pauses, is saved and
+  reopens THEN the player holds the log and needs 13 more world seconds. Under slowdown
+  those seconds elapse at world speed. Reopening after completion yields one toolbox
+  and no pending craft. [R5]
+- AC9. GIVEN a crafted toolbox WHEN placed on a valid floor and subsequently recovered
+  THEN the world shows a colliding toolbox and recovery returns one toolbox. Placement
+  over air or another toolbox fails, and removing its required floor is rejected. [R7]
+- AC10. GIVEN a placed toolbox WHEN a block above relies solely on the toolbox THEN
+  placement fails. WHEN planks above have valid lateral support THEN the ordinary
+  placement rules allow them. [R7]
+- AC11. GIVEN a warehouse configured for toolboxes WHEN the player deposits a toolbox,
+  saves, reopens and takes it back THEN one unit makes the round trip as a toolbox. [R7]
+- AC12. GIVEN blueprint name entry or spectator control WHEN the user presses `F` THEN
+  the foreground retains its existing behavior and the player's inventory is untouched. [R2, Q4]
+
+## Constraints
+
+Keep the craft and its completion under the existing player inventory authority. Retries,
+stale replies and client prediction must preserve a single inventory outcome. Derive HUD
+progress from the accepted schedule. Idle players need no periodic inventory scan.
+
+## Out of Scope
+
+Workbench construction, workstation recipes, multiple ingredients, batch crafting and NPC
+production belong to later features.
+
+## Plan
+
+1. Add the toolbox material across placement, support, recovery, rendering, warehouse
+   selection and save validation. Reuse the existing plank material unchanged.
+2. Define the two hand recipes. Add per-player start, cancel and completion to the
+   world-data service. Capture the active recipe and schedule with the carried item
+   and check every path that can spend it.
+3. Connect the game dialog and HUD to authoritative inventory and world time. Exercise
+   normal input, competing holds and save/reopen through their ordinary entry points.
+
+## Tasks
+
+- [ ] T1. Verify the toolbox material through placement, recovery and storage (AC9–AC11).
+- [ ] T2. Implement inventory crafting, deadline ordering and persistence (AC3–AC8).
+- [ ] T3. Implement the recipe and active views, error, input routing and HUD (AC1–AC5, AC7, AC12).
+- [ ] T-val. Run the acceptance scenarios, including both recipes through the player UI.
+  Check the Cyrillic messages and button label in the rendered dialog and action error.
