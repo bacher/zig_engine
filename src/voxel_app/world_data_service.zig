@@ -3053,7 +3053,9 @@ pub const WorldDataService = struct {
             result.status = .success;
             result.rejection = null;
         };
-        if (self.players.get(request.payload.player_id)) |player| result.state = self.playerStateAt(player);
+        if (request.client.registeredPlayerId() == request.payload.player_id) if (self.players.get(request.payload.player_id)) |player| {
+            result.state = self.playerStateAt(player);
+        };
         self.completeExternal(request.client, request.command, .{ .hand_craft = result });
         if (request.command == null) {
             replies.items.appendAssumeCapacity(result);
@@ -7336,19 +7338,21 @@ pub const WorldDataService = struct {
     fn applyEligibleCheckpoint(self: *WorldDataService, client: *Client) void {
         const checkpoint = client.eligible_checkpoint orelse return;
         if (client.resolved_request < checkpoint.after_request) return;
-        const old = self.players.get(checkpoint.player.id);
+        // Registration is the only creation path and owns its byte-capacity
+        // admission. A movement checkpoint cannot bypass a rejected registration.
+        const old = self.players.get(checkpoint.player.id) orelse {
+            client.eligible_checkpoint = null;
+            return;
+        };
         var player = checkpoint.player;
         // Checkpoints publish movement only. A delayed optimistic client checkpoint
         // must never overwrite inventory owned by accepted world operations.
-        player.inventory = if (old) |saved| saved.inventory else null;
-        player.inventory_revision = if (old) |saved| saved.inventory_revision else 0;
-        player.craft_generation = if (old) |saved| saved.craft_generation else 0;
-        player.craft = if (old) |saved| saved.craft else null;
-        if (old == null or !std.meta.eql(old.?, player)) {
-            self.players.put(self.allocator, player.id, player) catch {
-                self.failPersistence(error.OutOfMemory);
-                return;
-            };
+        player.inventory = old.inventory;
+        player.inventory_revision = old.inventory_revision;
+        player.craft_generation = old.craft_generation;
+        player.craft = old.craft;
+        if (!std.meta.eql(old, player)) {
+            self.players.getPtr(player.id).?.* = player;
             self.player_generation +%= 1;
             self.lifecycle.unsaved_work = true;
         }
@@ -8874,22 +8878,14 @@ const WorkerState = struct {
         const zone_removal = self.zones.cellAt(operation.block) != null;
         if (operation.player) |transfer| {
             const service = self.persistence_service orelse return error.MissingPlayer;
-            service.settleHandCraft(transfer.id);
-            const player = service.players.get(transfer.id);
-            const matches = if (player) |p| switch (operation.action) {
-                .remove => p.inventory == null,
-                .put => |material| p.inventory == @as(?u8, @backingInt(material)),
-            } else false;
-            if (!matches) {
-                diagnostics = .{ .status = .inventory_mismatch };
+            const inventory_status = service.playerUseStatus(operation, diagnostics.mined_type);
+            if (inventory_status != .success) {
+                diagnostics = .{ .status = inventory_status };
             } else if (diagnostics.status == .success and operation.action != .put) {
                 const history = if (self.modified_chunks.get(position)) |chunk| chunk.cell_changes else @import("cell_changes.zig").History{};
                 if (!history.unchangedSince(transformations.index(local), transfer.expected_sequence)) diagnostics = .{ .status = .target_changed };
             }
         }
-        if (operation.player) |transfer| if (self.persistence_service) |service| if (service.players.get(transfer.id)) |player| {
-            if (!WorldDataService.playerInventoryMatches(player, transfer.inventory_revision)) diagnostics = .{ .status = .inventory_mismatch };
-        };
         if (diagnostics.status != .success) return self.rejectOperation(allocator, coords, diagnostics, include_reply);
 
         const target_grass = if (operation.action == .put and operation.action.put == .dirt and !self.pendingAbove(operation.block)) exposed: {
@@ -9136,12 +9132,10 @@ const WorkerState = struct {
         self.blueprint_fulfillment_attempts +%= 1;
         if (context.failure) |err| return err;
         if (self.persistence_service) |service| if (service.read_discovered) return error.DependencyPending;
-        if (operation.player) |transfer| {
+        if (operation.player != null) {
             const service = self.persistence_service orelse return error.MissingPlayer;
-            service.settleHandCraft(transfer.id);
-            const player = service.players.get(transfer.id);
-            if (player == null or !WorldDataService.playerInventoryMatches(player.?, transfer.inventory_revision) or operation.action != .put or player.?.inventory != @as(?u8, @backingInt(operation.action.put))) diagnostics = .{ .status = .inventory_mismatch };
-            if (diagnostics.status == .success and !service.canChangePlayerInventory(player.?, null)) diagnostics = .{ .status = .resource_exhausted };
+            const inventory_status = if (operation.action == .put) service.playerUseStatus(operation, null) else OperationStatus.inventory_mismatch;
+            if (inventory_status != .success) diagnostics = .{ .status = inventory_status };
         }
         return diagnostics;
     }
@@ -30826,4 +30820,39 @@ test "hand craft tight supported player cap rejects record growth before craft t
         try std.testing.expectEqual(@as(usize, 53), service.playerEncodedBytes());
         try std.testing.expectEqual(@as(usize, 0), service.hand_craft_deadlines.events.items.len);
     }
+}
+
+test "hand craft invalid actor has no other player's inventory schedule or replica" {
+    var f: WarehouseAuthorityFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    defer HandCraftTest.directCleanup(&f);
+    f.service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.tree_trunk);
+    const started = try HandCraftTest.directCraft(&f, 1, .{ .start = .{ .recipe = .toolbox, .inventory_revision = 0 } });
+    f.client.publishCheckpoint(.{ .id = 2, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    f.drainRequests();
+    const rejected = try HandCraftTest.directCraft(&f, 2, .{ .cancel = .{ .generation = started.state.?.craft.?.generation } });
+    try std.testing.expectEqual(.invalid_actor, rejected.rejection.?);
+    try std.testing.expectEqual(null, rejected.state);
+    try std.testing.expectEqual(@as(u64, 2), f.client.playerState().?.player_id);
+    try std.testing.expectEqual(null, f.client.playerState().?.craft);
+    try std.testing.expectEqualDeep(started.state.?.craft, f.service.players.get(1).?.craft);
+}
+
+test "hand craft rejected player registration cannot be recreated by its queued movement checkpoint" {
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    const first = try f.service.createClient();
+    first.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    f.store.limits.max_players_bytes = 64;
+    const second = try f.service.createClient();
+    second.publishCheckpoint(.{ .id = 2, .feet = .{ 1, 2, 3 }, .yaw = 1, .pitch = 0 });
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try std.testing.expectEqual(@as(u64, 1), f.store.player_count);
+    try std.testing.expectEqual(@as(usize, 53), f.store.players.len);
+    try std.testing.expectEqual(null, second.playerState());
+    try f.reopen();
+    try std.testing.expect(f.service.restoredPlayer(1) != null);
+    try std.testing.expectEqual(null, f.service.restoredPlayer(2));
 }
