@@ -7,6 +7,7 @@ pub const Identity = identity.Identity;
 pub const Actor = struct {
     /// Null denotes an observer stock edit; player transfers use the authoritative slot.
     player_id: ?u64 = null,
+    inventory_revision: ?u64 = null,
     viewpoint: [3]f64,
 };
 pub const Action = union(enum) {
@@ -62,5 +63,5 @@ pub const Result = struct {
     rejection: ?Rejection = null,
     warehouse: ?state.Record = null,
     retired: ?Identity = null,
-    player_inventory: ?struct { player_id: u64, material: ?rules.BlockType } = null,
+    player_inventory: ?@import("hand_crafting.zig").Inventory = null,
 };

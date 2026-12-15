@@ -34,7 +34,7 @@ versions only, not intermediate development builds, including builds between rel
 
 The game runs one current gameplay/construction logic. It does not select historical rules
 from a world or blueprint. Compatibility with older file encodings is separate: the current
-implementation writes format 19 and reads formats 16–19. Formats 1–15 are incompatible development
+implementation writes format 20 and reads formats 16–20. Formats 1–15 are incompatible development
 saves and are rejected as whole worlds. The base and WAL readers enforce the supported inclusive
 range through `minimum_readable_version` and `current_write_version`.
 
@@ -52,8 +52,9 @@ values without changing inventory schema 1. The extension originally landed in f
 format 15 keeps those IDs and their ordinary placement/support rules.
 
 Toolbox uses ID 24 in terrain, the carried slot and warehouse cargo. Its addition extends
-material allowlists without changing the byte layouts, inventory schema, write version or
-minimum readable version. Existing supported worlds retain the same gameplay rules.
+material allowlists. Format 20 advances the writer for the toolbox material and inventory
+schema 2 while retaining minimum readable version 16. Existing supported worlds retain
+the same gameplay rules.
 
 Version 19 uses `ZGWARE07` to retain active Normal-pair directions after cargo
 arrives. A reopened pair whose fill gap remains above five and at most ten percentage
@@ -257,7 +258,7 @@ The exit drain includes submitted blueprint applications while their detached ad
 pending, and preserves their order with later mutations. A failed application resolves its
 command fence without publishing an instance.
 
-Saved player state includes identity, feet position, yaw, pitch, and the material in the one-slot inventory. Inventory changes belong to authoritative transfers, including coherent construction fulfillment across the world-data inventory and simulation target owners, and are captured in the same snapshot. Movement checkpoints preserve the service-owned inventory. Velocity, climbing state, partial interaction holds, pending client predictions, and transient movement history are reset on startup. Format 5 uses inventory schema 1. Restored collision is checked against authoritative terrain before gameplay starts.
+Saved player state includes identity, feet position, yaw, pitch, the material and revision of the one-slot inventory, and any accepted hand-crafting schedule. Inventory changes belong to authoritative transfers, including coherent construction fulfillment across the world-data inventory and simulation target owners, and are captured in the same snapshot. Movement checkpoints preserve the service-owned inventory. Velocity, climbing state, partial interaction holds, pending client predictions, and transient movement history are reset on startup. Formats 16–19 use inventory schema 1 (material only); format 20 writes schema 2 with revision and craft schedule once either has a generation. Untouched legacy-equivalent players retain the compact schema 1 record. Legacy players restore revision zero with no accepted craft. Restored collision is checked against authoritative terrain before gameplay starts.
 
 ## Storage and ownership
 
@@ -309,3 +310,33 @@ Benchmark positional arguments are a **new** save directory, active chunks, chan
 one edit in a saved world containing extraction zones. [Extraction zone benchmark](validation/extraction-zone-persistence.md)
 
 The [validation report](persistence-validation.md) records tested contracts, measurements, tuning evidence, and remaining validation limits. Advanced capture policies, allocator pools, and a larger hardware campaign should reuse these tests and workloads.
+
+## Hand crafting authority
+
+`Client.tryHandCraft` and `tryHandCraftCommand` submit start/cancel intents through the
+shared bounded command ledger. Start names the observed inventory revision and recipe;
+cancel names the accepted craft generation. Retries return the recorded result without
+restarting or canceling newer work. Start keeps the input usable. Successful terrain
+placement, player construction fulfillment and warehouse put/take all check the captured
+inventory revision and commit any input cancellation with the destination transfer.
+Rejected uses preserve the original schedule. The service tracks encoded record growth in constant time and rejects a start or use before changing inventory or its destination if the resulting player records cannot fit the store limit. Game holds capture the revision when the
+press begins; item replacement clears an obsolete hold while preserving its pressed-key
+latch. Delayed operation and warehouse replies cannot overwrite a newer inventory revision.
+
+Recipes consume one log for one planks block in 10 world seconds or one toolbox in 20.
+The schedule uses the full common clock, including its nanosecond remainder. Due crafting
+wins before a use or cancellation evaluated at the same timestamp. One indexed heap entry
+per active craft supplies event-driven completion; cancel/spend removes it immediately.
+Each executor pass drains at most 128 entries, and an individual player's command settles
+its own due entry before validation even behind a backlog. Idle players have no deadline
+work. Save capture waits for the bounded due passes to finish, then captures clock, slot,
+revision and accepted schedule together. Restore never adds wall time or offline progress.
+
+`Client.playerState()` reads a coalesced local replica with world session, observation
+revision, authority time, slot revision and craft schedule. It creates no terrain
+subscription and sends no synchronous request to the owner. Start/cancel/inventory
+transitions publish it without a rendering observer. The immutable accepted schedule
+and `WorldDataService.worldTime()` provide countdown inputs; observation does not drive
+time. Old result states must be compared by world session and observation revision.
+The legacy tokenless player-use form is accepted only before that player's first craft;
+once a craft has been accepted every use requires an explicit inventory revision.

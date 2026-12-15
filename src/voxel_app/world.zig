@@ -333,7 +333,7 @@ pub const BlockOperation = struct {
     block: [3]u32,
     action: BlockAction,
     /// Player transfers are checked by the authority; observer/NPC edits omit this.
-    player: ?struct { id: u64, expected_sequence: u64 } = null,
+    player: ?struct { id: u64, expected_sequence: u64, inventory_revision: ?u64 = null } = null,
     /// Frozen planned-target identity. An ordinary command must never silently
     /// become a fulfillment after a new site appears at its destination.
     blueprint: ?blueprint_runtime.Fulfill = null,

@@ -14,6 +14,7 @@ pub const Intent = union(enum) {
     warehouse: @import("warehouse_commands.zig").Payload,
     register_extraction_zone: @import("extraction_zone_commands.zig").Registration,
     quarry_mode: @import("extraction_zone_commands.zig").SetEnabled,
+    hand_craft: @import("hand_crafting.zig").Payload,
 
     pub fn eql(a: Intent, b: Intent) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
@@ -23,6 +24,7 @@ pub const Intent = union(enum) {
             .warehouse => |value| std.meta.eql(value, b.warehouse),
             .register_extraction_zone => |value| std.meta.eql(value, b.register_extraction_zone),
             .quarry_mode => |value| std.meta.eql(value, b.quarry_mode),
+            .hand_craft => |value| std.meta.eql(value, b.hand_craft),
             .save => |value| value.owner == b.save.owner and std.mem.eql(u8, value.name, b.save.name) and
                 std.meta.eql(value.definition.size, b.save.definition.size) and value.definition.target_count == b.save.definition.target_count and
                 std.mem.eql(rules.BlockType, value.definition.cells, b.save.definition.cells),
@@ -58,6 +60,7 @@ pub const Outcome = union(enum) {
     blueprint: @import("blueprint_result.zig").Result,
     warehouse: @import("warehouse_commands.zig").Result,
     extraction_zone: @import("extraction_zone_commands.zig").Result,
+    hand_craft: @import("hand_crafting.zig").Result,
 };
 pub const Submission = struct {
     request_id: u64,

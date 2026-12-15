@@ -3,7 +3,7 @@
 This is the normative format reference for the
 [world-persistence feature spec](../features/world-persistence.md). It contains the existing
 binary layouts, encoding rules, compatibility policy, checksums, and metadata bounds
-for current format 19. Formats 16–18 remain readable; formats 1–15 are rejected as
+for current format 20. Formats 16–19 remain readable; formats 1–15 are rejected as
 incompatible development worlds.
 Version 16 adds timed warehouse-to-construction deliveries in the warehouse image.
 Version 15 replaces the contiguous completed-delivery frontier with a sparse active
@@ -71,7 +71,7 @@ range, with actual decoding support for every accepted version. These are distin
 snapshot sequences, world ticks, and generator versions. The minimum is an engine support
 policy; a second per-file version field is not required for this initial design.
 
-The current writer uses version 19 and the minimum reader uses version 16. Development formats 1–15
+The current writer uses version 20 and the minimum reader uses version 16. Development formats 1–15
 are rejected before their gameplay records are interpreted. A version bump alone does
 not implement compatibility: incompatible changes must also raise the minimum unless
 the engine supplies every required older decoding path. Pre-release development saves
@@ -88,7 +88,7 @@ material bytes and inventory schema 1. The extension originally landed in format
 format 15 retains those values and the certified-quarry guarantees introduced in format 10.
 
 Validate material membership before publishing a typed chunk, including chunks with no
-metadata. Accepted raw IDs are 0–6, 8–20, 23 (pallet), and 255. Legacy packed dirt ID 7 is reserved
+metadata. Accepted raw IDs are 0–6, 8–20, 23 (pallet), 24 (toolbox), and 255. Legacy packed dirt ID 7 is reserved
 and rejected, as are all other IDs. Raw and RLE decoding must yield exactly 32,768 bytes
 including implicit trailing air, then metadata validation scans every material byte.
 Checksums and version compatibility do not replace material membership validation.
@@ -238,6 +238,7 @@ Version 16 introduces task kind 2 in `ZGWARE04` for warehouse-to-construction wo
 Version 17 appends each warehouse's role in `ZGWARE05`.
 Version 18 adds timed warehouse hauls and per-source dispatch cooldowns in `ZGWARE06`.
 Version 19 adds durable normal-pair directions in `ZGWARE07`.
+Version 20 adds toolbox material 24 and inventory schema 2 with item revisions and accepted hand-crafting schedules.
 The reader also accepts `ZGWARE04`, assigning Normal to every registration, and
 `ZGWARE05`; both restore zero cooldown. Unchanged older warehouse images
 may be retained in newer base/WAL files. The initial sequence-zero digest includes
@@ -379,10 +380,34 @@ Each player record has this layout:
 | Inventory payload | Declared bytes |
 
 Legacy inventory schema 0 has a zero payload length and occupies 52 bytes in total;
-reading it initializes an empty slot. Current inventory schema 1 has a one-byte payload,
-so every newly encoded player record occupies 53 bytes. Payload byte 0 denotes an empty
-slot; bytes 2, 4, 5, 6, 8 through 14, 16 through 19, and 23 are the carried materials. Reject other
-values, unsupported inventory schemas, incorrect payload lengths, and nonfinite
+reading it initializes an empty slot. Legacy schema 1 has a one-byte material payload
+and occupies 53 bytes; both legacy forms restore inventory revision zero, craft generation
+zero and no accepted craft. Format 20 retains schema 1 for players with zero inventory revision, zero craft generation
+and no schedule; it writes schema 2 once either has a generation. This preserves tight
+supported player-byte limits for unchanged legacy worlds. Schema 2 has a 50-byte payload
+and 102-byte total record. Its fields are:
+
+| Field, in order | Encoding |
+| --- | --- |
+| Carried material, 0 for empty | u8 |
+| Inventory revision | u64 |
+| Latest accepted craft generation | u64 |
+| Recipe: 0 none, 1 planks, 2 toolbox | u8 |
+| Craft input revision | u64 |
+| Craft accepted start milliseconds and nanosecond remainder | u64, u32 |
+| Craft deadline milliseconds and nanosecond remainder | u64, u32 |
+
+All fields are little endian. Without an active craft, input revision and both times
+must be zero; the latest accepted generation remains. An active craft requires log
+material 9, a nonzero latest generation, matching input/inventory revisions, canonical
+clock remainders, and deadline exactly 10,000 or 20,000 milliseconds after the accepted
+start with the same remainder. Checked addition rejects overflow. The active craft's
+generation is the latest accepted generation. Completion and successful spending clear
+its schedule and advance the item revision in the same authoritative inventory change.
+Cancellation clears the schedule while retaining the item and its revision.
+
+Carried IDs are 2, 4, 5, 6, 8 through 14, 16 through 19, 23 and 24. Reject other values,
+unsupported inventory schemas, incorrect payload lengths, invalid schedules, and nonfinite
 coordinates/angles. Player schema remains 1. Read each player using its declared record
 length, then validate exactly the declared player count in ascending ID order.
 
@@ -633,7 +658,7 @@ Two such images plus admitted preparation scratch require 42,253,930 bytes, belo
 the unchanged 64 MiB save working limit. Runtime pair rows are separately bounded
 by participating registrations, not pair count: at most 4 MiB of direction bits
 plus the bounded identity-slot table and endpoint metadata. Counts, multiplication,
-mode, exact byte length and bounds are checked before allocation. Cargo materials are IDs 2, 5, 6, 8–14, 16–19, and 23. The image has no separate checksum:
+mode, exact byte length and bounds are checked before allocation. Cargo materials are IDs 2, 5, 6, 8–14, 16–19, 23 and 24. The image has no separate checksum:
 its enclosing base physical checksum, initial anchor or WAL digest covers all its bytes.
 
 IDs/lifetimes are nonzero; warehouse endpoint IDs lie below the next warehouse ID.

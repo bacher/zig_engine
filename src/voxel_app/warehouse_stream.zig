@@ -10,7 +10,7 @@ pub const Snapshot = struct {
     /// This endpoint's contiguous evaluated command prefix at publication.
     /// Predictions above it may still be overlaid; earlier ones are included.
     resolved_sequence: u64 = 0,
-    player_inventory: ?struct { player_id: u64, material: ?@import("block_rules.zig").BlockType } = null,
+    player_inventory: ?@import("hand_crafting.zig").Inventory = null,
 };
 pub const Update = union(enum) {
     snapshot: Snapshot,

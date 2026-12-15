@@ -19,6 +19,7 @@ pub const Tool = struct {
         aim_cell: layout.Cell,
         material: BlockType,
         putting: bool,
+        inventory_revision: ?u64 = null,
         elapsed: f64 = 0,
     };
     dialog: ?Dialog = null,
@@ -54,7 +55,7 @@ pub const Tool = struct {
         const sequence = self.pending_player_sequence orelse return;
         if (self.pending_player == null or snapshot.resolved_sequence < sequence or snapshot.resolved_sequence < self.inventory_fence) return;
         if (snapshot.player_inventory) |inventory| if (inventory.player_id == player_id) {
-            carried.inventory = inventory.material;
+            carried.observeInventory(inventory);
             self.inventory_fence = snapshot.resolved_sequence;
         };
     }
@@ -64,7 +65,7 @@ pub const Tool = struct {
         if (self.pending_player != result.request_id) return false;
         if (result.resolved_sequence >= self.inventory_fence) {
             if (result.player_inventory) |inventory| if (inventory.player_id == player_id) {
-                carried.inventory = inventory.material;
+                carried.observeInventory(inventory);
             };
         }
         carried.pending = null;
@@ -158,4 +159,19 @@ test "warehouse inventory snapshot fence preserves coherent stock cut before a l
     try std.testing.expect(tool.pending_player != null);
     try std.testing.expect(tool.acknowledgePlayer(.{ .request_id = 3, .status = .success, .resolved_sequence = 3, .player_inventory = .{ .player_id = 1, .material = null } }, 1, &carried));
     try std.testing.expectEqual(BlockType.planks, carried.inventory.?);
+}
+
+test "hand craft newer inventory survives late warehouse result and snapshot reconciliation" {
+    var tool: Tool = .{ .pending_player = 4, .pending_player_sequence = 2 };
+    var carried: interaction.Interaction = .{ .inventory = .planks, .inventory_revision = 8, .pending = .{ .request_id = 4 } };
+    try std.testing.expect(tool.acknowledgePlayer(.{ .request_id = 4, .status = .success, .resolved_sequence = 2, .player_inventory = .{ .player_id = 1, .material = null, .revision = 7 } }, 1, &carried));
+    try std.testing.expectEqual(BlockType.planks, carried.inventory.?);
+    tool.pending_player = 5;
+    tool.pending_player_sequence = 3;
+    var snapshot: @import("warehouse_stream.zig").Snapshot = undefined;
+    snapshot.resolved_sequence = 3;
+    snapshot.player_inventory = .{ .player_id = 1, .material = .tree_trunk, .revision = 7 };
+    tool.rebaseInventory(snapshot, 1, &carried);
+    try std.testing.expectEqual(BlockType.planks, carried.inventory.?);
+    try std.testing.expectEqual(@as(u64, 8), carried.inventory_revision);
 }

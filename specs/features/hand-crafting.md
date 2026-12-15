@@ -144,7 +144,21 @@ production belong to later features.
 ## Tasks
 
 - [x] T1. Verify the toolbox material through placement, recovery and storage (AC9–AC11).
-- [ ] T2. Implement inventory crafting, deadline ordering and persistence (AC3–AC8).
+- [x] T2. Implement inventory crafting, deadline ordering and persistence (AC3–AC8).
 - [ ] T3. Implement the recipe and active views, error, input routing and HUD (AC1–AC5, AC7, AC12).
 - [ ] T-val. Run the acceptance scenarios, including both recipes through the player UI.
   Check the Cyrillic messages and button label in the rendered dialog and action error.
+
+### T2 authority boundary
+
+The service exposes value-only hand recipes, accepted schedules, start/cancel commands
+and a coalesced per-player observation replica. Player terrain/construction/warehouse
+uses carry the item revision captured at action start; craft cancellation names its
+accepted generation. Due crafts resolve before same-timestamp use/cancel, including
+retained command retries and an executor deadline backlog. Inventory schema 2 in format
+20 persists slot revision, craft generation and exact common-clock schedule. Formats
+16–19 remain readable with revision zero and no active craft. No offline time is added.
+
+T2 tests exercise authority behavior and minimal existing interaction/reconciliation
+plumbing. Dialog rows, F routing, HUD rendering and their complete UI acceptance scenarios
+remain T3/T-val work. See [authority and observation APIs](../../docs/persistence.md#hand-crafting-authority).
