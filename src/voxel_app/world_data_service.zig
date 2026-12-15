@@ -480,7 +480,7 @@ const WarehouseHaulStartRequest = struct {
 
 const Request = union(enum) {
     register: *Client,
-    register_player: format.Player,
+    register_player: struct { player: format.Player, client: ?*Client = null },
     blueprint_save: struct {
         client: *Client,
         request_id: u64,
@@ -545,6 +545,7 @@ fn requestClient(request: Request) *Client {
         .register_extraction_zone => |value| value.client,
         .quarry_mode => |value| value.client,
         .hand_craft => |value| value.client,
+        .register_player => |value| value.client.?,
         .operation => |value| value.client,
         .blueprint_save => |value| value.client,
         .blueprint_apply => |value| value.client,
@@ -592,6 +593,8 @@ pub const Client = struct {
     checkpoint_mutex: Io.Mutex = .init,
     checkpoint_queued: bool = false,
     registered_player_id: ?u64 = null,
+    registered_player_ready: bool = false,
+    registered_player_queued: bool = false,
     latest_checkpoint: ?PlayerCheckpoint = null,
     eligible_checkpoint: ?PlayerCheckpoint = null,
 
@@ -1051,13 +1054,18 @@ pub const Client = struct {
         self.checkpoint_mutex.lockUncancelable(self.service.io);
         defer self.checkpoint_mutex.unlock(self.service.io);
         if (self.registered_player_id != player.id) {
-            // Unlike movement checkpoints, initialization cannot be coalesced
-            // behind the first transfer that needs this player's empty slot.
-            self.service.requests.tryPush(self.service.io, self.service.allocator, .{ .register_player = player }) catch return;
             self.registered_player_id = player.id;
+            self.registered_player_ready = false;
+            self.registered_player_queued = false;
             self.player_state_mutex.lockUncancelable(self.service.io);
             self.player_state = null;
             self.player_state_mutex.unlock(self.service.io);
+        }
+        if (!self.registered_player_ready and !self.registered_player_queued) {
+            // Registration precedes the first transfer and remains one ordered
+            // request through transient allocation retries. Movement may coalesce.
+            self.service.requests.tryPush(self.service.io, self.service.allocator, .{ .register_player = .{ .player = player, .client = self } }) catch return;
+            self.registered_player_queued = true;
         }
         self.latest_checkpoint = .{ .player = player, .after_request = self.last_operation_id };
         if (!self.checkpoint_queued) {
@@ -2878,6 +2886,15 @@ pub const WorldDataService = struct {
         return .{ .world_session = self.world_session, .revision = self.player_generation, .player_id = player.id, .time = self.worker_state.time, .inventory = if (player.inventory) |raw| @fromBackingInt(raw) else null, .inventory_revision = player.inventory_revision, .craft_generation = player.craft_generation, .craft = player.craft };
     }
 
+    fn finishPlayerRegistration(self: *WorldDataService, endpoint: ?*Client, id: u64, ready: bool) void {
+        const client = endpoint orelse return;
+        client.checkpoint_mutex.lockUncancelable(self.io);
+        defer client.checkpoint_mutex.unlock(self.io);
+        if (client.registered_player_id != id) return;
+        client.registered_player_ready = ready;
+        client.registered_player_queued = false;
+    }
+
     fn publishPlayerState(self: *WorldDataService, id: u64) void {
         const player = self.players.get(id) orelse return;
         const value = self.playerStateAt(player);
@@ -3086,7 +3103,7 @@ pub const WorldDataService = struct {
 
     fn processRequest(self: *WorldDataService, request: Request) void {
         // Only mutations/checkpoints join the retained FIFO. Reads and completions always progress.
-        const ordered = request == .operation or request == .blueprint_save or request == .blueprint_apply or request == .warehouse or request == .register_extraction_zone or request == .quarry_mode or request == .hand_craft or jobStartCompletion(request) != null;
+        const ordered = (request == .register_player and request.register_player.client != null) or request == .operation or request == .blueprint_save or request == .blueprint_apply or request == .warehouse or request == .register_extraction_zone or request == .quarry_mode or request == .hand_craft or jobStartCompletion(request) != null;
         if (request == .load_chunks and self.is_shutting_down.load(.acquire)) {
             if (request.load_chunks.counted) _ = self.outstanding_loads.fetchSub(1, .release);
             return;
@@ -3172,9 +3189,12 @@ pub const WorldDataService = struct {
             .blueprint_save => |save| self.saveBlueprint(save),
             .blueprint_apply => |apply| self.beginBlueprintApplication(apply),
             .blueprint_prepared => |task| self.finishBlueprintApplication(task),
-            .register_player => |initial| {
+            .register_player => |registration| {
+                self.operation_deferred = false;
+                const initial = registration.player;
                 if (!self.players.contains(initial.id)) {
                     if (self.store) |store| if (53 > store.limits.max_players_bytes -| self.playerEncodedBytes()) {
+                        self.finishPlayerRegistration(registration.client, initial.id, false);
                         self.failPersistence(error.Capacity);
                         return;
                     };
@@ -3183,13 +3203,18 @@ pub const WorldDataService = struct {
                     player.inventory_revision = 0;
                     player.craft_generation = 0;
                     player.craft = null;
-                    self.players.put(self.allocator, player.id, player) catch {
-                        self.failPersistence(error.OutOfMemory);
+                    self.players.put(self.allocator, player.id, player) catch |err| {
+                        if (registration.client != null) {
+                            self.pending.pushFront(self.allocator, .{ .request = request, .since = self.processing_since orelse persistence.now(self.io) }) catch @panic("OOM");
+                            self.operation_deferred = true;
+                            self.retryConstructionAfterFailure(err);
+                        } else self.failPersistence(err);
                         return;
                     };
                     self.player_generation +%= 1;
                     self.lifecycle.unsaved_work = true;
                 }
+                self.finishPlayerRegistration(registration.client, initial.id, true);
                 self.publishPlayerState(initial.id);
             },
             .chunk_loaded => |loaded| {
@@ -7449,7 +7474,7 @@ pub const WorldDataService = struct {
     /// one face neighbor. Include all z planes touched by covering/uncovering soil.
     fn admissible(self: *WorldDataService, request: Request) bool {
         if (jobStartCompletion(request) != null) return self.is_shutting_down.load(.acquire) or (self.blueprint_task == null and self.source_holds.count() == 0);
-        if (request == .operation or request == .blueprint_save or request == .blueprint_apply or request == .warehouse or request == .register_extraction_zone or request == .hand_craft) {
+        if (request == .operation or request == .blueprint_save or request == .blueprint_apply or request == .warehouse or request == .register_extraction_zone or request == .hand_craft or request == .register_player) {
             if (self.blueprint_task != null) return false;
         }
         if (request != .operation) return true;
@@ -26199,7 +26224,7 @@ test "construction job many old failures cannot starve a younger ready site unde
     try std.testing.expectEqual(@as(usize, 128), state.warehouses.construction_work.waiting.len);
     try std.testing.expect(state.warehouses.delivery_state.records.contains(150));
     const ready_count = state.warehouses.construction_work.deadlines.count();
-    service.processRequest(.{ .register_player = .{ .id = 2, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 } });
+    service.processRequest(.{ .register_player = .{ .player = .{ .id = 2, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 } } });
     service.wakeConstructionWork();
     try std.testing.expectEqual(ready_count, state.warehouses.construction_work.deadlines.count());
     service.construction_jobs_retry_ready = true;
@@ -26415,7 +26440,7 @@ test "construction job permanent persisted read failure parks without polling an
     const attempts = state.blueprint_fulfillment_attempts;
     for (0..8) |step| {
         state.time.milliseconds += 1000;
-        service.processRequest(.{ .register_player = .{ .id = 2, .feet = .{ @floatFromInt(step), 0, 0 }, .yaw = 0, .pitch = 0 } });
+        service.processRequest(.{ .register_player = .{ .player = .{ .id = 2, .feet = .{ @floatFromInt(step), 0, 0 }, .yaw = 0, .pitch = 0 } } });
         service.wakeConstructionWork();
         // A transient failure elsewhere can be cleared/retried without making
         // this permanent dependency runnable or creating another timer for it.
@@ -30632,7 +30657,7 @@ test "hand craft registration publication waits for binding and clears former pl
         complete: Io.Event = .unset,
         fn run(gate: *@This(), service: *WorldDataService) void {
             gate.entered.set(std.testing.io);
-            service.processAdmitted(.{ .register_player = .{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 } });
+            service.processAdmitted(.{ .register_player = .{ .player = .{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 } } });
             gate.complete.set(std.testing.io);
         }
     };
@@ -30855,4 +30880,55 @@ test "hand craft rejected player registration cannot be recreated by its queued 
     try f.reopen();
     try std.testing.expect(f.service.restoredPlayer(1) != null);
     try std.testing.expectEqual(null, f.service.restoredPlayer(2));
+}
+
+test "hand craft registration allocation failure retries before the earliest player action without duplicate bindings" {
+    const a = std.testing.allocator;
+    var f: WarehouseAuthorityFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    defer HandCraftTest.directCleanup(&f);
+    const service = &f.service;
+    service.worker_state.persistence_service = service;
+    try service.pending.ensureTotalCapacityPrecise(a, 4);
+    service.players.deinit(a);
+    service.players = .empty;
+    f.client.registered_player_id = null;
+    const cell: [3]u32 = .{ 10, 10, 161 };
+    try seedQuarrySupportCell(service, cell, .tree_trunk, false);
+    const coords, _ = world_module.splitBlockCoords(cell);
+    const sequence = service.worker_state.modified_chunks.get(test_layout.encodeChunkCoords(coords)).?.cell_changes.sequence;
+    f.client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    _ = try f.client.trySubmitOperation(.{ .block = cell, .action = .remove, .player = .{ .id = 1, .expected_sequence = sequence, .inventory_revision = 0 } });
+    var requests: std.ArrayList(Request) = .empty;
+    defer requests.deinit(a);
+    service.requests.takeAll(std.testing.io, &requests);
+    try std.testing.expectEqual(@as(usize, 3), requests.items.len);
+    try std.testing.expect(requests.items[0] == .register_player);
+    var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+    service.allocator = failing.allocator();
+    service.processRequest(requests.items[0]);
+    service.allocator = a;
+    try std.testing.expect(failing.has_induced_failure);
+    service.processRequest(requests.items[1]);
+    service.processRequest(requests.items[2]);
+    try std.testing.expectEqual(@as(usize, 2), service.pending.len);
+    try std.testing.expectEqual(@as(usize, 0), f.client.pending.responses.items.len);
+    try std.testing.expect(f.client.registered_player_queued);
+    try std.testing.expect(!f.client.registered_player_ready);
+    // Repeated movement cannot multiply retained registration requests.
+    for (0..10) |_| f.client.publishCheckpoint(.{ .id = 1, .feet = .{ 1, 2, 3 }, .yaw = 1, .pitch = 0 });
+    try std.testing.expectEqual(@as(usize, 1), service.requests.items.items.len);
+    try std.testing.expect(service.requests.items.items[0] == .checkpoint);
+    service.construction_retry_deadline = persistence.now(std.testing.io) - 1;
+    service.checkWatchdog();
+    try std.testing.expectEqual(@as(usize, 0), service.pending.len);
+    try std.testing.expect(f.client.registered_player_ready);
+    try std.testing.expect(!f.client.registered_player_queued);
+    try std.testing.expectEqual(OperationStatus.success, f.client.pending.responses.items[0].operation.?.status);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.tree_trunk)), service.players.get(1).?.inventory);
+    try std.testing.expectEqual(@as(u64, 1), service.players.get(1).?.inventory_revision);
+    f.drainRequests();
+    try std.testing.expectEqual([3]f64{ 1, 2, 3 }, service.players.get(1).?.feet);
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.tree_trunk)), service.players.get(1).?.inventory);
 }
