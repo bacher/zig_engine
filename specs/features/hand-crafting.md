@@ -111,10 +111,12 @@ pause independently of rendering. [Player interaction](../../src/voxel_app/playe
   THEN the world shows a colliding toolbox and recovery returns one toolbox. Placement
   over air or another toolbox fails, and removing its required floor is rejected. [R7]
 - AC10. GIVEN a placed toolbox WHEN a block above relies solely on the toolbox THEN
-  placement fails. WHEN planks above have valid lateral support THEN the ordinary
-  placement rules allow them. [R7]
-- AC11. GIVEN a warehouse configured for toolboxes WHEN the player deposits a toolbox,
-  saves, reopens and takes it back THEN one unit makes the round trip as a toolbox. [R7]
+  ordinary placement and blueprint-target fulfillment reject it. WHEN planks above have
+  valid already-real lateral support THEN both paths allow them under their respective
+  support rules. [R7]
+- AC11. GIVEN the warehouse material chooser WHEN the player selects toolboxes, configures
+  a warehouse, deposits a toolbox, saves, reopens and takes it back THEN one unit makes
+  the round trip as a toolbox. [R7]
 - AC12. GIVEN blueprint name entry or spectator control WHEN the user presses `F` THEN
   the foreground retains its existing behavior and the player's inventory is untouched. [R2, Q4]
 
