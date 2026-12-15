@@ -683,7 +683,7 @@ const Game = struct {
 
     fn warehouseActor(game: *Game) warehouse_commands.Actor {
         const position = game.engine.active_scene.?.camera.position;
-        return .{ .player_id = if (game.control_mode == .player) game.player_id else null, .viewpoint = .{ position[0], position[1], position[2] } };
+        return .{ .player_id = if (game.control_mode == .player) game.player_id else null, .inventory_revision = if (game.control_mode == .player) game.block_interaction.inventory_revision else null, .viewpoint = .{ position[0], position[1], position[2] } };
     }
 
     fn warehousePallet(context: *const anyopaque, cell: [3]u32) ?bool {
@@ -823,7 +823,7 @@ const Game = struct {
         game.warehouse_tool.error_message = null;
     }
 
-    fn beginWarehouseTransfer(game: *Game, record: @import("warehouse_state.zig").Record, cell: [3]u32, putting: bool, material: voxel_chunk_module.BlockType, player: bool) bool {
+    fn beginWarehouseTransfer(game: *Game, record: @import("warehouse_state.zig").Record, cell: [3]u32, putting: bool, material: voxel_chunk_module.BlockType, player: bool, inventory_revision: ?u64) bool {
         const rejection: ?warehouse_commands.Rejection = if (putting and material != record.material) .wrong_material else if (putting and !record.canAdd(1)) .full else if (!putting and record.stock == 0) .empty else null;
         if (rejection) |reason| {
             game.block_action_error.show(warehouse_tool_module.message(reason), game.engine.time);
@@ -833,7 +833,10 @@ const Game = struct {
         const cache = &game.world.?.warehouses;
         if (cache.pending.items.len >= cache.limits.pending) return false;
         cache.pending.ensureUnusedCapacity(game.allocator, 1) catch return false;
-        const submission = game.submitWarehouseAction(.{ .transfer = .{ .identity = record.identity, .aim_cell = cell, .material = material, .direction = if (putting) .put else .take } }) orelse return false;
+        const client = game.world_client orelse return false;
+        var actor = game.warehouseActor();
+        actor.inventory_revision = inventory_revision;
+        const submission = client.trySubmitWarehouse(.{ .actor = actor, .action = .{ .transfer = .{ .identity = record.identity, .aim_cell = cell, .material = material, .direction = if (putting) .put else .take } } }) catch return false;
         cache.predict(game.allocator, .{ .request_id = submission.request_id, .command = submission.command, .identity = record.identity, .delta = if (putting) 1 else -1, .material = record.material }) catch unreachable;
         if (player) {
             game.block_interaction.inventory = if (putting) null else record.material;
@@ -865,7 +868,7 @@ const Game = struct {
             if (hold.elapsed >= warehouse_tool_module.transfer_seconds) {
                 const captured = hold.*;
                 game.warehouse_tool.hold = null;
-                _ = game.beginWarehouseTransfer(record.?, captured.aim_cell, captured.putting, captured.material, true);
+                _ = game.beginWarehouseTransfer(record.?, captured.aim_cell, captured.putting, captured.material, true, captured.inventory_revision);
             }
             return true;
         }
@@ -874,7 +877,7 @@ const Game = struct {
             if (interaction.requested) |source| {
                 interaction.requested = null;
                 if (interaction.pending != null or world.pending_operations.items.len != 0) return true;
-                game.warehouse_tool.hold = .{ .source = source, .identity = value.identity, .aim_cell = hit.?.block, .material = interaction.inventory orelse value.material, .putting = interaction.inventory != null };
+                game.warehouse_tool.hold = .{ .source = source, .identity = value.identity, .aim_cell = hit.?.block, .material = interaction.inventory orelse value.material, .putting = interaction.inventory != null, .inventory_revision = interaction.inventory_revision };
             }
             return true;
         }
@@ -888,7 +891,7 @@ const Game = struct {
             .unknown => return true,
             else => return false,
         };
-        _ = game.beginWarehouseTransfer(record, hit.block, action == .place, if (action == .place) action.place else record.material, false);
+        _ = game.beginWarehouseTransfer(record, hit.block, action == .place, if (action == .place) action.place else record.material, false, null);
         return true;
     }
 
@@ -1582,6 +1585,12 @@ const Game = struct {
         game.flushRegionalJobResyncs();
         game.flushConstructionRequests();
         game.receiveWarehouseResults();
+        if (game.world_client) |client| if (client.playerState()) |state| {
+            if (state.world_session == client.service.world_session and state.player_id == game.player_id and state.inventory_revision > game.block_interaction.inventory_revision) {
+                game.block_interaction.observeInventory(.{ .player_id = state.player_id, .material = state.inventory, .revision = state.inventory_revision });
+                game.warehouse_tool.cancelHold();
+            }
+        };
         game.flushWarehouseSubscriptions();
         // Synchronize blocks first, then resolve local movement against that cache.
         // Player input remains independent of surface work and GPU upload capacity.
@@ -2506,7 +2515,7 @@ const Game = struct {
                     .block = block,
                     .action = if (interaction.inventory) |material| .{ .put = material } else .remove,
                     .blueprint = if (interaction.inventory != null) (if (world.blueprints.targetAt(block)) |planned_target| .{ .instance_id = planned_target.instance_id, .cell_index = planned_target.cell_index } else null) else null,
-                    .player = .{ .id = game.player_id, .expected_sequence = chunk.cell_changes.sequence },
+                    .player = .{ .id = game.player_id, .expected_sequence = chunk.cell_changes.sequence, .inventory_revision = interaction.inventory_revision },
                 },
                 .material = physical,
             };
@@ -3365,6 +3374,7 @@ pub fn main(init: std.process.Init) !void {
     if (saved_player) |saved| {
         game.player.?.yaw = saved.yaw;
         game.player.?.pitch = saved.pitch;
+        game.block_interaction.inventory_revision = saved.inventory_revision;
         game.block_interaction.inventory = if (saved.inventory) |raw| @fromBackingInt(@intCast(raw)) else null;
         // Fresh controller state discards velocity, climbing, and transient history.
     } else game.player.?.grounded = true;

@@ -10,6 +10,7 @@ pub const Source = enum { key, mouse };
 
 pub const Interaction = struct {
     inventory: ?BlockType = null,
+    inventory_revision: u64 = 0,
     holding: ?Hold = null,
     pending: ?struct { request_id: ?u64 = null, resolved: bool = false } = null,
     requested: ?Source = null,
@@ -78,13 +79,23 @@ pub const Interaction = struct {
         pending.request_id = request_id;
     }
 
+    /// Authoritative item generations also fence late replies and same-material ABA.
+    /// Keep the pressed controls latched when an item changes: acting on its
+    /// replacement requires releasing and pressing again.
+    pub fn observeInventory(self: *Interaction, inventory: @import("hand_crafting.zig").Inventory) void {
+        if (inventory.revision < self.inventory_revision) return;
+        if (inventory.revision > self.inventory_revision) self.cancelHold();
+        self.inventory_revision = inventory.revision;
+        self.inventory = inventory.material;
+    }
+
     /// Returns whether this result belongs to the current transfer. Terrain may
     /// still need a later rebase if rolling back a rejected edit ran out of memory.
     pub fn acknowledge(self: *Interaction, player_id: u64, result: OperationResult) bool {
         const pending = if (self.pending) |*pending| pending else return false;
         if (pending.request_id != result.request_id or pending.resolved) return false;
         if (result.player_inventory) |inventory| if (inventory.player_id == player_id) {
-            self.inventory = inventory.material;
+            self.observeInventory(inventory);
         };
         pending.resolved = true;
         return true;
@@ -285,4 +296,23 @@ test "no-item foliage removal predicts and acknowledges an empty inventory" {
     try std.testing.expectEqual(@as(?BlockType, null), interaction.inventory);
     interaction.press(.key);
     try std.testing.expectEqual(Source.key, interaction.requested.?);
+}
+
+test "hand craft observed completion discards the obsolete hold and late terrain reply cannot replace output" {
+    var carried: Interaction = .{ .inventory = .tree_trunk, .inventory_revision = 7 };
+    carried.press(.mouse);
+    carried.requested = null;
+    carried.holding = .{ .source = .mouse, .operation = .{ .block = .{ 1, 1, 1 }, .action = .{ .put = .tree_trunk }, .player = .{ .id = 1, .expected_sequence = 0, .inventory_revision = 7 } }, .material = .none };
+    carried.observeInventory(.{ .player_id = 1, .material = .planks, .revision = 8 });
+    try std.testing.expectEqual(null, carried.holding);
+    carried.press(.key);
+    try std.testing.expectEqual(null, carried.requested);
+    carried.pending = .{ .request_id = 10 };
+    try std.testing.expect(carried.acknowledge(1, .{ .request_id = 10, .status = .inventory_mismatch, .player_inventory = .{ .player_id = 1, .material = .tree_trunk, .revision = 7 } }));
+    try std.testing.expectEqual(BlockType.planks, carried.inventory.?);
+    carried.finishReconciliation(&.{});
+    carried.release(.mouse);
+    carried.release(.key);
+    carried.press(.key);
+    try std.testing.expectEqual(Source.key, carried.requested.?);
 }
