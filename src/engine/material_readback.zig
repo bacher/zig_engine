@@ -5,17 +5,21 @@ const wgpu = zgpu.wgpu;
 const voxel = @import("voxel/voxel_chunk.zig");
 const readback = @import("world_coordinate_readback.zig");
 
-const compute =
+const material_sample_count = (@backingInt(voxel.RenderMaterial.toolbox) + 1) * 6;
+const compute = std.fmt.comptimePrint(
+    "const material_sample_count = {d}u;\nconst toolbox_material = {d}u;\n",
+    .{ material_sample_count, @backingInt(voxel.RenderMaterial.toolbox) },
+) ++
     \\struct MaterialResult { color: vec4f, uv: vec2f, padding: vec2f, }
     \\@group(0) @binding(0) var<storage, read_write> results: array<MaterialResult>;
     \\@compute @workgroup_size(1)
     \\fn main(@builtin(global_invocation_id) id: vec3u) {
-    \\    if id.x >= 150u {
+    \\    if id.x >= material_sample_count {
     \\        let points = array<vec2f, 5>(vec2f(0.5, 0.7), vec2f(0.25, 0.31), vec2f(0.5, 0.35), vec2f(0.5, 0.5), vec2f(0.5, 0.29));
     \\        let sides = array<u32, 5>(2u, 2u, 5u, 5u, 2u);
-    \\        let p = id.x - 150u;
+    \\        let p = id.x - material_sample_count;
     \\        let uv = points[p] * ATLAS_SLOT;
-    \\        results[id.x] = MaterialResult(materialColor(vec2u(24u, sides[p]), vec4f(0.0), uv), uv, vec2f(0.0));
+    \\        results[id.x] = MaterialResult(materialColor(vec2u(toolbox_material, sides[p]), vec4f(0.0), uv), uv, vec2f(0.0));
     \\        return;
     \\    }
     \\    let material = id.x / 6u;
@@ -26,7 +30,7 @@ const compute =
 const Result = extern struct { color: [4]f32, uv: [2]f32, padding: [2]f32 };
 
 pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
-    const count: usize = (@backingInt(voxel.RenderMaterial.toolbox) + 1) * 6;
+    const count: usize = material_sample_count;
     const result_count = count + 5;
     const bytes = result_count * @sizeOf(Result);
     const source = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ compute;

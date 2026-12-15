@@ -305,7 +305,8 @@ fn testWarehouse(allocator: std.mem.Allocator, material: voxel.BlockType, stock:
 
 test "packed external faces cull across chunks and keep irregular cargo in two batches" {
     const allocator = std.testing.allocator;
-    for ([_]voxel.BlockType{ .dirt, .country_road_adaptive, .pallet }) |material| {
+    for ([_]voxel.BlockType{ .dirt, .toolbox, .country_road_adaptive, .pallet }) |material| {
+        const cube = material == .dirt or material == .toolbox;
         var cache = try testWarehouse(allocator, material, 150, 25);
         defer cache.deinit(allocator);
         var faces: usize = 0;
@@ -314,13 +315,14 @@ test "packed external faces cull across chunks and keep irregular cargo in two b
         for (0..2) |z| for (0..2) |y| for (0..2) |x| {
             var built = try buildChunk(allocator, &cache, 1, .{ @intCast(x), @intCast(y), @intCast(z) }, &.{}, &.{}, .{});
             defer built.deinit(allocator);
+            for (built.faces.items) |face| try std.testing.expectEqual(@backingInt(material), face.material);
             faces += built.faces.items.len;
             models += built.models.items.len;
             packaging += built.packaging.items.len;
             try std.testing.expectEqual(@as(usize, 0), built.markers.items.len);
         };
-        try std.testing.expectEqual(@as(usize, if (material == .dirt) 170 else 0), faces);
-        try std.testing.expectEqual(@as(usize, if (material == .dirt) 0 else 150), models);
+        try std.testing.expectEqual(@as(usize, if (cube) 170 else 0), faces);
+        try std.testing.expectEqual(@as(usize, if (cube) 0 else 150), models);
         try std.testing.expectEqual(models, packaging);
     }
 }

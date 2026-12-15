@@ -143,7 +143,7 @@ production belong to later features.
 
 ## Tasks
 
-- [ ] T1. Verify the toolbox material through placement, recovery and storage (AC9–AC11).
+- [x] T1. Verify the toolbox material through placement, recovery and storage (AC9–AC11).
 - [ ] T2. Implement inventory crafting, deadline ordering and persistence (AC3–AC8).
 - [ ] T3. Implement the recipe and active views, error, input routing and HUD (AC1–AC5, AC7, AC12).
 - [ ] T-val. Run the acceptance scenarios, including both recipes through the player UI.
