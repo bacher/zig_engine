@@ -103,6 +103,8 @@ Voxels use a separate residency loop, chunk visibility index, and directional fa
 
 ## Input and camera controls
 
+Player-facing interface text is written in English. User-generated names retain their original text.
+
 The camera uses a right-handed view with engine Z as up. Its current projection is a 45-degree vertical field of view, near distance 0.01, and far distance 200. Aspect ratio changes rebuild projection matrices.
 
 The default scene has a spectator controller:
@@ -118,7 +120,7 @@ The default scene has a spectator controller:
 | Ctrl+R | Toggle SSAO debug display, enabling SSAO when entering it. |
 | Ctrl+B | Toggle SSAO blur; bare B is reserved for the voxel app's blueprint chooser. |
 | B in the voxel app | Open the chooser from ordinary play or unanchored capture; dismiss it back to that mode, or dismiss placement preview. Ignored after anchor selection outside name entry. |
-| F in ordinary player control | Open hand recipes or active crafting; Escape dismisses the dialog, and Отмена discards progress and immediately returns to recipes. No binding in spectator control or other foreground tools. |
+| F in ordinary player control | Open hand recipes or active crafting; Escape dismisses the dialog, and Cancel discards progress and immediately returns to recipes. No binding in spectator control or other foreground tools. |
 | Z in the voxel app | Enter blueprint capture with empty hands, or exit capture; type Z normally in the name dialog. |
 | Enter in blueprint capture | Open the name dialog only after successful validation; Enter in the dialog confirms the name and saves. |
 | 1-6 in the voxel app | Select soil, crushed stone, trunk, planks, rebar, or reinforced concrete. |
@@ -143,9 +145,9 @@ arrives. Admission/rejection errors remain visible in the dialog and clear on re
 Predicted terrain and warehouse acquisitions keep recipes disabled until the observed
 slot revision agrees with the settled transfer. Every reply updates values without
 reopening a dismissed dialog. HUD and active details share one atomic common-time sample
-per rendered frame, and placement diagnostics clear the progress bar at both DPIs. The bundled
-Apache-2.0 Roboto Medium font supplies the Russian action error, recipe messages and
-Отмена label through Dear ImGui's dynamic glyph atlas. See the
+per rendered frame, and placement diagnostics clear the progress bar at both DPIs.
+The crafting dialog and action feedback use the game's existing font and Dear ImGui
+render path. See the
 [crafting contract](../specs/features/hand-crafting.md).
 
 ## Player controls and timing

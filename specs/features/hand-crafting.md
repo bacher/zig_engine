@@ -35,16 +35,16 @@ pause independently of rendering. [Player interaction](../../src/voxel_app/playe
   | Log (`tree_trunk`) | Toolbox | 20 s |
 
 - R2. A fresh `F` press in ordinary player control opens the crafting dialog for the carried
-  material. With empty hands, show the action error `для производства необходим блок в руках`
+  material. With empty hands, show the action error `You need a block in your hands to craft.`
   and keep the game view active. With an item, show the available outputs and the duration
   of each recipe. For an item with zero recipes, keep the dialog open and display
-  `Для этого блока нет рецептов ручного производства`.
+  `No recipes for this block.`
 - R3. Selecting a recipe starts one craft for that player and closes the dialog. Walking,
   looking around and opening or closing a non-pausing interface allow the craft to continue.
   Show a long progress bar at the bottom of the game view while crafting. Keep the existing
   hold indicator available when the player also attempts placement.
 - R4. Pressing `F` during a craft opens its active view with the output, time remaining and
-  an `Отмена` button. Cancel keeps the input, discards elapsed progress and immediately
+  a `Cancel` button. Cancel keeps the input, discards elapsed progress and immediately
   shows the recipes for the item now in hand in the same dialog. Escape dismisses either
   view and preserves the craft. If it finishes with the dialog open, refresh the view
   for the actual output. A recipe click must not also start a world interaction.
@@ -92,7 +92,7 @@ pause independently of rendering. [Player interaction](../../src/voxel_app/playe
   closes, the bottom bar advances, the hand retains the log until the deadline and
   then holds one chosen output. The bar disappears. [R1, R3, R5]
 - AC4. GIVEN an active craft WHEN the player opens it, presses Escape, reopens it and
-  clicks `Отмена` before the deadline THEN Escape preserved progress, cancellation
+  clicks `Cancel` before the deadline THEN Escape preserved progress, cancellation
   leaves the log and recipe rows visible, and a newly selected recipe starts from zero. [R4]
 - AC5. GIVEN an active craft visible in the dialog WHEN it finishes THEN the dialog
   shows the output's no-recipes view and the old Cancel action cannot undo completion. [R4, R5]
@@ -147,7 +147,7 @@ production belong to later features.
 - [x] T2. Implement inventory crafting, deadline ordering and persistence (AC3–AC8).
 - [x] T3. Implement the recipe and active views, error, input routing and HUD (AC1–AC5, AC7, AC12).
 - [x] T-val. Run the acceptance scenarios, including both recipes through the player UI.
-  Check the Cyrillic messages and button label in the rendered dialog and action error.
+  Check the English recipe rows, messages and Cancel label in the rendered dialog and action error.
 
 ### T2 authority boundary
 
@@ -179,7 +179,7 @@ late results update values without reopening dismissed or replaced UI.
 
 | Acceptance | Verification |
 | --- | --- |
-| AC1–AC5 | `hand crafting real F and ImGui clicks both recipes cancel escape completion and bottom HUD` runs both recipes through F and actual ImGui button clicks, walks, checks retained input, remaining time, immediate cancellation view, restart at zero, pause and completion with the dialog open. `hand crafting empty error Cyrillic glyphs and no recipes render through the game font` checks empty hands and both finished materials. |
+| AC1–AC5 | `hand crafting real F and ImGui clicks both recipes cancel escape completion and bottom HUD` runs both recipes through F and actual ImGui button clicks, walks, checks retained input, remaining time, immediate cancellation view, restart at zero, pause and completion with the dialog open. `hand crafting English empty error and no recipes render through the game font` checks empty hands and both finished materials. |
 | AC6 | Service tests `hand craft successful terrain construction and warehouse uses cancel atomically and old uses cannot spend another log` and `hand craft equal timestamp use ordering and rejected uses preserve original deadline`; the Game scenario also releases a placement hold early. |
 | AC7 | `hand crafting completion clears an obsolete real E placement hold until a fresh press`, plus the service's equal-timestamp ordering regression. |
 | AC8 | Service regression `hand craft cancellation discards progress fences newer craft and reopens with thirteen world seconds remaining` covers pause/save/reopen, while the published-clock regressions cover fractional input, slowdown and paused reads. |
@@ -190,10 +190,10 @@ Additional Game regressions drop a result notification and recover through the r
 command, show Busy/session errors and a rejected deadline-racing Cancel in the modal,
 block clicks during predicted acquisitions, and check diagnostic/bar/hold geometry at
 1× and 2× DPI. Narrow-window checks keep wrapped messages and recipe click rectangles
-inside the capped dialog, including the first frame after cancellation. The existing bundled Apache-2.0 Roboto Medium font supplies Cyrillic;
-actual Dear ImGui glyph quads have distinct nonempty atlas UVs for every Russian letter,
-and local overlay raster captures were visually checked for the dialog, active view,
-progress bars and specified action error. No new font asset or dependency was required.
+inside the capped dialog, including the first frame after cancellation. English recipe rows, messages and errors are checked against the glyphs emitted by
+actual Dear ImGui frames using the game's font. Local overlay raster captures were
+visually checked for the dialog, active view, progress bars and specified action error.
+No new font asset or dependency was required.
 
 Validation uses Zig 0.17.1 and
 `env ZIG_GLOBAL_CACHE_DIR=/private/tmp/zig-engine-global-cache zig build … -j3`:

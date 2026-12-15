@@ -95,14 +95,14 @@ In player mode, inventory holds one block. Hold E or the left mouse button to ex
 
 Press F in ordinary player control to craft the carried block. A log offers one block of
 planks in 10 world seconds or one toolbox in 20. Recipes wait for a newly acquired block
-to be confirmed. Selecting a recipe closes the dialog;
-keep walking, looking around and using the log while the long bottom bar advances.
-F reopens the active craft with its remaining time and **Отмена**. Cancellation discards
+to be confirmed. Selecting a recipe closes the dialog; keep walking, looking around
+and using the log while the long bottom bar advances.
+F reopens the active craft with its remaining time and **Cancel**. Cancellation discards
 progress and returns to the recipes; Escape only dismisses the dialog. Spending the log
 cancels its craft, and a completed craft replaces it once. The map allows crafting to
 continue; the single-player menu pauses it. Saves retain remaining world time, with no
-progress while closed. Empty hands show `для производства необходим блок в руках`;
-other carried materials show `Для этого блока нет рецептов ручного производства`.
+progress while closed. Empty hands show `You need a block in your hands to craft.`;
+other carried materials show `No recipes for this block.`
 Blueprint tools, text entry, other dialogs and spectator control retain their F behavior.
 See [hand crafting](specs/features/hand-crafting.md).
 

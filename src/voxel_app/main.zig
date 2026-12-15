@@ -375,13 +375,13 @@ const Game = struct {
         const cancelling = if (game.hand_craft_pending) |pending| pending.payload.action == .cancel else false;
         const craft = if (!cancelling) (if (game.hand_craft_state) |state| state.craft else null) else null;
         if (craft) |active| {
-            zgui.text("Результат: {s} (1 блок)", .{handRecipeName(active.recipe)});
-            if (progress) |current| zgui.text("Осталось: {d:.1} с", .{current.remaining});
+            zgui.text("Crafting: {s}", .{handRecipeName(active.recipe)});
+            if (progress) |current| zgui.text("{d:.1} s remaining", .{current.remaining});
             zgui.beginDisabled(.{ .disabled = game.hand_craft_pending != null });
-            if (zgui.button("Отмена", .{ .w = @min(160 * scale, content_width) })) game.cancelHandCraft();
+            if (zgui.button("Cancel", .{ .w = @min(160 * scale, content_width) })) game.cancelHandCraft();
             zgui.endDisabled();
         } else if (game.block_interaction.inventory == .tree_trunk) {
-            zgui.textUnformatted("Из бревна — один блок:");
+            zgui.textUnformatted("One log makes one block:");
             const ready = game.handCraftInventoryReady();
             if (!ready) zgui.textUnformatted(hand_craft_inventory_wait_message);
             zgui.beginDisabled(.{ .disabled = game.hand_craft_pending != null or !ready });
@@ -392,14 +392,14 @@ const Game = struct {
         } else {
             zgui.textUnformatted(hand_craft_no_recipes_message);
         }
-        if (game.hand_craft_pending != null) zgui.textUnformatted("Ожидание...");
+        if (game.hand_craft_pending != null) zgui.textUnformatted("Waiting...");
         if (game.hand_craft_error) |message| zgui.textUnformattedColored(.{ 1, 0.35, 0.25, 1 }, message);
-        zgui.textDisabled("Escape — закрыть", .{});
+        zgui.textDisabled("Escape to close", .{});
     }
 
     fn handRecipeButton(recipe: hand_crafting.Recipe, width: f32) bool {
         var label: [160]u8 = undefined;
-        const text = std.fmt.bufPrintSentinel(&label, "{s} (1 блок) — {d} с", .{ handRecipeName(recipe), recipe.durationMilliseconds() / 1000 }, 0) catch unreachable;
+        const text = std.fmt.bufPrintSentinel(&label, "{s} — {d} s", .{ handRecipeName(recipe), recipe.durationMilliseconds() / 1000 }, 0) catch unreachable;
         const style = zgui.getStyle();
         const text_width = @max(1, width - 2 * style.frame_padding[0]);
         const size = zgui.calcTextSize(text, .{ .wrap_width = text_width });
@@ -5189,16 +5189,16 @@ test "held material follows player inventory and observer selection without a ta
     try std.testing.expectEqual(null, game.heldMaterial());
 }
 
-const hand_craft_empty_message = "для производства необходим блок в руках";
-const hand_craft_unavailable_message = "Производство недоступно. Попробуйте снова.";
-const hand_craft_inventory_wait_message = "Ожидание подтверждения блока...";
-const hand_craft_no_recipes_message = "Для этого блока нет рецептов ручного производства";
-const hand_craft_title = "Ручное производство";
+const hand_craft_empty_message = "You need a block in your hands to craft.";
+const hand_craft_unavailable_message = "Could not craft. Try again.";
+const hand_craft_inventory_wait_message = "Waiting for inventory...";
+const hand_craft_no_recipes_message = "No recipes for this block.";
+const hand_craft_title = "Hand crafting";
 
 fn handRecipeName(recipe: hand_crafting.Recipe) [:0]const u8 {
     return switch (recipe) {
-        .planks => "Доски",
-        .toolbox => "Ящик с инструментами",
+        .planks => "Planks",
+        .toolbox => "Toolbox",
     };
 }
 
@@ -5247,6 +5247,27 @@ const HandCraftUITest = struct {
         zgui.io.addMouseButtonEvent(.left, false);
         handleMouseButtonRelease(game, .{ .button = .left, .mods = .{} });
         frame(game);
+    }
+
+    // Compare the actual Game draw's text glyphs with the expected English text,
+    // using the same Dear ImGui font and size. This catches missing/clipped text
+    // and unintended labels without testing a separate string-only UI model.
+    fn expectDrawnText(name: []const u8, color: [4]f32, expected: []const u8, font_size: f32) !void {
+        const list = window(name) orelse return error.TextWindowNotDrawn;
+        const packed_color = zgui.colorConvertFloat4ToU32(color);
+        var actual: std.ArrayList([2]f32) = .empty;
+        defer actual.deinit(std.testing.allocator);
+        for (list.getVertexBuffer()) |vertex| if (vertex.color == packed_color) {
+            try actual.append(std.testing.allocator, vertex.uv);
+        };
+        const glyphs = (try std.unicode.utf8CountCodepoints(expected)) - std.mem.count(u8, expected, " ") - std.mem.count(u8, expected, "\n");
+        try std.testing.expectEqual(glyphs * 4, actual.items.len);
+        zgui.newFrame();
+        zgui.getForegroundDrawList().addTextExtendedUnformatted(.{ 4, 4 }, packed_color, expected, .{ .font = zgui.getFont(), .font_size = font_size * zgui.getStyle().font_scale_dpi });
+        zgui.render();
+        const reference = window("##Foreground").?.getVertexBuffer();
+        try std.testing.expectEqual(actual.items.len, reference.len);
+        for (actual.items, reference) |uv, vertex| try std.testing.expectEqualDeep(uv, vertex.uv);
     }
 
     fn expectDialogError() !void {
@@ -5318,6 +5339,7 @@ test "hand crafting real F and ImGui clicks both recipes cancel escape completio
         try fixture.preparePlayerToolTest();
         try HandCraftUITest.acquire(game);
         try HandCraftUITest.open(game);
+        try HandCraftUITest.expectDrawnText(hand_craft_title, .{ 1, 1, 1, 1 }, "Hand crafting\nOne log makes one block:\nPlanks — 10 s\nToolbox — 20 s", 16);
         try HandCraftUITest.click(game, recipe_index, 2);
         try std.testing.expect(!game.hand_craft_open and !fixture.engine.gameplay_input_blocked);
         try std.testing.expectEqual(null, game.block_interaction.holding);
@@ -5354,6 +5376,9 @@ test "hand crafting real F and ImGui clicks both recipes cancel escape completio
         try std.testing.expect(bar_bounds.min[1] > 540);
         handleKeyRelease(game, .{ .key = .e, .mods = .{} });
         try HandCraftUITest.open(game);
+        var active_text: [192]u8 = undefined;
+        const expected_active = try std.fmt.bufPrint(&active_text, "Hand crafting\nCrafting: {s}\n{d:.1} s remaining\nCancel", .{ handRecipeName(recipe), @as(f64, @floatFromInt(recipe.durationMilliseconds() - 7_000)) / 1000 });
+        try HandCraftUITest.expectDrawnText(hand_craft_title, .{ 1, 1, 1, 1 }, expected_active, 16);
         try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
         try std.testing.expect(!game.hand_craft_open and game.overlay == .none);
         try std.testing.expectEqualDeep(first, game.hand_craft_state.?.craft.?);
@@ -5662,7 +5687,7 @@ test "hand crafting recipes and messages wrap within small dialog click bounds a
     }
 }
 
-test "hand crafting empty error Cyrillic glyphs and no recipes render through the game font" {
+test "hand crafting English empty error and no recipes render through the game font" {
     HandCraftUITest.initGUI();
     defer zgui.deinit();
     var fixture: StreamingTest = .{};
@@ -5674,32 +5699,11 @@ test "hand crafting empty error Cyrillic glyphs and no recipes render through th
     try std.testing.expectEqualStrings(hand_craft_empty_message, game.block_action_error.message(0).?);
     HandCraftUITest.frame(game);
     try std.testing.expect(HandCraftUITest.window("##block-action-error") != null);
-    // Dear ImGui's font is dynamic: merely loading a TTF or measuring text cannot
-    // prove that Cyrillic survived fallback. Render all Russian letters and assert
-    // each gets a distinct, nonempty atlas glyph rather than the '?' replacement.
-    const alphabet = "?АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя";
-    zgui.newFrame();
-    var iterator = (try std.unicode.Utf8View.init(alphabet)).iterator();
-    var count: usize = 0;
-    const list = zgui.getForegroundDrawList();
-    while (iterator.nextCodepointSlice()) |glyph| {
-        list.addTextExtendedUnformatted(.{ 4 + @as(f32, @floatFromInt(count % 32)) * 35, 4 + @as(f32, @floatFromInt(count / 32)) * 40 }, 0xffffffff, glyph, .{ .font = zgui.getFont(), .font_size = 24 });
-        count += 1;
-    }
-    zgui.render();
-    const vertices = HandCraftUITest.window("##Foreground").?.getVertexBuffer();
-    try std.testing.expectEqual(count * 4, vertices.len);
-    for (0..count) |i| {
-        const quad = vertices[i * 4 ..][0..4];
-        try std.testing.expect(quad[2].pos[0] > quad[0].pos[0] + 2 and quad[2].pos[1] > quad[0].pos[1] + 5);
-        try std.testing.expect(quad[2].uv[0] > quad[0].uv[0] and quad[2].uv[1] > quad[0].uv[1]);
-        for (0..i) |j| try std.testing.expect(!std.meta.eql(vertices[j * 4].uv, quad[0].uv));
-    }
+    try HandCraftUITest.expectDrawnText("##block-action-error", .{ 1, 0.15, 0.1, 1 }, "You need a block in your hands to craft.", 20);
     for ([_]voxel_chunk_module.BlockType{ .planks, .toolbox }) |material| {
         game.block_interaction.inventory = material;
         try HandCraftUITest.open(game);
-        const dialog = HandCraftUITest.window(hand_craft_title).?;
-        try std.testing.expect(dialog.getVertexBuffer().len > 4 * 40);
+        try HandCraftUITest.expectDrawnText(hand_craft_title, .{ 1, 1, 1, 1 }, "Hand crafting\nNo recipes for this block.", 16);
         game.closeHandCraft();
     }
 }
