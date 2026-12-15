@@ -3257,8 +3257,10 @@ pub const WorldDataService = struct {
             },
             .checkpoint => |client| {
                 client.checkpoint_mutex.lockUncancelable(self.io);
-                client.eligible_checkpoint = client.latest_checkpoint;
-                client.latest_checkpoint = null;
+                if (client.latest_checkpoint) |latest| {
+                    client.eligible_checkpoint = latest;
+                    client.latest_checkpoint = null;
+                }
                 client.checkpoint_queued = false;
                 client.checkpoint_mutex.unlock(self.io);
                 self.applyEligibleCheckpoint(client);
@@ -30958,21 +30960,40 @@ test "hand craft registration allocation failure retries before the earliest pla
     try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.tree_trunk)), (try format.decodePlayer(persisted.store.players)).inventory);
 }
 
-test "hand craft pending later registration does not fail an earlier coherent save cut" {
+test "hand craft pending registration keeps the captured latest checkpoint through its queued empty wake" {
+    const a = std.testing.allocator;
     var persisted: WarehousePersistenceTest = undefined;
     try persisted.init();
     defer persisted.deinit();
     const f = &persisted.authority;
-    f.client.registered_player_id = 2;
-    f.client.registered_player_ready = false;
-    f.client.registered_player_queued = true;
-    f.client.eligible_checkpoint = .{ .player = .{ .id = 2, .feet = .{ 1, 2, 3 }, .yaw = 1, .pitch = 0 }, .after_request = 0 };
-    // An internal prefix or an older resolved Save can freeze before this later
-    // registration joins its cut. Retaining its movement is not a capture error.
+    const first: format.Player = .{ .id = 2, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 };
+    const latest: format.Player = .{ .id = 2, .feet = .{ 1, 2, 3 }, .yaw = 1, .pitch = 0 };
+    f.client.publishCheckpoint(first);
+    f.client.publishCheckpoint(latest);
+    var requests: std.ArrayList(Request) = .empty;
+    defer requests.deinit(a);
+    f.service.requests.takeAll(std.testing.io, &requests);
+    try std.testing.expectEqual(@as(usize, 2), requests.items.len);
+    try std.testing.expect(requests.items[0] == .register_player);
+    try std.testing.expect(requests.items[1] == .checkpoint);
+    // An older prefix freezes before the pending registration joins its cut.
+    // It consumes latest B while B's coalesced wake remains in the request batch.
     try f.service.beginCapture(100, false);
     try std.testing.expect(f.service.job != null);
     try std.testing.expectEqual(@as(u64, 1), f.service.job.?.player_count);
     try std.testing.expectEqual(@as(u64, 1), (try format.decodePlayer(f.service.job.?.players)).id);
-    try std.testing.expect(f.client.eligible_checkpoint != null);
+    try std.testing.expectEqualDeep(latest, f.client.eligible_checkpoint.?.player);
+    try std.testing.expectEqual(null, f.client.latest_checkpoint);
+    f.service.processRequest(requests.items[1]);
+    try std.testing.expectEqualDeep(latest, f.client.eligible_checkpoint.?.player);
     try BlueprintJournalBudgetTest.waitJob(&f.service);
+    f.service.processRequest(requests.items[0]);
+    try std.testing.expectEqualDeep(latest, f.service.players.get(2).?);
+    try std.testing.expectEqual(null, f.client.eligible_checkpoint);
+    try f.service.beginCapture(101, false);
+    try BlueprintJournalBudgetTest.waitJob(&f.service);
+    var reader: format.Reader = .{ .bytes = persisted.store.players };
+    try std.testing.expectEqual(@as(u64, 1), (try format.readPlayer(&reader)).id);
+    try std.testing.expectEqualDeep(latest, try format.readPlayer(&reader));
+    try reader.done();
 }
