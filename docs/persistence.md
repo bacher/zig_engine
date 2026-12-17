@@ -34,7 +34,7 @@ versions only, not intermediate development builds, including builds between rel
 
 The game runs one current gameplay/construction logic. It does not select historical rules
 from a world or blueprint. Compatibility with older file encodings is separate: the current
-implementation writes format 20 and reads formats 16–20. Formats 1–15 are incompatible development
+implementation writes format 21 and reads formats 16–21. Formats 1–15 are incompatible development
 saves and are rejected as whole worlds. The base and WAL readers enforce the supported inclusive
 range through `minimum_readable_version` and `current_write_version`.
 
@@ -53,8 +53,8 @@ format 15 keeps those IDs and their ordinary placement/support rules.
 
 Toolbox uses ID 24 in terrain, the carried slot and warehouse cargo. Its addition extends
 material allowlists. Format 20 advances the writer for the toolbox material and inventory
-schema 2 while retaining minimum readable version 16. Existing supported worlds retain
-the same gameplay rules.
+schema 2 while retaining minimum readable version 16. Format 21 adds cement (25) and plain concrete (26) to material storage, including quarry
+cells. Quarry cells retain the adaptive-road code 24 and now encode toolboxes as 27.
 
 Version 19 uses `ZGWARE07` to retain active Normal-pair directions after cargo
 arrives. A reopened pair whose fill gap remains above five and at most ten percentage
@@ -258,7 +258,7 @@ The exit drain includes submitted blueprint applications while their detached ad
 pending, and preserves their order with later mutations. A failed application resolves its
 command fence without publishing an instance.
 
-Saved player state includes identity, feet position, yaw, pitch, the material and revision of the one-slot inventory, and any accepted hand-crafting schedule. Inventory changes belong to authoritative transfers, including coherent construction fulfillment across the world-data inventory and simulation target owners, and are captured in the same snapshot. Movement checkpoints preserve the service-owned inventory. Velocity, climbing state, partial interaction holds, pending client predictions, and transient movement history are reset on startup. Formats 16–19 use inventory schema 1 (material only); format 20 writes schema 2 with revision and craft schedule once either has a generation. Untouched legacy-equivalent players retain the compact schema 1 record. Legacy players restore revision zero with no accepted craft. Restored collision is checked against authoritative terrain before gameplay starts.
+Saved player state includes identity, feet position, yaw, pitch, the material and revision of the one-slot inventory, and any accepted hand-crafting schedule. Inventory changes belong to authoritative transfers, including coherent construction fulfillment across the world-data inventory and simulation target owners, and are captured in the same snapshot. Movement checkpoints preserve the service-owned inventory. Velocity, climbing state, partial interaction holds, pending client predictions, and transient movement history are reset on startup. Formats 16–19 use inventory schema 1 (material only); formats 20 and 21 write schema 2 with revision and craft schedule once either has a generation. Untouched legacy-equivalent players retain the compact schema 1 record. Legacy players restore revision zero with no accepted craft. Restored collision is checked against authoritative terrain before gameplay starts.
 
 ## Storage and ownership
 

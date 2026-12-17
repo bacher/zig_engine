@@ -1320,7 +1320,7 @@ test "warehouse codec material bytes accept only supported cargo including raw r
         const bytes = [_]u8{@intCast(raw)};
         var reader: format.Reader = .{ .bytes = &bytes };
         switch (raw) {
-            2, 5, 6, 8...14, 16...19, 23...24 => try std.testing.expectEqual(raw, @backingInt(try readMaterial(&reader))),
+            2, 5, 6, 8...14, 16...19, 23...26 => try std.testing.expectEqual(raw, @backingInt(try readMaterial(&reader))),
             else => try std.testing.expectError(error.InvalidWarehouse, readMaterial(&reader)),
         }
     }

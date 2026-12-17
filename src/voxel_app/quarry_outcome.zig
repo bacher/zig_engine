@@ -31,6 +31,8 @@ test "quarry outcomes retain mining conversions and source material duration" {
         .{ .source = .limestone, .material = .limestone },
         .{ .source = .clay, .material = .clay },
         .{ .source = .coal, .material = .coal },
+        .{ .source = .cement, .material = .cement },
+        .{ .source = .plain_concrete, .material = .plain_concrete },
     }) |case| {
         const outcome = forSource(case.source).?;
         try std.testing.expectEqual(case.material, outcome.material);

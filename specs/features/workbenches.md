@@ -15,9 +15,9 @@ stay at the bench until the whole batch can enter its output buffer.
 
 Hand crafting already supplies the three members. The toolbox needs a real floor directly
 below and provides no structural support. Current blueprints can place planks and exclude
-the toolbox from capture. The material catalog includes reinforced concrete. Cement and
-plain concrete would be new materials. The two mineral recipes below are the first
-workbench recipes. The longer-term kiln and aggregate chain remains in the game vision.
+the toolbox from capture. The material catalog includes cement, plain concrete and
+reinforced concrete. The two mineral recipes below are the first workbench recipes.
+The longer-term kiln and aggregate chain remains in the game vision.
 [Hand crafting](hand-crafting.md) · [Placement](../../docs/block-placement.md) ·
 [Material catalog](../../src/engine/voxel/voxel_chunk.zig) ·
 [Cement and concrete production](../../docs/game-vision.md#cement-and-concrete-production)
@@ -449,7 +449,7 @@ kilns and recipes beyond the four listed above belong to separate features.
 
 Deliver the feature in independently reviewable steps.
 
-1. Add cement, plain concrete and their material rules.
+1. Add cement, plain concrete and their material rules (implemented).
 2. Recognize workbenches, including blueprint assembly, and enforce spatial claims.
 3. Implement buffers, batch processing and persistence.
 4. Add player interaction and configuration.

@@ -13,9 +13,9 @@ pub fn speedModifier(material: BlockType) ?f64 {
         .water, .snow, .sand => 3,
         .dirt, .grass, .crushed_stone, .clay => 2,
         .planks => 1.5,
-        .tree_trunk, .rebar, .country_road_solid, .country_road_adaptive, .custom, .pallet, .toolbox, .coal => 1,
+        .tree_trunk, .rebar, .country_road_solid, .country_road_adaptive, .custom, .pallet, .toolbox, .cement, .coal => 1,
         .limestone => 2.0 / 3.0,
-        .stone, .reinforced_concrete, .metal_ore => 0.5,
+        .stone, .reinforced_concrete, .plain_concrete, .metal_ore => 0.5,
         .none, .packed_dirt, .deeprock => null,
     };
 }
@@ -49,10 +49,12 @@ test "source extraction timing defines player durations and three times slower N
         .{ .material = .custom, .seconds = 3 },
         .{ .material = .pallet, .seconds = 3 },
         .{ .material = .toolbox, .seconds = 3 },
+        .{ .material = .cement, .seconds = 3 },
         .{ .material = .coal, .seconds = 3 },
         .{ .material = .limestone, .seconds = 4.5 },
         .{ .material = .stone, .seconds = 6 },
         .{ .material = .reinforced_concrete, .seconds = 6 },
+        .{ .material = .plain_concrete, .seconds = 6 },
         .{ .material = .metal_ore, .seconds = 6 },
     }) |case| {
         try std.testing.expectApproxEqAbs(case.seconds, playerSeconds(case.material).?, 0.000001);

@@ -1,6 +1,7 @@
 //! Canonical zone records and sparse occupied cells. Derived claims, dependent
 //! indexes and deadline queues are rebuilt from the durable state.
 const std = @import("std");
+const BlockType = @import("engine").voxel_chunk.BlockType;
 const engine = @import("engine");
 const format = @import("format.zig");
 const geometry = @import("../extraction_zone.zig");
@@ -19,6 +20,8 @@ const zone_size = 33;
 const mode_size = 17;
 const chunk_header_size = 14;
 const custom_wire_material = 24;
+// Keep the original adaptive-road code and give toolboxes a distinct quarry code.
+const toolbox_wire_material = 27;
 
 const CellFlags = packed struct(u8) {
     material: u5,
@@ -137,7 +140,11 @@ fn writeChunk(bytes: []u8, pos: *usize, state: *const model.State, coords: model
         const cell = chunk.cells.get(index).?;
         if (!cell.valid(state.world_size)) return error.InvalidExtractionZone;
         const flags: CellFlags = .{
-            .material = if (cell.material == .custom) custom_wire_material else @intCast(@backingInt(cell.material)),
+            .material = switch (cell.material) {
+                .custom => custom_wire_material,
+                .toolbox => toolbox_wire_material,
+                else => @intCast(@backingInt(cell.material)),
+            },
             .constructed = cell.constructed,
             .slope = cell.slope != null,
             .grass = cell.grass_due != null,
@@ -286,7 +293,11 @@ pub fn encodeChanges(allocator: std.mem.Allocator, state: *const model.State, ba
 
 fn readCell(reader: *format.Reader, world_size: model.Cell) !model.OwnedCell {
     const flags: CellFlags = @bitCast(try reader.int(u8));
-    const material: u8 = if (flags.material == custom_wire_material) 255 else flags.material;
+    const material: u8 = switch (flags.material) {
+        custom_wire_material => @backingInt(BlockType.custom),
+        toolbox_wire_material => @backingInt(BlockType.toolbox),
+        else => flags.material,
+    };
     if (!format.validBlockMaterial(material)) return error.InvalidExtractionZone;
     var cell: model.OwnedCell = .{ .material = @fromBackingInt(@intCast(material)), .constructed = flags.constructed };
     if (flags.slope) {
@@ -672,6 +683,41 @@ fn sparseStateRoundtrip(a: std.mem.Allocator) !void {
 
 test "extraction zones preserve seam claims protected air road shapes and deadlines through the codec" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, sparseStateRoundtrip, .{});
+}
+
+test "quarry base and journal distinguish cement plain concrete toolbox and adaptive road" {
+    const a = std.testing.allocator;
+    const world_size: model.Cell = .{ 128, 128, 128 };
+    const cells = [_]model.SourceCell{
+        .{ .cell = .{ 10, 10, 20 }, .value = .{ .material = .custom } },
+        .{ .cell = .{ 11, 10, 20 }, .value = .{ .material = .cement, .constructed = true } },
+        .{ .cell = .{ 12, 10, 20 }, .value = .{ .material = .plain_concrete, .constructed = true } },
+        .{ .cell = .{ 13, 10, 20 }, .value = .{ .material = .toolbox, .constructed = true } },
+    };
+    var state = model.State.init(world_size);
+    defer state.deinit(a);
+    _ = try state.register(a, .{ .min = cells[0].cell, .size = .{ cells.len, 1, 1 } }, .{}, &cells);
+
+    const base = try encodeState(a, &state, .{});
+    defer a.free(base);
+    const first_flags = header_size + zone_size + chunk_header_size + 2;
+    for ([_]u8{ 24, 25, 26, 27 }, 0..) |wire_id, index| {
+        try std.testing.expectEqual(wire_id, base[first_flags + index * 3] & 0x1f);
+    }
+    var decoded = try decodeState(a, base, world_size, .{});
+    defer decoded.deinit(a);
+    for (cells) |source| try std.testing.expectEqualDeep(source.value, decoded.cellAt(source.cell).?);
+
+    var changes = try encodeChanges(a, &state, 0, .{});
+    defer changes.deinit(a);
+    var snapshot = try Snapshot.decode(a, &.{}, world_size, .{});
+    defer snapshot.deinit();
+    var prepared = try snapshot.prepare(changes.bytes, world_size, .{});
+    defer prepared.deinit();
+    snapshot.apply(&prepared);
+    var restored = try snapshot.restore(a, world_size, .{});
+    defer restored.deinit(a);
+    for (cells) |source| try std.testing.expectEqualDeep(source.value, restored.cellAt(source.cell).?);
 }
 
 test "extraction zone current schema rejects unsupported sources and older records" {

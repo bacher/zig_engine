@@ -2,9 +2,9 @@
 const std = @import("std");
 const generation_settings = @import("../generation_settings.zig");
 pub const WorldTime = @import("../world_clock.zig").Time;
-// Version 20 adds revision-fenced carried inventory and hand-crafting schedules.
+// Version 21 adds cement and plain concrete, including in quarry cell records.
 // Readable versions 16–18 default absent normal pairs to idle.
-pub const current_write_version: u32 = 20;
+pub const current_write_version: u32 = 21;
 pub const minimum_readable_version: u32 = 16;
 pub const Uuid = [16]u8;
 pub const Digest = [32]u8;
@@ -73,7 +73,7 @@ pub const Chunk = struct {
 /// Wire material IDs are independent of the runtime enum's native representation.
 pub fn validBlockMaterial(material: u8) bool {
     return switch (material) {
-        0...6, 8...20, 23...24, 255 => true,
+        0...6, 8...20, 23...26, 255 => true,
         else => false,
     };
 }
@@ -299,7 +299,7 @@ fn validatePlayer(player: Player) Error!void {
     if (!std.math.isFinite(player.yaw) or !std.math.isFinite(player.pitch)) return error.InvalidFormat;
     // Inventory membership is explicit and independent of terrain placeability.
     if (player.inventory) |material| switch (material) {
-        2, 4, 5, 6, 8...14, 16...19, 23...24 => {},
+        2, 4, 5, 6, 8...14, 16...19, 23...26 => {},
         else => return error.InvalidFormat,
     };
 }
@@ -937,7 +937,7 @@ test "all metadata sections may reach independent bounds and full wire record ca
 pub const max_chunk_record_bytes = maximum_chunk_size;
 
 test "inventory schema roundtrips all carried materials and migrates legacy empty players" {
-    for ([_]?u8{ null, 2, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 23, 24 }) |material| {
+    for ([_]?u8{ null, 2, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 23, 24, 25, 26 }) |material| {
         const player: Player = .{ .id = 4, .feet = .{ 1, 2, 3 }, .yaw = 0.5, .pitch = 0.25, .inventory = material };
         const encoded = try encodePlayer(player);
         try std.testing.expectEqualDeep(player, try decodePlayer(&encoded));
@@ -955,7 +955,7 @@ test "inventory schema roundtrips all carried materials and migrates legacy empt
     var invalid = encoded;
     invalid[46] = 3;
     try std.testing.expectError(error.UnsupportedVersion, decodePlayer(&invalid));
-    for ([_]u8{ 0, 1, 3, 7, 15, 20, 21, 22, 25, 254, 255 }) |material| {
+    for ([_]u8{ 0, 1, 3, 7, 15, 20, 21, 22, 27, 254, 255 }) |material| {
         var player: Player = .{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = material };
         try std.testing.expectError(error.InvalidFormat, encodePlayer(player));
         if (material == 0) {

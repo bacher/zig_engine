@@ -519,9 +519,9 @@ processing recipe is required for these yields.
 | Water, snow, sand | 3× | 1 s | 3 s |
 | Dirt, grass-covered dirt, crushed stone, clay | 2× | 1.5 s | 4.5 s |
 | Planks | 1.5× | 2 s | 6 s |
-| Tree trunk, rebar, both country-road forms, pallet, coal | 1× | 3 s | 9 s |
+| Tree trunk, rebar, both country-road forms, pallet, toolbox, cement, coal | 1× | 3 s | 9 s |
 | Limestone | 2/3× | 4.5 s | 13.5 s |
-| Natural stone, reinforced concrete, metal ore | 0.5× | 6 s | 18 s |
+| Natural stone, plain concrete, reinforced concrete, metal ore | 0.5× | 6 s | 18 s |
 
 Formed adaptive roads use their stored `custom` source's ordinary adaptive-road yield and
 duration. Leaves still yield no item, and water cannot be stored in warehouses, so both

@@ -389,6 +389,68 @@ test "public blueprint publication application identity and atomic player fulfil
     try std.testing.expectEqual(blueprint.BlockType.planks, f.local.reader().get(.{ 40, 40, 48 }).?);
 }
 
+test "plain concrete wall capture fulfillment restart and mining preserve each required block" {
+    const f = try Harness.create();
+    defer f.destroy();
+    const size: blueprint.Size = .{ 2, 1, 2 };
+    const source: [3]u32 = .{ 45, 45, 48 };
+    var snapshot: [4]blueprint.BlockType = undefined;
+    for (0..snapshot.len) |index| {
+        const local = blueprint.cellAtIndex(size, index);
+        const cell: [3]u32 = .{ source[0] + local[0], source[1], source[2] + local[2] };
+        try std.testing.expectEqual(.success, (try f.edit(.{ .block = cell, .action = .{ .put = .plain_concrete } })).status);
+        snapshot[index] = f.local.plannedBlock(cell).?;
+    }
+    const id = try f.publish(size, &snapshot, "Concrete wall");
+    const saved = f.local.blueprints.definitions.get(id).?.definition;
+    try std.testing.expectEqualSlices(blueprint.BlockType, &@as([4]blueprint.BlockType, @splat(.plain_concrete)), saved.cells);
+    const applied = try f.apply(1, id, origin, 0);
+    try std.testing.expectEqual(.success, applied.status);
+    const instance = applied.instance_id.?;
+    try f.waitInstance(instance);
+    for (0..snapshot.len) |index| {
+        const local = blueprint.cellAtIndex(size, index);
+        const dest: [3]u32 = .{ origin[0] + local[0], origin[1], origin[2] + local[2] };
+        const target = f.local.blueprints.targetAt(dest).?;
+        try std.testing.expectEqual(blueprint.BlockType.plain_concrete, target.material);
+        const mined = try f.edit(.{
+            .block = .{ source[0] + local[0], source[1], source[2] + 1 - local[2] },
+            .action = .remove,
+            .player = .{ .id = 1, .expected_sequence = f.local.getChunk(.{ 1, 1, 1 }).?.cell_changes.sequence },
+        });
+        try std.testing.expectEqual(.success, mined.status);
+        try std.testing.expectEqual(@as(?blueprint.BlockType, .plain_concrete), mined.player_inventory.?.material);
+        const filled = try f.edit(.{
+            .block = dest,
+            .action = .{ .put = .plain_concrete },
+            .player = .{ .id = 1, .expected_sequence = 0 },
+            .blueprint = .{ .instance_id = instance, .cell_index = @intCast(index) },
+        });
+        try std.testing.expectEqual(.success, filled.status);
+        try std.testing.expectEqual(null, filled.player_inventory.?.material);
+        if (index == 0) {
+            try f.save();
+            try f.restart();
+            try f.waitInstance(instance);
+            try std.testing.expectEqual(@as(u32, 3), f.local.blueprints.instances.get(instance).?.remaining);
+            try std.testing.expectEqual(@as(?blueprint.BlockType, .plain_concrete), f.local.physicalBlock(dest));
+            try std.testing.expectEqual(null, f.service.?.restoredPlayer(1).?.inventory);
+        }
+    }
+    try f.waitComplete(instance);
+    const top: [3]u32 = .{ origin[0], origin[1], origin[2] + 1 };
+    try std.testing.expectEqual(null, f.local.blueprints.boxAt(f.local.layout, top));
+    try std.testing.expectEqual(@as(?blueprint.BlockType, .plain_concrete), f.local.physicalBlock(top));
+    const recovered = try f.edit(.{
+        .block = top,
+        .action = .remove,
+        .player = .{ .id = 1, .expected_sequence = f.local.getChunk(.{ 1, 1, 1 }).?.cell_changes.sequence },
+    });
+    try std.testing.expectEqual(.success, recovered.status);
+    try std.testing.expectEqual(@as(?blueprint.BlockType, .plain_concrete), recovered.mined_type);
+    try std.testing.expectEqual(@as(?blueprint.BlockType, .plain_concrete), recovered.player_inventory.?.material);
+}
+
 test "public partial blueprint restart retains exact progress and completion deltas are compact" {
     const f = try Harness.create();
     defer f.destroy();

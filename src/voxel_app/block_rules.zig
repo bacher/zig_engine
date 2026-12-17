@@ -9,6 +9,7 @@ pub const Limits = struct {
     pub const mineral_height: u32 = 20;
     pub const crushed_column: u32 = 6;
     pub const plank_span: u32 = 2;
+    pub const plain_concrete_span: u32 = 1;
     pub const reinforced_span: u32 = 4;
     pub const support_radius: u32 = 28;
     pub const maximum_span: u32 = @max(plank_span, reinforced_span);
@@ -452,7 +453,7 @@ pub const Validator = struct {
             if (below != .crushed_stone) return failure(.incompatible_support, below_cell, 0, 0);
         } else {
             if (isSingleRockFoundation(below)) return height(cell, material, .{});
-            if (!below.isReinforced()) return self.platformFailure(.missing_foundation, cell);
+            if (!below.isReinforced() and below != .plain_concrete) return self.platformFailure(.missing_foundation, cell);
         }
         return switch (try self.evaluate(below_cell, below)) {
             .supported => |base| blk: {
@@ -465,7 +466,7 @@ pub const Validator = struct {
     }
 
     fn sameHorizontalFamily(material: BlockType, neighbor: BlockType) bool {
-        return if (material == .planks) neighbor == .planks else neighbor.isReinforced();
+        return if (material.isReinforced()) neighbor.isReinforced() else material == neighbor;
     }
 
     fn immediateFoundation(self: *Validator, cell: Cell, material: BlockType) ReadError!bool {
@@ -725,8 +726,14 @@ pub const Validator = struct {
         if (material.isEarth() or material == .sand) return self.footprint(cell, material);
         if (!material.isWood() and !material.isMineralConstruction()) return .{ .supported = .{} };
         if (material == .crushed_stone) if (try self.crushedColumn(cell)) |rejected| return rejected;
-        if (material == .planks or material.isReinforced()) {
-            const lateral = self.horizontal(cell, material, if (material == .planks) Limits.plank_span else Limits.reinforced_span) catch |err| self.readFailure(err, cell);
+        const lateral_limit: ?u32 = switch (material) {
+            .planks => Limits.plank_span,
+            .plain_concrete => Limits.plain_concrete_span,
+            .rebar, .reinforced_concrete => Limits.reinforced_span,
+            else => null,
+        };
+        if (lateral_limit) |limit| {
+            const lateral = self.horizontal(cell, material, limit) catch |err| self.readFailure(err, cell);
             if (lateral == .supported) return lateral;
             const direct_result = self.direct(cell, material) catch |err| self.readFailure(err, cell);
             // Keep the useful direct-material diagnostic when no lateral route exists.
@@ -1094,8 +1101,8 @@ test "soil and sand footprint rules match every 3x3 gap pattern" {
     }
 }
 
-test "pallets and toolboxes require exactly one eligible real floor and supply no construction support" {
-    for ([_]BlockType{ .pallet, .toolbox }) |fixture_material| {
+test "pallets toolboxes and cement require exactly one eligible real floor and supply no construction support" {
+    for ([_]BlockType{ .pallet, .toolbox, .cement }) |fixture_material| {
         const cell: Cell = .{ 20, 20, 20 };
         for (std.enums.values(BlockType)) |floor| {
             var fixture: Fixture = .{};
@@ -1113,6 +1120,18 @@ test "pallets and toolboxes require exactly one eligible real floor and supply n
         fixture.missing = cell - Cell{ 0, 0, 1 };
         try std.testing.expectEqual(Reason.missing_data, fixture.check(cell, fixture_material).?.reason);
     }
+}
+
+test "cement protects its plank floor from an ineligible replacement" {
+    var fixture: Fixture = .{};
+    defer fixture.deinit();
+    const floor: Cell = .{ 10, 10, 4 };
+    try fixture.put(floor, .planks);
+    try fixture.put(floor + Cell{ 0, 0, 1 }, .cement);
+    const rejected = fixture.check(floor, .snow).?;
+    try std.testing.expectEqual(Reason.would_invalidate_structure, rejected.reason);
+    try std.testing.expectEqual(Reason.incompatible_support, rejected.cause.?);
+    try std.testing.expect(fixture.check(floor, .plain_concrete) == null);
 }
 
 test "loose pallet ordinary dependency survives unregister and protects direct support" {
@@ -1560,6 +1579,41 @@ test "mineral materials share twenty levels and crushed stone has a separate six
     try std.testing.expectEqual(7, crushed.involved_count);
     try std.testing.expectEqualDeep(Cell{ 30, 30, 4 }, crushed.involved[6]);
     try std.testing.expectEqual(Reason.incompatible_support, fixture.check(.{ 10, 10, 24 }, .crushed_stone).?.reason);
+}
+
+test "plain and mixed concrete columns share the mineral limit and reset on a full platform" {
+    for ([_]bool{ false, true }) |mixed| {
+        var fixture: Fixture = .{};
+        defer fixture.deinit();
+        for (4..24) |z| try fixture.put(.{ 10, 10, @intCast(z) }, if (mixed and z % 2 == 0) .reinforced_concrete else .plain_concrete);
+        const top: Cell = .{ 10, 10, 24 };
+        for ([_]BlockType{ .plain_concrete, .reinforced_concrete }) |material| {
+            const rejected = fixture.check(top, material).?;
+            try std.testing.expectEqual(Reason.mineral_height, rejected.reason);
+            try std.testing.expectEqual(21, rejected.actual);
+        }
+        for (21..24) |z| for (9..12) |y| for (9..12) |x| {
+            if (x == 10 and y == 10) continue;
+            try fixture.raw(.{ @intCast(x), @intCast(y), @intCast(z) }, .plain_concrete);
+        };
+        try fixture.put(top, .plain_concrete);
+    }
+}
+
+test "plain concrete spans one step while a reinforced slab bears on its wall for four" {
+    var fixture: Fixture = .{};
+    defer fixture.deinit();
+    try fixture.put(.{ 10, 10, 4 }, .plain_concrete);
+    try fixture.put(.{ 10, 10, 5 }, .plain_concrete);
+    try fixture.put(.{ 10, 11, 5 }, .plain_concrete);
+    const plain = fixture.check(.{ 10, 12, 5 }, .plain_concrete).?;
+    try std.testing.expectEqual(Reason.horizontal_span, plain.reason);
+    try std.testing.expectEqual(1, plain.limit);
+    for (10..15) |x| try fixture.put(.{ @intCast(x), 10, 6 }, .reinforced_concrete);
+    const reinforced = fixture.check(.{ 15, 10, 6 }, .reinforced_concrete).?;
+    try std.testing.expectEqual(Reason.horizontal_span, reinforced.reason);
+    try std.testing.expectEqual(4, reinforced.limit);
+    try std.testing.expect(fixture.check(.{ 15, 10, 6 }, .plain_concrete) != null);
 }
 
 test "a stable platform also restarts the crushed-stone run counter" {

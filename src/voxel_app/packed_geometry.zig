@@ -305,8 +305,8 @@ fn testWarehouse(allocator: std.mem.Allocator, material: voxel.BlockType, stock:
 
 test "packed external faces cull across chunks and keep irregular cargo in two batches" {
     const allocator = std.testing.allocator;
-    for ([_]voxel.BlockType{ .dirt, .toolbox, .country_road_adaptive, .pallet }) |material| {
-        const cube = material == .dirt or material == .toolbox;
+    for ([_]voxel.BlockType{ .dirt, .toolbox, .cement, .plain_concrete, .country_road_adaptive, .pallet }) |material| {
+        const cube = material != .country_road_adaptive and material != .pallet;
         var cache = try testWarehouse(allocator, material, 150, 25);
         defer cache.deinit(allocator);
         var faces: usize = 0;

@@ -29,13 +29,13 @@ fn getUv(side: u32, vertex_index: u32, block_type: u32) -> vec2f {
         }
         case 10:         { /* planks */ shift = vec2(4.0, 0.0); }
         case 11:         { /* rebar: existing metal atlas tile */ shift = vec2(6.0, 1.0); }
-        case 12:         { /* reinforced concrete: existing stone atlas tile */ shift = vec2(1.0, 0.0); }
+        case 12, 26:     { /* reinforced and plain concrete use the stone atlas tile */ shift = vec2(1.0, 0.0); }
         case 13:         { /* country road */ shift = vec2(0.0, 1.0); }
         case 14, 255:    { /* adaptive country road */ shift = vec2(4.0, 0.0); }
         case 15:         { /* opaque foliage */ shift = vec2(2.0, 0.0); }
         case 16, 17, 19, 20: { /* geological rock */ shift = vec2(1.0, 0.0); }
         case 18:         { /* cohesive clay */ shift = vec2(2.0, 0.0); }
-        case 24:         { /* toolbox artwork uses local UVs */ shift = vec2(0.0, 0.0); }
+        case 24, 25:     { /* toolbox and cement artwork use local UVs */ shift = vec2(0.0, 0.0); }
         case 21:         { /* yellow climate cover */
             shift = select(vec2(2.0, 0.0), vec2(12.0, 12.0), side == 5u);
         }

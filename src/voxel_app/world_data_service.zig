@@ -8522,7 +8522,7 @@ const ReadContext = struct {
         // it: admission and subsequent writers already proved that obligation.
         // Keep immutable and owner guards, without an outside structural read.
         if (replacement == .none and self.state.zones.isTopLayerSource(block)) return null;
-        // An eligible replacement preserves any pallet or toolbox support without needing
+        // An eligible replacement preserves direct fixture support without needing
         // to read the cell above. This is the common construction fill path.
         if (!replacement.canSupportPallet() and block[2] + 1 < self.state.layout.size_in_blocks[2]) {
             var above = block;
@@ -12559,9 +12559,9 @@ test "player transfers own inventory across checkpoints saves and game restarts"
     try std.testing.expectEqual(@as(u8, @backingInt(rules.BlockType.crushed_stone)), chunk.blocks[15 * 1024 + 10 * 32 + 10]);
 }
 
-test "raw resource public mining preserves same type through zones retries placement and warehouse saves" {
+test "raw resources and workbench materials preserve same type through mining placement and warehouse saves" {
     const a = std.testing.allocator;
-    for ([_]rules.BlockType{ .metal_ore, .limestone, .clay, .coal }) |resource| {
+    for ([_]rules.BlockType{ .metal_ore, .limestone, .clay, .coal, .cement, .plain_concrete }) |resource| {
         const f = try PersistenceFixture.init(.{});
         defer f.deinit();
         f.service.destroy();
@@ -12570,8 +12570,10 @@ test "raw resource public mining preserves same type through zones retries place
         const zoned: [3]u32 = .{ 5, 5, 40 };
         const occupied_target: [3]u32 = .{ 6, 5, 40 };
         const pallet: [3]u32 = .{ 12, 10, 40 };
-        for ([_][3]u5{ .{ 4, 5, 8 }, .{ 5, 5, 8 }, .{ 6, 5, 8 } }) |cell|
+        for ([_][3]u5{ .{ 4, 5, 8 }, .{ 5, 5, 8 }, .{ 6, 5, 8 } }) |cell| {
             blocks[transformations.index(cell)] = @backingInt(resource);
+            blocks[transformations.index(.{ cell[0], cell[1], cell[2] - 1 })] = @backingInt(rules.BlockType.limestone);
+        }
         blocks[transformations.index(.{ 12, 10, 8 })] = @backingInt(rules.BlockType.pallet);
         blocks[transformations.index(.{ 12, 10, 7 })] = @backingInt(rules.BlockType.stone);
         const metadata = try format.encodeMetadata(a, .{});
@@ -30397,7 +30399,7 @@ test "toolbox public placement recovery warehouse transfer and save reopen retai
     try std.testing.expectEqual(rules.BlockType.toolbox, recovered.player_inventory.?.material.?);
     try std.testing.expectEqual(.already_removed, try PersistenceFixture.operation(client, .{ .block = cell, .action = .remove }));
     try std.testing.expectEqual(.constraint_violation, try PersistenceFixture.operation(client, .{ .block = .{ 10, 10, 50 }, .action = .{ .put = .toolbox }, .player = .{ .id = 1, .expected_sequence = 0 } }));
-    // The exact last option exposed by the ordinary warehouse chooser is stored.
+    // The toolbox option exposed by the ordinary warehouse chooser is stored.
     const chosen = @import("warehouse_tool.zig").materials[15];
     try std.testing.expectEqual(rules.BlockType.toolbox, chosen);
     var viewpoint: [3]f64 = undefined;
@@ -30444,6 +30446,47 @@ test "toolbox public placement recovery warehouse transfer and save reopen retai
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
     try f.reopen();
     try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.toolbox)), f.service.restoredPlayer(1).?.inventory);
+}
+
+test "cement placed from inventory protects and releases a plank floor after reload" {
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    var client = try f.service.createClient();
+    client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+    const floor: [3]u32 = .{ 10, 10, 48 };
+    const cell: [3]u32 = .{ 10, 10, 49 };
+    const source: [3]u32 = .{ 12, 10, 48 };
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = floor, .action = .{ .put = .planks } }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = source, .action = .{ .put = .cement } }));
+    const player: @FieldType(BlockOperation, "player") = .{ .id = 1, .expected_sequence = 0 };
+    const mined = try PersistenceFixture.operationResult(client, .{ .block = source, .action = .remove, .player = .{ .id = 1, .expected_sequence = 2 } });
+    try std.testing.expectEqual(.success, mined.status);
+    try std.testing.expectEqual(@as(?rules.BlockType, .cement), mined.player_inventory.?.material);
+    const placed = try PersistenceFixture.operationResult(client, .{ .block = cell, .action = .{ .put = .cement }, .player = player });
+    try std.testing.expectEqual(.success, placed.status);
+    try std.testing.expectEqual(null, placed.player_inventory.?.material);
+    const stacked = try PersistenceFixture.operationResult(client, .{ .block = .{ 10, 10, 50 }, .action = .{ .put = .cement } });
+    try std.testing.expectEqual(.constraint_violation, stacked.status);
+    const protected = try PersistenceFixture.operationResult(client, .{ .block = floor, .action = .remove });
+    try std.testing.expectEqual(.constraint_violation, protected.status);
+    try std.testing.expectEqual(rules.Reason.would_remove_support, protected.failure.?.reason);
+
+    const zone: extraction_zone_commands.Registration = .{ .bounds = .{ .min = floor, .size = .{ 1, 1, 1 } } };
+    const zone_command = try client.tryRegisterExtractionZone(zone);
+    try std.testing.expectEqual(.would_remove_support, (try PersistenceFixture.waitZoneResult(client, zone_command.command, zone)).status);
+    try std.testing.expect(client.acknowledgeExternalCommand(zone_command.command));
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    try std.testing.expectEqual(null, f.service.restoredPlayer(1).?.inventory);
+    client = try f.service.createClient();
+    const recovered = try PersistenceFixture.operationResult(client, .{ .block = cell, .action = .remove, .player = player });
+    try std.testing.expectEqual(.success, recovered.status);
+    try std.testing.expectEqual(@as(?rules.BlockType, .cement), recovered.mined_type);
+    try std.testing.expectEqual(@as(?rules.BlockType, .cement), recovered.player_inventory.?.material);
+    try std.testing.expectEqual(.already_removed, try PersistenceFixture.operation(client, .{ .block = cell, .action = .remove }));
+    const freed = try PersistenceFixture.operationResult(client, .{ .block = floor, .action = .remove });
+    try std.testing.expectEqual(.success, freed.status);
+    try std.testing.expectEqual(@as(?rules.BlockType, .planks), freed.mined_type);
 }
 
 test "toolbox authority ordinary and blueprint support reject the fixture and accept real lateral planks" {
