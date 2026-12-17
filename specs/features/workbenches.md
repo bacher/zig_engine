@@ -80,6 +80,9 @@ in the warehouse-balancing feature were specified for transfers **between wareho
   valid candidate whose claims are compatible with existing registrations and with those
   already accepted from the same event. A skipped candidate keeps its ordinary blocks.
   Chunk loading order and the player's viewpoint do not affect the outcome.
+  If the world reaches its workbench record limit, register candidates in the same
+  order up to that limit. The remaining patterns stay ordinary terrain and the
+  construction site completes.
 
   Preserve normal building support rules outside the claim. Unregister releases its claims
   and leaves exactly the original three members in place. That pattern stays unregistered

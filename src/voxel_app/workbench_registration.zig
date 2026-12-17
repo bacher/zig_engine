@@ -44,6 +44,12 @@ pub const Geometry = struct {
         return move(layout, self.middle, self.offset(right, forward, up));
     }
 
+    pub fn fromToolbox(layout: *const WorldLayout, toolbox: Cell, front: Front) ?Geometry {
+        const direction = front.direction();
+        const middle = move(layout, toolbox, .{ direction[1], -direction[0], 0 }) orelse return null;
+        return .{ .middle = middle, .front = front };
+    }
+
     pub fn input(self: Geometry, layout: *const WorldLayout) Cell {
         return self.cell(layout, -2, 0, 0).?;
     }
@@ -80,14 +86,14 @@ pub const Geometry = struct {
     }
 };
 
-const Requirement = enum {
+pub const Requirement = enum {
     plank,
     toolbox,
     floor,
     aisle,
     clearance,
 
-    fn matches(self: Requirement, material: BlockType) bool {
+    pub fn matches(self: Requirement, material: BlockType) bool {
         return switch (self) {
             .plank => material == .planks,
             .toolbox => material == .toolbox,
@@ -156,6 +162,7 @@ pub const State = struct {
     chunks: std.AutoHashMapUnmanaged(u32, std.DoublyLinkedList) = .empty,
     max_id: Id = 0,
     revision: u64 = 0,
+    record_limit: usize = max_entries,
 
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
         var entries = self.records.valueIterator();
@@ -411,24 +418,32 @@ pub const Plan = struct {
         var iterator = candidates.keyIterator();
         for (ordered) |*geometry| geometry.* = iterator.next().?.*;
         std.mem.sortUnstable(Geometry, ordered, {}, Geometry.lessThan);
-        self.additions.max_id = state.max_id;
+        const Offer = struct { geometry: Geometry, phase: Phase };
+        var offers: std.ArrayList(Offer) = .empty;
+        defer offers.deinit(scratch);
         for (ordered) |geometry| {
             const prior = state.find(layout, geometry);
             if (prior) |entry| {
                 if (entry.record.phase != .deferred or self.removals.contains(entry.record.id)) continue;
             }
-            const ready = try matches(layout, geometry, view) and view.compatible(view.context, geometry) and
-                state.compatible(layout, geometry) and self.additions.compatible(layout, geometry);
+            const ready = try matches(layout, geometry, view) and view.compatible(view.context, geometry) and state.compatible(layout, geometry);
             const deferred = ready and view.deferred(view.context, geometry);
             if (prior) |entry| {
                 if (deferred) continue;
-                try self.removals.put(allocator, entry.record.id, entry);
+                try self.removePattern(allocator, entry);
             }
-            if (!ready) continue;
-            // A deferred pattern gets a fresh identity when it first registers.
-            const id = try std.math.add(Id, self.additions.max_id, 1);
-            if (state.records.count() + self.additions.records.count() - self.removals.count() >= max_entries) return error.Capacity;
-            try self.additions.restoreEntry(allocator, layout, .{ .id = id, .geometry = geometry, .phase = if (deferred) .deferred else .enabled });
+            if (ready) try offers.append(scratch, .{ .geometry = geometry, .phase = if (deferred) .deferred else .enabled });
+        }
+        self.additions.max_id = state.max_id;
+        const count_after_removals = state.records.count() - self.removals.count();
+        const available = @min(state.record_limit, max_entries) -| count_after_removals;
+        for (offers.items) |offer| {
+            // An exhausted registry leaves the remaining patterns as ordinary
+            // terrain. This never prevents a completed site from handing back.
+            if (self.additions.records.count() == available) break;
+            if (!self.additions.compatible(layout, offer.geometry)) continue;
+            const id = std.math.add(Id, self.additions.max_id, 1) catch break;
+            try self.additions.restoreEntry(allocator, layout, .{ .id = id, .geometry = offer.geometry, .phase = offer.phase });
         }
         try state.reserve(allocator, self.additions.records.count(), self.additions.chunks.count());
     }
@@ -438,8 +453,12 @@ pub const Plan = struct {
         while (refs.next()) |entry| {
             if (entry.record.registered()) continue;
             const part = entry.record.geometry.requirement(layout.size_in_blocks[0], cell) orelse continue;
-            if (!part.matches(replacement)) try self.removals.put(allocator, entry.record.id, entry);
+            if (!part.matches(replacement)) try self.removePattern(allocator, entry);
         }
+    }
+
+    pub fn removePattern(self: *Plan, allocator: std.mem.Allocator, entry: *Entry) !void {
+        try self.removals.put(allocator, entry.record.id, entry);
     }
 
     pub fn commit(self: *Plan, state: *State, allocator: std.mem.Allocator) void {
