@@ -62,7 +62,7 @@ pub const Plan = struct {
     outbound: RouteSearch = .{},
     next: jobs.Direction = .outbound,
     food: production.Food = .unlimited,
-    earlier_warehouse: ?warehouse_hauls.FinishedOfferQuery = null,
+    earlier_warehouse: ?warehouse_hauls.EarlierWarehouse = null,
 
     pub fn direction(self: *Plan) ?jobs.Direction {
         const inbound = self.inbound.more();
@@ -417,6 +417,15 @@ pub const Scheduler = struct {
             }
         }
         const entry = self.first(.ready) orelse return null;
+        self.move(entry, .idle);
+        return entry;
+    }
+
+    pub fn takeComparisonOwner(self: *Scheduler, owner: workbenches.Id) ?*Entry {
+        const plan = self.plans.getPtr(owner) orelse return null;
+        if (plan.outbound.chosen == null) return null;
+        const entry = (self.benches orelse return null).records.get(owner) orelse return null;
+        if (entry.record.phase != .enabled or entry.freight_queue != .ready) return null;
         self.move(entry, .idle);
         return entry;
     }

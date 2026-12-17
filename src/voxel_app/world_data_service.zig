@@ -5733,22 +5733,36 @@ pub const WorldDataService = struct {
         const freight = &self.workbench_freight;
         freight.wake_first = !freight.wake_first;
         if (freight.wake_first and freight.stepWake(state.time)) return;
-        const entry = freight.takeReady(state.time) orelse {
+        const hauls = &self.warehouse_haul_opportunities;
+        const resuming = if (hauls.finishedOfferOwner()) |owner| retained: {
+            if (freight.takeComparisonOwner(owner)) |entry| break :retained entry;
+            hauls.releaseFinishedOffer(owner);
+            break :retained null;
+        } else null;
+        const entry = resuming orelse freight.takeReady(state.time) orelse {
             _ = freight.stepWake(state.time);
             return;
         };
         const bench = workbench_freight_scheduler.Scheduler.identity(&state.warehouses, entry);
         const plan = freight.preparePlan(state.liveAllocator(self.allocator), entry, state.time, state.workbench_food) catch |err| {
+            hauls.releaseFinishedOffer(entry.record.id);
             self.noteWorkbenchFreightAttempt(bench, workbenchFreightError(err));
             return;
         };
-        const direction = plan.direction() orelse {
+        const direction = if (resuming != null and plan.outbound.chosen != null) .outbound else plan.direction() orelse {
+            hauls.releaseFinishedOffer(entry.record.id);
             if (plan.waitsForFood()) freight.wait(entry, .food) else freight.finishPlan(entry);
             return;
         };
         switch (freight.stepRoute(&state.warehouses, entry, plan, direction, state.time)) {
-            .pending => freight.changed(entry, state.time),
-            .inbound => |candidate| self.stepMatchedWorkbenchInbound(entry, candidate),
+            .pending => {
+                hauls.releaseFinishedOffer(entry.record.id);
+                freight.changed(entry, state.time);
+            },
+            .inbound => |candidate| {
+                hauls.releaseFinishedOffer(entry.record.id);
+                self.stepMatchedWorkbenchInbound(entry, candidate);
+            },
             .outbound => |offer| self.stepMatchedWorkbenchOutbound(entry, plan, offer),
         }
     }
@@ -5772,27 +5786,32 @@ pub const WorldDataService = struct {
     fn stepMatchedWorkbenchOutbound(self: *WorldDataService, entry: *workbench.Entry, plan: *workbench_freight_scheduler.Plan, proposed: workbench_freight_scheduler.Outbound) void {
         const state = &self.worker_state;
         const freight = &self.workbench_freight;
+        const hauls = &self.warehouse_haul_opportunities;
+        const owner = entry.record.id;
         const target = state.warehouses.get(proposed.destination).?;
         var selected = proposed;
         if (target.demand() == 1) {
             const competition = freight.earlierOutboundStep(state.liveAllocator(self.allocator), &state.warehouses, target, state.time, state.workbench_food, proposed.arrival_ms) catch |err| {
+                hauls.releaseFinishedOffer(owner);
                 self.noteWorkbenchFreightAttempt(workbench_freight_scheduler.Scheduler.identity(&state.warehouses, entry), workbenchFreightError(err));
                 return;
             };
             switch (competition) {
                 .pending => {
+                    hauls.releaseFinishedOffer(owner);
                     freight.changed(entry, state.time);
                     return;
                 },
                 .earlier => |offer| selected = offer,
                 .ready => {},
             }
-            const warehouse = self.warehouse_haul_opportunities.stepEarlierFinishedOffer(&state.warehouses, target, state.time.milliseconds, selected.arrival_ms, &plan.earlier_warehouse, &freight.stats.examinations);
+            const warehouse = hauls.stepEarlierFinishedOffer(&state.warehouses, owner, target, state.time.milliseconds, selected.arrival_ms, &plan.earlier_warehouse, &freight.stats.examinations);
             if (warehouse != .ready) {
                 freight.changed(entry, state.time);
                 return;
             }
         }
+        hauls.releaseFinishedOffer(owner);
         const bench = workbench_freight_scheduler.Scheduler.identity(&state.warehouses, selected.entry);
         const result = self.admitAutomaticWorkbenchOutbound(selected);
         self.noteWorkbenchFreightAttempt(bench, result);
@@ -34791,9 +34810,9 @@ test "automatic workbench freight examines a dense yard in one-examination slice
     try std.testing.expectEqual(@as(u64, 1), storage_state.delivery_state.next_id);
 
     var distant: [2]warehouse_state.Identity = undefined;
-    // The first origin shares a bucket with the search region's edge, but
-    // cannot beat the bench. The second is in another part of the world.
-    for (&distant, [_][3]u32{ .{ 228, 43, 113 }, .{ 2048, 2100, 113 } }) |*identity, origin| {
+    // Both origins share a bucket with the search region's edge, but cannot
+    // beat the bench. Both change between every one-examination slice.
+    for (&distant, [_][3]u32{ .{ 228, 43, 113 }, .{ 232, 43, 113 } }) |*identity, origin| {
         const geometry = try warehouse_layout.Geometry.fromMinimum(storage_state.world_size, origin, .{ 1, 1 });
         identity.* = (try storage_state.register(allocator, geometry, .planks)).identity;
         const record = storage_state.getPtr(identity.*).?;
@@ -34828,4 +34847,66 @@ test "automatic workbench freight examines a dense yard in one-examination slice
     try std.testing.expect(delivery.intent.destination.eql(receiver.identity));
     try std.testing.expect(delivery.work == .workbench_haul);
     try std.testing.expectEqual(@as(u8, 3), entry.record.production.output.len);
+}
+
+test "automatic workbench freight releases an interrupted receiver comparison" {
+    const allocator = std.testing.allocator;
+    const materials: []const rules.BlockType = &.{ .planks, .cement };
+    const recipes: []const workbench_production.RecipeId = &.{ .planks, .cement };
+    const ingredients: []const rules.BlockType = &.{ .tree_trunk, .clay };
+    for ([_]enum { stop, take_output }{ .stop, .take_output }) |interruption| {
+        var fixture: WarehouseAuthorityFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const service = &fixture.service;
+        const storage_state = &service.worker_state.warehouses;
+        const hauls = &service.warehouse_haul_opportunities;
+        hauls.* = try .init(allocator, 8);
+        defer hauls.deinit(allocator);
+
+        var receivers: [2]warehouse_state.Identity = undefined;
+        for (materials, &receivers, [_]u32{ 70, 420 }) |material, *identity, x| {
+            const geometry = try warehouse_layout.Geometry.fromMinimum(storage_state.world_size, .{ x, 100, 113 }, .{ 1, 1 });
+            identity.* = (try storage_state.registerWithRole(allocator, geometry, material, .requesting)).identity;
+            const record = storage_state.getPtr(identity.*).?;
+            try record.put(material, 3);
+            service.notifyWarehouseChanged(record.*);
+        }
+        var benches: [2]workbench.Identity = undefined;
+        for (&benches, materials, recipes, ingredients, [_]u32{ 30, 380 }) |*identity, material, recipe, ingredient, x| {
+            identity.* = try WorkbenchTest.assemble(service, .{ .middle = .{ x, 100, 113 }, .front = .north });
+            try service.trySelectWorkbenchRecipe(identity.*, recipe);
+            try service.tryDepositWorkbenchInput(identity.*, ingredient);
+            const entry = try service.activeWorkbench(identity.*);
+            var production = entry.record.production;
+            production.output = .{ .materials = .{ material, .none, .none, .none }, .len = 1 };
+            service.commitWorkbenchProduction(entry, production);
+        }
+        const budget: quarry_scheduler.Budget = .{ .examinations = 1, .starts = 1 };
+        for (0..200) |_| {
+            if (hauls.finishedOfferOwner() != null) break;
+            service.processWorkbenchFreightScheduling(budget);
+        }
+        const owner = hauls.finishedOfferOwner() orelse return error.TestExpectedPendingComparison;
+        const interrupted: usize = if (benches[0].id == owner) 0 else 1;
+        const waiting = 1 - interrupted;
+        try std.testing.expectEqual(benches[interrupted].id, owner);
+        try std.testing.expectEqual(@as(u64, 1), storage_state.delivery_state.next_id);
+        switch (interruption) {
+            .stop => try service.trySetWorkbenchEnabled(benches[interrupted], false),
+            .take_output => try std.testing.expectEqual(materials[interrupted], try service.tryTakeWorkbenchOutput(benches[interrupted], 0)),
+        }
+        try std.testing.expectEqual(owner, hauls.finishedOfferOwner().?);
+        for (0..200) |_| {
+            if (storage_state.delivery_state.next_id != 1) break;
+            const examined = service.workbench_freight.stats.examinations;
+            service.processWorkbenchFreightScheduling(budget);
+            try std.testing.expect(service.workbench_freight.stats.examinations - examined <= 1);
+        }
+        try std.testing.expectEqual(@as(u64, 2), storage_state.delivery_state.next_id);
+        const delivery = storage_state.delivery_state.records.get(1).?;
+        try std.testing.expect(delivery.intent.destination.eql(receivers[waiting]));
+        try std.testing.expectEqual(@as(u16, 0), storage_state.get(receivers[interrupted]).?.incoming);
+        try std.testing.expect(hauls.finishedOfferOwner() == null);
+    }
 }

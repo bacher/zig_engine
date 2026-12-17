@@ -40,37 +40,23 @@ pub const StockCandidate = struct { start: jobs.Start, proof: balance.NeighborPr
 pub const StockPreference = struct { preferred: bool, examinations: usize };
 pub const StockPreferenceStep = union(enum) { pending, preferred: StockCandidate, rejected: StockCandidate };
 pub const StockQuery = struct { source: Identity, cursor: usize = 0, pending: u64 = 0, minimum: usize = 0 };
-pub const FinishedOfferQuery = struct {
+pub const EarlierWarehouse = struct {
+    destination: Identity,
+    material: warehouses.BlockType,
+    source: Identity,
+};
+pub const FinishedOfferStep = enum { pending, earlier, ready };
+
+/// The executor advances one earlier-warehouse comparison at a time. Stock
+/// events can invalidate its actual search sphere without retaining a history
+/// of edits or visiting other benches' plans.
+const FinishedOfferScan = struct {
+    owner: u64,
     destination: Identity,
     material: warehouses.BlockType,
     duration_ms: u64,
-    revision: u64,
     centres: balance.Query,
-    earlier: ?Identity = null,
     next_ready_ms: ?u64 = null,
-};
-pub const FinishedOfferStep = enum { pending, earlier, ready };
-const FinishedOfferBucket = struct {
-    location: geometry.Cell,
-    material: warehouses.BlockType,
-
-    fn of(record: warehouses.Record) FinishedOfferBucket {
-        return .{ .location = geometry.spatialBucket(record.geometry.origin), .material = record.material };
-    }
-};
-const FinishedOfferChanges = struct {
-    members: usize = 0,
-    revision: u64 = 0,
-    previous_origin_revision: u64 = 0,
-    origin: ?geometry.Cell = null,
-
-    fn mark(self: *FinishedOfferChanges, origin: geometry.Cell, revision: u64) void {
-        if (self.origin == null or !std.meta.eql(self.origin.?, origin)) {
-            self.previous_origin_revision = self.revision;
-            self.origin = origin;
-        }
-        self.revision = revision;
-    }
 };
 pub const StockStep = union(enum) { candidate: StockCandidate, skipped, discovering, done };
 pub const ProviderQuery = struct { destination: Identity, cursor: usize = 0, pending: u64 = 0, offer_revision: ?u64 = null, best: ?Identity = null };
@@ -211,8 +197,7 @@ pub const Scheduler = struct {
     source_roles: []u64 = &.{},
     source_counts: [256][2]u16 = @splat(@splat(0)),
     ready_requesters: [256]u16 = @splat(0),
-    finished_offer_buckets: std.AutoHashMapUnmanaged(FinishedOfferBucket, FinishedOfferChanges) = .empty,
-    finished_offer_revision: u64 = 0,
+    finished_offer_scan: ?FinishedOfferScan = null,
     by_id: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     free: std.ArrayList(u32) = .empty,
     queues: [6]Queue = @splat(.{}),
@@ -257,7 +242,6 @@ pub const Scheduler = struct {
         self.source_roles = try a.alloc(u64, 256 * 2 * self.words);
         @memset(self.source_roles, 0);
         try self.by_id.ensureTotalCapacity(a, @intCast(limit));
-        try self.finished_offer_buckets.ensureTotalCapacity(a, @intCast(limit));
         try self.free.ensureTotalCapacity(a, limit);
         try self.deadlines.ensureTotalCapacity(a, limit);
         var remaining = limit;
@@ -274,14 +258,12 @@ pub const Scheduler = struct {
         a.free(self.ranking_dirty);
         a.free(self.source_roles);
         self.by_id.deinit(a);
-        self.finished_offer_buckets.deinit(a);
         self.free.deinit(a);
         self.deadlines.deinit(a);
         self.* = .{};
     }
     pub fn estimatedOwnedBytes(self: *const Scheduler) usize {
-        return self.nodes.len * @sizeOf(Node) + (self.forward.len + self.reverse.len + self.ranking_dirty.len + self.source_roles.len) * @sizeOf(u64) + self.free.capacity * @sizeOf(u32) + self.deadlines.capacity * @sizeOf(u32) + self.by_id.capacity() * (@sizeOf(u64) + @sizeOf(u32) + 1) +
-            self.finished_offer_buckets.capacity() * (@sizeOf(FinishedOfferBucket) + @sizeOf(FinishedOfferChanges) + 1);
+        return self.nodes.len * @sizeOf(Node) + (self.forward.len + self.reverse.len + self.ranking_dirty.len + self.source_roles.len) * @sizeOf(u64) + self.free.capacity * @sizeOf(u32) + self.deadlines.capacity * @sizeOf(u32) + self.by_id.capacity() * (@sizeOf(u64) + @sizeOf(u32) + 1);
     }
     fn queue(self: *Scheduler, wait: Wait) *Queue {
         return &self.queues[@backingInt(wait)];
@@ -426,7 +408,6 @@ pub const Scheduler = struct {
         const node = &self.nodes[slot];
         const before = node.record;
         if (before != null and std.meta.eql(before.?, record)) return;
-        self.moveFinishedOfferBucket(before, record);
         if (before) |old| if (old.role == .requesting and directedReceiverReady(old)) {
             self.ready_requesters[@backingInt(old.material)] -= 1;
         };
@@ -464,6 +445,7 @@ pub const Scheduler = struct {
                     before.?.next_warehouse_dispatch_ms != record.next_warehouse_dispatch_ms));
         if (source_changed or receiving_changed) {
             self.finishedOfferChanged(record);
+            if (before != null and before.?.material != record.material) self.finishedOfferChanged(before.?);
         }
         if (node.deadline_index != nil and before.?.next_warehouse_dispatch_ms != record.next_warehouse_dispatch_ms) self.fixDeadline(node.deadline_index);
         if (source_changed) {
@@ -477,7 +459,7 @@ pub const Scheduler = struct {
         const slot = self.by_id.get(identity.id) orelse return;
         if (self.nodes[slot].record == null or !self.nodes[slot].record.?.identity.eql(identity)) return;
         const before = self.nodes[slot].record.?;
-        self.moveFinishedOfferBucket(before, null);
+        self.finishedOfferChanged(before);
         if (before.role == .requesting and directedReceiverReady(before)) self.ready_requesters[@backingInt(before.material)] -= 1;
         self.sourceChanged(slot, self.nodes[slot].record, null);
         self.removeOffer(slot);
@@ -502,50 +484,20 @@ pub const Scheduler = struct {
         return if (record.identity.eql(identity)) record else null;
     }
 
-    fn moveFinishedOfferBucket(self: *Scheduler, previous: ?warehouses.Record, current: ?warehouses.Record) void {
-        const from = if (previous) |record| FinishedOfferBucket.of(record) else null;
-        const to = if (current) |record| FinishedOfferBucket.of(record) else null;
-        if (std.meta.eql(from, to)) return;
-        self.finished_offer_revision +%= 1;
-        if (from) |key| {
-            const row = self.finished_offer_buckets.getPtr(key).?;
-            row.members -= 1;
-            if (row.members == 0) {
-                _ = self.finished_offer_buckets.remove(key);
-            } else {
-                row.mark(previous.?.geometry.origin, self.finished_offer_revision);
-            }
-        }
-        if (to) |key| {
-            // Each sparse row owns at least one of the preallocated nodes.
-            const result = self.finished_offer_buckets.getOrPutAssumeCapacity(key);
-            if (!result.found_existing) result.value_ptr.* = .{};
-            result.value_ptr.members += 1;
-            result.value_ptr.mark(current.?.geometry.origin, self.finished_offer_revision);
-        }
-    }
-
     fn finishedOfferChanged(self: *Scheduler, record: warehouses.Record) void {
-        const row = self.finished_offer_buckets.getPtr(FinishedOfferBucket.of(record)) orelse return;
-        self.finished_offer_revision +%= 1;
-        row.mark(record.geometry.origin, self.finished_offer_revision);
+        const scan = if (self.finished_offer_scan) |*active| active else return;
+        if (record.material != scan.material) return;
+        const world_width = scan.centres.index.world_width;
+        const center = geometry.warehouseCenter(world_width, record.geometry);
+        if (geometry.distanceSquared(world_width, center, scan.centres.center) <= scan.centres.radius_squared) self.finished_offer_scan = null;
     }
 
-    fn finishedOfferScopeChanged(self: *const Scheduler, world: geometry.Cell, center: geometry.Center, material: warehouses.BlockType, radius: i64, seen: u64) bool {
-        if (self.finished_offer_revision == seen) return false;
-        // Keys use registration origins, which are within four metres of
-        // their centers even when a warehouse spans the wrapped seam.
-        const padded_radius = radius + 8;
-        const nearby = geometry.BucketRange.init(world, center, padded_radius);
-        const squared: u128 = @as(u128, @intCast(padded_radius)) * @as(u128, @intCast(padded_radius));
-        for (0..nearby.len()) |i| {
-            const row = self.finished_offer_buckets.get(.{ .location = nearby.at(i), .material = material }) orelse continue;
-            if (row.revision <= seen) continue;
-            // One changed origin, however often edited, can be checked
-            // exactly. A second unseen origin may have been in reach.
-            if (row.previous_origin_revision > seen or geometry.distanceSquared(world[0], center, geometry.cellCenter(row.origin.?)) <= squared) return true;
-        }
-        return false;
+    pub fn finishedOfferOwner(self: *const Scheduler) ?u64 {
+        return if (self.finished_offer_scan) |scan| scan.owner else null;
+    }
+
+    pub fn releaseFinishedOffer(self: *Scheduler, owner: u64) void {
+        if (self.finishedOfferOwner() == owner) self.finished_offer_scan = null;
     }
 
     pub fn stockClaimants(_: *const Scheduler, source: Identity) StockQuery {
@@ -626,45 +578,55 @@ pub const Scheduler = struct {
     /// Bench deliveries compete only for a receiver's last unit. The
     /// approach radius bounds the supplier centers that could have a shorter
     /// haul, including the offset from each center to its side access cell.
-    pub fn stepEarlierFinishedOffer(self: *const Scheduler, storage: *const warehouses.State, destination: warehouses.Record, now_ms: u64, before_ms: u64, query: *?FinishedOfferQuery, examinations: *u64) FinishedOfferStep {
-        if (before_ms <= now_ms or self.by_id.count() == 0) return .ready;
+    pub fn stepEarlierFinishedOffer(self: *Scheduler, storage: *const warehouses.State, owner: u64, destination: warehouses.Record, now_ms: u64, before_ms: u64, retained: *?EarlierWarehouse, examinations: *u64) FinishedOfferStep {
+        if (before_ms <= now_ms or self.by_id.count() == 0) {
+            self.releaseFinishedOffer(owner);
+            return .ready;
+        }
         const duration_ms = before_ms - now_ms;
-        const center = geometry.warehouseCenter(storage.world_size[0], destination.geometry);
-        const radius: i64 = @intCast(2 * (duration_ms / 500 + 16));
-        if (query.*) |*existing| {
-            if (!existing.destination.eql(destination.identity) or existing.material != destination.material or existing.duration_ms != duration_ms or
-                self.finishedOfferScopeChanged(storage.world_size, center, destination.material, radius, existing.revision) or
-                (existing.next_ready_ms != null and existing.next_ready_ms.? <= now_ms))
-            {
-                query.* = null;
-            } else if (existing.earlier) |source| {
-                existing.revision = self.finished_offer_revision;
+        if (retained.*) |offer| {
+            retained.* = null;
+            if (offer.destination.eql(destination.identity) and offer.material == destination.material) {
                 examinations.* +|= 1;
-                if (self.finishedOfferEarlier(storage, destination, source, now_ms, duration_ms, &existing.next_ready_ms)) return .earlier;
-                query.* = null;
+                var next_ready_ms: ?u64 = null;
+                if (self.finishedOfferEarlier(storage, destination, offer.source, now_ms, duration_ms, &next_ready_ms)) {
+                    retained.* = offer;
+                    return .earlier;
+                }
                 return .pending;
-            } else {
-                existing.revision = self.finished_offer_revision;
             }
         }
-        if (query.* == null) {
-            const radius_wide: u128 = @intCast(radius);
-            query.* = .{
+        if (self.finished_offer_scan) |*scan| {
+            if (scan.owner != owner) return .pending;
+            if (!scan.destination.eql(destination.identity) or scan.material != destination.material or scan.duration_ms != duration_ms or
+                (scan.next_ready_ms != null and scan.next_ready_ms.? <= now_ms))
+            {
+                self.finished_offer_scan = null;
+                return .pending;
+            }
+        } else {
+            const center = geometry.warehouseCenter(storage.world_size[0], destination.geometry);
+            const radius: u128 = 2 * @as(u128, duration_ms / 500 + 16);
+            self.finished_offer_scan = .{
+                .owner = owner,
                 .destination = destination.identity,
                 .material = destination.material,
                 .duration_ms = duration_ms,
-                .revision = self.finished_offer_revision,
-                .centres = storage.balance_topology.queryCenters(center, radius_wide * radius_wide),
+                .centres = storage.balance_topology.queryCenters(center, radius * radius),
             };
         }
-        const pending = &query.*.?;
+        const pending = &self.finished_offer_scan.?;
         examinations.* +|= 1;
         switch (pending.centres.step()) {
-            .done => return .ready,
-            .invalidated => query.* = null,
+            .done => {
+                self.finished_offer_scan = null;
+                return .ready;
+            },
+            .invalidated => self.finished_offer_scan = null,
             .skipped => {},
             .found => |node| if (self.finishedOfferEarlier(storage, destination, node.identity, now_ms, duration_ms, &pending.next_ready_ms)) {
-                pending.earlier = node.identity;
+                retained.* = .{ .destination = destination.identity, .material = destination.material, .source = node.identity };
+                self.finished_offer_scan = null;
                 return .earlier;
             },
         }
@@ -3469,14 +3431,14 @@ test "warehouse earlier freight offer sees a nearby supplier restocked behind it
     defer world.deinit();
     const source = try world.add(80, 100, .{ 1, 1 }, .providing, 0);
     const target = try world.add(100, 100, .{ 1, 1 }, .requesting, 3);
-    var query: ?FinishedOfferQuery = null;
+    var earlier: ?EarlierWarehouse = null;
     var examined: u64 = 0;
     const destination = world.storage.get(target).?;
-    try std.testing.expectEqual(.pending, world.scheduler.stepEarlierFinishedOffer(&world.storage, destination, 0, 15_000, &query, &examined));
-    const cursor = query.?.centres.cursor;
-    try std.testing.expect(query.?.centres.nodes[cursor - 1].identity.eql(source));
+    try std.testing.expectEqual(.pending, world.scheduler.stepEarlierFinishedOffer(&world.storage, 1, destination, 0, 15_000, &earlier, &examined));
+    const scan = world.scheduler.finished_offer_scan.?;
+    try std.testing.expect(scan.centres.nodes[scan.centres.cursor - 1].identity.eql(source));
     world.setStock(source, 1);
-    try std.testing.expectEqual(.earlier, world.scheduler.stepEarlierFinishedOffer(&world.storage, destination, 0, 15_000, &query, &examined));
-    try std.testing.expectEqual(source, query.?.earlier.?);
+    try std.testing.expectEqual(.earlier, world.scheduler.stepEarlierFinishedOffer(&world.storage, 1, destination, 0, 15_000, &earlier, &examined));
+    try std.testing.expectEqual(source, earlier.?.source);
     try std.testing.expectEqual(@as(u64, 2), examined);
 }
