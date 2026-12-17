@@ -66,6 +66,10 @@ const warehouse_tool_module = @import("warehouse_tool.zig");
 const warehouse_layout = @import("warehouse_layout.zig");
 const warehouse_reach = @import("warehouse_reach.zig");
 const warehouse_recognition = @import("warehouse_recognition.zig");
+const workbench_commands = @import("workbench_commands.zig");
+const workbench_stream = @import("workbench_stream.zig");
+const workbench_tool_module = @import("workbench_tool.zig");
+const workbench_production = @import("workbench_production.zig");
 const packed_geometry = @import("packed_geometry.zig");
 const block_diagnostics = @import("block_diagnostics.zig");
 const block_messages = @import("block_messages.zig");
@@ -167,6 +171,7 @@ const Game = struct {
     cargo_render_instances: std.ArrayList(cargo_renderer.GPU_Instance) = .empty,
     cargo_render_warning: bool = false,
     warehouse_tool: warehouse_tool_module.Tool = .{},
+    workbench_tool: workbench_tool_module.Tool = .{},
     warehouse_subscriptions_dirty: bool = false,
     packed_cache: packed_geometry.Cache = .{},
     packed_extra_pallets: std.ArrayList(u16) = .empty,
@@ -213,6 +218,7 @@ const Game = struct {
         game.blueprint_tool.press.loseFocus();
         game.extraction_click = false;
         game.warehouse_tool.cancelHold();
+        game.workbench_tool.hold = null;
         game.tool_commands.clearRetainingCapacity();
         game.clearBlockFocus();
     }
@@ -230,7 +236,7 @@ const Game = struct {
     }
 
     fn updateGameplayInputBlock(game: *Game) void {
-        game.engine.setGameplayInputBlocked(game.hand_craft_open or game.overlay != .none or game.blueprint_tool.controlsBlocked() or game.warehouse_tool.dialog != null or game.extraction_draft.stage == .confirmation or game.quarry_management_open);
+        game.engine.setGameplayInputBlocked(game.hand_craft_open or game.overlay != .none or game.blueprint_tool.controlsBlocked() or game.warehouse_tool.dialog != null or game.workbench_tool.dialog != null or game.extraction_draft.stage == .confirmation or game.quarry_management_open);
     }
 
     fn openHandCraft(game: *Game) void {
@@ -271,6 +277,7 @@ const Game = struct {
         if (state.inventory_revision > game.block_interaction.inventory_revision) {
             game.block_interaction.observeInventory(.{ .player_id = state.player_id, .material = state.inventory, .revision = state.inventory_revision });
             game.warehouse_tool.cancelHold();
+            game.workbench_tool.hold = null;
         }
     }
 
@@ -427,7 +434,7 @@ const Game = struct {
     }
 
     fn enterExtractionDraft(game: *Game) void {
-        if (game.world == null or game.overlay != .none or game.blueprint_tool.mode != .none or game.blueprint_tool.chooser_open or game.warehouse_tool.dialog != null or game.quarry_management_open) return;
+        if (game.world == null or game.overlay != .none or game.blueprint_tool.mode != .none or game.blueprint_tool.chooser_open or game.warehouse_tool.dialog != null or game.workbench_tool.dialog != null or game.quarry_management_open) return;
         if (game.control_mode != .player) {
             game.block_action_error.show("Extraction zones require player control.", game.engine.time);
             return;
@@ -555,7 +562,7 @@ const Game = struct {
     }
 
     fn openQuarryManagement(game: *Game) void {
-        if (game.world == null or game.overlay != .none or game.blueprint_tool.mode != .none or game.blueprint_tool.chooser_open or game.warehouse_tool.dialog != null or game.extraction_draft.active()) return;
+        if (game.world == null or game.overlay != .none or game.blueprint_tool.mode != .none or game.blueprint_tool.chooser_open or game.warehouse_tool.dialog != null or game.workbench_tool.dialog != null or game.extraction_draft.active()) return;
         if (game.control_mode != .player) {
             game.block_action_error.show("Quarry management requires player control.", game.engine.time);
             return;
@@ -878,11 +885,16 @@ const Game = struct {
         return pressed;
     }
 
-    fn warehouseHit(game: *Game) ?block_targeting.Hit {
+    fn blockHitInReach(game: *Game) ?block_targeting.Hit {
         const world = if (game.world) |*world| world else return null;
         const camera = (game.engine.active_scene orelse return null).camera;
-        const hit = (block_targeting.cast(world, camera.position, camera.forwardDirection()) catch return null) orelse return null;
-        return if (block_targeting.withinReach(world.layout, camera.position, hit.block)) hit else null;
+        return game.reachableContainerHit(block_targeting.cast(world, camera.position, camera.forwardDirection()) catch null);
+    }
+
+    fn reachableContainerHit(game: *Game, aim: ?block_targeting.Hit) ?block_targeting.Hit {
+        const hit = aim orelse return null;
+        const camera = game.engine.active_scene.?.camera;
+        return if (!hit.planned and block_targeting.withinReach(game.layout(), camera.position, hit.block)) hit else null;
     }
 
     fn warehouseActor(game: *Game) warehouse_commands.Actor {
@@ -911,7 +923,7 @@ const Game = struct {
 
     fn openWarehouseInView(game: *Game) void {
         const world = if (game.world) |*world| world else return;
-        const hit = game.warehouseHit() orelse return;
+        const hit = game.blockHitInReach() orelse return;
         switch (world.warehouseOccupancy(hit.block)) {
             .cargo, .member => |record| {
                 game.warehouse_tool.dialog = .{ .management = record.identity };
@@ -1054,11 +1066,10 @@ const Game = struct {
         return true;
     }
 
-    fn updatePlayerWarehouseTool(game: *Game) bool {
+    fn updatePlayerWarehouseTool(game: *Game, hit: ?block_targeting.Hit) bool {
         const world = &game.world.?;
         const interaction = &game.block_interaction;
         if (game.warehouse_tool.pending_player != null) return true;
-        const hit = game.warehouseHit();
         const record: ?@import("warehouse_state.zig").Record = if (hit) |value| switch (world.warehouseOccupancy(value.block)) {
             .cargo, .member => |record| record,
             else => null,
@@ -1088,8 +1099,7 @@ const Game = struct {
         return false;
     }
 
-    fn editWarehouseInView(game: *Game, action: BlockAction) bool {
-        const hit = game.warehouseHit() orelse return false;
+    fn editWarehouseInView(game: *Game, hit: block_targeting.Hit, action: BlockAction) bool {
         const record = switch (game.world.?.warehouseOccupancy(hit.block)) {
             .cargo, .member => |value| value,
             .unknown => return true,
@@ -1262,6 +1272,244 @@ const Game = struct {
         if (zgui.button("Close", .{})) game.closeWarehouseDialog();
     }
 
+    fn workbenchTarget(game: *Game, hit: ?block_targeting.Hit) ?workbench_commands.Target {
+        const cell = (hit orelse return null).block;
+        const world = if (game.world) |*world| world else return null;
+        const target = world.workbenchOccupancy(cell).target() orelse return null;
+        return .{ .identity = target.identity, .aim_cell = cell };
+    }
+
+    fn openWorkbench(game: *Game, target: workbench_commands.Target) void {
+        const tool = &game.workbench_tool;
+        const record = game.world.?.workbenches.record(target.identity) orelse return;
+        tool.dialog = target;
+        tool.recipe_choice = record.production.recipe orelse .planks;
+        tool.error_message = null;
+        game.updateBlueprintInputBlock();
+    }
+
+    fn closeWorkbench(game: *Game) void {
+        game.workbench_tool.close();
+        game.updateBlueprintInputBlock();
+    }
+
+    fn submitWorkbenchAction(game: *Game, action: workbench_commands.Action, inventory_revision: ?u64) ?u64 {
+        const client = game.world_client orelse return null;
+        const camera = (game.engine.active_scene orelse return null).camera;
+        const submission = client.trySubmitWorkbench(.{
+            .actor = .{
+                .player_id = if (game.control_mode == .player) game.player_id else null,
+                .inventory_revision = inventory_revision,
+                .viewpoint = .{ camera.position[0], camera.position[1], camera.position[2] },
+            },
+            .action = action,
+        }) catch return null;
+        return submission.request_id;
+    }
+
+    fn submitWorkbenchManagement(game: *Game, action: workbench_commands.Action) void {
+        const tool = &game.workbench_tool;
+        if (tool.dialog == null or tool.pending_dialog != null) return;
+        const request_id = game.submitWorkbenchAction(action, null) orelse {
+            tool.error_message = workbench_tool_module.message(.busy);
+            return;
+        };
+        tool.pending_dialog = .{ .request_id = request_id };
+        tool.error_message = null;
+    }
+
+    fn previewWorkbenchTransfer(game: *Game, target: workbench_commands.Target, material: ?voxel_chunk_module.BlockType) ?workbench_commands.Transfer {
+        const snapshot = game.world.?.workbenches.snapshot(target.identity) orelse return null;
+        switch (workbench_tool_module.previewTransfer(game.layout(), snapshot, target.aim_cell, material)) {
+            .available => |transfer| return transfer,
+            .rejected => |reason| {
+                game.block_action_error.show(workbench_tool_module.message(reason), game.engine.time);
+                return null;
+            },
+        }
+    }
+
+    fn submitWorkbenchTransfer(game: *Game, transfer: workbench_commands.Transfer, inventory_revision: ?u64) void {
+        const request_id = game.submitWorkbenchAction(.{ .transfer = transfer }, inventory_revision) orelse {
+            game.block_action_error.show(workbench_tool_module.message(.busy), game.engine.time);
+            return;
+        };
+        if (game.control_mode == .player) {
+            game.block_interaction.pending = .{ .request_id = request_id };
+            game.workbench_tool.pending_player = request_id;
+        }
+        game.clearBlockFocus();
+    }
+
+    fn updatePlayerWorkbenchTool(game: *Game, hit: ?block_targeting.Hit) bool {
+        const tool = &game.workbench_tool;
+        const interaction = &game.block_interaction;
+        if (tool.pending_player != null) return true;
+        const target = game.workbenchTarget(hit);
+        if (tool.hold) |*hold| {
+            if (target == null or !std.meta.eql(target.?, hold.transfer.target) or interaction.inventory_revision != hold.inventory_revision) {
+                tool.hold = null;
+                return true;
+            }
+            if (std.math.isFinite(game.engine.frame_delta) and game.engine.frame_delta > 0) hold.elapsed += game.engine.frame_delta;
+            if (hold.elapsed >= workbench_tool_module.transfer_seconds) {
+                const captured = hold.*;
+                tool.hold = null;
+                const current = game.previewWorkbenchTransfer(target.?, interaction.inventory) orelse return true;
+                if (!std.meta.eql(current, captured.transfer)) {
+                    game.block_action_error.show("The workbench contents changed. Try again.", game.engine.time);
+                    return true;
+                }
+                game.submitWorkbenchTransfer(captured.transfer, captured.inventory_revision);
+            }
+            return true;
+        }
+        const aim = target orelse return false;
+        interaction.holding = null;
+        const source = interaction.requested orelse return true;
+        interaction.requested = null;
+        if (interaction.pending != null or game.world.?.pending_operations.items.len != 0) return true;
+        const transfer = game.previewWorkbenchTransfer(aim, interaction.inventory) orelse return true;
+        tool.hold = .{ .source = source, .transfer = transfer, .inventory_revision = interaction.inventory_revision };
+        return true;
+    }
+
+    fn receiveWorkbenchResults(game: *Game) void {
+        const client = game.world_client orelse return;
+        var results: std.ArrayList(workbench_commands.Result) = .empty;
+        defer results.deinit(game.allocator);
+        client.takeWorkbenchResults(&results);
+        for (results.items) |result| {
+            if (!game.commandResultCurrent(result.command)) continue;
+            const cache = &game.world.?.workbenches;
+            const tool = &game.workbench_tool;
+            tool.acknowledgePlayer(result, game.player_id, &game.block_interaction);
+            if (tool.pending_dialog) |pending| if (pending.request_id == result.request_id) {
+                tool.pending_dialog = null;
+                if (pending.active) if (result.rejection) |reason| {
+                    tool.error_message = workbench_tool_module.message(reason);
+                };
+            };
+            var changed = false;
+            if (result.workbench) |snapshot| changed = cache.acceptResult(snapshot);
+            if (result.retired) |identity| {
+                changed = cache.retire(identity, result.revision) or changed;
+                if (tool.dialog) |target| if (std.meta.eql(target.identity, identity) and cache.record(identity) == null) {
+                    game.closeWorkbench();
+                };
+            }
+            if (changed) {
+                if (game.player) |*player| player.terrainChanged();
+                game.clearBlockFocus();
+            }
+            if (result.rejection) |reason| game.block_action_error.show(workbench_tool_module.message(reason), game.engine.time);
+        }
+    }
+
+    fn drawWorkbenchBuffer(title: []const u8, buffer: *const workbench_production.Buffer) void {
+        zgui.text("{s} ({d}/{d})", .{ title, buffer.len, workbench_production.buffer_capacity });
+        if (buffer.len == 0) zgui.textUnformatted("Empty");
+        for (buffer.items(), 0..) |material, index| {
+            if (std.mem.indexOfScalar(voxel_chunk_module.BlockType, buffer.items()[0..index], material) != null) continue;
+            zgui.text("{d} x {s}", .{ buffer.count(material), workbench_tool_module.materialLabel(material) });
+        }
+    }
+
+    fn drawWorkbenchRun(game: *Game, snapshot: workbench_stream.Snapshot) void {
+        const production = &snapshot.record.production;
+        if (production.batch) |batch| {
+            if (batch.waiting_for_output) {
+                zgui.textUnformatted("Waiting for output space");
+                const slots_needed = batch.products.len + production.output.len - workbench_production.buffer_capacity;
+                zgui.text("Output slots needed   {d}", .{slots_needed});
+                return;
+            }
+            const now = if (game.world_data) |service|
+                @import("world_clock.zig").Time{ .milliseconds = service.presentationMilliseconds() }
+            else
+                game.cargo_clock.sample(game.engine.real_time, game.engine.paused) orelse batch.started;
+            const progress = workbench_tool_module.batchProgress(batch, now);
+            zgui.text("{s} batch of {s} • {d:.1} s remaining", .{ if (batch.worker == .player) @as([]const u8, "Player") else "NPC", workbench_tool_module.recipeLabel(batch.recipe), progress.remaining });
+            zgui.progressBar(.{ .fraction = progress.fraction, .w = -1 });
+        } else if (snapshot.record.phase == .enabled and production.recipe != null) {
+            const food: workbench_production.Food = if (snapshot.npc_food_available) .unlimited else .{ .limited = 0 };
+            const worker = production.eligibleWorker(true, food);
+            zgui.textUnformatted(if (worker == .npc) "Ready for automatic production" else if (worker == .player) "Waiting for NPC food" else "Waiting for ingredients");
+        }
+    }
+
+    fn drawWorkbenchUI(game: *Game) void {
+        const tool = &game.workbench_tool;
+        const target = tool.dialog orelse return;
+        const screen = zgui.io.getDisplaySize();
+        const scale = zgui.getStyle().font_scale_dpi;
+        zgui.setNextWindowPos(.{ .x = screen[0] / 2, .y = screen[1] / 2, .pivot_x = 0.5, .pivot_y = 0.5 });
+        zgui.setNextWindowSize(.{ .w = @min(415 * scale, @max(1, screen[0] - 32 * scale)), .h = 0 });
+        _ = zgui.begin("Workbench", .{ .flags = .{ .always_auto_resize = true, .no_collapse = true, .no_saved_settings = true } });
+        defer zgui.end();
+        zgui.pushTextWrapPos(zgui.getCursorPosX() + @max(1, zgui.getContentRegionAvail()[0]));
+        defer zgui.popTextWrapPos();
+
+        const busy = tool.pending_dialog != null;
+        if (game.world.?.workbenches.snapshot(target.identity)) |snapshot| {
+            const record = snapshot.record;
+            const production = &record.production;
+            const enabled = record.phase == .enabled;
+            const camera = game.engine.active_scene.?.camera;
+            const nearby = workbench_stream.withinReach(game.layout(), record, camera.position);
+            zgui.textUnformatted(if (enabled) "Automatic work enabled" else "Automatic work stopped");
+            if (production.recipe) |recipe| zgui.text("Current recipe   {s}", .{workbench_tool_module.recipeLabel(recipe)}) else zgui.textUnformatted("No recipe selected");
+            game.drawWorkbenchRun(snapshot);
+            zgui.separator();
+            drawWorkbenchBuffer("Input on the left", &production.input);
+            if (production.inbound.len != 0) zgui.text("{d} incoming", .{production.inbound.len});
+            drawWorkbenchBuffer("Output on the right", &production.output);
+            if (production.outbound_count != 0) zgui.text("{d} outgoing", .{production.outbound_count});
+            zgui.separator();
+
+            if (zgui.beginCombo("Recipe", .{ .preview_value = workbench_tool_module.recipeLabel(tool.recipe_choice) })) {
+                defer zgui.endCombo();
+                for (std.enums.values(workbench_production.RecipeId)) |recipe| {
+                    if (zgui.selectable(workbench_tool_module.recipeLabel(recipe), .{ .selected = recipe == tool.recipe_choice })) tool.recipe_choice = recipe;
+                }
+            }
+            const recipe = tool.recipe_choice.recipe();
+            for (recipe.inputs) |quantity| zgui.text("Use {d} x {s}", .{ quantity.count, workbench_tool_module.materialLabel(quantity.material) });
+            for (recipe.products) |quantity| zgui.text("Make {d} x {s}", .{ quantity.count, workbench_tool_module.materialLabel(quantity.material) });
+            zgui.text("NPC {d} s and {d} food • Player {d} s", .{ recipe.durationMilliseconds(.npc) / 1000, recipe.npc_food, recipe.durationMilliseconds(.player) / 1000 });
+
+            zgui.beginDisabled(.{ .disabled = busy or !nearby });
+            var recipe_preview = production.*;
+            const can_change = recipe_preview.selectRecipe(enabled, tool.recipe_choice) catch false;
+            zgui.beginDisabled(.{ .disabled = !can_change });
+            if (zgui.button("Apply recipe", .{})) game.submitWorkbenchManagement(.{ .select_recipe = .{ .target = target, .recipe = tool.recipe_choice } });
+            zgui.endDisabled();
+            if (production.recipe != tool.recipe_choice and !can_change) zgui.textUnformatted("To change recipe, stop the workbench, empty its input and let accepted work finish.");
+
+            if (zgui.button(if (enabled) "Stop automatic work" else "Enable automatic work", .{})) game.submitWorkbenchManagement(if (enabled) .{ .stop = target } else .{ .enable = target });
+            const can_work = game.control_mode == .player and workbench_tool_module.workOneBatchAvailable(snapshot);
+            zgui.beginDisabled(.{ .disabled = !can_work });
+            if (zgui.button("Work one batch", .{})) game.submitWorkbenchManagement(.{ .work_one_batch = target });
+            zgui.endDisabled();
+            if (game.control_mode == .spectator) {
+                zgui.textUnformatted("Switch to player control to work a batch.");
+            } else if (!can_work) {
+                zgui.textUnformatted("Manual work is available when the batch is ready and NPC food is short.");
+            }
+
+            const can_unregister = production.canUnregister(enabled);
+            zgui.beginDisabled(.{ .disabled = !can_unregister });
+            if (zgui.button("Unregister workbench", .{})) game.submitWorkbenchManagement(.{ .unregister = target });
+            zgui.endDisabled();
+            if (!can_unregister) zgui.textUnformatted("To unregister, stop the workbench, empty both buffers and let accepted work finish.");
+            zgui.endDisabled();
+            if (!nearby) zgui.textUnformatted(workbench_tool_module.message(.out_of_reach));
+        } else zgui.textUnformatted("Workbench data is unavailable.");
+        if (tool.error_message) |message| zgui.textUnformatted(message);
+        if (busy) zgui.textUnformatted("Waiting for the world to confirm.");
+        if (zgui.button("Close", .{})) game.closeWorkbench();
+    }
+
     fn drawBlueprintUI(game: *Game) void {
         const screen = zgui.io.getDisplaySize();
         const status = game.blueprint_tool.statusMessage(game.engine.real_time);
@@ -1338,7 +1586,7 @@ const Game = struct {
         const draft = &game.extraction_draft;
         const pending = game.extraction_pending != null;
         const status = if (game.engine.real_time < game.extraction_status_until) game.extraction_status else null;
-        const hint = !game.quarry_management_open and game.overlay == .none and game.blueprint_tool.mode == .none and !game.blueprint_tool.chooser_open and game.warehouse_tool.dialog == null and game.control_mode == .player and game.world != null and game.world.?.extraction_claims.count() != 0;
+        const hint = !game.quarry_management_open and game.overlay == .none and game.blueprint_tool.mode == .none and !game.blueprint_tool.chooser_open and game.warehouse_tool.dialog == null and game.workbench_tool.dialog == null and game.control_mode == .player and game.world != null and game.world.?.extraction_claims.count() != 0;
         if (!draft.active() and !pending and status == null and !hint) return;
 
         const screen = zgui.io.getDisplaySize();
@@ -1794,6 +2042,7 @@ const Game = struct {
         game.flushRegionalJobResyncs();
         game.flushConstructionRequests();
         game.receiveWarehouseResults();
+        game.receiveWorkbenchResults();
         game.updateHandCraft();
         game.flushWarehouseSubscriptions();
         // Synchronize blocks first, then resolve local movement against that cache.
@@ -1981,6 +2230,7 @@ const Game = struct {
         game.held_motion.reset();
         game.block_interaction.cancelHold();
         game.warehouse_tool.cancelHold();
+        game.workbench_tool.hold = null;
         game.clearBlockFocus();
         game.jump_requested = false;
         player.resetJumpInput();
@@ -2080,6 +2330,7 @@ const Game = struct {
             return true;
         }
         _ = world.warehouses.acceptSession(package.world_session);
+        _ = world.workbenches.acceptSession(package.world_session);
         _ = game.regional_jobs.acceptSession(package.world_session);
         world.construction_availability = .{ .context = game, .chunk_available = constructionChunkAvailable, .read_revision = constructionReadRevision };
         world.construction_terrain_owner = .{ .context = &game.construction_cache, .terrain_revision = construction_client.Cache.terrainRevision };
@@ -2128,6 +2379,12 @@ const Game = struct {
                 game.allocator.free(references);
                 response.warehouse_refs = null;
                 game.warehouse_subscriptions_dirty = true;
+            }
+            if (response.workbench_refs) |snapshots| {
+                const changed = world.workbenches.installChunk(game.allocator, world.layout, id, token, response.workbench_revision, snapshots) catch return false;
+                game.allocator.free(snapshots);
+                response.workbench_refs = null;
+                if (changed) if (game.player) |*player| player.terrainChanged();
             }
             if (response.pallet_visuals) |indices| {
                 _ = game.packed_cache.installPallets(game.allocator, id, token, response.pallet_visual_revision, indices) catch return false;
@@ -2660,6 +2917,7 @@ const Game = struct {
         _ = game.construction_dirty_chunks.remove(chunk_id);
         game.construction_cache.evictChunk(game.allocator, chunk_id);
         game.world.?.warehouses.removeChunk(game.allocator, chunk_id);
+        game.world.?.workbenches.removeChunk(game.allocator, chunk_id);
         game.world.?.forgetExtractionClaims(chunk_id);
         game.packed_cache.releaseTerrain(game.allocator, chunk_id);
         game.warehouse_subscriptions_dirty = true;
@@ -2680,6 +2938,7 @@ const Game = struct {
         if (!input.focused or input.focus_changed) {
             game.block_interaction.loseFocus();
             game.warehouse_tool.cancelHold();
+            game.workbench_tool.hold = null;
             return;
         }
         if (game.control_mode == .player) {
@@ -2694,9 +2953,13 @@ const Game = struct {
         const world = if (game.world) |*world| world else return;
         interaction.finishReconciliation(world.pending_operations.items);
         const camera = game.engine.active_scene.?.camera;
-        if (game.updatePlayerWarehouseTool()) return;
         const mode = game.blockMode();
-        const target = (block_targeting.findTarget(world, camera.position, camera.forwardDirection(), mode) catch null);
+        const aim = block_targeting.castForMode(world, camera.position, camera.forwardDirection(), mode) catch null;
+        const hit = game.reachableContainerHit(aim);
+        // An existing hold owns the press until completion or cancellation.
+        if (game.warehouse_tool.hold != null and game.updatePlayerWarehouseTool(hit)) return;
+        if (game.updatePlayerWorkbenchTool(hit) or game.updatePlayerWarehouseTool(hit)) return;
+        const target = if (aim) |value| value.terrainTarget(world.layout, camera.position, mode, block_targeting.reach) else null;
         if (interaction.requested) |source| {
             interaction.requested = null;
             // Observer edits may still be reconciling when returning to the player.
@@ -2797,15 +3060,17 @@ const Game = struct {
         if (!input.focused or input.focus_changed) return;
         const world = if (game.world) |*world| world else return;
         const camera = scene.camera;
-        if (game.warehouseHit()) |hit| {
-            if (world.warehouseOccupancy(hit.block) == .cargo or world.warehouseOccupancy(hit.block) == .member) {
+        const mode = game.blockMode();
+        const aim = (block_targeting.castForMode(world, camera.position, camera.forwardDirection(), mode) catch return) orelse return;
+        if (game.reachableContainerHit(aim)) |hit| {
+            const warehouse = world.warehouseOccupancy(hit.block);
+            if (world.workbenchOccupancy(hit.block).target() != null or warehouse == .cargo or warehouse == .member) {
                 scene.highlighted_block = hit.block;
                 return;
             }
         }
-        const mode = game.blockMode();
         const material = game.heldMaterial() orelse game.selected_material;
-        const block = (block_targeting.findTarget(world, camera.position, camera.forwardDirection(), mode) catch return) orelse return;
+        const block = aim.terrainTarget(world.layout, camera.position, mode, block_targeting.reach) orelse return;
         if (mode == .removing) {
             scene.highlighted_block = block;
             return;
@@ -2843,14 +3108,20 @@ const Game = struct {
         const world = if (game.world) |*world| world else return;
         world.last_edit_result = null;
         const camera = game.engine.active_scene.?.camera;
-        if (game.editWarehouseInView(action)) return;
-        const edited_block = (block_targeting.findTarget(world, camera.position, camera.forwardDirection(), switch (action) {
-            .remove => .removing,
-            .place => .putting,
-        }) catch {
+        const mode: block_targeting.Mode = if (action == .place) .putting else .removing;
+        const aim = (block_targeting.castForMode(world, camera.position, camera.forwardDirection(), mode) catch {
             if (DEBUG) std.debug.print("can't target block: chunks aren't received yet\n", .{});
             return;
         }) orelse return;
+        if (game.reachableContainerHit(aim)) |hit| {
+            if (game.workbenchTarget(hit)) |target| {
+                const transfer = game.previewWorkbenchTransfer(target, if (action == .place) action.place else null) orelse return;
+                game.submitWorkbenchTransfer(transfer, null);
+                return;
+            }
+            if (game.editWarehouseInView(hit, action)) return;
+        }
+        const edited_block = aim.terrainTarget(world.layout, camera.position, mode, block_targeting.reach) orelse return;
         if (action == .place) if (game.player) |*player| {
             if (terrain_collision.overlapsBlock(player.body, player.position, game.layout(), edited_block)) {
                 game.block_action_error.show(block_diagnostics.player_overlap_message, game.engine.time);
@@ -3201,12 +3472,13 @@ const Game = struct {
 
     fn updatePackedChunks(game: *Game, updater: anytype) void {
         game.flushPackedChanges();
+        game.packed_cache.syncWorkbenches(game.allocator, game.layout(), &game.world.?.workbenches);
         game.packed_extra_pallets.ensureTotalCapacity(game.allocator, game.world.?.pending_operations.items.len) catch return;
         var iterator = game.packed_cache.chunks.iterator();
         while (iterator.next()) |entry| {
             const id = entry.key_ptr.*;
             const chunk = entry.value_ptr;
-            if (!chunk.terrain_retained and chunk.references.items.len == 0) {
+            if (!chunk.hasSources()) {
                 if (chunk.uploaded) updater.remove(@as(u64, id) + 1);
                 game.packed_cache.remove(game.allocator, id);
                 continue;
@@ -3219,7 +3491,7 @@ const Game = struct {
                 if (game.layout().encodeChunkCoords(coords) != id) continue;
                 game.packed_extra_pallets.appendAssumeCapacity(transformations.index(local));
             }
-            var geometry = packed_geometry.buildReferences(game.allocator, &game.world.?.warehouses, chunk.references.items, game.layout().decodeChunkId(id), chunk.pallets, game.packed_extra_pallets.items, .{ .context = &game.world.?, .material_at = packedPalletMaterial }) catch continue;
+            var geometry = packed_geometry.buildSources(game.allocator, &game.world.?.warehouses, &game.world.?.workbenches, chunk, game.layout(), id, game.packed_extra_pallets.items, .{ .context = &game.world.?, .material_at = packedPalletMaterial }) catch continue;
             defer geometry.deinit(game.allocator);
             if (geometry.bytes() == 0) {
                 if (chunk.uploaded) updater.remove(@as(u64, id) + 1);
@@ -3773,6 +4045,10 @@ fn handleUIKeyPress(game: *Game, key_params: KeyParams) bool {
         if (key_params.key == .escape) game.closeWarehouseDialog();
         return true;
     }
+    if (game.workbench_tool.dialog != null) {
+        if (key_params.key == .escape) game.closeWorkbench();
+        return true;
+    }
     const action: BlueprintTool.Action = switch (key_params.key) {
         .escape => .escape,
         .z => .capture,
@@ -3873,6 +4149,7 @@ fn handleKeyRelease(game: *Game, params: KeyParams) void {
         game.extraction_key_needs_release = false;
         game.block_interaction.release(.key);
         game.warehouse_tool.release(.key);
+        game.workbench_tool.release(.key);
         // Capture uses immediate presses, so a release before the next frame
         // ends the held source without cancelling its queued confirmation.
         game.blueprint_tool.press.key_down = false;
@@ -3889,6 +4166,7 @@ fn handleMouseButtonRelease(game: *Game, params: MouseButtonParams) void {
         game.extraction_mouse_needs_release = false;
         game.block_interaction.release(.mouse);
         game.warehouse_tool.release(.mouse);
+        game.workbench_tool.release(.mouse);
         game.blueprint_tool.press.mouse_down = false;
     }
 }
@@ -3924,7 +4202,7 @@ fn handleMouseButtonPress(game: *Game, params: MouseButtonParams) void {
         return;
     }
     if (params.button == .right) {
-        game.openWarehouseInView();
+        if (game.workbenchTarget(game.blockHitInReach())) |target| game.openWorkbench(target) else game.openWarehouseInView();
         return;
     }
     if (game.control_mode == .player) {
@@ -3980,9 +4258,13 @@ fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque)
             if (game.extraction_draft.aims()) drawCrosshair();
         } else {
             drawCrosshair();
-            if (game.control_mode == .player) if (game.block_interaction.holding) |hold| {
-                drawBlockActionProgress(hold);
-            };
+            if (game.control_mode == .player) {
+                if (game.workbench_tool.hold) |hold| {
+                    drawBlockActionProgress(hold.progress());
+                } else if (game.block_interaction.holding) |hold| {
+                    drawBlockActionProgress(@floatCast(hold.progress()));
+                }
+            }
         }
     }
     if (game.overlay == .world_map) if (game.world_data) |service| if (engine.active_scene) |scene| {
@@ -3994,6 +4276,7 @@ fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque)
     game.drawExtractionUI();
     game.drawQuarryManagement();
     game.drawWarehouseUI();
+    game.drawWorkbenchUI();
     if (game.overlay == .none) Game.drawHandCraftProgress(craft_progress, simulation_inset);
     game.drawHandCraftUI(craft_progress);
     drawPersistence(game);
@@ -5770,7 +6053,7 @@ fn drawCrosshair() void {
     });
 }
 
-fn drawBlockActionProgress(hold: player_interaction.Interaction.Hold) void {
+fn drawBlockActionProgress(progress: f32) void {
     const screen = zgui.io.getDisplaySize();
     if (screen[0] <= 0 or screen[1] <= 0) return;
     const scale = zgui.getStyle().font_scale_dpi;
@@ -5778,7 +6061,6 @@ fn drawBlockActionProgress(hold: player_interaction.Interaction.Hold) void {
     const max: [2]f32 = .{ min[0] + 64 * scale, min[1] + 8 * scale };
     const inner_min: [2]f32 = .{ min[0] + scale, min[1] + scale };
     const inner_max: [2]f32 = .{ max[0] - scale, max[1] - scale };
-    const progress: f32 = @floatCast(hold.progress());
     const list = zgui.getForegroundDrawList();
     list.addRectFilled(.{
         .pmin = min,
@@ -10056,6 +10338,82 @@ test "pending target placement preview uses the dedicated fulfillment identity" 
     try std.testing.expectEqual(@as(usize, 0), ordinary_calls);
 }
 
+test "pending blueprint cell in front of a workbench wins placement in both control modes" {
+    const a = std.testing.allocator;
+    const runtime = @import("blueprint_runtime.zig");
+    for ([_]bool{ true, false }) |is_player| {
+        var fixture: StreamingTest = .{};
+        fixture.init();
+        defer fixture.deinit();
+        const game = &fixture.game;
+        const world = &game.world.?;
+        const input = StreamingTest.toolTarget();
+        const planned_cell = [3]u32{ input[0], input[1] - 2, input[2] };
+        fixture.camera.updatePosition(.{ 0.5, 0.5, 0.5 });
+        try world.insertChunk(test_layout.origin_chunk, WorldChunk.initEmpty());
+        try fixture.supportSandPlacement(planned_cell);
+        world.pending_operations.clearRetainingCapacity();
+        const bench: workbench_stream.Identity = .{ .world_session = 91, .id = 1 };
+        var buffer_state: workbench_production.State = .{ .recipe = .planks };
+        try std.testing.expect(buffer_state.depositInput(.tree_trunk));
+        _ = world.workbenches.acceptSession(bench.world_session);
+        const coords, _ = world_module.splitBlockCoords(input);
+        _ = try world.workbenches.installChunk(a, game.layout(), game.layout().encodeChunkCoords(coords), 1, 1, &.{.{
+            .identity = bench,
+            .revision = 1,
+            .npc_food_available = true,
+            .record = .{
+                .id = bench.id,
+                .geometry = .{ .middle = .{ input[0] + 2, input[1], input[2] }, .front = .south },
+                .phase = .stopped,
+                .production = buffer_state,
+            },
+        }});
+        var definition: runtime.SavedDefinition = .{
+            .id = 1,
+            .owner = game.player_id,
+            .name = try a.dupe(u8, "Log placement"),
+            .definition = .{ .size = .{ 1, 1, 1 }, .cells = try a.dupe(voxel_chunk_module.BlockType, &.{.tree_trunk}), .target_count = 1 },
+        };
+        defer definition.deinit(a);
+        try world.applyBlueprintChanges(&.{.{ .definition = definition }});
+        var instance = try world.blueprints.prepareInstance(a, game.layout(), 1, 1, game.player_id, planned_cell, 0);
+        defer instance.deinit(a);
+        try world.applyBlueprintChanges(&.{.{ .instance = instance }});
+
+        game.control_mode = if (is_player) .player else .spectator;
+        game.block_mode = .removing;
+        game.updateBlockFocus();
+        try std.testing.expectEqual(input, fixture.scene.highlighted_block.?);
+        handleMouseButtonPress(game, .{ .button = .right, .mods = .{} });
+        try std.testing.expectEqual(bench, game.workbench_tool.dialog.?.identity);
+        try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
+
+        game.block_mode = .putting;
+        game.selected_material = .tree_trunk;
+        if (is_player) game.block_interaction.inventory = .tree_trunk;
+        game.updateBlockFocus();
+        try std.testing.expectEqual(planned_cell, game.current_placement_preview.?.block);
+        try std.testing.expectEqual(.success, game.current_placement_preview.?.result.status);
+        handleMouseButtonPress(game, .{ .button = .left, .mods = .{} });
+        game.updateBlockTool();
+        if (is_player) {
+            try std.testing.expectEqual(null, game.workbench_tool.hold);
+            const hold = game.block_interaction.holding orelse return error.BlueprintPlacementHoldMissing;
+            try std.testing.expectEqual(planned_cell, hold.operation.block);
+            fixture.engine.frame_delta = player_interaction.placement_seconds;
+            game.updateBlockTool();
+            try std.testing.expectEqual(null, game.heldMaterial());
+        }
+        try std.testing.expectEqual(@as(usize, 1), world.pending_operations.items.len);
+        const operation = world.pending_operations.items[0].operation;
+        try std.testing.expectEqual(planned_cell, operation.block);
+        try std.testing.expectEqual(instance.id, operation.blueprint.?.instance_id);
+        try std.testing.expectEqual(voxel_chunk_module.BlockType.tree_trunk, world.physicalBlock(planned_cell).?);
+        try std.testing.expectEqualDeep(buffer_state, world.workbenches.record(bench).?.production);
+    }
+}
+
 test "construction support gap invalidates cached placement success while its target remains known" {
     const a = std.testing.allocator;
     var fixture: StreamingTest = .{};
@@ -11647,8 +12005,8 @@ test "warehouse creation defaults each candidate to Normal and submits the chose
     defer client.warehouse_results.items.deinit(a);
     game.world_client = &client;
 
-    try std.testing.expect(game.warehouseHit() != null);
-    try std.testing.expectEqualDeep(pallet, game.warehouseHit().?.block);
+    try std.testing.expect(game.blockHitInReach() != null);
+    try std.testing.expectEqualDeep(pallet, game.blockHitInReach().?.block);
     try std.testing.expect(game.warehousePreviewValid(try warehouse_layout.Geometry.fromMinimum(game.layout().size_in_blocks, pallet, .{ 1, 1 })));
     game.openWarehouseInView();
     try std.testing.expectEqual(.normal, game.warehouse_tool.dialog.?.creation.role);
@@ -11905,6 +12263,177 @@ test "warehouse role changes apply immediately while running or stopped and foll
         try std.testing.expect(game.warehouse_tool.pending_dialog == null);
         try std.testing.expect(game.warehouse_tool.pending_role_change == null);
     }
+}
+
+test "workbench Game controls configure produce transfer and unregister through the world service" {
+    const T = struct {
+        fn aim(fixture: *StreamingTest, cell: [3]u32) void {
+            fixture.camera.updatePosition(RegionalConstructionGameTest.view(fixture.game.layout(), cell) - Position{ 0, 2, 0.35 });
+        }
+
+        fn pump(game: *Game) void {
+            _ = game.receiveChunks();
+            game.receiveWorkbenchResults();
+            game.updateHandCraft();
+        }
+
+        fn transfer(game: *Game, source: player_interaction.Source) void {
+            switch (source) {
+                .key => handleKeyPress(game, .{ .key = .e, .mods = .{} }),
+                .mouse => handleMouseButtonPress(game, .{ .button = .left, .mods = .{} }),
+            }
+            game.updateBlockTool();
+        }
+
+        fn waitForCommand(game: *Game) !void {
+            for (0..1000) |_| {
+                pump(game);
+                if (game.workbench_tool.pending_dialog == null and game.workbench_tool.pending_player == null) return;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+            return error.WorkbenchCommandTimedOut;
+        }
+    };
+    const a = std.testing.allocator;
+    const service = try WorldDataService.create(std.testing.io, a, &test_layout, .flat);
+    defer service.destroy();
+    const editor = try service.createClient();
+    const geometry: @import("workbench_registration.zig").Geometry = .{ .middle = .{ 45, 10, 113 }, .front = .south };
+    for (0..2) |row| for ([_]i8{ -2, -1, 0, 1, 2 }) |right| {
+        try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(editor, .{
+            .block = geometry.cell(&test_layout, right, @intCast(row), -1).?,
+            .action = .{ .put = .limestone },
+        })).status);
+    };
+    for ([_]i8{ -1, 0, 1 }) |right| {
+        try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(editor, .{
+            .block = geometry.cell(&test_layout, right, 0, 0).?,
+            .action = .{ .put = if (right == 1) .toolbox else .planks },
+        })).status);
+    }
+
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    game.control_mode = .player;
+    game.world_data = service;
+    game.world_client = try service.createClient();
+    try HandCraftUITest.acquire(game);
+    game.openHandCraft();
+    game.selectHandRecipe(.planks);
+    try HandCraftUITest.settle(game, true);
+
+    const coords, _ = world_module.splitBlockCoords(geometry.middle);
+    const input = geometry.input(game.layout());
+    const output = geometry.output(game.layout());
+    game.requestChunkMode(coords, .blocks);
+    for (0..1000) |_| {
+        T.pump(game);
+        if (game.world.?.getChunk(coords) != null and game.world.?.workbenchOccupancy(input) == .pallet) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(.pallet, std.meta.activeTag(game.world.?.workbenchOccupancy(input)));
+    T.aim(&fixture, input);
+    handleMouseButtonPress(game, .{ .button = .right, .mods = .{} });
+    const target = game.workbench_tool.dialog orelse return error.WorkbenchDialogDidNotOpen;
+    try std.testing.expectEqual(input, target.aim_cell);
+    try std.testing.expect(fixture.engine.gameplay_input_blocked and !fixture.engine.paused);
+    const initial = game.world.?.workbenches.snapshot(target.identity).?;
+    try std.testing.expectEqual(.enabled, initial.record.phase);
+    try std.testing.expectEqual(null, initial.record.production.recipe);
+    try std.testing.expect(!workbench_tool_module.workOneBatchAvailable(initial));
+    HandCraftUITest.initGUI();
+    defer zgui.deinit();
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    try std.testing.expect(HandCraftUITest.window("Workbench") != null);
+    game.submitWorkbenchManagement(.{ .select_recipe = .{ .target = target, .recipe = .planks } });
+    try T.waitForCommand(game);
+    try std.testing.expectEqual(.planks, game.world.?.workbenches.record(target.identity).?.production.recipe.?);
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
+    try std.testing.expect(!fixture.engine.gameplay_input_blocked);
+
+    T.aim(&fixture, output);
+    T.transfer(game, .key);
+    try std.testing.expectEqualStrings(workbench_tool_module.message(.wrong_direction), game.block_action_error.message(0).?);
+    handleKeyRelease(game, .{ .key = .e, .mods = .{} });
+    T.aim(&fixture, input);
+    T.transfer(game, .key);
+    try std.testing.expect(game.workbench_tool.hold != null);
+    fixture.engine.frame_delta = 0.05;
+    game.updateBlockTool();
+    handleKeyRelease(game, .{ .key = .e, .mods = .{} });
+    game.updateBlockTool();
+    try std.testing.expectEqual(null, game.workbench_tool.pending_player);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.tree_trunk, game.heldMaterial().?);
+
+    T.transfer(game, .mouse);
+    game.updateBlockTool();
+    try std.testing.expectEqual(null, game.workbench_tool.pending_player);
+    game.updateBlockTool();
+    try std.testing.expect(game.workbench_tool.pending_player != null);
+    try T.waitForCommand(game);
+    try std.testing.expectEqual(null, game.heldMaterial());
+    try HandCraftUITest.settle(game, false);
+    for (0..1000) |_| {
+        T.pump(game);
+        if (game.world.?.workbenches.record(target.identity).?.production.batch != null) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    const batch = game.world.?.workbenches.record(target.identity).?.production.batch orelse return error.WorkbenchBatchDidNotStart;
+    try std.testing.expectEqual(.npc, batch.worker);
+    game.updateBlockTool();
+    try std.testing.expectEqual(null, game.workbench_tool.hold);
+    handleMouseButtonRelease(game, .{ .button = .left, .mods = .{} });
+
+    handleMouseButtonPress(game, .{ .button = .right, .mods = .{} });
+    game.submitWorkbenchManagement(.{ .stop = target });
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
+    try T.waitForCommand(game);
+    try std.testing.expectEqual(null, game.workbench_tool.dialog);
+    try std.testing.expectEqual(.stopped, game.world.?.workbenches.record(target.identity).?.phase);
+    try std.testing.expectEqualDeep(batch, game.world.?.workbenches.record(target.identity).?.production.batch.?);
+    try service.advanceTo(batch.deadline);
+    for (0..1000) |_| {
+        T.pump(game);
+        if (game.world.?.workbenches.record(target.identity).?.production.output.len == 2) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(@as(u8, 2), game.world.?.workbenches.record(target.identity).?.production.output.len);
+
+    T.aim(&fixture, output);
+    T.transfer(game, .key);
+    fixture.engine.frame_delta = workbench_tool_module.transfer_seconds;
+    game.updateBlockTool();
+    try std.testing.expect(game.workbench_tool.pending_player != null);
+    try T.waitForCommand(game);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.planks, game.heldMaterial().?);
+    try std.testing.expectEqual(@as(u8, 1), game.world.?.workbenches.record(target.identity).?.production.output.len);
+    handleKeyRelease(game, .{ .key = .e, .mods = .{} });
+
+    // The debug spectator can take the remaining output without using the player slot.
+    game.control_mode = .spectator;
+    game.block_mode = .removing;
+    handleMouseButtonPress(game, .{ .button = .left, .mods = .{} });
+    game.updateBlockTool();
+    for (0..1000) |_| {
+        T.pump(game);
+        if (game.world.?.workbenches.record(target.identity).?.production.output.len == 0) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(@as(u8, 0), game.world.?.workbenches.record(target.identity).?.production.output.len);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.planks, game.block_interaction.inventory.?);
+
+    handleMouseButtonPress(game, .{ .button = .right, .mods = .{} });
+    const observer_target = game.workbench_tool.dialog orelse return error.WorkbenchDialogDidNotOpen;
+    game.submitWorkbenchManagement(.{ .unregister = observer_target });
+    try T.waitForCommand(game);
+    try std.testing.expectEqual(null, game.workbench_tool.dialog);
+    try std.testing.expectEqual(.unowned, std.meta.activeTag(game.world.?.workbenchOccupancy(input)));
+    try std.testing.expectEqual(.unowned, std.meta.activeTag(game.world.?.workbenchOccupancy(output)));
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.planks, game.world.?.physicalBlock(geometry.middle).?);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.toolbox, game.world.?.physicalBlock(geometry.cell(game.layout(), 1, 0, 0).?).?);
 }
 
 test "warehouse Mouse2 management keeps physics live and reads current lifecycle state" {
@@ -12373,16 +12902,16 @@ test "warehouse held transfer requires a fresh press after camera reach or focus
     game.world_client = &client;
     game.control_mode = .player;
     game.block_interaction.press(.key);
-    try std.testing.expect(game.updatePlayerWarehouseTool());
+    try std.testing.expect(game.updatePlayerWarehouseTool(game.blockHitInReach()));
     try std.testing.expect(game.warehouse_tool.hold != null);
     fixture.camera.updatePosition(.{ 0.5, -10, 0.5 });
     fixture.engine.frame_delta = warehouse_tool_module.transfer_seconds;
-    try std.testing.expect(game.updatePlayerWarehouseTool());
+    try std.testing.expect(game.updatePlayerWarehouseTool(game.blockHitInReach()));
     try std.testing.expect(game.warehouse_tool.hold == null);
     fixture.camera.updatePosition(.{ 0.5, 0.5, 0.5 });
     game.block_interaction.release(.key);
     game.block_interaction.press(.key);
-    try std.testing.expect(game.updatePlayerWarehouseTool());
+    try std.testing.expect(game.updatePlayerWarehouseTool(game.blockHitInReach()));
     try std.testing.expect(game.warehouse_tool.hold != null);
     fixture.input.focused = false;
     game.updateBlockTool();

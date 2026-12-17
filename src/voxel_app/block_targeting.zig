@@ -47,11 +47,7 @@ pub fn findTarget(world: *const World, position: Position, direction: Position, 
 /// Invalid reach limits produce no target and do not traverse the world.
 pub fn findTargetWithReach(world: *const World, position: Position, direction: Position, mode: Mode, max_reach: f64) @import("world.zig").ChunkNotReceivedError!?[3]u32 {
     const hit = (try castInternal(world, position, direction, mode == .putting, max_reach)) orelse return null;
-    const block = switch (mode) {
-        .removing => hit.block,
-        .putting => hit.placement orelse return null,
-    };
-    return if (withinReachWithLimit(world.layout, position, block, max_reach)) block else null;
+    return hit.terrainTarget(world.layout, position, mode, max_reach);
 }
 
 pub const Hit = struct {
@@ -59,6 +55,15 @@ pub const Hit = struct {
     /// The face-adjacent cell, absent for strictly interior starts or outside storage.
     placement: ?[3]u32,
     distance: f64,
+    planned: bool = false,
+
+    pub fn terrainTarget(self: Hit, layout: *const engine.WorldLayout, position: Position, mode: Mode, max_reach: f64) ?[3]u32 {
+        const block = switch (mode) {
+            .removing => self.block,
+            .putting => self.placement orelse return null,
+        };
+        return if (withinReachWithLimit(layout, position, block, max_reach)) block else null;
+    }
 };
 
 /// Walk voxel boundaries in distance order within the conservative ray limit,
@@ -72,6 +77,11 @@ pub fn cast(world: *const World, position: Position, direction: Position) @impor
 /// The returned hit still needs the edited cube's nearest-vertex reach check.
 pub fn castWithReach(world: *const World, position: Position, direction: Position, max_reach: f64) @import("world.zig").ChunkNotReceivedError!?Hit {
     return castInternal(world, position, direction, false, max_reach);
+}
+
+/// Placement can hit a full planned cell before it reaches physical geometry.
+pub fn castForMode(world: *const World, position: Position, direction: Position, mode: Mode) @import("world.zig").ChunkNotReceivedError!?Hit {
+    return castInternal(world, position, direction, mode == .putting, reach);
 }
 
 fn castInternal(world: *const World, position: Position, direction: Position, planned_targets: bool, max_reach: f64) @import("world.zig").ChunkNotReceivedError!?Hit {
@@ -121,25 +131,28 @@ fn castInternal(world: *const World, position: Position, direction: Position, pl
         if (exit > distance) {
             if (coordinates.fromStorage(world.layout, cell)) |block| {
                 // Pending targets use their full logical cube while remaining physically air.
-                const cargo = switch (world.warehouseOccupancy(block)) {
+                const warehouse_cargo = switch (world.warehouseOccupancy(block)) {
                     .cargo => true,
                     .unknown => return error.ChunkNotReceived,
                     else => false,
                 };
-                const physical_solid = cargo or try world.isBlockSolid(block);
+                const workbench_occupancy = world.workbenchOccupancy(block);
+                const cargo = warehouse_cargo or workbench_occupancy == .cargo;
+                const display_pallet = workbench_occupancy == .pallet;
+                const physical_solid = cargo or display_pallet or try world.isBlockSolid(block);
                 if (planned_targets and !physical_solid and world.blueprints.targetAt(block) != null) {
-                    return .{ .block = block, .placement = block, .distance = distance };
+                    return .{ .block = block, .placement = block, .distance = distance, .planned = true };
                 }
                 if (physical_solid) {
                     var hit_distance = distance;
                     var hit_step = entry_step;
-                    if (!cargo and world.physicalBlock(block) == .pallet) {
+                    if (display_pallet or (!cargo and world.physicalBlock(block) == .pallet)) {
                         if (lowBoxHit(start - @as(Position, @floatFromInt(cell)), forward, traversal_limit)) |hit| {
                             hit_distance = hit.distance;
                             if (hit.step) |normal| hit_step = normal;
                         } else hit_distance = std.math.inf(f64);
                     }
-                    if (!cargo) if (world.customShape(block)) |shape| if (shape == .slope) {
+                    if (!cargo and !display_pallet) if (world.customShape(block)) |shape| if (shape == .slope) {
                         const origin: Position = @floatFromInt(cell);
                         const fraction = shape.sweep(start - origin, forward * @as(Position, @splat(traversal_limit)), @splat(0), @splat(0));
                         if (fraction) |t| {
@@ -621,4 +634,50 @@ test "warehouse pallet low box skips high rays while cargo targets a full cube" 
     try expectHit(&fixture.world, .{ -1.5, 0.5, 0.5 }, .{ 1, 0, 0 }, .{ 0, 0, 0 }, .{ -1, 0, 0 }, 1.5);
     // The composed support/capture view remains the terrain pallet.
     try std.testing.expectEqual(engine.voxel_chunk.BlockType.pallet, fixture.world.physicalBlock(cell).?);
+}
+
+test "workbench pallets target like loose pallets and packed goods only affect movement" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const world = &fixture.world;
+    const registration = @import("workbench_registration.zig");
+    const stream = @import("workbench_stream.zig");
+    const input = coordinates.fromWorld(world.layout, .{ 0, 0, 0 }).?;
+    const id = world.layout.encodeChunkCoords(@import("world.zig").splitBlockCoords(input)[0]);
+    var value: stream.Snapshot = .{
+        .identity = .{ .id = 1, .world_session = 7 },
+        .record = .{
+            .id = 1,
+            .geometry = registration.Geometry{ .middle = coordinates.fromWorld(world.layout, .{ -2, 0, 0 }).?, .front = .north },
+            .phase = .enabled,
+            .production = .{ .recipe = .plain_concrete },
+        },
+        .revision = 1,
+        .npc_food_available = true,
+    };
+    fixture.set(.{ 1, 0, 0 }, .stone);
+    _ = world.workbenches.acceptSession(7);
+    try std.testing.expect(try world.workbenches.installChunk(world.allocator, world.layout, id, 1, 1, &.{value}));
+
+    try expectHit(world, .{ 0.5, 0.5, 1 }, .{ 0, 0, -1 }, .{ 0, 0, 0 }, .{ 0, 0, 1 }, 0.8);
+    try expectHit(world, .{ -0.5, 0.5, 0.5 }, .{ 1, 0, 0 }, .{ 1, 0, 0 }, .{ 0, 0, 0 }, 1.5);
+    const collision = @import("terrain_collision.zig");
+    var query: collision.Query = .{ .world = world, .body = .{} };
+    try std.testing.expectEqual(collision.Overlap.clear, query.overlap(.{ 0.5, 0.5, 0 }, false));
+
+    value.revision = 2;
+    try std.testing.expect(value.record.production.depositInput(.cement));
+    try std.testing.expect(world.workbenches.acceptResult(value));
+    try expectHit(world, .{ -0.5, 0.5, 0.5 }, .{ 1, 0, 0 }, .{ 0, 0, 0 }, .{ -1, 0, 0 }, 0.5);
+    try std.testing.expectEqual(collision.Overlap.solid, query.overlap(.{ 0.5, 0.5, 0 }, false));
+    try std.testing.expectEqual(engine.voxel_chunk.BlockType.none, world.reader().get(.{ input[0], input[1], input[2] }).?);
+    try std.testing.expectEqual(engine.voxel_chunk.BlockType.none, world.reader().getSupport(input).?);
+    try std.testing.expectEqual(engine.voxel_chunk.BlockType.none, world.plannedBlock(input).?);
+    const mutation_guard = @import("mutation_guard.zig");
+    const writes = [_]mutation_guard.Write{.{ .block = input, .material = .stone }};
+    try std.testing.expectEqual(.workbench_claim, mutation_guard.validateWrites(world.reader(), &writes).?.reason);
+
+    try std.testing.expect(world.workbenches.retire(value.identity, 3));
+    try std.testing.expect(mutation_guard.validateWrites(world.reader(), &writes) == null);
+    try std.testing.expectEqual(collision.Overlap.clear, query.overlap(.{ 0.5, 0.5, 0 }, false));
 }

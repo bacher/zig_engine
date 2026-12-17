@@ -51,6 +51,12 @@ resource, structure membership or support dependency. Warehouse
 belong to that feature. When cargo fills a base cell, suppress its ordinary base pallet and
 marker coherently; the packed item supplies the pallet appearance.
 
+Each workbench buffer has a display pallet and four cargo positions. The first packed
+unit fills the pallet's cell, and later units stack above it. Each unit uses its own
+material, including when a stack contains ingredients of different kinds. An empty
+display pallet uses the ordinary pallet's targeting shape and remains passable.
+[Workbenches](../specs/features/workbenches.md#requirements)
+
 Use scene depth, materials, lighting, directional shadows, and post-processing. Share geometry
 or shader functions across cargo owners, batch visible instances, and preserve chunk-relative
 coordinate precision. Drawing after terrain is a world-geometry path, not the held-item/GUI

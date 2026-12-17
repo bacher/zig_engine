@@ -41,6 +41,8 @@ pub const warehouse_stream = @import("warehouse_stream.zig");
 const warehouse_state = @import("warehouse_state.zig");
 const warehouse_claims = @import("warehouse_claims.zig");
 const workbench = @import("workbench_registration.zig");
+pub const workbench_commands = @import("workbench_commands.zig");
+pub const workbench_stream = @import("workbench_stream.zig");
 const workbench_production = @import("workbench_production.zig");
 const workbench_production_scheduler = @import("workbench_production_scheduler.zig");
 const workbench_wire = @import("persistence/workbenches.zig");
@@ -199,6 +201,8 @@ pub const ChunkResponse = struct {
     chunk_revision: u64 = 0,
     surface_revision: u64 = 0,
     warehouse_refs: ?[]warehouse_stream.Reference = null,
+    workbench_refs: ?[]workbench_stream.Snapshot = null,
+    workbench_revision: u64 = 0,
     extraction_zone_refs: ?[]extraction_zone_state.Record = null,
     zone_modes_revision: u64 = 0,
     zone_modes_only: bool = false,
@@ -227,6 +231,7 @@ pub const ChunkResponse = struct {
 
     pub fn deinit(self: ChunkResponse, allocator: std.mem.Allocator) void {
         if (self.warehouse_refs) |refs| allocator.free(refs);
+        if (self.workbench_refs) |refs| allocator.free(refs);
         if (self.extraction_zone_refs) |refs| allocator.free(refs);
         var owned_zone = self;
         owned_zone.clearExtraction(allocator);
@@ -321,6 +326,8 @@ const Subscription = struct {
     boundaries_pending: bool = false,
     blocks_pending: bool = false,
     composition_pending: bool = true,
+    /// Cleared only once this token's workbench snapshot belongs to a package.
+    workbench_pending: bool = true,
     terrain_sent: ?u64 = null,
     zone_sent: u64 = 0,
     zone_modes_sent: u64 = 0,
@@ -337,6 +344,7 @@ const WarehouseSubscription = struct {
 };
 const WarehouseControl = struct { client: *Client, identity: warehouse_stream.Identity, token: u64, counted: bool = false };
 const WarehouseRequest = struct { client: *Client, request_id: u64, payload: warehouse_commands.Payload, command: ?commands.Identity = null };
+const WorkbenchRequest = struct { client: *Client, request_id: u64, payload: workbench_commands.Payload, command: ?commands.Identity = null, counted: bool = false };
 const ExtractionZoneRequest = struct { client: *Client, request_id: u64, registration: extraction_zone_commands.Registration, command: ?commands.Identity = null, counted: bool = false };
 const QuarryModeRequest = struct { client: *Client, request_id: u64, payload: extraction_zone_commands.SetEnabled, command: ?commands.Identity = null, counted: bool = false };
 
@@ -498,6 +506,7 @@ const Request = union(enum) {
     blueprint_prepared: *BlueprintAdmissionTask,
     blueprint_definition: struct { client: *Client, id: u64, counted: bool = false },
     warehouse: WarehouseRequest,
+    workbench: WorkbenchRequest,
     register_extraction_zone: ExtractionZoneRequest,
     quarry_mode: QuarryModeRequest,
     quarry_start: QuarryStartRequest,
@@ -546,6 +555,7 @@ fn jobStartCompletion(request: Request) ?*JobStartCompletion {
 fn requestClient(request: Request) *Client {
     return switch (request) {
         .warehouse => |value| value.client,
+        .workbench => |value| value.client,
         .register_extraction_zone => |value| value.client,
         .quarry_mode => |value| value.client,
         .hand_craft => |value| value.client,
@@ -573,6 +583,7 @@ pub const Client = struct {
     space_responses: Mailbox(StandingSpaceResponse) = .{},
     blueprint_results: Mailbox(BlueprintResult) = .{},
     warehouse_results: Mailbox(warehouse_commands.Result) = .{},
+    workbench_results: Mailbox(workbench_commands.Result) = .{},
     craft_results: Mailbox(hand_crafting.Result) = .{},
     player_state_mutex: Io.Mutex = .init,
     player_state: ?hand_crafting.State = null,
@@ -680,6 +691,15 @@ pub const Client = struct {
         if (intent == .quarry_mode) for (intent.quarry_mode.viewpoint) |coordinate| {
             if (!std.math.isFinite(coordinate) or @abs(coordinate) >= 0x1p62) return error.InvalidCommandSession;
         };
+        if (intent == .workbench) {
+            for (intent.workbench.actor.viewpoint) |coordinate| {
+                if (!std.math.isFinite(coordinate) or @abs(coordinate) >= 0x1p62) return error.InvalidCommandSession;
+            }
+            for (intent.workbench.action.target().aim_cell, @as([3]u32, service.layout.size_in_blocks)) |coordinate, limit| {
+                if (coordinate >= limit) return error.InvalidCommandSession;
+            }
+        }
+        const counted_operation = request == .operation or request == .register_extraction_zone or request == .quarry_mode or request == .hand_craft or request == .workbench;
         const external = requested != null or (!self.simulation and service.world_session != 0);
         var owned = request;
         var submission: commands.Submission = undefined;
@@ -695,7 +715,7 @@ pub const Client = struct {
                 } else if (intent.operation.target != null) return error.InvalidCommandSession;
             }
             if (try self.command_ledger.existing(identity, intent)) |existing| return existing;
-            if ((request == .operation or request == .register_extraction_zone or request == .quarry_mode or request == .hand_craft) and service.outstanding_operations.load(.monotonic) >= service.limits.pending_commands) return error.Busy;
+            if (counted_operation and service.outstanding_operations.load(.monotonic) >= service.limits.pending_commands) return error.Busy;
             try service.requests.items.ensureUnusedCapacity(service.allocator, 1);
             service.command_budget.record_limit = service.limits.pending_commands;
             service.command_budget.byte_limit = service.limits.command_intent_bytes;
@@ -708,13 +728,14 @@ pub const Client = struct {
                 .blueprint_save => |*save| save.command = identity,
                 .blueprint_apply => |*apply| apply.command = identity,
                 .warehouse => |*edit| edit.command = identity,
+                .workbench => |*edit| edit.command = identity,
                 .register_extraction_zone => |*registration| registration.command = identity,
                 .quarry_mode => |*mode| mode.command = identity,
                 .hand_craft => |*craft| craft.command = identity,
                 else => unreachable,
             }
         } else {
-            if ((request == .operation or request == .register_extraction_zone or request == .quarry_mode or request == .hand_craft) and service.outstanding_operations.load(.monotonic) >= service.limits.pending_commands) return error.Busy;
+            if (counted_operation and service.outstanding_operations.load(.monotonic) >= service.limits.pending_commands) return error.Busy;
             try service.requests.items.ensureUnusedCapacity(service.allocator, 1);
             submission = .{ .request_id = self.next_request_id, .command = .{ .world_session = service.world_session, .client_session = self.client_session, .sequence = 0 }, .disposition = .queued };
         }
@@ -723,9 +744,10 @@ pub const Client = struct {
             .register_extraction_zone => |*registration| registration.counted = true,
             .quarry_mode => |*mode| mode.counted = true,
             .hand_craft => |*craft| craft.counted = true,
+            .workbench => |*edit| edit.counted = true,
             else => {},
         }
-        if (owned == .operation or owned == .register_extraction_zone or owned == .quarry_mode or owned == .hand_craft) _ = service.outstanding_operations.fetchAdd(1, .acq_rel);
+        if (counted_operation) _ = service.outstanding_operations.fetchAdd(1, .acq_rel);
         service.requests.items.appendAssumeCapacity(owned);
         self.next_request_id = std.math.add(u64, self.next_request_id, 1) catch @panic("request IDs exhausted");
         self.last_operation_id = submission.request_id;
@@ -785,6 +807,23 @@ pub const Client = struct {
         self.service.requests.mutex.lockUncancelable(self.service.io);
         defer self.service.requests.mutex.unlock(self.service.io);
         return self.submitExternalLocked(null, .{ .warehouse = payload }, .{ .warehouse = .{ .client = self, .request_id = self.next_request_id, .payload = payload } });
+    }
+
+    pub fn trySubmitWorkbench(self: *Client, payload: workbench_commands.Payload) !commands.Submission {
+        return self.tryWorkbenchCommand(null, payload);
+    }
+
+    pub fn tryWorkbenchCommand(self: *Client, command: ?commands.Identity, payload: workbench_commands.Payload) !commands.Submission {
+        self.service.requests.mutex.lockUncancelable(self.service.io);
+        defer self.service.requests.mutex.unlock(self.service.io);
+        return self.submitExternalLocked(command, .{ .workbench = payload }, .{ .workbench = .{ .client = self, .request_id = self.next_request_id, .payload = payload } });
+    }
+
+    pub fn takeWorkbenchResults(self: *Client, out: *std.ArrayList(workbench_commands.Result)) void {
+        self.workbench_results.takeAll(self.service.io, out);
+        for (out.items) |result| if (result.command) |identity| {
+            _ = self.acknowledgeExternalCommand(identity);
+        };
     }
 
     /// The UI reads this coalesced replica, never the synchronous world owner.
@@ -1286,6 +1325,7 @@ pub const WorldDataService = struct {
     construction_publication_sequence: u64 = 0,
     construction_composition_revision: u64 = 0,
     warehouse_discovery_revision: u64 = 0,
+    workbench_discovery_revision: u64 = 0,
     construction_publication_budget: ?*PublicationBudget = null,
     construction_publication_wakeup: bool = false,
     outstanding_construction_controls: std.atomic.Value(usize) = .init(0),
@@ -2035,6 +2075,7 @@ pub const WorldDataService = struct {
             client.space_responses.deinit(self.allocator);
             client.blueprint_results.deinit(self.allocator);
             client.warehouse_results.deinit(self.allocator);
+            client.workbench_results.deinit(self.allocator);
             client.craft_results.deinit(self.allocator);
             client.extraction_zone_results.deinit(self.allocator);
             client.warehouse_subscriptions.deinit(self.allocator);
@@ -2202,7 +2243,7 @@ pub const WorldDataService = struct {
             if (observed) self.rebuildRegionalObservation() catch |err| self.retryConstructionAfterFailure(err);
         }
         self.flushExternalBlueprintOutcomes();
-        self.flushWarehouseOutcomes();
+        self.flushStockOutcomes();
         self.flushHandCraftOutcomes();
         self.status.construction_publication_blocked = false;
         // Publish observers before command originators, preserving the useful property
@@ -2292,7 +2333,7 @@ pub const WorldDataService = struct {
                 var discoveries = client.subscriptions.iterator();
                 while (discoveries.next()) |entry| {
                     const sub = entry.value_ptr;
-                    if (!sub.composition_pending) continue;
+                    if (!sub.composition_pending and !sub.workbench_pending) continue;
                     const coords = self.layout.decodeChunkId(entry.key_ptr.*);
                     var found = false;
                     for (client.pending.responses.items) |response| if (response.subscription_id == sub.id and @reduce(.And, response.coords == coords)) {
@@ -2324,9 +2365,11 @@ pub const WorldDataService = struct {
                         self.clearResponseComposition(response);
                         continue;
                     }
-                    if (response.composition) |old| if (old.revision != self.construction_composition_revision) self.clearResponseComposition(response);
+                    const include_workbenches = self.workbenchDiscoveryPending(client, response);
+                    const stale_workbenches = response.workbench_refs != null and (!include_workbenches or response.workbench_revision != self.workbench_discovery_revision);
+                    if (response.composition) |old| if (old.revision != self.construction_composition_revision or stale_workbenches) self.clearResponseComposition(response);
                     if (self.zoneDeltaKeepsDiscovery(client, response)) continue;
-                    discovery_bytes += self.discoveryBytes(response.coords, self.discoveryZoneClaims(client, response).len);
+                    discovery_bytes += self.discoveryBytes(response.coords, self.discoveryZoneClaims(client, response).len, include_workbenches);
                 }
                 if (self.construction_publication_budget) |budget| if (discovery_bytes > budget.limit) {
                     self.status.construction_publication_blocked = true;
@@ -2386,7 +2429,9 @@ pub const WorldDataService = struct {
         for (package.responses.items) |response| {
             const id = self.layout.encodeChunkCoords(response.coords);
             const sub = client.subscriptions.getPtr(id) orelse continue;
-            if (sub.mode != .blocks or sub.id != response.subscription_id) continue;
+            if (sub.id != response.subscription_id) continue;
+            if (response.workbench_refs != null) sub.workbench_pending = false;
+            if (sub.mode != .blocks) continue;
             if (response.pallet_visuals != null) {
                 sub.zone_pallets_sent = if (self.worker_state.zoneChunk(response.coords)) |zone| zone.pallet_indices.items.len else 0;
             }
@@ -2408,7 +2453,7 @@ pub const WorldDataService = struct {
         const pending = &client.pending.responses;
         const index = for (pending.items, 0..) |response, i| {
             if (response.extraction_zone) |update| if (update == .snapshot and response.operation == null) break i;
-        } else return;
+        } else return self.flushWorkbenchDiscoveryPrefix(client);
         const pair = pending.orderedRemove(index);
         const id = self.layout.encodeChunkCoords(pair.coords);
         const sub = client.subscriptions.getPtr(id).?;
@@ -2449,6 +2494,71 @@ pub const WorldDataService = struct {
         wakeConstructionPublication(self);
     }
 
+    /// Initial terrain, surfaces, and discovery updates can each span several
+    /// chunks. Under byte pressure, send one independent chunk with its discovery.
+    fn flushWorkbenchDiscoveryPrefix(self: *WorldDataService, client: *Client) !void {
+        const pending = &client.pending.responses;
+        const index = for (pending.items, 0..) |response, i| {
+            if (response.operation != null or response.extraction_zone != null or response.zone_modes_only) continue;
+            const id = self.layout.encodeChunkCoords(response.coords);
+            const sub = client.subscriptions.get(id) orelse continue;
+            if (sub.id != response.subscription_id or !sub.workbench_pending or self.workbenchRefCount(id) == 0) continue;
+            switch (response.data) {
+                .acknowledgement => {},
+                .blocks => if (sub.mode != .blocks or sub.terrain_sent != null) continue,
+                .surface, .unreachable_chunk => if (sub.mode != .surface) continue,
+                .boundaries => continue,
+            }
+            // Extraction preparation can stop before reaching this response.
+            // Its absence of an attached zone update does not prove independence.
+            if (sub.mode == .blocks and self.worker_state.zones.revisionAt(@bitCast(response.coords)) != sub.zone_sent) continue;
+            if (self.construction_publication_budget) |budget| {
+                if (self.discoveryBytes(response.coords, self.discoveryZoneClaims(client, &response).len, true) > budget.limit) continue;
+            }
+            const independent = for (pending.items, 0..) |other, j| {
+                if (i != j and other.subscription_id == sub.id and @reduce(.And, other.coords == response.coords)) break false;
+            } else true;
+            if (independent) break i;
+        } else return;
+        var prefix: ResponsePackage = .{ .world_session = self.world_session };
+        defer prefix.deinit(self.allocator);
+        try prefix.responses.ensureTotalCapacityPrecise(self.allocator, 1);
+        const discovery = pending.orderedRemove(index);
+        const id = self.layout.encodeChunkCoords(discovery.coords);
+        const sub = client.subscriptions.getPtr(id).?;
+        const initial_terrain = discovery.data == .blocks;
+        self.clearStagedExtractionPublications(client);
+        for (pending.items) |*remaining| self.clearResponseComposition(remaining);
+
+        prefix.responses.appendAssumeCapacity(discovery);
+        errdefer {
+            var retry = prefix.responses.pop().?;
+            self.clearResponseComposition(&retry);
+            pending.appendAssumeCapacity(retry);
+        }
+        const response = &prefix.responses.items[0];
+        self.clearResponseComposition(response);
+        if (initial_terrain) {
+            const state = &self.worker_state;
+            const revision = if (state.modified_chunks.get(id)) |chunk| chunk.chunk_revision else 0;
+            if (response.chunk_revision != revision) {
+                const terrain = try state.tryLoadTerrainAt(self.allocator, response.coords);
+                response.data.blocks.chunk.deinit(self.allocator);
+                response.* = self.blockResponse(response.coords, sub.id, terrain);
+            }
+            response.surface_revision = state.surfaceRevision(response.coords);
+            response.data.blocks.neighbors = try state.tryNeighborBoundaries(self.allocator, response.coords);
+        }
+        try self.composeResponseFor(client, response);
+        try self.publishClientPackage(client, &prefix);
+        if (initial_terrain) {
+            sub.blocks_pending = false;
+            sub.boundaries_pending = false;
+        }
+        sub.composition_pending = false;
+        wakeConstructionPublication(self);
+    }
+
     fn clearStagedExtractionPublications(self: *WorldDataService, client: *Client) void {
         var retained: usize = 0;
         for (client.pending.responses.items) |*response| {
@@ -2483,7 +2593,7 @@ pub const WorldDataService = struct {
             const canonical: [3]u32 = @bitCast(coords);
             if (sub.mode != .blocks) {
                 const mode_revision = state.zones.modeRevisionAt(canonical);
-                if (sub.composition_pending or mode_revision == sub.zone_modes_sent) continue;
+                if (sub.composition_pending or sub.workbench_pending or mode_revision == sub.zone_modes_sent) continue;
                 const claims = self.zoneClaims(coords);
                 try client.pending.responses.append(self.allocator, .{ .coords = coords, .subscription_id = sub.id, .zone_modes_revision = mode_revision, .zone_modes_only = true, .data = .acknowledgement });
                 errdefer {
@@ -2555,7 +2665,7 @@ pub const WorldDataService = struct {
             // Reserve only when a complete pair can fit after earlier packages
             // release their charges. Retrying a partial pair would wake itself.
             self.clearResponseComposition(response);
-            try self.reserveExtractionResponse(response, extraction_zone_stream.snapshotBytes(&state.zones, canonical), self.discoveryBytes(coords, 0));
+            try self.reserveExtractionResponse(response, extraction_zone_stream.snapshotBytes(&state.zones, canonical), self.discoveryBytes(coords, 0, sub.workbench_pending));
             response.extraction_zone = .{ .snapshot = try extraction_zone_stream.snapshot(self.allocator, &state.zones, canonical, id, sub.id, raw.chunk_revision) };
             response.zone_cell_changes = raw.cell_changes;
         }
@@ -2592,6 +2702,8 @@ pub const WorldDataService = struct {
     fn clearResponseComposition(self: *WorldDataService, response: *ChunkResponse) void {
         if (response.warehouse_refs) |refs| self.allocator.free(refs);
         response.warehouse_refs = null;
+        if (response.workbench_refs) |refs| self.allocator.free(refs);
+        response.workbench_refs = null;
         if (response.extraction_zone_refs) |refs| self.allocator.free(refs);
         response.extraction_zone_refs = null;
         response.zone_modes_revision = 0;
@@ -2607,10 +2719,11 @@ pub const WorldDataService = struct {
         response.composition_bytes = 0;
     }
 
-    fn discoveryBytes(self: *const WorldDataService, coords: ChunkCoords, zone_count: usize) usize {
+    fn discoveryBytes(self: *const WorldDataService, coords: ChunkCoords, zone_count: usize, include_workbenches: bool) usize {
         const id = self.layout.encodeChunkCoords(coords);
         const warehouses = self.worker_state.warehouses.claims.chunkReferences(@bitCast(coords));
         var bytes = warehouses.len * @sizeOf(warehouse_stream.Reference) + zone_count * @sizeOf(extraction_zone_state.Record) + self.palletVisualCount(id) * @sizeOf(u16);
+        if (include_workbenches) bytes += self.workbenchRefCount(id) * @sizeOf(workbench_stream.Snapshot);
         for (self.worker_state.blueprints.chunkInstances(id)) |instance_id| {
             const instance = self.worker_state.blueprints.instances.get(instance_id) orelse continue;
             if (instance.active) bytes += @sizeOf(construction_stream.SiteRef);
@@ -2624,6 +2737,11 @@ pub const WorldDataService = struct {
         return self.zoneClaims(response.coords);
     }
 
+    fn workbenchDiscoveryPending(self: *const WorldDataService, client: *const Client, response: *const ChunkResponse) bool {
+        const sub = client.subscriptions.get(self.layout.encodeChunkCoords(response.coords)) orelse return false;
+        return sub.id == response.subscription_id and sub.workbench_pending;
+    }
+
     // Claims are immutable between baselines. An edit confined to zone cells
     // cannot change terrain pallets; zone pallets can only be removed. Keep
     // the installed discovery while both sources and construction interest agree.
@@ -2633,34 +2751,37 @@ pub const WorldDataService = struct {
         if (response.data != .acknowledgement or update != .delta) return false;
         const sub = client.subscriptions.get(update.delta.chunk_id) orelse return false;
         const zone = self.worker_state.zoneChunk(response.coords) orelse return false;
-        return sub.id == response.subscription_id and !sub.composition_pending and sub.zone_pallets_sent == zone.pallet_indices.items.len;
+        return sub.id == response.subscription_id and !sub.composition_pending and !sub.workbench_pending and sub.zone_pallets_sent == zone.pallet_indices.items.len;
     }
 
     fn composeResponseFor(self: *WorldDataService, client: *const Client, response: *ChunkResponse) !void {
         if (self.zoneDeltaKeepsDiscovery(client, response)) return;
-        return self.composeResponseWithClaims(response, self.discoveryZoneClaims(client, response));
+        return self.composeResponseWithClaims(response, self.discoveryZoneClaims(client, response), self.workbenchDiscoveryPending(client, response));
     }
 
     fn composeResponse(self: *WorldDataService, response: *ChunkResponse) !void {
-        return self.composeResponseWithClaims(response, self.zoneClaims(response.coords));
+        return self.composeResponseWithClaims(response, self.zoneClaims(response.coords), true);
     }
 
-    fn composeResponseWithClaims(self: *WorldDataService, response: *ChunkResponse, zone_claims: []const extraction_zone_state.Id) !void {
+    fn composeResponseWithClaims(self: *WorldDataService, response: *ChunkResponse, zone_claims: []const extraction_zone_state.Id, include_workbenches: bool) !void {
         const id = self.layout.encodeChunkCoords(response.coords);
         // A saved edited chunk must be resident before its auxiliary source can
         // be published. Natural terrain never contains player-built pallets.
         if (!self.requireBase(id)) return error.DependencyPending;
         const pallet_revision = if (self.worker_state.modified_chunks.get(id)) |chunk| chunk.chunk_revision else 0;
         const zone_count = if (response.extraction_zone_refs) |refs| refs.len else 0;
-        if (response.composition) |old| if (old.revision == self.construction_composition_revision and response.warehouse_revision == self.warehouse_discovery_revision and zone_count == zone_claims.len and response.pallet_visuals != null and response.pallet_visual_revision == pallet_revision) return;
+        const has_workbenches = response.workbench_refs != null;
+        const workbenches_current = has_workbenches == include_workbenches and (!has_workbenches or response.workbench_revision == self.workbench_discovery_revision);
+        if (response.composition) |old| if (old.revision == self.construction_composition_revision and response.warehouse_revision == self.warehouse_discovery_revision and workbenches_current and zone_count == zone_claims.len and response.pallet_visuals != null and response.pallet_visual_revision == pallet_revision) return;
         var count: usize = 0;
         for (self.worker_state.blueprints.chunkInstances(id)) |instance_id| {
             const instance = self.worker_state.blueprints.instances.get(instance_id) orelse return error.UnknownConstruction;
             count += @intFromBool(instance.active);
         }
         const warehouse_refs = self.worker_state.warehouses.claims.chunkReferences(.{ @intCast(response.coords[0]), @intCast(response.coords[1]), @intCast(response.coords[2]) });
+        const workbench_count = if (include_workbenches) self.workbenchRefCount(id) else 0;
         const pallet_count = self.palletVisualCount(id);
-        const bytes = count * @sizeOf(construction_stream.SiteRef) + warehouse_refs.len * @sizeOf(warehouse_stream.Reference) + zone_claims.len * @sizeOf(extraction_zone_state.Record) + pallet_count * @sizeOf(u16);
+        const bytes = count * @sizeOf(construction_stream.SiteRef) + warehouse_refs.len * @sizeOf(warehouse_stream.Reference) + workbench_count * @sizeOf(workbench_stream.Snapshot) + zone_claims.len * @sizeOf(extraction_zone_state.Record) + pallet_count * @sizeOf(u16);
         if (self.construction_publication_budget) |budget| try budget.reserve(bytes);
         errdefer if (self.construction_publication_budget) |budget| budget.releaseBytes(bytes);
         const composition = try self.chunkComposition(id);
@@ -2670,6 +2791,8 @@ pub const WorldDataService = struct {
         }
         const refs = try self.allocator.dupe(warehouse_stream.Reference, warehouse_refs);
         errdefer self.allocator.free(refs);
+        const benches = if (include_workbenches) try self.workbenchSnapshots(id, workbench_count) else null;
+        errdefer if (benches) |snapshots| self.allocator.free(snapshots);
         const zone_refs = try self.allocator.alloc(extraction_zone_state.Record, zone_claims.len);
         errdefer self.allocator.free(zone_refs);
         for (zone_claims, zone_refs) |zone_id, *record| record.* = self.worker_state.zones.get(zone_id).?;
@@ -2694,6 +2817,8 @@ pub const WorldDataService = struct {
         response.zone_modes_revision = self.worker_state.zones.modeRevisionAt(@bitCast(response.coords));
         response.warehouse_refs = refs;
         response.warehouse_revision = self.warehouse_discovery_revision;
+        response.workbench_refs = benches;
+        response.workbench_revision = self.workbench_discovery_revision;
         response.pallet_visuals = pallets;
         response.pallet_visual_revision = pallet_revision;
         response.composition = composition;
@@ -3137,7 +3262,7 @@ pub const WorldDataService = struct {
 
     fn processRequest(self: *WorldDataService, request: Request) void {
         // Only mutations/checkpoints join the retained FIFO. Reads and completions always progress.
-        const ordered = (request == .register_player and request.register_player.client != null) or request == .operation or request == .blueprint_save or request == .blueprint_apply or request == .warehouse or request == .register_extraction_zone or request == .quarry_mode or request == .hand_craft or jobStartCompletion(request) != null;
+        const ordered = (request == .register_player and request.register_player.client != null) or request == .operation or request == .blueprint_save or request == .blueprint_apply or request == .warehouse or request == .workbench or request == .register_extraction_zone or request == .quarry_mode or request == .hand_craft or jobStartCompletion(request) != null;
         if (request == .load_chunks and self.is_shutting_down.load(.acquire)) {
             if (request.load_chunks.counted) _ = self.outstanding_loads.fetchSub(1, .release);
             return;
@@ -3200,6 +3325,7 @@ pub const WorldDataService = struct {
             .construction_start => |start| self.processJobStart(.construction_start, start),
             .warehouse_haul_start => |start| self.processJobStart(.warehouse_haul_start, start),
             .warehouse => |edit| self.processWarehouse(edit),
+            .workbench => |edit| self.processWorkbench(edit),
             .register_extraction_zone => |registration| self.processExtractionZone(registration),
             .quarry_mode => |mode| self.processQuarryMode(mode),
             .warehouse_subscribe, .warehouse_resync, .warehouse_unsubscribe => |control| self.processWarehouseControl(request, control),
@@ -3506,7 +3632,10 @@ pub const WorldDataService = struct {
         const state = &self.worker_state.workbenches;
         const revision = state.revision;
         try state.setEnabled(self.world_session, identity, enabled);
-        if (state.revision != revision) self.lifecycle.unsaved_work = true;
+        if (state.revision != revision) {
+            self.workbenchDiscoveryChanged(entry.record.geometry);
+            self.lifecycle.unsaved_work = true;
+        }
         self.refreshWorkbenchStart(entry);
     }
 
@@ -3515,6 +3644,7 @@ pub const WorldDataService = struct {
         const configured = entry.record.production.recipe != null;
         try self.worker_state.workbenches.unregister(self.world_session, identity);
         if (configured) self.worker_state.workbench_schedule.removeConfigured();
+        self.workbenchDiscoveryChanged(entry.record.geometry);
         self.lifecycle.unsaved_work = true;
     }
 
@@ -3570,6 +3700,7 @@ pub const WorldDataService = struct {
         entry.record.production = next;
         if (before == null and after != null) schedule.addDeadline(entry);
         self.worker_state.workbenches.revision +%= 1;
+        self.workbenchDiscoveryChanged(entry.record.geometry);
         self.lifecycle.unsaved_work = true;
         self.refreshWorkbenchStart(entry);
     }
@@ -3584,8 +3715,30 @@ pub const WorldDataService = struct {
     fn setWorkbenchFood(self: *WorldDataService, food: workbench_production.Food) void {
         const state = &self.worker_state;
         if (std.meta.eql(state.workbench_food, food)) return;
-        state.workbench_schedule.foodChanged(state.workbench_food, food, persistence.now(self.io));
+        const previous = state.workbench_food;
+        state.workbench_schedule.foodChanged(previous, food, persistence.now(self.io));
         state.workbench_food = food;
+        var changed: std.EnumSet(workbench_production.RecipeId) = .empty;
+        for (std.enums.values(workbench_production.RecipeId)) |recipe| {
+            const cost = recipe.recipe().npc_food;
+            if (previous.canPay(cost) != food.canPay(cost)) changed.insert(recipe);
+        }
+        if (changed.count() == 0) return;
+        self.workbench_discovery_revision +%= 1;
+        // A shared food threshold can change multiple menus. Only compare
+        // bench recipes over the chunks currently observed by each endpoint.
+        for (self.clients.items) |client| {
+            var subscriptions = client.subscriptions.iterator();
+            while (subscriptions.next()) |sub| {
+                var refs = state.workbenches.chunkReferences(sub.key_ptr.*);
+                while (refs.next()) |entry| if (entry.record.production.recipe) |recipe| {
+                    if (!changed.contains(recipe)) continue;
+                    sub.value_ptr.composition_pending = true;
+                    sub.value_ptr.workbench_pending = true;
+                    break;
+                };
+            }
+        }
     }
 
     fn startWorkbenchBatch(self: *WorldDataService, entry: *workbench.Entry, worker: workbench_production.Worker) bool {
@@ -3624,6 +3777,181 @@ pub const WorldDataService = struct {
                 capacity.events_left -= 1;
             };
         }
+    }
+
+    fn workbenchRefCount(self: *const WorldDataService, chunk: ChunkId) usize {
+        var count: usize = 0;
+        var refs = self.worker_state.workbenches.chunkReferences(chunk);
+        while (refs.next()) |entry| count += @intFromBool(entry.record.registered());
+        return count;
+    }
+
+    fn workbenchSnapshots(self: *const WorldDataService, chunk: ChunkId, count: usize) ![]workbench_stream.Snapshot {
+        const snapshots = try self.allocator.alloc(workbench_stream.Snapshot, count);
+        var refs = self.worker_state.workbenches.chunkReferences(chunk);
+        var index: usize = 0;
+        while (refs.next()) |entry| {
+            if (!entry.record.registered()) continue;
+            snapshots[index] = self.workbenchSnapshot(entry.record);
+            index += 1;
+        }
+        return snapshots;
+    }
+
+    fn workbenchSnapshot(self: *const WorldDataService, record: workbench.Record) workbench_stream.Snapshot {
+        return .{
+            .identity = .{ .world_session = self.world_session, .id = record.id },
+            .record = record,
+            .revision = self.workbench_discovery_revision,
+            .npc_food_available = if (record.production.recipe) |recipe| self.worker_state.workbench_food.canPay(recipe.recipe().npc_food) else false,
+        };
+    }
+
+    fn workbenchDiscoveryChanged(self: *WorldDataService, geometry: workbench.Geometry) void {
+        self.workbench_discovery_revision +%= 1;
+        var chunks = geometry.bounds(self.layout).?.chunks(self.layout.size_in_blocks);
+        while (chunks.next()) |coords| {
+            const id = self.layout.encodeChunkCoords(@bitCast(coords));
+            for (self.clients.items) |client| {
+                if (client.subscriptions.getPtr(id)) |sub| {
+                    sub.composition_pending = true;
+                    sub.workbench_pending = true;
+                }
+            }
+        }
+    }
+
+    fn publishWorkbenchRegistrations(self: *WorldDataService, plan: *const workbench.Plan) void {
+        var entries = plan.additions.records.valueIterator();
+        while (entries.next()) |entry| {
+            if (entry.*.record.registered()) self.workbenchDiscoveryChanged(entry.*.record.geometry);
+        }
+    }
+
+    fn processWorkbench(self: *WorldDataService, edit: WorkbenchRequest) void {
+        self.operation_deferred = false;
+        self.read_discovered = false;
+        const replies = &edit.client.workbench_results;
+        if (edit.command == null) {
+            replies.mutex.lockUncancelable(self.io);
+            replies.items.ensureUnusedCapacity(self.allocator, 1) catch |err| {
+                replies.mutex.unlock(self.io);
+                self.pending.pushFront(self.allocator, .{ .request = .{ .workbench = edit }, .since = self.processing_since orelse persistence.now(self.io) }) catch @panic("OOM");
+                self.operation_deferred = true;
+                self.retryConstructionAfterFailure(err);
+                return;
+            };
+        }
+        defer if (edit.command == null) replies.mutex.unlock(self.io);
+        var result: workbench_commands.Result = .{ .request_id = edit.request_id, .command = edit.command, .status = .success };
+        const identity = edit.payload.action.target().identity;
+        self.tryWorkbenchAction(edit) catch |err| {
+            result.status = .rejected;
+            result.rejection = switch (err) {
+                error.UnknownWorkbench => .unknown_workbench,
+                error.OutOfReach => .out_of_reach,
+                error.InvalidTarget => .invalid_target,
+                error.InvalidActor => .invalid_actor,
+                error.InventoryMismatch => .inventory_mismatch,
+                error.WrongDirection => .wrong_direction,
+                error.WrongMaterial => .wrong_material,
+                error.EmptyStock => .empty,
+                error.CapacityExceeded => .full,
+                error.NoRecipe => .no_recipe,
+                error.WorkbenchEnabled => .enabled,
+                error.NotEmpty => .not_empty,
+                error.WorkbenchBusy => .obligations,
+                error.WorkbenchNotReady => .not_ready,
+                else => .busy,
+            };
+        };
+        result.revision = self.workbench_discovery_revision;
+        if (result.status == .success and edit.payload.action == .unregister) {
+            result.retired = identity;
+        } else if (self.worker_state.workbenches.activeEntry(self.world_session, identity)) |entry| {
+            result.workbench = self.workbenchSnapshot(entry.record);
+        }
+        if (edit.payload.actor.player_id) |id| if (edit.client.registeredPlayerId() == id) if (self.players.get(id)) |player| {
+            result.player_inventory = .{ .player_id = id, .revision = player.inventory_revision, .material = if (player.inventory) |raw| @fromBackingInt(@intCast(raw)) else null };
+        };
+        self.completeExternal(edit.client, edit.command, .{ .workbench = result });
+        if (edit.command == null) {
+            replies.items.appendAssumeCapacity(result);
+            replies.not_empty.signal(self.io);
+        }
+        if (edit.counted) _ = self.outstanding_operations.fetchSub(1, .release);
+        edit.client.resolved_request = @max(edit.client.resolved_request, edit.request_id);
+        self.applyEligibleCheckpoint(edit.client);
+    }
+
+    fn tryWorkbenchAction(self: *WorldDataService, edit: WorkbenchRequest) !void {
+        const actor = edit.payload.actor;
+        const action = edit.payload.action;
+        const target = action.target();
+        const entry = try self.activeWorkbench(target.identity);
+        const player = if (actor.player_id) |id| blk: {
+            if (edit.client.registeredPlayerId() != id) return error.InvalidActor;
+            break :blk self.players.getPtr(id) orelse return error.InvalidActor;
+        } else null;
+        if (player == null and (actor.inventory_revision != null or action == .work_one_batch)) return error.InvalidActor;
+
+        if (action == .transfer) {
+            if (!@import("block_targeting.zig").withinReach(self.layout, actor.viewpoint, target.aim_cell)) return error.OutOfReach;
+            return self.tryWorkbenchTransfer(entry, action.transfer, player, actor.inventory_revision);
+        }
+        if (!workbench_stream.withinReach(self.layout, entry.record, actor.viewpoint)) return error.OutOfReach;
+        switch (action) {
+            .transfer => unreachable,
+            .stop => try self.trySetWorkbenchEnabled(target.identity, false),
+            .enable => try self.trySetWorkbenchEnabled(target.identity, true),
+            .select_recipe => |selection| try self.trySelectWorkbenchRecipe(target.identity, selection.recipe),
+            .unregister => {
+                if (entry.record.phase == .stopped and entry.record.production.output.len != 0) return error.NotEmpty;
+                try self.tryUnregisterWorkbench(target.identity);
+            },
+            .work_one_batch => try self.tryWorkOneWorkbenchBatch(target.identity),
+        }
+    }
+
+    fn tryWorkbenchTransfer(self: *WorldDataService, entry: *workbench.Entry, transfer: workbench_commands.Transfer, player: ?*format.Player, inventory_revision: ?u64) !void {
+        const putting = transfer.direction == .put;
+        if (putting and transfer.buffer == .output) return error.WrongDirection;
+        const enabled = entry.record.phase == .enabled;
+        if (!putting and transfer.buffer == .input and enabled) return error.WorkbenchEnabled;
+        self.admitPendingClock();
+        if (player) |owner| {
+            self.settleHandCraftAtCurrentTime(owner.id);
+            const carried: ?u8 = if (putting) @backingInt(transfer.material) else null;
+            if (inventory_revision == null or owner.inventory_revision != inventory_revision.? or owner.inventory != carried) return error.InventoryMismatch;
+        }
+        var view = entry.record;
+        // Due output can be collected in this command. Stage that settlement
+        // with the withdrawal so a rejected transfer leaves the bench intact.
+        if (transfer.buffer == .output) _ = view.production.settle(self.worker_state.time);
+        const hit = workbench_stream.targetAt(self.layout, view, transfer.target.aim_cell) orelse return error.InvalidTarget;
+        const index = switch (hit) {
+            .member => return error.InvalidTarget,
+            .input => |index| if (transfer.buffer == .input) index else return error.InvalidTarget,
+            .output => |index| if (transfer.buffer == .output) index else return error.InvalidTarget,
+        };
+        var next = view.production;
+        const received: ?u8 = if (putting) blk: {
+            const recipe = next.recipe orelse return error.NoRecipe;
+            for (recipe.recipe().inputs) |input| {
+                if (input.material == transfer.material) break;
+            } else return error.WrongMaterial;
+            if (!next.depositInput(transfer.material)) return error.CapacityExceeded;
+            break :blk null;
+        } else blk: {
+            const stock = if (transfer.buffer == .input) &next.input else &next.output;
+            if (index >= stock.len) return error.EmptyStock;
+            if (stock.items()[index] != transfer.material) return error.WrongMaterial;
+            const actual = if (transfer.buffer == .input) next.takeInput(enabled, index).? else next.takeOutput(index, self.worker_state.time).?;
+            break :blk @backingInt(actual);
+        };
+        if (player) |owner| if (!self.canChangePlayerInventory(owner.*, received)) return error.Capacity;
+        self.commitWorkbenchProduction(entry, next);
+        if (player) |owner| self.changePlayerInventory(owner, received);
     }
 
     fn processWarehouse(self: *WorldDataService, edit: WarehouseRequest) void {
@@ -4539,14 +4867,18 @@ pub const WorldDataService = struct {
         }
     }
 
-    fn flushWarehouseOutcomes(self: *WorldDataService) void {
+    fn flushStockOutcomes(self: *WorldDataService) void {
         self.requests.mutex.lockUncancelable(self.io);
         defer self.requests.mutex.unlock(self.io);
         for (self.clients.items) |client| for (client.command_ledger.records.items) |*record| {
             if (record.delivered) continue;
             const outcome = record.outcome orelse continue;
-            if (outcome != .warehouse) continue;
-            client.warehouse_results.tryPush(self.io, self.allocator, outcome.warehouse) catch |err| {
+            const push = switch (outcome) {
+                .warehouse => |value| client.warehouse_results.tryPush(self.io, self.allocator, value),
+                .workbench => |value| client.workbench_results.tryPush(self.io, self.allocator, value),
+                else => continue,
+            };
+            push catch |err| {
                 self.retryConstructionAfterFailure(err);
                 continue;
             };
@@ -7345,6 +7677,7 @@ pub const WorldDataService = struct {
             .completion_tick = completion.completion_tick,
         });
         std.debug.assert(state.complete(instance_id));
+        self.publishWorkbenchRegistrations(&benches);
         benches.commit(&self.worker_state.workbenches, self.worker_state.liveAllocator(self.allocator));
         self.retainPersistedConstructionBudget(next_persisted);
         if (self.store != null) self.appendBlueprintJournal(.{ .complete = completion });
@@ -7756,7 +8089,7 @@ pub const WorldDataService = struct {
     /// one face neighbor. Include all z planes touched by covering/uncovering soil.
     fn admissible(self: *WorldDataService, request: Request) bool {
         if (jobStartCompletion(request) != null) return self.is_shutting_down.load(.acquire) or (self.blueprint_task == null and self.source_holds.count() == 0);
-        if (request == .operation or request == .blueprint_save or request == .blueprint_apply or request == .warehouse or request == .register_extraction_zone or request == .hand_craft or request == .register_player) {
+        if (request == .operation or request == .blueprint_save or request == .blueprint_apply or request == .warehouse or request == .workbench or request == .register_extraction_zone or request == .hand_craft or request == .register_player) {
             if (self.blueprint_task != null) return false;
         }
         if (request != .operation) return true;
@@ -9539,6 +9872,7 @@ const WorkerState = struct {
             self.modified_chunks.getPtr(self.layout.encodeChunkCoords(value)).?.flags.is_unreachable = false;
         };
         self.applyRoadPlan(road_plan, road_context, self.persistence_service, if (include_reply) position else null);
+        if (self.persistence_service) |service| service.publishWorkbenchRegistrations(&benches);
         benches.commit(&self.workbenches, live);
         self.next_surface_revision = next_surface;
         for (changed_ids.items) |id| {
@@ -22151,6 +22485,7 @@ const WarehouseAuthorityFixture = struct {
         self.client.responses.deinit(a);
         self.client.subscriptions.deinit(a);
         self.client.warehouse_results.deinit(a);
+        self.client.workbench_results.deinit(a);
         self.client.warehouse_subscriptions.deinit(a);
         self.service.discardPendingWarehouseSubscriptions();
         self.service.pending_warehouse_subscriptions.deinit(a);
@@ -22736,7 +23071,7 @@ test "warehouse authority command retry result and publication share one invento
     try std.testing.expect(snapshot.player_inventory.?.material == null);
     // Publishing the snapshot does not acknowledge or retire the command result.
     try std.testing.expectEqual(@as(usize, 1), fixture.client.command_ledger.records.items.len);
-    fixture.service.flushWarehouseOutcomes();
+    fixture.service.flushStockOutcomes();
     var replies: std.ArrayList(warehouse_commands.Result) = .empty;
     defer replies.deinit(a);
     fixture.client.takeWarehouseResults(&replies);
@@ -31770,6 +32105,296 @@ const WorkbenchTest = struct {
 
 test {
     _ = workbench_production;
+}
+
+const WorkbenchCommandTest = struct {
+    fn target(identity: workbench.Identity, cell: [3]u32) workbench_commands.Target {
+        return .{ .identity = identity, .aim_cell = cell };
+    }
+
+    fn execute(fixture: *WarehouseAuthorityFixture, actor: workbench_commands.Actor, action: workbench_commands.Action) !workbench_commands.Result {
+        const command = try fixture.client.trySubmitWorkbench(.{ .actor = actor, .action = action });
+        fixture.drainRequests();
+        return collect(fixture, command);
+    }
+
+    fn collect(fixture: *WarehouseAuthorityFixture, command: commands.Submission) !workbench_commands.Result {
+        fixture.service.flushStockOutcomes();
+        var results: std.ArrayList(workbench_commands.Result) = .empty;
+        defer results.deinit(fixture.service.allocator);
+        fixture.client.takeWorkbenchResults(&results);
+        try std.testing.expectEqual(@as(usize, 1), results.items.len);
+        try std.testing.expectEqual(command.request_id, results.items[0].request_id);
+        return results.items[0];
+    }
+};
+
+test "workbench commands bind buffer geometry and inventory revision and cancel hand crafting on deposit" {
+    var fixture: WarehouseAuthorityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    defer HandCraftTest.directCleanup(&fixture);
+    const service = &fixture.service;
+    const geometry: workbench.Geometry = .{ .middle = .{ 29, 30, 113 }, .front = .north };
+    const identity = try WorkbenchTest.assemble(service, geometry);
+    const management = WorkbenchCommandTest.target(identity, geometry.middle);
+    const input = WorkbenchCommandTest.target(identity, geometry.input(service.layout));
+    const output = WorkbenchCommandTest.target(identity, geometry.output(service.layout));
+    var actor: workbench_commands.Actor = .{ .player_id = 1, .inventory_revision = 0, .viewpoint = WarehouseAuthorityFixture.view(geometry.middle) };
+    service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.tree_trunk);
+    const craft = try HandCraftTest.directCraft(&fixture, 0, .{ .start = .{ .recipe = .planks, .inventory_revision = 0 } });
+    try std.testing.expectEqual(.success, craft.status);
+    const selected = try WorkbenchCommandTest.execute(&fixture, actor, .{ .select_recipe = .{ .target = management, .recipe = .planks } });
+    try std.testing.expectEqual(.success, selected.status);
+    try std.testing.expectEqual(@as(u8, 1), selected.workbench.?.record.production.demand(true, .tree_trunk));
+
+    const wrong_direction = try WorkbenchCommandTest.execute(&fixture, actor, .{ .transfer = .{ .target = output, .buffer = .output, .direction = .put, .material = .tree_trunk } });
+    try std.testing.expectEqual(.wrong_direction, wrong_direction.rejection.?);
+    const mismatched_pallet = try WorkbenchCommandTest.execute(&fixture, actor, .{ .transfer = .{ .target = output, .buffer = .input, .direction = .put, .material = .tree_trunk } });
+    try std.testing.expectEqual(.invalid_target, mismatched_pallet.rejection.?);
+    try std.testing.expectEqualDeep(craft.state.?.craft, fixture.client.playerState().?.craft);
+    try std.testing.expectEqual(rules.BlockType.tree_trunk, fixture.client.playerState().?.inventory.?);
+
+    const deposit: workbench_commands.Payload = .{ .actor = actor, .action = .{ .transfer = .{ .target = input, .buffer = .input, .direction = .put, .material = .tree_trunk } } };
+    const submitted = try fixture.client.trySubmitWorkbench(deposit);
+    try std.testing.expectEqual(.pending, (try fixture.client.tryWorkbenchCommand(submitted.command, deposit)).disposition);
+    fixture.drainRequests();
+    const replay = try fixture.client.tryWorkbenchCommand(submitted.command, deposit);
+    try std.testing.expectEqual(.replayed, replay.disposition);
+    const received = try WorkbenchCommandTest.collect(&fixture, submitted);
+    try std.testing.expectEqualDeep(received, replay.outcome.?.workbench);
+    try std.testing.expectEqual(.success, received.status);
+    try std.testing.expectEqualSlices(rules.BlockType, &.{.tree_trunk}, received.workbench.?.record.production.input.items());
+    try std.testing.expectEqual(@as(u64, 1), received.player_inventory.?.revision);
+    try std.testing.expectEqual(null, received.player_inventory.?.material);
+    try std.testing.expectEqual(null, fixture.client.playerState().?.craft);
+    try std.testing.expectEqual(@as(usize, 0), service.hand_craft_deadlines.events.items.len);
+
+    const take: workbench_commands.Action = .{ .transfer = .{ .target = input, .buffer = .input, .direction = .take, .material = .tree_trunk } };
+    actor.inventory_revision = 1;
+    try std.testing.expectEqual(.enabled, (try WorkbenchCommandTest.execute(&fixture, actor, take)).rejection.?);
+    try std.testing.expectEqual(.success, (try WorkbenchCommandTest.execute(&fixture, actor, .{ .stop = management })).status);
+    actor.inventory_revision = 0;
+    try std.testing.expectEqual(.inventory_mismatch, (try WorkbenchCommandTest.execute(&fixture, actor, take)).rejection.?);
+    actor.inventory_revision = 1;
+    const taken = try WorkbenchCommandTest.execute(&fixture, actor, take);
+    try std.testing.expectEqual(.success, taken.status);
+    try std.testing.expectEqual(rules.BlockType.tree_trunk, taken.player_inventory.?.material.?);
+    try std.testing.expectEqual(@as(u8, 0), taken.workbench.?.record.production.input.len);
+}
+
+test "workbench commands handle manual food gating and preserve blocked output across recipe changes" {
+    var fixture: WarehouseAuthorityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const geometry: workbench.Geometry = .{ .middle = .{ 30, 30, 113 }, .front = .north };
+    const identity = try WorkbenchTest.assemble(service, geometry);
+    const management = WorkbenchCommandTest.target(identity, geometry.middle);
+    const input = WorkbenchCommandTest.target(identity, geometry.input(service.layout));
+    const output = WorkbenchCommandTest.target(identity, geometry.output(service.layout));
+    const observer: workbench_commands.Actor = .{ .viewpoint = WarehouseAuthorityFixture.view(geometry.middle) };
+    var player = observer;
+    player.player_id = 1;
+    try std.testing.expectEqual(.success, (try WorkbenchCommandTest.execute(&fixture, observer, .{ .select_recipe = .{ .target = management, .recipe = .toolbox } })).status);
+    var put: workbench_commands.Transfer = .{ .target = input, .buffer = .input, .direction = .put, .material = .tree_trunk };
+    try std.testing.expectEqual(.success, (try WorkbenchCommandTest.execute(&fixture, observer, .{ .transfer = put })).status);
+    try std.testing.expectEqual(.invalid_actor, (try WorkbenchCommandTest.execute(&fixture, observer, .{ .work_one_batch = management })).rejection.?);
+    try std.testing.expectEqual(.not_ready, (try WorkbenchCommandTest.execute(&fixture, player, .{ .work_one_batch = management })).rejection.?);
+
+    service.setWorkbenchFood(.{ .limited = 0 });
+    const started = try WorkbenchCommandTest.execute(&fixture, player, .{ .work_one_batch = management });
+    try std.testing.expectEqual(.player, started.workbench.?.record.production.batch.?.worker);
+    try std.testing.expectEqual(.not_ready, (try WorkbenchCommandTest.execute(&fixture, player, .{ .work_one_batch = management })).rejection.?);
+    try std.testing.expectEqual(.success, (try WorkbenchCommandTest.execute(&fixture, observer, .{ .stop = management })).status);
+    try std.testing.expectEqual(.obligations, (try WorkbenchCommandTest.execute(&fixture, observer, .{ .unregister = management })).rejection.?);
+    try service.advanceTo(.{ .milliseconds = 10_000 });
+    service.admitPendingClock();
+    service.processWorkbenchDeadlines();
+    const changed = try WorkbenchCommandTest.execute(&fixture, observer, .{ .select_recipe = .{ .target = management, .recipe = .plain_concrete } });
+    try std.testing.expectEqual(.success, changed.status);
+    try std.testing.expectEqualSlices(rules.BlockType, &.{.toolbox}, changed.workbench.?.record.production.output.items());
+    try std.testing.expectEqual(.not_empty, (try WorkbenchCommandTest.execute(&fixture, observer, .{ .unregister = management })).rejection.?);
+
+    put.material = .crushed_stone;
+    for (0..3) |_| try std.testing.expectEqual(.success, (try WorkbenchCommandTest.execute(&fixture, observer, .{ .transfer = put })).status);
+    try std.testing.expectEqual(.full, (try WorkbenchCommandTest.execute(&fixture, observer, .{ .transfer = put })).rejection.?);
+    put.material = .cement;
+    try std.testing.expectEqual(.success, (try WorkbenchCommandTest.execute(&fixture, observer, .{ .transfer = put })).status);
+    try std.testing.expectEqual(.success, (try WorkbenchCommandTest.execute(&fixture, observer, .{ .enable = management })).status);
+    const concrete = try WorkbenchCommandTest.execute(&fixture, player, .{ .work_one_batch = management });
+    try std.testing.expectEqual(@as(u64, 70_000), concrete.workbench.?.record.production.batch.?.deadline.milliseconds);
+    try service.advanceTo(.{ .milliseconds = 70_000 });
+    service.admitPendingClock();
+    service.processWorkbenchDeadlines();
+    const entry = try service.activeWorkbench(identity);
+    try std.testing.expect(entry.record.production.batch.?.waiting_for_output);
+    player.inventory_revision = 0;
+    const wrong_product: workbench_commands.Action = .{ .transfer = .{ .target = output, .buffer = .output, .direction = .take, .material = .plain_concrete } };
+    try std.testing.expectEqual(.wrong_material, (try WorkbenchCommandTest.execute(&fixture, player, wrong_product)).rejection.?);
+    try std.testing.expect(entry.record.production.batch.?.waiting_for_output);
+    var old_product = wrong_product;
+    old_product.transfer.material = .toolbox;
+    const released = try WorkbenchCommandTest.execute(&fixture, player, old_product);
+    try std.testing.expectEqual(rules.BlockType.toolbox, released.player_inventory.?.material.?);
+    try std.testing.expectEqual(null, released.workbench.?.record.production.batch);
+    try std.testing.expectEqualSlices(rules.BlockType, &@as([4]rules.BlockType, @splat(.plain_concrete)), released.workbench.?.record.production.output.items());
+}
+
+test "workbench initial terrain and later changes publish across the wrapped seam under a one-snapshot budget" {
+    var fixture: WarehouseAuthorityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    service.worker_state.persistence_service = service;
+    const geometry: workbench.Geometry = .{ .middle = .{ 0, 30, 113 }, .front = .north };
+    const id = try WorkbenchTest.assemble(service, geometry);
+    service.construction_publication_budget = try PublicationBudget.create(std.testing.allocator, service.io, @sizeOf(workbench_stream.Snapshot), service, WorldDataService.wakeConstructionPublication);
+    const left_x: i32 = @intCast(service.layout.size_in_blocks[0] / CHUNK_SIZE - 1);
+    const watched = [_]u64{
+        try fixture.client.tryRequestChunksInMode(.{ left_x, 0 }, 3, 4, .blocks),
+        try fixture.client.tryRequestChunksInMode(.{ 0, 0 }, 3, 4, .blocks),
+        try fixture.client.tryRequestChunksInMode(.{ 3, 0 }, 3, 4, .blocks),
+    };
+    fixture.drainRequests();
+    var packages: std.ArrayList(ResponsePackage) = .empty;
+    defer packages.deinit(std.testing.allocator);
+
+    var actor: workbench_commands.Actor = .{ .viewpoint = WarehouseAuthorityFixture.view(geometry.middle) };
+    const management = WorkbenchCommandTest.target(id, geometry.middle);
+    var seen_revision: u64 = 0;
+    for ([_]enum { initial, refresh, stop, retire }{ .initial, .refresh, .stop, .retire }) |stage| {
+        switch (stage) {
+            .initial => {},
+            .refresh => {
+                var subscriptions = fixture.client.subscriptions.valueIterator();
+                while (subscriptions.next()) |sub| {
+                    if (sub.id == watched[0]) sub.blocks_pending = true;
+                    if (sub.id == watched[1]) sub.boundaries_pending = true;
+                }
+            },
+            .stop => {
+                actor.viewpoint[1] += 10;
+                try std.testing.expectEqual(.out_of_reach, (try WorkbenchCommandTest.execute(&fixture, actor, .{ .stop = management })).rejection.?);
+                actor.viewpoint[1] -= 10;
+                try std.testing.expectEqual(.success, (try WorkbenchCommandTest.execute(&fixture, actor, .{ .stop = management })).status);
+            },
+            .retire => {
+                const retired = try WorkbenchCommandTest.execute(&fixture, actor, .{ .unregister = management });
+                try std.testing.expectEqualDeep(id, retired.retired.?);
+                try std.testing.expectEqual(.unknown_workbench, (try WorkbenchCommandTest.execute(&fixture, actor, .{ .enable = management })).rejection.?);
+            },
+        }
+        var seen: [3]bool = @splat(false);
+        var updated_revision: u64 = 0;
+        // New snapshots rely on the observer releasing each package. Routine
+        // terrain and boundary updates share a package without resending them.
+        for (0..if (stage == .refresh) @as(usize, 1) else 2) |_| {
+            service.flushPackages();
+            fixture.client.takePackages(&packages);
+            for (packages.items) |*package| {
+                defer package.deinit(std.testing.allocator);
+                for (package.responses.items) |response| {
+                    const index = std.mem.indexOfScalar(u64, &watched, response.subscription_id.?) orelse return error.UnexpectedSubscription;
+                    try std.testing.expect(!seen[index]);
+                    seen[index] = true;
+                    if (stage == .refresh) {
+                        try std.testing.expect(index < 2);
+                        const kind = std.meta.activeTag(response.data);
+                        const expected: @TypeOf(kind) = if (index == 0) .blocks else .boundaries;
+                        try std.testing.expectEqual(expected, kind);
+                        try std.testing.expectEqual(null, response.workbench_refs);
+                        continue;
+                    }
+                    if (stage == .initial) {
+                        try std.testing.expect(response.data == .blocks and response.data.blocks.neighbors != null);
+                    } else {
+                        try std.testing.expectEqual(.acknowledgement, std.meta.activeTag(response.data));
+                    }
+                    if (index == 2) {
+                        try std.testing.expectEqual(stage, .initial);
+                        try std.testing.expectEqual(@as(usize, 0), response.workbench_refs.?.len);
+                        continue;
+                    }
+                    try std.testing.expect(response.workbench_revision > seen_revision);
+                    updated_revision = response.workbench_revision;
+                    try std.testing.expectEqual(@as(usize, if (stage == .retire) 0 else 1), response.workbench_refs.?.len);
+                    if (stage != .retire) {
+                        const bench = response.workbench_refs.?[0];
+                        try std.testing.expectEqualDeep(id, bench.identity);
+                        try std.testing.expectEqual(if (stage == .initial) workbench.Phase.enabled else .stopped, bench.record.phase);
+                    }
+                }
+            }
+            packages.clearRetainingCapacity();
+        }
+        try std.testing.expectEqual([3]bool{ true, true, stage == .initial }, seen);
+        if (stage != .refresh) seen_revision = updated_revision;
+    }
+    try std.testing.expectEqual(rules.BlockType.planks, readStateBlock(&service.worker_state, geometry.middle));
+}
+
+test "workbench surface refreshes share a one-snapshot budget across the wrapped seam" {
+    const allocator = std.testing.allocator;
+    var fixture: WarehouseAuthorityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    defer service.surface_loads.deinit(allocator);
+    service.worker_state.persistence_service = service;
+    const geometry: workbench.Geometry = .{ .middle = .{ 0, 30, 113 }, .front = .north };
+    const identity = try WorkbenchTest.assemble(service, geometry);
+    const left_x: i32 = @intCast(service.layout.size_in_blocks[0] / CHUNK_SIZE - 1);
+    const chunks: [2]ChunkCoords = .{ .{ left_x, 0, 3 }, .{ 0, 0, 3 } };
+    service.construction_publication_budget = try PublicationBudget.create(allocator, service.io, @sizeOf(workbench_stream.Snapshot), service, WorldDataService.wakeConstructionPublication);
+    var tokens: [2]u64 = undefined;
+    for (chunks, &tokens) |coords, *token| {
+        token.* = try fixture.client.tryRequestChunksInMode(.{ coords[0], coords[1] }, coords[2], coords[2] + 1, .surface);
+    }
+    fixture.drainRequests();
+    var packages: std.ArrayList(ResponsePackage) = .empty;
+    defer packages.deinit(allocator);
+    for ([_]enum { discovery, refresh, stop }{ .discovery, .refresh, .stop }) |stage| {
+        if (stage == .stop) {
+            const actor: workbench_commands.Actor = .{ .viewpoint = WarehouseAuthorityFixture.view(geometry.middle) };
+            const target = WorkbenchCommandTest.target(identity, geometry.middle);
+            try std.testing.expectEqual(.success, (try WorkbenchCommandTest.execute(&fixture, actor, .{ .stop = target })).status);
+        }
+        if (stage != .discovery) {
+            for (chunks) |coords| {
+                const sub = fixture.client.subscriptions.getPtr(service.layout.encodeChunkCoords(coords)).?;
+                sub.surface_pending = true;
+                service.publishSurface(coords);
+            }
+        }
+        var seen: [2]bool = @splat(false);
+        for (0..if (stage == .refresh) @as(usize, 1) else 2) |_| {
+            service.flushPackages();
+            fixture.client.takePackages(&packages);
+            for (packages.items) |*package| {
+                defer package.deinit(allocator);
+                for (package.responses.items) |response| {
+                    const index = std.mem.indexOfScalar(u64, &tokens, response.subscription_id.?) orelse return error.UnexpectedSubscription;
+                    try std.testing.expect(!seen[index]);
+                    seen[index] = true;
+                    if (stage == .discovery) {
+                        try std.testing.expectEqual(.acknowledgement, std.meta.activeTag(response.data));
+                    } else {
+                        try std.testing.expectEqual(.surface, std.meta.activeTag(response.data));
+                    }
+                    if (stage == .refresh) {
+                        try std.testing.expectEqual(null, response.workbench_refs);
+                    } else {
+                        try std.testing.expectEqual(@as(usize, 1), response.workbench_refs.?.len);
+                        try std.testing.expectEqualDeep(identity, response.workbench_refs.?[0].identity);
+                        try std.testing.expectEqual(if (stage == .stop) workbench.Phase.stopped else .enabled, response.workbench_refs.?[0].record.phase);
+                    }
+                }
+            }
+            packages.clearRetainingCapacity();
+        }
+        try std.testing.expectEqual([2]bool{ true, true }, seen);
+    }
 }
 
 test "workbench production shares food at acceptance and uses actual time for a late successor" {

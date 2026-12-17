@@ -1,5 +1,4 @@
-//! Camera-independent packed cargo sources. A warehouse cut supplies both goods
-//! and empty-base markers; neither the terrain surface nor a pallet owns inventory.
+//! Camera-independent sources for warehouse cargo, workbench buffers and pallets.
 const std = @import("std");
 const engine = @import("engine");
 const renderer = engine.packed_renderer;
@@ -8,6 +7,9 @@ const client = @import("warehouse_client.zig");
 const layout = @import("warehouse_layout.zig");
 const ChunkId = @import("consts.zig").ChunkId;
 const stream = @import("warehouse_stream.zig");
+const workbench_client = @import("workbench_client.zig");
+const workbench = @import("workbench_registration.zig");
+const workbench_production = @import("workbench_production.zig");
 
 pub const Geometry = struct {
     faces: std.ArrayList(renderer.Face) = .empty,
@@ -73,6 +75,34 @@ pub fn buildChunk(allocator: std.mem.Allocator, cache: *const client.Cache, id: 
 }
 
 pub fn buildReferences(allocator: std.mem.Allocator, cache: *const client.Cache, references: []const stream.Reference, chunk: engine.ChunkCoords, pallet_indices: []const u16, extra_pallets: []const u16, filter: PalletFilter) !Geometry {
+    return build(allocator, cache, references, chunk, pallet_indices, extra_pallets, filter, null);
+}
+
+pub fn buildSources(allocator: std.mem.Allocator, warehouses: *const client.Cache, workbenches: *const workbench_client.Cache, source: *const Chunk, world_layout: *const engine.WorldLayout, id: ChunkId, extra_pallets: []const u16, filter: PalletFilter) !Geometry {
+    return build(allocator, warehouses, source.references.items, world_layout.decodeChunkId(id), source.pallets, extra_pallets, filter, .{
+        .cache = workbenches,
+        .layout = world_layout,
+        .references = source.workbenches.items,
+    });
+}
+
+const WorkbenchSources = struct {
+    cache: *const workbench_client.Cache,
+    layout: *const engine.WorldLayout,
+    references: []const WorkbenchReference,
+};
+
+fn irregular(material: voxel.BlockType) bool {
+    return material == .country_road_adaptive or material == .pallet;
+}
+
+fn appendIrregular(allocator: std.mem.Allocator, result: *Geometry, local: [3]u32, material: voxel.BlockType) !void {
+    const instance: renderer.Instance = .{ .local = local, .material = @backingInt(material) };
+    try result.models.append(allocator, instance);
+    try result.packaging.append(allocator, instance);
+}
+
+fn build(allocator: std.mem.Allocator, cache: *const client.Cache, references: []const stream.Reference, chunk: engine.ChunkCoords, pallet_indices: []const u16, extra_pallets: []const u16, filter: PalletFilter, workbench_sources: ?WorkbenchSources) !Geometry {
     var result: Geometry = .{};
     errdefer result.deinit(allocator);
     var pallets = std.StaticBitSet(32768).empty;
@@ -98,7 +128,6 @@ pub fn buildReferences(allocator: std.mem.Allocator, cache: *const client.Cache,
         const record = cache.record(reference.identity) orelse continue;
         const order = entry.derived_layout;
         result.visited_objects += 1;
-        const irregular = record.material == .country_road_adaptive or record.material == .pallet;
         // A bounded temporary occupancy mask avoids searching the column order
         // for each adjacent face. Its one-cell padding handles exterior faces.
         var occupied: [8][7][7]bool = @splat(@splat(@splat(false)));
@@ -115,10 +144,8 @@ pub fn buildReferences(allocator: std.mem.Allocator, cache: *const client.Cache,
             if (!inChunk(cell, chunk)) continue;
             const local = toLocal(cell);
             cargo.set(localIndex(local));
-            if (irregular) {
-                const instance: renderer.Instance = .{ .local = local, .material = @backingInt(record.material) };
-                try result.models.append(allocator, instance);
-                try result.packaging.append(allocator, instance);
+            if (irregular(record.material)) {
+                try appendIrregular(allocator, &result, local, record.material);
                 continue;
             }
             for (std.enums.values(voxel.Side)) |side| {
@@ -139,6 +166,33 @@ pub fn buildReferences(allocator: std.mem.Allocator, cache: *const client.Cache,
             try result.markers.append(allocator, .{ .local = local, .material = @backingInt(record.material), .disabled = @intFromBool(rank >= record.active) });
         }
     }
+    if (workbench_sources) |sources| for (sources.references) |reference| {
+        const record = sources.cache.record(reference.identity) orelse continue;
+        result.visited_objects += 1;
+        const bases = [_]workbench.Cell{ record.geometry.input(sources.layout), record.geometry.output(sources.layout) };
+        const buffers = [_]workbench_production.Buffer{ record.production.input, record.production.output };
+        for (bases, buffers) |base, buffer| {
+            if (inChunk(base, chunk)) pallets.set(localIndex(toLocal(base)));
+            const items = buffer.items();
+            for (items, 0..) |material, index| {
+                result.visited_slots += 1;
+                const cell = workbench.Cell{ base[0], base[1], base[2] + @as(u32, @intCast(index)) };
+                if (!inChunk(cell, chunk)) continue;
+                const local = toLocal(cell);
+                cargo.set(localIndex(local));
+                if (irregular(material)) {
+                    try appendIrregular(allocator, &result, local, material);
+                    continue;
+                }
+                for (std.enums.values(voxel.Side)) |side| {
+                    const dz = side.getOffset()[2];
+                    const neighbor = @as(i32, @intCast(index)) + dz;
+                    if (dz != 0 and neighbor >= 0 and neighbor < items.len and !irregular(items[@intCast(neighbor)])) continue;
+                    try result.faces.append(allocator, .{ .local = local, .material = @backingInt(material), .direction = @backingInt(side) });
+                }
+            }
+        }
+    };
     // An occupied base already contains its packaging pallet. The real terrain
     // pallet remains authoritative and becomes visible again when the slot empties.
     var visible_pallets = pallets.differenceWith(cargo);
@@ -148,6 +202,7 @@ pub fn buildReferences(allocator: std.mem.Allocator, cache: *const client.Cache,
 }
 
 pub const Limits = struct { chunks: u32 = 8192, pallet_indices: usize = 16 * 1024 * 1024 };
+const WorkbenchReference = struct { identity: workbench.Identity, geometry: workbench.Geometry };
 pub const Chunk = struct {
     subscription_id: u64,
     pallet_revision: u64,
@@ -157,6 +212,11 @@ pub const Chunk = struct {
     uploaded: bool = false,
     terrain_retained: bool = false,
     references: std.ArrayList(stream.Reference) = .empty,
+    workbenches: std.ArrayList(WorkbenchReference) = .empty,
+
+    pub fn hasSources(self: *const Chunk) bool {
+        return self.terrain_retained or self.references.items.len != 0 or self.workbenches.items.len != 0;
+    }
 };
 
 /// Auxiliary sources survive surface/block promotions; a new subscription token can
@@ -169,7 +229,7 @@ pub const Cache = struct {
     pub fn estimatedOwnedBytes(self: *const Cache) usize {
         var result: usize = @as(usize, self.chunks.capacity()) * (@sizeOf(ChunkId) + @sizeOf(Chunk) + 1);
         var iterator = self.chunks.valueIterator();
-        while (iterator.next()) |chunk| result += chunk.pallets.len * @sizeOf(u16) + chunk.references.capacity * @sizeOf(stream.Reference);
+        while (iterator.next()) |chunk| result += chunk.pallets.len * @sizeOf(u16) + chunk.references.capacity * @sizeOf(stream.Reference) + chunk.workbenches.capacity * @sizeOf(WorkbenchReference);
         return result;
     }
 
@@ -178,6 +238,7 @@ pub const Cache = struct {
         while (iterator.next()) |chunk| {
             allocator.free(chunk.pallets);
             chunk.references.deinit(allocator);
+            chunk.workbenches.deinit(allocator);
         }
         self.chunks.deinit(allocator);
         self.* = .{};
@@ -201,7 +262,7 @@ pub const Cache = struct {
         const copy = try allocator.dupe(u16, indices);
         errdefer allocator.free(copy);
         try self.chunks.ensureUnusedCapacity(allocator, @intFromBool(old == null));
-        self.chunks.putAssumeCapacity(id, .{ .subscription_id = token, .pallet_revision = revision, .pallets = copy, .revision = if (old) |value| value.revision +% 1 else 1, .uploaded = if (old) |value| value.uploaded else false, .terrain_retained = token != 0, .references = if (old) |value| value.references else .empty });
+        self.chunks.putAssumeCapacity(id, .{ .subscription_id = token, .pallet_revision = revision, .pallets = copy, .revision = if (old) |value| value.revision +% 1 else 1, .uploaded = if (old) |value| value.uploaded else false, .terrain_retained = token != 0, .references = if (old) |value| value.references else .empty, .workbenches = if (old) |value| value.workbenches else .empty });
         if (old) |value| allocator.free(value.pallets);
         self.pallet_count = self.pallet_count - previous + indices.len;
         return true;
@@ -219,6 +280,7 @@ pub const Cache = struct {
         self.pallet_count -= old.value.pallets.len;
         allocator.free(old.value.pallets);
         old.value.references.deinit(allocator);
+        old.value.workbenches.deinit(allocator);
     }
 
     pub fn releaseTerrain(self: *Cache, allocator: std.mem.Allocator, id: ChunkId) void {
@@ -235,52 +297,80 @@ pub const Cache = struct {
     pub fn retainObject(self: *Cache, allocator: std.mem.Allocator, world_layout: *const engine.WorldLayout, reference: stream.Reference) !void {
         const chunks = try @import("warehouse_claims.zig").chunks(world_layout.size_in_blocks, reference.geometry);
         var ids: [8]ChunkId = undefined;
-        var additional: u32 = 0;
-        for (chunks.coords[0..chunks.count], 0..) |coords, index| {
+        for (chunks.coords[0..chunks.count], 0..) |coords, index|
             ids[index] = world_layout.encodeChunkCoords(.{ @intCast(coords[0]), @intCast(coords[1]), @intCast(coords[2]) });
-            if (!self.chunks.contains(ids[index])) additional += 1;
-        }
+        try self.retainReferences(allocator, ids[0..chunks.count], "references", reference);
+    }
+
+    fn retainReferences(self: *Cache, allocator: std.mem.Allocator, ids: []const ChunkId, comptime list: []const u8, reference: anytype) !void {
+        var additional: u32 = 0;
+        for (ids) |id| additional += @intFromBool(!self.chunks.contains(id));
         if (additional > self.limits.chunks -| self.chunks.count()) return error.PackedSourceCapacity;
         try self.chunks.ensureUnusedCapacity(allocator, additional);
         var inserted: [8]ChunkId = undefined;
         var inserted_count: usize = 0;
         errdefer for (inserted[0..inserted_count]) |id| self.remove(allocator, id);
-        for (ids[0..chunks.count]) |id| {
+        for (ids) |id| {
             if (!self.chunks.contains(id)) {
                 self.chunks.putAssumeCapacity(id, .{ .subscription_id = 0, .pallet_revision = 0, .pallets = &.{} });
                 inserted[inserted_count] = id;
                 inserted_count += 1;
             }
-            const chunk = self.chunks.getPtr(id).?;
-            var found = false;
-            for (chunk.references.items) |existing| if (std.meta.eql(existing.identity, reference.identity)) {
-                found = true;
-                break;
-            };
-            if (!found) try chunk.references.ensureUnusedCapacity(allocator, 1);
+            const references = &@field(self.chunks.getPtr(id).?.*, list);
+            if (findReference(references.items, reference.identity) == null) try references.ensureUnusedCapacity(allocator, 1);
         }
-        for (ids[0..chunks.count]) |id| {
-            const chunk = self.chunks.getPtr(id).?;
-            var found = false;
-            for (chunk.references.items) |existing| if (std.meta.eql(existing.identity, reference.identity)) {
-                found = true;
-                break;
-            };
-            if (!found) chunk.references.appendAssumeCapacity(reference);
+        for (ids) |id| {
+            const references = &@field(self.chunks.getPtr(id).?.*, list);
+            if (findReference(references.items, reference.identity) == null) references.appendAssumeCapacity(reference);
             self.mark(id);
         }
+    }
+
+    fn findReference(references: anytype, identity: anytype) ?usize {
+        for (references, 0..) |reference, index|
+            if (std.meta.eql(reference.identity, identity)) return index;
+        return null;
+    }
+
+    fn releaseReference(self: *Cache, id: ChunkId, comptime list: []const u8, identity: anytype) void {
+        const chunk = self.chunks.getPtr(id) orelse return;
+        const references = &@field(chunk.*, list);
+        const index = findReference(references.items, identity) orelse return;
+        _ = references.swapRemove(index);
+        self.mark(id);
     }
 
     pub fn releaseObject(self: *Cache, world_layout: *const engine.WorldLayout, reference: stream.Reference) void {
         const chunks = @import("warehouse_claims.zig").chunks(world_layout.size_in_blocks, reference.geometry) catch return;
         for (chunks.coords[0..chunks.count]) |coords| {
             const id = world_layout.encodeChunkCoords(.{ @intCast(coords[0]), @intCast(coords[1]), @intCast(coords[2]) });
-            const chunk = self.chunks.getPtr(id) orelse continue;
-            for (chunk.references.items, 0..) |existing, index| if (std.meta.eql(existing.identity, reference.identity)) {
-                _ = chunk.references.swapRemove(index);
-                self.mark(id);
-                break;
-            };
+            self.releaseReference(id, "references", reference.identity);
+        }
+    }
+
+    pub fn syncWorkbenches(self: *Cache, allocator: std.mem.Allocator, world_layout: *const engine.WorldLayout, workbenches: *workbench_client.Cache) void {
+        var index: usize = 0;
+        while (index < workbenches.visual_changes.items.len) {
+            const identity = workbenches.visual_changes.items[index];
+            const entry = workbenches.objects.get(identity).?;
+            const reference: WorkbenchReference = .{ .identity = identity, .geometry = entry.snapshot.record.geometry };
+            var chunks: [4]ChunkId = undefined;
+            var count: usize = 0;
+            for ([_]workbench.Cell{ reference.geometry.input(world_layout), reference.geometry.output(world_layout) }) |base| {
+                for ([_]u32{ base[2], base[2] + workbench_production.buffer_capacity - 1 }) |z| {
+                    const id = world_layout.encodeChunkCoords(.{ @intCast(base[0] / voxel.CHUNK_SIZE), @intCast(base[1] / voxel.CHUNK_SIZE), @intCast(z / voxel.CHUNK_SIZE) });
+                    if (std.mem.indexOfScalar(ChunkId, chunks[0..count], id) != null) continue;
+                    chunks[count] = id;
+                    count += 1;
+                }
+            }
+            if (!entry.retired and entry.references != 0) {
+                self.retainReferences(allocator, chunks[0..count], "workbenches", reference) catch {
+                    index += 1;
+                    continue;
+                };
+            } else for (chunks[0..count]) |id| self.releaseReference(id, "workbenches", identity);
+            workbenches.visualApplied(index);
         }
     }
 };
@@ -399,4 +489,66 @@ fn allocationDirectory(allocator: std.mem.Allocator) !void {
 
 test "packed complete-footprint directory allocation failures publish no partial references" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationDirectory, .{});
+}
+
+test "workbench packed sources render four mixed slots and release the original footprint" {
+    const allocator = std.testing.allocator;
+    const world_layout = try engine.WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const geometry: workbench.Geometry = .{ .middle = .{ 0, 16, 30 }, .front = .north };
+    const identity: workbench.Identity = .{ .id = 7, .world_session = 1 };
+    const value: @import("workbench_stream.zig").Snapshot = .{
+        .identity = identity,
+        .revision = 1,
+        .npc_food_available = true,
+        .record = .{
+            .id = identity.id,
+            .geometry = geometry,
+            .phase = .stopped,
+            .production = .{
+                .recipe = .plain_concrete,
+                .input = .{ .materials = .{ .crushed_stone, .cement, .crushed_stone, .crushed_stone }, .len = 4 },
+            },
+        },
+    };
+
+    var warehouses: client.Cache = .{ .world_size = world_layout.size_in_blocks };
+    defer warehouses.deinit(allocator);
+    var workbenches: workbench_client.Cache = .{};
+    defer workbenches.deinit(allocator);
+    var packed_cache: Cache = .{};
+    defer packed_cache.deinit(allocator);
+    _ = workbenches.acceptSession(1);
+    const input_base = world_layout.encodeChunkCoords(.{ 0, 0, 0 });
+    const input_top = world_layout.encodeChunkCoords(.{ 0, 0, 1 });
+    const output_base = world_layout.encodeChunkCoords(.{ 3, 0, 0 });
+    try std.testing.expect(try workbenches.installChunk(allocator, &world_layout, input_base, 1, 1, &.{value}));
+    try std.testing.expect(try workbenches.installChunk(allocator, &world_layout, output_base, 2, 1, &.{value}));
+    packed_cache.syncWorkbenches(allocator, &world_layout, &workbenches);
+
+    const geometry_chunks = [_]ChunkId{ input_base, input_top, output_base };
+    const expected_faces = [_]usize{ 9, 9, 0 };
+    const expected_pallets = [_]usize{ 0, 0, 1 };
+    for (geometry_chunks, expected_faces, expected_pallets) |id, face_count, pallet_count| {
+        var source = try buildSources(allocator, &warehouses, &workbenches, packed_cache.chunks.getPtr(id).?, &world_layout, id, &.{}, .{});
+        defer source.deinit(allocator);
+        try std.testing.expectEqual(face_count, source.faces.items.len);
+        try std.testing.expectEqual(pallet_count, source.pallets.items.len);
+        var cement_faces: usize = 0;
+        for (source.faces.items) |face| {
+            if (face.material == @backingInt(voxel.BlockType.cement)) cement_faces += 1;
+        }
+        try std.testing.expectEqual(@as(usize, if (id == input_base) 4 else 0), cement_faces);
+    }
+
+    workbenches.removeChunk(allocator, input_base);
+    packed_cache.syncWorkbenches(allocator, &world_layout, &workbenches);
+    try std.testing.expect(packed_cache.chunks.get(input_top).?.hasSources());
+    try std.testing.expect(try workbenches.installChunk(allocator, &world_layout, input_base, 3, 1, &.{value}));
+
+    // An authoritative removal takes effect across the whole footprint.
+    try std.testing.expect(try workbenches.installChunk(allocator, &world_layout, output_base, 2, 2, &.{}));
+    packed_cache.syncWorkbenches(allocator, &world_layout, &workbenches);
+    for (geometry_chunks) |id| try std.testing.expect(!packed_cache.chunks.get(id).?.hasSources());
+    try std.testing.expect(workbenches.record(identity) == null);
+    try std.testing.expect(!try workbenches.installChunk(allocator, &world_layout, output_base, 2, 1, &.{value}));
 }

@@ -639,3 +639,52 @@ test "collision and placement checks work across the periodic x seam and repeate
 test {
     _ = @import("player_climb_tests.zig");
 }
+
+test "player recovers from workbench cargo appearing on an empty pallet" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    fixture.floor();
+    fixture.set(.{ -1, 0, 0 }, .planks);
+    fixture.set(.{ -2, 0, 0 }, .planks);
+    fixture.set(.{ -3, 0, 0 }, .toolbox);
+    const world = &fixture.world;
+    const coordinates = @import("block_coordinates.zig");
+    const input = coordinates.fromWorld(world.layout, .{ 0, 0, 0 }).?;
+    const id = world.layout.encodeChunkCoords(@import("world.zig").splitBlockCoords(input)[0]);
+    var value: @import("workbench_stream.zig").Snapshot = .{
+        .identity = .{ .id = 1, .world_session = 7 },
+        .record = .{
+            .id = 1,
+            .geometry = .{ .middle = coordinates.fromWorld(world.layout, .{ -2, 0, 0 }).?, .front = .north },
+            .phase = .stopped,
+            .production = .{ .recipe = .plain_concrete },
+        },
+        .revision = 1,
+        .npc_food_available = true,
+    };
+    _ = world.workbenches.acceptSession(7);
+    try std.testing.expect(try world.workbenches.installChunk(world.allocator, world.layout, id, 1, 1, &.{value}));
+
+    const start: Position = .{ 0.5, 0.5, 0 };
+    var player = PlayerController.init(std.testing.allocator, start);
+    defer player.deinit();
+    const empty = try player.update(world, .{}, 0, 0);
+    try std.testing.expect(!empty.recovered and !empty.recovery_failed);
+    try std.testing.expectEqualDeep(start, player.position);
+
+    value.revision = 2;
+    for ([_]engine.voxel_chunk.BlockType{ .crushed_stone, .cement, .crushed_stone, .crushed_stone }) |material|
+        try std.testing.expect(value.record.production.depositInput(material));
+    try std.testing.expect(try world.workbenches.installChunk(world.allocator, world.layout, id, 1, 2, &.{value}));
+    player.terrainChanged();
+
+    var query: collision.Query = .{ .world = world, .body = player.body };
+    for (0..4) |z| {
+        try std.testing.expectEqual(collision.Overlap.solid, query.overlap(.{ start[0], start[1], @floatFromInt(z) }, false));
+    }
+    try std.testing.expectEqual(collision.Overlap.clear, query.overlap(.{ start[0], start[1], 4 }, false));
+    const full = try player.update(world, .{}, 0, 0.1);
+    try std.testing.expect(full.recovered);
+    try std.testing.expectEqual(collision.Overlap.clear, query.overlap(player.position, false));
+    try std.testing.expect(@reduce(.Max, @abs(player.position - start)) <= 1);
+}

@@ -441,10 +441,12 @@ pub const ValidationWindow = struct {
     blueprint_revision: u64 = 0,
     construction_read_revision: u64 = 0,
     warehouse_revision: u64 = 0,
+    workbench_revision: u64 = 0,
 
     pub fn isCurrent(self: *const ValidationWindow, world: *const World) bool {
         if (self.blueprint_revision != world.blueprints.revision) return false;
         if (self.warehouse_revision != world.warehouses.revision) return false;
+        if (self.workbench_revision != world.workbenches.revision) return false;
         if (self.construction_read_revision != world.constructionReadRevision()) return false;
         for (self.chunks.ids[0..self.chunks.count], 0..) |id, i| {
             const revision = if (world.chunks.get(id)) |chunk| chunk.validation_revision else null;
@@ -767,6 +769,7 @@ pub const World = struct {
     chunks: ChunksHashMap = .empty,
     blueprints: blueprint_runtime.State = .{},
     warehouses: @import("warehouse_client.zig").Cache = .{},
+    workbenches: @import("workbench_client.zig").Cache = .{},
     /// Claim membership only grows during a subscription; mode metadata may change.
     extraction_claims: std.AutoHashMapUnmanaged(ChunkId, []const extraction_zone_state.Record) = .empty,
     extraction_sources: std.AutoHashMapUnmanaged(ChunkId, ZoneSource) = .empty,
@@ -810,6 +813,7 @@ pub const World = struct {
         self.chunks.deinit(self.allocator);
         self.blueprints.deinit(self.allocator);
         self.warehouses.deinit(self.allocator);
+        self.workbenches.deinit(self.allocator);
         var claims = self.extraction_claims.valueIterator();
         while (claims.next()) |records| self.allocator.free(records.*);
         self.extraction_claims.deinit(self.allocator);
@@ -1504,6 +1508,11 @@ pub const World = struct {
         return self.warehouses.occupancy(self.layout.encodeChunkCoords(coords), self.layout.size_in_blocks[0], block);
     }
 
+    pub fn workbenchOccupancy(self: *const World, block: [3]u32) @import("workbench_client.zig").Occupancy {
+        const coords, _ = splitBlockCoords(block);
+        return self.workbenches.occupancy(self.layout, self.layout.encodeChunkCoords(coords), block);
+    }
+
     pub fn installExtractionClaims(self: *World, id: ChunkId, records: []const @import("extraction_zone_state.zig").Record) !void {
         const previous = self.extraction_claims.get(id) orelse &.{};
         for (records) |record| _ = try self.canonicalExtractionRecord(record);
@@ -1576,6 +1585,8 @@ pub const World = struct {
             const before = self.physicalBlock(block) orelse return .{ .reason = .missing_data, .subject = .{ block[0], block[1], block[2] } };
             if (before != replacement) return .{ .reason = .warehouse_claim, .subject = .{ block[0], block[1], block[2] } };
         }
+        if (self.workbenches.blocksMutation(id, self.layout.size_in_blocks[0], block, replacement))
+            return .{ .reason = .workbench_claim, .subject = .{ block[0], block[1], block[2] } };
         return null;
     }
 
@@ -1732,7 +1743,7 @@ pub const World = struct {
     }
 
     pub fn validationWindow(self: *const World, target: [3]u32) ValidationWindow {
-        var window: ValidationWindow = .{ .chunks = validationChunks(self.layout, target), .blueprint_revision = self.blueprints.revision, .construction_read_revision = self.constructionReadRevision(), .warehouse_revision = self.warehouses.revision };
+        var window: ValidationWindow = .{ .chunks = validationChunks(self.layout, target), .blueprint_revision = self.blueprints.revision, .construction_read_revision = self.constructionReadRevision(), .warehouse_revision = self.warehouses.revision, .workbench_revision = self.workbenches.revision };
         for (window.chunks.ids[0..window.chunks.count], 0..) |id, i|
             window.revisions[i] = if (self.chunks.get(id)) |chunk| chunk.validation_revision else null;
         return window;

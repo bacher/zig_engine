@@ -55,6 +55,7 @@ pub const Query = struct {
             },
             else => {},
         }
+        if (self.world.workbenchOccupancy(block) == .cargo) return .{ .occupancy = .solid };
         const material = self.world.reader().get(.{ block[0], block[1], block[2] }) orelse {
             if (report_missing) self.missing_chunk = self.missing_chunk orelse chunk_coords;
             return .{ .occupancy = .missing };
