@@ -190,6 +190,10 @@ manual extraction; automatic jobs now use the same certified path.** Every accep
 and uses simplified mining for its highest occupied layer. This replaces the earlier
 safe-upper-prefix and ordinary-check fallback proposal.
 
+The workbench design also excludes overlap between a quarry and either a registered
+bench's 5×2×4 envelope or its 5×2 floor. The first registered object keeps its claim.
+[Workbench specification](workbenches.md)
+
 - R18. Before registering the zone, establish that its entire selected volume can be
   emptied under every extraction order that v1 permits. Include surviving constructions
   outside and inside the box and accepted blueprint targets in the completed logical view.

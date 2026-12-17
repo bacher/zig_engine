@@ -18,7 +18,7 @@ client data produces `missing_data`, never an assumption that the missing cells 
 | Rebar and reinforced concrete | Share horizontal support and the mineral height group. |
 | Solid country road | Ordinary cube; requires solid support directly below. |
 | Adaptive country road | Custom cell (255); full-cube collision until a supported 4–12-section run forms a slope. |
-| Toolbox | Red metal case with lid, latches and a handle; a colliding full cube. Needs an eligible real floor directly below and supplies no structural support. Mining returns one toolbox; matching warehouses can store it. Excluded from blueprint capture. |
+| Toolbox | Red metal case with lid, latches and a handle; a colliding full cube. Needs an eligible real floor directly below and supplies no structural support. Mining returns one toolbox; matching warehouses can store it. The current game excludes it from blueprint capture. The [workbench design](../specs/features/workbenches.md) adds it as a construction target with the same floor requirement. |
 | Pallet | Walk-through, approximately 0.2 blocks high; needs an eligible real block directly below, cannot support construction or another pallet. Recoverable, but excluded from blueprint capture. |
 | Sand | Placeable/minable; retains a filled 3×3 footprint, has no soil timers, and fills soil/sand footprints without providing construction support. |
 | Leaves | Opaque colliding foliage; removable without an item, with no structural support or decay. |

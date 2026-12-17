@@ -182,6 +182,10 @@ Housing improves local efficiency, but delivery itself does not require houses. 
 
 ### Cement and concrete production
 
+In the first workbench design, one clay yields one cement and three crushed stone
+plus one cement yield four concrete. The industrial chain
+below is the longer-term design. [Workbench specification](../specs/features/workbenches.md)
+
 Concrete is a particularly appealing production chain because it connects bulk resource extraction, high-temperature processing, and construction. Making concrete requires **cement, gravel, sand, and water**.
 
 Cement production starts with **limestone and clay**, potentially with other mineral additives. The raw materials are fired in a kiln at approximately **1,450 °C** to produce clinker, which is then ground to make cement. Cement is subsequently mixed with gravel, sand, and water to produce concrete.

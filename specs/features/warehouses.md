@@ -376,8 +376,9 @@ resource accounting; no client is required for dispatch or handover.
   ordinary construction while any owner claims them. Removing one claim preserves the
   others, including across chunk eviction, reload, and the wrapped-X seam. Registration
   order does not change geometric compatibility. Shared clearance does not merge stock,
-  materials, origins, or lifecycle. This is a warehouse-to-warehouse rule; other structure
-  pairs need their own policy, and R48 defines blueprint-cavity compatibility.
+  materials, origins, or lifecycle. R48 defines blueprint-cavity compatibility. The
+  workbench design also permits warehouse clearance to overlap the empty working aisle
+  in front of a bench. [Workbench specification](workbenches.md)
 
 ### Pallet foundation
 
