@@ -1191,7 +1191,7 @@ fn warehouseHaulTestRecord(id: u64) stream.Record {
     const pickup = [3]u32{ 0, 8, 40 };
     const dropoff = [3]u32{ 112, 72, 64 };
     const travel = @import("supply_geometry.zig").haul(.{ 256, 256, 128 }, pickup, dropoff) catch unreachable;
-    return .fromWarehouseHaul(.{
+    return .fromTimedHaul(.{
         .id = id,
         .intent = .{
             .source = .{ .world_session = 7, .kind = .warehouse, .id = 3, .lifetime = 31 },
@@ -1544,7 +1544,7 @@ test "cargo transit regional flight references deduplicate both job kinds and re
                 job.pickup = .{ 0, 8, 40 };
                 job.target = .{ 112, 72, 64 };
             },
-            .warehouse_haul => unreachable,
+            .warehouse_haul, .workbench_haul => unreachable,
         }
         var keys: std.ArrayList(stream.RegionId) = .empty;
         defer keys.deinit(a);

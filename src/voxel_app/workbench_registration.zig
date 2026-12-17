@@ -6,6 +6,7 @@ const BlockType = @import("block_rules.zig").BlockType;
 const extraction_zone = @import("extraction_zone.zig");
 const warehouse_layout = @import("warehouse_layout.zig");
 const production = @import("workbench_production.zig");
+const Time = @import("world_clock.zig").Time;
 
 pub const Cell = [3]u32;
 pub const Id = u64;
@@ -42,12 +43,16 @@ pub const Geometry = struct {
     }
 
     pub fn cell(self: Geometry, layout: *const WorldLayout, right: i8, forward: i8, up: i8) ?Cell {
-        return move(layout, self.middle, self.offset(right, forward, up));
+        return self.cellInWorld(layout.size_in_blocks, right, forward, up);
+    }
+
+    pub fn cellInWorld(self: Geometry, world_size: Cell, right: i8, forward: i8, up: i8) ?Cell {
+        return move(world_size, self.middle, self.offset(right, forward, up));
     }
 
     pub fn fromToolbox(layout: *const WorldLayout, toolbox: Cell, front: Front) ?Geometry {
         const direction = front.direction();
-        const middle = move(layout, toolbox, .{ direction[1], -direction[0], 0 }) orelse return null;
+        const middle = move(layout.size_in_blocks, toolbox, .{ direction[1], -direction[0], 0 }) orelse return null;
         return .{ .middle = middle, .front = front };
     }
 
@@ -63,8 +68,8 @@ pub const Geometry = struct {
         if (!inWorld(layout, self.middle)) return null;
         const first = self.offset(-2, 0, -1);
         const last = self.offset(2, 1, 3);
-        const min = move(layout, self.middle, .{ @min(first[0], last[0]), @min(first[1], last[1]), -1 }) orelse return null;
-        _ = move(layout, self.middle, .{ @max(first[0], last[0]), @max(first[1], last[1]), 3 }) orelse return null;
+        const min = move(layout.size_in_blocks, self.middle, .{ @min(first[0], last[0]), @min(first[1], last[1]), -1 }) orelse return null;
+        _ = move(layout.size_in_blocks, self.middle, .{ @max(first[0], last[0]), @max(first[1], last[1]), 3 }) orelse return null;
         const north_south = self.front == .north or self.front == .south;
         return .{ .min = min, .size = if (north_south) .{ 5, 2, 5 } else .{ 2, 5, 5 } };
     }
@@ -120,9 +125,10 @@ fn inWorld(layout: *const WorldLayout, position: Cell) bool {
     return true;
 }
 
-fn move(layout: *const WorldLayout, position: Cell, delta: [3]i8) ?Cell {
+fn move(world_size: Cell, position: Cell, delta: [3]i8) ?Cell {
     var result: Cell = undefined;
-    for (position, delta, layout.size_in_blocks, 0..) |coord, offset, limit, axis| {
+    for (position, delta, world_size, 0..) |coord, offset, limit, axis| {
+        if (limit == 0) return null;
         var value = @as(i64, coord) + offset;
         if (axis == 0 and WorldLayout.wrap_x) value = @mod(value, limit);
         if (value < 0 or value >= limit) return null;
@@ -156,6 +162,8 @@ pub const Entry = struct {
     deadline_index: ?usize = null,
     ready_node: std.DoublyLinkedList.Node = .{},
     ready_since_ns: ?i96 = null,
+    arrival_eligible_since: Time = .{},
+    ready_arrival: ?struct { due: Time, food_generation: u64 } = null,
 };
 
 fn chunkOf(layout: *const WorldLayout, cell: Cell) u32 {
@@ -237,7 +245,7 @@ pub const State = struct {
         self.revision +%= 1;
     }
 
-    pub fn activeEntry(self: *State, world_session: u64, identity: Identity) ?*Entry {
+    pub fn activeEntry(self: *const State, world_session: u64, identity: Identity) ?*Entry {
         if (identity.world_session != world_session) return null;
         const entry = self.records.get(identity.id) orelse return null;
         return if (entry.record.registered()) entry else null;
@@ -366,9 +374,9 @@ pub fn addCandidates(candidates: *Candidates, allocator: std.mem.Allocator, layo
         if (!part.matches(material)) continue;
         const list = probes.getPtrConst(part);
         for (list.items[0..list.count]) |probe| {
-            const toolbox = move(layout, cell, probe.toolbox_offset) orelse continue;
+            const toolbox = move(layout.size_in_blocks, cell, probe.toolbox_offset) orelse continue;
             if (part != .toolbox and try view.read(view.context, toolbox) != .toolbox) continue;
-            const middle = move(layout, cell, probe.middle_offset) orelse continue;
+            const middle = move(layout.size_in_blocks, cell, probe.middle_offset) orelse continue;
             try candidates.put(allocator, .{ .middle = middle, .front = probe.front }, {});
         }
     }

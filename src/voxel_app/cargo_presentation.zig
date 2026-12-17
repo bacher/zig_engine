@@ -85,10 +85,8 @@ pub fn positionAt(record: stream.Record, world_size: [3]u32, time: Time) ?[3]f64
             if (record.status != .hauling) return null;
             break :blk .{ job.extraction_due_ms, job.arrival_due_ms };
         },
-        .construction => |job| blk: {
-            if (record.status != .accepted) return null;
-            break :blk .{ job.dispatch_ms, job.arrival_ms };
-        },
+        .construction => |job| if (record.status == .accepted) .{ job.dispatch_ms, job.arrival_ms } else return null,
+        .workbench_haul => |job| if (record.status == .accepted) .{ job.dispatch_ms, job.arrival_ms } else return null,
         .warehouse_haul => |job| blk: {
             if (record.status != .accepted or job.arrival_ms <= job.dispatch_ms) return null;
             handling_ms = @min(warehouse_handling_ms, @as(f64, @floatFromInt(job.arrival_ms - job.dispatch_ms)) / 4);

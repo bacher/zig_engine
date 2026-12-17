@@ -34,7 +34,7 @@ versions only, not intermediate development builds, including builds between rel
 
 The game runs one current gameplay/construction logic. It does not select historical rules
 from a world or blueprint. Compatibility with older file encodings is separate: the current
-implementation writes format 21 and reads formats 16–21. Formats 1–15 are incompatible development
+implementation writes format 22 and reads formats 16–22. Formats 1–15 are incompatible development
 saves and are rejected as whole worlds. The base and WAL readers enforce the supported inclusive
 range through `minimum_readable_version` and `current_write_version`.
 
@@ -56,6 +56,16 @@ material allowlists. Format 20 advances the writer for the toolbox material and 
 schema 2 while retaining minimum readable version 16. Format 21 adds cement (25) and plain
 concrete (26) to material storage, including quarry cells. Quarry cells retain the adaptive-road
 code 24 and now encode toolboxes as 27.
+
+Version 22 uses `ZGWARE08` for warehouse-to-workbench ingredients and
+workbench-to-warehouse products. Both directions share the existing 122-byte
+delivery record and preserve the paid route, cargo and destination promise.
+Global schema 4 (`WB02`) saves workbench registrations, selected recipes,
+operating state, input and output buffers, freight reservations, the next
+outbound departure, and paid batches including batches waiting for output space.
+Global schema 2 restores an empty workbench state. Schema 3 restores workbench
+registrations with empty buffers, no selected recipe, and no accepted work.
+[Binary format and compatibility](../specs/formats/world-persistence-v1.md#warehouse-registrations-and-accepted-cargo)
 
 Version 19 uses `ZGWARE07` to retain active Normal-pair directions after cargo
 arrives. A reopened pair whose fill gap remains above five and at most ten percentage
@@ -235,17 +245,22 @@ an older writer finishes, and preparation/write failure leaves the changed gener
 Capture admits the encoded snapshot and conservative validation/replacement memory before
 allocating it. Defaults bound records to 4,096 warehouses, 131,072 simultaneously active delivery tasks
 worldwide and 18 MiB encoded bytes; these limits are separate from terrain manifests and native state.
-The full-count format-19 image is 16,236,597 bytes without pair directions; its
+The full-count warehouse image is 16,236,597 bytes without pair directions. Its
 conservative all-pair bound is 18,333,237 bytes. The save working/output maxima remain
 64/32 MiB; capture can reduce its output queue within those existing bounds. See
 [production capacity and measurement](validation/worldwide-active-capacity.md).
 
-Recovery renews the world session, validates linear warehouse/delivery accounting, rebuilds
+Recovery renews the world session, validates warehouse and delivery accounting, rebuilds
 derived layouts and spatial claims, and checks actual member pallets, the whole reserved
 envelope and real support. Support reads compose simulation-owned construction targets with
-terrain, including partially materialized sites. Conflicting targets, missing members/support,
-obstructions or inconsistent cargo/promises fail before the service starts. Runtime claims,
-client subscriptions, visual pallet sources, command responses and GPU caches are derived.
+terrain, including partially materialized sites. Conflicting targets, missing members or
+support, obstructions, and inconsistent cargo or promises fail before the service starts.
+Recovery matches accepted freight to both endpoint registrations and their reservations.
+It checks departures against the saved world clock and confirms outbound pacing against
+the saved workbench deadline. It rebuilds live arrival deadlines and regional cargo from
+the accepted schedules. Stopped benches retain their pending arrivals and paid batches.
+Runtime claims, client subscriptions, visual pallet sources, command responses and GPU
+caches are derived.
 An accepted delivery retains cargo and its reserved capacity across restart; repeated handover
 cannot duplicate stock. [Automatic quarry scheduling](validation/automatic-quarry-scheduling.md)
 now reconstructs retained opportunities from registered objects and job-derived slots.
@@ -259,7 +274,7 @@ The exit drain includes submitted blueprint applications while their detached ad
 pending, and preserves their order with later mutations. A failed application resolves its
 command fence without publishing an instance.
 
-Saved player state includes identity, feet position, yaw, pitch, the material and revision of the one-slot inventory, and any accepted hand-crafting schedule. Inventory changes belong to authoritative transfers, including coherent construction fulfillment across the world-data inventory and simulation target owners, and are captured in the same snapshot. Movement checkpoints preserve the service-owned inventory. Velocity, climbing state, partial interaction holds, pending client predictions, and transient movement history are reset on startup. Formats 16–19 use inventory schema 1 (material only); formats 20 and 21 write schema 2 with revision and craft schedule once either has a generation. Untouched legacy-equivalent players retain the compact schema 1 record. Legacy players restore revision zero with no accepted craft. Restored collision is checked against authoritative terrain before gameplay starts.
+Saved player state includes identity, feet position, yaw, pitch, the material and revision of the one-slot inventory, and any accepted hand-crafting schedule. Inventory changes belong to authoritative transfers, including coherent construction fulfillment across the world-data inventory and simulation target owners, and are captured in the same snapshot. Movement checkpoints preserve the service-owned inventory. Velocity, climbing state, partial interaction holds, pending client predictions, and transient movement history are reset on startup. Formats 16–19 use inventory schema 1 (material only). Formats 20–22 write schema 2 with revision and craft schedule once either has a generation. Untouched legacy-equivalent players retain the compact schema 1 record. Legacy players restore revision zero with no accepted craft. Restored collision is checked against authoritative terrain before gameplay starts.
 
 ## Storage and ownership
 

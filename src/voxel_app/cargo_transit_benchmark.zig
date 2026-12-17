@@ -125,7 +125,7 @@ fn run(world: *const engine.WorldLayout, shape: Shape, count: usize, phase_opera
         switch (value.work) {
             .quarry => value.status = .hauling,
             .construction => value.work.construction.finish_ms += 1,
-            .warehouse_haul => {}, // No authoritative handling/arrival phase exists.
+            .warehouse_haul, .workbench_haul => {}, // No authoritative handling/arrival phase exists.
         }
         try index.upsertFlight(a, world, value);
     }

@@ -1,5 +1,5 @@
-//! Timed one-block warehouse cargo. Accepted deliveries own all cargo and
-//! promises; this arrival heap is disposable and bounded by live haul jobs.
+//! Timed one-block warehouse and workbench cargo. Accepted deliveries own all
+//! cargo and promises; this arrival heap is disposable and bounded by live jobs.
 const std = @import("std");
 const geometry = @import("supply_geometry.zig");
 pub const Identity = @import("construction_state.zig").Identity;
@@ -116,7 +116,7 @@ pub const Index = struct {
         errdefer replacement.deinit(a);
         var jobs = records.valueIterator();
         while (jobs.next()) |job| {
-            const schedule = job.warehouseHaulSchedule() orelse continue;
+            const schedule = job.timedHaulSchedule() orelse continue;
             try replacement.prepare(a);
             replacement.install(job.id, schedule);
         }

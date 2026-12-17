@@ -456,7 +456,12 @@ Deliver the feature in independently reviewable steps.
 2. Recognize workbenches, including blueprint assembly, and enforce spatial claims (implemented).
 3. Implement buffers, batch processing and persistence (implemented in the world-data authority).
 4. Add player interaction and configuration (implemented).
-5. Integrate freight in both directions and verify cargo presentation and the full production cycle.
+5. Integrate freight in both directions.
+   - Implement timed dispatch, handover, recovery and flying cargo for a selected
+     warehouse and workbench. Verify the production cycle through the world-data service
+     (implemented).
+   - Add automatic warehouse selection, scarce-source turns and competition for
+     receiving demand. Verify the chain in ordinary play.
 
 The world-data service queues an enabled bench when a transfer, recipe selection,
 Enable, or batch release makes it eligible. Automatic starts share the existing
@@ -464,9 +469,12 @@ admission budget. A stocked bench waiting for food becomes runnable when the
 balance covers its recipe. A running batch has one common-clock deadline. A batch waiting
 for output space has no scheduled event and is reconsidered on withdrawal. A
 queued start uses its actual acceptance time when the bench's previous batch
-releases or its inputs came from player transfers. The saved batch retains both
-its assigned and actual start times. Reopening rebuilds the deadline and ready
-queues from the saved workbenches at the saved world time.
+releases or its inputs came from player transfers. An arrival that supplies the
+sole missing input to an idle, enabled bench can set the assigned NPC start under
+SIM-05. A food shortfall while waiting for admission clears that credit. The
+saved batch retains both its assigned and actual start times. Reopening checks
+the saved freight against both endpoints and their obligations, then rebuilds
+the deadline and ready queues at the saved world time.
 
 ## Tasks
 

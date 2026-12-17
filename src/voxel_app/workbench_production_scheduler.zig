@@ -8,9 +8,10 @@ pub const Scheduler = struct {
     const Candidates = struct {
         entries: std.DoublyLinkedList = .{},
         affordable_since_ns: i96 = std.math.minInt(i96),
+        food_generation: u64 = 0,
     };
 
-    pub const Ready = struct { entry: *Entry, since_ns: i96 };
+    pub const Ready = struct { entry: *Entry, since_ns: i96, arrival_due: ?Time };
 
     deadlines: std.ArrayList(*Entry) = .empty,
     candidates: std.EnumArray(production.RecipeId, Candidates) = .initFill(.{}),
@@ -42,12 +43,28 @@ pub const Scheduler = struct {
         self.candidates.getPtr(entry.record.production.recipe.?).entries.remove(&entry.ready_node);
         entry.ready_node = .{};
         entry.ready_since_ns = null;
+        entry.ready_arrival = null;
+    }
+
+    /// A single delivered ingredient can set the timing of an idle bench. An
+    /// intervening food shortfall invalidates that predecessor for the queue.
+    pub fn recordReadyArrival(self: *const Scheduler, entry: *Entry, due: Time, food: production.Food) void {
+        const id = entry.record.production.recipe.?;
+        const recipe = id.recipe();
+        if (entry.ready_since_ns == null or !recipe.hasSingleInputUnit() or !food.canPay(recipe.npc_food) or
+            Time.order(due, entry.arrival_eligible_since) == .lt) return;
+        entry.ready_arrival = .{ .due = due, .food_generation = self.candidates.getPtrConst(id).food_generation };
     }
 
     pub fn foodChanged(self: *Scheduler, previous: production.Food, current: production.Food, now_ns: i96) void {
         for (std.enums.values(production.RecipeId)) |id| {
             const cost = id.recipe().npc_food;
-            if (!previous.canPay(cost) and current.canPay(cost)) self.candidates.getPtr(id).affordable_since_ns = now_ns;
+            const candidates = self.candidates.getPtr(id);
+            if (!previous.canPay(cost) and current.canPay(cost)) {
+                candidates.affordable_since_ns = now_ns;
+            } else if (previous.canPay(cost) and !current.canPay(cost)) {
+                candidates.food_generation +%= 1;
+            }
         }
     }
 
@@ -63,7 +80,11 @@ pub const Scheduler = struct {
             const since_ns = @max(entry.ready_since_ns.?, candidates.affordable_since_ns);
             if (oldest) |ready| if (since_ns > ready.since_ns or
                 (since_ns == ready.since_ns and entry.ready_since_ns.? >= ready.entry.ready_since_ns.?)) continue;
-            oldest = .{ .entry = entry, .since_ns = since_ns };
+            const arrival_due = if (entry.ready_arrival) |arrival|
+                (if (arrival.food_generation == candidates.food_generation) arrival.due else null)
+            else
+                null;
+            oldest = .{ .entry = entry, .since_ns = since_ns, .arrival_due = arrival_due };
         }
         return oldest;
     }

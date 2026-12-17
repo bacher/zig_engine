@@ -132,10 +132,14 @@ pub const Range = struct {
             center[axis] = 2 * @as(i64, minimum) + length;
             radius_squared += @as(u128, length) * length;
         }
-        center[0] = @mod(center[0], 2 * @as(i64, world_width));
+        return centered(world_width, center, radius_squared);
+    }
+
+    pub fn centered(world_width: u32, center: Center, radius_squared: u128) Range {
         const root = std.math.sqrt(radius_squared);
         const ceil_root = root + @intFromBool(@as(u128, root) * root != radius_squared);
-        return .{ .world_width = world_width, .center = center, .radius_squared = radius_squared, .search_radius = @as(i64, @intCast(ceil_root)) + 200 };
+        const canonical: Center = .{ @mod(center[0], 2 * @as(i64, world_width)), center[1], center[2] };
+        return .{ .world_width = world_width, .center = canonical, .radius_squared = radius_squared, .search_radius = @as(i64, @intCast(ceil_root)) + 200 };
     }
 
     pub fn contains(self: Range, center: Center) bool {
