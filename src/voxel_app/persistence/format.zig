@@ -1,6 +1,7 @@
 //! Versioned wire codecs. All wire storage is bytes, never native struct layout.
 const std = @import("std");
 const generation_settings = @import("../generation_settings.zig");
+const workbenches = @import("workbenches.zig");
 pub const WorldTime = @import("../world_clock.zig").Time;
 // Version 21 adds cement and plain concrete, including in quarry cell records.
 // Readable versions 16–18 default absent normal pairs to idle.
@@ -246,9 +247,9 @@ pub fn encodeChunk(allocator: std.mem.Allocator, uuid: Uuid, chunk: ChunkView) !
 }
 
 pub const global_size = 14;
-pub const global_workbench_version: u16 = 3;
+pub const global_workbench_version = workbenches.global_version;
 pub fn validGlobalSize(len: usize) bool {
-    return len >= global_size and @import("workbenches.zig").validLength(len - global_size);
+    return len >= global_size and workbenches.validLength(len - global_size);
 }
 pub fn encodeGlobal(time: WorldTime) [global_size]u8 {
     std.debug.assert(time.isValid());
@@ -262,11 +263,12 @@ pub fn encodeGlobal(time: WorldTime) [global_size]u8 {
 pub fn decodeGlobal(bytes: []const u8) Error!WorldTime {
     if (!validGlobalSize(bytes.len)) return error.InvalidFormat;
     var r: Reader = .{ .bytes = bytes[0..global_size] };
-    switch (try r.int(u16)) {
+    const schema = try r.int(u16);
+    switch (schema) {
         2 => if (bytes.len != global_size) return error.InvalidFormat,
-        global_workbench_version => {
-            if (bytes.len == global_size) return error.InvalidFormat;
-            _ = @import("workbenches.zig").Reader.init(bytes[global_size..]) catch return error.InvalidFormat;
+        workbenches.legacy_global_version, global_workbench_version => {
+            const reader = workbenches.Reader.init(bytes[global_size..]) catch return error.InvalidFormat;
+            if (reader.schema != schema) return error.InvalidFormat;
         },
         else => return error.UnsupportedVersion,
     }

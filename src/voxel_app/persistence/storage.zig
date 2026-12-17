@@ -12,8 +12,8 @@ pub const Uuid = [16]u8;
 pub const Digest = [32]u8;
 pub const SnapshotIdentity = struct { sequence: u64, digest: Digest };
 fn validateGlobal(bytes: []const u8, dimensions: [3]u32) !void {
-    _ = try format.decodeGlobal(bytes);
-    try workbench_records.validate(bytes[format.global_size..], dimensions);
+    const time = try format.decodeGlobal(bytes);
+    try workbench_records.validate(bytes[format.global_size..], dimensions, time);
 }
 
 pub const Limits = struct { max_chunks: usize = 1_000_000, max_segments: usize = 128, max_players_bytes: usize = 16 * 1024 * 1024, max_pending_work: usize = 4096, blueprints: blueprint_records.Limits = .{}, warehouses: warehouse_records.Limits = .{}, zones: zone_records.Limits = .{} };
@@ -385,16 +385,11 @@ pub const Store = struct {
         if (self.phase != .ready or self.transaction != null) return error.WriterBusy;
         if (sequence <= self.sequence) return error.InvalidSequence;
         if (players.len > self.limits.max_players_bytes or changed_count > self.limits.max_chunks) return error.Capacity;
-        // Legacy clock-only callers leave existing workbench registrations alone.
-        _ = try format.decodeGlobal(clock_and_workbenches);
-        const retained = if (clock_and_workbenches.len == format.global_size and self.global.len > format.global_size)
-            try std.mem.concat(self.allocator, u8, &.{ clock_and_workbenches, self.global[format.global_size..] })
-        else
-            null;
-        defer if (retained) |bytes| self.allocator.free(bytes);
-        if (retained) |bytes| std.mem.writeInt(u16, bytes[0..2], format.global_workbench_version, .little);
-        const global: []const u8 = if (retained) |bytes| bytes else clock_and_workbenches;
-        try validateGlobal(global, self.dimensions);
+        // Clock-only callers retain the last workbench state and its schema.
+        const time = try format.decodeGlobal(clock_and_workbenches);
+        const retain = clock_and_workbenches.len == format.global_size and self.global.len > format.global_size;
+        const workbenches = if (retain) self.global[format.global_size..] else clock_and_workbenches[format.global_size..];
+        try workbench_records.validate(workbenches, self.dimensions, time);
         try format.validatePlayers(players, player_count);
         try deferred_work.validate(pending_work, self.dimensions, self.limits.max_pending_work);
         if (warehouses) |bytes| try validateWarehouses(self.allocator, bytes, self.dimensions, self.limits.warehouses);
@@ -407,8 +402,12 @@ pub const Store = struct {
             try self.directory.establish(s.file);
             s.established = true;
         }
-        const g = try self.allocator.dupe(u8, global);
-        errdefer if (self.transaction == null) self.allocator.free(g);
+        const global = if (retain)
+            try std.mem.concat(self.allocator, u8, &.{ clock_and_workbenches, workbenches })
+        else
+            try self.allocator.dupe(u8, clock_and_workbenches);
+        errdefer if (self.transaction == null) self.allocator.free(global);
+        if (retain) @memcpy(global[0..2], self.global[0..2]);
         const p = try self.allocator.dupe(u8, players);
         errdefer if (self.transaction == null) self.allocator.free(p);
         const work = try self.allocator.dupe(u8, pending_work);
@@ -417,7 +416,7 @@ pub const Store = struct {
         errdefer if (self.transaction == null) if (warehouse_copy) |bytes| self.allocator.free(bytes);
         var zone_prepared = if (zones) |bytes| try self.zones.prepare(bytes, try zoneWorldSize(self.dimensions), self.limits.zones) else null;
         errdefer if (self.transaction == null) if (zone_prepared) |*prepared_zones| prepared_zones.deinit();
-        var tx: Transaction = .{ .sequence = sequence, .global = g, .players = p, .player_count = player_count, .expected = changed_count, .start = s.end, .cursor = s.end, .hash = hasher("ZGW-WALTX-1\x00"), .chunks = std.AutoHashMap(u32, Location).init(self.allocator), .blueprint_changes = prepared, .pending_work = work, .warehouses = warehouse_copy, .zones = zone_prepared };
+        var tx: Transaction = .{ .sequence = sequence, .global = global, .players = p, .player_count = player_count, .expected = changed_count, .start = s.end, .cursor = s.end, .hash = hasher("ZGW-WALTX-1\x00"), .chunks = std.AutoHashMap(u32, Location).init(self.allocator), .blueprint_changes = prepared, .pending_work = work, .warehouses = warehouse_copy, .zones = zone_prepared };
         tx.hash.update(&s.header);
         var header: [84]u8 = @splat(0);
         @memcpy(header[0..8], "ZGTXBEG1");
@@ -1372,6 +1371,76 @@ const Fixture = struct {
         self.store = try Store.open(std.testing.allocator, self.path, .{});
     }
 };
+
+test "workbench production global survives clock-only commits WAL reopen and compaction" {
+    const a = std.testing.allocator;
+    const workbench = @import("../workbench_registration.zig");
+    const production = @import("../workbench_production.zig");
+    const WorldLayout = @import("engine").WorldLayout;
+    var f = try Fixture.init();
+    defer f.deinit();
+    const layout = try WorldLayout.init(.{ .size_in_chunks = f.store.dimensions });
+
+    var legacy: [format.global_size + 12 + 22]u8 = undefined;
+    legacy[0..format.global_size].* = format.encodeGlobal(.{ .milliseconds = 10 });
+    std.mem.writeInt(u16, legacy[0..2], 3, .little);
+    @memcpy(legacy[format.global_size..][0..4], "WB01");
+    var pos: usize = format.global_size + 4;
+    format.put(u64, &legacy, &pos, 7);
+    format.put(u64, &legacy, &pos, 4);
+    for ([_]u32{ 12, 12, 4 }) |coordinate| format.put(u32, &legacy, &pos, coordinate);
+    format.put(u8, &legacy, &pos, 1); // East
+    format.put(u8, &legacy, &pos, 0); // Enabled
+    try f.store.beginSnapshot(1, &legacy, &.{}, 0, 0);
+    _ = try f.store.commitSnapshot();
+    const later = format.encodeGlobal(.{ .milliseconds = 15 });
+    try f.store.beginSnapshot(2, &later, &.{}, 0, 0);
+    _ = try f.store.commitSnapshot();
+    try f.reopen();
+    try std.testing.expectEqual(@as(u16, 3), get(u16, f.store.global, 0));
+    try std.testing.expectEqualSlices(u8, legacy[format.global_size..], f.store.global[format.global_size..]);
+
+    var prior = try workbench_records.Reader.init(f.store.global[format.global_size..]);
+    var record = (try prior.next(&layout)).?;
+    try std.testing.expectEqual(@as(workbench.Id, 7), prior.max_id);
+    try std.testing.expectEqual(@as(workbench.Id, 4), record.id);
+    try std.testing.expectEqual(workbench.Front.east, record.geometry.front);
+    try std.testing.expectEqualDeep(production.State{}, record.production);
+    try std.testing.expectEqual(@as(?workbench.Record, null), try prior.next(&layout));
+
+    try std.testing.expect(try record.production.selectRecipe(true, .planks));
+    try std.testing.expect(record.production.depositInput(.tree_trunk));
+    const started: format.WorldTime = .{ .milliseconds = 20, .sub_ms_ns = 100 };
+    var food: production.Food = .unlimited;
+    try std.testing.expect(record.production.start(true, .npc, started, started, &food));
+    var state: workbench.State = .{};
+    defer state.deinit(a);
+    try state.restoreEntry(a, &layout, record);
+    state.max_id = prior.max_id;
+    const upgrade = try workbench_records.encode(a, started, &state);
+    defer a.free(upgrade);
+    try f.store.beginSnapshot(3, upgrade, &.{}, 0, 0);
+    try f.reopen(); // The uncommitted production cut must not overwrite the registration.
+    try std.testing.expectEqual(@as(u64, 2), f.store.sequence);
+    try std.testing.expectEqual(@as(u16, 3), get(u16, f.store.global, 0));
+    try f.store.beginSnapshot(3, upgrade, &.{}, 0, 0);
+    _ = try f.store.commitSnapshot();
+    try std.testing.expectError(error.InvalidWorkbench, f.store.beginSnapshot(4, &later, &.{}, 0, 0));
+
+    const due = record.production.batch.?.deadline;
+    try f.store.beginSnapshot(4, &format.encodeGlobal(due), &.{}, 0, 0);
+    _ = try f.store.commitSnapshot();
+    try f.reopen();
+    try std.testing.expectEqual(@as(u64, 4), f.store.sequence);
+    try std.testing.expectEqualDeep(due, try format.decodeGlobal(f.store.global));
+    try std.testing.expectEqual(format.global_workbench_version, get(u16, f.store.global, 0));
+    try std.testing.expectEqualSlices(u8, upgrade[format.global_size..], f.store.global[format.global_size..]);
+    try f.store.compact();
+    try f.reopen();
+    var reader = try workbench_records.Reader.init(f.store.global[format.global_size..]);
+    try std.testing.expectEqualDeep(record, (try reader.next(&layout)).?);
+    try std.testing.expectEqualDeep(due, try format.decodeGlobal(f.store.global));
+}
 
 test "warehouse persistence commits stock cargo promises and player state at one crash boundary" {
     const a = std.testing.allocator;

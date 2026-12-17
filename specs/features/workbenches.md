@@ -454,13 +454,23 @@ Deliver the feature in independently reviewable steps.
 
 1. Add cement, plain concrete and their material rules (implemented).
 2. Recognize workbenches, including blueprint assembly, and enforce spatial claims (implemented).
-3. Implement buffers, batch processing and persistence.
+3. Implement buffers, batch processing and persistence (implemented in the world-data authority).
 4. Add player interaction and configuration.
 5. Integrate freight in both directions and verify cargo presentation and the full production cycle.
+
+The world-data service queues an enabled bench when a transfer, recipe selection,
+Enable, or batch release makes it eligible. Automatic starts share the existing
+admission budget. A stocked bench waiting for food becomes runnable when the
+balance covers its recipe. A running batch has one common-clock deadline. A batch waiting
+for output space has no scheduled event and is reconsidered on withdrawal. A
+queued start uses its actual acceptance time when the bench's previous batch
+releases or its inputs came from player transfers. The saved batch retains both
+its assigned and actual start times. Reopening rebuilds the deadline and ready
+queues from the saved workbenches at the saved world time.
 
 ## Tasks
 
 - [x] Settle the first-release gameplay rules in Q1–Q7.
-- [ ] Verify recognition, protected space and dismantling through ordinary and construction paths.
-- [ ] Verify all ingredient quotas, competing starts and whole-batch release before and after reload.
+- [x] Verify recognition, protected space and dismantling through ordinary and construction paths.
+- [x] Verify all ingredient quotas, competing starts and whole-batch release before and after reload.
 - [ ] Exercise player controls, Stop and both freight directions in a working warehouse chain.

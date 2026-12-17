@@ -41,6 +41,8 @@ pub const warehouse_stream = @import("warehouse_stream.zig");
 const warehouse_state = @import("warehouse_state.zig");
 const warehouse_claims = @import("warehouse_claims.zig");
 const workbench = @import("workbench_registration.zig");
+const workbench_production = @import("workbench_production.zig");
+const workbench_production_scheduler = @import("workbench_production_scheduler.zig");
 const workbench_wire = @import("persistence/workbenches.zig");
 const warehouse_layout = @import("warehouse_layout.zig");
 const warehouse_reach = @import("warehouse_reach.zig");
@@ -1555,6 +1557,7 @@ pub const WorldDataService = struct {
         errdefer self.worker_state.blueprints.deinit(allocator);
         errdefer self.worker_state.warehouses.deinit(allocator);
         errdefer self.worker_state.workbenches.deinit(self.worker_state.liveAllocator(allocator));
+        errdefer self.worker_state.workbench_schedule.deinit(self.worker_state.liveAllocator(allocator));
         errdefer self.worker_state.zones.deinit(self.worker_state.liveAllocator(allocator));
         errdefer self.worker_state.regional_observation.deinit(allocator);
         errdefer self.blueprint_road_queue.deinit(allocator);
@@ -1928,15 +1931,17 @@ pub const WorldDataService = struct {
         const quarry_ready = self.quarry_opportunities.ready(&self.worker_state.zones);
         const construction_ready = self.construction_opportunities.ready();
         const warehouse_haul_ready = self.warehouse_haul_opportunities.ready(self.worker_state.time.milliseconds);
-        const admission_ready = self.quarry_scheduling == .automatic and !self.starts_paused.load(.acquire) and
+        const freight_admission_ready = self.quarry_scheduling == .automatic and !self.starts_paused.load(.acquire) and
             !self.is_shutting_down.load(.acquire) and (quarry_ready or construction_ready or warehouse_haul_ready) and
             state.delivery_state.records.count() < state.delivery_state.record_limit;
-        const quarry_stamp = if (admission_ready and quarry_ready) self.quarry_opportunities.oldestReadyStamp() else null;
-        const construction_stamp = if (admission_ready and construction_ready) self.construction_opportunities.oldestReadyStamp() else null;
-        const warehouse_haul_stamp = if (admission_ready and warehouse_haul_ready) self.warehouse_haul_opportunities.oldestReadyStamp() else null;
-        var oldest: ?u64 = null;
+        const workbench_ready = self.readyWorkbenchStart();
+        const quarry_stamp = if (freight_admission_ready and quarry_ready) self.quarry_opportunities.oldestReadyStamp() else null;
+        const construction_stamp = if (freight_admission_ready and construction_ready) self.construction_opportunities.oldestReadyStamp() else null;
+        const warehouse_haul_stamp = if (freight_admission_ready and warehouse_haul_ready) self.warehouse_haul_opportunities.oldestReadyStamp() else null;
+        var oldest_ns: ?i96 = if (workbench_ready) |ready| ready.since_ns else null;
         for ([_]?u64{ quarry_stamp, construction_stamp, warehouse_haul_stamp }) |candidate| if (candidate) |stamp| {
-            oldest = if (oldest) |known| @min(known, stamp) else stamp;
+            const ns = @as(i96, stamp) * std.time.ns_per_ms;
+            oldest_ns = if (oldest_ns) |known| @min(known, ns) else ns;
         };
         const quarry_next = if (!self.quarry_deadlines_waiting) state.quarry_work.peek() else null;
         const construction_next = state.construction_work.peek();
@@ -1951,11 +1956,14 @@ pub const WorldDataService = struct {
         if (self.quarry_scheduling == .automatic) if (self.warehouse_haul_opportunities.nextDeadline()) |deadline| {
             next_due = if (next_due) |at| @min(at, deadline) else deadline;
         };
+        if (self.nextWorkbenchDeadline()) |deadline| {
+            next_due = if (next_due) |at| @min(at, deadline.milliseconds) else deadline.milliseconds;
+        }
         var feedback: world_clock.Feedback = .{
             .sampled_ns = self.clock_feedback_published.sampled_ns,
             .next_due_ms = next_due,
-            .admission_ready = admission_ready,
-            .oldest_admission_ns = if (oldest) |stamp| @as(i96, stamp) * std.time.ns_per_ms else null,
+            .admission_ready = freight_admission_ready or workbench_ready != null,
+            .oldest_admission_ns = oldest_ns,
             .excluded = self.source_holds.count() != 0 or self.lifecycle.finalPolicy() or self.shutdown_started,
         };
         if (!self.clock_feedback_due and std.meta.eql(feedback, self.clock_feedback_published)) return;
@@ -2117,7 +2125,7 @@ pub const WorldDataService = struct {
                 // ending, including registration and terminal read completions.
                 self.requests.takeAll(self.io, &batch);
                 if (batch.items.len == 0) break;
-            } else if (self.async_progress or self.handCraftDeadlinesReady() or self.constructionJobDeadlinesReady() or self.warehouseHaulDeadlinesReady() or self.quarryDeadlinesReady() or self.quarrySchedulingReady() or self.constructionSchedulingReady() or self.warehouseHaulSchedulingReady() or (self.blueprint_task != null and self.blueprint_task.?.future == null and !self.blueprint_task.?.waiting_for_data and !self.blueprint_task.?.waiting_for_journal and !self.blueprint_task.?.waiting_for_capture) or (self.blueprint_road_queue.count != 0 and !self.blueprint_road_waiting) or ((self.construction_work.items.len != 0 or self.construction_grass.items.len != 0) and !self.construction_waiting) or (self.next_surface_load < self.surface_loads.items.len and !self.is_shutting_down.load(.monotonic))) {
+            } else if (self.async_progress or self.handCraftDeadlinesReady() or self.workbenchDeadlinesReady() or self.constructionJobDeadlinesReady() or self.warehouseHaulDeadlinesReady() or self.quarryDeadlinesReady() or self.quarrySchedulingReady() or self.constructionSchedulingReady() or self.warehouseHaulSchedulingReady() or self.workbenchSchedulingReady() or (self.blueprint_task != null and self.blueprint_task.?.future == null and !self.blueprint_task.?.waiting_for_data and !self.blueprint_task.?.waiting_for_journal and !self.blueprint_task.?.waiting_for_capture) or (self.blueprint_road_queue.count != 0 and !self.blueprint_road_waiting) or ((self.construction_work.items.len != 0 or self.construction_grass.items.len != 0) and !self.construction_waiting) or (self.next_surface_load < self.surface_loads.items.len and !self.is_shutting_down.load(.monotonic))) {
                 self.requests.takeAll(self.io, &batch);
             } else if (!self.waitForWork(&batch)) break;
             self.drainPersistenceEvents();
@@ -2127,6 +2135,7 @@ pub const WorldDataService = struct {
             }
             if (!self.shutdown_started) {
                 self.processHandCraftDeadlines();
+                self.processWorkbenchDeadlines();
                 self.processQuarryDeadlines();
                 self.processConstructionJobDeadlines();
                 self.processWarehouseHaulDeadlines();
@@ -2143,6 +2152,7 @@ pub const WorldDataService = struct {
             self.processConstructionWork();
             self.processBlueprintRoadUpdates();
             self.processHandCraftDeadlines();
+            self.processWorkbenchDeadlines();
             self.processQuarryDeadlines();
             self.processConstructionJobDeadlines();
             self.processWarehouseHaulDeadlines();
@@ -3484,19 +3494,136 @@ pub const WorldDataService = struct {
         };
     }
 
-    // Executor-only controls. The caller resolves and validates the interaction.
-    fn trySetWorkbenchEnabled(self: *WorldDataService, identity: workbench.Identity, enabled: bool) !void {
+    // Executor-only controls. The caller resolves the interaction and validates
+    // carried-slot changes before committing any corresponding buffer transfer.
+    fn activeWorkbench(self: *WorldDataService, identity: workbench.Identity) !*workbench.Entry {
         if (self.is_shutting_down.load(.acquire)) return error.ServiceStopped;
+        return self.worker_state.workbenches.activeEntry(self.world_session, identity) orelse error.UnknownWorkbench;
+    }
+
+    fn trySetWorkbenchEnabled(self: *WorldDataService, identity: workbench.Identity, enabled: bool) !void {
+        const entry = try self.activeWorkbench(identity);
         const state = &self.worker_state.workbenches;
         const revision = state.revision;
         try state.setEnabled(self.world_session, identity, enabled);
         if (state.revision != revision) self.lifecycle.unsaved_work = true;
+        self.refreshWorkbenchStart(entry);
     }
 
     fn tryUnregisterWorkbench(self: *WorldDataService, identity: workbench.Identity) !void {
-        if (self.is_shutting_down.load(.acquire)) return error.ServiceStopped;
+        const entry = try self.activeWorkbench(identity);
+        const configured = entry.record.production.recipe != null;
         try self.worker_state.workbenches.unregister(self.world_session, identity);
+        if (configured) self.worker_state.workbench_schedule.removeConfigured();
         self.lifecycle.unsaved_work = true;
+    }
+
+    fn trySelectWorkbenchRecipe(self: *WorldDataService, identity: workbench.Identity, recipe: workbench_production.RecipeId) !void {
+        const entry = try self.activeWorkbench(identity);
+        self.admitPendingClock();
+        self.settleWorkbenchBatch(entry);
+        var next = entry.record.production;
+        if (!try next.selectRecipe(entry.record.phase == .enabled, recipe)) return;
+        if (entry.record.production.recipe == null) try self.worker_state.workbench_schedule.addConfigured(self.worker_state.liveAllocator(self.allocator));
+        self.commitWorkbenchProduction(entry, next);
+    }
+
+    fn tryWorkOneWorkbenchBatch(self: *WorldDataService, identity: workbench.Identity) !void {
+        const entry = try self.activeWorkbench(identity);
+        self.admitPendingClock();
+        self.settleWorkbenchBatch(entry);
+        if (!self.startWorkbenchBatch(entry, .player)) return error.WorkbenchNotReady;
+    }
+
+    fn tryDepositWorkbenchInput(self: *WorldDataService, identity: workbench.Identity, material: rules.BlockType) !void {
+        const entry = try self.activeWorkbench(identity);
+        var next = entry.record.production;
+        if (!next.depositInput(material)) return error.WorkbenchInputRejected;
+        self.commitWorkbenchProduction(entry, next);
+    }
+
+    fn tryTakeWorkbenchInput(self: *WorldDataService, identity: workbench.Identity, index: usize) !rules.BlockType {
+        const entry = try self.activeWorkbench(identity);
+        var next = entry.record.production;
+        const material = next.takeInput(entry.record.phase == .enabled, index) orelse return error.WorkbenchBufferUnavailable;
+        self.commitWorkbenchProduction(entry, next);
+        return material;
+    }
+
+    fn tryTakeWorkbenchOutput(self: *WorldDataService, identity: workbench.Identity, index: usize) !rules.BlockType {
+        const entry = try self.activeWorkbench(identity);
+        self.admitPendingClock();
+        self.settleWorkbenchBatch(entry);
+        var next = entry.record.production;
+        const material = next.takeOutput(index, self.worker_state.time) orelse return error.WorkbenchBufferUnavailable;
+        self.commitWorkbenchProduction(entry, next);
+        return material;
+    }
+
+    fn commitWorkbenchProduction(self: *WorldDataService, entry: *workbench.Entry, next: workbench_production.State) void {
+        const schedule = &self.worker_state.workbench_schedule;
+        std.debug.assert(entry.ready_since_ns == null or next.recipe == entry.record.production.recipe);
+        const before = entry.record.production.deadline();
+        const after = next.deadline();
+        if (before) |deadline| if (after) |remaining| std.debug.assert(world_clock.Time.order(deadline, remaining) == .eq);
+        if (before != null and after == null) schedule.removeDeadline(entry);
+        entry.record.production = next;
+        if (before == null and after != null) schedule.addDeadline(entry);
+        self.worker_state.workbenches.revision +%= 1;
+        self.lifecycle.unsaved_work = true;
+        self.refreshWorkbenchStart(entry);
+    }
+
+    fn refreshWorkbenchStart(self: *WorldDataService, entry: *workbench.Entry) void {
+        const schedule = &self.worker_state.workbench_schedule;
+        if (entry.record.production.eligibleWorker(entry.record.phase == .enabled, .unlimited) != null) {
+            if (entry.ready_since_ns == null) schedule.enqueue(entry, persistence.now(self.io));
+        } else schedule.removeReady(entry);
+    }
+
+    fn setWorkbenchFood(self: *WorldDataService, food: workbench_production.Food) void {
+        const state = &self.worker_state;
+        if (std.meta.eql(state.workbench_food, food)) return;
+        state.workbench_schedule.foodChanged(state.workbench_food, food, persistence.now(self.io));
+        state.workbench_food = food;
+    }
+
+    fn startWorkbenchBatch(self: *WorldDataService, entry: *workbench.Entry, worker: workbench_production.Worker) bool {
+        const now = self.worker_state.time;
+        var next = entry.record.production;
+        var food = self.worker_state.workbench_food;
+        // A prior batch frees the bench. It supplies no ingredient to the next
+        // batch, so SIM-05 uses actual acceptance time for this transition.
+        if (!next.start(entry.record.phase == .enabled, worker, now, now, &food)) return false;
+        self.setWorkbenchFood(food);
+        self.commitWorkbenchProduction(entry, next);
+        return true;
+    }
+
+    fn nextWorkbenchDeadline(self: *const WorldDataService) ?world_clock.Time {
+        const entry = self.worker_state.workbench_schedule.firstDeadline() orelse return null;
+        return entry.record.production.deadline();
+    }
+
+    fn workbenchDeadlinesReady(self: *const WorldDataService) bool {
+        if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| if (capacity.events_left == 0) return false;
+        const deadline = self.nextWorkbenchDeadline() orelse return false;
+        return world_clock.Time.order(self.worker_state.time, deadline) != .lt;
+    }
+
+    fn settleWorkbenchBatch(self: *WorldDataService, entry: *workbench.Entry) void {
+        var next = entry.record.production;
+        if (next.settle(self.worker_state.time)) self.commitWorkbenchProduction(entry, next);
+    }
+
+    fn processWorkbenchDeadlines(self: *WorldDataService) void {
+        for (0..128) |_| {
+            if (!self.workbenchDeadlinesReady()) break;
+            self.settleWorkbenchBatch(self.worker_state.workbench_schedule.firstDeadline().?);
+            if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
+                capacity.events_left -= 1;
+            };
+        }
     }
 
     fn processWarehouse(self: *WorldDataService, edit: WarehouseRequest) void {
@@ -5100,17 +5227,55 @@ pub const WorldDataService = struct {
             self.source_holds.count() == 0 and self.construction_opportunities.ready();
     }
 
+    fn workbenchSchedulingReady(self: *const WorldDataService) bool {
+        return self.readyWorkbenchStart() != null;
+    }
+
+    fn readyWorkbenchStart(self: *const WorldDataService) ?workbench_production_scheduler.Scheduler.Ready {
+        if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| if (capacity.starts_left == 0) return null;
+        if (self.starts_paused.load(.acquire) or self.is_shutting_down.load(.acquire) or self.lifecycle.finalPolicy()) return null;
+        return self.worker_state.workbench_schedule.firstReady(self.worker_state.workbench_food);
+    }
+
+    fn processWorkbenchScheduling(self: *WorldDataService, budget: quarry_scheduler.Budget) void {
+        if (budget.starts == 0 or !self.workbenchSchedulingReady()) return;
+        defer self.publishClockFeedback();
+        self.clock_mutex.lockUncancelable(self.io);
+        defer self.clock_mutex.unlock(self.io);
+        if (self.clock_driver.paused) return;
+        self.admitPendingClock();
+        var starts_left = budget.starts;
+        if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| {
+            starts_left = @min(starts_left, capacity.starts_left);
+        };
+        const schedule = &self.worker_state.workbench_schedule;
+        for (0..budget.examinations) |_| {
+            if (starts_left == 0) break;
+            const ready = schedule.firstReady(self.worker_state.workbench_food) orelse break;
+            const entry = ready.entry;
+            schedule.removeReady(entry);
+            // Food and custody are checked together here, including when another
+            // bench has spent the food since this one was queued.
+            if (!self.startWorkbenchBatch(entry, .npc)) continue;
+            starts_left -= 1;
+            if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
+                capacity.starts_left -= 1;
+            };
+        }
+    }
+
     /// All admission classes share the original 256-examination/16-start turn.
     /// Ready classes receive a bounded share, and first position rotates even
     /// when shared capacity leaves only a single successful start.
     fn processAutomaticScheduling(self: *WorldDataService) void {
         self.observeWarehouseCapacity();
-        const ready = [_]bool{ self.quarrySchedulingReady(), self.constructionSchedulingReady(), self.warehouseHaulSchedulingReady() };
+        const classes = [_]bool{ self.quarrySchedulingReady(), self.constructionSchedulingReady(), self.warehouseHaulSchedulingReady(), self.workbenchSchedulingReady() };
+        const ready = classes[0..if (classes[3]) 4 else 3];
         var remaining: usize = 0;
         for (ready) |value| remaining += @intFromBool(value);
         var examinations: usize = 256;
         var starts: usize = 16;
-        const first: usize = self.automatic_admission_cursor;
+        const first: usize = @as(usize, self.automatic_admission_cursor) % ready.len;
         self.automatic_admission_cursor = @intCast((first + 1) % ready.len);
         for (0..ready.len) |offset| {
             const index = (first + offset) % ready.len;
@@ -5123,6 +5288,7 @@ pub const WorldDataService = struct {
                 0 => self.processQuarrySchedulingWithBudget(budget),
                 1 => self.processConstructionScheduling(.{ .examinations = budget.examinations, .starts = budget.starts }),
                 2 => self.processWarehouseHaulScheduling(.{ .examinations = budget.examinations, .starts = budget.starts }),
+                3 => self.processWorkbenchScheduling(budget),
                 else => unreachable,
             }
         }
@@ -6387,6 +6553,12 @@ pub const WorldDataService = struct {
                 return error.InvalidWorkbench;
             }
             try state.restoreEntry(live, self.layout, record);
+            if (record.production.recipe != null) {
+                try self.worker_state.workbench_schedule.addConfigured(live);
+                const entry = state.records.get(record.id).?;
+                if (record.production.deadline() != null) self.worker_state.workbench_schedule.addDeadline(entry);
+                self.refreshWorkbenchStart(entry);
+            }
         }
         state.max_id = reader.max_id;
     }
@@ -7873,9 +8045,8 @@ pub const WorldDataService = struct {
         errdefer self.allocator.free(blueprint_changes);
         const pending_work = try self.blueprint_road_queue.snapshotEncoded(self.allocator, store.dimensions, store.limits.max_pending_work);
         errdefer self.allocator.free(pending_work);
-        const workbench_global = try workbench_wire.encode(self.allocator, &format.encodeGlobal(self.worker_state.time), &self.worker_state.workbenches);
+        const workbench_global = try workbench_wire.encode(self.allocator, self.worker_state.time, &self.worker_state.workbenches);
         errdefer self.allocator.free(workbench_global);
-        if (workbench_global.len != 0) std.mem.writeInt(u16, workbench_global[0..2], format.global_workbench_version, .little);
         const warehouse_snapshot = if (warehouse_changed) try warehouse_wire.encodeState(self.allocator, &self.worker_state.warehouses, store.limits.warehouses) else null;
         errdefer if (warehouse_snapshot) |bytes| self.allocator.free(bytes);
         var zone_capture = if (zone_plan) |plan| try plan.encode(self.allocator, &self.worker_state.zones, self.durable_zone_revision, store.limits.zones) else null;
@@ -8862,6 +9033,8 @@ const WorkerState = struct {
     blueprints: blueprint_runtime.State = .{},
     warehouses: warehouse_state.State = .{},
     workbenches: workbench.State = .{},
+    workbench_schedule: workbench_production_scheduler.Scheduler = .{},
+    workbench_food: workbench_production.Food = .unlimited,
     zones: extraction_zone_state.State = .{},
     quarry_supply_caches: std.AutoHashMapUnmanaged(extraction_zone_state.Id, quarry_supply.Cache) = .empty,
     regional_observation: regional_job_stream.Index = .{},
@@ -9063,6 +9236,7 @@ const WorkerState = struct {
         self.quarry_supply_caches.deinit(allocator);
         self.blueprints.deinit(allocator);
         self.warehouses.deinit(allocator);
+        self.workbench_schedule.deinit(self.liveAllocator(allocator));
         self.workbenches.deinit(self.liveAllocator(allocator));
         self.zones.deinit(self.liveAllocator(allocator));
         var iterator = self.modified_chunks.valueIterator();
@@ -31507,6 +31681,16 @@ test "hand craft pending registration keeps the captured latest checkpoint throu
 }
 
 const WorkbenchTest = struct {
+    fn assemble(service: *WorldDataService, geometry: workbench.Geometry) !workbench.Identity {
+        const state = &service.worker_state;
+        try floor(state, geometry, null);
+        try members(state, geometry, 1);
+        try std.testing.expectEqual(.success, edit(state, geometry.cell(service.layout, 1, 0, 0).?, .{ .put = .toolbox }));
+        const bench = record(state, geometry) orelse return error.WorkbenchMissing;
+        service.lifecycle.unsaved_work = true;
+        return .{ .world_session = service.world_session, .id = bench.id };
+    }
+
     fn raw(state: *WorkerState, cell: [3]u32, action: world_module.BlockAction) !void {
         const allocator = std.testing.allocator;
         const coords, const local = world_module.splitBlockCoords(cell);
@@ -31583,6 +31767,347 @@ const WorkbenchTest = struct {
         }
     }
 };
+
+test {
+    _ = workbench_production;
+}
+
+test "workbench production shares food at acceptance and uses actual time for a late successor" {
+    var fixture: BlueprintSaveFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const height = service.layout.size_in_blocks[2] / 2 - CHUNK_SIZE / 2 + 1;
+    const first = try WorkbenchTest.assemble(service, .{ .middle = .{ 24, 30, height }, .front = .north });
+    const second = try WorkbenchTest.assemble(service, .{ .middle = .{ 34, 30, height }, .front = .north });
+    const first_entry = try service.activeWorkbench(first);
+    const second_entry = try service.activeWorkbench(second);
+    service.setWorkbenchFood(.{ .limited = 50 });
+    const start: world_clock.Time = .{ .milliseconds = 7_500, .sub_ms_ns = 200 };
+    try service.advanceTo(start);
+    try service.trySelectWorkbenchRecipe(first, .planks);
+    try service.trySelectWorkbenchRecipe(second, .planks);
+    try service.tryDepositWorkbenchInput(first, .tree_trunk);
+    try service.tryDepositWorkbenchInput(second, .tree_trunk);
+    try std.testing.expectError(error.WorkbenchNotReady, service.tryWorkOneWorkbenchBatch(second));
+    try std.testing.expectEqual(@as(u8, 1), second_entry.record.production.input.len);
+
+    service.processAutomaticScheduling();
+    try std.testing.expectEqual(@as(u64, 0), service.worker_state.workbench_food.limited);
+    const npc = first_entry.record.production.batch.?;
+    try std.testing.expectEqual(.npc, npc.worker);
+    try std.testing.expectEqualDeep(start, npc.accepted);
+    try std.testing.expectEqualDeep(start, npc.started);
+    try std.testing.expectEqualDeep(world_clock.Time{ .milliseconds = 37_500, .sub_ms_ns = 200 }, npc.deadline);
+    try std.testing.expectEqual(@as(u8, 1), first_entry.record.production.demand(true, .tree_trunk));
+    try std.testing.expectEqual(null, second_entry.record.production.batch);
+    try std.testing.expect(!service.workbenchSchedulingReady());
+    try service.tryDepositWorkbenchInput(first, .tree_trunk);
+    try service.tryWorkOneWorkbenchBatch(second);
+    const player = second_entry.record.production.batch.?;
+    try std.testing.expectEqual(.player, player.worker);
+    try std.testing.expectEqualDeep(world_clock.Time{ .milliseconds = 17_500, .sub_ms_ns = 200 }, player.deadline);
+    try std.testing.expectError(error.WorkbenchNotReady, service.tryWorkOneWorkbenchBatch(second));
+    try std.testing.expectEqual(@as(u64, 0), service.worker_state.workbench_food.limited);
+
+    service.setWorkbenchFood(.{ .limited = 50 });
+    const late: world_clock.Time = .{ .milliseconds = 44_000, .sub_ms_ns = 800 };
+    try service.advanceTo(late);
+    service.admitPendingClock();
+    service.processWorkbenchDeadlines();
+    service.processAutomaticScheduling();
+    const successor = first_entry.record.production.batch.?;
+    try std.testing.expectEqualDeep(late, successor.started);
+    try std.testing.expectEqualDeep(late, successor.accepted);
+    try std.testing.expectEqualDeep(world_clock.Time{ .milliseconds = 74_000, .sub_ms_ns = 800 }, successor.deadline);
+    try std.testing.expectEqualSlices(rules.BlockType, &.{ .planks, .planks }, first_entry.record.production.output.items());
+    try std.testing.expectEqualSlices(rules.BlockType, &.{ .planks, .planks }, second_entry.record.production.output.items());
+}
+
+test "workbench production wakes stocked concrete on food replenishment alone" {
+    var fixture: BlueprintSaveFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const height = service.layout.size_in_blocks[2] / 2 - CHUNK_SIZE / 2 + 1;
+    const identity = try WorkbenchTest.assemble(service, .{ .middle = .{ 24, 30, height }, .front = .north });
+    const entry = try service.activeWorkbench(identity);
+    service.setWorkbenchFood(.{ .limited = 199 });
+    try service.trySelectWorkbenchRecipe(identity, .plain_concrete);
+    for (0..3) |_| try service.tryDepositWorkbenchInput(identity, .crushed_stone);
+    try service.tryDepositWorkbenchInput(identity, .cement);
+
+    service.processAutomaticScheduling();
+    const waiting = entry.record.production;
+    const revision = service.worker_state.workbenches.revision;
+    try std.testing.expectEqual(@as(u8, 4), waiting.input.len);
+    try std.testing.expectEqual(null, waiting.batch);
+    try std.testing.expect(!service.workbenchSchedulingReady());
+    const now: world_clock.Time = .{ .milliseconds = 11_000, .sub_ms_ns = 250 };
+    try service.advanceTo(now);
+    service.setWorkbenchFood(.{ .limited = 200 });
+    try std.testing.expect(service.workbenchSchedulingReady());
+    try std.testing.expectError(error.WorkbenchNotReady, service.tryWorkOneWorkbenchBatch(identity));
+    try std.testing.expectEqualDeep(waiting, entry.record.production);
+    try std.testing.expectEqual(revision, service.worker_state.workbenches.revision);
+    try std.testing.expectEqual(@as(u64, 200), service.worker_state.workbench_food.limited);
+
+    service.processAutomaticScheduling();
+    service.processAutomaticScheduling();
+    const batch = entry.record.production.batch.?;
+    try std.testing.expectEqual(.npc, batch.worker);
+    try std.testing.expectEqualDeep(now, batch.accepted);
+    try std.testing.expectEqualDeep(now, batch.started);
+    try std.testing.expectEqualDeep(world_clock.Time{ .milliseconds = 191_000, .sub_ms_ns = 250 }, batch.deadline);
+    try std.testing.expectEqual(@as(u64, 0), service.worker_state.workbench_food.limited);
+    try std.testing.expectEqual(@as(u8, 0), entry.record.production.input.len);
+    try std.testing.expectEqual(@as(usize, 1), service.worker_state.workbench_schedule.deadlines.items.len);
+    try std.testing.expectEqual(revision + 1, service.worker_state.workbenches.revision);
+}
+
+test "workbench production retains ready work across pause and observes the admission budget" {
+    var fixture: BlueprintSaveFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const height = service.layout.size_in_blocks[2] / 2 - CHUNK_SIZE / 2 + 1;
+    var identities: [18]workbench.Identity = undefined;
+    service.setClockPaused(true);
+    for (&identities, 0..) |*identity, index| {
+        const middle: [3]u32 = .{ @intCast(12 + 6 * (index % 6)), @intCast(16 + 3 * (index / 6)), height };
+        identity.* = try WorkbenchTest.assemble(service, .{ .middle = middle, .front = .north });
+        try service.trySelectWorkbenchRecipe(identity.*, .toolbox);
+        try service.tryDepositWorkbenchInput(identity.*, .tree_trunk);
+    }
+    service.processAutomaticScheduling();
+    try std.testing.expectEqual(null, service.nextWorkbenchDeadline());
+    try std.testing.expectEqual(@as(u8, 1), (try service.activeWorkbench(identities[0])).record.production.input.len);
+
+    service.setClockPaused(false);
+    service.processAutomaticScheduling();
+    const schedule = &service.worker_state.workbench_schedule;
+    try std.testing.expectEqual(@as(usize, 16), schedule.deadlines.items.len);
+    try std.testing.expectEqual(identities[16].id, schedule.firstReady(.unlimited).?.entry.record.id);
+    service.processAutomaticScheduling();
+    try std.testing.expectEqual(identities.len, schedule.deadlines.items.len);
+    try std.testing.expectEqual(null, schedule.firstReady(.unlimited));
+
+    try service.advanceTo(.{ .milliseconds = 30_000 });
+    // An output interaction settles just this bench's due event ahead of the
+    // next bounded deadline pass, even when its entry is away from the root.
+    try std.testing.expectEqual(rules.BlockType.toolbox, try service.tryTakeWorkbenchOutput(identities[17], 0));
+    try std.testing.expectEqual(identities.len - 1, schedule.deadlines.items.len);
+    try std.testing.expectEqual(identities[0].id, schedule.firstDeadline().?.record.id);
+    service.processWorkbenchDeadlines();
+    try std.testing.expectEqual(null, service.nextWorkbenchDeadline());
+    for (identities[0..17]) |identity| try std.testing.expectEqual(rules.BlockType.toolbox, try service.tryTakeWorkbenchOutput(identity, 0));
+    try std.testing.expectError(error.WorkbenchBufferUnavailable, service.tryTakeWorkbenchOutput(identities[17], 0));
+}
+
+test "workbench production rebuilds stocked idle work on reopen and starts once after resume" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const fixture = try PersistenceFixture.init(.{});
+    var service: ?*WorldDataService = fixture.service;
+    var store_open = true;
+    defer {
+        if (service) |running| running.destroy();
+        if (store_open) fixture.store.deinit();
+        Io.Dir.cwd().deleteTree(io, fixture.path) catch {};
+        a.free(fixture.path);
+        a.destroy(fixture);
+    }
+    const Probe = struct {
+        const geometry: workbench.Geometry = .{ .middle = .{ 31, 30, 49 }, .front = .north };
+        setup: bool = true,
+        result: anyerror!void = {},
+        bench: ?workbench.Record = null,
+        deadlines: usize = 0,
+
+        fn stock(running: *WorldDataService) !void {
+            const identity = try WorkbenchTest.assemble(running, geometry);
+            try running.trySelectWorkbenchRecipe(identity, .planks);
+            for (0..4) |_| try running.tryDepositWorkbenchInput(identity, .tree_trunk);
+        }
+
+        fn run(running: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.setup) self.result = stock(running);
+            self.bench = WorkbenchTest.record(&running.worker_state, geometry);
+            self.deadlines = running.worker_state.workbench_schedule.deadlines.items.len;
+        }
+
+        fn inspect(self: *@This(), running: *WorldDataService) !workbench.Record {
+            var call: QuarryWorkloadBenchmark.Call = .{ .context = self, .run = run };
+            QuarryWorkloadBenchmark.invoke(running, &call);
+            self.setup = false;
+            try self.result;
+            return self.bench orelse error.WorkbenchMissing;
+        }
+    };
+    const stopped_at: world_clock.Time = .{ .milliseconds = 12_000, .sub_ms_ns = 750_000 };
+    try service.?.advanceTo(stopped_at);
+    service.?.setClockPaused(true);
+    var probe: Probe = .{};
+    const idle = try probe.inspect(service.?);
+    try std.testing.expectEqual(.enabled, idle.phase);
+    try std.testing.expectEqual(@as(u8, 4), idle.production.input.len);
+    try std.testing.expectEqual(null, idle.production.batch);
+    try std.testing.expectEqual(.complete, (try fixture.waitSave(service.?.requestSave(true))).phase);
+
+    service.?.destroy();
+    service = null;
+    fixture.store.deinit();
+    store_open = false;
+    fixture.store = try storage.Store.open(a, fixture.path, .{});
+    store_open = true;
+    const reopened = try WorldDataService.createPersistentRealtime(io, a, &fixture.layout, .flat, &fixture.store, .{});
+    service = reopened;
+    // The real constructor starts paused. Keep the sampler still so the resume
+    // signal alone exposes ready work at the exact saved clock time.
+    reopened.clock_worker.?.cancel(io);
+    reopened.clock_worker = null;
+    try std.testing.expect(reopened.automaticStartsPaused());
+    try std.testing.expectEqualDeep(stopped_at, reopened.worldTime());
+    try std.testing.expectEqualDeep(idle, try probe.inspect(reopened));
+    try std.testing.expectEqual(@as(usize, 0), probe.deadlines);
+
+    reopened.setClockPaused(false);
+    const started = try probe.inspect(reopened);
+    const batch = started.production.batch.?;
+    try std.testing.expectEqual(.npc, batch.worker);
+    try std.testing.expectEqualDeep(stopped_at, batch.started);
+    try std.testing.expectEqualDeep(stopped_at, batch.accepted);
+    try std.testing.expectEqualDeep(world_clock.Time{ .milliseconds = 42_000, .sub_ms_ns = 750_000 }, batch.deadline);
+    try std.testing.expectEqual(@as(u8, 3), started.production.input.len);
+    try std.testing.expectEqual(@as(usize, 1), probe.deadlines);
+    try std.testing.expectEqualDeep(started, try probe.inspect(reopened));
+    try std.testing.expectEqual(@as(usize, 1), probe.deadlines);
+}
+
+test "workbench production restores the running and blocked batch and releases it once while stopped" {
+    const fixture = try PersistenceFixture.init(.{});
+    defer fixture.deinit();
+    const Context = struct {
+        geometry: workbench.Geometry = .{ .middle = .{ 31, 30, 49 }, .front = .north },
+        step: enum { assemble, concrete, verify_running, verify_waiting, release, enable } = .assemble,
+        result: anyerror!void = {},
+        running: ?workbench_production.Batch = null,
+
+        fn execute(self: *@This(), service: *WorldDataService) !void {
+            if (self.step == .assemble) {
+                const identity = try WorkbenchTest.assemble(service, self.geometry);
+                try service.trySelectWorkbenchRecipe(identity, .planks);
+                try service.tryDepositWorkbenchInput(identity, .tree_trunk);
+                service.processAutomaticScheduling();
+                return;
+            }
+            const record = WorkbenchTest.record(&service.worker_state, self.geometry) orelse return error.WorkbenchMissing;
+            const identity: workbench.Identity = .{ .world_session = service.world_session, .id = record.id };
+            const state = record.production;
+            switch (self.step) {
+                .assemble => unreachable,
+                .concrete => {
+                    try std.testing.expectEqualSlices(rules.BlockType, &.{ .planks, .planks }, state.output.items());
+                    try std.testing.expectEqual(rules.BlockType.planks, try service.tryTakeWorkbenchOutput(identity, 0));
+                    try std.testing.expectError(error.WorkbenchEnabled, service.trySelectWorkbenchRecipe(identity, .plain_concrete));
+                    try service.trySetWorkbenchEnabled(identity, false);
+                    try service.trySelectWorkbenchRecipe(identity, .plain_concrete);
+                    for (0..3) |_| try service.tryDepositWorkbenchInput(identity, .crushed_stone);
+                    try service.tryDepositWorkbenchInput(identity, .cement);
+                    try std.testing.expectError(error.WorkbenchBusy, service.tryUnregisterWorkbench(identity));
+                    try std.testing.expectError(error.WorkbenchInputRejected, service.tryDepositWorkbenchInput(identity, .cement));
+                    service.processAutomaticScheduling();
+                    try std.testing.expectEqual(null, (try service.activeWorkbench(identity)).record.production.batch);
+                    try service.trySetWorkbenchEnabled(identity, true);
+                    try std.testing.expectError(error.WorkbenchBufferUnavailable, service.tryTakeWorkbenchInput(identity, 0));
+                    service.processAutomaticScheduling();
+                    try service.trySetWorkbenchEnabled(identity, false);
+                    self.running = (try service.activeWorkbench(identity)).record.production.batch.?;
+                    try std.testing.expectEqualDeep(world_clock.Time{ .milliseconds = 210_000, .sub_ms_ns = 500 }, self.running.?.deadline);
+                    // Stopped players can take input during a paid batch and with
+                    // output stock present. Replenishing it while stopped parks it.
+                    try service.tryDepositWorkbenchInput(identity, .cement);
+                    try std.testing.expectEqual(rules.BlockType.cement, try service.tryTakeWorkbenchInput(identity, 0));
+                    for (0..3) |_| try service.tryDepositWorkbenchInput(identity, .crushed_stone);
+                    try service.tryDepositWorkbenchInput(identity, .cement);
+                    try std.testing.expectError(error.WorkbenchBusy, service.trySelectWorkbenchRecipe(identity, .toolbox));
+                },
+                .verify_running => {
+                    try std.testing.expectEqual(.stopped, record.phase);
+                    try std.testing.expectEqualDeep(self.running, state.batch);
+                    try std.testing.expectEqualDeep(self.running.?.deadline, service.nextWorkbenchDeadline().?);
+                    try std.testing.expectEqualSlices(rules.BlockType, &.{.planks}, state.output.items());
+                },
+                .verify_waiting => {
+                    try std.testing.expectEqual(.stopped, record.phase);
+                    var waiting = self.running.?;
+                    waiting.waiting_for_output = true;
+                    try std.testing.expectEqualDeep(waiting, state.batch.?);
+                    try std.testing.expectEqualSlices(rules.BlockType, &.{.planks}, state.output.items());
+                    try std.testing.expectEqual(null, service.nextWorkbenchDeadline());
+                    try std.testing.expect(!service.workbenchSchedulingReady());
+                },
+                .release => {
+                    try std.testing.expectError(error.WorkbenchBufferUnavailable, service.tryTakeWorkbenchOutput(identity, 1));
+                    try std.testing.expectEqual(rules.BlockType.planks, try service.tryTakeWorkbenchOutput(identity, 0));
+                    service.processAutomaticScheduling();
+                    const released = (try service.activeWorkbench(identity)).record.production;
+                    try std.testing.expectEqual(null, released.batch);
+                    try std.testing.expectEqual(@as(u8, 4), released.input.len);
+                    try std.testing.expectEqualSlices(rules.BlockType, &@as([4]rules.BlockType, @splat(.plain_concrete)), released.output.items());
+                },
+                .enable => {
+                    try std.testing.expectEqual(.stopped, record.phase);
+                    try std.testing.expectEqual(null, state.batch);
+                    try std.testing.expectEqual(@as(u8, 4), state.input.len);
+                    try std.testing.expectEqualSlices(rules.BlockType, &@as([4]rules.BlockType, @splat(.plain_concrete)), state.output.items());
+                    try service.trySetWorkbenchEnabled(identity, true);
+                    service.processAutomaticScheduling();
+                    const started = (try service.activeWorkbench(identity)).record.production;
+                    try std.testing.expectEqual(@as(u8, 4), started.output.len);
+                    try std.testing.expectEqual(@as(u8, 0), started.input.len);
+                    try std.testing.expectEqual(.npc, started.batch.?.worker);
+                    try std.testing.expectEqualDeep(service.worker_state.time, started.batch.?.started);
+                    for (0..4) |_| try std.testing.expectEqual(rules.BlockType.plain_concrete, try service.tryTakeWorkbenchOutput(identity, 0));
+                    try std.testing.expectError(error.WorkbenchBufferUnavailable, service.tryTakeWorkbenchOutput(identity, 0));
+                },
+            }
+        }
+
+        fn run(service: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result = self.execute(service);
+        }
+
+        fn perform(self: *@This(), service: *WorldDataService, step: @FieldType(@This(), "step")) !void {
+            self.step = step;
+            var call: QuarryWorkloadBenchmark.Call = .{ .context = self, .run = run };
+            QuarryWorkloadBenchmark.invoke(service, &call);
+            try self.result;
+        }
+    };
+    var context: Context = .{};
+    try context.perform(fixture.service, .assemble);
+    try fixture.service.advanceTo(.{ .milliseconds = 30_000, .sub_ms_ns = 500 });
+    try context.perform(fixture.service, .concrete);
+    try fixture.service.advanceTo(.{ .milliseconds = 210_000, .sub_ms_ns = 499 });
+    try context.perform(fixture.service, .verify_running);
+    try std.testing.expectEqual(.complete, (try fixture.waitSave(fixture.service.requestSave(true))).phase);
+    try fixture.reopen();
+    try std.testing.expectEqualDeep(world_clock.Time{ .milliseconds = 210_000, .sub_ms_ns = 499 }, fixture.service.worldTime());
+    try context.perform(fixture.service, .verify_running);
+
+    try fixture.service.advanceTo(.{ .milliseconds = 210_000, .sub_ms_ns = 500 });
+    try context.perform(fixture.service, .verify_waiting);
+    try std.testing.expectEqual(.complete, (try fixture.waitSave(fixture.service.requestSave(true))).phase);
+    try fixture.reopen();
+    try context.perform(fixture.service, .verify_waiting);
+    try context.perform(fixture.service, .release);
+    try std.testing.expectEqual(.complete, (try fixture.waitSave(fixture.service.requestSave(true))).phase);
+    try fixture.reopen();
+    try context.perform(fixture.service, .enable);
+}
 
 test "workbench ordinary edits recognize every rotation, the upper front clearance and all ten floors" {
     const a = std.testing.allocator;

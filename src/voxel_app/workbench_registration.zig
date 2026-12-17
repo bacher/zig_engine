@@ -5,6 +5,7 @@ const WorldLayout = engine.WorldLayout;
 const BlockType = @import("block_rules.zig").BlockType;
 const extraction_zone = @import("extraction_zone.zig");
 const warehouse_layout = @import("warehouse_layout.zig");
+const production = @import("workbench_production.zig");
 
 pub const Cell = [3]u32;
 pub const Id = u64;
@@ -135,6 +136,7 @@ pub const Record = struct {
     id: Id,
     geometry: Geometry,
     phase: Phase,
+    production: production.State = .{},
 
     pub fn registered(self: Record) bool {
         return self.phase == .enabled or self.phase == .stopped;
@@ -151,6 +153,9 @@ pub const Entry = struct {
     record: Record,
     refs: [8]Reference = undefined,
     ref_count: usize = 0,
+    deadline_index: ?usize = null,
+    ready_node: std.DoublyLinkedList.Node = .{},
+    ready_since_ns: ?i96 = null,
 };
 
 fn chunkOf(layout: *const WorldLayout, cell: Cell) u32 {
@@ -226,11 +231,13 @@ pub const State = struct {
     pub fn unregister(self: *State, world_session: u64, identity: Identity) !void {
         const entry = self.activeEntry(world_session, identity) orelse return error.UnknownWorkbench;
         if (entry.record.phase != .stopped) return error.WorkbenchEnabled;
+        if (!entry.record.production.canUnregister(false)) return error.WorkbenchBusy;
         entry.record.phase = .dismantled;
+        entry.record.production = .{};
         self.revision +%= 1;
     }
 
-    fn activeEntry(self: *State, world_session: u64, identity: Identity) ?*Entry {
+    pub fn activeEntry(self: *State, world_session: u64, identity: Identity) ?*Entry {
         if (identity.world_session != world_session) return null;
         const entry = self.records.get(identity.id) orelse return null;
         return if (entry.record.registered()) entry else null;
@@ -273,6 +280,7 @@ pub const State = struct {
     }
 
     fn remove(self: *State, allocator: std.mem.Allocator, entry: *Entry) void {
+        std.debug.assert(entry.deadline_index == null and entry.ready_since_ns == null);
         for (entry.refs[0..entry.ref_count]) |*ref| {
             const list = self.chunks.getPtr(ref.chunk).?;
             list.remove(&ref.node);
