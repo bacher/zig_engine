@@ -389,6 +389,73 @@ test "public blueprint publication application identity and atomic player fulfil
     try std.testing.expectEqual(blueprint.BlockType.planks, f.local.reader().get(.{ 40, 40, 48 }).?);
 }
 
+test "rotated toolbox blueprint survives reopen and consumes one toolbox only after its floor is real" {
+    const f = try Harness.create();
+    defer f.destroy();
+    const size: blueprint.Size = .{ 2, 1, 2 };
+    const source: [3]u32 = .{ 45, 45, 48 };
+    const source_toolbox: [3]u32 = .{ 46, 45, 49 };
+    for ([_][3]u32{ source, .{ 46, 45, 48 } }) |cell| {
+        try std.testing.expectEqual(.success, (try f.edit(.{ .block = cell, .action = .{ .put = .planks } })).status);
+    }
+    try std.testing.expectEqual(.success, (try f.edit(.{ .block = source_toolbox, .action = .{ .put = .toolbox } })).status);
+    var snapshot: [4]blueprint.BlockType = undefined;
+    for (&snapshot, 0..) |*material, index| {
+        const local = blueprint.cellAtIndex(size, index);
+        material.* = f.local.plannedBlock(.{ source[0] + local[0], source[1], source[2] + local[2] }).?;
+    }
+    try std.testing.expectEqualSlices(blueprint.BlockType, &.{ .planks, .planks, .none, .toolbox }, &snapshot);
+    const id = try f.publish(size, &snapshot, "Toolbox with plank floor");
+    try f.save();
+    try f.restart();
+    try std.testing.expectEqualSlices(blueprint.BlockType, &snapshot, f.local.blueprints.definitions.get(id).?.definition.cells);
+
+    const applied = try f.apply(1, id, origin, 1);
+    try std.testing.expectEqual(.success, applied.status);
+    const instance = applied.instance_id.?;
+    try f.waitInstance(instance);
+    const target: [3]u32 = .{ origin[0], origin[1], origin[2] + 1 };
+    try std.testing.expectEqual(blueprint.BlockType.toolbox, f.local.blueprints.targetAt(target).?.material);
+    try std.testing.expectEqual(@as(?blueprint.BlockType, .none), f.local.physicalBlock(origin));
+    try std.testing.expectEqual(@as(?blueprint.BlockType, .planks), f.local.plannedBlock(origin));
+    const mined = try f.edit(.{
+        .block = source_toolbox,
+        .action = .remove,
+        .player = .{ .id = 1, .expected_sequence = f.local.getChunk(.{ 1, 1, 1 }).?.cell_changes.sequence },
+    });
+    try std.testing.expectEqual(.success, mined.status);
+    try std.testing.expectEqual(@as(?blueprint.BlockType, .toolbox), mined.player_inventory.?.material);
+
+    const place_toolbox: world.BlockOperation = .{
+        .block = target,
+        .action = .{ .put = .toolbox },
+        .player = .{ .id = 1, .expected_sequence = 0, .inventory_revision = mined.player_inventory.?.revision },
+        .blueprint = .{ .instance_id = instance, .cell_index = 3 },
+    };
+    try std.testing.expectEqual(.constraint_violation, world.validateBlueprintFulfillment(f.local.reader(), &f.local.blueprints, place_toolbox).status);
+    const rejected = try f.edit(place_toolbox);
+    try std.testing.expectEqual(.constraint_violation, rejected.status);
+    try std.testing.expectEqualDeep(mined.player_inventory, rejected.player_inventory);
+    try std.testing.expectEqual(@as(?blueprint.BlockType, .none), f.local.physicalBlock(target));
+
+    const place_floor: world.BlockOperation = .{
+        .block = origin,
+        .action = .{ .put = .planks },
+        .blueprint = .{ .instance_id = instance, .cell_index = 1 },
+    };
+    try std.testing.expectEqual(.success, (try f.edit(place_floor)).status);
+    try std.testing.expectEqual(.success, world.validateBlueprintFulfillment(f.local.reader(), &f.local.blueprints, place_toolbox).status);
+    const filled = try f.edit(place_toolbox);
+    try std.testing.expectEqual(.success, filled.status);
+    try std.testing.expectEqual(null, filled.player_inventory.?.material);
+    try f.save();
+    try f.restart();
+    try f.waitInstance(instance);
+    try std.testing.expectEqual(@as(u32, 1), f.local.blueprints.instances.get(instance).?.remaining);
+    try std.testing.expectEqual(@as(?blueprint.BlockType, .toolbox), f.local.physicalBlock(target));
+    try std.testing.expectEqual(@as(?u8, null), f.service.?.restoredPlayer(1).?.inventory);
+}
+
 test "plain concrete wall capture fulfillment restart and mining preserve each required block" {
     const f = try Harness.create();
     defer f.destroy();

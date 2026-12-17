@@ -20,7 +20,7 @@ client data produces `missing_data`, never an assumption that the missing cells 
 | Cement | Colliding package that needs a real floor and protects it from removal or incompatible replacement. Mining recovers one cement block. Warehouses can store it. |
 | Solid country road | Ordinary cube; requires solid support directly below. |
 | Adaptive country road | Custom cell (255); full-cube collision until a supported 4–12-section run forms a slope. |
-| Toolbox | Red metal case with lid, latches and a handle; a colliding full cube. Needs an eligible real floor directly below and supplies no structural support. Mining returns one toolbox; matching warehouses can store it. The current game excludes it from blueprint capture. The [workbench design](../specs/features/workbenches.md) adds it as a construction target with the same floor requirement. |
+| Toolbox | Red metal case with a lid, latches and a handle. It collides as a full cube and supplies no structural support. Mining returns one toolbox, and matching warehouses can store it. Ordinary placement and blueprint fulfillment require an eligible real floor directly below. |
 | Pallet | Walk-through, approximately 0.2 blocks high; needs an eligible real block directly below, cannot support construction or another pallet. Recoverable, but excluded from blueprint capture. |
 | Sand | Placeable/minable; retains a filled 3×3 footprint, has no soil timers, and fills soil/sand footprints without providing construction support. |
 | Leaves | Opaque colliding foliage; removable without an item, with no structural support or decay. |
@@ -135,11 +135,13 @@ selection/definition limits in [R54/Q25](../specs/features/blueprints.md#horizon
 Full designs are validated at creation and composed with the destination at application.
 Subsequent blueprint-directed structural approval must inspect no more than the real block
 directly below and four immediate XY neighbors, treating every quarry volume as air for support.
-An eligible real block below passes this cheap rule; with air below, an eligible real XY
-neighbor is required. This deliberately permits temporarily
+To fulfill a toolbox target, use one toolbox and an eligible real floor directly below it.
+The toolbox's proof uses only that one cell. For other targets, an eligible real block
+below passes the cheap rule. Where the cell below is known to supply no support, an
+eligible real XY neighbor is required. This deliberately permits temporarily
 unsupported intermediate states without repeating ordinary height/span or dependent searches.
 
-For cheap fulfillment with air below, an eligible real XY neighbor is a matching logical
+For targets that can use lateral support, an eligible real XY neighbor is a matching logical
 material, either reinforced type for a rebar or reinforced-concrete target, or natural rock for a
 crushed-stone target. Reuse the ordinary `isNaturalRock()` family: stone, metal_ore,
 limestone, coal, and deeprock; clay is not in that family. This directed support exception

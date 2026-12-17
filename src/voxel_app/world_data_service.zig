@@ -40,6 +40,8 @@ pub const warehouse_commands = @import("warehouse_commands.zig");
 pub const warehouse_stream = @import("warehouse_stream.zig");
 const warehouse_state = @import("warehouse_state.zig");
 const warehouse_claims = @import("warehouse_claims.zig");
+const workbench = @import("workbench_registration.zig");
+const workbench_wire = @import("persistence/workbenches.zig");
 const warehouse_layout = @import("warehouse_layout.zig");
 const warehouse_reach = @import("warehouse_reach.zig");
 const warehouse_recognition = @import("warehouse_recognition.zig");
@@ -1458,10 +1460,17 @@ pub const WorldDataService = struct {
     captured_player_generation: u64 = 0,
     durable_warehouse_revision: u64 = 0,
     captured_warehouse_revision: ?u64 = null,
+    captured_workbench_revision: u64 = 0,
     durable_zone_revision: u64 = 0,
     captured_zone_revision: ?u64 = null,
     initial_time: world_clock.Time = .{},
-    const ConstructionWork = struct { instance_id: u64, next_group: usize = 0, attempts_left: usize = 0, stalled: bool = false };
+    const ConstructionWork = struct {
+        instance_id: u64,
+        next_group: usize = 0,
+        attempts_left: usize = 0,
+        stalled: bool = false,
+        workbenches: SiteWorkbenchScan = .{},
+    };
     const Pending = struct { request: Request, since: i96, waiting_for_journal: bool = false };
 
     /// Validate/prepare generation before starting the worker. The allocator must
@@ -1535,6 +1544,7 @@ pub const WorldDataService = struct {
         if (self.world_session == 0) self.world_session = 1;
         self.worker_state.warehouses = warehouse_state.State.init(self.world_session, @bitCast(self.layout.size_in_blocks));
         self.worker_state.zones = extraction_zone_state.State.init(self.layout.size_in_blocks);
+        self.worker_state.workbenches.record_limit = limits.workbench_records;
         self.construction_publication_budget = try PublicationBudget.create(allocator, io, limits.construction_publication_bytes, self, wakeConstructionPublication);
         errdefer if (self.construction_publication_budget) |publication| publication.release();
         // No asynchronous task owns self until initialization is complete.
@@ -1544,6 +1554,7 @@ pub const WorldDataService = struct {
         errdefer self.restored_players.deinit(allocator);
         errdefer self.worker_state.blueprints.deinit(allocator);
         errdefer self.worker_state.warehouses.deinit(allocator);
+        errdefer self.worker_state.workbenches.deinit(self.worker_state.liveAllocator(allocator));
         errdefer self.worker_state.zones.deinit(self.worker_state.liveAllocator(allocator));
         errdefer self.worker_state.regional_observation.deinit(allocator);
         errdefer self.blueprint_road_queue.deinit(allocator);
@@ -1583,6 +1594,7 @@ pub const WorldDataService = struct {
             try self.restoreBlueprints(saved);
             try self.restoreExtractionZones(saved);
             try self.restoreWarehouses(saved);
+            try self.restoreWorkbenches(saved);
             try self.restoreDeferredWork(saved);
         }
         self.observeWarehouseCapacity();
@@ -2038,6 +2050,7 @@ pub const WorldDataService = struct {
         self.construction_publications.deinit(self.allocator);
         if (self.construction_publication_budget) |publication| publication.release();
         self.blueprint_road_queue.deinit(self.allocator);
+        for (self.construction_work.items) |*work| work.workbenches.deinit(self.allocator);
         self.construction_work.deinit(self.allocator);
         self.construction_grass.deinit(self.allocator);
         self.run_write_ids.deinit(self.allocator);
@@ -3471,6 +3484,21 @@ pub const WorldDataService = struct {
         };
     }
 
+    // Executor-only controls. The caller resolves and validates the interaction.
+    fn trySetWorkbenchEnabled(self: *WorldDataService, identity: workbench.Identity, enabled: bool) !void {
+        if (self.is_shutting_down.load(.acquire)) return error.ServiceStopped;
+        const state = &self.worker_state.workbenches;
+        const revision = state.revision;
+        try state.setEnabled(self.world_session, identity, enabled);
+        if (state.revision != revision) self.lifecycle.unsaved_work = true;
+    }
+
+    fn tryUnregisterWorkbench(self: *WorldDataService, identity: workbench.Identity) !void {
+        if (self.is_shutting_down.load(.acquire)) return error.ServiceStopped;
+        try self.worker_state.workbenches.unregister(self.world_session, identity);
+        self.lifecycle.unsaved_work = true;
+    }
+
     fn processWarehouse(self: *WorldDataService, edit: WarehouseRequest) void {
         self.processWarehouseAtView(edit, edit.payload.actor.viewpoint);
     }
@@ -3479,6 +3507,7 @@ pub const WorldDataService = struct {
         const state = &self.worker_state;
         if (!try state.zones.canRegister(registration.bounds, self.limits.extraction_zone_budgets)) return error.ConflictingClaim;
         if (self.store) |store| try registration.bounds.validate(self.layout.size_in_blocks, store.limits.zones.zone_budgets);
+        if (state.workbenches.intersects(self.layout, registration.bounds)) return error.ConflictingClaim;
         const width = self.layout.size_in_blocks[0];
         var chunks = registration.bounds.chunks(self.layout.size_in_blocks);
         while (chunks.next()) |coords| {
@@ -4043,6 +4072,7 @@ pub const WorldDataService = struct {
         const ymax = @as(i64, geometry.origin[1]) + geometry.bounds.ymax + 1;
         if (ymin < inset or ymax >= self.layout.size_in_blocks[1] - inset) return error.OutOfBounds;
         if (!try self.worker_state.warehouses.claims.canInsert(self.layout.size_in_blocks, geometry)) return error.ConflictingClaim;
+        if (!self.worker_state.warehouseFitsWorkbenches(geometry)) return error.ConflictingClaim;
         var y = geometry.bounds.ymin;
         while (y <= geometry.bounds.ymax) : (y += 1) {
             var x = geometry.bounds.xmin;
@@ -4149,7 +4179,8 @@ pub const WorldDataService = struct {
         }
         if (payload.action == .register) {
             const candidate = geometry orelse return error.InvalidGeometry;
-            if (self.worker_state.zones.intersects(warehouseEnvelope(self.layout.size_in_blocks, candidate))) return error.ConflictingClaim;
+            if (self.worker_state.zones.intersects(warehouseEnvelope(self.layout.size_in_blocks, candidate)) or
+                !self.worker_state.warehouseFitsWorkbenches(candidate)) return error.ConflictingClaim;
             const registration = payload.action.register;
             const record = try state.registerWithRole(self.allocator, candidate, registration.material, registration.role);
             self.notifyWarehouseChanged(record);
@@ -6340,6 +6371,26 @@ pub const WorldDataService = struct {
         self.durable_warehouse_revision = state.revision;
     }
 
+    fn restoreWorkbenches(self: *WorldDataService, saved: *storage.Store) !void {
+        var reader = try workbench_wire.Reader.init(saved.global[format.global_size..]);
+        const state = &self.worker_state.workbenches;
+        const live = self.worker_state.liveAllocator(self.allocator);
+        var terrain: RestoreTerrain = .{ .service = self, .store = saved };
+        defer terrain.deinit();
+        var context: WorkbenchView = .{ .state = &self.worker_state, .restore = &terrain };
+        while (try reader.next(self.layout)) |record| {
+            if (record.registered()) {
+                const geometry = record.geometry;
+                if (!WorkbenchView.compatible(&context, geometry) or self.worker_state.workbenchHitsConstructionTarget(geometry) or
+                    !try workbench.matches(self.layout, geometry, context.view())) return error.InvalidWorkbench;
+            } else if (record.phase == .deferred and !WorkbenchView.deferred(&context, record.geometry)) {
+                return error.InvalidWorkbench;
+            }
+            try state.restoreEntry(live, self.layout, record);
+        }
+        state.max_id = reader.max_id;
+    }
+
     fn validateRestoredQuarryJobs(self: *WorldDataService, state: *const warehouse_state.State) !void {
         const zones = &self.worker_state.zones;
         const now = self.worker_state.time.milliseconds;
@@ -6440,7 +6491,8 @@ pub const WorldDataService = struct {
         const saved = state.definitions.get(apply.definition_id) orelse return error.UnknownDefinition;
         if (saved.owner != apply.owner or !self.players.contains(apply.owner)) return error.WrongOwner;
         if (!blueprint_runtime.validFootprint(self.layout, apply.origin, saved.definition.size, apply.rotation)) return error.InvalidFootprint;
-        if (self.worker_state.zones.intersects(.{ .min = apply.origin, .size = blueprint.rotatedSize(saved.definition.size, apply.rotation) })) return error.Overlap;
+        const bounds: extraction_zone.Bounds = .{ .min = apply.origin, .size = blueprint.rotatedSize(saved.definition.size, apply.rotation) };
+        if (self.worker_state.zones.intersects(bounds)) return error.Overlap;
         const limits = if (self.store) |store| store.limits.blueprints else blueprint_wire.Limits{};
         if (state.instances.count() >= limits.max_instances) return error.Capacity;
         const id = try std.math.add(u64, state.max_instance_id, 1);
@@ -6451,7 +6503,7 @@ pub const WorldDataService = struct {
         };
         errdefer instance.deinit(self.allocator);
         if (state.overlaps(self.layout, instance)) return error.Overlap;
-        try self.checkWarehouseBlueprintTargets(saved.definition, instance);
+        try self.checkClaimedBlueprintTargets(saved.definition, instance);
         // One completion registers all of this site's soil groups atomically.
         // A site larger than the quota could never finish after admission.
         const soil_groups = constructionSoilGroupCount(saved.definition, instance);
@@ -6614,11 +6666,12 @@ pub const WorldDataService = struct {
         }
     }
 
-    fn checkWarehouseBlueprintTargets(self: *const WorldDataService, definition: blueprint.Definition, instance: blueprint_runtime.Instance) !void {
+    fn checkClaimedBlueprintTargets(self: *const WorldDataService, definition: blueprint.Definition, instance: blueprint_runtime.Instance) !void {
         for (definition.cells, 0..) |material, index| {
             if (material == .none) continue;
             const cell = blueprint_runtime.worldCell(self.layout, instance.origin, definition.size, instance.rotation, blueprint.cellAtIndex(definition.size, index)) orelse return error.InvalidFootprint;
-            if (self.worker_state.warehouses.claims.claimed(self.layout.size_in_blocks[0], cell)) return error.Overlap;
+            if (self.worker_state.warehouses.claims.claimed(self.layout.size_in_blocks[0], cell) or
+                self.worker_state.workbenches.claimed(self.layout, cell)) return error.Overlap;
         }
     }
 
@@ -6667,7 +6720,7 @@ pub const WorldDataService = struct {
         }
         const proposed = prepared.publication.instance;
         if (self.worker_state.zones.intersects(.{ .min = proposed.origin, .size = blueprint.rotatedSize(task.definition.size, proposed.rotation) })) return error.Overlap;
-        try self.checkWarehouseBlueprintTargets(task.definition, proposed);
+        try self.checkClaimedBlueprintTargets(task.definition, proposed);
         try self.reserveBlueprintJournalWithTerrain(.{ .instance = .{ .id = proposed.id, .definition_id = proposed.definition_id, .owner = proposed.owner, .origin = proposed.origin, .rotation = proposed.rotation } }, additional_chunks);
         var native = try self.constructionWindow(0);
         state.reservePublication(native.allocator(), self.layout, &prepared.publication) catch |err| {
@@ -6929,6 +6982,7 @@ pub const WorldDataService = struct {
             const work = &self.construction_work.items[slot];
             if (work.stalled) continue;
             const instance = self.worker_state.blueprints.instances.get(work.instance_id) orelse {
+                work.workbenches.deinit(self.allocator);
                 _ = self.construction_work.swapRemove(slot);
                 self.construction_waiting = false;
                 continue;
@@ -6941,13 +6995,19 @@ pub const WorldDataService = struct {
                 self.construction_waiting = self.construction_stalled == self.construction_work.items.len;
             };
             if (instance.remaining_groups == 0) {
-                self.completeConstruction(instance.id) catch |err| {
+                const complete = self.advanceConstructionCompletion(instance, &work.workbenches) catch |err| {
+                    if (err == error.DependencyPending) work.attempts_left = 0;
                     self.retryConstructionAfterFailure(err);
                     if (err == error.JournalBackpressure) self.drainBlueprintJournal();
-                    if (err != error.JournalBackpressure and err != error.Capacity) self.noteDeferredWorkFailure(err);
+                    if (err != error.DependencyPending and err != error.JournalBackpressure and err != error.Capacity) self.noteDeferredWorkFailure(err);
                     continue;
                 };
-                _ = self.construction_work.swapRemove(slot);
+                if (complete) {
+                    work.workbenches.deinit(self.allocator);
+                    _ = self.construction_work.swapRemove(slot);
+                } else {
+                    work.attempts_left = @max(1, instance.target_groups.len);
+                }
                 self.construction_waiting = false;
                 continue;
             }
@@ -7065,10 +7125,33 @@ pub const WorldDataService = struct {
         return count;
     }
 
-    fn completeConstruction(self: *WorldDataService, instance_id: u64) !void {
-        const state = &self.worker_state.blueprints;
-        const instance = state.instances.get(instance_id) orelse return error.UnknownConstruction;
+    fn advanceConstructionCompletion(self: *WorldDataService, instance: blueprint_runtime.Instance, scan: *SiteWorkbenchScan) !bool {
+        const previous_deferred = self.processing_deferred_work;
+        self.processing_deferred_work = true;
+        defer self.processing_deferred_work = previous_deferred;
+        self.read_discovered = false;
+        self.terminal_read_failure = false;
+        defer {
+            self.read_discovered = false;
+            self.terminal_read_failure = false;
+        }
         if (instance.remaining != 0 or instance.remaining_groups != 0) return error.InvalidConstructionPhase;
+        if (!try scan.advance(&self.worker_state, self.allocator, instance)) return false;
+        try self.commitConstructionCompletion(instance, &scan.candidates);
+        return true;
+    }
+
+    /// Detached test fixtures drive the same discovery and handback synchronously.
+    fn completeConstruction(self: *WorldDataService, instance_id: u64) !void {
+        const instance = self.worker_state.blueprints.instances.get(instance_id) orelse return error.UnknownConstruction;
+        var scan: SiteWorkbenchScan = .{};
+        defer scan.deinit(self.allocator);
+        while (!try self.advanceConstructionCompletion(instance, &scan)) {}
+    }
+
+    fn commitConstructionCompletion(self: *WorldDataService, instance: blueprint_runtime.Instance, candidates: *const workbench.Candidates) !void {
+        const state = &self.worker_state.blueprints;
+        const instance_id = instance.id;
         var soil_groups: std.ArrayList(ChunkId) = .empty;
         defer soil_groups.deinit(self.allocator);
         try state.appendSoilGroups(self.allocator, instance_id, &soil_groups);
@@ -7082,12 +7165,15 @@ pub const WorldDataService = struct {
         const completion: blueprint_wire.Complete = .{ .instance_id = instance_id, .completion_tick = self.worker_state.time.terrainTick(), .soil_group_count = @intCast(soil_groups.items.len) };
         try self.reserveBlueprintJournal(.{ .complete = completion });
         try self.tryReserveConstructionPublication(1);
+        var benches = try self.worker_state.prepareSiteWorkbenches(self.allocator, instance, candidates);
+        defer benches.deinit(self.worker_state.liveAllocator(self.allocator));
         for (soil_groups.items) |id| self.construction_grass.appendAssumeCapacity(.{
             .instance = .{ .id = instance.id, .definition_id = instance.definition_id, .owner = instance.owner, .origin = instance.origin, .rotation = instance.rotation },
             .chunk_id = id,
             .completion_tick = completion.completion_tick,
         });
         std.debug.assert(state.complete(instance_id));
+        benches.commit(&self.worker_state.workbenches, self.worker_state.liveAllocator(self.allocator));
         self.retainPersistedConstructionBudget(next_persisted);
         if (self.store != null) self.appendBlueprintJournal(.{ .complete = completion });
         self.markConstructionChanged(instance_id, null, null);
@@ -7727,6 +7813,9 @@ pub const WorldDataService = struct {
         self.blueprint_journal_summary = blueprint_summary;
         const blueprint_prepare_bytes = try blueprint_wire.prepareMemoryBound(blueprint_summary, store.limits.blueprints);
         const journal_capacity_bytes = try std.math.mul(usize, self.blueprint_journal.capacity, @sizeOf(blueprint_wire.Op));
+        const workbench_payload = workbench_wire.size(&self.worker_state.workbenches);
+        const workbench_capture_bytes = if (workbench_payload == 0) 0 else 2 * (format.global_size + workbench_payload);
+        const workbench_capture_scratch = self.worker_state.workbenches.records.count() * @sizeOf(workbench.Id);
         const warehouse_changed = self.worker_state.warehouses.revision != self.durable_warehouse_revision;
         const warehouse_snapshot_bytes = if (warehouse_changed) try warehouse_wire.encodedSizeWithBalance(self.worker_state.warehouses.records.count(), self.worker_state.warehouses.delivery_state.records.count(), self.worker_state.warehouses.balance_state.count()) else 0;
         const warehouse_prepare_bytes = if (warehouse_changed) try warehouse_wire.preparationMemoryBoundCountsWithBalance(self.worker_state.warehouses.records.count(), self.worker_state.warehouses.delivery_state.records.count(), self.worker_state.warehouses.balance_state.count(), store.limits.warehouses) else 0;
@@ -7766,6 +7855,7 @@ pub const WorldDataService = struct {
         preflight_bytes = try std.math.add(usize, preflight_bytes, blueprint_prepare_bytes);
         preflight_bytes = try std.math.add(usize, preflight_bytes, journal_capacity_bytes);
         preflight_bytes = try std.math.add(usize, preflight_bytes, warehouse_capture_bytes);
+        preflight_bytes = try std.math.add(usize, preflight_bytes, workbench_capture_bytes + workbench_capture_scratch);
         preflight_bytes = try std.math.add(usize, preflight_bytes, zone_capture_bytes);
         // A bounded smaller queue lets an admitted journal drain without
         // dropping operations or separating blueprint progress from terrain.
@@ -7783,6 +7873,9 @@ pub const WorldDataService = struct {
         errdefer self.allocator.free(blueprint_changes);
         const pending_work = try self.blueprint_road_queue.snapshotEncoded(self.allocator, store.dimensions, store.limits.max_pending_work);
         errdefer self.allocator.free(pending_work);
+        const workbench_global = try workbench_wire.encode(self.allocator, &format.encodeGlobal(self.worker_state.time), &self.worker_state.workbenches);
+        errdefer self.allocator.free(workbench_global);
+        if (workbench_global.len != 0) std.mem.writeInt(u16, workbench_global[0..2], format.global_workbench_version, .little);
         const warehouse_snapshot = if (warehouse_changed) try warehouse_wire.encodeState(self.allocator, &self.worker_state.warehouses, store.limits.warehouses) else null;
         errdefer if (warehouse_snapshot) |bytes| self.allocator.free(bytes);
         var zone_capture = if (zone_plan) |plan| try plan.encode(self.allocator, &self.worker_state.zones, self.durable_zone_revision, store.limits.zones) else null;
@@ -7830,9 +7923,9 @@ pub const WorldDataService = struct {
         const bookkeeping = try std.math.add(usize, try std.math.mul(usize, self.completion_ring.capacity, @sizeOf(persistence.Event)), try std.math.add(usize, try std.math.mul(usize, self.source_holds.capacity(), @sizeOf(u32) + @sizeOf(u64) + 16), try std.math.add(usize, try std.math.mul(usize, sources.capacity, @sizeOf(persistence.Source)), try std.math.add(usize, player_ids.len * @sizeOf(u64), 256))));
         const frozen = try sources.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(frozen);
-        job.* = .{ .allocator = self.allocator, .io = self.io, .store = store, .store_mutex = &self.store_mutex, .limits = job_limits, .notify = .{ .context = self, .send = notifyPersistence }, .epoch = self.capture_epoch, .sequence = try std.math.add(u64, self.status.durable_sequence, 1), .time = self.worker_state.time, .final = final, .sources = frozen, .players = players, .player_count = self.players.count(), .blueprint_changes = blueprint_changes, .blueprint_summary = blueprint_summary, .blueprint_journal_reserved_bytes = journal_capacity_bytes, .pending_work = pending_work, .warehouse_snapshot = warehouse_snapshot, .zone_capture = zone_capture };
+        job.* = .{ .allocator = self.allocator, .io = self.io, .store = store, .store_mutex = &self.store_mutex, .limits = job_limits, .notify = .{ .context = self, .send = notifyPersistence }, .epoch = self.capture_epoch, .sequence = try std.math.add(u64, self.status.durable_sequence, 1), .time = self.worker_state.time, .final = final, .sources = frozen, .players = players, .player_count = self.players.count(), .blueprint_changes = blueprint_changes, .blueprint_summary = blueprint_summary, .blueprint_journal_reserved_bytes = journal_capacity_bytes, .pending_work = pending_work, .warehouse_snapshot = warehouse_snapshot, .workbench_global = workbench_global, .zone_capture = zone_capture };
         const job_manifest = try std.math.mul(usize, source_count, @sizeOf(persistence.Source) + 2 + @sizeOf([]u8));
-        const job_baseline = try std.math.add(usize, try std.math.add(usize, warehouse_capture_bytes, zone_capture_bytes), try std.math.add(usize, try std.math.add(usize, blueprint_prepare_bytes, try persistence.pendingWorkMemoryBound(pending_work.len)), try std.math.add(usize, job_limits.output_bytes, try std.math.add(usize, job_manifest, try std.math.add(usize, players.len + blueprint_changes.len, try std.math.add(usize, scratch_peak, @sizeOf(persistence.Job)))))));
+        const job_baseline = try std.math.add(usize, try std.math.add(usize, warehouse_capture_bytes + workbench_capture_bytes, zone_capture_bytes), try std.math.add(usize, try std.math.add(usize, blueprint_prepare_bytes, try persistence.pendingWorkMemoryBound(pending_work.len)), try std.math.add(usize, job_limits.output_bytes, try std.math.add(usize, job_manifest, try std.math.add(usize, players.len + blueprint_changes.len, try std.math.add(usize, scratch_peak, @sizeOf(persistence.Job)))))));
         job.extra_working_bytes = @max(bookkeeping, preflight_bytes - job_baseline);
         for (frozen) |source| self.source_holds.putAssumeCapacity(source.id, source.revision);
         errdefer self.source_holds.clearRetainingCapacity();
@@ -7841,6 +7934,7 @@ pub const WorldDataService = struct {
         const started = persistence.now(self.io);
         self.lifecycle.started(.{ .id = intent, .final = final }, job.epoch, started);
         self.captured_player_generation = self.player_generation;
+        self.captured_workbench_revision = self.worker_state.workbenches.revision;
         self.captured_warehouse_revision = if (warehouse_changed) self.worker_state.warehouses.revision else null;
         self.captured_zone_revision = if (zone_changed) self.worker_state.zones.revision else null;
         self.captured_work_generation = self.blueprint_road_queue.generation;
@@ -7919,7 +8013,7 @@ pub const WorldDataService = struct {
                     self.blueprint_journal.deinit(self.allocator);
                     self.blueprint_journal = .empty;
                 }
-                self.lifecycle.unsaved_work = world_clock.Time.order(self.worker_state.time, job.time) != .eq or self.player_generation != self.captured_player_generation or remaining_ops != 0 or self.blueprint_road_queue.generation != self.captured_work_generation or self.worker_state.warehouses.revision != self.durable_warehouse_revision or self.worker_state.zones.revision != self.durable_zone_revision;
+                self.lifecycle.unsaved_work = world_clock.Time.order(self.worker_state.time, job.time) != .eq or self.player_generation != self.captured_player_generation or remaining_ops != 0 or self.blueprint_road_queue.generation != self.captured_work_generation or self.worker_state.warehouses.revision != self.durable_warehouse_revision or self.worker_state.zones.revision != self.durable_zone_revision or self.worker_state.workbenches.revision != self.captured_workbench_revision;
                 var live = self.worker_state.modified_chunks.iterator();
                 while (live.next()) |entry| if (self.wal_revisions.get(entry.key_ptr.*) != entry.value_ptr.chunk_revision) {
                     self.lifecycle.unsaved_work = true;
@@ -8514,6 +8608,7 @@ const ReadContext = struct {
             if (job != null and job != self.construction_job) return .{ .reason = .would_invalidate_structure, .subject = cell };
         }
         if (replacement != .none and self.state.zones.recordAt(block) != null) return .{ .reason = .extraction_zone_claim, .subject = cell };
+        if (self.state.workbenches.blocksMutation(self.state.layout, block, replacement)) return .{ .reason = .would_invalidate_structure, .subject = cell };
         if (self.state.warehouses.claims.claimed(self.state.layout.size_in_blocks[0], block)) {
             const existing = self.readForMutation(block) orelse return .{ .reason = .missing_data, .subject = cell };
             return if (existing == replacement) null else .{ .reason = .would_invalidate_structure, .subject = cell };
@@ -8605,11 +8700,168 @@ const ReadContext = struct {
     }
 };
 
+/// Rebuildable discovery for an already materialized site. One advance either
+/// prepares the next target group's bounds or scans one nearby source chunk.
+const SiteWorkbenchScan = struct {
+    next_group: usize = 0,
+    sources: ?extraction_zone.ChunkIterator = null,
+    pending_source: ?ChunkId = null,
+    scanned: std.AutoHashMapUnmanaged(ChunkId, void) = .empty,
+    candidates: workbench.Candidates = .empty,
+
+    fn deinit(self: *SiteWorkbenchScan, allocator: std.mem.Allocator) void {
+        self.scanned.deinit(allocator);
+        self.candidates.deinit(allocator);
+    }
+
+    fn advance(self: *SiteWorkbenchScan, state: *WorkerState, allocator: std.mem.Allocator, instance: blueprint_runtime.Instance) !bool {
+        const layout = state.layout;
+        const definition = state.blueprints.definitions.get(instance.definition_id).?.definition;
+        if (self.pending_source == null) if (self.sources) |*sources| {
+            while (sources.next()) |coord| {
+                const id = layout.encodeChunkCoords(@bitCast(coord));
+                if (self.scanned.contains(id)) continue;
+                self.pending_source = id;
+                break;
+            }
+            if (self.pending_source == null) self.sources = null;
+        };
+        if (self.pending_source) |id| {
+            if (state.persistence_service) |service| if (!service.requireBase(id)) {
+                return if (service.terminal_read_failure) error.MissingData else error.DependencyPending;
+            };
+            try self.scanned.ensureUnusedCapacity(allocator, 1);
+            if (state.modified_chunks.get(id)) |source| {
+                // Generated terrain cannot contain a toolbox. Fulfilled
+                // neighboring site targets get reconsidered at their own handback.
+                if (source.content == .blocks) {
+                    const voxels = std.mem.asBytes(&source.content.blocks.blocks);
+                    const coords = layout.decodeChunkId(id);
+                    var start: usize = 0;
+                    while (std.mem.indexOfScalarPos(u8, voxels, start, @backingInt(rules.BlockType.toolbox))) |index| {
+                        const cell = absoluteCell(coords, @intCast(index));
+                        for (std.enums.values(workbench.Front)) |front| {
+                            const geometry = workbench.Geometry.fromToolbox(layout, cell, front) orelse continue;
+                            if (geometry.bounds(layout) == null) continue;
+                            const relation = targetRelation(layout, definition, instance, geometry);
+                            if (relation.contributes and !relation.obstruction) try self.candidates.put(allocator, geometry, {});
+                        }
+                        start = index + 1;
+                    }
+                }
+            }
+            self.scanned.putAssumeCapacityNoClobber(id, {});
+            self.pending_source = null;
+            return false;
+        }
+        if (self.next_group == instance.target_groups.len) return true;
+        const group = instance.target_groups[self.next_group];
+        self.next_group += 1;
+        if (sourceBounds(layout, definition, instance, group)) |bounds| self.sources = bounds.chunks(layout.size_in_blocks);
+        return false;
+    }
+
+    fn sourceBounds(layout: *const WorldLayout, definition: blueprint.Definition, instance: blueprint_runtime.Instance, group: blueprint_runtime.TargetGroup) ?extraction_zone.Bounds {
+        var minimum: [3]u32 = @splat(std.math.maxInt(u32));
+        var maximum: [3]u32 = @splat(0);
+        for (instance.targetsOfGroup(group)) |index| {
+            const material = definition.cells[index];
+            if (material != .toolbox and material != .planks and !material.canSupportPallet()) continue;
+            const cell = blueprint_runtime.worldCell(layout, instance.origin, definition.size, instance.rotation, blueprint.cellAtIndex(definition.size, index)).?;
+            for (cell, &minimum, &maximum) |coordinate, *lo, *hi| {
+                lo.* = @min(lo.*, coordinate);
+                hi.* = @max(hi.*, coordinate);
+            }
+        }
+        if (minimum[0] == std.math.maxInt(u32)) return null;
+        const width = layout.size_in_blocks[0];
+        // A changed floor can supply a toolbox up to three cells across and
+        // one layer above. Member targets are within this same neighborhood.
+        const start_x = if (WorldLayout.wrap_x) (minimum[0] + width - 3) % width else minimum[0] -| 3;
+        const size_x = if (WorldLayout.wrap_x) maximum[0] - minimum[0] + 7 else @min(maximum[0] + 4, width) - start_x;
+        const start_y = minimum[1] -| 3;
+        return .{
+            .min = .{ start_x, start_y, minimum[2] },
+            .size = .{
+                size_x,
+                @min(maximum[1] + 4, layout.size_in_blocks[1]) - start_y,
+                @min(maximum[2] + 2, layout.size_in_blocks[2]) - minimum[2],
+            },
+        };
+    }
+
+    const Relation = struct { contributes: bool = false, obstruction: bool = false };
+
+    fn targetRelation(layout: *const WorldLayout, definition: blueprint.Definition, instance: blueprint_runtime.Instance, geometry: workbench.Geometry) Relation {
+        var result: Relation = .{};
+        var cells = geometry.bounds(layout).?.cells(layout.size_in_blocks[0]);
+        while (cells.next()) |cell| {
+            const index = blueprint_runtime.definitionIndex(layout, instance.origin, definition.size, instance.rotation, cell) orelse continue;
+            const target = definition.cells[index];
+            if (target == .none) continue;
+            const part = geometry.requirement(layout.size_in_blocks[0], cell).?;
+            if (!part.matches(target)) return .{ .obstruction = true };
+            result.contributes = true;
+        }
+        return result;
+    }
+};
+
+const WorkbenchView = struct {
+    state: *const WorkerState,
+    reader: ?*ReadContext = null,
+    restore: ?*WorldDataService.RestoreTerrain = null,
+    write: ?mutation_guard.Write = null,
+    completing_site: ?u64 = null,
+
+    fn view(self: *WorkbenchView) workbench.View {
+        return .{ .context = self, .read = read, .compatible = compatible, .deferred = deferred };
+    }
+
+    fn read(raw: *anyopaque, cell: [3]u32) !rules.BlockType {
+        const self: *WorkbenchView = @ptrCast(@alignCast(raw));
+        if (self.write) |write| if (std.meta.eql(write.block, cell)) return write.material;
+        if (self.reader) |context| {
+            if (ReadContext.read(context, cell)) |material| return material;
+            if (context.failure) |failure| return failure;
+            if (context.state.persistence_service) |service| {
+                if (service.terminal_read_failure) return error.MissingData;
+                if (service.read_discovered) return error.DependencyPending;
+            }
+            return error.MissingData;
+        }
+        return self.restore.?.service.restoredWarehouseMaterial(self.restore.?, cell);
+    }
+
+    fn compatible(raw: *anyopaque, geometry: workbench.Geometry) bool {
+        const self: *WorkbenchView = @ptrCast(@alignCast(raw));
+        const layout = self.state.layout;
+        const box = geometry.bounds(layout).?;
+        const inset = self.state.generator.playableYInset();
+        if (box.min[1] < inset or box.min[1] + box.size[1] > layout.size_in_blocks[1] - inset) return false;
+        if (self.state.zones.intersects(box)) return false;
+        var chunks = box.chunks(layout.size_in_blocks);
+        while (chunks.next()) |coord| {
+            for (self.state.warehouses.claims.chunkReferences(coord)) |reference| {
+                if (!workbench.warehouseCompatible(layout, geometry, reference.geometry)) return false;
+            }
+        }
+        return true;
+    }
+
+    fn deferred(raw: *anyopaque, geometry: workbench.Geometry) bool {
+        const self: *WorkbenchView = @ptrCast(@alignCast(raw));
+        const box = geometry.bounds(self.state.layout).?;
+        return self.state.workbenchInActiveSite(box, self.completing_site);
+    }
+};
+
 const WorkerState = struct {
     layout: *const WorldLayout,
     generator: PreparedWorldGenerator,
     blueprints: blueprint_runtime.State = .{},
     warehouses: warehouse_state.State = .{},
+    workbenches: workbench.State = .{},
     zones: extraction_zone_state.State = .{},
     quarry_supply_caches: std.AutoHashMapUnmanaged(extraction_zone_state.Id, quarry_supply.Cache) = .empty,
     regional_observation: regional_job_stream.Index = .{},
@@ -8811,6 +9063,7 @@ const WorkerState = struct {
         self.quarry_supply_caches.deinit(allocator);
         self.blueprints.deinit(allocator);
         self.warehouses.deinit(allocator);
+        self.workbenches.deinit(self.liveAllocator(allocator));
         self.zones.deinit(self.liveAllocator(allocator));
         var iterator = self.modified_chunks.valueIterator();
         while (iterator.next()) |chunk| chunk.deinit(self.liveAllocator(allocator));
@@ -9063,6 +9316,8 @@ const WorkerState = struct {
         const next_surface = try std.math.add(u64, self.next_surface_revision, 1);
 
         if (self.persistence_service) |service| try service.dirty_surfaces.ensureUnusedCapacity(allocator, @intCast(changed_ids.items.len + 7));
+        var benches = try self.prepareEditWorkbenches(&context, writes[0]);
+        defer benches.deinit(live);
         // A preceding validation/allocation can outlive the input's deadline.
         // Select the final inventory/time decision immediately before mutation.
         if (operation.player != null) if (self.persistence_service) |service| {
@@ -9110,6 +9365,7 @@ const WorkerState = struct {
             self.modified_chunks.getPtr(self.layout.encodeChunkCoords(value)).?.flags.is_unreachable = false;
         };
         self.applyRoadPlan(road_plan, road_context, self.persistence_service, if (include_reply) position else null);
+        benches.commit(&self.workbenches, live);
         self.next_surface_revision = next_surface;
         for (changed_ids.items) |id| {
             const chunk = self.modified_chunks.getPtr(id).?;
@@ -9137,6 +9393,94 @@ const WorkerState = struct {
             .below_changed_raw = below_coords != null and below_zone == null,
             .diagnostics = diagnostics,
         };
+    }
+
+    fn prepareEditWorkbenches(self: *WorkerState, read: *ReadContext, write: mutation_guard.Write) !workbench.Plan {
+        const allocator = read.allocator;
+        const live = self.liveAllocator(allocator);
+        var plan: workbench.Plan = .{};
+        errdefer plan.deinit(live);
+        try plan.breakPatterns(&self.workbenches, live, self.layout, write.block, write.material);
+        // Removed quarry cargo changes the quarry's contents without releasing its
+        // volume. It cannot make any overlapping workbench eligible.
+        if (self.zones.recordAt(write.block) != null) return plan;
+        var context: WorkbenchView = .{ .state = self, .reader = read, .write = write };
+        var candidates: workbench.Candidates = .empty;
+        defer candidates.deinit(allocator);
+        try workbench.addCandidates(&candidates, allocator, self.layout, write.block, write.material, context.view());
+        try plan.reconsider(&self.workbenches, live, allocator, self.layout, &candidates, context.view());
+        return plan;
+    }
+
+    fn prepareSiteWorkbenches(
+        self: *WorkerState,
+        allocator: std.mem.Allocator,
+        instance: blueprint_runtime.Instance,
+        discovered: *const workbench.Candidates,
+    ) !workbench.Plan {
+        const live = self.liveAllocator(allocator);
+        var plan: workbench.Plan = .{};
+        errdefer plan.deinit(live);
+        var candidates: workbench.Candidates = .empty;
+        defer candidates.deinit(allocator);
+        if (discovered.count() != 0) candidates = try discovered.clone(allocator);
+        var read: ReadContext = .{ .state = self, .allocator = allocator };
+        defer read.deinit();
+        var context: WorkbenchView = .{ .state = self, .reader = &read, .completing_site = instance.id };
+        const definition = self.blueprints.definitions.get(instance.definition_id).?.definition;
+        const width = self.layout.size_in_blocks[0];
+        const site = constructionBounds(definition, instance);
+        for (instance.box_chunks) |chunk| {
+            var refs = self.workbenches.chunkReferences(chunk);
+            while (refs.next()) |entry| {
+                if (entry.record.registered() or !site.intersects(width, entry.record.geometry.bounds(self.layout).?)) continue;
+                const relation = SiteWorkbenchScan.targetRelation(self.layout, definition, instance, entry.record.geometry);
+                if (relation.obstruction) {
+                    try plan.removePattern(live, entry);
+                } else if (entry.record.phase == .deferred) {
+                    // Includes player edits made after the source chunk was scanned.
+                    try candidates.put(allocator, entry.record.geometry, {});
+                }
+            }
+        }
+        try plan.reconsider(&self.workbenches, live, allocator, self.layout, &candidates, context.view());
+        return plan;
+    }
+
+    fn constructionBounds(definition: blueprint.Definition, instance: blueprint_runtime.Instance) extraction_zone.Bounds {
+        return .{ .min = instance.origin, .size = blueprint.rotatedSize(definition.size, instance.rotation) };
+    }
+
+    fn workbenchInActiveSite(self: *const WorkerState, bounds: extraction_zone.Bounds, completing_site: ?u64) bool {
+        var chunks = bounds.chunks(self.layout.size_in_blocks);
+        while (chunks.next()) |coords| {
+            for (self.blueprints.chunkInstances(self.layout.encodeChunkCoords(@bitCast(coords)))) |id| {
+                if (completing_site == id) continue;
+                const instance = self.blueprints.instances.get(id) orelse continue;
+                if (!instance.active) continue;
+                const definition = self.blueprints.definitions.get(instance.definition_id).?.definition;
+                if (bounds.intersects(self.layout.size_in_blocks[0], constructionBounds(definition, instance))) return true;
+            }
+        }
+        return false;
+    }
+
+    fn workbenchHitsConstructionTarget(self: *const WorkerState, geometry: workbench.Geometry) bool {
+        var cells = geometry.bounds(self.layout).?.cells(self.layout.size_in_blocks[0]);
+        while (cells.next()) |cell| if (self.blueprints.memberAt(cell) != null) return true;
+        return false;
+    }
+
+    fn warehouseFitsWorkbenches(self: *const WorkerState, warehouse: warehouse_layout.Geometry) bool {
+        const box = WorldDataService.warehouseEnvelope(self.layout.size_in_blocks, warehouse);
+        var chunks = box.chunks(self.layout.size_in_blocks);
+        while (chunks.next()) |coord| {
+            var refs = self.workbenches.chunkReferences(self.layout.encodeChunkCoords(@bitCast(coord)));
+            while (refs.next()) |entry| {
+                if (entry.record.registered() and !workbench.warehouseCompatible(self.layout, entry.record.geometry, warehouse)) return false;
+            }
+        }
+        return true;
     }
 
     fn pendingAbove(self: *const WorkerState, block: [3]u32) bool {
@@ -13127,6 +13471,7 @@ test "natural profile service saves mined starter sand and bottom edits across a
 
 fn deinitConstructionTestState(service: *WorldDataService) void {
     service.construction_publications.deinit(service.allocator);
+    for (service.construction_work.items) |*work| work.workbenches.deinit(service.allocator);
     service.construction_work.deinit(service.allocator);
     service.construction_grass.deinit(service.allocator);
 }
@@ -26748,6 +27093,54 @@ test "automatic construction ordinary blueprint dispatches without observers and
     try std.testing.expectEqual(@as(u32, 7), f.store.blueprints.instances.get(site).?.remaining);
 }
 
+test "automatic construction dispatches one toolbox after its target floor becomes physical" {
+    const A = AutomaticConstructionTest;
+    const W = AutomaticQuarryTest;
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.initAutomatic(.{});
+    defer f.deinit();
+    const client = try f.service.createClient();
+    const source = try W.warehouse(client, ConstructionJobAuthorityTest.public_pallet, .toolbox);
+    try W.put(client, source, 1);
+    const floor: [3]u32 = .{ 10, 10, 49 };
+    const target: [3]u32 = .{ 10, 10, 50 };
+    try A.foundation(client, floor, .{ 1, 1 });
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ 9, 10, 49 }, .action = .{ .put = .limestone } }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ 9, 10, 50 }, .action = .{ .put = .toolbox } }));
+    const site = try A.apply(client, try A.definition(client, .{ 1, 1, 2 }, &.{ .planks, .toolbox }), floor);
+    {
+        var waiting = try A.capture(f);
+        defer waiting.deinit(a);
+        try std.testing.expectEqual(@as(u64, 0), f.service.constructionSchedulingStats().starts);
+        try std.testing.expectEqual(@as(u16, 1), waiting.records.get(source.identity.id).?.stock);
+        try A.progress(f, site, 1, false);
+    }
+
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{
+        .block = floor,
+        .action = .{ .put = .planks },
+        .blueprint = .{ .instance_id = site, .cell_index = 0 },
+    }));
+    try A.waitStarts(f.service, 1);
+    var dispatched = try A.capture(f);
+    defer dispatched.deinit(a);
+    const delivery = dispatched.delivery_state.records.get(1).?;
+    try std.testing.expectEqual(rules.BlockType.toolbox, delivery.intent.material);
+    try std.testing.expectEqual(target, delivery.work.construction.target_cell);
+    try std.testing.expectEqual(@as(u16, 0), dispatched.records.get(source.identity.id).?.stock);
+    try std.testing.expectEqual(@as(u16, 1), dispatched.records.get(source.identity.id).?.refund_slots);
+    try A.progress(f, site, 1, false);
+    try f.service.advanceTo(.{ .milliseconds = delivery.work.construction.finish_ms });
+    var finished = try A.waitRetired(f, 1);
+    defer finished.deinit(a);
+    try std.testing.expectEqual(@as(u16, 0), finished.records.get(source.identity.id).?.stock);
+    try std.testing.expectEqual(@as(u16, 0), finished.records.get(source.identity.id).?.refund_slots);
+    try A.waitComplete(f, site);
+    const recovered = try PersistenceFixture.operationResult(client, .{ .block = target, .action = .remove });
+    try std.testing.expectEqual(.success, recovered.status);
+    try std.testing.expectEqual(@as(?rules.BlockType, .toolbox), recovered.mined_type);
+}
+
 test "automatic construction waiting blueprint consumes quarry stock when handover leaves replenishment demand unchanged" {
     const A = AutomaticConstructionTest;
     const W = AutomaticQuarryTest;
@@ -31111,4 +31504,550 @@ test "hand craft pending registration keeps the captured latest checkpoint throu
     try std.testing.expectEqual(@as(u64, 1), (try format.readPlayer(&reader)).id);
     try std.testing.expectEqualDeep(latest, try format.readPlayer(&reader));
     try reader.done();
+}
+
+const WorkbenchTest = struct {
+    fn raw(state: *WorkerState, cell: [3]u32, action: world_module.BlockAction) !void {
+        const allocator = std.testing.allocator;
+        const coords, const local = world_module.splitBlockCoords(cell);
+        try state.ensureResident(allocator, coords);
+        const chunk = state.modified_chunks.getPtr(state.layout.encodeChunkCoords(coords)).?;
+        const result = try chunk.tryApply(state.liveAllocator(allocator), local, action);
+        try std.testing.expectEqual(.success, result);
+        chunk.chunk_revision += 1;
+    }
+
+    fn edit(state: *WorkerState, cell: [3]u32, action: world_module.BlockAction) OperationStatus {
+        const result = state.applyOperation(std.testing.allocator, .{ .block = cell, .action = action });
+        result.chunk.deinit(std.testing.allocator);
+        return result.status;
+    }
+
+    fn floor(state: *WorkerState, geometry: workbench.Geometry, gap: ?[3]u32) !void {
+        for (0..2) |row| for (0..5) |column| {
+            const cell = geometry.cell(state.layout, @as(i8, @intCast(column)) - 2, @intCast(row), -1).?;
+            if (gap) |missing| if (std.meta.eql(cell, missing)) continue;
+            if (readStateBlock(state, cell) != .limestone) try raw(state, cell, .{ .put = .limestone });
+        };
+    }
+
+    fn members(state: *WorkerState, geometry: workbench.Geometry, last: ?i8) !void {
+        for ([_]i8{ -1, 0, 1 }) |right| {
+            if (last == right) continue;
+            try raw(state, geometry.cell(state.layout, right, 0, 0).?, .{ .put = if (right == 1) .toolbox else .planks });
+        }
+    }
+
+    fn record(state: *const WorkerState, geometry: workbench.Geometry) ?workbench.Record {
+        var refs = state.workbenches.cellReferences(state.layout, geometry.middle);
+        while (refs.next()) |entry| if (std.meta.eql(entry.record.geometry, geometry)) return entry.record;
+        return null;
+    }
+
+    fn site(service: *WorldDataService, origin: [3]u32, size: [3]u32, cells: []const rules.BlockType, rotation: u2) !void {
+        const a = service.allocator;
+        const state = &service.worker_state.blueprints;
+        var count: u32 = 0;
+        for (cells) |material| if (material != .none) {
+            count += 1;
+        };
+        try state.insertDefinition(a, .{ .id = 1, .owner = 1, .name = try a.dupe(u8, "Workbench test site"), .definition = .{ .size = size, .cells = try a.dupe(rules.BlockType, cells), .target_count = count } });
+        const instance = try state.prepareInstance(a, service.layout, 1, 1, 1, origin, rotation);
+        try state.insertInstance(a, service.layout, instance);
+        if (service.store != null) {
+            const definition = state.definitions.get(1).?;
+            for ([_]blueprint_wire.Op{
+                .{ .definition = .{ .id = 1, .owner = 1, .name = definition.name, .size = size, .cells = std.mem.sliceAsBytes(cells), .target_count = definition.definition.target_count } },
+                .{ .instance = .{ .id = 1, .definition_id = 1, .owner = 1, .origin = origin, .rotation = rotation } },
+            }) |op| {
+                try service.reserveBlueprintJournal(op);
+                service.appendBlueprintJournal(op);
+            }
+            service.blueprint_library_bytes = definition.name.len + cells.len + 128;
+        }
+    }
+
+    fn fulfill(fixture: *BlueprintSaveFixture) !void {
+        const service = &fixture.service;
+        const instance = service.worker_state.blueprints.instances.get(1).?;
+        const definition = service.worker_state.blueprints.definitions.get(1).?.definition;
+        for (definition.cells, 0..) |material, index| {
+            if (material == .none) continue;
+            const cell = blueprint_runtime.worldCell(service.layout, instance.origin, definition.size, instance.rotation, blueprint.cellAtIndex(definition.size, index)).?;
+            service.processBlueprintFulfillment(.{ .client = &fixture.client, .request_id = index + 1, .operation = .{
+                .block = cell,
+                .action = .{ .put = material },
+                .blueprint = .{ .instance_id = 1, .cell_index = @intCast(index) },
+            } });
+            try std.testing.expectEqual(.success, fixture.client.pending.responses.items[fixture.client.pending.responses.items.len - 1].operation.?.status);
+        }
+    }
+};
+
+test "workbench ordinary edits recognize every rotation, the upper front clearance and all ten floors" {
+    const a = std.testing.allocator;
+    const height = test_layout.size_in_blocks[2] / 2 - CHUNK_SIZE / 2 + 1;
+    for (std.enums.values(workbench.Front)) |front| {
+        const middle: [3]u32 = .{ if (WorldLayout.wrap_x) 0 else 31, 31, height };
+        const geometry: workbench.Geometry = .{ .middle = middle, .front = front };
+        var state: WorkerState = .{ .layout = &test_layout, .generator = try WorldGenerator.prepare(.flat, a, &test_layout) };
+        defer state.deinit(a);
+        try WorkbenchTest.floor(&state, geometry, null);
+        try WorkbenchTest.members(&state, geometry, 1);
+        const obstruction = geometry.cell(&test_layout, 2, 1, 3).?;
+        try WorkbenchTest.raw(&state, obstruction, .{ .put = .limestone });
+        try std.testing.expectEqual(.success, WorkbenchTest.edit(&state, geometry.cell(&test_layout, 1, 0, 0).?, .{ .put = .toolbox }));
+        try std.testing.expectEqual(@as(u32, 0), state.workbenches.records.count());
+        try std.testing.expectEqual(.success, WorkbenchTest.edit(&state, obstruction, .remove));
+        const record = WorkbenchTest.record(&state, geometry).?;
+        try std.testing.expectEqual(.enabled, record.phase);
+        try std.testing.expectEqualDeep(geometry, record.geometry);
+        try std.testing.expectEqualDeep(geometry.cell(&test_layout, -2, 0, 0).?, record.geometry.input(&test_layout));
+        try std.testing.expectEqualDeep(geometry.cell(&test_layout, 2, 0, 0).?, record.geometry.output(&test_layout));
+        try std.testing.expectEqual(.constraint_violation, WorkbenchTest.edit(&state, obstruction, .{ .put = .planks }));
+        try std.testing.expectEqual(.constraint_violation, WorkbenchTest.edit(&state, middle, .remove));
+    }
+
+    const geometry: workbench.Geometry = .{ .middle = .{ 22, 20, height }, .front = .north };
+    for (0..2) |row| for (0..5) |column| {
+        const missing = geometry.cell(&test_layout, @as(i8, @intCast(column)) - 2, @intCast(row), -1).?;
+        var state: WorkerState = .{ .layout = &test_layout, .generator = try WorldGenerator.prepare(.flat, a, &test_layout) };
+        defer state.deinit(a);
+        try WorkbenchTest.floor(&state, geometry, missing);
+        try WorkbenchTest.members(&state, geometry, 0);
+        try std.testing.expectEqual(.success, WorkbenchTest.edit(&state, geometry.middle, .{ .put = .planks }));
+        try std.testing.expectEqual(@as(u32, 0), state.workbenches.records.count());
+        try std.testing.expectEqual(.success, WorkbenchTest.edit(&state, missing, .{ .put = .limestone }));
+        try std.testing.expectEqual(@as(u32, 1), state.workbenches.records.count());
+        try std.testing.expectEqual(.constraint_violation, WorkbenchTest.edit(&state, missing, .remove));
+    };
+}
+
+test "workbench facing benches share their aisle and independently release clearance and floor" {
+    const height = test_layout.size_in_blocks[2] / 2 - CHUNK_SIZE / 2 + 1;
+    const north: workbench.Geometry = .{ .middle = .{ 30, 29, height }, .front = .north };
+    const south: workbench.Geometry = .{ .middle = .{ 30, 31, height }, .front = .south };
+    var fixture: BlueprintSaveFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const state = &service.worker_state;
+    for ([_]workbench.Geometry{ north, south }) |geometry| {
+        try WorkbenchTest.floor(state, geometry, null);
+        try WorkbenchTest.members(state, geometry, 1);
+        try std.testing.expectEqual(.success, WorkbenchTest.edit(state, geometry.cell(state.layout, 1, 0, 0).?, .{ .put = .toolbox }));
+        try std.testing.expectEqual(.enabled, WorkbenchTest.record(state, geometry).?.phase);
+    }
+    const aisle = north.cell(state.layout, 2, 1, 0).?;
+    const aisle_floor = north.cell(state.layout, 2, 1, -1).?;
+    const north_id: workbench.Identity = .{ .world_session = service.world_session, .id = WorkbenchTest.record(state, north).?.id };
+    try std.testing.expectError(error.WorkbenchEnabled, service.tryUnregisterWorkbench(north_id));
+    try service.trySetWorkbenchEnabled(north_id, false);
+    try service.tryUnregisterWorkbench(north_id);
+    try std.testing.expectEqual(.dismantled, WorkbenchTest.record(state, north).?.phase);
+    try std.testing.expectEqual(.constraint_violation, WorkbenchTest.edit(state, aisle, .{ .put = .limestone }));
+    try std.testing.expectEqual(.constraint_violation, WorkbenchTest.edit(state, aisle_floor, .remove));
+    const south_id: workbench.Identity = .{ .world_session = service.world_session, .id = WorkbenchTest.record(state, south).?.id };
+    try service.trySetWorkbenchEnabled(south_id, false);
+    try service.tryUnregisterWorkbench(south_id);
+    try std.testing.expectEqual(.success, WorkbenchTest.edit(state, aisle, .{ .put = .limestone }));
+    try std.testing.expectEqual(@as(u32, 0), state.workbenches.records.count());
+    try std.testing.expectEqual(.success, WorkbenchTest.edit(state, aisle, .remove));
+    try std.testing.expect(WorkbenchTest.record(state, north).?.id > south_id.id);
+    try std.testing.expect(WorkbenchTest.record(state, south).?.id > south_id.id);
+}
+
+test "workbench registration rejects quarry claims in empty upper clearance and required floor in either order" {
+    const a = std.testing.allocator;
+    const height = test_layout.size_in_blocks[2] / 2 - CHUNK_SIZE / 2 + 1;
+    const geometry: workbench.Geometry = .{ .middle = .{ 31, 30, height }, .front = .north };
+    const adjacent = geometry.cell(&test_layout, 0, -1, 0).?;
+    for ([_]i8{ -1, 3 }) |up| for ([_]bool{ false, true }) |quarry_first| {
+        var fixture: BlueprintSaveFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const service = &fixture.service;
+        defer service.dirty_surfaces.deinit(a);
+        const state = &service.worker_state;
+        state.zones = .init(test_layout.size_in_blocks);
+        try WorkbenchTest.floor(state, geometry, null);
+        try WorkbenchTest.members(state, geometry, 1);
+        const overlap = geometry.cell(&test_layout, 2, 1, up).?;
+        const target: extraction_zone_commands.Registration = .{ .bounds = .{ .min = overlap, .size = .{ 1, 1, 1 } } };
+        if (quarry_first) _ = try service.tryRegisterExtractionZone(target);
+        try std.testing.expectEqual(.success, WorkbenchTest.edit(state, geometry.cell(state.layout, 1, 0, 0).?, .{ .put = .toolbox }));
+        try std.testing.expectEqual(!quarry_first, WorkbenchTest.record(state, geometry) != null);
+        if (!quarry_first) try std.testing.expectError(error.ConflictingClaim, service.tryRegisterExtractionZone(target));
+        _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = adjacent, .size = .{ 1, 1, 1 } } });
+    };
+}
+
+test "workbench construction completion orders competing candidates independently of portion transfer order" {
+    const height = test_layout.size_in_blocks[2] / 2 - CHUNK_SIZE / 2 + 1;
+    const first: workbench.Geometry = .{ .middle = .{ 28, 20, height }, .front = .south };
+    const second: workbench.Geometry = .{ .middle = .{ 32, 20, height }, .front = .south };
+    const third: workbench.Geometry = .{ .middle = .{ 38, 20, height }, .front = .south };
+    for ([_]bool{ false, true }) |reverse| {
+        var fixture: BlueprintSaveFixture = undefined;
+        try fixture.init();
+        defer BlueprintJournalBudgetTest.cleanup(&fixture);
+        const service = &fixture.service;
+        const state = &service.worker_state;
+        for ([_]workbench.Geometry{ first, second, third }) |geometry| try WorkbenchTest.floor(state, geometry, null);
+        const cells = [_]rules.BlockType{ .planks, .planks, .toolbox, .none, .planks, .planks, .toolbox, .none, .none, .none, .planks, .planks, .toolbox };
+        try WorkbenchTest.site(service, .{ 27, 20, height }, .{ cells.len, 1, 1 }, &cells, 0);
+        try WorkbenchTest.fulfill(&fixture);
+        try std.testing.expectEqual(@as(u32, 0), state.workbenches.records.count());
+        try service.materializeConstructionPortion(1, if (reverse) 1 else 0);
+        try std.testing.expectEqual(@as(u32, 0), state.workbenches.records.count());
+        try service.materializeConstructionPortion(1, if (reverse) 0 else 1);
+        try std.testing.expectEqual(@as(u32, 0), state.workbenches.records.count());
+        try service.completeConstruction(1);
+        try std.testing.expectEqual(@as(u32, 2), state.workbenches.records.count());
+        try std.testing.expectEqual(@as(u64, 1), WorkbenchTest.record(state, first).?.id);
+        try std.testing.expectEqual(null, WorkbenchTest.record(state, second));
+        try std.testing.expectEqual(@as(u64, 2), WorkbenchTest.record(state, third).?.id);
+        try std.testing.expectEqual(.planks, readStateBlock(state, second.middle));
+    }
+}
+
+test "workbench and warehouse claims permit the shared aisle in either registration order" {
+    const height = test_layout.size_in_blocks[2] / 2 - CHUNK_SIZE / 2 + 1;
+    const bench: workbench.Geometry = .{ .middle = .{ 20, 30, height }, .front = .north };
+    for ([_]bool{ false, true }) |warehouse_first| for ([_]bool{ false, true }) |conflict| {
+        var fixture: BlueprintSaveFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const service = &fixture.service;
+        const state = &service.worker_state;
+        state.warehouses = .init(0, test_layout.size_in_blocks);
+        const pallet: [3]u32 = .{ if (conflict) 23 else 20, if (conflict) 31 else 32, height };
+        const floor = [3]u32{ pallet[0], pallet[1], height - 1 };
+        const toolbox = bench.cell(state.layout, 1, 0, 0).?;
+        try WorkbenchTest.floor(state, bench, null);
+        if (readStateBlock(state, floor) != .limestone) try WorkbenchTest.raw(state, floor, .{ .put = .limestone });
+        try WorkbenchTest.members(state, bench, 1);
+        if (!warehouse_first) {
+            try std.testing.expectEqual(.success, WorkbenchTest.edit(state, toolbox, .{ .put = .toolbox }));
+        }
+        try std.testing.expectEqual(.success, WorkbenchTest.edit(state, pallet, .{ .put = .pallet }));
+        var reader: ReadContext = .{ .state = state, .allocator = std.testing.allocator };
+        defer reader.deinit();
+        if (!warehouse_first and conflict) {
+            try std.testing.expectError(error.ConflictingClaim, service.currentWarehouseCandidate(&reader, pallet));
+            continue;
+        }
+        const warehouse = try service.currentWarehouseCandidate(&reader, pallet);
+        const registered = try state.warehouses.register(std.testing.allocator, warehouse, .planks);
+        if (warehouse_first) try std.testing.expectEqual(.success, WorkbenchTest.edit(state, toolbox, .{ .put = .toolbox }));
+        try std.testing.expectEqual(!conflict, WorkbenchTest.record(state, bench) != null);
+        if (!conflict) {
+            const id: workbench.Identity = .{ .world_session = service.world_session, .id = WorkbenchTest.record(state, bench).?.id };
+            try service.trySetWorkbenchEnabled(id, false);
+            try service.tryUnregisterWorkbench(id);
+            const overlap = [3]u32{ pallet[0], pallet[1] - 1, pallet[2] };
+            try std.testing.expect(state.warehouses.claims.claimed(test_layout.size_in_blocks[0], overlap));
+            try std.testing.expectEqual(.constraint_violation, WorkbenchTest.edit(state, overlap, .{ .put = .limestone }));
+            try std.testing.expect(state.warehouses.get(registered.identity) != null);
+        }
+    };
+}
+
+test "workbench older saves stay ordinary, and stopped identity and dismantling survive reopening" {
+    const fixture = try PersistenceFixture.init(.{});
+    defer fixture.deinit();
+    const Context = struct {
+        geometry: workbench.Geometry,
+        action: enum { seed, stop, unregister, inspect } = .seed,
+        record: ?workbench.Record = null,
+        result: anyerror!void = {},
+
+        fn execute(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            switch (self.action) {
+                .seed => {
+                    try WorkbenchTest.floor(state, self.geometry, null);
+                    try WorkbenchTest.members(state, self.geometry, null);
+                    service.lifecycle.unsaved_work = true;
+                },
+                .inspect => {},
+                .stop, .unregister => {
+                    const record = WorkbenchTest.record(state, self.geometry) orelse return error.WorkbenchMissing;
+                    const identity: workbench.Identity = .{ .world_session = service.world_session, .id = record.id };
+                    if (self.action == .stop) try service.trySetWorkbenchEnabled(identity, false) else try service.tryUnregisterWorkbench(identity);
+                },
+            }
+            self.record = WorkbenchTest.record(state, self.geometry);
+        }
+
+        fn run(service: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result = self.execute(service);
+        }
+
+        fn perform(self: *@This(), service: *WorldDataService, action: @FieldType(@This(), "action")) !void {
+            self.action = action;
+            var call: QuarryWorkloadBenchmark.Call = .{ .context = self, .run = run };
+            QuarryWorkloadBenchmark.invoke(service, &call);
+            try self.result;
+        }
+    };
+    var context: Context = .{ .geometry = .{ .middle = .{ 31, 30, 49 }, .front = .north } };
+    try context.perform(fixture.service, .seed);
+    try std.testing.expectEqual(null, context.record);
+    try std.testing.expectEqual(.complete, (try fixture.waitSave(fixture.service.requestSave(true))).phase);
+    try std.testing.expectEqual(@as(usize, format.global_size), fixture.store.global.len);
+    try fixture.reopen();
+
+    const client = try fixture.service.createClient();
+    const middle = context.geometry.middle;
+    const coords, _ = world_module.splitBlockCoords(middle);
+    _ = client.requestChunks(.{ coords[0], coords[1] }, coords[2], coords[2] + 1);
+    var world = try world_module.World.init(std.testing.allocator, &fixture.layout);
+    defer world.deinit();
+    _ = try waitForExtractionClientView(client, &world, coords, null);
+    try context.perform(fixture.service, .inspect);
+    try std.testing.expectEqual(null, context.record);
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = middle, .action = .remove }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = middle, .action = .{ .put = .planks } }));
+    try context.perform(fixture.service, .stop);
+    const stopped = context.record.?;
+    try std.testing.expectEqual(.stopped, stopped.phase);
+    try std.testing.expectEqual(.complete, (try fixture.waitSave(fixture.service.requestSave(true))).phase);
+    try std.testing.expectEqual(format.global_workbench_version, std.mem.readInt(u16, fixture.store.global[0..2], .little));
+    try fixture.reopen();
+
+    try context.perform(fixture.service, .inspect);
+    try std.testing.expectEqualDeep(stopped, context.record.?);
+    try context.perform(fixture.service, .unregister);
+    try std.testing.expectEqual(.complete, (try fixture.waitSave(fixture.service.requestSave(true))).phase);
+    try fixture.reopen();
+    try context.perform(fixture.service, .inspect);
+    try std.testing.expectEqual(.dismantled, context.record.?.phase);
+    const fresh = try fixture.service.createClient();
+    const unrelated = context.geometry.cell(&fixture.layout, 3, 1, -1).?;
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(fresh, .{ .block = unrelated, .action = .{ .put = .limestone } }));
+    try context.perform(fixture.service, .inspect);
+    try std.testing.expectEqual(.dismantled, context.record.?.phase);
+    const aisle = context.geometry.cell(&fixture.layout, 2, 1, 0).?;
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(fresh, .{ .block = aisle, .action = .{ .put = .limestone } }));
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(fresh, .{ .block = aisle, .action = .remove }));
+    try context.perform(fixture.service, .inspect);
+    try std.testing.expectEqual(.enabled, context.record.?.phase);
+    try std.testing.expect(context.record.?.id > stopped.id);
+}
+
+test "workbench rotated site resumes after capture and completes despite capacity for only one of two benches" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var uuid: format.Uuid = undefined;
+    std.c.arc4random_buf(&uuid, uuid.len);
+    const path = try std.fmt.allocPrintSentinel(a, "/private/tmp/workbench-site-{x}", .{uuid}, 0);
+    defer a.free(path);
+    defer Io.Dir.cwd().deleteTree(io, path) catch {};
+    const dimensions: [3]u32 = @bitCast(test_layout.size_in_chunks);
+    const descriptor = try format.encodeDescriptor(a, .{ .dimensions = dimensions, .generator_id = format.generator_id, .seed = 0, .settings = &format.flat_settings });
+    defer a.free(descriptor);
+    const height = test_layout.size_in_blocks[2] / 2 - CHUNK_SIZE / 2 + 1;
+    const geometry: workbench.Geometry = .{ .middle = .{ 31, 30, height }, .front = .north };
+    const excess: workbench.Geometry = .{ .middle = .{ 37, 30, height }, .front = .north };
+    const global = format.encodeGlobal(.{});
+    {
+        var store = try storage.Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
+        defer store.deinit();
+        var fixture: BlueprintSaveFixture = undefined;
+        try fixture.init();
+        defer BlueprintJournalBudgetTest.cleanup(&fixture);
+        const service = &fixture.service;
+        service.store = &store;
+        try WorkbenchTest.floor(&service.worker_state, geometry, null);
+        try WorkbenchTest.floor(&service.worker_state, excess, null);
+        const cells = [_]rules.BlockType{ .planks, .planks, .toolbox, .none, .none, .none, .planks, .planks, .toolbox };
+        try WorkbenchTest.site(service, .{ 30, 30, height }, .{ cells.len, 1, 1 }, &cells, 2);
+        try WorkbenchTest.fulfill(&fixture);
+        try service.materializeConstructionPortion(1, 0);
+        try std.testing.expectEqual(@as(u32, 0), service.worker_state.workbenches.records.count());
+        try service.beginCapture(101, false);
+        try BlueprintJournalBudgetTest.waitJob(service);
+        try std.testing.expectEqual(.materializing, store.blueprints.instances.get(1).?.phase);
+        try std.testing.expectEqual(@as(u32, 1), store.blueprints.instances.get(1).?.remaining_groups);
+    }
+    var store = try storage.Store.open(a, path, .{});
+    defer store.deinit();
+    const service = try WorldDataService.createPersistentManualFixture(io, a, &test_layout, .flat, &store, .{ .workbench_records = 1 });
+    defer service.destroy();
+    const Check = struct {
+        geometry: workbench.Geometry,
+        record: ?workbench.Record = null,
+
+        fn run(owner: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.record = WorkbenchTest.record(&owner.worker_state, self.geometry);
+        }
+    };
+    var check: Check = .{ .geometry = geometry };
+    const deadline = persistence.now(io) + 10 * std.time.ns_per_s;
+    while (check.record == null and persistence.now(io) < deadline) {
+        var call: QuarryWorkloadBenchmark.Call = .{ .context = &check, .run = Check.run };
+        QuarryWorkloadBenchmark.invoke(service, &call);
+        if (check.record == null) try Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(check.record != null);
+    try std.testing.expectEqual(.enabled, check.record.?.phase);
+    try std.testing.expectEqualDeep(geometry, check.record.?.geometry);
+    const client = try service.createClient();
+    try std.testing.expectEqual(.constraint_violation, try PersistenceFixture.operation(client, .{ .block = geometry.middle, .action = .remove }));
+    // The second row remains physically in place and its site has released it.
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = excess.middle, .action = .remove }));
+}
+
+test "workbench assembled by ordinary edits inside a site waits for its handback" {
+    const height = test_layout.size_in_blocks[2] / 2 - CHUNK_SIZE / 2 + 1;
+    const geometry: workbench.Geometry = .{ .middle = .{ 30, 30, height }, .front = .north };
+    const legacy: workbench.Geometry = .{ .middle = .{ 40, 33, height }, .front = .north };
+    for ([_]bool{ false, true }) |obstructed| {
+        var fixture: BlueprintSaveFixture = undefined;
+        try fixture.init();
+        defer BlueprintJournalBudgetTest.cleanup(&fixture);
+        const service = &fixture.service;
+        const state = &service.worker_state;
+        try WorkbenchTest.floor(state, geometry, null);
+        try WorkbenchTest.members(state, geometry, 1);
+        try WorkbenchTest.floor(state, legacy, null);
+        try WorkbenchTest.members(state, legacy, null);
+        var cells: [22 * 6]rules.BlockType = @splat(.none);
+        cells[0] = .planks;
+        cells[cells.len - 1] = .planks;
+        for ([_][2]u32{ .{ 25, 30 }, .{ 46, 35 } }) |floor| {
+            try WorkbenchTest.raw(state, .{ floor[0], floor[1], height - 1 }, .{ .put = .limestone });
+        }
+        try WorkbenchTest.site(service, .{ 25, 30, height }, .{ 22, 6, 1 }, &cells, 0);
+        const toolbox = geometry.cell(state.layout, 1, 0, 0).?;
+        try std.testing.expectEqual(.success, WorkbenchTest.edit(state, toolbox, .{ .put = .toolbox }));
+        try std.testing.expectEqual(.deferred, WorkbenchTest.record(state, geometry).?.phase);
+        if (obstructed) try WorkbenchTest.raw(state, geometry.cell(state.layout, 2, 1, 3).?, .{ .put = .limestone });
+        try WorkbenchTest.fulfill(&fixture);
+        try ConstructionOwnershipTest.finish(service);
+        try std.testing.expectEqual(null, WorkbenchTest.record(state, legacy));
+        if (obstructed) {
+            try std.testing.expectEqual(null, WorkbenchTest.record(state, geometry));
+        } else {
+            try std.testing.expectEqual(.enabled, WorkbenchTest.record(state, geometry).?.phase);
+        }
+    }
+}
+
+test "workbench rotation puts the input on the viewer's left and output beside the toolbox" {
+    const a = std.testing.allocator;
+    const height = test_layout.size_in_blocks[2] / 2 - CHUNK_SIZE / 2 + 1;
+    const Case = struct {
+        front: workbench.Front,
+        plank: [2]u32,
+        toolbox: [2]u32,
+        input: [2]u32,
+        output: [2]u32,
+        handover: [2]u32,
+    };
+    const cases = [_]Case{
+        .{ .front = .north, .plank = .{ 41, 40 }, .toolbox = .{ 39, 40 }, .input = .{ 42, 40 }, .output = .{ 38, 40 }, .handover = .{ 38, 41 } },
+        .{ .front = .east, .plank = .{ 40, 39 }, .toolbox = .{ 40, 41 }, .input = .{ 40, 38 }, .output = .{ 40, 42 }, .handover = .{ 41, 42 } },
+        .{ .front = .south, .plank = .{ 39, 40 }, .toolbox = .{ 41, 40 }, .input = .{ 38, 40 }, .output = .{ 42, 40 }, .handover = .{ 42, 39 } },
+        .{ .front = .west, .plank = .{ 40, 41 }, .toolbox = .{ 40, 39 }, .input = .{ 40, 42 }, .output = .{ 40, 38 }, .handover = .{ 39, 38 } },
+    };
+    for (cases) |sample| {
+        var state: WorkerState = .{ .layout = &test_layout, .generator = try WorldGenerator.prepare(.flat, a, &test_layout) };
+        defer state.deinit(a);
+        const geometry: workbench.Geometry = .{ .middle = .{ 40, 40, height }, .front = sample.front };
+        try WorkbenchTest.floor(&state, geometry, null);
+        try WorkbenchTest.raw(&state, .{ sample.plank[0], sample.plank[1], height }, .{ .put = .planks });
+        try WorkbenchTest.raw(&state, .{ 40, 40, height }, .{ .put = .planks });
+        try std.testing.expectEqual(.success, WorkbenchTest.edit(&state, .{ sample.toolbox[0], sample.toolbox[1], height }, .{ .put = .toolbox }));
+        const record = WorkbenchTest.record(&state, geometry).?;
+        try std.testing.expectEqualDeep([3]u32{ sample.input[0], sample.input[1], height }, record.geometry.input(&test_layout));
+        try std.testing.expectEqualDeep([3]u32{ sample.output[0], sample.output[1], height }, record.geometry.output(&test_layout));
+        try std.testing.expectEqual(.aisle, record.geometry.requirement(test_layout.size_in_blocks[0], .{ sample.handover[0], sample.handover[1], height }).?);
+    }
+}
+
+test "workbench scan of a large toolbox-free site yields and retains progress at a late cold chunk" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var uuid: format.Uuid = undefined;
+    std.c.arc4random_buf(&uuid, uuid.len);
+    const path = try std.fmt.allocPrintSentinel(a, "/private/tmp/workbench-scan-{x}", .{uuid}, 0);
+    defer a.free(path);
+    defer Io.Dir.cwd().deleteTree(io, path) catch {};
+    const dimensions: [3]u32 = @bitCast(test_layout.size_in_chunks);
+    const descriptor = try format.encodeDescriptor(a, .{ .dimensions = dimensions, .generator_id = format.generator_id, .seed = 0, .settings = &format.flat_settings });
+    defer a.free(descriptor);
+    const global = format.encodeGlobal(.{});
+    var store = try storage.Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
+    defer store.deinit();
+
+    var fixture: BlueprintSaveFixture = undefined;
+    try fixture.init();
+    defer BlueprintJournalBudgetTest.cleanup(&fixture);
+    const service = &fixture.service;
+    const state = &service.worker_state;
+    defer service.read_pending.deinit(a);
+    service.store = &store;
+    const cold_cell = [3]u32{ 130, 130, 160 };
+    const cold_id = test_layout.encodeChunkCoords(world_module.splitBlockCoords(cold_cell)[0]);
+    try WorkbenchTest.raw(state, cold_cell, .{ .put = .limestone });
+    try service.beginCapture(1, false);
+    try BlueprintJournalBudgetTest.waitJob(service);
+    try store.compact();
+    service.catalog = try store.snapshotCatalog();
+    try std.testing.expect(service.catalog.?.revision(cold_id) != null);
+    service.store = null;
+    state.persistence_service = service;
+    const cold = state.modified_chunks.fetchRemove(cold_id).?.value;
+    var owns_cold = true;
+    defer if (owns_cold) cold.deinit(a);
+    // The catalog has this chunk. Hold its in-flight read until the test
+    // supplies the result, leaving every preceding source available.
+    try service.read_pending.put(a, cold_id, cold.chunk_revision);
+
+    const size = [3]u32{ 100, 100, 32 };
+    const targets = try a.alloc(rules.BlockType, size[0] * size[1] * size[2]);
+    defer a.free(targets);
+    @memset(targets, .limestone);
+    try WorkbenchTest.site(service, .{ 34, 34, 128 }, size, targets, 0);
+    const instance = state.blueprints.instances.getPtr(1).?;
+    @memset(instance.fulfilled, 0xff);
+    instance.remaining = 0;
+    instance.phase = .materializing;
+    for (0..instance.target_groups.len) |slot| try service.materializeConstructionPortion(1, slot);
+    try service.construction_work.append(a, .{ .instance_id = 1 });
+
+    for (0..128) |_| {
+        const before = service.construction_work.items[0].workbenches.scanned.count();
+        service.processConstructionWork();
+        try std.testing.expectEqual(@as(usize, 1), service.construction_work.items.len);
+        const work = &service.construction_work.items[0];
+        try std.testing.expect(work.workbenches.scanned.count() - before <= 4);
+        if (work.stalled) break;
+    }
+    const held = &service.construction_work.items[0];
+    try std.testing.expect(held.stalled);
+    try std.testing.expectEqual(cold_id, held.workbenches.pending_source.?);
+    try std.testing.expect(held.workbenches.scanned.count() >= 40);
+    try std.testing.expectEqual(@as(u32, 0), held.workbenches.candidates.count());
+    const scanned = held.workbenches.scanned.count();
+
+    const height = test_layout.size_in_blocks[2] / 2 - CHUNK_SIZE / 2;
+    service.processRequest(.{ .operation = .{ .client = &fixture.client, .request_id = 1, .operation = .{
+        .block = .{ 400, 400, height },
+        .action = .{ .put = .limestone },
+    } } });
+    try std.testing.expectEqual(.success, fixture.client.pending.responses.items[0].operation.?.status);
+    try std.testing.expectEqual(.materializing, state.blueprints.instances.get(1).?.phase);
+    try std.testing.expectEqual(scanned, held.workbenches.scanned.count());
+
+    try std.testing.expect(service.read_pending.remove(cold_id));
+    try state.modified_chunks.put(a, cold_id, cold);
+    owns_cold = false;
+    try ConstructionOwnershipTest.finish(service);
+    try std.testing.expectEqual(.complete, state.blueprints.instances.get(1).?.phase);
+    try std.testing.expectEqual(@as(u32, 0), state.workbenches.records.count());
 }

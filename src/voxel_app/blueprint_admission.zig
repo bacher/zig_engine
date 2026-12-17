@@ -735,6 +735,7 @@ test "certified admission agrees with complete-world structural reference across
     mixed[blueprint.linearIndex(size, .{ 15, 0, 0 }).?] = .grass;
     mixed[blueprint.linearIndex(size, .{ 16, 0, 0 }).?] = .sand;
     mixed[blueprint.linearIndex(size, .{ 15, 6, 0 }).?] = .country_road_solid;
+    mixed[blueprint.linearIndex(size, .{ 16, 6, 0 }).?] = .toolbox;
     const fallback = @as([7]rules.BlockType, @splat(.stone)) ++ [_]rules.BlockType{.rebar};
     const platforms = [_]rules.BlockType{ .stone, .dirt, .grass, .clay, .crushed_stone, .rebar, .reinforced_concrete, .metal_ore, .limestone, .coal, .deeprock };
     var cavity_controls: usize = 0;

@@ -5,11 +5,17 @@ pub const io = @import("io.zig");
 const format = @import("format.zig");
 pub const blueprint_records = @import("blueprints.zig");
 const deferred_work = @import("../deferred_world_work.zig");
+const workbench_records = @import("workbenches.zig");
 pub const warehouse_records = @import("warehouses.zig");
 pub const zone_records = @import("extraction_zones.zig");
 pub const Uuid = [16]u8;
 pub const Digest = [32]u8;
 pub const SnapshotIdentity = struct { sequence: u64, digest: Digest };
+fn validateGlobal(bytes: []const u8, dimensions: [3]u32) !void {
+    _ = try format.decodeGlobal(bytes);
+    try workbench_records.validate(bytes[format.global_size..], dimensions);
+}
+
 pub const Limits = struct { max_chunks: usize = 1_000_000, max_segments: usize = 128, max_players_bytes: usize = 16 * 1024 * 1024, max_pending_work: usize = 4096, blueprints: blueprint_records.Limits = .{}, warehouses: warehouse_records.Limits = .{}, zones: zone_records.Limits = .{} };
 pub const Initial = struct { world_uuid: Uuid, descriptor: []const u8, global: []const u8, players: []const u8, player_count: u64, chunks: []const []const u8 = &.{}, blueprints: []const u8 = &.{}, pending_work: []const u8 = &.{}, warehouses: []const u8 = &.{}, zones: []const u8 = &.{} };
 const HeaderSize = 120;
@@ -83,7 +89,7 @@ pub const Store = struct {
         }
         if (existing_segments.len != 0) return error.AlreadyExists;
         const desc = try format.decodeDescriptor(initial.descriptor);
-        _ = try format.decodeGlobal(initial.global);
+        try validateGlobal(initial.global, desc.dimensions);
         try format.validatePlayers(initial.players, initial.player_count);
         if (initial.players.len > limits.max_players_bytes) return error.Capacity;
         try deferred_work.validate(initial.pending_work, desc.dimensions, limits.max_pending_work);
@@ -194,7 +200,7 @@ pub const Store = struct {
         const player_count = get(u64, &header, 96);
         const player_len = get(u64, &header, 104);
         const chunk_len = get(u64, &header, 112);
-        if (descriptor_len > format.maximum_descriptor_size or global_len != format.global_size or chunk_count > limits.max_chunks or player_len > limits.max_players_bytes) return error.Capacity;
+        if (descriptor_len > format.maximum_descriptor_size or !format.validGlobalSize(global_len) or chunk_count > limits.max_chunks or player_len > limits.max_players_bytes) return error.Capacity;
         const index_start = try add(120, try add(descriptor_len, global_len));
         const player_start = try add(index_start, try mul(chunk_count, 12));
         const blueprint_start = try add(player_start, player_len);
@@ -228,7 +234,7 @@ pub const Store = struct {
         const desc = try format.decodeDescriptor(descriptor);
         const global = try readAlloc(a, base, 120 + descriptor_len, global_len);
         errdefer if (!owned) a.free(global);
-        _ = try format.decodeGlobal(global);
+        try validateGlobal(global, desc.dimensions);
         const players = try readAlloc(a, base, player_start, player_len);
         errdefer if (!owned) a.free(players);
         try format.validatePlayers(players, player_count);
@@ -375,11 +381,20 @@ pub const Store = struct {
 
     /// A non-null zone value is an incremental ZGEXDL02 update. Empty bytes do
     /// not clear permanent claims; null retains the preceding zone cut.
-    pub fn beginSnapshotWithZones(self: *Store, sequence: u64, global: []const u8, players: []const u8, player_count: u64, changed_count: u64, blueprint_changes: []const u8, pending_work: []const u8, warehouses: ?[]const u8, zones: ?[]const u8) !void {
+    pub fn beginSnapshotWithZones(self: *Store, sequence: u64, clock_and_workbenches: []const u8, players: []const u8, player_count: u64, changed_count: u64, blueprint_changes: []const u8, pending_work: []const u8, warehouses: ?[]const u8, zones: ?[]const u8) !void {
         if (self.phase != .ready or self.transaction != null) return error.WriterBusy;
         if (sequence <= self.sequence) return error.InvalidSequence;
         if (players.len > self.limits.max_players_bytes or changed_count > self.limits.max_chunks) return error.Capacity;
-        _ = try format.decodeGlobal(global);
+        // Legacy clock-only callers leave existing workbench registrations alone.
+        _ = try format.decodeGlobal(clock_and_workbenches);
+        const retained = if (clock_and_workbenches.len == format.global_size and self.global.len > format.global_size)
+            try std.mem.concat(self.allocator, u8, &.{ clock_and_workbenches, self.global[format.global_size..] })
+        else
+            null;
+        defer if (retained) |bytes| self.allocator.free(bytes);
+        if (retained) |bytes| std.mem.writeInt(u16, bytes[0..2], format.global_workbench_version, .little);
+        const global: []const u8 = if (retained) |bytes| bytes else clock_and_workbenches;
+        try validateGlobal(global, self.dimensions);
         try format.validatePlayers(players, player_count);
         try deferred_work.validate(pending_work, self.dimensions, self.limits.max_pending_work);
         if (warehouses) |bytes| try validateWarehouses(self.allocator, bytes, self.dimensions, self.limits.warehouses);
@@ -806,7 +821,7 @@ pub const Store = struct {
                 if (available >= 16 and get(u64, &partial, 8) <= previous.sequence) return error.Corruption;
                 if (available >= 24 and get(u64, &partial, 16) != previous.sequence) return error.Corruption;
                 if (available >= 56 and !std.mem.eql(u8, partial[24..56], &previous.digest)) return error.Corruption;
-                if (available >= 60 and get(u32, &partial, 56) != format.global_size) return error.Corruption;
+                if (available >= 60 and !format.validGlobalSize(get(u32, &partial, 56))) return error.Corruption;
                 segment.tail = true;
                 break;
             }
@@ -820,7 +835,7 @@ pub const Store = struct {
             const pcount = get(u64, &header, 60);
             const plen = get(u64, &header, 68);
             const count = get(u64, &header, 76);
-            if (glen != format.global_size or plen > self.limits.max_players_bytes or count > self.limits.max_chunks) return error.Corruption;
+            if (!format.validGlobalSize(glen) or plen > self.limits.max_players_bytes or count > self.limits.max_chunks) return error.Corruption;
             cursor = try add(cursor, 84);
             if (try add(glen, plen) > size - cursor) {
                 segment.tail = true;
@@ -829,7 +844,7 @@ pub const Store = struct {
             const global = try readAlloc(self.allocator, file, cursor, glen);
             defer self.allocator.free(global);
             cursor = try add(cursor, glen);
-            _ = try format.decodeGlobal(global);
+            try validateGlobal(global, self.dimensions);
             const players = try readAlloc(self.allocator, file, cursor, plen);
             defer self.allocator.free(players);
             cursor = try add(cursor, plen);
