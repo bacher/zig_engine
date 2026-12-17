@@ -40,7 +40,7 @@ pub const StockCandidate = struct { start: jobs.Start, proof: balance.NeighborPr
 pub const StockPreference = struct { preferred: bool, examinations: usize };
 pub const StockPreferenceStep = union(enum) { pending, preferred: StockCandidate, rejected: StockCandidate };
 pub const StockQuery = struct { source: Identity, cursor: usize = 0, pending: u64 = 0, minimum: usize = 0 };
-pub const StockStep = union(enum) { candidate: StockCandidate, skipped, done };
+pub const StockStep = union(enum) { candidate: StockCandidate, skipped, discovering, done };
 pub const ProviderQuery = struct { destination: Identity, cursor: usize = 0, pending: u64 = 0, offer_revision: ?u64 = null, best: ?Identity = null };
 pub const ProviderStep = union(enum) { candidate: StockCandidate, skipped, done };
 const Node = struct {
@@ -452,6 +452,12 @@ pub const Scheduler = struct {
         self.requestTopology();
     }
 
+    pub fn knownWarehouse(self: *const Scheduler, identity: Identity) ?warehouses.Record {
+        const slot = self.by_id.get(identity.id) orelse return null;
+        const record = self.nodes[slot].record orelse return null;
+        return if (record.identity.eql(identity)) record else null;
+    }
+
     pub fn stockClaimants(_: *const Scheduler, source: Identity) StockQuery {
         return .{ .source = source };
     }
@@ -527,6 +533,41 @@ pub const Scheduler = struct {
             node.offer == receiver and node.queue != .capacity and node.queue != .retry and node.queue != .failed and self.validOffer(storage, slot, now_ms);
     }
 
+    /// Bench deliveries compete only for a receiver's last unit. The
+    /// approach radius bounds the supplier centers that could have a shorter
+    /// haul, including the offset from each center to its side access cell.
+    pub fn earlierFinishedOffer(self: *const Scheduler, storage: *const warehouses.State, destination: warehouses.Record, now_ms: u64, before_ms: u64, examinations: *u64) bool {
+        if (before_ms <= now_ms or self.by_id.count() == 0) return false;
+        const world = storage.world_size;
+        const center = geometry.warehouseCenter(world[0], destination.geometry);
+        const radius: u128 = 2 * @as(u128, (before_ms - now_ms) / 500 + 16);
+        var nearby = storage.balance_topology.query(center, radius * radius);
+        while (true) {
+            const node = switch (nearby.step()) {
+                .done, .invalidated => return false,
+                .skipped => {
+                    examinations.* +|= 1;
+                    continue;
+                },
+                .found => |node| node,
+            };
+            examinations.* +|= 1;
+            const slot = self.by_id.get(node.identity.id) orelse continue;
+            const source = storage.get(node.identity) orelse continue;
+            const row = &self.nodes[slot];
+            if (row.queue == .capacity or row.queue == .retry or row.queue == .failed or source.next_warehouse_dispatch_ms > now_ms or
+                !maySend(storage, source, destination) or self.prefersOfferToRecord(storage, slot, destination, now_ms)) continue;
+            const offered = self.validOffer(storage, slot, now_ms) and
+                self.nodes[row.offer].record.?.identity.eql(destination.identity);
+            // A local supplier can receive its stock in the same authority
+            // turn as the bench. Let the ordinary matcher finish selecting
+            // its receiver before using a slower haul.
+            if (!offered and row.queue != .current and row.queue != .next) continue;
+            const trip = geometry.bestWarehousePair(world, source.geometry, destination.geometry) catch continue;
+            if (trip.haul.milliseconds < before_ms - now_ms) return true;
+        }
+    }
+
     /// Borrow an ordinary final destination certificate. A stale held offer
     /// may advance its existing bounded check, but is not ready for an external
     /// admission until that check has actually completed for this receiver.
@@ -579,8 +620,13 @@ pub const Scheduler = struct {
         if (self.ready_requesters[@backingInt(source.material)] == 0) return .done;
         if (!source.identity.eql(query.source) or !source.enabled or source.role == .requesting or source.next_warehouse_dispatch_ms > now_ms or
             node.queue == .capacity or node.queue == .retry or node.queue == .failed or
-            source.revision == std.math.maxInt(u64) or source.obligations == std.math.maxInt(u32) or
-            node.generation == null or node.generation.? != storage.balance_topology.generation) return .done;
+            source.revision == std.math.maxInt(u64) or source.obligations == std.math.maxInt(u32)) return .done;
+        if (node.generation == null or node.generation.? != storage.balance_topology.generation) {
+            // The ordinary scheduler discovers this source's row with its own
+            // budget. Fast local consumers must give that queued work a turn
+            // or every isolated restock can empty before requesters are known.
+            return if (source.stock != 0 and (node.queue == .next or node.queue == .current)) .discovering else .done;
+        }
         if (query.pending != 0) {
             self.stats.stock_claimant_examinations +|= 1;
             const other: u32 = @intCast((query.cursor - 1) * 64 + @ctz(query.pending));
@@ -2024,6 +2070,7 @@ test "warehouse haul scheduler dense 4096 candidate work is retained bounded and
     while (true) switch (world.scheduler.stepStockClaimant(&world.storage, world.now_ms, &claimant_query)) {
         .candidate => claimant_count += 1,
         .skipped => {},
+        .discovering => return error.StockRowUnexpectedlyCold,
         .done => break,
     };
     try std.testing.expectEqual(@as(usize, 4095), claimant_count);
@@ -2060,6 +2107,7 @@ test "warehouse stock claimants retain requester objects while empty and skip sa
             count += 1;
         },
         .skipped => {},
+        .discovering => return error.StockRowUnexpectedlyCold,
         .done => break,
     };
     try std.testing.expectEqual(@as(usize, 3), count);
@@ -2070,6 +2118,25 @@ test "warehouse stock claimants retain requester objects while empty and skip sa
     world.notify(before);
     query = world.scheduler.stockClaimants(source);
     try std.testing.expectEqual(StockStep.done, world.scheduler.stepStockClaimant(&world.storage, world.now_ms, &query));
+}
+
+test "warehouse stock claimant waits for a queued source row and skips an out-of-range requester" {
+    var world = try TestWorld.init(2);
+    defer world.deinit();
+    const source = try world.add(100, 100, .{ 1, 1 }, .providing, 1);
+    _ = try world.add(100, 6000, .{ 1, 1 }, .requesting, 0);
+    var query = world.scheduler.stockClaimants(source);
+    try std.testing.expectEqual(StockStep.discovering, world.scheduler.stepStockClaimant(&world.storage, 0, &query));
+    try std.testing.expectEqual(@as(usize, 0), query.cursor);
+    for (0..100) |_| {
+        world.turn(.{ .examinations = 1, .starts = 0 });
+        switch (world.scheduler.stepStockClaimant(&world.storage, 0, &query)) {
+            .discovering, .skipped => {},
+            .candidate => return error.OutOfRangeStockClaimant,
+            .done => break,
+        }
+    } else return error.StockDiscoveryDidNotFinish;
+    try std.testing.expectEqual(@as(u16, 1), world.storage.get(source).?.stock);
 }
 
 test "warehouse stock claimant external winner keeps ready supplier preference and yields a differing offer" {

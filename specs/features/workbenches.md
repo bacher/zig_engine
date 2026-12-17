@@ -1,6 +1,6 @@
 ---
 service: zig_engine
-status: draft
+status: implemented
 ---
 
 # Workbenches
@@ -461,7 +461,7 @@ Deliver the feature in independently reviewable steps.
      warehouse and workbench. Verify the production cycle through the world-data service
      (implemented).
    - Add automatic warehouse selection, scarce-source turns and competition for
-     receiving demand. Verify the chain in ordinary play.
+     receiving demand. Verify the chain through ordinary world-data commands (implemented).
 
 The world-data service queues an enabled bench when a transfer, recipe selection,
 Enable, or batch release makes it eligible. Automatic starts share the existing
@@ -477,10 +477,21 @@ is pending. The saved batch retains both its assigned and actual start times. Re
 the saved freight against both endpoints and their obligations, then rebuilds
 the deadline and ready queues at the saved world time.
 
+The automatic freight scenarios use the same registration, recipe selection, Stop,
+Enable and stock transfer commands as play. They step the common clock through a full
+concrete cycle, checking supplier selection, reservations and food debits. They reopen
+halfway through an outbound departure interval and finish without observers. Separate
+scenarios exercise both links with every warehouse role, three consumers sharing six
+one-block restocks, and a bench and provider competing for the last unit of warehouse demand.
+
+```shell
+zig build test-world-service -Dtest-filter='automatic workbench freight'
+```
+
 ## Tasks
 
 - [x] Settle the first-release gameplay rules in Q1–Q7.
 - [x] Verify recognition, protected space and dismantling through ordinary and construction paths.
 - [x] Verify all ingredient quotas, competing starts and whole-batch release before and after reload.
 - [x] Wire player controls and management, including Stop, manual buffer transfers and automatic batch status.
-- [ ] Exercise both freight directions in a working warehouse chain.
+- [x] Exercise both freight directions in a working warehouse chain.
