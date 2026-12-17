@@ -373,10 +373,50 @@ values are enabled, stopped, dismantled and deferred in order from zero. Dismant
 patterns stay ordinary terrain until an edit breaks the pattern. Deferred patterns
 await construction handback. The maximum ID survives even when the last record
 is removed. It must be nonzero and at least as large as every record ID. Readers
-check world bounds and limit the snapshot to 262,144 records.
+check world bounds and limit the snapshot to 262,144 records. Schema 3 records
+restore with empty buffers, no selected recipe or accepted batch, and no outbound
+cooldown.
+
+Global schema 4 keeps the clock and uses workbench marker `WB02`, followed by
+`u64 max_id` and `u32 record_count`. Each record begins with the 22-byte schema 3
+registration, followed by a `u8` payload kind. Kind 0 ends the record. Kinds 1 and
+2 append the production fields below, with kind 2 also appending the accepted
+batch fields. Default production state uses kind 0, including for dismantled and
+deferred patterns. The count and payload tags determine exact record lengths.
+
+| Production field, in order | Encoding |
+| --- | --- |
+| Selected recipe | u8 |
+| Present input, output, inbound reservations | Three buffers of four material bytes each |
+| Accepted outbound count | u32 |
+| Earliest next outbound departure | u64 milliseconds, u32 sub-millisecond nanoseconds |
+
+| Accepted batch field, in order | Encoding |
+| --- | --- |
+| Accepted recipe | u8 |
+| Worker and status | u8, bit 0 is 0 for player or 1 for NPC, bit 1 marks waiting for output, other bits zero |
+| Accepted at, assigned start, deadline | Three timestamps, each u64 milliseconds and u32 sub-millisecond nanoseconds |
+| Accepted products | Four material bytes |
+
+Recipe IDs from zero are planks, toolbox, cement and plain concrete. Buffers
+store one byte per material unit in buffer order, followed by zeros for unused
+slots. Repeated units and mixed output retain their order. Readers check the
+record limit, exact payload consumption, valid recipe and materials, projected
+input capacity and batch consistency. The batch deadline and frozen products
+must match its accepted recipe and worker. For an NPC batch consuming one unit of
+one ingredient, the assigned start can precede acceptance by up to five seconds
+or half the NPC duration, whichever is smaller. Other assigned starts equal
+acceptance. Acceptance cannot follow the saved clock. A waiting batch must have
+reached its deadline and still need output space. A running batch may be due at
+the capture time. The next departure cannot be more than one world second beyond
+that time.
+
+Schema 4 uses at most 94 bytes per workbench. Two maximum-size global copies
+and the ID sort scratch fit within 50 MiB at the 262,144-record limit.
 
 The global record shares the same transaction and compaction boundary as all world and
 player records. Schema 2 remains readable and represents an empty workbench state.
+Clock-only WAL updates retain the prior workbench bytes and their schema when present.
 Schema 1 is incompatible with format 12. [Runtime clock policy](../../docs/world-clock.md).
 
 Each player record has this layout:
