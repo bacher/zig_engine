@@ -454,13 +454,18 @@ capture/recovery mechanisms remain open.
 
 ## Workstation example
 
-Every simulation action has prerequisites. Producing a concrete block at a workstation requires:
+In the first workbench design, a concrete batch can start with three crushed stone and one cement
+even when its output is full. It consumes the ingredients and applicable NPC food at
+start. At completion it holds all four concrete until four output slots are free. A
+blocked batch survives save/reopen and prevents the next batch from starting. When food
+is the only missing prerequisite, the player can start one batch at player speed and walk
+away. The next batch follows ordinary automatic rules. Under the prototype's current
+unlimited-food assumption, a shortfall cannot occur in ordinary play.
+[Workbench specification](../specs/features/workbenches.md)
 
-- An empty output slot, or a guarantee that it will be free by completion.
-- Delivered inputs: cement, crushed stone, sand, and water.
-- Coverage by a food dispenser with enough food to pay for the operation.
-
-Warehouse-bound deliveries require aggregate capacity reserved at departure under [warehouse Q3](../specs/features/warehouses.md#q3--destination-capacity-and-overflow-wh-01). This decision covers warehouse destinations; the output-slot condition above remains a workstation example and does not establish the capacity policy for every other buffer or production output.
+Warehouse-bound deliveries still reserve aggregate destination capacity at departure.
+Production and hauling have separate conditions for acceptance.
+[Warehouse Q3](../specs/features/warehouses.md#q3--destination-capacity-and-overflow-wh-01)
 
 Warehouse [Q15](../specs/features/warehouses.md#q15--courier-loading-and-unloading-points-wh-02)
 defines pickup/drop-off candidates along every side of the base-level clearance halo,
@@ -599,6 +604,12 @@ The quarry center is `min + size/2`. The warehouse center is the geometric cente
 registered w×h×6 storage envelope, excluding the halo: the footprint midpoint and base Z
 plus 3 metres. It does not move with stock rearrangement, filling order, or active capacity.
 Clamping a negative distance to zero does not change eligibility.
+
+For workbenches, use the center of the middle plank as `Co` and half the diagonal of
+the 5×2×4 envelope as `object_radius` in both directions. Rank eligible warehouses from
+the relevant buffer. Travel time uses the warehouse handover cell and the base-level
+aisle cell directly in front of the corresponding workbench pallet.
+[Workbench specification](../specs/features/workbenches.md)
 
 Spatial eligibility is the same for every cell of that quarry or construction site. Do not
 shrink or move the reference box as extraction or construction proceeds, and do not repeat

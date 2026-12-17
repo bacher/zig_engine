@@ -118,7 +118,7 @@ whole-economy performance work.
   the construction-first fallback was not needed. The cursor survives empty stock within
   the running session and restarts on reopen with the other ready queues. Accepted work,
   cargo, reservations and schedules remain durable independently of that cursor.
-  Production allocation remains open.
+  The [workbench design](workbenches.md) extends the same object turns to benches requesting ingredients.
 - Q2 — **Agreed: arrival time can override the provider preference.** When a ready
   providing warehouse and a ready quarry compete to fill the last missing block at a
   normal warehouse, compare when that block would actually reach the receiver. For the
