@@ -19,9 +19,17 @@ const changes_header_size = 40;
 const zone_size = 33;
 const mode_size = 17;
 const chunk_header_size = 14;
-const custom_wire_material = 24;
+const custom_wire_material: u5 = 24;
 // Keep the original adaptive-road code and give toolboxes a distinct quarry code.
-const toolbox_wire_material = 27;
+const toolbox_wire_material: u5 = 27;
+
+comptime {
+    for (std.meta.tags(BlockType)) |material| {
+        const code = @backingInt(material);
+        if (code == toolbox_wire_material or (code == custom_wire_material and material != .toolbox))
+            @compileError(@tagName(material) ++ " conflicts with a reserved quarry wire material code");
+    }
+}
 
 const CellFlags = packed struct(u8) {
     material: u5,
