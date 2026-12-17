@@ -388,6 +388,7 @@ pub const State = struct {
         // The published Index stays at the same address. Paused queries must
         // observe a fresh generation before touching their replaced slices.
         rebuilt_topology.generation = self.balance_topology.generation +% 1;
+        rebuilt_topology.center_generation = self.balance_topology.center_generation +% 1;
         self.claims.deinit(allocator);
         self.claims = rebuilt;
         self.layouts.deinit(allocator);

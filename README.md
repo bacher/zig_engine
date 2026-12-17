@@ -20,6 +20,7 @@ zig build test-persistence # Run CPU persistence format/storage tests
 zig build test-world-service # Run world authority, construction and command protocol tests
 zig build test-construction-client test-construction-geometry # Run construction streaming and surface extraction tests
 zig build test-warehouse test-warehouse-client test-packed-geometry # Run warehouse state, client and geometry tests
+zig build test-world-service -Dtest-filter='automatic workbench freight' # Run automatic production and warehouse delivery scenarios
 zig build test-quarry-supply # Run whole-quarry supply geometry and live destination selection tests
 zig build test-quarry-scheduler # Run bounded opportunity matching and fairness tests
 zig build test-construction-scheduler # Check warehouse matching and construction work scheduling
@@ -129,13 +130,20 @@ aim at an item in the right buffer to take it. Hold Mouse1 or E for about 100 ms
 between items. The debug spectator uses the usual instant remove/place controls on buffers
 with the selected material for deposits.
 
-An enabled bench automatically starts a batch when its ingredients are present. The menu
-shows buffer contents, recipe quantities and duration, batch progress, and any wait for enough
-output room. Work one batch requires player control and an NPC food shortage. NPC food is
-unlimited in ordinary play. Stop closes new automatic starts and lets accepted batches finish.
-While stopped, take unused ingredients from the left buffer with empty hands. To change an
-existing recipe, empty the stopped bench's input and wait for accepted work to finish. To
-unregister it, also empty the output. Escape closes the menu. [Workbench specification](specs/features/workbenches.md)
+An enabled bench orders ingredients for one batch at a time from nearby warehouses and starts
+production once it has the ingredients. To try the full cycle, stock a nearby log warehouse,
+register another nearby warehouse with room for planks, and select the planks recipe at the
+bench. Two planks finish after 30 world seconds of production. The bench sends them out one
+block at a time, with at least one world second between departures. All three warehouse roles
+can supply ingredients or receive products, subject to available stock or demand.
+
+The menu shows buffer contents, recipe quantities and duration, batch progress, and any wait
+for enough output room. **Work one batch** requires player control and an NPC food shortage. NPC
+food is unlimited in ordinary play. **Stop** suspends new orders, batches and departures while
+accepted trips and batches finish. While stopped, take unused ingredients from the left buffer
+with empty hands. To change an existing recipe, empty the stopped bench's input and wait for
+accepted work to finish. To unregister it, also empty the output. Escape closes the menu.
+[Workbench specification](specs/features/workbenches.md)
 
 To try automatic delivery, press Q for the debug spectator, select pallets with 9, switch to
 putting with Tab, and place a pallet on an eligible floor with the clearance described above.

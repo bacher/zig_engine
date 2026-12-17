@@ -164,6 +164,10 @@ pub const Entry = struct {
     ready_since_ns: ?i96 = null,
     arrival_eligible_since: Time = .{},
     ready_arrival: ?struct { due: Time, food_generation: u64 } = null,
+    freight_bucket_index: ?usize = null,
+    freight_queue: enum { idle, ready, capacity, retry, food, failed } = .idle,
+    freight_node: std.DoublyLinkedList.Node = .{},
+    freight_deadline_index: ?usize = null,
 };
 
 fn chunkOf(layout: *const WorldLayout, cell: Cell) u32 {
