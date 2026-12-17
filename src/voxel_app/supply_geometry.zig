@@ -23,6 +23,68 @@ pub fn warehouseCenter(world_width: u32, geometry: layout.Geometry) Center {
     };
 }
 
+const bucket_width = 128;
+
+pub fn spatialBucket(cell: Cell) Cell {
+    var result: Cell = undefined;
+    for (cell, &result) |coordinate, *id| id.* = coordinate / bucket_width;
+    return result;
+}
+
+pub const BucketRange = struct {
+    first: Cell,
+    counts: Cell,
+    x_limit: u32,
+
+    pub fn init(world: Cell, center: Center, radius: i64) BucketRange {
+        var result: BucketRange = undefined;
+        result.x_limit = (world[0] - 1) / bucket_width + 1;
+        for (center, world, 0..) |coordinate, limit, axis| {
+            const low = @divFloor(coordinate - radius, 2);
+            const high = @divFloor(coordinate + radius, 2);
+            if (axis == 0) {
+                const first = @divFloor(@mod(low, limit), bucket_width);
+                const last = @divFloor(@mod(high, limit), bucket_width);
+                result.first[axis] = @intCast(first);
+                result.counts[axis] = if (high - low + 1 >= limit)
+                    result.x_limit
+                else if (@divFloor(low, limit) == @divFloor(high, limit))
+                    @intCast(last - first + 1)
+                else
+                    @intCast(@min(result.x_limit, result.x_limit + last - first + 1));
+            } else {
+                const first = @divFloor(@max(0, low), bucket_width);
+                const last = @divFloor(@min(limit - 1, high), bucket_width);
+                result.first[axis] = @intCast(first);
+                result.counts[axis] = @intCast(last - first + 1);
+            }
+        }
+        return result;
+    }
+
+    pub fn len(self: BucketRange) usize {
+        return @as(usize, self.counts[0]) * self.counts[1] * self.counts[2];
+    }
+
+    pub fn at(self: BucketRange, ordinal: usize) Cell {
+        const row = ordinal / self.counts[0];
+        return .{
+            @intCast((self.first[0] + ordinal % self.counts[0]) % self.x_limit),
+            self.first[1] + @as(u32, @intCast(row % self.counts[1])),
+            self.first[2] + @as(u32, @intCast(row / self.counts[1])),
+        };
+    }
+
+    pub fn position(self: BucketRange, key: Cell) ?usize {
+        const x = (self.x_limit + key[0] - self.first[0]) % self.x_limit;
+        if (x >= self.counts[0] or key[1] < self.first[1] or key[2] < self.first[2]) return null;
+        const y = key[1] - self.first[1];
+        const z = key[2] - self.first[2];
+        if (y >= self.counts[1] or z >= self.counts[2]) return null;
+        return x + @as(usize, self.counts[0]) * (y + @as(usize, self.counts[1]) * z);
+    }
+};
+
 /// Equal half-world alternatives choose positive X, as in warehouse geometry.
 fn wrappedDelta(from: i64, to: i64, period: i64) i64 {
     const positive = @mod(to - from, period);

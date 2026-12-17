@@ -86,7 +86,6 @@ pub const RouteStep = union(enum) { pending, inbound: StockCandidate, outbound: 
 
 // A reach query intersects at most three 128 m buckets along each axis.
 // A partial bucket at the wrapped seam can add one more X bucket.
-const bucket_width = 128;
 const span_per_bucket = workbenches.max_entries + 1;
 const WarehouseWake = struct { identity: Identity, node: std.DoublyLinkedList.Node = .{} };
 const WakeCursor = struct { source: Identity, position: usize = 0, revision: u64 };
@@ -137,75 +136,15 @@ const StockVerifier = struct {
     }
 };
 
-fn bucket(cell: Cell) Cell {
-    var result: Cell = undefined;
-    for (cell, &result) |coordinate, *id| id.* = coordinate / bucket_width;
-    return result;
-}
-
 fn cellAtCenter(center: geometry.Center) Cell {
     var result: Cell = undefined;
     for (center, &result) |coordinate, *cell| cell.* = @intCast(@divFloor(coordinate, 2));
     return result;
 }
 
-const Region = struct {
-    first: Cell,
-    counts: Cell,
-    x_limit: u32,
-
-    fn around(world: Cell, center: geometry.Center) Region {
-        return withRadius(world, center, jobs.reach(world[0], .{ .middle = .{ 0, 0, 0 }, .front = .north }).search_radius);
-    }
-
-    fn withRadius(world: Cell, center: geometry.Center, radius: i64) Region {
-        var result: Region = undefined;
-        result.x_limit = (world[0] - 1) / bucket_width + 1;
-        for (center, world, 0..) |coordinate, limit, axis| {
-            const low = @divFloor(coordinate - radius, 2);
-            const high = @divFloor(coordinate + radius, 2);
-            if (axis == 0) {
-                const first = @divFloor(@mod(low, limit), bucket_width);
-                const last = @divFloor(@mod(high, limit), bucket_width);
-                result.first[axis] = @intCast(first);
-                result.counts[axis] = if (high - low + 1 >= limit)
-                    result.x_limit
-                else if (@divFloor(low, limit) == @divFloor(high, limit))
-                    @intCast(last - first + 1)
-                else
-                    @intCast(@min(result.x_limit, result.x_limit + last - first + 1));
-            } else {
-                const first = @divFloor(@max(0, low), bucket_width);
-                const last = @divFloor(@min(limit - 1, high), bucket_width);
-                result.first[axis] = @intCast(first);
-                result.counts[axis] = @intCast(last - first + 1);
-            }
-        }
-        return result;
-    }
-
-    fn len(self: Region) usize {
-        return @as(usize, self.counts[0]) * self.counts[1] * self.counts[2];
-    }
-
-    fn at(self: Region, ordinal: usize) Cell {
-        const row = ordinal / self.counts[0];
-        return .{
-            @intCast((self.first[0] + ordinal % self.counts[0]) % self.x_limit),
-            self.first[1] + @as(u32, @intCast(row % self.counts[1])),
-            self.first[2] + @as(u32, @intCast(row / self.counts[1])),
-        };
-    }
-
-    fn position(self: Region, key: Cell) ?usize {
-        const x = (self.x_limit + key[0] - self.first[0]) % self.x_limit;
-        if (x >= self.counts[0] or key[1] < self.first[1] or key[2] < self.first[2]) return null;
-        const y = key[1] - self.first[1];
-        const z = key[2] - self.first[2];
-        if (y >= self.counts[1] or z >= self.counts[2]) return null;
-        return x + @as(usize, self.counts[0]) * (y + @as(usize, self.counts[1]) * z);
-    }
-};
+fn nearbyBuckets(world: Cell, center: geometry.Center) geometry.BucketRange {
+    return geometry.BucketRange.init(world, center, jobs.reach(world[0], .{ .middle = .{ 0, 0, 0 }, .front = .north }).search_radius);
+}
 
 pub const Scheduler = struct {
     storage: ?*const warehouses.State = null,
@@ -247,7 +186,7 @@ pub const Scheduler = struct {
             if (self.wake_records.capacity() == 0) try self.wake_records.ensureTotalCapacity(allocator, @intCast(storage.record_limit));
         }
         try self.deadlines.ensureTotalCapacity(allocator, self.configured + 1);
-        const key = bucket(entry.record.geometry.middle);
+        const key = geometry.spatialBucket(entry.record.geometry.middle);
         const row = try self.buckets.getOrPut(allocator, key);
         if (!row.found_existing) row.value_ptr.* = .{};
         const items = &row.value_ptr.entries;
@@ -265,7 +204,7 @@ pub const Scheduler = struct {
         self.move(entry, .idle);
         self.removeDeadline(entry);
         self.finishPlan(entry);
-        const key = bucket(entry.record.geometry.middle);
+        const key = geometry.spatialBucket(entry.record.geometry.middle);
         const row = self.buckets.getPtr(key).?;
         _ = row.entries.swapRemove(index);
         if (index < row.entries.items.len) {
@@ -336,7 +275,7 @@ pub const Scheduler = struct {
         const center = geometry.warehouseCenter(storage.world_size[0], record.geometry);
         self.availability_revision +%= 1;
         if (self.plans.count() != 0) {
-            const nearby = Region.around(storage.world_size, center);
+            const nearby = nearbyBuckets(storage.world_size, center);
             for (0..nearby.len()) |i| if (self.buckets.getPtr(nearby.at(i))) |row| {
                 if (old_source != new_source) markRevisions(&row.source_revisions, old_source, new_source, self.availability_revision);
                 if (old_receiver != new_receiver) markRevisions(&row.receiver_revisions, old_receiver, new_receiver, self.availability_revision);
@@ -346,7 +285,7 @@ pub const Scheduler = struct {
         // receivers might lie within the same bench's range.
         if (old_receiver != new_receiver and self.competition_buckets.count() != 0) {
             const radius = 2 * jobs.reach(storage.world_size[0], .{ .middle = .{ 0, 0, 0 }, .front = .north }).search_radius;
-            const nearby = Region.withRadius(storage.world_size, center, radius);
+            const nearby = geometry.BucketRange.init(storage.world_size, center, radius);
             for (0..nearby.len()) |i| if (self.competition_buckets.getPtr(nearby.at(i))) |row| {
                 markRevisions(&row.revisions, old_receiver, new_receiver, self.availability_revision);
             };
@@ -370,7 +309,7 @@ pub const Scheduler = struct {
 
     pub fn benchAvailabilityChanged(self: *Scheduler, entry: *Entry, materials: []const BlockType) void {
         if (materials.len == 0) return;
-        const row = self.buckets.getPtr(bucket(entry.record.geometry.middle)) orelse return;
+        const row = self.buckets.getPtr(geometry.spatialBucket(entry.record.geometry.middle)) orelse return;
         self.availability_revision +%= 1;
         for (materials) |material| markRevisions(&row.output_revisions, null, material, self.availability_revision);
     }
@@ -412,7 +351,7 @@ pub const Scheduler = struct {
             cursor.position = 0;
             cursor.revision = self.stockLinksRevision(cursor.source);
         }
-        const region = Region.around(storage.world_size, geometry.warehouseCenter(storage.world_size[0], record.geometry));
+        const region = nearbyBuckets(storage.world_size, geometry.warehouseCenter(storage.world_size[0], record.geometry));
         const ordinal = cursor.position / span_per_bucket;
         if (!record.enabled or (record.stock == 0 and !receiverReady(record)) or ordinal >= region.len()) {
             self.wake_cursor = null;
@@ -514,10 +453,10 @@ pub const Scheduler = struct {
         self.wakeWaiters(.food);
     }
 
-    fn warehouseRegion(self: *const Scheduler, source: Identity) ?Region {
+    fn warehouseRegion(self: *const Scheduler, source: Identity) ?geometry.BucketRange {
         const storage = self.storage orelse return null;
         const record = storage.get(source) orelse return null;
-        return Region.around(storage.world_size, geometry.warehouseCenter(storage.world_size[0], record.geometry));
+        return nearbyBuckets(storage.world_size, geometry.warehouseCenter(storage.world_size[0], record.geometry));
     }
 
     pub fn hasStockBenches(self: *const Scheduler, source: Identity) bool {
@@ -555,7 +494,7 @@ pub const Scheduler = struct {
         const entry = self.entryFor(storage, bench) orelse return null;
         const index = entry.freight_bucket_index orelse return null;
         const region = self.warehouseRegion(source) orelse return null;
-        const ordinal = region.position(bucket(entry.record.geometry.middle)) orelse return null;
+        const ordinal = region.position(geometry.spatialBucket(entry.record.geometry.middle)) orelse return null;
         return ordinal * span_per_bucket + index;
     }
 
@@ -647,7 +586,7 @@ pub const Scheduler = struct {
         const item = try self.plans.getOrPut(allocator, entry.record.id);
         if (!item.found_existing) item.value_ptr.* = .{};
         const plan = item.value_ptr;
-        const row = self.buckets.getPtr(bucket(entry.record.geometry.middle)).?;
+        const row = self.buckets.getPtr(geometry.spatialBucket(entry.record.geometry.middle)).?;
         const food_increased = switch (food) {
             .unlimited => plan.food == .limited,
             .limited => |balance| plan.food == .limited and balance > plan.food.limited,
@@ -772,7 +711,7 @@ pub const Scheduler = struct {
         if (before_ms <= now.milliseconds or self.configured == 0) return .ready;
         const material_index = std.mem.indexOfScalar(BlockType, &freight_materials, target.material) orelse return .ready;
         const region = self.warehouseRegion(target.identity) orelse return .ready;
-        const key = bucket(cellAtCenter(geometry.warehouseCenter(storage.world_size[0], target.geometry)));
+        const key = geometry.spatialBucket(cellAtCenter(geometry.warehouseCenter(storage.world_size[0], target.geometry)));
         var output_revision: u64 = 0;
         var links_revision: u64 = 0;
         var occupied = false;
@@ -820,7 +759,7 @@ pub const Scheduler = struct {
         return .{ .earlier = .{ .entry = entry, .destination = target.identity, .index = index, .arrival_ms = now.milliseconds + best.duration_ms } };
     }
 
-    fn stepCompetition(self: *Scheduler, contest: *Competition, region: Region, storage: *const warehouses.State, target: warehouses.Record, now: Time) void {
+    fn stepCompetition(self: *Scheduler, contest: *Competition, region: geometry.BucketRange, storage: *const warehouses.State, target: warehouses.Record, now: Time) void {
         if (contest.checking) |*checking| {
             switch (checking.neighbours.step()) {
                 .invalidated => contest.position -= 1,
@@ -945,10 +884,10 @@ pub const Scheduler = struct {
 
 test "workbench freight regions cover exact reach across a partial wrapped bucket" {
     const world: Cell = .{ 288, 640, 640 };
-    const region = Region.around(world, geometry.cellCenter(.{ 260, 130, 300 }));
-    try std.testing.expect(region.position(bucket(.{ 45, 130, 300 })) != null);
-    try std.testing.expect(region.position(bucket(.{ 260, 20, 300 })) != null);
-    try std.testing.expect(region.position(bucket(.{ 260, 130, 520 })) == null);
+    const region = nearbyBuckets(world, geometry.cellCenter(.{ 260, 130, 300 }));
+    try std.testing.expect(region.position(geometry.spatialBucket(.{ 45, 130, 300 })) != null);
+    try std.testing.expect(region.position(geometry.spatialBucket(.{ 260, 20, 300 })) != null);
+    try std.testing.expect(region.position(geometry.spatialBucket(.{ 260, 130, 520 })) == null);
     for (0..region.len()) |i| try std.testing.expectEqual(i, region.position(region.at(i)).?);
 }
 

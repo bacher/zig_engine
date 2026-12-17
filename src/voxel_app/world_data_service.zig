@@ -34790,14 +34790,32 @@ test "automatic workbench freight examines a dense yard in one-examination slice
     try std.testing.expectEqual(@as(u64, storage_state.records.count() + 1), service.workbench_freight.stats.examinations);
     try std.testing.expectEqual(@as(u64, 1), storage_state.delivery_state.next_id);
 
+    var distant: [2]warehouse_state.Identity = undefined;
+    // The first origin shares a bucket with the search region's edge, but
+    // cannot beat the bench. The second is in another part of the world.
+    for (&distant, [_][3]u32{ .{ 228, 43, 113 }, .{ 2048, 2100, 113 } }) |*identity, origin| {
+        const geometry = try warehouse_layout.Geometry.fromMinimum(storage_state.world_size, origin, .{ 1, 1 });
+        identity.* = (try storage_state.register(allocator, geometry, .planks)).identity;
+        const record = storage_state.getPtr(identity.*).?;
+        try record.put(.planks, 1);
+        service.notifyWarehouseChanged(record.*);
+    }
+
     const current = storage_state.getPtr(receiver.identity).?;
     const before = current.*;
     _ = try current.take(1);
     storage_state.warehouseChanged(before);
     service.notifyWarehouseChanged(current.*);
     const examined = service.workbench_freight.stats.examinations;
-    for (0..2_000) |_| {
+    for (0..3_000) |_| {
         if (storage_state.delivery_state.next_id != 1) break;
+        for (distant) |identity| {
+            const record = storage_state.getPtr(identity).?;
+            const previous = record.*;
+            if (previous.stock == 1) try record.put(.planks, 1) else _ = try record.take(1);
+            storage_state.warehouseChanged(previous);
+            service.notifyWarehouseChanged(record.*);
+        }
         const before_step = service.workbench_freight.stats.examinations;
         service.processWorkbenchFreightScheduling(budget);
         try std.testing.expect(service.workbench_freight.stats.examinations - before_step <= 1);
