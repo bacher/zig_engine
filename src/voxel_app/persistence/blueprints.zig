@@ -239,7 +239,7 @@ fn validName(name: []const u8) !void {
 }
 pub fn validMaterial(material: u8) bool {
     return switch (material) {
-        0, 2, 5, 8...13, 26 => true,
+        0, 2, 5, 8...13, 24, 26 => true,
         else => false,
     };
 }

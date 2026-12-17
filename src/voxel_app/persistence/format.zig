@@ -246,6 +246,10 @@ pub fn encodeChunk(allocator: std.mem.Allocator, uuid: Uuid, chunk: ChunkView) !
 }
 
 pub const global_size = 14;
+pub const global_workbench_version: u16 = 3;
+pub fn validGlobalSize(len: usize) bool {
+    return len >= global_size and @import("workbenches.zig").validLength(len - global_size);
+}
 pub fn encodeGlobal(time: WorldTime) [global_size]u8 {
     std.debug.assert(time.isValid());
     var out: [global_size]u8 = undefined;
@@ -256,8 +260,16 @@ pub fn encodeGlobal(time: WorldTime) [global_size]u8 {
     return out;
 }
 pub fn decodeGlobal(bytes: []const u8) Error!WorldTime {
-    var r: Reader = .{ .bytes = bytes };
-    if (try r.int(u16) != 2) return error.UnsupportedVersion;
+    if (!validGlobalSize(bytes.len)) return error.InvalidFormat;
+    var r: Reader = .{ .bytes = bytes[0..global_size] };
+    switch (try r.int(u16)) {
+        2 => if (bytes.len != global_size) return error.InvalidFormat,
+        global_workbench_version => {
+            if (bytes.len == global_size) return error.InvalidFormat;
+            _ = @import("workbenches.zig").Reader.init(bytes[global_size..]) catch return error.InvalidFormat;
+        },
+        else => return error.UnsupportedVersion,
+    }
     const time: WorldTime = .{ .milliseconds = try r.int(u64), .sub_ms_ns = try r.int(u32) };
     if (!time.isValid()) return error.InvalidFormat;
     try r.done();

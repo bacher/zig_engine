@@ -364,9 +364,20 @@ time or a process-local sample. Derive the terrain tick as
 `floor((world_time_ms * 1,000,000 + sub_ms_ns) * ticks_per_second / 1,000,000,000)`
 using widened integer arithmetic. The immutable descriptor still specifies 60 terrain
 ticks per second, and stored terrain/construction/zone deadlines retain those units.
+Global schema 3 keeps the clock fields and appends the workbench snapshot. It starts
+with the four ASCII bytes `WB01` followed by `u64 max_id`. The remaining bytes are
+zero or more 22-byte records sorted by ascending nonzero ID, each with `u64 id`,
+three `u32` storage coordinates for the middle plank, `u8 front` and `u8 phase`.
+The front values are North, East, South and West in order from zero. The phase
+values are enabled, stopped, dismantled and deferred in order from zero. Dismantled
+patterns stay ordinary terrain until an edit breaks the pattern. Deferred patterns
+await construction handback. The maximum ID survives even when the last record
+is removed. It must be nonzero and at least as large as every record ID. Readers
+check world bounds and limit the snapshot to 262,144 records.
+
 The global record shares the same transaction and compaction boundary as all world and
-player records. Schema 1 is incompatible with format 12; future persistent globals
-require an explicit schema/format change. [Runtime clock policy](../../docs/world-clock.md).
+player records. Schema 2 remains readable and represents an empty workbench state.
+Schema 1 is incompatible with format 12. [Runtime clock policy](../../docs/world-clock.md).
 
 Each player record has this layout:
 

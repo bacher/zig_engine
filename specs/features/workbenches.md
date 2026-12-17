@@ -14,8 +14,8 @@ stay at the bench until the whole batch can enter its output buffer.
 ## Context
 
 Hand crafting already supplies the three members. The toolbox needs a real floor directly
-below and provides no structural support. Current blueprints can place planks and exclude
-the toolbox from capture. The material catalog includes cement, plain concrete and
+below and provides no structural support. Blueprints can capture, rotate and build the
+real planks and toolbox. The material catalog includes cement, plain concrete and
 reinforced concrete. The two mineral recipes below are the first workbench recipes.
 The longer-term kiln and aggregate chain remains in the game vision.
 [Hand crafting](hand-crafting.md) · [Placement](../../docs/block-placement.md) ·
@@ -450,7 +450,7 @@ kilns and recipes beyond the four listed above belong to separate features.
 Deliver the feature in independently reviewable steps.
 
 1. Add cement, plain concrete and their material rules (implemented).
-2. Recognize workbenches, including blueprint assembly, and enforce spatial claims.
+2. Recognize workbenches, including blueprint assembly, and enforce spatial claims (implemented).
 3. Implement buffers, batch processing and persistence.
 4. Add player interaction and configuration.
 5. Integrate freight in both directions and verify cargo presentation and the full production cycle.

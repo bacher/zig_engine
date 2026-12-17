@@ -127,6 +127,8 @@ pub const Job = struct {
     /// Null retains the preceding complete warehouse state; owned immutable
     /// bytes otherwise belong to the same complete-operation capture fence.
     warehouse_snapshot: ?[]u8 = null,
+    /// When present, owns the clock and workbench snapshot at the capture cut.
+    workbench_global: []u8 = &.{},
     /// Detached changed zone chunks and appended bounds share this block and
     /// inventory cut. Their lifetime is independent of subsequent authority edits.
     zone_capture: ?zones.Capture = null,
@@ -204,6 +206,7 @@ pub const Job = struct {
         if (self.pending_work.len != 0) try deferred_work.validate(self.pending_work, self.store.dimensions, self.store.limits.max_pending_work);
         self.working_reserved_bytes = try std.math.add(usize, self.limits.output_bytes, try std.math.add(usize, manifest, try std.math.add(usize, self.players.len + self.blueprint_changes.len, scratch + @sizeOf(Job))));
         self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, blueprint_prepare);
+        self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, try std.math.mul(usize, self.workbench_global.len, 2));
         if (self.warehouse_snapshot) |bytes| self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, try std.math.add(usize, try std.math.mul(usize, bytes.len, 2), try warehouses.preparationMemoryBound(bytes, self.store.limits.warehouses)));
         if (self.zone_capture) |capture| self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, try std.math.add(usize, try std.math.mul(usize, capture.bytes.len, 2), capture.overhead_bytes));
         self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, try pendingWorkMemoryBound(self.pending_work.len));
@@ -292,6 +295,7 @@ pub const Job = struct {
         self.allocator.free(self.blueprint_changes);
         self.allocator.free(self.pending_work);
         if (self.warehouse_snapshot) |bytes| self.allocator.free(bytes);
+        self.allocator.free(self.workbench_global);
         if (self.zone_capture) |*capture| capture.deinit(self.allocator);
         self.allocator.destroy(self);
     }
@@ -407,7 +411,7 @@ pub const Job = struct {
         defer self.store_mutex.unlock(self.io);
         const global = format.encodeGlobal(self.time);
         const preparation_cpu_start = Io.Clock.cpu_thread.now(self.io).toNanoseconds();
-        try self.store.beginSnapshotWithZones(self.sequence, &global, self.players, self.player_count, self.sources.len, self.blueprint_changes, self.pending_work, self.warehouse_snapshot, if (self.zone_capture) |capture| capture.bytes else null);
+        try self.store.beginSnapshotWithZones(self.sequence, if (self.workbench_global.len != 0) self.workbench_global else &global, self.players, self.player_count, self.sources.len, self.blueprint_changes, self.pending_work, self.warehouse_snapshot, if (self.zone_capture) |capture| capture.bytes else null);
         self.preparation_cpu_ns = @intCast(@max(0, Io.Clock.cpu_thread.now(self.io).toNanoseconds() - preparation_cpu_start));
         while (true) {
             self.mutex.lockUncancelable(self.io);

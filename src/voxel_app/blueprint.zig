@@ -32,8 +32,13 @@ pub fn materialMatches(required: BlockType, actual: BlockType) bool {
     return required != .none and logicalMaterial(required) == logicalMaterial(actual);
 }
 
+fn eligibleBelowSupport(required: BlockType, below: BlockType) bool {
+    if (required.requiresDirectFloor()) return below.canSupportPallet();
+    return below != .none and !below.providesNoStructuralSupport();
+}
+
 pub fn eligibleHorizontalSupport(required: BlockType, neighbor: BlockType) bool {
-    return neighbor != .none and !neighbor.providesNoStructuralSupport() and (materialMatches(required, neighbor) or
+    return !required.requiresDirectFloor() and neighbor != .none and !neighbor.providesNoStructuralSupport() and (materialMatches(required, neighbor) or
         (required.isReinforced() and neighbor.isReinforced()) or
         (required == .crushed_stone and neighbor.isNaturalRock()));
 }
@@ -43,7 +48,8 @@ pub fn eligibleHorizontalSupport(required: BlockType, neighbor: BlockType) bool 
 /// miniatures and unknown data supply no proof. Occupancy is checked separately.
 pub fn checkFulfillment(physical: rules.Reader, cell: rules.Cell, required: BlockType) bool {
     const below = physical.get(cell - rules.Cell{ 0, 0, 1 }) orelse return false;
-    if (below != .none and !below.providesNoStructuralSupport()) return true;
+    if (eligibleBelowSupport(required, below)) return true;
+    if (required.requiresDirectFloor()) return false;
     for (directions) |direction| {
         if (physical.get(cell + direction)) |neighbor| {
             if (eligibleHorizontalSupport(required, neighbor)) return true;
@@ -56,7 +62,7 @@ const directions = [_]rules.Cell{ .{ 1, 0, 0 }, .{ -1, 0, 0 }, .{ 0, 1, 0 }, .{ 
 
 fn allowed(material: BlockType) bool {
     return switch (material) {
-        .none, .dirt, .sand, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .plain_concrete, .country_road_solid => true,
+        .none, .dirt, .sand, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .plain_concrete, .country_road_solid, .toolbox => true,
         else => false,
     };
 }
@@ -410,7 +416,11 @@ pub fn compile(allocator: std.mem.Allocator, snapshot: Snapshot, options: Option
         for (neighbors, 0..) |direction, edge| {
             const next = isolated.indexOf(position + direction) orelse continue;
             if (cells[next] == .none or reached.isSet(next)) continue;
-            if (edge < 4 and !eligibleHorizontalSupport(cells[next], cells[index])) continue;
+            const supported = if (edge < directions.len)
+                eligibleHorizontalSupport(cells[next], cells[index])
+            else
+                eligibleBelowSupport(cells[next], cells[index]);
+            if (!supported) continue;
             reached.set(next);
             queue[count] = @intCast(next);
             count += 1;
@@ -457,7 +467,7 @@ test "raw shape and unsupported contents reject before empty layers could rescue
     const budget = try compile(std.testing.allocator, .{ .size = .{ 100, 100, 32 }, .cells = &.{} }, .{ .horizontal_limit = 32767, .max_cells = 319999 });
     try std.testing.expectEqual(DiagnosticCode.budget_exceeded, budget.invalid.code);
     try std.testing.expectEqual(DiagnosticCode.empty, (try compileTest(.{ 1, 1, 1 }, &.{.none})).invalid.code);
-    for ([_]BlockType{ .leaves, .metal_ore, .limestone, .coal, .clay, .deeprock, .water, .snow, .country_road_adaptive, .custom, .packed_dirt, .cement }) |material| {
+    for ([_]BlockType{ .leaves, .metal_ore, .limestone, .coal, .clay, .deeprock, .water, .snow, .country_road_adaptive, .custom, .packed_dirt, .pallet, .cement }) |material| {
         const result = try compileTest(.{ 1, 1, 1 }, &.{material});
         try std.testing.expectEqual(DiagnosticCode.invalid_contents, result.invalid.code);
         try std.testing.expectEqualDeep(LocalCell{ 0, 0, 0 }, result.invalid.highlights[0]);
@@ -470,6 +480,23 @@ test "laterally supported blueprint planks retain soil beneath them" {
     try std.testing.expect(result == .valid);
     defer result.valid.deinit(std.testing.allocator);
     try std.testing.expectEqualSlices(BlockType, &source, result.valid.definition.cells);
+}
+
+test "construction certifies toolbox targets with eligible floors only" {
+    const source = [_]BlockType{ .planks, .planks, .planks, .planks, .planks, .toolbox };
+    var result = try compileTest(.{ 3, 1, 2 }, &source);
+    try std.testing.expect(result == .valid);
+    defer result.valid.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(BlockType, &source, result.valid.definition.cells);
+
+    const missing = try compileTest(.{ 2, 1, 2 }, &.{ .planks, .none, .toolbox, .toolbox });
+    try std.testing.expectEqual(rules.Reason.incompatible_support, missing.invalid.failure.?.reason);
+    try std.testing.expectEqualDeep(LocalCell{ 1, 0, 1 }, missing.invalid.highlights[0]);
+    const sand = try compileTest(.{ 1, 1, 2 }, &.{ .sand, .toolbox });
+    try std.testing.expectEqual(rules.Reason.incompatible_support, sand.invalid.failure.?.reason);
+    const above = try compileTest(.{ 1, 1, 2 }, &.{ .toolbox, .planks });
+    try std.testing.expectEqual(DiagnosticCode.structural, above.invalid.code);
+    try std.testing.expectEqualDeep(LocalCell{ 0, 0, 1 }, above.invalid.highlights[0]);
 }
 
 test "grass normalization certifies stacked soil on a six-cell footprint" {
@@ -640,7 +667,7 @@ test "fulfillment uses at most five physical reads and shared directed material 
     // Unknown XY data does not veto a later known eligible XY route.
     try std.testing.expect(checkFulfillment(reader, .{ 10, 10, 10 }, .reinforced_concrete));
     try std.testing.expectEqual(@as(usize, 5), physical.reads);
-    for ([_]BlockType{ .pallet, .cement }) |floor_cargo| {
+    for ([_]BlockType{ .pallet, .toolbox, .cement }) |floor_cargo| {
         physical.below = floor_cargo;
         physical.neighbors = @splat(floor_cargo);
         try std.testing.expect(!checkFulfillment(reader, .{ 10, 10, 10 }, .planks));
@@ -648,6 +675,17 @@ test "fulfillment uses at most five physical reads and shared directed material 
         physical.neighbors[0] = .planks;
         try std.testing.expect(checkFulfillment(reader, .{ 10, 10, 10 }, .planks));
     }
+    physical.neighbors = @splat(.toolbox);
+    for (std.enums.values(BlockType)) |floor| {
+        physical.below = floor;
+        physical.reads = 0;
+        try std.testing.expectEqual(floor.canSupportPallet(), checkFulfillment(reader, .{ 10, 10, 10 }, .toolbox));
+        try std.testing.expectEqual(@as(usize, 1), physical.reads);
+    }
+    physical.below = null;
+    physical.reads = 0;
+    try std.testing.expect(!checkFulfillment(reader, .{ 10, 10, 10 }, .toolbox));
+    try std.testing.expectEqual(@as(usize, 1), physical.reads);
 }
 
 test "cancelled compilation releases allocations without publishing a candidate" {
