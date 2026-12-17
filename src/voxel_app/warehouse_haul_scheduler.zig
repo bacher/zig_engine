@@ -40,6 +40,16 @@ pub const StockCandidate = struct { start: jobs.Start, proof: balance.NeighborPr
 pub const StockPreference = struct { preferred: bool, examinations: usize };
 pub const StockPreferenceStep = union(enum) { pending, preferred: StockCandidate, rejected: StockCandidate };
 pub const StockQuery = struct { source: Identity, cursor: usize = 0, pending: u64 = 0, minimum: usize = 0 };
+pub const FinishedOfferQuery = struct {
+    destination: Identity,
+    material: warehouses.BlockType,
+    duration_ms: u64,
+    revision: u64,
+    centres: balance.Query,
+    earlier: ?Identity = null,
+    next_ready_ms: ?u64 = null,
+};
+pub const FinishedOfferStep = enum { pending, earlier, ready };
 pub const StockStep = union(enum) { candidate: StockCandidate, skipped, discovering, done };
 pub const ProviderQuery = struct { destination: Identity, cursor: usize = 0, pending: u64 = 0, offer_revision: ?u64 = null, best: ?Identity = null };
 pub const ProviderStep = union(enum) { candidate: StockCandidate, skipped, done };
@@ -179,6 +189,7 @@ pub const Scheduler = struct {
     source_roles: []u64 = &.{},
     source_counts: [256][2]u16 = @splat(@splat(0)),
     ready_requesters: [256]u16 = @splat(0),
+    finished_offer_revisions: [256]u64 = @splat(0),
     by_id: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     free: std.ArrayList(u32) = .empty,
     queues: [6]Queue = @splat(.{}),
@@ -352,6 +363,7 @@ pub const Scheduler = struct {
             return;
         }
         if (node.queue == .next or node.queue == .retry or node.queue == .capacity or node.queue == .failed) return;
+        if (sourceRole(node.record.?) != null) self.finished_offer_revisions[@backingInt(node.record.?.material)] +%= 1;
         node.phase = .begin;
         node.failure = null;
         self.sourceReady(slot);
@@ -422,6 +434,10 @@ pub const Scheduler = struct {
                     (node.queue == .failed and before.?.stock != record.stock) or
                     (record.role == .normal and projected_changed) or
                     before.?.next_warehouse_dispatch_ms != record.next_warehouse_dispatch_ms));
+        if (source_changed or receiving_changed) {
+            self.finished_offer_revisions[@backingInt(record.material)] +%= 1;
+            if (before != null and before.?.material != record.material) self.finished_offer_revisions[@backingInt(before.?.material)] +%= 1;
+        }
         if (node.deadline_index != nil and before.?.next_warehouse_dispatch_ms != record.next_warehouse_dispatch_ms) self.fixDeadline(node.deadline_index);
         if (source_changed) {
             // Relevant direct source edits can recover terminal admission
@@ -434,6 +450,7 @@ pub const Scheduler = struct {
         const slot = self.by_id.get(identity.id) orelse return;
         if (self.nodes[slot].record == null or !self.nodes[slot].record.?.identity.eql(identity)) return;
         const before = self.nodes[slot].record.?;
+        self.finished_offer_revisions[@backingInt(before.material)] +%= 1;
         if (before.role == .requesting and directedReceiverReady(before)) self.ready_requesters[@backingInt(before.material)] -= 1;
         self.sourceChanged(slot, self.nodes[slot].record, null);
         self.removeOffer(slot);
@@ -536,36 +553,64 @@ pub const Scheduler = struct {
     /// Bench deliveries compete only for a receiver's last unit. The
     /// approach radius bounds the supplier centers that could have a shorter
     /// haul, including the offset from each center to its side access cell.
-    pub fn earlierFinishedOffer(self: *const Scheduler, storage: *const warehouses.State, destination: warehouses.Record, now_ms: u64, before_ms: u64, examinations: *u64) bool {
-        if (before_ms <= now_ms or self.by_id.count() == 0) return false;
-        const world = storage.world_size;
-        const center = geometry.warehouseCenter(world[0], destination.geometry);
-        const radius: u128 = 2 * @as(u128, (before_ms - now_ms) / 500 + 16);
-        var nearby = storage.balance_topology.query(center, radius * radius);
-        while (true) {
-            const node = switch (nearby.step()) {
-                .done, .invalidated => return false,
-                .skipped => {
-                    examinations.* +|= 1;
-                    continue;
-                },
-                .found => |node| node,
-            };
-            examinations.* +|= 1;
-            const slot = self.by_id.get(node.identity.id) orelse continue;
-            const source = storage.get(node.identity) orelse continue;
-            const row = &self.nodes[slot];
-            if (row.queue == .capacity or row.queue == .retry or row.queue == .failed or source.next_warehouse_dispatch_ms > now_ms or
-                !maySend(storage, source, destination) or self.prefersOfferToRecord(storage, slot, destination, now_ms)) continue;
-            const offered = self.validOffer(storage, slot, now_ms) and
-                self.nodes[row.offer].record.?.identity.eql(destination.identity);
-            // A local supplier can receive its stock in the same authority
-            // turn as the bench. Let the ordinary matcher finish selecting
-            // its receiver before using a slower haul.
-            if (!offered and row.queue != .current and row.queue != .next) continue;
-            const trip = geometry.bestWarehousePair(world, source.geometry, destination.geometry) catch continue;
-            if (trip.haul.milliseconds < before_ms - now_ms) return true;
+    pub fn stepEarlierFinishedOffer(self: *const Scheduler, storage: *const warehouses.State, destination: warehouses.Record, now_ms: u64, before_ms: u64, query: *?FinishedOfferQuery, examinations: *u64) FinishedOfferStep {
+        if (before_ms <= now_ms or self.by_id.count() == 0) return .ready;
+        const duration_ms = before_ms - now_ms;
+        const revision = self.finished_offer_revisions[@backingInt(destination.material)];
+        if (query.*) |*existing| {
+            if (!existing.destination.eql(destination.identity) or existing.material != destination.material or existing.duration_ms != duration_ms or
+                existing.revision != revision or (existing.next_ready_ms != null and existing.next_ready_ms.? <= now_ms))
+            {
+                query.* = null;
+            } else if (existing.earlier) |source| {
+                examinations.* +|= 1;
+                if (self.finishedOfferEarlier(storage, destination, source, now_ms, duration_ms, &existing.next_ready_ms)) return .earlier;
+                query.* = null;
+                return .pending;
+            }
         }
+        if (query.* == null) {
+            const center = geometry.warehouseCenter(storage.world_size[0], destination.geometry);
+            const radius: u128 = 2 * @as(u128, duration_ms / 500 + 16);
+            query.* = .{
+                .destination = destination.identity,
+                .material = destination.material,
+                .duration_ms = duration_ms,
+                .revision = revision,
+                .centres = storage.balance_topology.queryCenters(center, radius * radius),
+            };
+        }
+        const pending = &query.*.?;
+        examinations.* +|= 1;
+        switch (pending.centres.step()) {
+            .done => return .ready,
+            .invalidated => query.* = null,
+            .skipped => {},
+            .found => |node| if (self.finishedOfferEarlier(storage, destination, node.identity, now_ms, duration_ms, &pending.next_ready_ms)) {
+                pending.earlier = node.identity;
+                return .earlier;
+            },
+        }
+        return .pending;
+    }
+
+    fn finishedOfferEarlier(self: *const Scheduler, storage: *const warehouses.State, destination: warehouses.Record, identity: Identity, now_ms: u64, duration_ms: u64, next_ready_ms: *?u64) bool {
+        const slot = self.by_id.get(identity.id) orelse return false;
+        const source = storage.get(identity) orelse return false;
+        const row = &self.nodes[slot];
+        if (row.queue == .capacity or row.queue == .retry or row.queue == .failed or
+            !maySend(storage, source, destination) or self.prefersOfferToRecord(storage, slot, destination, now_ms)) return false;
+        const offered = self.validOffer(storage, slot, now_ms) and
+            self.nodes[row.offer].record.?.identity.eql(destination.identity);
+        // A supplier with new stock can still be choosing its receiver.
+        if (!offered and row.queue != .current and row.queue != .next and row.deadline_index == nil) return false;
+        const trip = geometry.bestWarehousePair(storage.world_size, source.geometry, destination.geometry) catch return false;
+        if (trip.haul.milliseconds >= duration_ms) return false;
+        if (source.next_warehouse_dispatch_ms > now_ms) {
+            next_ready_ms.* = if (next_ready_ms.*) |known| @min(known, source.next_warehouse_dispatch_ms) else source.next_warehouse_dispatch_ms;
+            return false;
+        }
+        return true;
     }
 
     /// Borrow an ordinary final destination certificate. A stale held offer

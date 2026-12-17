@@ -286,6 +286,8 @@ pub const Index = struct {
     by_axis: [3]std.ArrayList(Node) = .{ .empty, .empty, .empty },
     /// Invalidates borrowed queries if configuration changes during a batch.
     generation: u64 = 0,
+    /// Center-only readers revalidate eligibility in the inventory owner.
+    center_generation: u64 = 0,
 
     pub fn init(world_width: u32) Index {
         return .{ .world_width = world_width };
@@ -319,6 +321,7 @@ pub const Index = struct {
         }
         for (&replacement.by_axis, 0..) |*axis, number| std.mem.sort(Node, axis.items, Order{ .world_width = world_width, .axis = number }, Order.less);
         replacement.generation = self.generation +% 1;
+        replacement.center_generation = self.center_generation +% 1;
         self.deinit(allocator);
         self.* = replacement;
     }
@@ -331,6 +334,7 @@ pub const Index = struct {
         while (iterator.next()) |record| for (&replacement.by_axis) |*axis| axis.appendAssumeCapacity(Node.fromRecord(record.*));
         for (&replacement.by_axis, 0..) |*axis, number| std.mem.sort(Node, axis.items, Order{ .world_width = world_width, .axis = number }, Order.less);
         replacement.generation = self.generation +% 1;
+        replacement.center_generation = self.center_generation +% 1;
         self.deinit(allocator);
         self.* = replacement;
     }
@@ -341,6 +345,7 @@ pub const Index = struct {
         // Even failed growth may have reallocated an earlier axis, invalidating
         // a paused query's borrowed slice without publishing a new warehouse.
         self.generation +%= 1;
+        self.center_generation +%= 1;
         for (&self.by_axis) |*axis| try axis.ensureUnusedCapacity(allocator, 1);
         for (&self.by_axis, 0..) |*axis, number| {
             const order: Order = .{ .world_width = self.world_width, .axis = number };
@@ -351,16 +356,19 @@ pub const Index = struct {
     }
 
     pub fn changed(self: *Index, node: Node) void {
+        var geometry_changed = false;
         for (&self.by_axis, 0..) |*axis, number| {
             const order: Order = .{ .world_width = self.world_width, .axis = number };
             var slot: usize = 0;
             while (slot < axis.items.len and !axis.items[slot].identity.eql(node.identity)) : (slot += 1) {}
             std.debug.assert(slot < axis.items.len);
+            geometry_changed = geometry_changed or !std.meta.eql(axis.items[slot].geometry, node.geometry);
             axis.items[slot] = node;
             while (slot > 0 and order.less(axis.items[slot], axis.items[slot - 1])) : (slot -= 1) std.mem.swap(Node, &axis.items[slot], &axis.items[slot - 1]);
             while (slot + 1 < axis.items.len and order.less(axis.items[slot + 1], axis.items[slot])) : (slot += 1) std.mem.swap(Node, &axis.items[slot], &axis.items[slot + 1]);
         }
         self.generation +%= 1;
+        if (geometry_changed) self.center_generation +%= 1;
     }
 
     pub fn remove(self: *Index, identity: Identity) bool {
@@ -373,7 +381,10 @@ pub const Index = struct {
                 break;
             }
         }
-        if (found) self.generation +%= 1;
+        if (found) {
+            self.generation +%= 1;
+            self.center_generation +%= 1;
+        }
         return found;
     }
 
@@ -405,6 +416,13 @@ pub const Index = struct {
         return .{ .index = self, .generation = self.generation, .nodes = self.by_axis[axis].items, .spans = selected, .cursor = selected.values[0].first, .center = center, .radius_squared = radius_squared };
     }
 
+    pub fn queryCenters(self: *const Index, center: Center, radius_squared: u128) Query {
+        var result = self.query(center, radius_squared);
+        result.centers_only = true;
+        result.generation = self.center_generation;
+        return result;
+    }
+
     pub fn witnesses(self: *const Index, a: Node, c: Node) WitnessQuery {
         return .{ .query = self.query(geometry.warehouseCenter(self.world_width, a.geometry), distanceSquared(self.world_width, a.geometry, c.geometry)), .a = a, .c = c };
     }
@@ -431,13 +449,15 @@ pub const Query = struct {
     center: Center,
     radius_squared: u128,
     examined: usize = 0,
+    centers_only: bool = false,
 
     pub const Step = union(enum) { done, skipped, invalidated, found: Node };
 
     /// Check generation before dereferencing the borrowed slice: a topology
     /// insertion may have reallocated it while a budgeted batch was paused.
     pub fn step(self: *Query) Step {
-        if (self.generation != self.index.generation) return .invalidated;
+        const generation = if (self.centers_only) self.index.center_generation else self.index.generation;
+        if (self.generation != generation) return .invalidated;
         if (self.cursor == self.spans.values[self.span].end) {
             if (self.span == 1) return .done;
             self.span = 1;
