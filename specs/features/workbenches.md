@@ -460,7 +460,8 @@ Deliver the feature in independently reviewable steps.
 
 The world-data service queues an enabled bench when a transfer, recipe selection,
 Enable, or batch release makes it eligible. Automatic starts share the existing
-admission budget. A running batch has one common-clock deadline. A batch waiting
+admission budget. A stocked bench waiting for food becomes runnable when the
+balance covers its recipe. A running batch has one common-clock deadline. A batch waiting
 for output space has no scheduled event and is reconsidered on withdrawal. A
 queued start uses its actual acceptance time when the bench's previous batch
 releases or its inputs came from player transfers. The saved batch retains both

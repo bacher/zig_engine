@@ -12,7 +12,7 @@ pub const Food = union(enum) {
     unlimited,
     limited: u64,
 
-    fn canPay(self: Food, cost: u32) bool {
+    pub fn canPay(self: Food, cost: u32) bool {
         return switch (self) {
             .unlimited => true,
             .limited => |available| available >= cost,

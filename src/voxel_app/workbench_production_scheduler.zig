@@ -2,10 +2,18 @@
 const std = @import("std");
 const Time = @import("world_clock.zig").Time;
 const Entry = @import("workbench_registration.zig").Entry;
+const production = @import("workbench_production.zig");
 
 pub const Scheduler = struct {
+    const Candidates = struct {
+        entries: std.DoublyLinkedList = .{},
+        affordable_since_ns: i96 = std.math.minInt(i96),
+    };
+
+    pub const Ready = struct { entry: *Entry, since_ns: i96 };
+
     deadlines: std.ArrayList(*Entry) = .empty,
-    ready: std.DoublyLinkedList = .{},
+    candidates: std.EnumArray(production.RecipeId, Candidates) = .initFill(.{}),
     configured_count: usize = 0,
 
     pub fn deinit(self: *Scheduler, allocator: std.mem.Allocator) void {
@@ -26,19 +34,38 @@ pub const Scheduler = struct {
     pub fn enqueue(self: *Scheduler, entry: *Entry, now_ns: i96) void {
         std.debug.assert(entry.ready_since_ns == null);
         entry.ready_since_ns = now_ns;
-        self.ready.append(&entry.ready_node);
+        self.candidates.getPtr(entry.record.production.recipe.?).entries.append(&entry.ready_node);
     }
 
     pub fn removeReady(self: *Scheduler, entry: *Entry) void {
         if (entry.ready_since_ns == null) return;
-        self.ready.remove(&entry.ready_node);
+        self.candidates.getPtr(entry.record.production.recipe.?).entries.remove(&entry.ready_node);
         entry.ready_node = .{};
         entry.ready_since_ns = null;
     }
 
-    pub fn firstReady(self: *const Scheduler) ?*Entry {
-        const node = self.ready.first orelse return null;
-        return @alignCast(@fieldParentPtr("ready_node", node));
+    pub fn foodChanged(self: *Scheduler, previous: production.Food, current: production.Food, now_ns: i96) void {
+        for (std.enums.values(production.RecipeId)) |id| {
+            const cost = id.recipe().npc_food;
+            if (!previous.canPay(cost) and current.canPay(cost)) self.candidates.getPtr(id).affordable_since_ns = now_ns;
+        }
+    }
+
+    /// An idle bench with ingredients stays in its recipe queue through a food
+    /// shortfall. Replenishment exposes affordable heads to bounded admission.
+    pub fn firstReady(self: *const Scheduler, food: production.Food) ?Ready {
+        var oldest: ?Ready = null;
+        for (std.enums.values(production.RecipeId)) |id| {
+            const candidates = self.candidates.getPtrConst(id);
+            const node = candidates.entries.first orelse continue;
+            if (!food.canPay(id.recipe().npc_food)) continue;
+            const entry: *Entry = @alignCast(@fieldParentPtr("ready_node", node));
+            const since_ns = @max(entry.ready_since_ns.?, candidates.affordable_since_ns);
+            if (oldest) |ready| if (since_ns > ready.since_ns or
+                (since_ns == ready.since_ns and entry.ready_since_ns.? >= ready.entry.ready_since_ns.?)) continue;
+            oldest = .{ .entry = entry, .since_ns = since_ns };
+        }
+        return oldest;
     }
 
     pub fn firstDeadline(self: *const Scheduler) ?*Entry {
