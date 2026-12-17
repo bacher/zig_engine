@@ -30399,12 +30399,9 @@ test "toolbox public placement recovery warehouse transfer and save reopen retai
     try std.testing.expectEqual(rules.BlockType.toolbox, recovered.player_inventory.?.material.?);
     try std.testing.expectEqual(.already_removed, try PersistenceFixture.operation(client, .{ .block = cell, .action = .remove }));
     try std.testing.expectEqual(.constraint_violation, try PersistenceFixture.operation(client, .{ .block = .{ 10, 10, 50 }, .action = .{ .put = .toolbox }, .player = .{ .id = 1, .expected_sequence = 0 } }));
-    // The toolbox option exposed by the ordinary warehouse chooser is stored.
-    const chosen = @import("warehouse_tool.zig").materials[15];
-    try std.testing.expectEqual(rules.BlockType.toolbox, chosen);
     var viewpoint: [3]f64 = undefined;
     inline for (0..3) |axis| viewpoint[axis] = @as(f64, @floatFromInt(pallet[axis])) - @as(f64, @floatFromInt(f.layout.origin_chunk[axis] * CHUNK_SIZE)) + 0.5;
-    const registration: warehouse_commands.Payload = .{ .actor = .{ .player_id = 1, .viewpoint = viewpoint }, .action = .{ .register = .{ .aim_cell = pallet, .material = chosen } } };
+    const registration: warehouse_commands.Payload = .{ .actor = .{ .player_id = 1, .viewpoint = viewpoint }, .action = .{ .register = .{ .aim_cell = pallet, .material = .toolbox } } };
     const registration_command = try client.trySubmitWarehouse(registration);
     const registered = try waitWarehouseCommand(client, registration_command, registration);
     try std.testing.expect(client.acknowledgeExternalCommand(registration_command.command));

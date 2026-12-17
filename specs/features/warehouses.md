@@ -467,9 +467,9 @@ resource accounting; no client is required for dispatch or handover.
 
 ### Stored materials
 
-- R44: Allow sixteen cargo materials: `dirt`, `sand`, `snow`, `crushed_stone`, `tree_trunk`, `planks`,
+- R44: Allow eighteen cargo materials: `dirt`, `sand`, `snow`, `crushed_stone`, `tree_trunk`, `planks`,
   `rebar`, `reinforced_concrete`, `country_road_solid`, `country_road_adaptive`,
-  `metal_ore`, `limestone`, `clay`, `coal`, `pallet`, and `toolbox`
+  `metal_ore`, `limestone`, `clay`, `coal`, `pallet`, `toolbox`, `cement`, and `plain_concrete`
   as stored cargo. Exclude `water`: liquid storage/handling is deferred until those mechanics are
   designed. Apply the same eligibility contract to material selection, registration,
   material changes, manual transfers, and delivery admission; hiding water in the chooser
@@ -1147,7 +1147,7 @@ The selected floor-material allowlist is:
 | --- | --- |
 | Earth and clay | Unified soil, bare or grass-covered, and `clay` |
 | Natural rock | `stone`, `metal_ore`, `limestone`, `coal`, `deeprock` |
-| Mineral construction | `crushed_stone`, `rebar`, `reinforced_concrete` |
+| Mineral construction | `crushed_stone`, `rebar`, `reinforced_concrete`, `plain_concrete` |
 | Wood | `tree_trunk`, `planks` |
 | Solid road | `country_road_solid` |
 
@@ -1156,7 +1156,7 @@ Construction Q6 now replaces the loose/compacted distinction with one soil suppo
 its bare and grassy forms remain eligible. This does not require keeping `packed_dirt` as a
 separate material/state. The listed families define the policy; newly introduced materials
 or custom types need an explicit eligibility decision. Air, `sand`, `water`, `snow`, `leaves`, adaptive roads
-in both unformed and formed states, generic `custom` cells, other pallets, and derived
+in both unformed and formed states, generic `custom` cells, other pallets, toolboxes, cement, and derived
 packed goods are ineligible. Planned material in a miniature is not real floor support.
 
 Sand retains its existing lack of construction support. Excluding the entire adaptive-road
@@ -1342,18 +1342,19 @@ future packed-block owners or ordinary terrain placement.
 
 **CONFIRMED 2026-11-11; expanded 2026-12-01:** the original eleven cargo materials included
 pallets and excluded water. Metal ore, limestone, clay, and coal extended the list
-to fifteen on 2026-12-01. The [hand-crafting](hand-crafting.md) toolbox brings the current
-list to sixteen. Liquid mechanics have not yet been designed. The current list is:
+to fifteen on 2026-12-01. The [hand-crafting](hand-crafting.md) toolbox brings the count
+to sixteen. [Workbenches](workbenches.md) adds cement and plain concrete to the current list:
 
 | Cargo group | Terrain/item IDs |
 | --- | --- |
 | Earth and loose materials | `dirt`, `sand`, `snow` |
-| Mineral construction | `crushed_stone`, `rebar`, `reinforced_concrete` |
+| Mineral construction | `crushed_stone`, `rebar`, `reinforced_concrete`, `plain_concrete` |
 | Raw resources | `metal_ore`, `limestone`, `clay`, `coal` |
 | Wood | `tree_trunk`, `planks` |
 | Roads | `country_road_solid`, `country_road_adaptive` |
 | New pallet item | `pallet` |
 | Hand-crafted item | `toolbox` |
+| Production ingredient | `cement` |
 
 The 2026-11-11 baseline comprised ten placeable item types other than `water`, plus
 the pallet (ID 23). The four raw items were added on 2026-12-01. This is an explicit

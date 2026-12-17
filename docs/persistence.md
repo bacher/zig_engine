@@ -53,8 +53,9 @@ format 15 keeps those IDs and their ordinary placement/support rules.
 
 Toolbox uses ID 24 in terrain, the carried slot and warehouse cargo. Its addition extends
 material allowlists. Format 20 advances the writer for the toolbox material and inventory
-schema 2 while retaining minimum readable version 16. Format 21 adds cement (25) and plain concrete (26) to material storage, including quarry
-cells. Quarry cells retain the adaptive-road code 24 and now encode toolboxes as 27.
+schema 2 while retaining minimum readable version 16. Format 21 adds cement (25) and plain
+concrete (26) to material storage, including quarry cells. Quarry cells retain the adaptive-road
+code 24 and now encode toolboxes as 27.
 
 Version 19 uses `ZGWARE07` to retain active Normal-pair directions after cargo
 arrives. A reopened pair whose fill gap remains above five and at most ten percentage

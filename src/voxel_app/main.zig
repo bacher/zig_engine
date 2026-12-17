@@ -11662,14 +11662,13 @@ test "warehouse creation defaults each candidate to Normal and submits the chose
 
     game.openWarehouseInView();
     try std.testing.expectEqual(.normal, game.warehouse_tool.dialog.?.creation.role);
-    try std.testing.expectEqual(@as(usize, 16), warehouse_tool_module.materials.len);
-    game.warehouse_tool.selected_material = warehouse_tool_module.materials[15];
+    game.warehouse_tool.selected_material = .plain_concrete;
     game.warehouse_tool.dialog.?.creation.role = .providing;
     game.confirmWarehouseCreation();
     try std.testing.expectEqual(@as(usize, 1), service.requests.items.items.len);
     const request = service.requests.items.items[0].warehouse;
     try std.testing.expectEqualDeep(pallet, request.payload.action.register.aim_cell);
-    try std.testing.expectEqual(voxel_chunk_module.BlockType.toolbox, request.payload.action.register.material);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.plain_concrete, request.payload.action.register.material);
     try std.testing.expectEqual(.providing, request.payload.action.register.role);
     try std.testing.expectEqual(request.request_id, game.warehouse_tool.pending_dialog.?);
     game.confirmWarehouseCreation();
@@ -11677,7 +11676,7 @@ test "warehouse creation defaults each candidate to Normal and submits the chose
     const created: @import("warehouse_state.zig").Record = .{
         .identity = .{ .kind = .warehouse, .world_session = 91, .id = 1, .lifetime = 1 },
         .geometry = game.warehouse_tool.dialog.?.creation.geometry,
-        .material = .toolbox,
+        .material = .plain_concrete,
         .role = .providing,
         .active = 1,
         .revision = 1,

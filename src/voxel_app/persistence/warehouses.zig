@@ -1268,9 +1268,9 @@ test "construction streamed validation checks target claims within its exact scr
     try std.testing.checkAllAllocationFailures(a, validate, .{ bytes, state.world_size, Limits{} });
 }
 
-test "warehouse codec raw resources preserve stock accepted cargo and destination promises" {
+test "warehouse codec raw resources and workbench materials preserve stock accepted cargo and destination promises" {
     const a = std.testing.allocator;
-    for ([_]model.BlockType{ .metal_ore, .limestone, .clay, .coal }) |material| {
+    for ([_]model.BlockType{ .metal_ore, .limestone, .clay, .coal, .cement, .plain_concrete }) |material| {
         var state = model.State.init(7, .{ 128, 128, 128 });
         defer state.deinit(a);
         const first = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 10, 10, 31 }, .{ 1, 1 }), material);

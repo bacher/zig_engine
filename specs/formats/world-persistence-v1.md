@@ -858,7 +858,7 @@ length must equal the checked volume. Both horizontal cell counts must be no gre
 `min(world_blocks_x / 2 - 1, world_blocks_y)`; every dimension is positive and all six
 outer faces contain at least one occupied cell. Accepted logical materials are air 0,
 dirt 2, sand 5, crushed stone 8, tree trunk 9, planks 10, rebar 11, reinforced concrete 12,
-and solid country road 13. Target count equals the number of nonair cells and is nonzero.
+solid country road 13, and plain concrete 26. Target count equals the number of nonair cells and is nonzero.
 An instance references an existing retained immutable definition and has the same private
 owner. Its rotated box fits finite Y/Z bounds, uses normalized wrapping X, and cannot
 overlap another active box. Rotation maps `(x,y,z)` to `(y,width-1-x,z)` per clockwise turn.
