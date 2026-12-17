@@ -2488,15 +2488,20 @@ pub const WorldDataService = struct {
         wakeConstructionPublication(self);
     }
 
-    /// A stock or management edit may dirty several discovery subscriptions
-    /// without changing terrain. Publish one standalone cut under byte pressure.
+    /// Initial terrain and later discovery updates can each span several chunks.
+    /// Under byte pressure, send one independent chunk with its full discovery.
     fn flushWorkbenchDiscoveryPrefix(self: *WorldDataService, client: *Client) !void {
         const pending = &client.pending.responses;
         const index = for (pending.items, 0..) |response, i| {
-            if (response.data != .acknowledgement or response.operation != null or response.extraction_zone != null or response.zone_modes_only) continue;
+            if (response.operation != null or response.extraction_zone != null or response.zone_modes_only) continue;
             const id = self.layout.encodeChunkCoords(response.coords);
             const sub = client.subscriptions.get(id) orelse continue;
             if (sub.id != response.subscription_id or !sub.composition_pending or self.workbenchRefCount(id) == 0) continue;
+            if (response.data != .acknowledgement and
+                !(response.data == .blocks and sub.mode == .blocks and sub.terrain_sent == null)) continue;
+            // Extraction preparation can stop before reaching this response.
+            // Its absence of an attached zone update does not prove independence.
+            if (sub.mode == .blocks and self.worker_state.zones.revisionAt(@bitCast(response.coords)) != sub.zone_sent) continue;
             if (self.construction_publication_budget) |budget| {
                 if (self.discoveryBytes(response.coords, self.discoveryZoneClaims(client, &response).len) > budget.limit) continue;
             }
@@ -2505,22 +2510,38 @@ pub const WorldDataService = struct {
             } else true;
             if (independent) break i;
         } else return;
+        var prefix: ResponsePackage = .{ .world_session = self.world_session };
+        defer prefix.deinit(self.allocator);
+        try prefix.responses.ensureTotalCapacityPrecise(self.allocator, 1);
         const discovery = pending.orderedRemove(index);
         const id = self.layout.encodeChunkCoords(discovery.coords);
+        const sub = client.subscriptions.getPtr(id).?;
+        const initial_terrain = discovery.data == .blocks;
+        if (initial_terrain) sub.blocks_pending = true;
         self.clearStagedExtractionPublications(client);
         for (pending.items) |*remaining| self.clearResponseComposition(remaining);
 
-        var prefix: ResponsePackage = .{ .world_session = self.world_session };
-        defer prefix.deinit(self.allocator);
-        prefix.responses.append(self.allocator, discovery) catch |err| {
-            discovery.deinit(self.allocator);
-            return err;
-        };
+        prefix.responses.appendAssumeCapacity(discovery);
         const response = &prefix.responses.items[0];
         self.clearResponseComposition(response);
+        if (initial_terrain) {
+            const state = &self.worker_state;
+            const revision = if (state.modified_chunks.get(id)) |chunk| chunk.chunk_revision else 0;
+            if (response.chunk_revision != revision) {
+                const terrain = try state.tryLoadTerrainAt(self.allocator, response.coords);
+                response.data.blocks.chunk.deinit(self.allocator);
+                response.* = self.blockResponse(response.coords, sub.id, terrain);
+            }
+            response.surface_revision = state.surfaceRevision(response.coords);
+            response.data.blocks.neighbors = try state.tryNeighborBoundaries(self.allocator, response.coords);
+        }
         try self.composeResponseFor(client, response);
         try self.publishClientPackage(client, &prefix);
-        client.subscriptions.getPtr(id).?.composition_pending = false;
+        if (initial_terrain) {
+            sub.blocks_pending = false;
+            sub.boundaries_pending = false;
+        }
+        sub.composition_pending = false;
         wakeConstructionPublication(self);
     }
 
@@ -32190,13 +32211,15 @@ test "workbench commands handle manual food gating and preserve blocked output a
     try std.testing.expectEqualSlices(rules.BlockType, &@as([4]rules.BlockType, @splat(.plain_concrete)), released.workbench.?.record.production.output.items());
 }
 
-test "workbench registration and retirement publish only the watched chunks across the wrapped seam" {
+test "workbench initial terrain and later changes publish across the wrapped seam under a one-snapshot budget" {
     var fixture: WarehouseAuthorityFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
     const service = &fixture.service;
     service.worker_state.persistence_service = service;
     const geometry: workbench.Geometry = .{ .middle = .{ 0, 30, 113 }, .front = .north };
+    const id = try WorkbenchTest.assemble(service, geometry);
+    service.construction_publication_budget = try PublicationBudget.create(std.testing.allocator, service.io, @sizeOf(workbench_stream.Snapshot), service, WorldDataService.wakeConstructionPublication);
     const left_x: i32 = @intCast(service.layout.size_in_blocks[0] / CHUNK_SIZE - 1);
     const watched = [_]u64{
         try fixture.client.tryRequestChunksInMode(.{ left_x, 0 }, 3, 4, .blocks),
@@ -32204,21 +32227,15 @@ test "workbench registration and retirement publish only the watched chunks acro
         try fixture.client.tryRequestChunksInMode(.{ 3, 0 }, 3, 4, .blocks),
     };
     fixture.drainRequests();
-    service.flushPackages();
     var packages: std.ArrayList(ResponsePackage) = .empty;
     defer packages.deinit(std.testing.allocator);
-    fixture.client.takePackages(&packages);
-    for (packages.items) |*package| package.deinit(std.testing.allocator);
-    packages.clearRetainingCapacity();
-    service.construction_publication_budget = try PublicationBudget.create(std.testing.allocator, service.io, @sizeOf(workbench_stream.Snapshot), service, WorldDataService.wakeConstructionPublication);
 
-    const id = try WorkbenchTest.assemble(service, geometry);
     var actor: workbench_commands.Actor = .{ .viewpoint = WarehouseAuthorityFixture.view(geometry.middle) };
     const management = WorkbenchCommandTest.target(id, geometry.middle);
     var seen_revision: u64 = 0;
-    for ([_]enum { register, stop, retire }{ .register, .stop, .retire }) |stage| {
+    for ([_]enum { initial, stop, retire }{ .initial, .stop, .retire }) |stage| {
         switch (stage) {
-            .register => {},
+            .initial => {},
             .stop => {
                 actor.viewpoint[1] += 10;
                 try std.testing.expectEqual(.out_of_reach, (try WorkbenchCommandTest.execute(&fixture, actor, .{ .stop = management })).rejection.?);
@@ -32231,7 +32248,7 @@ test "workbench registration and retirement publish only the watched chunks acro
                 try std.testing.expectEqual(.unknown_workbench, (try WorkbenchCommandTest.execute(&fixture, actor, .{ .enable = management })).rejection.?);
             },
         }
-        var responses: usize = 0;
+        var seen: [3]bool = @splat(false);
         var updated_revision: u64 = 0;
         // A single bench fits the publication cap, but both subscribed chunks
         // can only fit once the observer releases the first package.
@@ -32241,21 +32258,32 @@ test "workbench registration and retirement publish only the watched chunks acro
             for (packages.items) |*package| {
                 defer package.deinit(std.testing.allocator);
                 for (package.responses.items) |response| {
-                    try std.testing.expect(response.subscription_id == watched[0] or response.subscription_id == watched[1]);
+                    const index = std.mem.indexOfScalar(u64, &watched, response.subscription_id.?) orelse return error.UnexpectedSubscription;
+                    try std.testing.expect(!seen[index]);
+                    seen[index] = true;
+                    if (stage == .initial) {
+                        try std.testing.expect(response.data == .blocks and response.data.blocks.neighbors != null);
+                    } else {
+                        try std.testing.expectEqual(.acknowledgement, std.meta.activeTag(response.data));
+                    }
+                    if (index == 2) {
+                        try std.testing.expectEqual(stage, .initial);
+                        try std.testing.expectEqual(@as(usize, 0), response.workbench_refs.?.len);
+                        continue;
+                    }
                     try std.testing.expect(response.workbench_revision > seen_revision);
                     updated_revision = response.workbench_revision;
                     try std.testing.expectEqual(@as(usize, if (stage == .retire) 0 else 1), response.workbench_refs.?.len);
                     if (stage != .retire) {
                         const bench = response.workbench_refs.?[0];
                         try std.testing.expectEqualDeep(id, bench.identity);
-                        try std.testing.expectEqual(if (stage == .register) workbench.Phase.enabled else .stopped, bench.record.phase);
+                        try std.testing.expectEqual(if (stage == .initial) workbench.Phase.enabled else .stopped, bench.record.phase);
                     }
-                    responses += 1;
                 }
             }
             packages.clearRetainingCapacity();
         }
-        try std.testing.expectEqual(@as(usize, 2), responses);
+        try std.testing.expectEqual([3]bool{ true, true, stage == .initial }, seen);
         seen_revision = updated_revision;
     }
     try std.testing.expectEqual(rules.BlockType.planks, readStateBlock(&service.worker_state, geometry.middle));

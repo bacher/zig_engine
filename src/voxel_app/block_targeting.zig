@@ -47,11 +47,7 @@ pub fn findTarget(world: *const World, position: Position, direction: Position, 
 /// Invalid reach limits produce no target and do not traverse the world.
 pub fn findTargetWithReach(world: *const World, position: Position, direction: Position, mode: Mode, max_reach: f64) @import("world.zig").ChunkNotReceivedError!?[3]u32 {
     const hit = (try castInternal(world, position, direction, mode == .putting, max_reach)) orelse return null;
-    const block = switch (mode) {
-        .removing => hit.block,
-        .putting => hit.placement orelse return null,
-    };
-    return if (withinReachWithLimit(world.layout, position, block, max_reach)) block else null;
+    return hit.terrainTarget(world.layout, position, mode, max_reach);
 }
 
 pub const Hit = struct {
@@ -59,6 +55,15 @@ pub const Hit = struct {
     /// The face-adjacent cell, absent for strictly interior starts or outside storage.
     placement: ?[3]u32,
     distance: f64,
+    planned: bool = false,
+
+    pub fn terrainTarget(self: Hit, layout: *const engine.WorldLayout, position: Position, mode: Mode, max_reach: f64) ?[3]u32 {
+        const block = switch (mode) {
+            .removing => self.block,
+            .putting => self.placement orelse return null,
+        };
+        return if (withinReachWithLimit(layout, position, block, max_reach)) block else null;
+    }
 };
 
 /// Walk voxel boundaries in distance order within the conservative ray limit,
@@ -72,6 +77,11 @@ pub fn cast(world: *const World, position: Position, direction: Position) @impor
 /// The returned hit still needs the edited cube's nearest-vertex reach check.
 pub fn castWithReach(world: *const World, position: Position, direction: Position, max_reach: f64) @import("world.zig").ChunkNotReceivedError!?Hit {
     return castInternal(world, position, direction, false, max_reach);
+}
+
+/// Placement can hit a full planned cell before it reaches physical geometry.
+pub fn castForMode(world: *const World, position: Position, direction: Position, mode: Mode) @import("world.zig").ChunkNotReceivedError!?Hit {
+    return castInternal(world, position, direction, mode == .putting, reach);
 }
 
 fn castInternal(world: *const World, position: Position, direction: Position, planned_targets: bool, max_reach: f64) @import("world.zig").ChunkNotReceivedError!?Hit {
@@ -131,7 +141,7 @@ fn castInternal(world: *const World, position: Position, direction: Position, pl
                 const display_pallet = workbench_occupancy == .pallet;
                 const physical_solid = cargo or display_pallet or try world.isBlockSolid(block);
                 if (planned_targets and !physical_solid and world.blueprints.targetAt(block) != null) {
-                    return .{ .block = block, .placement = block, .distance = distance };
+                    return .{ .block = block, .placement = block, .distance = distance, .planned = true };
                 }
                 if (physical_solid) {
                     var hit_distance = distance;

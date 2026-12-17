@@ -888,8 +888,13 @@ const Game = struct {
     fn blockHitInReach(game: *Game) ?block_targeting.Hit {
         const world = if (game.world) |*world| world else return null;
         const camera = (game.engine.active_scene orelse return null).camera;
-        const hit = (block_targeting.cast(world, camera.position, camera.forwardDirection()) catch return null) orelse return null;
-        return if (block_targeting.withinReach(world.layout, camera.position, hit.block)) hit else null;
+        return game.reachableContainerHit(block_targeting.cast(world, camera.position, camera.forwardDirection()) catch null);
+    }
+
+    fn reachableContainerHit(game: *Game, aim: ?block_targeting.Hit) ?block_targeting.Hit {
+        const hit = aim orelse return null;
+        const camera = game.engine.active_scene.?.camera;
+        return if (!hit.planned and block_targeting.withinReach(game.layout(), camera.position, hit.block)) hit else null;
     }
 
     fn warehouseActor(game: *Game) warehouse_commands.Actor {
@@ -2948,12 +2953,13 @@ const Game = struct {
         const world = if (game.world) |*world| world else return;
         interaction.finishReconciliation(world.pending_operations.items);
         const camera = game.engine.active_scene.?.camera;
-        const hit = game.blockHitInReach();
+        const mode = game.blockMode();
+        const aim = block_targeting.castForMode(world, camera.position, camera.forwardDirection(), mode) catch null;
+        const hit = game.reachableContainerHit(aim);
         // An existing hold owns the press until completion or cancellation.
         if (game.warehouse_tool.hold != null and game.updatePlayerWarehouseTool(hit)) return;
         if (game.updatePlayerWorkbenchTool(hit) or game.updatePlayerWarehouseTool(hit)) return;
-        const mode = game.blockMode();
-        const target = (block_targeting.findTarget(world, camera.position, camera.forwardDirection(), mode) catch null);
+        const target = if (aim) |value| value.terrainTarget(world.layout, camera.position, mode, block_targeting.reach) else null;
         if (interaction.requested) |source| {
             interaction.requested = null;
             // Observer edits may still be reconciling when returning to the player.
@@ -3054,16 +3060,17 @@ const Game = struct {
         if (!input.focused or input.focus_changed) return;
         const world = if (game.world) |*world| world else return;
         const camera = scene.camera;
-        if (game.blockHitInReach()) |hit| {
+        const mode = game.blockMode();
+        const aim = (block_targeting.castForMode(world, camera.position, camera.forwardDirection(), mode) catch return) orelse return;
+        if (game.reachableContainerHit(aim)) |hit| {
             const warehouse = world.warehouseOccupancy(hit.block);
             if (world.workbenchOccupancy(hit.block).target() != null or warehouse == .cargo or warehouse == .member) {
                 scene.highlighted_block = hit.block;
                 return;
             }
         }
-        const mode = game.blockMode();
         const material = game.heldMaterial() orelse game.selected_material;
-        const block = (block_targeting.findTarget(world, camera.position, camera.forwardDirection(), mode) catch return) orelse return;
+        const block = aim.terrainTarget(world.layout, camera.position, mode, block_targeting.reach) orelse return;
         if (mode == .removing) {
             scene.highlighted_block = block;
             return;
@@ -3101,7 +3108,12 @@ const Game = struct {
         const world = if (game.world) |*world| world else return;
         world.last_edit_result = null;
         const camera = game.engine.active_scene.?.camera;
-        if (game.blockHitInReach()) |hit| {
+        const mode: block_targeting.Mode = if (action == .place) .putting else .removing;
+        const aim = (block_targeting.castForMode(world, camera.position, camera.forwardDirection(), mode) catch {
+            if (DEBUG) std.debug.print("can't target block: chunks aren't received yet\n", .{});
+            return;
+        }) orelse return;
+        if (game.reachableContainerHit(aim)) |hit| {
             if (game.workbenchTarget(hit)) |target| {
                 const transfer = game.previewWorkbenchTransfer(target, if (action == .place) action.place else null) orelse return;
                 game.submitWorkbenchTransfer(transfer, null);
@@ -3109,13 +3121,7 @@ const Game = struct {
             }
             if (game.editWarehouseInView(hit, action)) return;
         }
-        const edited_block = (block_targeting.findTarget(world, camera.position, camera.forwardDirection(), switch (action) {
-            .remove => .removing,
-            .place => .putting,
-        }) catch {
-            if (DEBUG) std.debug.print("can't target block: chunks aren't received yet\n", .{});
-            return;
-        }) orelse return;
+        const edited_block = aim.terrainTarget(world.layout, camera.position, mode, block_targeting.reach) orelse return;
         if (action == .place) if (game.player) |*player| {
             if (terrain_collision.overlapsBlock(player.body, player.position, game.layout(), edited_block)) {
                 game.block_action_error.show(block_diagnostics.player_overlap_message, game.engine.time);
@@ -10330,6 +10336,82 @@ test "pending target placement preview uses the dedicated fulfillment identity" 
     game.updateBlockFocus();
     try std.testing.expectEqual(world_module.OperationStatus.inventory_mismatch, game.current_placement_preview.?.result.status);
     try std.testing.expectEqual(@as(usize, 0), ordinary_calls);
+}
+
+test "pending blueprint cell in front of a workbench wins placement in both control modes" {
+    const a = std.testing.allocator;
+    const runtime = @import("blueprint_runtime.zig");
+    for ([_]bool{ true, false }) |is_player| {
+        var fixture: StreamingTest = .{};
+        fixture.init();
+        defer fixture.deinit();
+        const game = &fixture.game;
+        const world = &game.world.?;
+        const input = StreamingTest.toolTarget();
+        const planned_cell = [3]u32{ input[0], input[1] - 2, input[2] };
+        fixture.camera.updatePosition(.{ 0.5, 0.5, 0.5 });
+        try world.insertChunk(test_layout.origin_chunk, WorldChunk.initEmpty());
+        try fixture.supportSandPlacement(planned_cell);
+        world.pending_operations.clearRetainingCapacity();
+        const bench: workbench_stream.Identity = .{ .world_session = 91, .id = 1 };
+        var buffer_state: workbench_production.State = .{ .recipe = .planks };
+        try std.testing.expect(buffer_state.depositInput(.tree_trunk));
+        _ = world.workbenches.acceptSession(bench.world_session);
+        const coords, _ = world_module.splitBlockCoords(input);
+        _ = try world.workbenches.installChunk(a, game.layout(), game.layout().encodeChunkCoords(coords), 1, 1, &.{.{
+            .identity = bench,
+            .revision = 1,
+            .npc_food_available = true,
+            .record = .{
+                .id = bench.id,
+                .geometry = .{ .middle = .{ input[0] + 2, input[1], input[2] }, .front = .south },
+                .phase = .stopped,
+                .production = buffer_state,
+            },
+        }});
+        var definition: runtime.SavedDefinition = .{
+            .id = 1,
+            .owner = game.player_id,
+            .name = try a.dupe(u8, "Log placement"),
+            .definition = .{ .size = .{ 1, 1, 1 }, .cells = try a.dupe(voxel_chunk_module.BlockType, &.{.tree_trunk}), .target_count = 1 },
+        };
+        defer definition.deinit(a);
+        try world.applyBlueprintChanges(&.{.{ .definition = definition }});
+        var instance = try world.blueprints.prepareInstance(a, game.layout(), 1, 1, game.player_id, planned_cell, 0);
+        defer instance.deinit(a);
+        try world.applyBlueprintChanges(&.{.{ .instance = instance }});
+
+        game.control_mode = if (is_player) .player else .spectator;
+        game.block_mode = .removing;
+        game.updateBlockFocus();
+        try std.testing.expectEqual(input, fixture.scene.highlighted_block.?);
+        handleMouseButtonPress(game, .{ .button = .right, .mods = .{} });
+        try std.testing.expectEqual(bench, game.workbench_tool.dialog.?.identity);
+        try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
+
+        game.block_mode = .putting;
+        game.selected_material = .tree_trunk;
+        if (is_player) game.block_interaction.inventory = .tree_trunk;
+        game.updateBlockFocus();
+        try std.testing.expectEqual(planned_cell, game.current_placement_preview.?.block);
+        try std.testing.expectEqual(.success, game.current_placement_preview.?.result.status);
+        handleMouseButtonPress(game, .{ .button = .left, .mods = .{} });
+        game.updateBlockTool();
+        if (is_player) {
+            try std.testing.expectEqual(null, game.workbench_tool.hold);
+            const hold = game.block_interaction.holding orelse return error.BlueprintPlacementHoldMissing;
+            try std.testing.expectEqual(planned_cell, hold.operation.block);
+            fixture.engine.frame_delta = player_interaction.placement_seconds;
+            game.updateBlockTool();
+            try std.testing.expectEqual(null, game.heldMaterial());
+        }
+        try std.testing.expectEqual(@as(usize, 1), world.pending_operations.items.len);
+        const operation = world.pending_operations.items[0].operation;
+        try std.testing.expectEqual(planned_cell, operation.block);
+        try std.testing.expectEqual(instance.id, operation.blueprint.?.instance_id);
+        try std.testing.expectEqual(voxel_chunk_module.BlockType.tree_trunk, world.physicalBlock(planned_cell).?);
+        try std.testing.expectEqualDeep(buffer_state, world.workbenches.record(bench).?.production);
+    }
 }
 
 test "construction support gap invalidates cached placement success while its target remains known" {
