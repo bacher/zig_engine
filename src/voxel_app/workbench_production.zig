@@ -12,11 +12,17 @@ pub const Food = union(enum) {
     unlimited,
     limited: u64,
 
-    pub fn canPay(self: Food, cost: u32) bool {
+    pub fn canPay(self: Food, cost: u64) bool {
         return switch (self) {
             .unlimited => true,
             .limited => |available| available >= cost,
         };
+    }
+
+    pub fn pay(self: *Food, cost: u64) bool {
+        if (!self.canPay(cost)) return false;
+        if (self.* == .limited) self.limited -= cost;
+        return true;
     }
 };
 
@@ -31,6 +37,24 @@ pub const Recipe = struct {
             .player => self.player_duration_ms,
             .npc => 3 * self.player_duration_ms,
         };
+    }
+
+    pub fn hasSingleInputUnit(self: Recipe) bool {
+        return self.inputs.len == 1 and self.inputs[0].count == 1;
+    }
+
+    fn npcStartAllowance(self: Recipe) u64 {
+        return @min(5_000, self.durationMilliseconds(.npc) / 2);
+    }
+
+    pub fn startAfterArrival(self: Recipe, accepted: Time, arrived: Time) Time {
+        std.debug.assert(self.hasSingleInputUnit() and Time.order(arrived, accepted) != .gt);
+        const allowance = self.npcStartAllowance();
+        const earliest: Time = if (accepted.milliseconds >= allowance)
+            .{ .milliseconds = accepted.milliseconds - allowance, .sub_ms_ns = accepted.sub_ms_ns }
+        else
+            .{};
+        return Time.max(arrived, earliest);
     }
 };
 
@@ -118,6 +142,13 @@ fn requiredUnits(quantities: []const Quantity, material: BlockType) u8 {
     return 0;
 }
 
+pub fn isProduct(material: BlockType) bool {
+    for (std.enums.values(RecipeId)) |id| {
+        if (requiredUnits(id.recipe().products, material) != 0) return true;
+    }
+    return false;
+}
+
 fn projectedInputFits(inputs: []const Quantity, present: *const Buffer, promised: *const Buffer, added: ?BlockType) bool {
     const split_evenly = inputs.len == 2 and inputs[0].count == 1 and inputs[1].count == 1;
     var matching: u8 = 0;
@@ -146,10 +177,9 @@ fn batchDeadline(recipe: Recipe, worker: Worker, accepted: Time, started: Time) 
         .lt => return null,
         .gt => {
             // The caller identifies the simple predecessor. Bound the assigned time at admission.
-            if (worker != .npc or recipe.inputs.len != 1 or recipe.inputs[0].count != 1) return null;
+            if (worker != .npc or !recipe.hasSingleInputUnit()) return null;
             var latest_acceptance = started;
-            const allowance: u64 = @min(5_000, recipe.durationMilliseconds(worker) / 2);
-            latest_acceptance.advance(allowance * std.time.ns_per_ms);
+            latest_acceptance.advance(recipe.npcStartAllowance() * std.time.ns_per_ms);
             if (Time.order(accepted, latest_acceptance) == .gt) return null;
         },
         .eq => {},
@@ -194,12 +224,9 @@ pub const State = struct {
         const inputs = recipe.recipe().inputs;
         if (!projectedInputFits(inputs, &self.input, &self.inbound, null)) return false;
         for (inputs) |input| if (self.inbound.count(input.material) > input.count) return false;
-        for (self.output.items()) |item| {
-            for (std.enums.values(RecipeId)) |id| {
-                if (requiredUnits(id.recipe().products, item) != 0) break;
-            } else return false;
-        }
-        if (self.outbound_count != 0 and self.next_outbound.milliseconds < outbound_interval_ms) return false;
+        for (self.output.items()) |item| if (!isProduct(item)) return false;
+        if (self.next_outbound.milliseconds < outbound_interval_ms and
+            (self.outbound_count != 0 or Time.order(self.next_outbound, .{}) != .eq)) return false;
         if (self.batch) |batch| {
             if (batch.recipe != recipe or !batch.valid()) return false;
             if (batch.waiting_for_output and batch.products.len + self.output.len <= buffer_capacity) return false;
@@ -281,7 +308,10 @@ pub const State = struct {
                 std.debug.assert(consumed);
             }
         }
-        if (worker == .npc and food.* == .limited) food.limited -= recipe.npc_food;
+        if (worker == .npc) {
+            const paid = food.pay(recipe.npc_food);
+            std.debug.assert(paid);
+        }
         self.batch = .{ .recipe = id, .worker = worker, .products = products, .accepted = accepted, .started = started, .deadline = due };
         return true;
     }

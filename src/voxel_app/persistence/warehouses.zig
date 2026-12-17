@@ -7,6 +7,7 @@ const deliveries = @import("../warehouse_deliveries.zig");
 const quarry_jobs = @import("../quarry_jobs.zig");
 const construction_jobs = @import("../construction_jobs.zig");
 const warehouse_haul_jobs = @import("../warehouse_haul_jobs.zig");
+const workbench_jobs = @import("../workbench_jobs.zig");
 const balance = @import("../warehouse_balance.zig");
 const balance_state = @import("../warehouse_balance_state.zig");
 pub const Limits = struct {
@@ -135,7 +136,7 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
     defer a.free(tasks);
     const bytes = try a.alloc(u8, size);
     errdefer a.free(bytes);
-    @memcpy(bytes[0..8], "ZGWARE07");
+    @memcpy(bytes[0..8], "ZGWARE08");
     var pos: usize = 8;
     format.put(u64, bytes, &pos, state.next_id);
     format.put(u64, bytes, &pos, state.revision);
@@ -163,7 +164,13 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
     for (tasks) |id| {
         const task = state.delivery_state.records.get(id).?;
         format.put(u64, bytes, &pos, task.id);
-        format.put(u8, bytes, &pos, if (task.warehouseHaulSchedule() != null) 3 else if (task.constructionSchedule() != null) 2 else if (task.quarrySchedule() != null) 1 else 0);
+        format.put(u8, bytes, &pos, switch (task.work) {
+            .transfer => 0,
+            .quarry => 1,
+            .construction => 2,
+            .warehouse_haul => 3,
+            .workbench_haul => if (task.intent.source.kind == .warehouse) 4 else 5,
+        });
         putIdentity(bytes, &pos, task.intent.source);
         putIdentity(bytes, &pos, task.intent.destination);
         format.put(u8, bytes, &pos, @backingInt(task.intent.material));
@@ -183,7 +190,7 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
             inline for (.{ "dispatch_ms", "arrival_ms", "finish_ms", "food_cost" }) |field| format.put(u64, bytes, &pos, @field(job, field));
             @memset(bytes[pos..][0 .. payload_size - construction_size], 0);
             pos += payload_size - construction_size;
-        } else if (task.warehouseHaulSchedule()) |job| {
+        } else if (task.timedHaulSchedule()) |job| {
             for (job.pickup) |coordinate| format.put(u32, bytes, &pos, coordinate);
             for (job.dropoff) |coordinate| format.put(u32, bytes, &pos, coordinate);
             inline for (.{ "dispatch_ms", "arrival_ms", "food_cost" }) |field| format.put(u64, bytes, &pos, @field(job, field));
@@ -218,6 +225,7 @@ fn readBool(reader: *format.Reader) !bool {
 const Header = struct {
     has_roles: bool,
     has_warehouse_hauls: bool,
+    has_workbench_hauls: bool = false,
     next_id: u64,
     revision: u64,
     delivery_next_id: u64,
@@ -231,11 +239,13 @@ const Header = struct {
     fn read(reader: *format.Reader, limits: Limits) !Header {
         if (reader.bytes.len > limits.max_bytes) return error.Capacity;
         const magic = try reader.take(8);
-        const has_pairs = std.mem.eql(u8, magic, "ZGWARE07");
+        const has_workbench_hauls = std.mem.eql(u8, magic, "ZGWARE08");
+        const has_pairs = has_workbench_hauls or std.mem.eql(u8, magic, "ZGWARE07");
         const warehouse_size: usize = if (has_pairs or std.mem.eql(u8, magic, "ZGWARE06")) record_size else if (std.mem.eql(u8, magic, "ZGWARE05")) role_record_size else if (std.mem.eql(u8, magic, "ZGWARE04")) legacy_record_size else return error.InvalidWarehouse;
         var self: Header = .{
             .has_roles = warehouse_size >= role_record_size,
             .has_warehouse_hauls = warehouse_size == record_size,
+            .has_workbench_hauls = has_workbench_hauls,
             .next_id = try reader.int(u64),
             .revision = try reader.int(u64),
             .delivery_next_id = try reader.int(u64),
@@ -330,12 +340,22 @@ fn readWarehouse(reader: *format.Reader, session: u64, header: Header) !model.Re
 fn readDelivery(reader: *format.Reader, session: u64, header: Header) !deliveries.Delivery {
     const id = try reader.int(u64);
     const kind = try reader.int(u8);
-    if (kind > (if (header.has_warehouse_hauls) @as(u8, 3) else 2)) return error.InvalidWarehouse;
+    const max_kind: u8 = if (header.has_workbench_hauls) 5 else if (header.has_warehouse_hauls) 3 else 2;
+    if (kind > max_kind) return error.InvalidWarehouse;
     var source = try readIdentity(reader, session);
-    if (kind == 1) source.kind = .quarry;
+    switch (kind) {
+        1 => source.kind = .quarry,
+        5 => source.kind = .workbench,
+        else => {},
+    }
     var destination = try readIdentity(reader, session);
-    if (kind == 2) destination.kind = .construction;
-    if ((kind != 1 and source.id >= header.next_id) or (kind != 2 and destination.id >= header.next_id) or source.eql(destination)) return error.InvalidWarehouse;
+    switch (kind) {
+        2 => destination.kind = .construction,
+        4 => destination.kind = .workbench,
+        else => {},
+    }
+    if ((source.kind == .warehouse and source.id >= header.next_id) or
+        (destination.kind == .warehouse and destination.id >= header.next_id) or source.eql(destination)) return error.InvalidWarehouse;
     const material = try readMaterial(reader);
     const quantity = try reader.int(u16);
     var task: deliveries.Delivery = .{ .id = id, .intent = .{ .source = source, .destination = destination, .material = material, .quantity = quantity }, .cargo = try reader.int(u16), .remaining_promise = try reader.int(u16) };
@@ -361,13 +381,13 @@ fn readDelivery(reader: *format.Reader, session: u64, header: Header) !deliverie
         inline for (.{ "dispatch_ms", "arrival_ms", "finish_ms", "food_cost" }) |field| @field(job, field) = try reader.int(u64);
         if (!std.mem.allEqual(u8, try reader.take(payload_size - construction_size), 0)) return error.InvalidWarehouse;
         task.work = .{ .construction = job };
-    } else if (kind == 3) {
+    } else if (kind >= 3) {
         var job: warehouse_haul_jobs.Schedule = undefined;
         for (&job.pickup) |*coordinate| coordinate.* = try reader.int(u32);
         for (&job.dropoff) |*coordinate| coordinate.* = try reader.int(u32);
         inline for (.{ "dispatch_ms", "arrival_ms", "food_cost" }) |field| @field(job, field) = try reader.int(u64);
         if (!std.mem.allEqual(u8, try reader.take(payload_size - warehouse_haul_size), 0)) return error.InvalidWarehouse;
-        task.work = .{ .warehouse_haul = job };
+        task.work = if (kind == 3) .{ .warehouse_haul = job } else .{ .workbench_haul = job };
     } else if (!std.mem.allEqual(u8, try reader.take(payload_size), 0)) return error.InvalidWarehouse;
     return task;
 }
@@ -547,6 +567,16 @@ pub fn validate(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cell,
             if (task.id <= previous) return error.InvalidWarehouse;
             previous = task.id;
             try task.validate(header.delivery_next_id);
+            if (task.workbenchHaulSchedule()) |job| {
+                const direction = task.intent.workbenchDirection().?;
+                const inbound = direction == .inbound;
+                const warehouse = findWarehouse(records, if (inbound) task.intent.source else task.intent.destination) orelse return error.MissingWarehouse;
+                if (warehouse.record.material != task.intent.material) return error.InvalidMaterial;
+                try workbench_jobs.validateWarehouseLeg(world_size, warehouse.record.geometry, direction, job);
+                warehouse.obligations = std.math.add(u32, warehouse.obligations, 1) catch return error.InvalidObligations;
+                if (!inbound) warehouse.incoming = std.math.add(u32, warehouse.incoming, task.remaining_promise) catch return error.InvalidObligations;
+                continue;
+            }
             if (task.constructionSchedule()) |job| {
                 try job.validate(world_size);
                 targets[target_index] = .{ .site = task.intent.destination.id, .lifetime = task.intent.destination.lifetime, .cell_index = job.cell_index };
@@ -696,7 +726,7 @@ test "warehouse role codec reads legacy Normal and rejects unknown role bytes" {
     try std.testing.expectEqual(model.Role.normal, restored.records.get(second.identity.id).?.role);
     const upgraded = try encodeState(a, &restored, .{});
     defer a.free(upgraded);
-    try std.testing.expectEqualSlices(u8, "ZGWARE07", upgraded[0..8]);
+    try std.testing.expectEqualSlices(u8, "ZGWARE08", upgraded[0..8]);
     var reopened = try decodeState(a, upgraded, state.world_size, 9, .{});
     defer reopened.deinit(a);
     _ = try reopened.handover(1);
@@ -762,7 +792,7 @@ fn warehouseHaulRoundtrip(a: std.mem.Allocator) !void {
     const bytes = try encodeState(a, &state, .{});
     defer a.free(bytes);
     try std.testing.expectEqual(header_size + 2 * record_size + delivery_size, bytes.len);
-    try std.testing.expectEqualSlices(u8, "ZGWARE07", bytes[0..8]);
+    try std.testing.expectEqualSlices(u8, "ZGWARE08", bytes[0..8]);
     try std.testing.expectEqual(@as(u8, 3), bytes[header_size + 2 * record_size + 8]);
     try std.testing.expect(std.mem.allEqual(u8, bytes[bytes.len - 26 ..], 0));
     try validate(a, bytes, state.world_size, .{});
@@ -907,7 +937,7 @@ test "warehouse haul codec rejects malformed custody coordinates travel cooldown
     const task = header_size + 2 * record_size;
     const payload = task + 48;
     for ([_]struct { offset: usize, value: u8, expected: anyerror }{
-        .{ .offset = task + 8, .value = 4, .expected = error.InvalidWarehouse },
+        .{ .offset = task + 8, .value = 6, .expected = error.InvalidWarehouse },
         .{ .offset = task + 42, .value = 2, .expected = error.InvalidDeliveryState },
         .{ .offset = task + 44, .value = 0, .expected = error.InvalidDeliveryState },
         .{ .offset = task + 46, .value = 0, .expected = error.InvalidDeliveryState },
@@ -1007,7 +1037,7 @@ fn quarryRoundtrip(a: std.mem.Allocator, malformed_checks: bool) !void {
         const malformed = try a.dupe(u8, bytes);
         defer a.free(malformed);
         const start = header_size + record_size;
-        malformed[start + 8] = 4; // Unknown delivery kind.
+        malformed[start + 8] = 6; // Unknown delivery kind.
         try std.testing.expectError(error.InvalidWarehouse, decodeState(a, malformed, state.world_size, 9, .{}));
         @memcpy(malformed, bytes);
         malformed[start + 48] = @backingInt(model.BlockType.water);
@@ -1060,7 +1090,7 @@ fn constructionRoundtrip(a: std.mem.Allocator) !void {
     const bytes = try encodeState(a, &state, .{});
     defer a.free(bytes);
     try std.testing.expectEqual(header_size + record_size + delivery_size, bytes.len);
-    try std.testing.expectEqualSlices(u8, "ZGWARE07", bytes[0..8]);
+    try std.testing.expectEqualSlices(u8, "ZGWARE08", bytes[0..8]);
     try std.testing.expectEqual(@as(u8, 2), bytes[header_size + record_size + 8]);
     try std.testing.expect(std.mem.allEqual(u8, bytes[bytes.len - 14 ..], 0));
     try validate(a, bytes, state.world_size, .{});
@@ -1113,6 +1143,72 @@ fn expectImageError(expected: anyerror, bytes: []const u8, world_size: model.Cel
     try std.testing.expectError(expected, decodeState(std.testing.allocator, bytes, world_size, 9, .{}));
 }
 
+fn workbenchFreightRoundtrip(a: std.mem.Allocator, malformed_checks: bool) !void {
+    var state = model.State.init(7, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    const source = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 10, 20, 34 }, .{ 1, 1 }), .crushed_stone);
+    const destination = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 12, 22, 38 }, .{ 1, 1 }), .plain_concrete);
+    const bench: model.Identity = .{ .world_session = 7, .kind = .workbench, .id = 109, .lifetime = 109 };
+    const geometry: @import("../workbench_registration.zig").Geometry = .{ .middle = .{ 70, 20, 40 }, .front = .north };
+    try state.getPtr(source.identity).?.put(.crushed_stone, 1);
+    const inbound = try state.prepareWorkbenchHaulDelivery(a, 1, source.identity, bench, .crushed_stone, geometry, 100);
+    state.commitWorkbenchHaulDelivery(inbound);
+    const outbound = try state.prepareWorkbenchHaulDelivery(a, 2, bench, destination.identity, .plain_concrete, geometry, 200);
+    state.commitWorkbenchHaulDelivery(outbound);
+    _ = try state.getPtr(destination.identity).?.setEnabled(false);
+
+    const bytes = try encodeState(a, &state, .{});
+    defer a.free(bytes);
+    try std.testing.expectEqual(try encodedSize(2, 2), bytes.len);
+    try std.testing.expectEqualSlices(u8, "ZGWARE08", bytes[0..8]);
+    const inbound_start = header_size + 2 * record_size;
+    const outbound_start = inbound_start + delivery_size;
+    try std.testing.expectEqual(@as(u8, 4), bytes[inbound_start + 8]);
+    try std.testing.expectEqual(@as(u8, 5), bytes[outbound_start + 8]);
+    try validate(a, bytes, state.world_size, .{});
+    var restored = try decodeState(a, bytes, state.world_size, 8, .{});
+    defer restored.deinit(a);
+    for ([_]deliveries.Delivery{ inbound, outbound }) |delivery| {
+        var expected = delivery;
+        expected.intent.source.world_session = 8;
+        expected.intent.destination.world_session = 8;
+        try std.testing.expectEqualDeep(expected, restored.delivery_state.records.get(expected.id).?);
+    }
+    try std.testing.expectEqual(@as(usize, 2), restored.haul_work.deadlines.items.len);
+    try std.testing.expectEqual(@as(u32, 1), restored.records.get(source.identity.id).?.obligations);
+    try std.testing.expectEqual(@as(u32, 1), restored.records.get(destination.identity.id).?.obligations);
+    try std.testing.expectEqual(@as(u16, 1), restored.records.get(destination.identity.id).?.incoming);
+
+    if (malformed_checks) {
+        const scratch = try preparationMemoryBound(bytes, .{});
+        var meter = @import("budget.zig").Budget.init(a, scratch);
+        try validate(meter.allocator(), bytes, state.world_size, .{});
+        try std.testing.expectEqual(@as(usize, 0), meter.stats().used);
+        const changed = try a.dupe(u8, bytes);
+        defer a.free(changed);
+        @memcpy(changed[0..8], "ZGWARE07");
+        try expectImageError(error.InvalidWarehouse, changed, state.world_size);
+        for ([_]struct { offset: usize, expected: anyerror }{
+            .{ .offset = inbound_start + 33, .expected = error.InvalidDeliveryState }, // Bench lifetime.
+            .{ .offset = inbound_start + 46, .expected = error.InvalidDeliveryState }, // Input promise.
+            .{ .offset = inbound_start + 80, .expected = error.InvalidJobSchedule }, // Arrival.
+            .{ .offset = outbound_start + 33, .expected = error.MissingWarehouse }, // Warehouse lifetime.
+            .{ .offset = outbound_start + 88, .expected = error.InvalidJobSchedule }, // Food.
+            .{ .offset = outbound_start + 121, .expected = error.InvalidWarehouse }, // Padding.
+            .{ .offset = header_size + record_size + 35, .expected = error.InvalidObligations }, // Warehouse promise.
+        }) |fault| {
+            @memcpy(changed, bytes);
+            changed[fault.offset] ^= 1;
+            try expectImageError(fault.expected, changed, state.world_size);
+        }
+    }
+}
+
+test "workbench freight codec preserves both typed legs within the existing delivery and scratch bounds" {
+    try workbenchFreightRoundtrip(std.testing.allocator, true);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, workbenchFreightRoundtrip, .{false});
+}
+
 test "construction job codec rejects malformed tags custody coordinates directional costs deadlines padding and refund capacity" {
     const a = std.testing.allocator;
     var state = try constructionFixture(a);
@@ -1124,7 +1220,7 @@ test "construction job codec rejects malformed tags custody coordinates directio
     const task = header_size + record_size;
     const payload = task + 48;
     for ([_]struct { offset: usize, value: u8, expected: anyerror }{
-        .{ .offset = task + 8, .value = 4, .expected = error.InvalidWarehouse },
+        .{ .offset = task + 8, .value = 6, .expected = error.InvalidWarehouse },
         .{ .offset = task + 42, .value = 2, .expected = error.InvalidDeliveryState },
         .{ .offset = task + 44, .value = 0, .expected = error.InvalidDeliveryState },
         .{ .offset = task + 46, .value = 1, .expected = error.InvalidDeliveryState },

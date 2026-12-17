@@ -2912,9 +2912,9 @@ Q12 selects derived per-chunk WarehouseId/registration/bounds entries over the f
 with at most eight entries per warehouse. They hold no independent stock or active-count
 copy. Client snapshots and layout/collision/GPU caches remain derived. Spatial claims retain
 multiple owners of shared clearance and retire each independently; no per-air-cell record
-is prescribed. World format 8 introduced explicit warehouse records. Current format 19
-uses `ZGWARE07` for roles, active quarry/construction/warehouse-haul deliveries, source
-dispatch deadlines and durable normal-pair directions. It retains format 14's quarry modes
+is prescribed. World format 8 introduced explicit warehouse records. Current format 22
+uses `ZGWARE08` for roles, active quarry, construction, warehouse and workbench deliveries,
+warehouse dispatch deadlines and durable normal-pair directions. It retains format 14's quarry modes
 in the zone domain. [The persistence format](../formats/world-persistence-v1.md) defines
 the current wire layout independently of native layout.
 

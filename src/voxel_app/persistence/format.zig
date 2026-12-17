@@ -3,9 +3,9 @@ const std = @import("std");
 const generation_settings = @import("../generation_settings.zig");
 const workbenches = @import("workbenches.zig");
 pub const WorldTime = @import("../world_clock.zig").Time;
-// Version 21 adds cement and plain concrete, including in quarry cell records.
+// Version 22 adds timed workbench freight in the warehouse image.
 // Readable versions 16–18 default absent normal pairs to idle.
-pub const current_write_version: u32 = 21;
+pub const current_write_version: u32 = 22;
 pub const minimum_readable_version: u32 = 16;
 pub const Uuid = [16]u8;
 pub const Digest = [32]u8;
@@ -266,7 +266,7 @@ pub fn decodeGlobal(bytes: []const u8) Error!WorldTime {
     const schema = try r.int(u16);
     switch (schema) {
         2 => if (bytes.len != global_size) return error.InvalidFormat,
-        workbenches.legacy_global_version, global_workbench_version => {
+        workbenches.legacy_global_version, workbenches.production_global_version, global_workbench_version => {
             const reader = workbenches.Reader.init(bytes[global_size..]) catch return error.InvalidFormat;
             if (reader.schema != schema) return error.InvalidFormat;
         },

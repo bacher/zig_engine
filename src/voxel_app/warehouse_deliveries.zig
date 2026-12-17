@@ -6,6 +6,7 @@ pub const BlockType = @import("engine").voxel_chunk.BlockType;
 pub const quarry_jobs = @import("quarry_jobs.zig");
 pub const construction_jobs = @import("construction_jobs.zig");
 pub const warehouse_haul_jobs = @import("warehouse_haul_jobs.zig");
+const workbench_jobs = @import("workbench_jobs.zig");
 
 /// Combined worldwide accepted cargo/work capacity. Storage and nonpersistent
 /// authority share this default; containers still grow only with actual work.
@@ -16,6 +17,12 @@ pub const Intent = struct {
     destination: Identity,
     material: BlockType,
     quantity: u16,
+
+    pub fn workbenchDirection(self: Intent) ?workbench_jobs.Direction {
+        if (self.source.kind == .warehouse and self.destination.kind == .workbench) return .inbound;
+        if (self.source.kind == .workbench and self.destination.kind == .warehouse) return .outbound;
+        return null;
+    }
 };
 
 pub const Delivery = struct {
@@ -23,11 +30,31 @@ pub const Delivery = struct {
     intent: Intent,
     cargo: u16,
     remaining_promise: u16,
-    work: union(enum) { transfer, quarry: quarry_jobs.Schedule, construction: construction_jobs.Schedule, warehouse_haul: warehouse_haul_jobs.Schedule } = .transfer,
+    work: union(enum) {
+        transfer,
+        quarry: quarry_jobs.Schedule,
+        construction: construction_jobs.Schedule,
+        warehouse_haul: warehouse_haul_jobs.Schedule,
+        workbench_haul: warehouse_haul_jobs.Schedule,
+    } = .transfer,
 
     pub fn warehouseHaulSchedule(self: Delivery) ?warehouse_haul_jobs.Schedule {
         return switch (self.work) {
             .warehouse_haul => |schedule| schedule,
+            else => null,
+        };
+    }
+
+    pub fn workbenchHaulSchedule(self: Delivery) ?warehouse_haul_jobs.Schedule {
+        return switch (self.work) {
+            .workbench_haul => |schedule| schedule,
+            else => null,
+        };
+    }
+
+    pub fn timedHaulSchedule(self: Delivery) ?warehouse_haul_jobs.Schedule {
+        return switch (self.work) {
+            .warehouse_haul, .workbench_haul => |schedule| schedule,
             else => null,
         };
     }
@@ -48,16 +75,19 @@ pub const Delivery = struct {
 
     pub fn validate(self: Delivery, next_id: u64) Error!void {
         if (self.id == 0 or self.id >= next_id or self.intent.quantity == 0 or !self.intent.material.canStoreInWarehouse()) return error.InvalidDeliveryState;
-        if ((self.intent.source.kind == .quarry) != (self.work == .quarry) or
-            (self.intent.source.kind != .quarry and self.intent.source.kind != .warehouse) or
-            (self.intent.destination.kind == .construction) != (self.work == .construction) or
-            (self.intent.destination.kind != .warehouse and self.intent.destination.kind != .construction)) return error.InvalidDeliveryState;
-        if (self.work == .quarry) {
-            if (self.intent.quantity != 1 or self.intent.source.lifetime != self.intent.source.id) return error.InvalidDeliveryState;
+        if (self.work != .transfer and self.intent.quantity != 1) return error.InvalidDeliveryState;
+        const source = self.intent.source;
+        const destination = self.intent.destination;
+        switch (self.work) {
+            .transfer, .warehouse_haul => if (source.kind != .warehouse or destination.kind != .warehouse) return error.InvalidDeliveryState,
+            .quarry => if (source.kind != .quarry or destination.kind != .warehouse or source.lifetime != source.id) return error.InvalidDeliveryState,
+            .construction => if (source.kind != .warehouse or destination.kind != .construction) return error.InvalidDeliveryState,
+            .workbench_haul => {
+                const direction = self.intent.workbenchDirection() orelse return error.InvalidDeliveryState;
+                const bench = if (direction == .inbound) destination else source;
+                if (bench.lifetime != bench.id) return error.InvalidDeliveryState;
+            },
         }
-        if (self.work == .construction and self.intent.quantity != 1) return error.InvalidDeliveryState;
-        if (self.work == .warehouse_haul and (self.intent.quantity != 1 or
-            self.intent.source.kind != .warehouse or self.intent.destination.kind != .warehouse)) return error.InvalidDeliveryState;
         if (self.cargo != self.intent.quantity or self.remaining_promise != (if (self.work == .construction) @as(u16, 0) else self.intent.quantity)) return error.InvalidDeliveryState;
     }
 };

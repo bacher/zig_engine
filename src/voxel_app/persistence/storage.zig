@@ -1401,12 +1401,12 @@ test "workbench production global survives clock-only commits WAL reopen and com
     try std.testing.expectEqualSlices(u8, legacy[format.global_size..], f.store.global[format.global_size..]);
 
     var prior = try workbench_records.Reader.init(f.store.global[format.global_size..]);
-    var record = (try prior.next(&layout)).?;
+    var record = (try prior.next(&layout)).?.record;
     try std.testing.expectEqual(@as(workbench.Id, 7), prior.max_id);
     try std.testing.expectEqual(@as(workbench.Id, 4), record.id);
     try std.testing.expectEqual(workbench.Front.east, record.geometry.front);
     try std.testing.expectEqualDeep(production.State{}, record.production);
-    try std.testing.expectEqual(@as(?workbench.Record, null), try prior.next(&layout));
+    try std.testing.expectEqual(@as(?workbench_records.Snapshot, null), try prior.next(&layout));
 
     try std.testing.expect(try record.production.selectRecipe(true, .planks));
     try std.testing.expect(record.production.depositInput(.tree_trunk));
@@ -1417,7 +1417,7 @@ test "workbench production global survives clock-only commits WAL reopen and com
     defer state.deinit(a);
     try state.restoreEntry(a, &layout, record);
     state.max_id = prior.max_id;
-    const upgrade = try workbench_records.encode(a, started, &state);
+    const upgrade = try workbench_records.encode(a, started, &state, &.{});
     defer a.free(upgrade);
     try f.store.beginSnapshot(3, upgrade, &.{}, 0, 0);
     try f.reopen(); // The uncommitted production cut must not overwrite the registration.
@@ -1438,7 +1438,7 @@ test "workbench production global survives clock-only commits WAL reopen and com
     try f.store.compact();
     try f.reopen();
     var reader = try workbench_records.Reader.init(f.store.global[format.global_size..]);
-    try std.testing.expectEqualDeep(record, (try reader.next(&layout)).?);
+    try std.testing.expectEqualDeep(record, (try reader.next(&layout)).?.record);
     try std.testing.expectEqualDeep(due, try format.decodeGlobal(f.store.global));
 }
 
@@ -1608,8 +1608,8 @@ test "warehouse balance direction survives torn WAL uncertain commit and compact
     try std.testing.expectEqual(@as(u32, 1), restored.delivery_state.records.count());
 }
 
-test "warehouse legacy versions sixteen through eighteen survive retained images newer WAL and role rewrite" {
-    for ([_]u32{ 16, 17, 18 }) |legacy_version| {
+test "warehouse legacy versions sixteen through twenty-one survive retained images newer WAL and role rewrite" {
+    for ([_]u32{ 16, 17, 18, 19, 20, 21 }) |legacy_version| {
         const a = std.testing.allocator;
         const warehouse = @import("../warehouse_state.zig");
         var model = io.Model.init(a);
@@ -1624,15 +1624,21 @@ test "warehouse legacy versions sixteen through eighteen survive retained images
         const current = try warehouse_records.encodeState(a, &state, .{});
         defer a.free(current);
         const warehouse_bytes: usize = if (legacy_version == 16) 51 else if (legacy_version == 17) 52 else 60;
-        const legacy = try a.alloc(u8, 48 + warehouse_bytes);
+        const header_bytes: usize = if (legacy_version < 19) 48 else 53;
+        const legacy = try a.alloc(u8, header_bytes + warehouse_bytes);
         defer a.free(legacy);
-        @memcpy(legacy[0..48], current[0..48]);
-        @memcpy(legacy[48..], current[53..][0..warehouse_bytes]);
-        @memcpy(legacy[0..8], if (legacy_version == 16) "ZGWARE04" else if (legacy_version == 17) "ZGWARE05" else "ZGWARE06");
+        @memcpy(legacy[0..header_bytes], current[0..header_bytes]);
+        @memcpy(legacy[header_bytes..], current[53..][0..warehouse_bytes]);
+        @memcpy(legacy[0..8], switch (legacy_version) {
+            16 => "ZGWARE04",
+            17 => "ZGWARE05",
+            18 => "ZGWARE06",
+            else => "ZGWARE07",
+        });
         try f.store.beginSnapshotWithSimulation(1, f.store.global, &.{}, 0, 0, &.{}, &.{}, legacy);
         _ = try f.store.commitSnapshot();
         try f.store.compact();
-        // All other component encodings are shared by versions 16 through 19.
+        // This fixture uses only component encodings shared by all tested versions.
         var version_bytes: [4]u8 = undefined;
         std.mem.writeInt(u32, &version_bytes, legacy_version, .little);
         try f.store.base.write(&version_bytes, 8);

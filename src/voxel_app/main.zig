@@ -13916,3 +13916,38 @@ test "cargo render Game time-only projection respects slowdown pause and late co
         try std.testing.expectEqual(@as(usize, 0), game.cargo_render_instances.items.len);
     }
 }
+
+test "cargo render shows both workbench freight materials moving through a middle region of the wrapped route" {
+    const T = CargoGameTest;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const warehouse: T.stream.ObjectIdentity = .{ .world_session = 71, .kind = .warehouse, .id = 2, .lifetime = 20 };
+    const bench: T.stream.ObjectIdentity = .{ .world_session = 71, .kind = .workbench, .id = 2, .lifetime = 2 };
+    const west: [3]u32 = .{ 91, 10, 49 };
+    const east: [3]u32 = .{ 11, 10, 49 };
+    for ([_]bool{ true, false }) |inbound| {
+        var fixture: StreamingTest = .{};
+        fixture.initWithLayout(&layout);
+        defer fixture.deinit();
+        const game = &fixture.game;
+        const material: voxel_chunk_module.BlockType = if (inbound) .crushed_stone else .plain_concrete;
+        const record: T.stream.Record = .{
+            .identity = .{ .world_session = 71, .id = 1 },
+            .material = material,
+            .quantity = 1,
+            .cargo = 1,
+            .status = .accepted,
+            .work = .{ .workbench_haul = .{
+                .source = if (inbound) warehouse else bench,
+                .destination = if (inbound) bench else warehouse,
+                .pickup = if (inbound) west else east,
+                .dropoff = if (inbound) east else west,
+                .dispatch_ms = 1_000,
+                .arrival_ms = 25_000,
+            } },
+        };
+        try T.baseline(&fixture, record, .{ .time = .{ .milliseconds = if (inbound) 7_000 else 10_000 }, .paused = true, .serial = 1 });
+        try T.expectOnlyAt(game, material, .{ if (inbound) 103.5 else 121.5, 10.5, 49.5 });
+        try T.timePackage(game, .{ .time = .{ .milliseconds = if (inbound) 16_000 else 19_000 }, .paused = true, .serial = 2 });
+        try T.expectOnlyAt(game, material, .{ if (inbound) 121.5 else 103.5, 10.5, 49.5 });
+    }
+}

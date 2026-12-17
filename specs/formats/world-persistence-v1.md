@@ -3,7 +3,7 @@
 This is the normative format reference for the
 [world-persistence feature spec](../features/world-persistence.md). It contains the existing
 binary layouts, encoding rules, compatibility policy, checksums, and metadata bounds
-for current format 21. Formats 16–20 remain readable; formats 1–15 are rejected as
+for current format 22. Formats 16–21 remain readable. Formats 1–15 are rejected as
 incompatible development worlds.
 Version 16 adds timed warehouse-to-construction deliveries in the warehouse image.
 Version 15 replaces the contiguous completed-delivery frontier with a sparse active
@@ -71,7 +71,7 @@ range, with actual decoding support for every accepted version. These are distin
 snapshot sequences, world ticks, and generator versions. The minimum is an engine support
 policy; a second per-file version field is not required for this initial design.
 
-The current writer uses version 21 and the minimum reader uses version 16. Development formats 1–15
+The current writer uses version 22 and the minimum reader uses version 16. Development formats 1–15
 are rejected before their gameplay records are interpreted. A version bump alone does
 not implement compatibility: incompatible changes must also raise the minimum unless
 the engine supplies every required older decoding path. Pre-release development saves
@@ -241,6 +241,7 @@ Version 19 adds durable normal-pair directions in `ZGWARE07`.
 Version 20 adds toolbox material 24 and inventory schema 2 with item revisions and accepted hand-crafting schedules.
 Version 21 adds cement material 25 and plain concrete material 26, and gives toolbox its own
 quarry-cell code 27. Record widths and the inventory schema are unchanged.
+Version 22 adds two delivery kinds for timed workbench freight in `ZGWARE08`.
 The reader also accepts `ZGWARE04`, assigning Normal to every registration, and
 `ZGWARE05`; both restore zero cooldown. Unchanged older warehouse images
 may be retained in newer base/WAL files. The initial sequence-zero digest includes
@@ -402,7 +403,9 @@ Recipe IDs from zero are planks, toolbox, cement and plain concrete. Buffers
 store one byte per material unit in buffer order, followed by zeros for unused
 slots. Repeated units and mixed output retain their order. Readers check the
 record limit, exact payload consumption, valid recipe and materials, projected
-input capacity and batch consistency. The batch deadline and frozen products
+input capacity and batch consistency. Inbound reservations and the accepted
+outbound count must agree with the active workbench deliveries at the saved clock.
+The batch deadline and frozen products
 must match its accepted recipe and worker. For an NPC batch consuming one unit of
 one ingredient, the assigned start can precede acceptance by up to five seconds
 or half the NPC duration, whichever is smaller. Other assigned starts equal
@@ -411,7 +414,17 @@ reached its deadline and still need output space. A running batch may be due at
 the capture time. The next departure cannot be more than one world second beyond
 that time.
 
-Schema 4 uses at most 94 bytes per workbench. Two maximum-size global copies
+Global schema 5 uses workbench marker `WB03` and retains the schema 4 fields.
+Kinds 3 and 4 extend kind 1 with one timestamp encoded as `u64 milliseconds`
+and `u32 sub-millisecond nanoseconds`. Kind 3 records when an enabled, idle
+bench without present input last became eligible for arrival-based timing.
+Kind 4 records the scheduled handover time of the delivered unit that made an
+enabled, idle bench ready for NPC admission. Both kinds require a single-input,
+single-unit recipe. The timestamp cannot follow the saved clock. Kind 4 requires
+one present input, empty inbound reservations and whole milliseconds. Readers still accept schema 4 and
+rebuild its eligibility boundary at the saved clock.
+
+Schemas 4 and 5 use at most 94 bytes per workbench. Two maximum-size global copies
 and the ID sort scratch fit within 50 MiB at the 262,144-record limit.
 
 The global record shares the same transaction and compaction boundary as all world and
@@ -589,15 +602,15 @@ empty initial state. A current nonempty image starts with this exact 53-byte hea
 
 | Field, in order | Encoding |
 | --- | --- |
-| Magic `ZGWARE07` (`ZGWARE04`–`ZGWARE06` also readable) | 8 bytes |
+| Magic `ZGWARE08` (`ZGWARE04`–`ZGWARE07` also readable) | 8 bytes |
 | Next warehouse ID | u64 |
 | Warehouse domain generation | u64 |
 | Next delivery ID | u64 |
 | Cumulative retired-delivery count | u64 |
 | Warehouse record count | u32 |
 | Active delivery record count | u32 |
-| Pair encoding (`ZGWARE07` only): sparse = 0, dense = 1 | u8 |
-| Active normal-pair count (`ZGWARE07` only) | u32 |
+| Pair encoding (`ZGWARE07` and `ZGWARE08`), sparse = 0, dense = 1 | u8 |
+| Active normal-pair count (`ZGWARE07` and `ZGWARE08`) | u32 |
 
 Warehouse records follow in strictly increasing ID order, each exactly 60 bytes
 (52 bytes in `ZGWARE05`, 51 bytes in `ZGWARE04`):
@@ -613,8 +626,8 @@ Warehouse records follow in strictly increasing ID order, each exactly 60 bytes
 | Enabled | u8 boolean, 0 or 1 |
 | Accepted task obligation count | u32 |
 | Record revision | u64 |
-| Role (`ZGWARE05`–`ZGWARE07`): Normal = 0, Requesting = 1, Providing = 2 | u8 |
-| Earliest next warehouse dispatch in simulation milliseconds (`ZGWARE06` and `ZGWARE07`) | u64 |
+| Role (`ZGWARE05`–`ZGWARE08`), Normal = 0, Requesting = 1, Providing = 2 | u8 |
+| Earliest next warehouse dispatch in simulation milliseconds (`ZGWARE06`–`ZGWARE08`) | u64 |
 
 Unknown role values are rejected. A `ZGWARE04` record has the Normal role. Role
 edits preserve material, enabled state, stock, incoming promises, refund places and
@@ -628,7 +641,7 @@ Active delivery records follow in strictly increasing ID order, each exactly 122
 | Field, in order | Encoding |
 | --- | --- |
 | Delivery ID | u64 |
-| Delivery kind (unscheduled warehouse transfer = 0, quarry to warehouse = 1, warehouse to construction = 2, timed warehouse haul = 3) | u8 |
+| Delivery kind (unscheduled warehouse transfer = 0, quarry to warehouse = 1, warehouse to construction = 2, timed warehouse haul = 3, warehouse to workbench = 4, workbench to warehouse = 5) | u8 |
 | Source ID and lifetime | [2]u64 |
 | Destination ID and lifetime | [2]u64 |
 | Cargo material | u8 |
@@ -659,7 +672,7 @@ target, occupies one site place until completion, and holds one physical place f
 possible refund at the original warehouse. A missing source registration owns no
 refund place. Installation may still succeed using the job's cargo.
 
-A timed warehouse haul (`ZGWARE06` and `ZGWARE07`) stores pickup X/Y/Z and dropoff X/Y/Z
+A timed warehouse haul (`ZGWARE06`–`ZGWARE08`) stores pickup X/Y/Z and dropoff X/Y/Z
 (six `u32`, bytes 0–23), dispatch time, arrival time and fixed travel food cost
 (three `u64`, bytes 24–47), then 26 zero bytes. Quantity is exactly one. Both
 endpoints must identify existing warehouses with the cargo material. Coordinates,
@@ -672,6 +685,17 @@ has retired. Live dispatches from the same source must be at least 1,000 ms apar
 do not invalidate already accepted work. Restore rebuilds one arrival deadline
 per live haul, preserving its original dispatch, arrival and paid food. Handover
 retires the task and leaves the source cooldown durable even when no task remains.
+
+Workbench freight uses the same 74-byte schedule layout in `ZGWARE08`. Each trip
+owns one unit of cargo and one destination promise. Kind 4 reserves an ingredient
+at the workbench and owns a source warehouse obligation. Kind 5 owns a workbench
+outbound obligation and reserves one place at the destination warehouse. The workbench
+endpoint uses the registration ID for both its ID and lifetime. Recovery checks the
+accepted times, cost, and canonical handover cells against both saved registrations,
+including the workbench center range. Live outbound dispatches from the same workbench
+must be at least 1,000 ms apart, consistent with its saved next-departure time.
+Stopped endpoints retain accepted cargo and promises. Each restored trip retains
+its original arrival deadline and consumes the matching promise once on handover.
 
 Normal-pair directions follow the delivery records. Each reference is a zero-based
 ordinal into this image's sorted warehouse table, so it binds the complete current ID
@@ -699,7 +723,7 @@ history before a later save. A pair cannot attach to another registration lifeti
 All image pairs are validated before recovery allocates durable pair rows.
 
 Nonempty image length is exactly `53 + 60*N + 122*delivery_count + pair_bytes`
-for `ZGWARE07`, `48 + 60*N + 122*delivery_count` for `ZGWARE06`,
+for `ZGWARE07` and `ZGWARE08`, `48 + 60*N + 122*delivery_count` for `ZGWARE06`,
 `48 + 52*N + 122*delivery_count` for `ZGWARE05`, or
 `48 + 51*N + 122*delivery_count` for `ZGWARE04`.
 The current limits are 4,096 warehouses, 131,072 simultaneously active tasks worldwide

@@ -1,11 +1,39 @@
 # Persistence v1 validation
 
-The current engine writes format 21 and reads formats 16–21. Formats 1–15 are rejected read-only as whole worlds. Format 18 stores timed warehouse hauls, per-source cooldowns, roles and construction jobs in the same image as other active deliveries with monotonic issuance and a retired count. See [delivery retirement validation](validation/completed-delivery-retirement.md). They persist quarry Stop/Enable with incremental mode changes. See [quarry mode validation](validation/quarry-stop-enable.md). They capture quarry extraction/haul jobs with their source removal and warehouse promises. See [durable quarry job validation](validation/durable-quarry-jobs.md). They retain the common millisecond clock and its nanosecond remainder in the shared world cut. See [clock validation and suspension limits](world-clock.md). They retain certified extraction zones. The [incremental persistence checks](validation/extraction-zone-persistence.md) cover changed chunks, permanent bounds, concurrent/failed cuts and compaction. The [activation checks](validation/certified-quarry-extraction.md) cover top-layer commands, coherent frontier/inventory recovery and invalid current-format records. Supported format-16, format-17 and format-18 base and WAL files remain readable.
+The current engine writes format 22 and reads formats 16–22. Formats 1–15 are rejected read-only as whole worlds. Format 18 stores timed warehouse hauls, per-source cooldowns, roles and construction jobs in the same image as other active deliveries with monotonic issuance and a retired count. See [delivery retirement validation](validation/completed-delivery-retirement.md). They persist quarry Stop/Enable with incremental mode changes. See [quarry mode validation](validation/quarry-stop-enable.md). They capture quarry extraction/haul jobs with their source removal and warehouse promises. See [durable quarry job validation](validation/durable-quarry-jobs.md). They retain the common millisecond clock and its nanosecond remainder in the shared world cut. See [clock validation and suspension limits](world-clock.md). They retain certified extraction zones. The [incremental persistence checks](validation/extraction-zone-persistence.md) cover changed chunks, permanent bounds, concurrent/failed cuts and compaction. The [activation checks](validation/certified-quarry-extraction.md) cover top-layer commands, coherent frontier/inventory recovery and invalid current-format records.
 Format 8 introduced warehouse stock and accepted deliveries. See
 [warehouse validation](validation/warehouses.md) for those snapshot and restore checks. See [construction authority validation](validation/construction-authority.md)
 for that implementation and [the ownership spec](../specs/features/construction-state-ownership.md#implementation-evidence)
 for dated verification and open follow-ups. The campaigns and totals below belong to their
-original implementation stages; this documentation update does not rerun them.
+original implementation stages.
+
+## Format 22 workbench freight verification
+
+`zig build test-persistence` exercises `ZGWARE08` in both directions, renewing
+endpoint sessions while retaining cargo, destination promises, paid schedules and
+the arrival heap. The tests reject incompatible delivery tags, invalid lifetimes,
+inconsistent promises, invalid schedules and nonzero padding. Allocation failures
+and compact validation checks cover the unchanged 122-byte delivery record and
+save preparation bounds. Base and WAL fixtures reopen formats 16–21 and retain
+their warehouse images through newer WAL commits before rewriting them.
+
+The same suite validates global schema 5 with mixed buffers, running and blocked
+batches, reservation counts, cooldowns and single-ingredient arrival timing. It
+covers clock-only WAL retention, compaction, malformed records, incoherent times
+and older global schemas including schema 4.
+[Global and warehouse binary layouts](../specs/formats/world-persistence-v1.md)
+
+`zig build test-world-service -Dtest-filter='workbench freight middle-only observer'`
+exercises a coherent mid-flight save and reopen with both endpoints outside the
+observed region. Both freight directions resume from the saved clock and position.
+Each handover releases its promise once, including on a stopped bench. The saved
+cut after arrival contains the delivered ingredient and warehouse stock with both
+obligations cleared. [Workbench freight recovery and observation](../specs/features/workbenches.md)
+
+`zig build test-world-service -Dtest-filter='workbench freight keeps SIM-05'`
+compares uninterrupted and reopened batches across saves before and after a
+late handover. It verifies the assigned start, acceptance and deadline, including
+when a Stop and Enable or a manual deposit clears the earlier arrival credit.
 
 ## Format 19 normal-pair verification
 
