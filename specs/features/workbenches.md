@@ -455,7 +455,7 @@ Deliver the feature in independently reviewable steps.
 1. Add cement, plain concrete and their material rules (implemented).
 2. Recognize workbenches, including blueprint assembly, and enforce spatial claims (implemented).
 3. Implement buffers, batch processing and persistence (implemented in the world-data authority).
-4. Add player interaction and configuration.
+4. Add player interaction and configuration (implemented).
 5. Integrate freight in both directions and verify cargo presentation and the full production cycle.
 
 The world-data service queues an enabled bench when a transfer, recipe selection,
@@ -473,4 +473,5 @@ queues from the saved workbenches at the saved world time.
 - [x] Settle the first-release gameplay rules in Q1–Q7.
 - [x] Verify recognition, protected space and dismantling through ordinary and construction paths.
 - [x] Verify all ingredient quotas, competing starts and whole-batch release before and after reload.
-- [ ] Exercise player controls, Stop and both freight directions in a working warehouse chain.
+- [x] Wire player controls and management, including Stop, manual buffer transfers and automatic batch status.
+- [ ] Exercise both freight directions in a working warehouse chain.

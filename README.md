@@ -121,6 +121,22 @@ supplied through observer key 9, with no crafting recipe. Toolbox is the sixteen
 material. A toolbox is a solid red case that can be recovered and stored; placing it needs
 an eligible floor directly below, and it supplies no structural support. See the [warehouse spec](specs/features/warehouses.md).
 
+A workbench forms when two planks and a toolbox, in that order from the working aisle, have
+a clear 5×2×4 envelope and an eligible real floor under the full footprint. Right-click a member,
+display pallet or stored block within four metres to manage the bench. Choose a recipe and
+apply it. Aim at the left buffer to deposit a matching carried ingredient. With empty hands,
+aim at an item in the right buffer to take it. Hold Mouse1 or E for about 100 ms and release
+between items. The debug spectator uses the usual instant remove/place controls on buffers
+with the selected material for deposits.
+
+An enabled bench automatically starts a batch when its ingredients are present. The menu
+shows buffer contents, recipe quantities and duration, batch progress, and any wait for enough
+output room. Work one batch requires player control and an NPC food shortage. NPC food is
+unlimited in ordinary play. Stop closes new automatic starts and lets accepted batches finish.
+While stopped, take unused ingredients from the left buffer with empty hands. To change an
+existing recipe, empty the stopped bench's input and wait for accepted work to finish. To
+unregister it, also empty the output. Escape closes the menu. [Workbench specification](specs/features/workbenches.md)
+
 To try automatic delivery, press Q for the debug spectator, select pallets with 9, switch to
 putting with Tab, and place a pallet on an eligible floor with the clearance described above.
 Return to player mode with Q and right-click it to register an enabled warehouse for the

@@ -44,6 +44,7 @@ pub const Reason = enum {
     mining_forbidden,
     immutable_cell,
     warehouse_claim,
+    workbench_claim,
     extraction_zone_claim,
     earth_missing_center,
     earth_split_gaps,
