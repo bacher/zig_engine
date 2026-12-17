@@ -193,7 +193,9 @@ atlas texel is transparent. Their cube faces write depth and cast solid shadows.
 materials (IDs 16–20) use tinted existing atlas tiles. Climate cover changes the top
 appearance without changing stored soil or its interaction rules. Toolbox (ID 24) uses opaque
 procedural face artwork: a red case, lid seam, silver latches/corner guards and a dark top
-handle. Terrain, held blocks and packed warehouse goods share that same material function.
+handle. Cement (ID 25) uses opaque kraft paper artwork with folded edges and a side band.
+Plain concrete (ID 26) uses a gray finish on the stone tile. Terrain, held blocks, blueprints
+and warehouse cargo use the shared material function.
 
 Chunk metadata describes eight combinations of three directions, one direction from each axis.
 The instance index encodes the chunk metadata slot and a four-bit mode. The forward pass

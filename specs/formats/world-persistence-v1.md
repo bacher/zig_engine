@@ -3,7 +3,7 @@
 This is the normative format reference for the
 [world-persistence feature spec](../features/world-persistence.md). It contains the existing
 binary layouts, encoding rules, compatibility policy, checksums, and metadata bounds
-for current format 20. Formats 16–19 remain readable; formats 1–15 are rejected as
+for current format 21. Formats 16–20 remain readable; formats 1–15 are rejected as
 incompatible development worlds.
 Version 16 adds timed warehouse-to-construction deliveries in the warehouse image.
 Version 15 replaces the contiguous completed-delivery frontier with a sparse active
@@ -71,7 +71,7 @@ range, with actual decoding support for every accepted version. These are distin
 snapshot sequences, world ticks, and generator versions. The minimum is an engine support
 policy; a second per-file version field is not required for this initial design.
 
-The current writer uses version 20 and the minimum reader uses version 16. Development formats 1–15
+The current writer uses version 21 and the minimum reader uses version 16. Development formats 1–15
 are rejected before their gameplay records are interpreted. A version bump alone does
 not implement compatibility: incompatible changes must also raise the minimum unless
 the engine supplies every required older decoding path. Pre-release development saves
@@ -88,7 +88,7 @@ material bytes and inventory schema 1. The extension originally landed in format
 format 15 retains those values and the certified-quarry guarantees introduced in format 10.
 
 Validate material membership before publishing a typed chunk, including chunks with no
-metadata. Accepted raw IDs are 0–6, 8–20, 23 (pallet), 24 (toolbox), and 255. Legacy packed dirt ID 7 is reserved
+metadata. Accepted raw IDs are 0–6, 8–20, 23 (pallet), 24 (toolbox), 25 (cement), 26 (plain concrete), and 255. Legacy packed dirt ID 7 is reserved
 and rejected, as are all other IDs. Raw and RLE decoding must yield exactly 32,768 bytes
 including implicit trailing air, then metadata validation scans every material byte.
 Checksums and version compatibility do not replace material membership validation.
@@ -239,6 +239,8 @@ Version 17 appends each warehouse's role in `ZGWARE05`.
 Version 18 adds timed warehouse hauls and per-source dispatch cooldowns in `ZGWARE06`.
 Version 19 adds durable normal-pair directions in `ZGWARE07`.
 Version 20 adds toolbox material 24 and inventory schema 2 with item revisions and accepted hand-crafting schedules.
+Version 21 adds cement material 25 and plain concrete material 26, and gives toolbox its own
+quarry-cell code 27. Record widths and the inventory schema are unchanged.
 The reader also accepts `ZGWARE04`, assigning Normal to every registration, and
 `ZGWARE05`; both restore zero cooldown. Unchanged older warehouse images
 may be retained in newer base/WAL files. The initial sequence-zero digest includes
@@ -406,7 +408,7 @@ generation is the latest accepted generation. Completion and successful spending
 its schedule and advance the item revision in the same authoritative inventory change.
 Cancellation clears the schedule while retaining the item and its revision.
 
-Carried IDs are 2, 4, 5, 6, 8 through 14, 16 through 19, 23 and 24. Reject other values,
+Carried IDs are 2, 4, 5, 6, 8–14, 16–19, and 23–26. Reject other values,
 unsupported inventory schemas, incorrect payload lengths, invalid schedules, and nonfinite
 coordinates/angles. Player schema remains 1. Read each player using its declared record
 length, then validate exactly the declared player count in ascending ID order.
@@ -658,7 +660,7 @@ Two such images plus admitted preparation scratch require 42,253,930 bytes, belo
 the unchanged 64 MiB save working limit. Runtime pair rows are separately bounded
 by participating registrations, not pair count: at most 4 MiB of direction bits
 plus the bounded identity-slot table and endpoint metadata. Counts, multiplication,
-mode, exact byte length and bounds are checked before allocation. Cargo materials are IDs 2, 5, 6, 8–14, 16–19, 23 and 24. The image has no separate checksum:
+mode, exact byte length and bounds are checked before allocation. Cargo materials are IDs 2, 5, 6, 8–14, 16–19, and 23–26. The image has no separate checksum:
 its enclosing base physical checksum, initial anchor or WAL digest covers all its bytes.
 
 IDs/lifetimes are nonzero; warehouse endpoint IDs lie below the next warehouse ID.
@@ -746,8 +748,10 @@ history; the whole-world version gate excludes permissive records.
 Only chunks with occupied zone cells follow. Chunks are sorted by Z, Y, then X. Each chunk
 starts with canonical X/Y/Z chunk coordinates ([3]u32) and occupied cell count (u16), a
 14-byte chunk header. Each cell has its local x-fast index (u16) and flags (u8), and entries
-are sorted by local index. The low five flag bits store the material ID, with value 24
-encoding custom material 255. Flag bit 5 records construction provenance. Flag bit 6
+are sorted by local index. The low five flag bits store the material ID, with code 24
+for custom material 255 and code 27 for toolbox material 24. Earlier toolbox writes used
+the same code as unformed adaptive roads, so historical code 24 still decodes as a road.
+Flag bit 5 records construction provenance. Flag bit 6
 appends a formed-road descriptor with high endpoint ([3]u32), downhill direction (u8),
 formation length (u32), and section index (u32). Flag bit 7 appends a pending grass deadline
 (u64) for bare soil. The enclosing base checksum or initial anchor covers the entire image.
@@ -854,7 +858,7 @@ length must equal the checked volume. Both horizontal cell counts must be no gre
 `min(world_blocks_x / 2 - 1, world_blocks_y)`; every dimension is positive and all six
 outer faces contain at least one occupied cell. Accepted logical materials are air 0,
 dirt 2, sand 5, crushed stone 8, tree trunk 9, planks 10, rebar 11, reinforced concrete 12,
-and solid country road 13. Target count equals the number of nonair cells and is nonzero.
+solid country road 13, and plain concrete 26. Target count equals the number of nonair cells and is nonzero.
 An instance references an existing retained immutable definition and has the same private
 owner. Its rotated box fits finite Y/Z bounds, uses normalized wrapping X, and cannot
 overlap another active box. Rotation maps `(x,y,z)` to `(y,width-1-x,z)` per clockwise turn.

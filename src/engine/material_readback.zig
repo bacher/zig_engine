@@ -5,7 +5,7 @@ const wgpu = zgpu.wgpu;
 const voxel = @import("voxel/voxel_chunk.zig");
 const readback = @import("world_coordinate_readback.zig");
 
-const material_sample_count = (@backingInt(voxel.RenderMaterial.toolbox) + 1) * 6;
+const material_sample_count = (@backingInt(voxel.RenderMaterial.plain_concrete) + 1) * 6;
 const compute = std.fmt.comptimePrint(
     "const material_sample_count = {d}u;\nconst toolbox_material = {d}u;\n",
     .{ material_sample_count, @backingInt(voxel.RenderMaterial.toolbox) },
@@ -80,6 +80,14 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
             try std.testing.expectEqual(@as(f32, 1), result.color[3]);
         } else if (material == @backingInt(voxel.RenderMaterial.toolbox)) {
             try std.testing.expectEqual(@as(f32, 1), result.color[3]);
+        } else if (material == @backingInt(voxel.RenderMaterial.cement)) {
+            try std.testing.expectEqual(@as(f32, 1), result.color[3]);
+            try std.testing.expect(result.color[0] > result.color[1] and result.color[1] > result.color[2]);
+            try std.testing.expectEqual([2]f32{ 0, 0 }, result.uv);
+        } else if (material == @backingInt(voxel.RenderMaterial.plain_concrete)) {
+            try std.testing.expectEqual(@as(f32, 1), result.color[3]);
+            try std.testing.expect(result.color[2] - result.color[0] < 0.15);
+            try std.testing.expectEqual([2]f32{ 0.046875, 0 }, result.uv);
         } else {
             try std.testing.expectEqual(@as(f32, 0), result.color[3]);
         }

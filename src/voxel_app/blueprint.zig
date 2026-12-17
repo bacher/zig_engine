@@ -56,7 +56,7 @@ const directions = [_]rules.Cell{ .{ 1, 0, 0 }, .{ -1, 0, 0 }, .{ 0, 1, 0 }, .{ 
 
 fn allowed(material: BlockType) bool {
     return switch (material) {
-        .none, .dirt, .sand, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid => true,
+        .none, .dirt, .sand, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .plain_concrete, .country_road_solid => true,
         else => false,
     };
 }
@@ -275,7 +275,8 @@ fn structuralDiagnostics(isolated: Isolated, failed_index: usize, failure: rules
         for (0..2) |pass| {
             for (0..top[2] + 1) |z| {
                 const index = linearIndex(isolated.size, .{ top[0], top[1], @intCast(z) }).?;
-                if (!isolated.cells[index].isReinforced()) continue;
+                const material = isolated.cells[index];
+                if (!material.isReinforced() and material != .plain_concrete) continue;
                 if (converted.isSet(index) != (pass == 0)) continue;
                 result.add(sourceCell(isolated.size, index, offset));
             }
@@ -456,7 +457,7 @@ test "raw shape and unsupported contents reject before empty layers could rescue
     const budget = try compile(std.testing.allocator, .{ .size = .{ 100, 100, 32 }, .cells = &.{} }, .{ .horizontal_limit = 32767, .max_cells = 319999 });
     try std.testing.expectEqual(DiagnosticCode.budget_exceeded, budget.invalid.code);
     try std.testing.expectEqual(DiagnosticCode.empty, (try compileTest(.{ 1, 1, 1 }, &.{.none})).invalid.code);
-    for ([_]BlockType{ .leaves, .metal_ore, .limestone, .coal, .clay, .deeprock, .water, .snow, .country_road_adaptive, .custom, .packed_dirt }) |material| {
+    for ([_]BlockType{ .leaves, .metal_ore, .limestone, .coal, .clay, .deeprock, .water, .snow, .country_road_adaptive, .custom, .packed_dirt, .cement }) |material| {
         const result = try compileTest(.{ 1, 1, 1 }, &.{material});
         try std.testing.expectEqual(DiagnosticCode.invalid_contents, result.invalid.code);
         try std.testing.expectEqualDeep(LocalCell{ 0, 0, 0 }, result.invalid.highlights[0]);
@@ -639,13 +640,14 @@ test "fulfillment uses at most five physical reads and shared directed material 
     // Unknown XY data does not veto a later known eligible XY route.
     try std.testing.expect(checkFulfillment(reader, .{ 10, 10, 10 }, .reinforced_concrete));
     try std.testing.expectEqual(@as(usize, 5), physical.reads);
-    physical.below = .pallet;
-    physical.neighbors = .{ .pallet, .pallet, .pallet, .pallet };
-    try std.testing.expect(!checkFulfillment(reader, .{ 10, 10, 10 }, .planks));
-    try std.testing.expect(!eligibleHorizontalSupport(.pallet, .pallet));
-    // An independent legal support route still works beside a pallet.
-    physical.neighbors[0] = .planks;
-    try std.testing.expect(checkFulfillment(reader, .{ 10, 10, 10 }, .planks));
+    for ([_]BlockType{ .pallet, .cement }) |floor_cargo| {
+        physical.below = floor_cargo;
+        physical.neighbors = @splat(floor_cargo);
+        try std.testing.expect(!checkFulfillment(reader, .{ 10, 10, 10 }, .planks));
+        try std.testing.expect(!eligibleHorizontalSupport(floor_cargo, floor_cargo));
+        physical.neighbors[0] = .planks;
+        try std.testing.expect(checkFulfillment(reader, .{ 10, 10, 10 }, .planks));
+    }
 }
 
 test "cancelled compilation releases allocations without publishing a candidate" {

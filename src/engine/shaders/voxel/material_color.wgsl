@@ -30,6 +30,20 @@ fn materialColor(material_and_side: vec2u, sampled: vec4f, uv: vec2f) -> vec4f {
             } else { color = vec3f(0.18, 0.20, 0.22); }
             return vec4f(color, 1.0);
         }
+        case 25u: {
+            let p = uv / 0.046875;
+            let side = material_and_side.y;
+            // Kraft paper package with folded seams and a contrasting side band.
+            var color = vec3f(0.56, 0.39, 0.23);
+            if side < 4u && abs(p.y - 0.49) < 0.15 {
+                color = vec3f(0.31, 0.33, 0.25);
+            }
+            if p.y < 0.07 || p.y > 0.93 || p.x < 0.04 || p.x > 0.96 {
+                color *= 0.77;
+            }
+            return vec4f(color, 1.0);
+        }
+        case 26u: { return vec4f(vec3f(0.32, 0.34, 0.35) + sampled.rgb * 0.22, 1.0); }
         case 21u: {
             if (material_and_side.y == 5u) {
                 let brightness = dot(sampled.rgb, vec3f(0.299, 0.587, 0.114));

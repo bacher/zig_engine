@@ -16,6 +16,8 @@ client data produces `missing_data`, never an assumption that the missing cells 
 | Tree trunk | Vertically supported wood. |
 | Planks | Wood with limited horizontal support propagation. |
 | Rebar and reinforced concrete | Share horizontal support and the mineral height group. |
+| Plain concrete | Shares the mineral height count with reinforced concrete, spans one horizontal step from a directly supported plain concrete block, and yields one plain concrete block when mined. Blueprint targets use plain concrete. |
+| Cement | Colliding package that needs a real floor and protects it from removal or incompatible replacement. Mining recovers one cement block. Warehouses can store it. |
 | Solid country road | Ordinary cube; requires solid support directly below. |
 | Adaptive country road | Custom cell (255); full-cube collision until a supported 4–12-section run forms a slope. |
 | Toolbox | Red metal case with lid, latches and a handle; a colliding full cube. Needs an eligible real floor directly below and supplies no structural support. Mining returns one toolbox; matching warehouses can store it. The current game excludes it from blueprint capture. The [workbench design](../specs/features/workbenches.md) adds it as a construction target with the same floor requirement. |
@@ -63,7 +65,7 @@ player duration; automatic quarry jobs use this same source-material timing.
 
 A loose pallet needs a direct floor from `canSupportPallet()`: natural rock, soil with or
 without grass, clay, crushed stone, trunk, planks, rebar/concrete or solid country-road blocks.
-Adaptive roads, water, sand, snow, leaves, air, pallets and toolboxes cannot support it. Eligible fulfilled construction
+Adaptive roads, water, sand, snow, leaves, air, pallets, toolboxes and cement cannot support it. Eligible fulfilled construction
 targets count as real floor; miniatures and packed cargo do not. Ordinary dependency checks
 protect that floor while a pallet survives, including after warehouse unregister. Pallets
 supply no structural support, so pallet-on-pallet placement is rejected.
@@ -73,7 +75,12 @@ replacement. Toolboxes cannot rest on air or another toolbox. They provide no ro
 construction or blueprint-fulfillment support. Planks above a toolbox may still be placed or
 fulfilled when already-real lateral planks independently satisfy that path's support rules.
 Toolboxes collide as full cubes and share the same red case artwork in hand, terrain and
-warehouse goods. The warehouse material chooser includes toolbox as its sixteenth option.
+warehouse goods.
+
+Cement uses the same floor requirement and protection, including when placed from the
+carried slot away from a warehouse. It cannot stack or supply structural support, and
+its recoverable block can be carried or transferred to a matching warehouse. Plain
+concrete can also be stored in a matching warehouse.
 
 Registered warehouses protect member pallets and their reserved air against ordinary edits
 and future construction targets. Empty clearance halos may share a one-cell aisle. Registration
@@ -88,7 +95,7 @@ for material eligibility, fast interaction, capacity and lifecycle rules.
 
 ### Quarry support for new ordinary placement
 
-New ordinary outside placements, including loose pallets and toolboxes, treat every designated quarry
+New ordinary outside placements, including loose pallets, toolboxes and cement, treat every designated quarry
 volume as air for structural support while its physical blocks remain. Player and observer
 tools, client prediction, and authoritative service submissions share this rule. A legal
 independent support route still permits placement. Occupancy, collision, targeting, visual
@@ -133,7 +140,7 @@ neighbor is required. This deliberately permits temporarily
 unsupported intermediate states without repeating ordinary height/span or dependent searches.
 
 For cheap fulfillment with air below, an eligible real XY neighbor is a matching logical
-material, either reinforced type for a rebar/concrete target, or natural rock for a
+material, either reinforced type for a rebar or reinforced-concrete target, or natural rock for a
 crushed-stone target. Reuse the ordinary `isNaturalRock()` family: stone, metal_ore,
 limestone, coal, and deeprock; clay is not in that family. This directed support exception
 matches ordinary crushed-bridge routes and prevents a legal foundation removal from
@@ -264,7 +271,7 @@ or final validation pass; the five-neighbor bound remains.
 A stable platform is a completely filled 3x3x3 cube immediately below a candidate block.
 The cube covers x/y offsets -1 through +1 and z offsets -1 through -3. The candidate must
 be directly above the center of the cube's top layer. Every cell must contain bare or grassy soil,
-natural or crushed stone, rebar, or reinforced concrete. Mixtures are allowed;
+natural or crushed stone, rebar, plain concrete, or reinforced concrete. Mixtures are allowed;
 ore, limestone, coal, clay, and deeprock also qualify; wood, water, sand, snow, foliage, and air do not qualify.
 
 A single exposed deeprock cell is also a direct foundation, without requiring a surrounding platform. A stable platform supplies a foundation and resets height counters. It can be constructed;
@@ -289,12 +296,12 @@ platforms, and road foundations. Additional soil layers can be placed immediatel
 clearing and growth change only cover and cannot weaken or strengthen an existing structure.
 
 Trunks and planks can rest on structural materials. Crushed stone can rest on crushed
-stone. Rebar and concrete can rest on either reinforced material. A stable platform is
+stone. Rebar, reinforced concrete and plain concrete can rest on one another. A stable platform is
 an additional valid foundation for all these materials. Literal natural `stone`, soil
 and clay provide direct support only through the centered full 3x3x3 stable platform.
 Stone remains a qualifying platform material, and mixtures are allowed. Ore, limestone,
 coal and deeprock retain their single-block natural-foundation shortcut. Wood retains
-its existing direct support on mineral construction. Height/span limits are unchanged.
+its existing direct support on mineral construction.
 An incompatible occupied block underneath supplies no direct support; an independently
 valid lateral route can still support the target.
 
@@ -318,11 +325,12 @@ blueprint shortcut.
 | Construction group | Maximum height | Horizontal reach from a vertically supported block |
 | --- | --- | --- |
 | Trunks and planks | 12 levels | Planks: 2 steps; trunks: none |
-| Crushed stone, rebar, concrete | 20 levels | Rebar/concrete: 4 steps |
+| Crushed stone, rebar, reinforced concrete, plain concrete | 20 levels | Rebar/reinforced concrete: 4 steps. Plain concrete: 1 step. |
 | Crushed stone alone | At most 6 consecutive cells before a foundation or independently supported bridge | One-cell bridge exception below |
 | Natural stone | Unrestricted | Generated terrain |
 
-Wood starts a fresh 12-level count above an eligible non-wood foundation. Rebar and concrete
+Wood starts a fresh 12-level count above an eligible non-wood foundation. Rebar, reinforced
+concrete and plain concrete
 inherit the shared mineral counter across material changes. Vertical moves increment the
 relevant counter; horizontal moves inherit it. Air does not reset height: an overhang must
 inherit a valid foundation through its horizontal supports. When several routes exist, a
@@ -330,8 +338,10 @@ valid route within the span limit can support the block. Choose the minimum supp
 height across the direct route and all eligible lateral routes, including both crushed-bridge
 orientations; adding another route cannot replace a better existing route.
 
-Horizontal transmission stays in the same z layer and material family: planks transmit
-to planks; rebar and concrete transmit to each other. Face-neighbor steps cost one. A
+Horizontal transmission stays in the same z layer. Planks transmit to planks, plain concrete
+to plain concrete, and rebar and reinforced concrete to either reinforced material. A reinforced
+slab can span four steps from a directly supported block bearing on a plain concrete wall.
+Face-neighbor steps cost one. A
 diagonal also costs one, but both intermediate face-neighbor cells must fill the corner
 with that family. A face-connected two-step route can still work when only one intermediate
 cell is present; it does not receive the diagonal discount.
@@ -557,8 +567,9 @@ simulation tick and construction metadata. See [persistence](persistence.md).
 
 ## Tools and validation
 
-Keys 1-8 select soil, crushed stone, trunk, planks, rebar, reinforced concrete, solid
-country road, and adaptive country road.
+In observer mode, keys 1–9 select soil, crushed stone, trunk, planks, rebar, reinforced
+concrete, solid country road, adaptive country road and pallets. Press 0 for cement or
+minus for plain concrete.
 Tab toggles removing (the initial mode) and putting, independently of player/spectator
 control. Left click performs the active mode's action. In putting mode E places against
 the hit face of the first occupied block; in removing mode X mines that block. The opposite

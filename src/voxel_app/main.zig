@@ -1211,7 +1211,7 @@ const Game = struct {
                 }
                 zgui.textUnformatted("Choose the material to store:");
                 for (warehouse_tool_module.materials) |material| {
-                    if (zgui.radioButton(@tagName(material), .{ .active = game.warehouse_tool.selected_material == material })) game.warehouse_tool.selected_material = material;
+                    if (zgui.radioButton(warehouse_tool_module.materialLabel(material), .{ .active = game.warehouse_tool.selected_material == material })) game.warehouse_tool.selected_material = material;
                 }
                 const nearby = game.warehouseWithinReach(candidate.geometry, null, 0, 0);
                 zgui.beginDisabled(.{ .disabled = !nearby });
@@ -1222,7 +1222,7 @@ const Game = struct {
             },
             .management => |identity| {
                 if (game.world.?.warehouses.record(identity)) |record| {
-                    zgui.text("Material: {s}", .{@tagName(record.material)});
+                    zgui.text("Material: {s}", .{warehouse_tool_module.materialLabel(record.material)});
                     zgui.text("Stock: {d}  Incoming: {d}", .{ record.stock, record.incoming });
                     zgui.text("Target: {d}  Active capacity: {d}  Physical capacity: {d}", .{ @as(u16, record.active) * 4, record.activeCapacity(), record.physicalCapacity() });
                     zgui.text("Automatic work: {s}  Obligations: {d}", .{ if (record.enabled) @as([]const u8, "Enabled") else "Stopped", record.obligations });
@@ -1242,7 +1242,7 @@ const Game = struct {
                     };
                     zgui.beginDisabled(.{ .disabled = !record.canManage() });
                     for (warehouse_tool_module.materials) |material| {
-                        if (zgui.radioButton(@tagName(material), .{ .active = game.warehouse_tool.selected_material == material })) game.warehouse_tool.selected_material = material;
+                        if (zgui.radioButton(warehouse_tool_module.materialLabel(material), .{ .active = game.warehouse_tool.selected_material == material })) game.warehouse_tool.selected_material = material;
                     }
                     if (zgui.button("Change material", .{})) if (game.submitWarehouseAction(.{ .material = .{ .identity = identity, .material = game.warehouse_tool.selected_material } })) |submission| {
                         game.warehouse_tool.pending_dialog = submission.request_id;
@@ -3835,7 +3835,7 @@ fn handleKeyPress(game: *Game, key_params: KeyParams) void {
         .e => if (!key_params.mods.control and !game.extraction_key_needs_release) {
             if (game.control_mode == .player) game.block_interaction.press(.key) else game.queueBlockAction(.{ .place = game.selected_material });
         },
-        .one, .two, .three, .four, .five, .six, .seven, .eight, .nine => {
+        .one, .two, .three, .four, .five, .six, .seven, .eight, .nine, .zero, .minus => {
             if (game.control_mode != .spectator) return;
             game.selected_material = switch (key_params.key) {
                 .one => .dirt,
@@ -3847,6 +3847,8 @@ fn handleKeyPress(game: *Game, key_params: KeyParams) void {
                 .seven => .country_road_solid,
                 .eight => .country_road_adaptive,
                 .nine => .pallet,
+                .zero => .cement,
+                .minus => .plain_concrete,
                 else => unreachable,
             };
             std.debug.print("selected material: {s}\n", .{@tagName(game.selected_material)});
@@ -5980,8 +5982,8 @@ test "tool shortcuts respect Tab mode, edit once and preserve material selection
     try fixture.supportSandPlacement(.{ target[0], target[1] - 1, target[2] });
     fixture.game.world.?.pending_operations.clearRetainingCapacity();
 
-    const materials = [_]voxel_chunk_module.BlockType{ .dirt, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive };
-    for ([_]zglfw.Key{ .one, .two, .three, .four, .five, .six, .seven, .eight }, materials) |key, material| {
+    const materials = [_]voxel_chunk_module.BlockType{ .dirt, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet, .cement, .plain_concrete };
+    for ([_]zglfw.Key{ .one, .two, .three, .four, .five, .six, .seven, .eight, .nine, .zero, .minus }, materials) |key, material| {
         handleKeyPress(&fixture.game, .{ .key = key, .mods = .{} });
         try std.testing.expectEqual(material, fixture.game.selected_material);
     }
@@ -11660,14 +11662,13 @@ test "warehouse creation defaults each candidate to Normal and submits the chose
 
     game.openWarehouseInView();
     try std.testing.expectEqual(.normal, game.warehouse_tool.dialog.?.creation.role);
-    try std.testing.expectEqual(@as(usize, 16), warehouse_tool_module.materials.len);
-    game.warehouse_tool.selected_material = warehouse_tool_module.materials[15];
+    game.warehouse_tool.selected_material = .plain_concrete;
     game.warehouse_tool.dialog.?.creation.role = .providing;
     game.confirmWarehouseCreation();
     try std.testing.expectEqual(@as(usize, 1), service.requests.items.items.len);
     const request = service.requests.items.items[0].warehouse;
     try std.testing.expectEqualDeep(pallet, request.payload.action.register.aim_cell);
-    try std.testing.expectEqual(voxel_chunk_module.BlockType.toolbox, request.payload.action.register.material);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.plain_concrete, request.payload.action.register.material);
     try std.testing.expectEqual(.providing, request.payload.action.register.role);
     try std.testing.expectEqual(request.request_id, game.warehouse_tool.pending_dialog.?);
     game.confirmWarehouseCreation();
@@ -11675,7 +11676,7 @@ test "warehouse creation defaults each candidate to Normal and submits the chose
     const created: @import("warehouse_state.zig").Record = .{
         .identity = .{ .kind = .warehouse, .world_session = 91, .id = 1, .lifetime = 1 },
         .geometry = game.warehouse_tool.dialog.?.creation.geometry,
-        .material = .toolbox,
+        .material = .plain_concrete,
         .role = .providing,
         .active = 1,
         .revision = 1,
