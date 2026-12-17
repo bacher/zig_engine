@@ -266,7 +266,7 @@ pub fn decodeGlobal(bytes: []const u8) Error!WorldTime {
     const schema = try r.int(u16);
     switch (schema) {
         2 => if (bytes.len != global_size) return error.InvalidFormat,
-        workbenches.legacy_global_version, global_workbench_version => {
+        workbenches.legacy_global_version, workbenches.production_global_version, global_workbench_version => {
             const reader = workbenches.Reader.init(bytes[global_size..]) catch return error.InvalidFormat;
             if (reader.schema != schema) return error.InvalidFormat;
         },

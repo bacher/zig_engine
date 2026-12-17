@@ -1401,12 +1401,12 @@ test "workbench production global survives clock-only commits WAL reopen and com
     try std.testing.expectEqualSlices(u8, legacy[format.global_size..], f.store.global[format.global_size..]);
 
     var prior = try workbench_records.Reader.init(f.store.global[format.global_size..]);
-    var record = (try prior.next(&layout)).?;
+    var record = (try prior.next(&layout)).?.record;
     try std.testing.expectEqual(@as(workbench.Id, 7), prior.max_id);
     try std.testing.expectEqual(@as(workbench.Id, 4), record.id);
     try std.testing.expectEqual(workbench.Front.east, record.geometry.front);
     try std.testing.expectEqualDeep(production.State{}, record.production);
-    try std.testing.expectEqual(@as(?workbench.Record, null), try prior.next(&layout));
+    try std.testing.expectEqual(@as(?workbench_records.Snapshot, null), try prior.next(&layout));
 
     try std.testing.expect(try record.production.selectRecipe(true, .planks));
     try std.testing.expect(record.production.depositInput(.tree_trunk));
@@ -1417,7 +1417,7 @@ test "workbench production global survives clock-only commits WAL reopen and com
     defer state.deinit(a);
     try state.restoreEntry(a, &layout, record);
     state.max_id = prior.max_id;
-    const upgrade = try workbench_records.encode(a, started, &state);
+    const upgrade = try workbench_records.encode(a, started, &state, &.{});
     defer a.free(upgrade);
     try f.store.beginSnapshot(3, upgrade, &.{}, 0, 0);
     try f.reopen(); // The uncommitted production cut must not overwrite the registration.
@@ -1438,7 +1438,7 @@ test "workbench production global survives clock-only commits WAL reopen and com
     try f.store.compact();
     try f.reopen();
     var reader = try workbench_records.Reader.init(f.store.global[format.global_size..]);
-    try std.testing.expectEqualDeep(record, (try reader.next(&layout)).?);
+    try std.testing.expectEqualDeep(record, (try reader.next(&layout)).?.record);
     try std.testing.expectEqualDeep(due, try format.decodeGlobal(f.store.global));
 }
 

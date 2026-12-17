@@ -60,11 +60,14 @@ code 24 and now encode toolboxes as 27.
 Version 22 uses `ZGWARE08` for warehouse-to-workbench ingredients and
 workbench-to-warehouse products. Both directions share the existing 122-byte
 delivery record and preserve the paid route, cargo and destination promise.
-Global schema 4 (`WB02`) saves workbench registrations, selected recipes,
+Global schema 5 (`WB03`) saves workbench registrations, selected recipes,
 operating state, input and output buffers, freight reservations, the next
 outbound departure, and paid batches including batches waiting for output space.
+It preserves the arrival timing of a single ingredient that can set the next NPC
+batch's assigned start, including a handover awaiting processing at the save cut.
 Global schema 2 restores an empty workbench state. Schema 3 restores workbench
 registrations with empty buffers, no selected recipe, and no accepted work.
+Schema 4 (`WB02`) restores production and rebuilds arrival eligibility at the saved clock.
 [Binary format and compatibility](../specs/formats/world-persistence-v1.md#warehouse-registrations-and-accepted-cargo)
 
 Version 19 uses `ZGWARE07` to retain active Normal-pair directions after cargo

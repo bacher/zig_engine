@@ -414,7 +414,17 @@ reached its deadline and still need output space. A running batch may be due at
 the capture time. The next departure cannot be more than one world second beyond
 that time.
 
-Schema 4 uses at most 94 bytes per workbench. Two maximum-size global copies
+Global schema 5 uses workbench marker `WB03` and retains the schema 4 fields.
+Kinds 3 and 4 extend kind 1 with one timestamp encoded as `u64 milliseconds`
+and `u32 sub-millisecond nanoseconds`. Kind 3 records when an enabled, idle
+bench without present input last became eligible for arrival-based timing.
+Kind 4 records the scheduled handover time of the delivered unit that made an
+enabled, idle bench ready for NPC admission. Both kinds require a single-input,
+single-unit recipe. The timestamp cannot follow the saved clock. Kind 4 requires
+one present input, empty inbound reservations and whole milliseconds. Readers still accept schema 4 and
+rebuild its eligibility boundary at the saved clock.
+
+Schemas 4 and 5 use at most 94 bytes per workbench. Two maximum-size global copies
 and the ID sort scratch fit within 50 MiB at the 262,144-record limit.
 
 The global record shares the same transaction and compaction boundary as all world and

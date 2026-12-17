@@ -472,7 +472,8 @@ queued start uses its actual acceptance time when the bench's previous batch
 releases or its inputs came from player transfers. An arrival that supplies the
 sole missing input to an idle, enabled bench can set the assigned NPC start under
 SIM-05. A food shortfall while waiting for admission clears that credit. The
-saved batch retains both its assigned and actual start times. Reopening checks
+same credit survives a save before or after the handover while NPC admission
+is pending. The saved batch retains both its assigned and actual start times. Reopening checks
 the saved freight against both endpoints and their obligations, then rebuilds
 the deadline and ready queues at the saved world time.
 

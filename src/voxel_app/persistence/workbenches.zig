@@ -1,16 +1,19 @@
 //! Optional workbench snapshot in the length-delimited global record. WB01
-//! stores registrations. WB02 adds production in optional per-record fields.
+//! stores registrations, WB02 adds production, and WB03 retains arrival timing.
 const std = @import("std");
 const format = @import("format.zig");
 const workbench = @import("../workbench_registration.zig");
 const production = @import("../workbench_production.zig");
+const scheduler = @import("../workbench_production_scheduler.zig");
 const BlockType = @import("../block_rules.zig").BlockType;
 const WorldLayout = @import("engine").WorldLayout;
 
 const legacy_marker = "WB01";
-const marker = "WB02";
+const production_marker = "WB02";
+const marker = "WB03";
 pub const legacy_global_version: u16 = 3;
-pub const global_version: u16 = 4;
+pub const production_global_version: u16 = 4;
+pub const global_version: u16 = 5;
 const legacy_header_size = legacy_marker.len + 8;
 const header_size = marker.len + 8 + 4;
 const legacy_record_size = 22;
@@ -19,10 +22,15 @@ const buffer_size = 4;
 const time_size = 8 + 4;
 const production_size = 1 + 3 * buffer_size + 4 + time_size;
 const batch_size = 1 + 1 + 3 * time_size + buffer_size;
-const max_record_size = record_size + production_size + batch_size;
+const max_record_size = record_size + production_size + @max(batch_size, time_size);
 pub const max_bytes = header_size + workbench.max_entries * max_record_size;
 
-const Payload = enum(u8) { registration = 0, production = 1, batch = 2 };
+const Payload = enum(u8) { registration = 0, production = 1, batch = 2, eligible_since = 3, delivered = 4 };
+
+pub const Snapshot = struct {
+    record: workbench.Record,
+    arrival: scheduler.ArrivalTiming = .none,
+};
 
 /// The container checks this bound before allocating the declared global bytes.
 pub fn validLength(len: usize) bool {
@@ -31,19 +39,25 @@ pub fn validLength(len: usize) bool {
             (len - legacy_header_size) % legacy_record_size == 0);
 }
 
-fn payloadKind(value: production.State) Payload {
-    if (value.batch != null) return .batch;
-    return if (value.recipe == null) .registration else .production;
+fn payloadKind(record: workbench.Record, arrival: scheduler.ArrivalTiming) Payload {
+    if (record.production.batch != null) return .batch;
+    if (record.production.recipe == null) return .registration;
+    return switch (arrival) {
+        .none => .production,
+        .eligible_since => .eligible_since,
+        .delivered => .delivered,
+    };
 }
 
-pub fn size(state: *const workbench.State) usize {
+pub fn size(state: *const workbench.State, schedule: *const scheduler.Scheduler) usize {
     if (state.max_id == 0) return 0;
     var len = header_size + state.records.count() * record_size;
     var entries = state.records.valueIterator();
-    while (entries.next()) |entry| len += switch (payloadKind(entry.*.record.production)) {
+    while (entries.next()) |entry| len += switch (payloadKind(entry.*.record, schedule.captureArrival(entry.*))) {
         .registration => 0,
         .production => production_size,
         .batch => production_size + batch_size,
+        .eligible_since, .delivered => production_size + time_size,
     };
     return len;
 }
@@ -76,9 +90,9 @@ fn putProduction(out: []u8, pos: *usize, state: production.State) void {
     }
 }
 
-pub fn encode(allocator: std.mem.Allocator, time: format.WorldTime, state: *const workbench.State) ![]u8 {
+pub fn encode(allocator: std.mem.Allocator, time: format.WorldTime, state: *const workbench.State, schedule: *const scheduler.Scheduler) ![]u8 {
     if (!time.isValid() or state.records.count() > workbench.max_entries) return error.InvalidWorkbench;
-    const len = size(state);
+    const len = size(state, schedule);
     if (len == 0) {
         if (state.records.count() != 0) return error.InvalidWorkbench;
         return &.{};
@@ -100,17 +114,23 @@ pub fn encode(allocator: std.mem.Allocator, time: format.WorldTime, state: *cons
     format.put(u64, out, &pos, state.max_id);
     format.put(u32, out, &pos, @intCast(ordered.len));
     for (ordered) |id| {
-        const record = state.records.get(id).?.record;
+        const entry = state.records.get(id).?;
+        const record = entry.record;
+        const arrival = schedule.captureArrival(entry);
         if (id == 0 or id > state.max_id or record.id != id) return error.InvalidWorkbench;
-        try validateProduction(record, time);
+        try validateProduction(.{ .record = record, .arrival = arrival }, time);
 
         format.put(u64, out, &pos, id);
         for (record.geometry.middle) |coordinate| format.put(u32, out, &pos, coordinate);
         format.put(u8, out, &pos, @backingInt(record.geometry.front));
         format.put(u8, out, &pos, @backingInt(record.phase));
-        const kind = payloadKind(record.production);
+        const kind = payloadKind(record, arrival);
         format.put(u8, out, &pos, @backingInt(kind));
         if (kind != .registration) putProduction(out, &pos, record.production);
+        switch (arrival) {
+            .none => {},
+            .eligible_since, .delivered => |stamp| putTime(out, &pos, stamp),
+        }
     }
     std.debug.assert(pos == out.len);
     return out;
@@ -166,10 +186,20 @@ fn readProduction(bytes: *format.Reader, kind: Payload) !production.State {
     return state;
 }
 
-fn validateProduction(record: workbench.Record, time: ?format.WorldTime) !void {
+fn validateProduction(snapshot: Snapshot, time: ?format.WorldTime) !void {
+    const record = snapshot.record;
     const state = record.production;
-    if (!record.registered() and payloadKind(state) != .registration) return error.InvalidWorkbench;
+    if (!record.registered() and state.recipe != null) return error.InvalidWorkbench;
     if (!state.valid()) return error.InvalidWorkbench;
+    switch (snapshot.arrival) {
+        .none => {},
+        .eligible_since, .delivered => |stamp| {
+            if (!scheduler.ArrivalTiming.applies(&record) or !stamp.isValid()) return error.InvalidWorkbench;
+            if (time) |now| if (stamp.order(now) == .gt) return error.InvalidWorkbench;
+            if (snapshot.arrival == .eligible_since and state.input.len != 0) return error.InvalidWorkbench;
+            if (snapshot.arrival == .delivered and (state.input.len != 1 or state.inbound.len != 0 or stamp.sub_ms_ns != 0)) return error.InvalidWorkbench;
+        },
+    }
     if (time) |now| {
         var next_departure_limit = now;
         next_departure_limit.advance(production.outbound_interval_ms * std.time.ns_per_ms);
@@ -200,20 +230,26 @@ pub const Reader = struct {
                 return error.InvalidWorkbench;
             return .{ .schema = legacy_global_version, .max_id = max_id, .remaining_count = count, .bytes = .{ .bytes = remaining } };
         }
-        if (bytes.len < header_size or !std.mem.eql(u8, bytes[0..marker.len], marker)) return error.InvalidWorkbench;
+        if (bytes.len < header_size) return error.InvalidWorkbench;
+        const schema = if (std.mem.eql(u8, bytes[0..marker.len], marker))
+            global_version
+        else if (std.mem.eql(u8, bytes[0..production_marker.len], production_marker))
+            production_global_version
+        else
+            return error.InvalidWorkbench;
         const count = std.mem.readInt(u32, bytes[legacy_header_size..][0..4], .little);
         if (count > workbench.max_entries or count > max_id) return error.InvalidWorkbench;
         const remaining = bytes[header_size..];
         if (remaining.len < @as(usize, count) * record_size or remaining.len > @as(usize, count) * max_record_size)
             return error.InvalidWorkbench;
-        return .{ .schema = global_version, .max_id = max_id, .remaining_count = count, .bytes = .{ .bytes = remaining } };
+        return .{ .schema = schema, .max_id = max_id, .remaining_count = count, .bytes = .{ .bytes = remaining } };
     }
 
-    pub fn next(self: *Reader, layout: *const WorldLayout) !?workbench.Record {
+    pub fn next(self: *Reader, layout: *const WorldLayout) !?Snapshot {
         return self.read(layout, null) catch error.InvalidWorkbench;
     }
 
-    fn read(self: *Reader, layout: *const WorldLayout, time: ?format.WorldTime) !?workbench.Record {
+    fn read(self: *Reader, layout: *const WorldLayout, time: ?format.WorldTime) !?Snapshot {
         if (self.remaining_count == 0) {
             try self.bytes.done();
             return null;
@@ -232,14 +268,24 @@ pub const Reader = struct {
             .geometry = geometry,
             .phase = std.enums.fromInt(workbench.Phase, try self.bytes.int(u8)) orelse return error.InvalidWorkbench,
         };
-        if (self.schema == global_version) {
+        var arrival: scheduler.ArrivalTiming = .none;
+        if (self.schema >= production_global_version) {
             const kind = std.enums.fromInt(Payload, try self.bytes.int(u8)) orelse return error.InvalidWorkbench;
             record.production = try readProduction(&self.bytes, kind);
+            switch (kind) {
+                .eligible_since, .delivered => {
+                    if (self.schema < global_version) return error.InvalidWorkbench;
+                    const stamp = try readTime(&self.bytes);
+                    arrival = if (kind == .eligible_since) .{ .eligible_since = stamp } else .{ .delivered = stamp };
+                },
+                else => {},
+            }
         }
-        try validateProduction(record, time);
+        const snapshot: Snapshot = .{ .record = record, .arrival = arrival };
+        try validateProduction(snapshot, time);
         self.previous = id;
         self.remaining_count -= 1;
-        return record;
+        return snapshot;
     }
 };
 
@@ -308,19 +354,26 @@ test "workbench production codec preserves running and stopped batches with mixe
     defer state.deinit(a);
     for ([_]workbench.Record{ plain, blocked, running }) |record| try state.restoreEntry(a, &layout, record);
     state.max_id = 9;
-    const bytes = try encode(a, now, &state);
+    const bytes = try encode(a, now, &state, &.{});
     defer a.free(bytes);
     try std.testing.expectEqual(format.global_size + header_size + 2 * max_record_size + record_size, bytes.len);
-    try std.testing.expectEqual(format.global_size + size(&state), bytes.len);
+    try std.testing.expectEqual(format.global_size + size(&state, &.{}), bytes.len);
     try std.testing.expectEqualDeep(now, try format.decodeGlobal(bytes));
     try validate(bytes[format.global_size..], dimensions, now);
 
     var reader = try Reader.init(bytes[format.global_size..]);
     try std.testing.expectEqual(@as(workbench.Id, 9), reader.max_id);
-    try std.testing.expectEqualDeep(running, (try reader.next(&layout)).?);
-    try std.testing.expectEqualDeep(blocked, (try reader.next(&layout)).?);
-    try std.testing.expectEqualDeep(plain, (try reader.next(&layout)).?);
-    try std.testing.expectEqual(@as(?workbench.Record, null), try reader.next(&layout));
+    try std.testing.expectEqualDeep(Snapshot{ .record = running }, (try reader.next(&layout)).?);
+    try std.testing.expectEqualDeep(Snapshot{ .record = blocked }, (try reader.next(&layout)).?);
+    try std.testing.expectEqualDeep(Snapshot{ .record = plain }, (try reader.next(&layout)).?);
+    try std.testing.expectEqual(@as(?Snapshot, null), try reader.next(&layout));
+
+    std.mem.writeInt(u16, bytes[0..2], production_global_version, .little);
+    @memcpy(bytes[format.global_size..][0..production_marker.len], production_marker);
+    try std.testing.expectEqualDeep(now, try format.decodeGlobal(bytes));
+    try validate(bytes[format.global_size..], dimensions, now);
+    reader = try Reader.init(bytes[format.global_size..]);
+    try std.testing.expectEqualDeep(Snapshot{ .record = running }, (try reader.next(&layout)).?);
 }
 
 test "workbench production codec rejects damaged records and incoherent clocks" {
@@ -332,8 +385,8 @@ test "workbench production codec rejects damaged records and incoherent clocks" 
     var state: workbench.State = .{};
     defer state.deinit(a);
     try state.restoreEntry(a, &layout, blocked);
-    try std.testing.expectError(error.InvalidWorkbench, encode(a, .{ .milliseconds = 120_000 }, &state));
-    const global = try encode(a, now, &state);
+    try std.testing.expectError(error.InvalidWorkbench, encode(a, .{ .milliseconds = 120_000 }, &state, &.{}));
+    const global = try encode(a, now, &state, &.{});
     defer a.free(global);
     const bytes = global[format.global_size..];
 
@@ -346,7 +399,7 @@ test "workbench production codec rejects damaged records and incoherent clocks" 
     const batch_offset = production_offset + production_size;
     for ([_]struct { offset: usize, byte: u8 }{
         .{ .offset = header_size + 21, .byte = @backingInt(workbench.Phase.dismantled) },
-        .{ .offset = header_size + 22, .byte = 3 },
+        .{ .offset = header_size + 22, .byte = 5 },
         .{ .offset = production_offset, .byte = 42 },
         .{ .offset = production_offset + 1, .byte = @backingInt(BlockType.none) },
         .{ .offset = production_offset + 1, .byte = @backingInt(BlockType.tree_trunk) },
@@ -363,6 +416,43 @@ test "workbench production codec rejects damaged records and incoherent clocks" 
     try std.testing.expectError(error.InvalidFormat, format.decodeGlobal(global));
 }
 
+test "workbench arrival timing rejects ineligible records and future deadlines" {
+    const a = std.testing.allocator;
+    const dimensions = [3]u32{ 4, 4, 4 };
+    const layout = try WorldLayout.init(.{ .size_in_chunks = dimensions });
+    const record: workbench.Record = .{
+        .id = 1,
+        .geometry = .{ .middle = .{ 12, 12, 4 }, .front = .north },
+        .phase = .enabled,
+        .production = .{
+            .recipe = .planks,
+            .input = .{ .materials = .{ .tree_trunk, .none, .none, .none }, .len = 1 },
+        },
+    };
+    const arrived: format.WorldTime = .{ .milliseconds = 12_000 };
+    var state: workbench.State = .{};
+    defer state.deinit(a);
+    try state.restoreEntry(a, &layout, record);
+    const entry = state.records.get(1).?;
+    var schedule: scheduler.Scheduler = .{};
+    schedule.enqueue(entry, 0);
+    schedule.recordReadyArrival(entry, arrived, .unlimited);
+    const bytes = try encode(a, arrived, &state, &schedule);
+    defer a.free(bytes);
+    const snapshot = bytes[format.global_size..];
+    try std.testing.expectEqual(format.global_size + size(&state, &schedule), bytes.len);
+    var reader = try Reader.init(snapshot);
+    try std.testing.expectEqualDeep(Snapshot{ .record = record, .arrival = .{ .delivered = arrived } }, (try reader.next(&layout)).?);
+    try validate(snapshot, dimensions, arrived);
+    try std.testing.expectError(error.InvalidWorkbench, validate(snapshot, dimensions, .{ .milliseconds = 11_999, .sub_ms_ns = 999_999 }));
+
+    snapshot[header_size + 21] = @backingInt(workbench.Phase.stopped);
+    try std.testing.expectError(error.InvalidWorkbench, validate(snapshot, dimensions, arrived));
+    snapshot[header_size + 21] = @backingInt(workbench.Phase.enabled);
+    @memcpy(snapshot[0..production_marker.len], production_marker);
+    try std.testing.expectError(error.InvalidWorkbench, validate(snapshot, dimensions, arrived));
+}
+
 test "workbench production capture and sort scratch stay below fifty MiB" {
     const encoded_global = format.global_size + max_bytes;
     const sort_scratch = workbench.max_entries * @sizeOf(workbench.Id);
@@ -373,8 +463,8 @@ test "workbench production snapshot retains the maximum ID with no registrations
     const a = std.testing.allocator;
     const now: format.WorldTime = .{ .milliseconds = 12 };
     const dimensions = [3]u32{ 4, 4, 4 };
-    try std.testing.expectEqual(@as(usize, 0), (try encode(a, now, &.{})).len);
-    const bytes = try encode(a, now, &.{ .max_id = 17 });
+    try std.testing.expectEqual(@as(usize, 0), (try encode(a, now, &.{}, &.{})).len);
+    const bytes = try encode(a, now, &.{ .max_id = 17 }, &.{});
     defer a.free(bytes);
     try std.testing.expectEqual(format.global_size + header_size, bytes.len);
     try std.testing.expectEqualDeep(now, try format.decodeGlobal(bytes));
@@ -383,5 +473,5 @@ test "workbench production snapshot retains the maximum ID with no registrations
     var reader = try Reader.init(payload);
     try std.testing.expectEqual(@as(workbench.Id, 17), reader.max_id);
     const layout = try WorldLayout.init(.{ .size_in_chunks = dimensions });
-    try std.testing.expectEqual(@as(?workbench.Record, null), try reader.next(&layout));
+    try std.testing.expectEqual(@as(?Snapshot, null), try reader.next(&layout));
 }

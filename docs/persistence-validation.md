@@ -17,9 +17,10 @@ and compact validation checks cover the unchanged 122-byte delivery record and
 save preparation bounds. Base and WAL fixtures reopen formats 16–21 and retain
 their warehouse images through newer WAL commits before rewriting them.
 
-The same suite validates global schema 4 with mixed buffers, running and blocked
-batches, reservation counts and cooldowns. It covers clock-only WAL retention,
-compaction, malformed records, incoherent times, and older global schemas.
+The same suite validates global schema 5 with mixed buffers, running and blocked
+batches, reservation counts, cooldowns and single-ingredient arrival timing. It
+covers clock-only WAL retention, compaction, malformed records, incoherent times
+and older global schemas including schema 4.
 [Global and warehouse binary layouts](../specs/formats/world-persistence-v1.md)
 
 `zig build test-world-service -Dtest-filter='workbench freight middle-only observer'`
@@ -28,6 +29,11 @@ observed region. Both freight directions resume from the saved clock and positio
 Each handover releases its promise once, including on a stopped bench. The saved
 cut after arrival contains the delivered ingredient and warehouse stock with both
 obligations cleared. [Workbench freight recovery and observation](../specs/features/workbenches.md)
+
+`zig build test-world-service -Dtest-filter='workbench freight keeps SIM-05'`
+compares uninterrupted and reopened batches across saves before and after a
+late handover. It verifies the assigned start, acceptance and deadline, including
+when a Stop and Enable or a manual deposit clears the earlier arrival credit.
 
 ## Format 19 normal-pair verification
 

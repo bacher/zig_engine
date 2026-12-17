@@ -3675,6 +3675,7 @@ pub const WorldDataService = struct {
         const entry = try self.activeWorkbench(identity);
         var next = entry.record.production;
         if (!next.depositInput(material)) return error.WorkbenchInputRejected;
+        entry.ready_arrival = null;
         self.commitWorkbenchProduction(entry, next);
     }
 
@@ -3956,6 +3957,7 @@ pub const WorldDataService = struct {
             break :blk @backingInt(actual);
         };
         if (player) |owner| if (!self.canChangePlayerInventory(owner.*, received)) return error.Capacity;
+        if (putting) entry.ready_arrival = null;
         self.commitWorkbenchProduction(entry, next);
         if (player) |owner| self.changePlayerInventory(owner, received);
     }
@@ -5375,13 +5377,13 @@ pub const WorldDataService = struct {
         const inbound = delivery.intent.workbenchDirection() == .inbound;
         const entry = try self.workbenchFreightEntry(if (inbound) delivery.intent.destination else delivery.intent.source);
         var next = entry.record.production;
-        const newly_ready = inbound and entry.ready_since_ns == null;
+        const sole_input_arrival = inbound and next.input.len == 0;
         const arrived = if (inbound) next.arriveInbound(delivery.intent.material) else next.arriveOutbound();
         if (!arrived) return error.InvalidWorkbenchJob;
 
         state.commitWorkbenchHaulHandover(delivery);
         self.commitWorkbenchProduction(entry, next);
-        if (newly_ready) self.worker_state.workbench_schedule.recordReadyArrival(entry, .{ .milliseconds = event.at }, self.worker_state.workbench_food);
+        if (sole_input_arrival) self.worker_state.workbench_schedule.recordReadyArrival(entry, .{ .milliseconds = event.at }, self.worker_state.workbench_food);
         return .applied;
     }
 
@@ -6945,7 +6947,8 @@ pub const WorldDataService = struct {
         var terrain: RestoreTerrain = .{ .service = self, .store = saved };
         defer terrain.deinit();
         var context: WorkbenchView = .{ .state = &self.worker_state, .restore = &terrain };
-        while (try reader.next(self.layout)) |record| {
+        while (try reader.next(self.layout)) |snapshot| {
+            const record = snapshot.record;
             if (record.registered()) {
                 const geometry = record.geometry;
                 if (!WorkbenchView.compatible(&context, geometry) or self.worker_state.workbenchHitsConstructionTarget(geometry) or
@@ -6955,11 +6958,14 @@ pub const WorldDataService = struct {
             }
             try state.restoreEntry(live, self.layout, record);
             if (record.production.recipe != null) {
-                try self.worker_state.workbench_schedule.addConfigured(live);
+                const schedule = &self.worker_state.workbench_schedule;
+                try schedule.addConfigured(live);
                 const entry = state.records.get(record.id).?;
-                entry.arrival_eligible_since = self.worker_state.time;
-                if (record.production.deadline() != null) self.worker_state.workbench_schedule.addDeadline(entry);
+                if (reader.schema < workbench_wire.global_version) entry.arrival_eligible_since = self.worker_state.time;
+                if (snapshot.arrival == .eligible_since) entry.arrival_eligible_since = snapshot.arrival.eligible_since;
+                if (record.production.deadline() != null) schedule.addDeadline(entry);
                 self.refreshWorkbenchStart(entry);
+                if (snapshot.arrival == .delivered) schedule.recordReadyArrival(entry, snapshot.arrival.delivered, self.worker_state.workbench_food);
             }
         }
         state.max_id = reader.max_id;
@@ -8435,7 +8441,7 @@ pub const WorldDataService = struct {
         self.blueprint_journal_summary = blueprint_summary;
         const blueprint_prepare_bytes = try blueprint_wire.prepareMemoryBound(blueprint_summary, store.limits.blueprints);
         const journal_capacity_bytes = try std.math.mul(usize, self.blueprint_journal.capacity, @sizeOf(blueprint_wire.Op));
-        const workbench_payload = workbench_wire.size(&self.worker_state.workbenches);
+        const workbench_payload = workbench_wire.size(&self.worker_state.workbenches, &self.worker_state.workbench_schedule);
         const workbench_capture_bytes = if (workbench_payload == 0) 0 else 2 * (format.global_size + workbench_payload);
         const workbench_capture_scratch = self.worker_state.workbenches.records.count() * @sizeOf(workbench.Id);
         const warehouse_changed = self.worker_state.warehouses.revision != self.durable_warehouse_revision;
@@ -8495,7 +8501,7 @@ pub const WorldDataService = struct {
         errdefer self.allocator.free(blueprint_changes);
         const pending_work = try self.blueprint_road_queue.snapshotEncoded(self.allocator, store.dimensions, store.limits.max_pending_work);
         errdefer self.allocator.free(pending_work);
-        const workbench_global = try workbench_wire.encode(self.allocator, self.worker_state.time, &self.worker_state.workbenches);
+        const workbench_global = try workbench_wire.encode(self.allocator, self.worker_state.time, &self.worker_state.workbenches, &self.worker_state.workbench_schedule);
         errdefer self.allocator.free(workbench_global);
         const warehouse_snapshot = if (warehouse_changed) try warehouse_wire.encodeState(self.allocator, &self.worker_state.warehouses, store.limits.warehouses) else null;
         errdefer if (warehouse_snapshot) |bytes| self.allocator.free(bytes);
@@ -32989,6 +32995,135 @@ test "workbench freight single-input arrivals bound late starts and lose credit 
     }
 }
 
+test "workbench freight keeps SIM-05 timing across saves on either side of handover" {
+    const T = WorkbenchFreightTest;
+    const Trial = struct {
+        const Cut = enum { in_flight, ready, reenabled_in_flight, reenabled_ready, manual_deposit };
+        const Step = enum { dispatch, reenable_early, inspect_cut, admit };
+        const geometry: workbench.Geometry = .{ .middle = .{ 31, 30, 49 }, .front = .north };
+
+        cut: Cut,
+        step: Step = .dispatch,
+        result: anyerror!void = {},
+        arrival: u64 = 0,
+        batch: workbench_production.Batch = undefined,
+
+        fn inFlight(self: @This()) bool {
+            return self.cut == .in_flight or self.cut == .reenabled_in_flight;
+        }
+
+        fn execute(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state.warehouses;
+            if (self.step == .dispatch) {
+                const bench = try WorkbenchTest.assemble(service, geometry);
+                const source = try T.warehouse(service, .{ 55, 30, 49 }, .tree_trunk, .normal, 1);
+                try service.trySelectWorkbenchRecipe(bench, .planks);
+                _ = try service.tryStartWorkbenchInbound(bench, source, .tree_trunk);
+                self.arrival = T.lastDelivery(state).work.workbench_haul.arrival_ms;
+                service.test_runnable_capacity = .{
+                    .until_ns = std.math.maxInt(i96),
+                    .starts_per_heartbeat = 0,
+                    .events_per_heartbeat = 1,
+                    .starts_left = 0,
+                    .events_left = if (self.inFlight()) 0 else 1,
+                };
+                return;
+            }
+            const record = WorkbenchTest.record(&service.worker_state, geometry).?;
+            const bench: workbench.Identity = .{ .id = record.id, .world_session = service.world_session };
+            switch (self.step) {
+                .dispatch => unreachable,
+                .reenable_early => {
+                    try service.trySetWorkbenchEnabled(bench, false);
+                    try service.trySetWorkbenchEnabled(bench, true);
+                },
+                .inspect_cut => {
+                    try std.testing.expectEqual(@as(u32, @intFromBool(self.inFlight())), state.delivery_state.records.count());
+                    try std.testing.expectEqual(@as(u8, @intFromBool(!self.inFlight())), record.production.input.len);
+                    try std.testing.expectEqual(null, record.production.batch);
+                    switch (self.cut) {
+                        .reenabled_in_flight, .reenabled_ready => {
+                            try service.trySetWorkbenchEnabled(bench, false);
+                            try service.trySetWorkbenchEnabled(bench, true);
+                        },
+                        .manual_deposit => try service.tryDepositWorkbenchInput(bench, .tree_trunk),
+                        else => {},
+                    }
+                },
+                .admit => {
+                    service.test_runnable_capacity = null;
+                    service.processWarehouseHaulDeadlines();
+                    service.processAutomaticScheduling();
+                    self.batch = (try service.activeWorkbench(bench)).record.production.batch.?;
+                    try std.testing.expectEqual(@as(u64, 1), state.delivery_state.retired_count);
+                },
+            }
+        }
+
+        fn run(service: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result = self.execute(service);
+        }
+
+        fn perform(self: *@This(), service: *WorldDataService, step: Step) !void {
+            self.step = step;
+            var call: QuarryWorkloadBenchmark.Call = .{ .context = self, .run = run };
+            QuarryWorkloadBenchmark.invoke(service, &call);
+            try self.result;
+        }
+
+        fn compareCut(cut: Cut, reopen: bool) !workbench_production.Batch {
+            const a = std.testing.allocator;
+            const io = std.testing.io;
+            const f = try PersistenceFixture.init(.{});
+            defer {
+                std.Io.Dir.cwd().deleteTree(io, f.path) catch {};
+                a.free(f.path);
+                a.destroy(f);
+            }
+            var store_open = true;
+            defer if (store_open) f.store.deinit();
+            var service_open = true;
+            defer if (service_open) f.service.destroy();
+            var trial: @This() = .{ .cut = cut };
+            try trial.perform(f.service, .dispatch);
+            if (cut == .in_flight) {
+                const early: world_clock.Time = .{ .milliseconds = 1_000, .sub_ms_ns = 250 };
+                try std.testing.expect(early.milliseconds < trial.arrival);
+                try f.service.advanceTo(early);
+                try trial.perform(f.service, .reenable_early);
+            }
+            const acceptance: world_clock.Time = .{ .milliseconds = trial.arrival + 3_500, .sub_ms_ns = 500 };
+            try f.service.advanceTo(acceptance);
+            try trial.perform(f.service, .inspect_cut);
+            if (reopen) {
+                try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+                f.service.destroy();
+                service_open = false;
+                f.store.deinit();
+                store_open = false;
+                f.store = try storage.Store.open(a, f.path, .{});
+                store_open = true;
+                f.service = try WorldDataService.createPersistentManualFixture(io, a, &f.layout, .flat, &f.store, .{});
+                service_open = true;
+            }
+            try trial.perform(f.service, .admit);
+            const assigned: world_clock.Time = switch (cut) {
+                .in_flight, .ready => .{ .milliseconds = trial.arrival },
+                else => acceptance,
+            };
+            try std.testing.expectEqual(acceptance, trial.batch.accepted);
+            try std.testing.expectEqual(assigned, trial.batch.started);
+            try std.testing.expectEqual(world_clock.Time{ .milliseconds = assigned.milliseconds + 30_000, .sub_ms_ns = assigned.sub_ms_ns }, trial.batch.deadline);
+            return trial.batch;
+        }
+    };
+    for (std.enums.values(Trial.Cut)) |cut| {
+        const uninterrupted = try Trial.compareCut(cut, false);
+        try std.testing.expectEqualDeep(uninterrupted, try Trial.compareCut(cut, true));
+    }
+}
+
 test "workbench freight outbound withdrawal releases the whole blocked batch on success" {
     const T = WorkbenchFreightTest;
     var fixture: WarehouseAuthorityFixture = undefined;
@@ -33789,7 +33924,7 @@ test "workbench freight middle-only observer joins both directions after reopen 
     try std.testing.expectEqual(@as(u16, 0), delivered.incoming);
     try std.testing.expectEqual(@as(u32, 0), delivered.obligations);
     var benches = try workbench_wire.Reader.init(f.store.global[format.global_size..]);
-    const bench = (try benches.next(&f.layout)).?;
+    const bench = (try benches.next(&f.layout)).?.record;
     try std.testing.expectEqual(.stopped, bench.phase);
     try std.testing.expectEqualSlices(rules.BlockType, &.{.crushed_stone}, bench.production.input.items());
     try std.testing.expectEqual(@as(u8, 0), bench.production.inbound.len);
