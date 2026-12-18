@@ -3148,7 +3148,7 @@ pub const WorldDataService = struct {
         const player = self.players.getPtr(id) orelse return;
         const craft = player.craft orelse return;
         if (!craft.isDue(self.worker_state.time)) return;
-        std.debug.assert(craft.input_revision == player.inventory_revision and player.inventory == @as(?u8, @backingInt(rules.BlockType.tree_trunk)));
+        std.debug.assert(craft.input_revision == player.inventory_revision and player.inventory == @as(?u8, @backingInt(craft.recipe.input())));
         self.changePlayerInventory(player, @backingInt(craft.recipe.output()));
     }
 
@@ -3193,7 +3193,7 @@ pub const WorldDataService = struct {
         if (request.client.registeredPlayerId() == request.payload.player_id) if (self.players.getPtr(request.payload.player_id)) |player| transition: {
             switch (request.payload.action) {
                 .start => |start| {
-                    if (start.inventory_revision != player.inventory_revision or player.inventory != @as(?u8, @backingInt(rules.BlockType.tree_trunk))) {
+                    if (start.inventory_revision != player.inventory_revision or player.inventory != @as(?u8, @backingInt(start.recipe.input()))) {
                         result.rejection = .inventory_mismatch;
                         break :transition;
                     }
@@ -31854,8 +31854,8 @@ const HandCraftTest = struct {
     fn craft(client: *Client, payload: hand_crafting.Payload) !hand_crafting.Result {
         return result(client, try client.tryHandCraft(payload), payload);
     }
-    fn acquire(client: *Client, cell: [3]u32, revision: u64) !OperationResult {
-        try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = .tree_trunk } }));
+    fn acquire(client: *Client, cell: [3]u32, revision: u64, material: rules.BlockType) !OperationResult {
+        try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = material } }));
         const coords, _ = world_module.splitBlockCoords(cell);
         const request = client.requestChunks(.{ coords[0], coords[1] }, coords[2], coords[2] + 1);
         var replies: std.ArrayList(ChunkResponse) = .empty;
@@ -31882,15 +31882,18 @@ const HandCraftTest = struct {
     }
 };
 
-test "hand craft both public recipes retain input until exact fractional world deadline and save output once" {
-    for ([_]hand_crafting.Recipe{ .planks, .toolbox }) |recipe| {
+test "hand craft recipes retain input until the exact fractional world deadline and save output once" {
+    for (std.enums.values(hand_crafting.Recipe)) |recipe| {
         const f = try PersistenceFixture.init(.{});
         defer f.deinit();
         const client = try f.service.createClient();
         client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
-        const acquired = try HandCraftTest.acquire(client, .{ 10, 10, 48 }, 0);
+        const acquired = try HandCraftTest.acquire(client, .{ 10, 10, 48 }, 0, recipe.input());
         try std.testing.expectEqual(.success, acquired.status);
         const revision = acquired.player_inventory.?.revision;
+        const wrong_recipe: hand_crafting.Recipe = if (recipe == .pallet) .planks else .pallet;
+        const rejected = try HandCraftTest.craft(client, .{ .player_id = 1, .action = .{ .start = .{ .recipe = wrong_recipe, .inventory_revision = revision } } });
+        try std.testing.expectEqual(.inventory_mismatch, rejected.rejection.?);
         try f.service.advanceTo(.{ .milliseconds = 100, .sub_ms_ns = 999_999 });
         const payload: hand_crafting.Payload = .{ .player_id = 1, .action = .{ .start = .{ .recipe = recipe, .inventory_revision = revision } } };
         const submission = try client.tryHandCraft(payload);
@@ -31899,11 +31902,11 @@ test "hand craft both public recipes retain input until exact fractional world d
         const schedule = started.state.?.craft.?;
         try std.testing.expectEqual(world_clock.Time{ .milliseconds = 100, .sub_ms_ns = 999_999 }, schedule.started);
         try std.testing.expectEqual(schedule.started.milliseconds + recipe.durationMilliseconds(), schedule.deadline.milliseconds);
-        try std.testing.expectEqual(rules.BlockType.tree_trunk, client.playerState().?.inventory.?);
+        try std.testing.expectEqual(recipe.input(), client.playerState().?.inventory.?);
         try f.service.advanceTo(.{ .milliseconds = schedule.deadline.milliseconds, .sub_ms_ns = 999_998 });
         try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
         const before = try format.decodePlayer(f.store.players);
-        try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.tree_trunk)), before.inventory);
+        try std.testing.expectEqual(@as(?u8, @backingInt(recipe.input())), before.inventory);
         try std.testing.expectEqualDeep(schedule, before.craft.?);
         try f.service.advanceTo(schedule.deadline);
         const canceled = try HandCraftTest.craft(client, .{ .player_id = 1, .action = .{ .cancel = .{ .generation = schedule.generation } } });
@@ -31911,7 +31914,7 @@ test "hand craft both public recipes retain input until exact fractional world d
         try std.testing.expectEqual(.stale_craft, canceled.rejection.?);
         try std.testing.expectEqual(recipe.output(), canceled.state.?.inventory.?);
         try std.testing.expectEqual(null, canceled.state.?.craft);
-        const held: BlockOperation = .{ .block = .{ 11, 10, 48 }, .action = .{ .put = .tree_trunk }, .player = .{ .id = 1, .expected_sequence = 0, .inventory_revision = revision } };
+        const held: BlockOperation = .{ .block = .{ 11, 10, 48 }, .action = .{ .put = recipe.input() }, .player = .{ .id = 1, .expected_sequence = 0, .inventory_revision = revision } };
         try std.testing.expectEqual(.inventory_mismatch, try PersistenceFixture.operation(client, held));
         // Retry returns the accepted old schedule, and never schedules another craft.
         const replay = try client.tryHandCraftCommand(submission.command, payload);
@@ -31932,7 +31935,7 @@ test "hand craft cancellation discards progress fences newer craft and reopens w
     defer f.deinit();
     var client = try f.service.createClient();
     client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
-    const acquired = try HandCraftTest.acquire(client, .{ 10, 10, 48 }, 0);
+    const acquired = try HandCraftTest.acquire(client, .{ 10, 10, 48 }, 0, .tree_trunk);
     const revision = acquired.player_inventory.?.revision;
     const payload: hand_crafting.Payload = .{ .player_id = 1, .action = .{ .start = .{ .recipe = .toolbox, .inventory_revision = revision } } };
     const first = (try HandCraftTest.craft(client, payload)).state.?.craft.?;

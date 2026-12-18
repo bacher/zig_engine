@@ -5,9 +5,18 @@ const BlockType = @import("block_rules.zig").BlockType;
 pub const Recipe = enum(u8) {
     planks = 1,
     toolbox = 2,
+    pallet = 3,
+
+    pub fn input(self: Recipe) BlockType {
+        return switch (self) {
+            .planks, .toolbox => .tree_trunk,
+            .pallet => .planks,
+        };
+    }
+
     pub fn durationMilliseconds(self: Recipe) u64 {
         return switch (self) {
-            .planks => 10_000,
+            .planks, .pallet => 10_000,
             .toolbox => 20_000,
         };
     }
@@ -15,6 +24,7 @@ pub const Recipe = enum(u8) {
         return switch (self) {
             .planks => .planks,
             .toolbox => .toolbox,
+            .pallet => .pallet,
         };
     }
 };

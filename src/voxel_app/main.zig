@@ -337,7 +337,7 @@ const Game = struct {
     }
 
     fn selectHandRecipe(game: *Game, recipe: hand_crafting.Recipe) void {
-        if (!game.hand_craft_open or game.block_interaction.inventory != .tree_trunk or !game.handCraftInventoryReady()) return;
+        if (!game.hand_craft_open or game.block_interaction.inventory != recipe.input() or !game.handCraftInventoryReady()) return;
         if (game.submitHandCraft(.{ .start = .{ .recipe = recipe, .inventory_revision = game.block_interaction.inventory_revision } })) game.closeHandCraft();
     }
 
@@ -381,18 +381,25 @@ const Game = struct {
         defer zgui.popTextWrapPos();
         const cancelling = if (game.hand_craft_pending) |pending| pending.payload.action == .cancel else false;
         const craft = if (!cancelling) (if (game.hand_craft_state) |state| state.craft else null) else null;
+        const input = game.block_interaction.inventory orelse .none;
+        const input_prompt: ?[]const u8 = switch (input) {
+            .tree_trunk => "One log makes one block:",
+            .planks => "One block of planks makes one pallet:",
+            else => null,
+        };
         if (craft) |active| {
             zgui.text("Crafting: {s}", .{handRecipeName(active.recipe)});
             if (progress) |current| zgui.text("{d:.1} s remaining", .{current.remaining});
             zgui.beginDisabled(.{ .disabled = game.hand_craft_pending != null });
             if (zgui.button("Cancel", .{ .w = @min(160 * scale, content_width) })) game.cancelHandCraft();
             zgui.endDisabled();
-        } else if (game.block_interaction.inventory == .tree_trunk) {
-            zgui.textUnformatted("One log makes one block:");
+        } else if (input_prompt) |prompt| {
+            zgui.textUnformatted(prompt);
             const ready = game.handCraftInventoryReady();
             if (!ready) zgui.textUnformatted(hand_craft_inventory_wait_message);
             zgui.beginDisabled(.{ .disabled = game.hand_craft_pending != null or !ready });
-            for ([_]hand_crafting.Recipe{ .planks, .toolbox }) |recipe| {
+            for (std.enums.values(hand_crafting.Recipe)) |recipe| {
+                if (recipe.input() != input) continue;
                 if (handRecipeButton(recipe, content_width)) game.selectHandRecipe(recipe);
             }
             zgui.endDisabled();
@@ -410,7 +417,9 @@ const Game = struct {
         const style = zgui.getStyle();
         const text_width = @max(1, width - 2 * style.frame_padding[0]);
         const size = zgui.calcTextSize(text, .{ .wrap_width = text_width });
-        const pressed = zgui.button(if (recipe == .planks) "##hand-recipe-planks" else "##hand-recipe-toolbox", .{ .w = width, .h = size[1] + 2 * style.frame_padding[1] });
+        zgui.pushStrId(@tagName(recipe));
+        defer zgui.popId();
+        const pressed = zgui.button("##hand-recipe", .{ .w = width, .h = size[1] + 2 * style.frame_padding[1] });
         const min = zgui.getItemRectMin();
         var color = style.getColor(.text);
         color[3] *= style.alpha;
@@ -5484,6 +5493,7 @@ fn handRecipeName(recipe: hand_crafting.Recipe) [:0]const u8 {
     return switch (recipe) {
         .planks => "Planks",
         .toolbox => "Toolbox",
+        .pallet => "Pallet",
     };
 }
 
@@ -5566,11 +5576,11 @@ const HandCraftUITest = struct {
         try std.testing.expectEqual(glyphs * 4, count);
     }
 
-    fn acquire(game: *Game) !void {
+    fn acquire(game: *Game, material: voxel_chunk_module.BlockType) !void {
         const client = game.world_client.?;
         client.publishCheckpoint(.{ .id = game.player_id, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
         const cell: [3]u32 = .{ 10, 10, test_layout.size_in_blocks[2] / 2 - consts.CHUNK_SIZE / 2 };
-        try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(client, .{ .block = cell, .action = .{ .put = .tree_trunk } })).status);
+        try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(client, .{ .block = cell, .action = .{ .put = material } })).status);
         const coords, _ = world_module.splitBlockCoords(cell);
         const token = client.requestChunks(.{ coords[0], coords[1] }, coords[2], coords[2] + 1);
         var replies: std.ArrayList(ChunkResponse) = .empty;
@@ -5589,7 +5599,7 @@ const HandCraftUITest = struct {
         const result = try StreamingTest.serviceOperation(client, .{ .block = cell, .action = .remove, .player = .{ .id = game.player_id, .expected_sequence = sequence.?, .inventory_revision = 0 } });
         try std.testing.expectEqual(.success, result.status);
         game.updateHandCraft();
-        try std.testing.expectEqual(voxel_chunk_module.BlockType.tree_trunk, game.block_interaction.inventory.?);
+        try std.testing.expectEqual(material, game.block_interaction.inventory.?);
     }
 
     fn settle(game: *Game, active: bool) !void {
@@ -5609,10 +5619,10 @@ const HandCraftUITest = struct {
     }
 };
 
-test "hand crafting real F and ImGui clicks both recipes cancel escape completion and bottom HUD" {
+test "hand crafting real F and ImGui clicks select recipes cancel escape and show progress" {
     HandCraftUITest.initGUI();
     defer zgui.deinit();
-    for ([_]hand_crafting.Recipe{ .planks, .toolbox }, 0..) |recipe, recipe_index| {
+    for (std.enums.values(hand_crafting.Recipe)) |recipe| {
         const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, .flat);
         defer service.destroy();
         var fixture: StreamingTest = .{};
@@ -5622,10 +5632,17 @@ test "hand crafting real F and ImGui clicks both recipes cancel escape completio
         game.world_data = service;
         game.world_client = try service.createClient();
         try fixture.preparePlayerToolTest();
-        try HandCraftUITest.acquire(game);
+        try HandCraftUITest.acquire(game, recipe.input());
         try HandCraftUITest.open(game);
-        try HandCraftUITest.expectDrawnText(hand_craft_title, .{ 1, 1, 1, 1 }, "Hand crafting\nOne log makes one block:\nPlanks — 10 s\nToolbox — 20 s", 16);
-        try HandCraftUITest.click(game, recipe_index, 2);
+        const log_recipe = recipe.input() == .tree_trunk;
+        const recipe_count: usize = if (log_recipe) 2 else 1;
+        const recipe_index: usize = if (recipe == .toolbox) 1 else 0;
+        const recipe_text = if (log_recipe)
+            "Hand crafting\nOne log makes one block:\nPlanks — 10 s\nToolbox — 20 s"
+        else
+            "Hand crafting\nOne block of planks makes one pallet:\nPallet — 10 s";
+        try HandCraftUITest.expectDrawnText(hand_craft_title, .{ 1, 1, 1, 1 }, recipe_text, 16);
+        try HandCraftUITest.click(game, recipe_index, recipe_count);
         try std.testing.expect(!game.hand_craft_open and !fixture.engine.gameplay_input_blocked);
         try std.testing.expectEqual(null, game.block_interaction.holding);
         try std.testing.expectEqual(0, game.world.?.pending_operations.items.len);
@@ -5634,7 +5651,7 @@ test "hand crafting real F and ImGui clicks both recipes cancel escape completio
         try std.testing.expectEqual(recipe, first.recipe);
         try service.advanceTo(.{ .milliseconds = 7_000 });
         try std.testing.expectApproxEqAbs(@as(f64, @floatFromInt(recipe.durationMilliseconds() - 7_000)) / 1000, game.handCraftProgress().?.remaining, 0.000001);
-        try std.testing.expectEqual(voxel_chunk_module.BlockType.tree_trunk, game.heldMaterial().?);
+        try std.testing.expectEqual(recipe.input(), game.heldMaterial().?);
         game.player = PlayerController.init(std.testing.allocator, .{ 0.5, 0.5, 0 });
         try fixture.input.pressed_keys.put(.w, {});
         fixture.engine.frame_delta = 0.1;
@@ -5678,8 +5695,8 @@ test "hand crafting real F and ImGui clicks both recipes cancel escape completio
         for (cancel_view.getVertexBuffer()) |vertex| cancel_bounds.add(vertex.pos);
         try std.testing.expect(cancel_bounds.max[0] - cancel_bounds.min[0] >= 376);
         try HandCraftUITest.settle(game, false);
-        try std.testing.expectEqual(voxel_chunk_module.BlockType.tree_trunk, game.heldMaterial().?);
-        try HandCraftUITest.click(game, recipe_index, 2);
+        try std.testing.expectEqual(recipe.input(), game.heldMaterial().?);
+        try HandCraftUITest.click(game, recipe_index, recipe_count);
         try HandCraftUITest.settle(game, true);
         const second = game.hand_craft_state.?.craft.?;
         try std.testing.expect(second.generation > first.generation);
@@ -5706,7 +5723,7 @@ test "hand crafting real F and ImGui clicks both recipes cancel escape completio
         try std.testing.expectEqual(null, game.hand_craft_pending);
         try std.testing.expectEqual(recipe.output(), game.heldMaterial().?);
         try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
-        try HandCraftUITest.open(game); // Both resulting materials show no recipes.
+        try HandCraftUITest.open(game);
         try std.testing.expectEqual(null, game.hand_craft_state.?.craft);
         game.closeHandCraft();
     }
@@ -5724,7 +5741,7 @@ test "hand crafting retained command retries a dropped result without reopening 
     game.world_data = service;
     const client = try service.createClient();
     game.world_client = client;
-    try HandCraftUITest.acquire(game);
+    try HandCraftUITest.acquire(game, .tree_trunk);
     try HandCraftUITest.open(game);
     try HandCraftUITest.click(game, 1, 2);
     const pending = game.hand_craft_pending.?;
@@ -5775,7 +5792,7 @@ test "hand crafting failure and rejected cancel remain visible in the open dialo
     game.world_data = service;
     const client = try service.createClient();
     game.world_client = client;
-    try HandCraftUITest.acquire(game);
+    try HandCraftUITest.acquire(game, .tree_trunk);
     try HandCraftUITest.open(game);
     service.requests.mutex.lockUncancelable(std.testing.io);
     const limit = service.limits.pending_commands;
@@ -5854,7 +5871,7 @@ test "hand crafting predicted terrain and warehouse acquisitions wait for confir
         game.block_interaction.pending = null;
         game.warehouse_tool.pending_player = null;
         game.world.?.pending_operations.clearRetainingCapacity();
-        try HandCraftUITest.acquire(game);
+        try HandCraftUITest.acquire(game, .tree_trunk);
         try std.testing.expect(game.handCraftInventoryReady());
         try std.testing.expectEqual(null, game.hand_craft_pending);
         try HandCraftUITest.click(game, 0, 2);
@@ -5916,7 +5933,7 @@ test "hand crafting completion clears an obsolete real E placement hold until a 
     const game = &fixture.game;
     game.world_data = service;
     game.world_client = try service.createClient();
-    try HandCraftUITest.acquire(game);
+    try HandCraftUITest.acquire(game, .tree_trunk);
     try HandCraftUITest.open(game);
     try HandCraftUITest.click(game, 0, 2);
     try HandCraftUITest.settle(game, true);
@@ -5954,7 +5971,7 @@ test "hand crafting recipes and messages wrap within small dialog click bounds a
     for ([_]f32{ 1, 2 }) |scale| {
         dpi.update(.{ scale, scale });
         zgui.io.setDisplaySize(360 * scale, 260 * scale);
-        for ([_]voxel_chunk_module.BlockType{ .tree_trunk, .planks }) |material| {
+        for ([_]voxel_chunk_module.BlockType{ .tree_trunk, .planks, .pallet }) |material| {
             game.block_interaction.inventory = material;
             game.hand_craft_error = hand_craft_unavailable_message;
             for (0..3) |_| HandCraftUITest.frame(game);
@@ -5985,7 +6002,7 @@ test "hand crafting English empty error and no recipes render through the game f
     HandCraftUITest.frame(game);
     try std.testing.expect(HandCraftUITest.window("##block-action-error") != null);
     try HandCraftUITest.expectDrawnText("##block-action-error", .{ 1, 0.15, 0.1, 1 }, "You need a block in your hands to craft.", 20);
-    for ([_]voxel_chunk_module.BlockType{ .planks, .toolbox }) |material| {
+    for ([_]voxel_chunk_module.BlockType{ .pallet, .toolbox }) |material| {
         game.block_interaction.inventory = material;
         try HandCraftUITest.open(game);
         try HandCraftUITest.expectDrawnText(hand_craft_title, .{ 1, 1, 1, 1 }, "Hand crafting\nNo recipes for this block.", 16);
@@ -12319,7 +12336,7 @@ test "workbench Game controls configure produce transfer and unregister through 
     game.control_mode = .player;
     game.world_data = service;
     game.world_client = try service.createClient();
-    try HandCraftUITest.acquire(game);
+    try HandCraftUITest.acquire(game, .tree_trunk);
     game.openHandCraft();
     game.selectHandRecipe(.planks);
     try HandCraftUITest.settle(game, true);

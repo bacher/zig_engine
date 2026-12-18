@@ -8,8 +8,9 @@ status: implemented
 
 ## Intent
 
-Let a player turn a carried log into planks or a toolbox while walking around the world.
-Both recipes use the single carried slot and can be started anywhere.
+Let a player turn a carried log into planks or a toolbox, or turn planks into a pallet,
+while walking around the world. Each recipe uses the single carried slot and can be
+started anywhere.
 
 ## Context
 
@@ -26,13 +27,14 @@ pause independently of rendering. [Player interaction](../../src/voxel_app/playe
 
 ## Requirements
 
-- R1. Offer these two hand recipes. Each consumes one carried input and produces one carried
+- R1. Each recipe consumes one carried input and produces one carried
   output. The input occupies the slot and remains usable until completion.
 
   | Input | Output | World time |
   | --- | --- | ---: |
   | Log (`tree_trunk`) | Planks (`planks`) | 10 s |
   | Log (`tree_trunk`) | Toolbox | 20 s |
+  | Planks (`planks`) | Pallet | 10 s |
 
 - R2. A fresh `F` press in ordinary player control opens the crafting dialog for the carried
   material. With empty hands, show the action error `You need a block in your hands to craft.`
@@ -66,7 +68,7 @@ pause independently of rendering. [Player interaction](../../src/voxel_app/playe
 
 ## Clarifications
 
-- Q1. Which clock sets the pace? Use world time for both recipes. Seven world seconds
+- Q1. Which clock sets the pace? Use world time for all recipes. Seven world seconds
   into crafting a toolbox, the player has thirteen left, including after a save and reopen.
 - Q2. How should simultaneous use be resolved? Resolve a due craft before
   processing an inventory use or cancellation at the same
@@ -86,16 +88,16 @@ pause independently of rendering. [Player interaction](../../src/voxel_app/playe
 - AC1. GIVEN empty hands WHEN the player presses `F` THEN the specified error appears
   and the crafting dialog stays closed. [R2]
 - AC2. GIVEN a log WHEN the player opens crafting THEN the two rows offer one block
-  of planks in 10 s and one toolbox in 20 s. GIVEN carried planks or a toolbox WHEN the
-  player opens crafting THEN the dialog displays the no-recipes message. [R1, R2]
-- AC3. GIVEN either recipe WHEN the player selects it and walks away THEN the dialog
-  closes, the bottom bar advances, the hand retains the log until the deadline and
+  of planks in 10 s and one toolbox in 20 s. GIVEN carried planks, the dialog offers one
+  pallet in 10 s. GIVEN a toolbox or pallet, the dialog displays the no-recipes message. [R1, R2]
+- AC3. GIVEN any recipe WHEN the player selects it and walks away THEN the dialog
+  closes, the bottom bar advances, the hand retains the input until the deadline and
   then holds one chosen output. The bar disappears. [R1, R3, R5]
 - AC4. GIVEN an active craft WHEN the player opens it, presses Escape, reopens it and
   clicks `Cancel` before the deadline THEN Escape preserved progress, cancellation
-  leaves the log and recipe rows visible, and a newly selected recipe starts from zero. [R4]
+  keeps the input and shows its recipes, and a newly selected recipe starts from zero. [R4]
 - AC5. GIVEN an active craft visible in the dialog WHEN it finishes THEN the dialog
-  shows the output's no-recipes view and the old Cancel action cannot undo completion. [R4, R5]
+  shows the options for the new item and the old Cancel action cannot undo completion. [R4, R5]
 - AC6. GIVEN an active craft WHEN a placement hold is released early or a warehouse
   rejects a deposit THEN the log and original deadline survive. WHEN terrain placement,
   construction fulfillment or a deposit succeeds before the deadline THEN that destination
@@ -179,7 +181,7 @@ late results update values without reopening dismissed or replaced UI.
 
 | Acceptance | Verification |
 | --- | --- |
-| AC1–AC5 | `hand crafting real F and ImGui clicks both recipes cancel escape completion and bottom HUD` runs both recipes through F and actual ImGui button clicks, walks, checks retained input, remaining time, immediate cancellation view, restart at zero, pause and completion with the dialog open. `hand crafting English empty error and no recipes render through the game font` checks empty hands and both finished materials. |
+| AC1–AC5 | `hand crafting real F and ImGui clicks select recipes cancel escape and show progress` runs all recipes through F and actual ImGui button clicks, walks, checks retained input, remaining time, immediate cancellation view, restart at zero, pause and completion with the dialog open. `hand crafting English empty error and no recipes render through the game font` checks empty hands, toolboxes and pallets. |
 | AC6 | Service tests `hand craft successful terrain construction and warehouse uses cancel atomically and old uses cannot spend another log` and `hand craft equal timestamp use ordering and rejected uses preserve original deadline`; the Game scenario also releases a placement hold early. |
 | AC7 | `hand crafting completion clears an obsolete real E placement hold until a fresh press`, plus the service's equal-timestamp ordering regression. |
 | AC8 | Service regression `hand craft cancellation discards progress fences newer craft and reopens with thirteen world seconds remaining` covers pause/save/reopen, while the published-clock regressions cover fractional input, slowdown and paused reads. |

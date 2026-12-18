@@ -76,9 +76,8 @@ historical context, not a requirement to restore them for warehouses.
 
 ### Pallets and creation
 
-- R1: Add a pallet block to observer-mode material selection. Pallet crafting is not
-  available in this iteration. Key 9 selects pallets while keys 1–8 retain their current
-  assignments. A general observer material-selection menu is deferred under Q10.
+- R1: Key 9 selects pallets in observer mode. Players can craft pallets from planks
+  [by hand](hand-crafting.md) or [at a workbench](workbenches.md).
 - R2: A pallet occupies a terrain cell and renders as planks roughly one-fifth of a block
   high, at the bottom of that cell. It is targetable through R43's low box but has no
   movement collision.
@@ -484,8 +483,7 @@ resource accounting; no client is required for dispatch or handover.
   Placement still requires an eligible supporting block and forbids pallet-on-pallet stacking
   under R2/R37. Registered member pallets remain protected until explicit unregister,
   including when warehouse stock is empty. Carrying a recovered pallet does not carry a
-  warehouse registration or its object state. Initial pallets are supplied through observer
-  mode; no crafting recipe is introduced. The roughly 100 ms stock-transfer duration does
+  warehouse registration or its object state. The roughly 100 ms stock-transfer duration does
   not apply to ordinary terrain-pallet removal or placement.
 - R46: Pallet items may be stored as warehouse cargo. One pallet contributes one stock unit
   and occupies one derived unit cell, with the shared packed appearance and full-cube

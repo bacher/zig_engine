@@ -95,11 +95,12 @@ Debug builds let you teleport the active player or spectator by clicking the map
 In player mode, inventory holds one block. Hold E or the left mouse button to extract a block with empty hands, or for one second to place the carried block. Extraction takes 0.5–6 seconds depending on the source material: sand takes one second, soil and crushed stone 1.5 seconds, and natural stone six seconds. The [material timing table](specs/features/resource-extraction-zones.md#material-yields-and-extraction-duration) lists the initial values. Bare and grassy soil provide the same support. Soil needs at least six supports in the layer of 3×3 cells below it, including the center. Any gaps must share one outer edge. Exposed ordinary soil grows grass after 30 minutes. Construction soil stays bare until the whole site has materialized. Releasing early, changing target, or moving out of reach cancels work. Each action requires a fresh press, and the next action waits for the world service's acknowledgment. Leaves can be cleared without receiving an item. Metal ore, limestone, clay, and coal each yield one item of their own type, can be stored in warehouses, and can be placed with their original structural rules. Their material, mining yield, and geological support behavior remain the same before mining and after placement. Deeprock cannot be changed. Mining preserves material conversions: stone yields crushed stone, earth yields dirt, and adaptive roads yield their placeable item. Inventory and terrain update optimistically together and reconcile together on rejection. Tab, X, and material-selection shortcuts have no player action.
 
 Press F in ordinary player control to craft the carried block. A log offers one block of
-planks in 10 world seconds or one toolbox in 20. Recipes wait for a newly acquired block
-to be confirmed. Selecting a recipe closes the dialog; keep walking, looking around
-and using the log while the long bottom bar advances.
+planks in 10 world seconds or one toolbox in 20. One block of planks makes one pallet in
+10 world seconds. Recipes wait for a newly acquired block to be confirmed. Selecting a
+recipe closes the dialog. You can keep walking, looking around and using the input while
+the long bottom bar advances.
 F reopens the active craft with its remaining time and **Cancel**. Cancellation discards
-progress and returns to the recipes; Escape only dismisses the dialog. Spending the log
+progress and returns to the recipes; Escape only dismisses the dialog. Spending the input
 cancels its craft, and a completed craft replaces it once. The map allows crafting to
 continue; the single-player menu pauses it. Saves retain remaining world time, with no
 progress while closed. Empty hands show `You need a block in your hands to craft.`;
@@ -117,10 +118,11 @@ to select the stored material and register the warehouse. Right-click a register
 goods to manage capacity, stop/enable automatic work, or change material/unregister when stopped,
 empty and free of obligations. Each fresh player Mouse1/E press transfers one item after about
 100 ms; observer transfers are instant and require the selected material to match when adding.
-Capacity changes repack stock and may displace an overlapping player. Pallets are currently
-supplied through observer key 9, with no crafting recipe. Toolbox is the sixteenth warehouse
-material. A toolbox is a solid red case that can be recovered and stored; placing it needs
-an eligible floor directly below, and it supplies no structural support. See the [warehouse spec](specs/features/warehouses.md).
+Capacity changes repack stock and may displace an overlapping player. Craft pallets from
+planks by hand or at a workbench, or select them in debug spectator mode with 9.
+Toolbox is the sixteenth warehouse material. A toolbox is a solid red case that can be
+recovered and stored. It needs an eligible floor directly below and supplies no structural
+support. See the [warehouse spec](specs/features/warehouses.md).
 
 A workbench forms when two planks and a toolbox, in that order from the working aisle, have
 a clear 5×2×4 envelope and an eligible real floor under the full footprint. Right-click a member,
@@ -136,6 +138,8 @@ register another nearby warehouse with room for planks, and select the planks re
 bench. Two planks finish after 30 world seconds of production. The bench sends them out one
 block at a time, with at least one world second between departures. All three warehouse roles
 can supply ingredients or receive products, subject to available stock or demand.
+The pallet recipe makes four pallets from one block of planks in 10 world seconds for the
+player or 30 for an NPC. An NPC batch costs 50 food.
 
 The menu shows buffer contents, recipe quantities and duration, batch progress, and any wait
 for enough output room. **Work one batch** requires player control and an NPC food shortage. NPC
