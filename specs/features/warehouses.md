@@ -1388,8 +1388,8 @@ scheduling remain planned. Deeprock remains ineligible.
 an unregistered pallet in three seconds, receiving one pallet in the existing one-slot
 inventory, and install it elsewhere in one second. These are ordinary terrain actions,
 with their usual cancellation, validation, and coherent item transfer. The new location
-must satisfy the pallet's support and no-stacking rules. No crafting recipe is added;
-initial pallets come from observer mode, and players can subsequently move and reuse them.
+must satisfy the pallet's support and no-stacking rules. Pallet sourcing now follows
+[R1](#pallets-and-creation), which supersedes the original observer-mode sourcing decision.
 
 A registered warehouse member cannot be removed even while empty: first complete its
 unregister conditions and explicitly unregister it. An extracted pallet is an ordinary
@@ -2779,7 +2779,7 @@ that runtime implementation or performance validation has been completed.
 
 ## Out of Scope
 
-Pallet crafting and pallet blueprint support;
+Pallet blueprint support;
 courier scheduling beyond the quarry prototype, route search, broader supplier allocation, and production recipes;
 perishable/partial food crates; workbench
 implementation; new road behavior; a universal pattern language; released-save migrations;

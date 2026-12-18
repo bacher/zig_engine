@@ -137,7 +137,7 @@ production belong to later features.
 
 1. Add the toolbox material across placement, support, recovery, rendering, warehouse
    selection and save validation. Reuse the existing plank material unchanged.
-2. Define the two hand recipes. Add per-player start, cancel and completion to the
+2. Define the hand recipes. Add per-player start, cancel and completion to the
    world-data service. Capture the active recipe and schedule with the carried item
    and check every path that can spend it.
 3. Connect the game dialog and HUD to authoritative inventory and world time. Exercise
@@ -148,7 +148,7 @@ production belong to later features.
 - [x] T1. Verify the toolbox material through placement, recovery and storage (AC9–AC11).
 - [x] T2. Implement inventory crafting, deadline ordering and persistence (AC3–AC8).
 - [x] T3. Implement the recipe and active views, error, input routing and HUD (AC1–AC5, AC7, AC12).
-- [x] T-val. Run the acceptance scenarios, including both recipes through the player UI.
+- [x] T-val. Run the acceptance scenarios, including all recipes through the player UI.
   Check the English recipe rows, messages and Cancel label in the rendered dialog and action error.
 
 ### T2 authority boundary
@@ -181,7 +181,7 @@ late results update values without reopening dismissed or replaced UI.
 
 | Acceptance | Verification |
 | --- | --- |
-| AC1–AC5 | `hand crafting real F and ImGui clicks select recipes cancel escape and show progress` runs all recipes through F and actual ImGui button clicks, walks, checks retained input, remaining time, immediate cancellation view, restart at zero, pause and completion with the dialog open. `hand crafting English empty error and no recipes render through the game font` checks empty hands, toolboxes and pallets. |
+| AC1–AC5 | `hand crafting real F and ImGui clicks select recipes cancel escape and show progress` runs all recipes through F and actual ImGui button clicks, walks, checks retained input, remaining time, immediate cancellation view, restart at zero, pause and completion with the dialog open. It clicks the pallet recipe from the same dialog after crafting planks and verifies that the new craft uses the updated inventory revision. `hand crafting English empty error and no recipes render through the game font` checks empty hands, toolboxes and pallets. |
 | AC6 | Service tests `hand craft successful terrain construction and warehouse uses cancel atomically and old uses cannot spend another log` and `hand craft equal timestamp use ordering and rejected uses preserve original deadline`; the Game scenario also releases a placement hold early. |
 | AC7 | `hand crafting completion clears an obsolete real E placement hold until a fresh press`, plus the service's equal-timestamp ordering regression. |
 | AC8 | Service regression `hand craft cancellation discards progress fences newer craft and reopens with thirteen world seconds remaining` covers pause/save/reopen, while the published-clock regressions cover fractional input, slowdown and paused reads. |
