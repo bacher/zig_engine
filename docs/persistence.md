@@ -342,7 +342,8 @@ Rejected uses preserve the original schedule. The service tracks encoded record 
 press begins; item replacement clears an obsolete hold while preserving its pressed-key
 latch. Delayed operation and warehouse replies cannot overwrite a newer inventory revision.
 
-Recipes consume one log for one planks block in 10 world seconds or one toolbox in 20.
+One log makes one block of planks in 10 world seconds or one toolbox in 20.
+One block of planks makes one pallet in 10 world seconds.
 The schedule uses the full common clock, including its nanosecond remainder. Due crafting
 wins before a use or cancellation evaluated at the same timestamp. One indexed heap entry
 per active craft supplies event-driven completion; cancel/spend removes it immediately.

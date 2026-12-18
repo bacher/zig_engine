@@ -303,7 +303,7 @@ pub const Player = struct {
 };
 fn validatePlayer(player: Player) Error!void {
     if (player.craft) |craft| {
-        if (player.inventory != 9 or player.inventory_revision == std.math.maxInt(u64) or craft.generation == 0 or craft.generation != player.craft_generation or craft.input_revision != player.inventory_revision or !craft.started.isValid() or !craft.deadline.isValid()) return error.InvalidFormat;
+        if (player.inventory != @as(?u8, @backingInt(craft.recipe.input())) or player.inventory_revision == std.math.maxInt(u64) or craft.generation == 0 or craft.generation != player.craft_generation or craft.input_revision != player.inventory_revision or !craft.started.isValid() or !craft.deadline.isValid()) return error.InvalidFormat;
         const deadline_ms = std.math.add(u64, craft.started.milliseconds, craft.recipe.durationMilliseconds()) catch return error.InvalidFormat;
         if (craft.deadline.milliseconds != deadline_ms or craft.deadline.sub_ms_ns != craft.started.sub_ms_ns) return error.InvalidFormat;
     }

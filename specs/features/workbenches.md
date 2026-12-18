@@ -16,7 +16,7 @@ stay at the bench until the whole batch can enter its output buffer.
 Hand crafting already supplies the three members. The toolbox needs a real floor directly
 below and provides no structural support. Blueprints can capture, rotate and build the
 real planks and toolbox. The material catalog includes cement, plain concrete and
-reinforced concrete. The two mineral recipes below are the first workbench recipes.
+reinforced concrete.
 The longer-term kiln and aggregate chain remains in the game vision.
 [Hand crafting](hand-crafting.md) · [Placement](../../docs/block-placement.md) ·
 [Material catalog](../../src/engine/voxel/voxel_chunk.zig) ·
@@ -134,8 +134,9 @@ in the warehouse-balancing feature were specified for transfers **between wareho
   | 1 log | 1 toolbox | 10 s | 30 s | 50 |
   | 1 clay | 1 cement | 10 s | 30 s | 50 |
   | 3 crushed stone + 1 cement | 4 plain concrete | 60 s | 180 s | 200 |
+  | 1 block of planks | 4 pallets | 10 s | 30 s | 50 |
 
-  The hand recipes still yield one block of planks in 10 s or one toolbox in 20 s.
+  [Hand crafting](hand-crafting.md) makes one pallet from one block of planks in 10 s.
 - **R6. Input capacity.** Apply the same limits to a manual deposit and a promised
   delivery. For each ingredient, projected stock counts units present plus all accepted
   inbound cargo. Test the proposed addition against this projection before accepting it.
@@ -306,7 +307,7 @@ in the warehouse-balancing feature were specified for transfers **between wareho
 - **AC3.** GIVEN an input, output or empty display pallet WHEN the player interacts
   THEN the permitted transfer changes carried inventory and that buffer by one, a
   forbidden direction changes neither, and packed goods supply no building support.
-- **AC4.** GIVEN any of the four recipes WHEN a player or NPC starts one batch THEN the
+- **AC4.** GIVEN any recipe WHEN a player or NPC starts one batch THEN the
   committed inputs, food for the NPC, duration and entire yield match R5. A second
   starter cannot pay for or claim the same ingredients.
 - **AC5.** GIVEN 2A+B and one B present plus one B promised WHEN another B is offered
@@ -446,7 +447,7 @@ to actual acceptance time. [Simulation timing](../../docs/simulation-notes.md#la
 ## Out of Scope
 
 Workbench models, worker animations, new road routing, finite food dispensers, industrial
-kilns and recipes beyond the four listed above belong to separate features.
+kilns and recipes beyond those listed above belong to separate features.
 
 ## Plan
 
