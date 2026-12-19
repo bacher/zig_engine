@@ -22,6 +22,14 @@ struct CargoVertex {
         getUv(side, corner, instance.material), getNormal(side), vec2u(instance.material, side));
 }
 
+@vertex fn foodContainerVs(@builtin(vertex_index) index: u32, @builtin(instance_index) instance_index: u32) -> CargoVertex {
+    let instance = instances[instance_index];
+    let vertex = foodContainerVertex(index, instance.material & 255u, instance.material >> 8u);
+    let position = instance.center + vertex.position.xyz - vec3f(0.5);
+    return CargoVertex(transform.clip_from_chunk * vec4f(position, 1.0),
+        vertex.uv, vertex.normal, vertex.material_and_side);
+}
+
 @fragment fn fs(input: CargoVertex) -> @location(0) vec4f {
     let color = materialColor(input.material_side, textureSample(atlas, atlas_sampler, input.uv), input.uv);
     let light = 0.6 + 0.4 * max(dot(input.normal, normalize(vec3f(-0.4, -0.3, 0.8))), 0.0);

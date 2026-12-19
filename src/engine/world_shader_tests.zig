@@ -27,7 +27,7 @@ test "packed cargo preserves opaque faces, pallet holes, interior straps, scene 
     try std.testing.expectEqual(@as(usize, 0), uncaptured.errors);
 }
 
-test "flying cargo uses real yield atlas on solid half blocks with perspective and shared scene depth" {
+test "flying cargo uses real yield atlas on solid half blocks and food containers show their fill" {
     var uncaptured: ValidationResponse = .{};
     var validation: ValidationResponse = .{};
     var mapping: coordinate_readback.MapResponse = .{};

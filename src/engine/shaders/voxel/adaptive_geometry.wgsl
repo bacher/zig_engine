@@ -1,10 +1,3 @@
-struct VoxelVertex {
-    position: vec4f,
-    normal: vec3f,
-    uv: vec2f,
-    material_and_side: vec2u,
-}
-
 // Four patches along each edge; opposite profiles match for rows in either axis.
 // Heights are visual only: the adaptive collision surface remains z = 1.
 const ADAPTIVE_VERTEX_COUNT = 198u; // 16 top + 16 side + 1 bottom quads.

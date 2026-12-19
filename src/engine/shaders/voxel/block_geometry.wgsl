@@ -1,6 +1,13 @@
 // Shared cube faces and material atlas coordinates for world and held blocks.
 const ATLAS_SLOT = 0.046875;
 
+struct VoxelVertex {
+    position: vec4f,
+    normal: vec3f,
+    uv: vec2f,
+    material_and_side: vec2u,
+}
+
 fn getUv(side: u32, vertex_index: u32, block_type: u32) -> vec2f {
     var shift = vec2(0.0, 0.0);
     // Keep numeric types in sync with voxel/voxel_chunk.zig's RenderMaterial enum.
@@ -27,7 +34,7 @@ fn getUv(side: u32, vertex_index: u32, block_type: u32) -> vec2f {
                 shift = vec2(4.0, 1.0);
             }
         }
-        case 10:         { /* planks */ shift = vec2(4.0, 0.0); }
+        case 10, 27, 28: { /* planks, basket and food crate */ shift = vec2(4.0, 0.0); }
         case 11:         { /* rebar: existing metal atlas tile */ shift = vec2(6.0, 1.0); }
         case 12, 26:     { /* reinforced and plain concrete use the stone atlas tile */ shift = vec2(1.0, 0.0); }
         case 13:         { /* country road */ shift = vec2(0.0, 1.0); }

@@ -3,6 +3,7 @@ const voxel = @import("engine").voxel_chunk;
 const CHUNK_SIZE = @import("./consts.zig").CHUNK_SIZE;
 const ChunkContent = @import("./world.zig").ChunkContent;
 const environment = @import("./world_environment.zig");
+const transformations = @import("block_transformations.zig");
 pub const ClimateMap = environment.ClimateMap;
 
 pub const BoundaryMasks = @import("./boundary_mask.zig").BoundaryMasks;
@@ -27,6 +28,10 @@ pub fn tryExtractChunkSurfaceDataWithClimate(allocator: std.mem.Allocator, conte
     for (content.blocks.blocks, 0..) |slice, z| {
         for (slice, 0..) |row, y| {
             for (row, 0..) |block, x| {
+                if (block == .basket) try result.food_containers.append(allocator, .{
+                    .coords = voxel.makeInteriorBlockCoords(x, y, z),
+                    .material = .basket,
+                });
                 if (!block.occludesFaces()) continue;
                 const local = [3]u5{ @intCast(x), @intCast(y), @intCast(z) };
                 for (std.enums.values(voxel.Side)) |side| {
@@ -69,8 +74,17 @@ pub fn tryExtractChunkGeometryWithClimate(allocator: std.mem.Allocator, chunk: @
     var result = try tryExtractChunkSurfaceDataWithClimate(allocator, chunk.content, neighbors, climate);
     errdefer result.deinit(allocator);
     for (chunk.metadata.roads.items) |road| {
-        const local = @import("block_transformations.zig").coordinates(road.index);
+        const local = transformations.coordinates(road.index);
         try result.custom_blocks.append(allocator, .{ .coords = .{ local[0], local[1], local[2] }, .shape = road.shape() });
+    }
+    for (chunk.metadata.food_crates.keys(), chunk.metadata.food_crates.values()) |index, placed| {
+        const local = transformations.coordinates(index);
+        try result.food_containers.append(allocator, .{
+            .coords = .{ local[0], local[1], local[2] },
+            .material = .food_crate,
+            .units = @intCast(placed.item.crate.units.count()),
+            .settled_tick = @backingInt(placed.item.settled_tick),
+        });
     }
     return result;
 }
@@ -143,4 +157,31 @@ fn exerciseFallibleSurface(allocator: std.mem.Allocator) !void {
 
 test "surface preparation and transfer cloning clean up every allocation failure" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseFallibleSurface, .{});
+}
+
+test "food container surface copies preserve baskets and crate anchors without cube faces" {
+    const allocator = std.testing.allocator;
+    var chunk = @import("world.zig").WorldChunk.initEmpty();
+    defer chunk.deinit(allocator);
+    var content = @import("world_chunk_data.zig").WorldChunkData.initEmpty();
+    const basket = [3]u5{ 2, 3, 4 };
+    const crate = [3]u5{ 5, 6, 7 };
+    content.blocks[basket[2]][basket[1]][basket[0]] = .basket;
+    content.blocks[crate[2]][crate[1]][crate[0]] = .food_crate;
+    chunk.content = .{ .blocks = try allocator.create(@TypeOf(content)) };
+    chunk.content.blocks.* = content;
+    try chunk.metadata.food_crates.put(allocator, transformations.index(crate), .{
+        .item = .{ .crate = .{ .units = .init(146) }, .settled_tick = @fromBackingInt(8) },
+        .lifetime = 1,
+    });
+
+    var surface = try tryExtractChunkGeometry(allocator, chunk, @splat(.{}));
+    defer surface.deinit(allocator);
+    var remote = try surface.tryClone(allocator);
+    defer remote.deinit(allocator);
+    for (remote.blocks_grouped_by_side) |faces| try std.testing.expectEqual(0, faces.items.len);
+    try std.testing.expectEqualSlices(voxel.FoodContainerDraw, &.{
+        .{ .coords = .{ 2, 3, 4 }, .material = .basket },
+        .{ .coords = .{ 5, 6, 7 }, .material = .food_crate, .units = 146, .settled_tick = 8 },
+    }, remote.food_containers.items);
 }

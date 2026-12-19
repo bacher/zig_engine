@@ -319,7 +319,7 @@ fn blockedTestRecord() workbench.Record {
     };
 }
 
-test "workbench production codec preserves running and stopped batches with mixed buffers" {
+test "workbench production codec preserves running basket and stopped batches with mixed buffers" {
     const a = std.testing.allocator;
     const dimensions = [3]u32{ 4, 4, 4 };
     const layout = try WorldLayout.init(.{ .size_in_chunks = dimensions });
@@ -330,15 +330,15 @@ test "workbench production codec preserves running and stopped batches with mixe
         .geometry = .{ .middle = .{ 12, 12, 4 }, .front = .north },
         .phase = .enabled,
         .production = .{
-            .recipe = .cement,
-            .input = .{ .materials = .{ .clay, .none, .none, .none }, .len = 1 },
-            .inbound = .{ .materials = .{ .clay, .none, .none, .none }, .len = 1 },
+            .recipe = .basket,
+            .input = .{ .materials = .{ .planks, .none, .none, .none }, .len = 1 },
+            .inbound = .{ .materials = .{ .planks, .none, .none, .none }, .len = 1 },
             .outbound_count = 2,
             .next_outbound = .{ .milliseconds = 190_750, .sub_ms_ns = 900 },
             .batch = .{
-                .recipe = .cement,
+                .recipe = .basket,
                 .worker = .npc,
-                .products = .{ .materials = .{ .cement, .none, .none, .none }, .len = 1 },
+                .products = .{ .materials = .{ .basket, .none, .none, .none }, .len = 1 },
                 .accepted = .{ .milliseconds = 185_000, .sub_ms_ns = 500 },
                 .started = .{ .milliseconds = 184_500, .sub_ms_ns = 300 },
                 .deadline = .{ .milliseconds = 214_500, .sub_ms_ns = 300 },

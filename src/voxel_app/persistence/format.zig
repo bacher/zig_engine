@@ -2,16 +2,18 @@
 const std = @import("std");
 const generation_settings = @import("../generation_settings.zig");
 const workbenches = @import("workbenches.zig");
+const food = @import("../food.zig");
+const food_codec = @import("food.zig");
 pub const WorldTime = @import("../world_clock.zig").Time;
-// Version 22 adds timed workbench freight in the warehouse image.
+// Version 23 adds basket material and sparse crate contents in terrain and hands.
 // Readable versions 16–18 default absent normal pairs to idle.
-pub const current_write_version: u32 = 22;
+pub const current_write_version: u32 = 23;
 pub const minimum_readable_version: u32 = 16;
 pub const Uuid = [16]u8;
 pub const Digest = [32]u8;
 pub const cell_count = 32768;
-pub const maximum_metadata_size = 1179675;
-pub const maximum_chunk_size = 1212501;
+pub const maximum_metadata_size = cell_count * (23 + 2 + 11) + 4 * 9;
+pub const maximum_chunk_size = 58 + cell_count + maximum_metadata_size;
 pub const Error = error{ InvalidFormat, UnsupportedVersion, UnsupportedGenerator, UnsupportedCodec, InvalidMetadata, InvalidDescriptor, ChecksumMismatch, Overflow };
 pub const Reader = struct {
     bytes: []const u8,
@@ -74,17 +76,32 @@ pub const Chunk = struct {
 /// Wire material IDs are independent of the runtime enum's native representation.
 pub fn validBlockMaterial(material: u8) bool {
     return switch (material) {
-        0...6, 8...20, 23...26, 255 => true,
+        0...6, 8...20, 23...28, 255 => true,
         else => false,
     };
 }
 
+const max_food_tick: food.Tick = .at(.{ .milliseconds = std.math.maxInt(u64) });
+const FoodChunkContext = struct {
+    revision: u64 = std.math.maxInt(u64),
+    captured_tick: food.Tick = max_food_tick,
+};
+pub const FoodRow = struct { cell: u16, placed: food.PlacedCrate };
+pub const food_chunk_stride = 2 + food_codec.placed_item_size;
+
 pub fn validateMetadata(blocks: []const u8, metadata: []const u8, dimensions: [3]u32) Error!void {
+    _ = try validateMetadataAt(blocks, metadata, dimensions, .{});
+}
+
+fn validateMetadataAt(blocks: []const u8, metadata: []const u8, dimensions: [3]u32, context: FoodChunkContext) Error!?WorldTime {
     if (blocks.len != cell_count or metadata.len > maximum_metadata_size) return error.InvalidMetadata;
     var custom_count: usize = 0;
+    var crate_count: usize = 0;
+    var earliest: ?WorldTime = null;
     for (blocks) |b| {
         if (!validBlockMaterial(b)) return error.InvalidFormat;
         if (b == 255) custom_count += 1;
+        if (b == 28) crate_count += 1;
     }
     var found_custom = false;
     var previous: u16 = 0;
@@ -94,7 +111,7 @@ pub fn validateMetadata(blocks: []const u8, metadata: []const u8, dimensions: [3
         const schema = try r.int(u16);
         const flags = try r.int(u8);
         const length = try r.int(u32);
-        if (kind == 0 or kind <= previous or flags != 1 or schema != 1 or kind > 3 or length == 0) return error.InvalidMetadata;
+        if (kind == 0 or kind <= previous or flags != 1 or schema != 1 or kind > 4 or length == 0) return error.InvalidMetadata;
         previous = kind;
         var payload: Reader = .{ .bytes = try r.take(length) };
         switch (kind) {
@@ -135,11 +152,26 @@ pub fn validateMetadata(blocks: []const u8, metadata: []const u8, dimensions: [3
                     }
                 }
             },
+            4 => {
+                if (length != crate_count * food_chunk_stride) return error.InvalidMetadata;
+                var previous_cell: ?u16 = null;
+                for (0..crate_count) |_| {
+                    const cell = try payload.int(u16);
+                    if (cell >= cell_count or blocks[cell] != 28 or (previous_cell != null and previous_cell.? >= cell)) return error.InvalidMetadata;
+                    const placed = food_codec.readPlacedItem(&payload, context.captured_tick, context.revision) catch return error.InvalidMetadata;
+                    if (placed.item.expiry()) |due| if (earliest == null or WorldTime.order(due, earliest.?) == .lt) {
+                        earliest = due;
+                    };
+                    previous_cell = cell;
+                }
+                crate_count = 0;
+            },
             else => unreachable,
         }
         try payload.done();
     }
-    if (custom_count != 0 and !found_custom) return error.InvalidMetadata;
+    if ((custom_count != 0 and !found_custom) or crate_count != 0) return error.InvalidMetadata;
+    return earliest;
 }
 
 const ChunkParts = struct { id: u32, revision: u64, flags: u8, codec: u8, payload: []const u8, metadata: []const u8 };
@@ -188,11 +220,14 @@ fn expand(parts: ChunkParts, out: []u8) Error!void {
     }
 }
 pub fn validateChunkRecord(uuid: Uuid, bytes: []const u8, dimensions: [3]u32) Error!void {
+    _ = try validateChunkRecordAt(uuid, bytes, dimensions, max_food_tick);
+}
+pub fn validateChunkRecordAt(uuid: Uuid, bytes: []const u8, dimensions: [3]u32, captured_tick: food.Tick) Error!?WorldTime {
     const parts = try chunkParts(uuid, bytes);
     try validateChunkId(parts.id, dimensions);
     var blocks: [cell_count]u8 = undefined;
     try expand(parts, &blocks);
-    try validateMetadata(&blocks, parts.metadata, dimensions);
+    return validateMetadataAt(&blocks, parts.metadata, dimensions, .{ .revision = parts.revision, .captured_tick = captured_tick });
 }
 pub fn decodeChunk(allocator: std.mem.Allocator, uuid: Uuid, bytes: []const u8, dimensions: [3]u32) !Chunk {
     const parts = try chunkParts(uuid, bytes);
@@ -200,13 +235,13 @@ pub fn decodeChunk(allocator: std.mem.Allocator, uuid: Uuid, bytes: []const u8, 
     const blocks = try allocator.alloc(u8, cell_count);
     errdefer allocator.free(blocks);
     try expand(parts, blocks);
-    try validateMetadata(blocks, parts.metadata, dimensions);
+    _ = try validateMetadataAt(blocks, parts.metadata, dimensions, .{ .revision = parts.revision });
     const metadata = try allocator.dupe(u8, parts.metadata);
     return .{ .id = parts.id, .revision = parts.revision, .is_unreachable = parts.flags == 1, .blocks = blocks, .metadata = metadata };
 }
 pub fn encodeChunk(allocator: std.mem.Allocator, uuid: Uuid, chunk: ChunkView) ![]u8 {
     // Endpoint bounds are validated against the saved layout at the container boundary.
-    try validateMetadata(chunk.blocks, chunk.metadata, .{ 134217728, 134217728, 134217728 });
+    _ = try validateMetadataAt(chunk.blocks, chunk.metadata, .{ 134217728, 134217728, 134217728 }, .{ .revision = chunk.revision });
     var scratch: [cell_count]u8 = undefined;
     var length: usize = 0;
     var end = chunk.blocks.len;
@@ -291,17 +326,21 @@ test "world clock global schema rejects old ticks and invalid fractional remaind
 }
 const crafting = @import("../hand_crafting.zig");
 pub const player_record_size = 102;
+const crate_player_record_size = player_record_size + food_codec.item_size;
 pub const Player = struct {
     id: u64,
     feet: [3]f64,
     yaw: f32,
     pitch: f32,
     inventory: ?u8 = null,
+    crate: ?food.CrateState = null,
     inventory_revision: u64 = 0,
     craft_generation: u64 = 0,
     craft: ?crafting.Schedule = null,
 };
 fn validatePlayer(player: Player) Error!void {
+    if ((player.inventory == 28) != (player.crate != null)) return error.InvalidFormat;
+    if (player.crate != null and player.inventory_revision == std.math.maxInt(u64)) return error.InvalidFormat;
     if (player.craft) |craft| {
         if (player.inventory != @as(?u8, @backingInt(craft.recipe.input())) or player.inventory_revision == std.math.maxInt(u64) or craft.generation == 0 or craft.generation != player.craft_generation or craft.input_revision != player.inventory_revision or !craft.started.isValid() or !craft.deadline.isValid()) return error.InvalidFormat;
         const deadline_ms = std.math.add(u64, craft.started.milliseconds, craft.recipe.durationMilliseconds()) catch return error.InvalidFormat;
@@ -313,11 +352,16 @@ fn validatePlayer(player: Player) Error!void {
     if (!std.math.isFinite(player.yaw) or !std.math.isFinite(player.pitch)) return error.InvalidFormat;
     // Inventory membership is explicit and independent of terrain placeability.
     if (player.inventory) |material| switch (material) {
-        2, 4, 5, 6, 8...14, 16...19, 23...26 => {},
+        2, 4, 5, 6, 8...14, 16...19, 23...28 => {},
         else => return error.InvalidFormat,
     };
 }
 pub fn encodePlayer(player: Player) Error![player_record_size]u8 {
+    if (player.crate != null) return error.InvalidFormat;
+    return encodePlayerPrefix(player);
+}
+
+fn encodePlayerPrefix(player: Player) Error![player_record_size]u8 {
     try validatePlayer(player);
     var out: [player_record_size]u8 = undefined;
     var p: usize = 0;
@@ -345,12 +389,25 @@ pub fn encodePlayer(player: Player) Error![player_record_size]u8 {
 /// Untouched legacy-equivalent players need no larger record merely to save.
 /// Once an item or craft has a generation it must never be omitted/reset.
 pub fn encodedPlayerSize(player: Player) usize {
+    if (player.crate != null) return crate_player_record_size;
     return if (player.inventory_revision == 0 and player.craft_generation == 0 and player.craft == null) 53 else player_record_size;
 }
 pub fn writePlayer(player: Player, out: []u8) Error!void {
+    return writePlayerAt(player, out, max_food_tick);
+}
+pub fn writePlayerAt(player: Player, out: []u8, captured_tick: food.Tick) Error!void {
     if (out.len != encodedPlayerSize(player)) return error.InvalidFormat;
-    const encoded = try encodePlayer(player);
-    @memcpy(out, encoded[0..out.len]);
+    const encoded = try encodePlayerPrefix(player);
+    const prefix_len = @min(out.len, encoded.len);
+    @memcpy(out[0..prefix_len], encoded[0..prefix_len]);
+    if (player.crate) |crate| {
+        out[player_record_size..][0..food_codec.item_size].* = food_codec.encodeItem(crate, captured_tick) catch return error.InvalidFormat;
+        var pos: usize = 0;
+        put(u32, out, &pos, crate_player_record_size);
+        pos = 46;
+        put(u16, out, &pos, 3);
+        put(u32, out, &pos, crate_player_record_size - 52);
+    }
     if (out.len == 53) {
         var pos: usize = 0;
         put(u32, out, &pos, 53);
@@ -361,6 +418,9 @@ pub fn writePlayer(player: Player, out: []u8) Error!void {
 }
 
 pub fn decodePlayer(bytes: []const u8) Error!Player {
+    return decodePlayerAt(bytes, max_food_tick);
+}
+fn decodePlayerAt(bytes: []const u8, captured_tick: food.Tick) Error!Player {
     var r: Reader = .{ .bytes = bytes };
     if (try r.int(u32) != bytes.len) return error.InvalidFormat;
     if (try r.int(u16) != 1) return error.UnsupportedVersion;
@@ -378,8 +438,9 @@ pub fn decodePlayer(bytes: []const u8) Error!Player {
             const material = try r.int(u8);
             break :blk if (material == 0) null else material;
         },
-        2 => blk: {
-            if (inventory_length != player_record_size - 52) return error.InvalidFormat;
+        2, 3 => blk: {
+            const size: usize = if (inventory_schema == 3) crate_player_record_size else player_record_size;
+            if (inventory_length != size - 52) return error.InvalidFormat;
             const material = try r.int(u8);
             out.inventory_revision = try r.int(u64);
             out.craft_generation = try r.int(u64);
@@ -393,6 +454,7 @@ pub fn decodePlayer(bytes: []const u8) Error!Player {
                 const selected = std.enums.fromInt(crafting.Recipe, recipe) orelse return error.InvalidFormat;
                 out.craft = .{ .generation = out.craft_generation, .input_revision = input_revision, .recipe = selected, .started = started, .deadline = deadline };
             }
+            if (inventory_schema == 3) out.crate = food_codec.readItem(&r, captured_tick) catch return error.InvalidFormat;
             break :blk if (material == 0) null else material;
         },
         else => return error.UnsupportedVersion,
@@ -402,19 +464,25 @@ pub fn decodePlayer(bytes: []const u8) Error!Player {
     return out;
 }
 pub fn readPlayer(reader: *Reader) Error!Player {
+    return readPlayerAt(reader, max_food_tick);
+}
+pub fn readPlayerAt(reader: *Reader, captured_tick: food.Tick) Error!Player {
     const start = reader.pos;
     const length = try reader.int(u32);
-    if (length < 52 or length > player_record_size) return error.InvalidFormat;
+    if (length < 52 or length > crate_player_record_size) return error.InvalidFormat;
     _ = try reader.take(length - 4);
-    return decodePlayer(reader.bytes[start..reader.pos]);
+    return decodePlayerAt(reader.bytes[start..reader.pos], captured_tick);
 }
 pub fn validatePlayers(bytes: []const u8, count: u64) Error!void {
+    return validatePlayersAt(bytes, count, max_food_tick);
+}
+pub fn validatePlayersAt(bytes: []const u8, count: u64, captured_tick: food.Tick) Error!void {
     if (count > bytes.len / 52) return error.InvalidFormat;
     var previous: ?u64 = null;
     var r: Reader = .{ .bytes = bytes };
     var i: u64 = 0;
     while (i < count) : (i += 1) {
-        const player = try readPlayer(&r);
+        const player = try readPlayerAt(&r, captured_tick);
         if (previous) |id| {
             if (player.id <= id) return error.InvalidFormat;
         }
@@ -546,9 +614,15 @@ pub const CustomRoad = struct { formation: ?Formation = null };
 /// Kind 2 is unfinished grass initialization: deadline is a construction
 /// lifetime token and is never interpreted as an executable time deadline.
 pub const Timer = struct { cell: u16, kind: u8, deadline: u64 };
-pub const MetadataView = struct { roads: []const CustomRoad = &.{}, construction: []const u16 = &.{}, timers: []const Timer = &.{} };
+pub const MetadataView = struct {
+    roads: []const CustomRoad = &.{},
+    construction: []const u16 = &.{},
+    timers: []const Timer = &.{},
+    food_crates: []const FoodRow = &.{},
+    food_context: FoodChunkContext = .{},
+};
 pub fn encodeMetadata(allocator: std.mem.Allocator, view: MetadataView) ![]u8 {
-    if (view.roads.len > cell_count or view.construction.len > cell_count or view.timers.len > cell_count) return error.InvalidMetadata;
+    if (view.roads.len > cell_count or view.construction.len > cell_count or view.timers.len > cell_count or view.food_crates.len > cell_count) return error.InvalidMetadata;
     var roads_len: usize = 0;
     for (view.roads) |road| {
         roads_len += if (road.formation != null) @as(usize, 23) else 2;
@@ -566,8 +640,12 @@ pub fn encodeMetadata(allocator: std.mem.Allocator, view: MetadataView) ![]u8 {
         if (timer.cell >= cell_count or seen[timer.cell] or (timer.kind != 1 and timer.kind != 2) or (timer.kind == 2 and timer.deadline == 0)) return error.InvalidMetadata;
         seen[timer.cell] = true;
     }
-    const size = roads_len + view.construction.len * 2 + view.timers.len * 11 + @as(usize, if (roads_len > 0) 9 else 0) + @as(usize, if (view.construction.len > 0) 9 else 0) + @as(usize, if (view.timers.len > 0) 9 else 0);
+    const crate_bytes = view.food_crates.len * food_chunk_stride;
+    const size = roads_len + view.construction.len * 2 + view.timers.len * 11 + crate_bytes +
+        @as(usize, if (roads_len > 0) 9 else 0) + @as(usize, if (view.construction.len > 0) 9 else 0) +
+        @as(usize, if (view.timers.len > 0) 9 else 0) + @as(usize, if (crate_bytes > 0) 9 else 0);
     const out = try allocator.alloc(u8, size);
+    errdefer allocator.free(out);
     var p: usize = 0;
     if (roads_len > 0) {
         sectionHeader(out, &p, 1, roads_len);
@@ -592,6 +670,17 @@ pub fn encodeMetadata(allocator: std.mem.Allocator, view: MetadataView) ![]u8 {
             put(u16, out, &p, timer.cell);
             put(u8, out, &p, timer.kind);
             put(u64, out, &p, timer.deadline);
+        }
+    }
+    if (crate_bytes != 0) {
+        sectionHeader(out, &p, 4, crate_bytes);
+        var previous_cell: ?u16 = null;
+        for (view.food_crates) |row| {
+            if (row.cell >= cell_count or (previous_cell != null and previous_cell.? >= row.cell)) return error.InvalidMetadata;
+            put(u16, out, &p, row.cell);
+            out[p..][0..food_codec.placed_item_size].* = food_codec.encodePlacedItem(row.placed, view.food_context.captured_tick, view.food_context.revision) catch return error.InvalidMetadata;
+            p += food_codec.placed_item_size;
+            previous_cell = row.cell;
         }
     }
     return out;
@@ -788,10 +877,12 @@ pub const Metadata = struct {
     roads: []CustomRoad,
     construction: []u16,
     timers: []Timer,
+    food_crates: []FoodRow = &.{},
     pub fn deinit(self: *Metadata, allocator: std.mem.Allocator) void {
         allocator.free(self.roads);
         allocator.free(self.construction);
         allocator.free(self.timers);
+        allocator.free(self.food_crates);
         self.* = undefined;
     }
 };
@@ -800,6 +891,7 @@ pub fn decodeMetadata(allocator: std.mem.Allocator, blocks: []const u8, bytes: [
     var road_bytes: []const u8 = &.{};
     var construction_bytes: []const u8 = &.{};
     var timer_bytes: []const u8 = &.{};
+    var food_bytes: []const u8 = &.{};
     var r: Reader = .{ .bytes = bytes };
     while (r.pos < bytes.len) {
         const kind = try r.int(u16);
@@ -810,6 +902,7 @@ pub fn decodeMetadata(allocator: std.mem.Allocator, blocks: []const u8, bytes: [
             1 => road_bytes = payload,
             2 => construction_bytes = payload,
             3 => timer_bytes = payload,
+            4 => food_bytes = payload,
             else => unreachable,
         }
     }
@@ -822,6 +915,9 @@ pub fn decodeMetadata(allocator: std.mem.Allocator, blocks: []const u8, bytes: [
     const construction = try allocator.alloc(u16, construction_bytes.len / 2);
     errdefer allocator.free(construction);
     const timers = try allocator.alloc(Timer, timer_bytes.len / 11);
+    errdefer allocator.free(timers);
+    const food_crates = try allocator.alloc(FoodRow, food_bytes.len / food_chunk_stride);
+    errdefer allocator.free(food_crates);
     errdefer allocator.free(timers);
     r = .{ .bytes = road_bytes };
     for (roads) |*road| {
@@ -841,7 +937,12 @@ pub fn decodeMetadata(allocator: std.mem.Allocator, blocks: []const u8, bytes: [
     for (construction) |*cell| cell.* = try r.int(u16);
     r = .{ .bytes = timer_bytes };
     for (timers) |*timer| timer.* = .{ .cell = try r.int(u16), .kind = try r.int(u8), .deadline = try r.int(u64) };
-    return .{ .roads = roads, .construction = construction, .timers = timers };
+    r = .{ .bytes = food_bytes };
+    for (food_crates) |*row| row.* = .{
+        .cell = try r.int(u16),
+        .placed = food_codec.readPlacedItem(&r, max_food_tick, std.math.maxInt(u64)) catch return error.InvalidMetadata,
+    };
+    return .{ .roads = roads, .construction = construction, .timers = timers, .food_crates = food_crates };
 }
 
 test "exact air record framing and hash domain binds world identity" {
@@ -921,7 +1022,7 @@ test "all metadata sections may reach independent bounds and full wire record ca
     }
     const metadata = try encodeMetadata(a, .{ .roads = roads, .construction = construction, .timers = timers });
     defer a.free(metadata);
-    try std.testing.expectEqual(@as(usize, maximum_metadata_size), metadata.len);
+    try std.testing.expect(metadata.len <= maximum_metadata_size);
     const blocks = @as([cell_count]u8, @splat(255));
     try validateMetadata(&blocks, metadata, .{ 2, 2, 2 });
     var decoded = try decodeMetadata(a, &blocks, metadata, .{ 2, 2, 2 });
@@ -929,10 +1030,10 @@ test "all metadata sections may reach independent bounds and full wire record ca
     try std.testing.expectEqual(@as(usize, cell_count), decoded.roads.len);
     try std.testing.expectEqualDeep(roads[32767], decoded.roads[32767]);
     // Raw repeated custom bytes are legal input even though our encoder would use RLE.
-    const bytes = try a.alloc(u8, maximum_chunk_size);
+    const bytes = try a.alloc(u8, 58 + cell_count + metadata.len);
     defer a.free(bytes);
     var p: usize = 0;
-    put(u32, bytes, &p, maximum_chunk_size);
+    put(u32, bytes, &p, @intCast(bytes.len));
     put(u32, bytes, &p, 0);
     put(u64, bytes, &p, 1);
     put(u8, bytes, &p, 0);
@@ -940,7 +1041,7 @@ test "all metadata sections may reach independent bounds and full wire record ca
     put(u32, bytes, &p, cell_count);
     @memcpy(bytes[p..][0..cell_count], &blocks);
     p += cell_count;
-    put(u32, bytes, &p, maximum_metadata_size);
+    put(u32, bytes, &p, @intCast(metadata.len));
     @memcpy(bytes[p..][0..metadata.len], metadata);
     resealChunk(@as([16]u8, @splat(0)), bytes);
     try validateChunkRecord(@as([16]u8, @splat(0)), bytes, .{ 2, 2, 2 });
@@ -951,7 +1052,7 @@ test "all metadata sections may reach independent bounds and full wire record ca
 pub const max_chunk_record_bytes = maximum_chunk_size;
 
 test "inventory schema roundtrips all carried materials and migrates legacy empty players" {
-    for ([_]?u8{ null, 2, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 23, 24, 25, 26 }) |material| {
+    for ([_]?u8{ null, 2, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 23, 24, 25, 26, 27 }) |material| {
         const player: Player = .{ .id = 4, .feet = .{ 1, 2, 3 }, .yaw = 0.5, .pitch = 0.25, .inventory = material };
         const encoded = try encodePlayer(player);
         try std.testing.expectEqualDeep(player, try decodePlayer(&encoded));
@@ -967,9 +1068,9 @@ test "inventory schema roundtrips all carried materials and migrates legacy empt
     try std.testing.expectEqual(null, (try decodePlayer(&legacy)).inventory);
     try validatePlayers(&legacy, 1);
     var invalid = encoded;
-    invalid[46] = 3;
+    invalid[46] = 4;
     try std.testing.expectError(error.UnsupportedVersion, decodePlayer(&invalid));
-    for ([_]u8{ 0, 1, 3, 7, 15, 20, 21, 22, 27, 254, 255 }) |material| {
+    for ([_]u8{ 0, 1, 3, 7, 15, 20, 21, 22, 28, 29, 254, 255 }) |material| {
         var player: Player = .{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = material };
         try std.testing.expectError(error.InvalidFormat, encodePlayer(player));
         if (material == 0) {
@@ -1005,6 +1106,44 @@ test "initialization markers persist only on bare soil with a live token" {
     try std.testing.expectError(error.InvalidMetadata, encodeMetadata(a, .{ .timers = &.{.{ .cell = 9, .kind = 2, .deadline = 0 }} }));
     try std.testing.expectError(error.InvalidMetadata, encodeMetadata(a, .{ .timers = &.{.{ .cell = 9, .kind = 0, .deadline = 7 }} }));
     try std.testing.expect(!validBlockMaterial(7));
+}
+
+test "food crate container schemas enforce material, amount, cut and placement lifetime" {
+    const allocator = std.testing.allocator;
+    const uuid: Uuid = @splat(0);
+    const dimensions = [3]u32{ 2, 2, 2 };
+    const tick: food.Tick = .at(.{ .milliseconds = 30_000 });
+    const item: food.CrateState = .{ .crate = .{ .units = .init(79) }, .settled_tick = tick };
+    const player: Player = .{ .id = 1, .feet = @splat(0), .yaw = 0, .pitch = 0, .inventory = 28, .inventory_revision = 1, .crate = item };
+    var hand: [crate_player_record_size]u8 = undefined;
+    try std.testing.expectError(error.InvalidFormat, writePlayerAt(player, &hand, .zero));
+    try writePlayerAt(player, &hand, tick);
+    try validatePlayersAt(&hand, 1, tick);
+    try std.testing.expectError(error.InvalidFormat, validatePlayersAt(&hand, 1, .zero));
+    try std.testing.expectEqualDeep(player, try decodePlayer(&hand));
+    hand[52] = 27;
+    try std.testing.expectError(error.InvalidFormat, decodePlayer(&hand));
+
+    var blocks: [cell_count]u8 = @splat(0);
+    blocks[20] = 28;
+    const row: FoodRow = .{ .cell = 20, .placed = .{ .item = item, .lifetime = 2 } };
+    const metadata = try encodeMetadata(allocator, .{ .food_crates = &.{row} });
+    defer allocator.free(metadata);
+    var chunk: ChunkView = .{ .id = 0, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = metadata };
+    try std.testing.expectError(error.InvalidMetadata, encodeChunk(allocator, uuid, chunk));
+    chunk.revision = 2;
+    const encoded = try encodeChunk(allocator, uuid, chunk);
+    defer allocator.free(encoded);
+    try std.testing.expectError(error.InvalidMetadata, validateChunkRecordAt(uuid, encoded, dimensions, .zero));
+    try std.testing.expectEqualDeep(item.expiry(), try validateChunkRecordAt(uuid, encoded, dimensions, tick));
+    var decoded = try decodeMetadata(allocator, &blocks, metadata, dimensions);
+    defer decoded.deinit(allocator);
+    try std.testing.expectEqualDeep(row, decoded.food_crates[0]);
+    blocks[20] = 27;
+    try std.testing.expectError(error.InvalidMetadata, encodeChunk(allocator, uuid, chunk));
+    blocks[20] = 28;
+    chunk.metadata = &.{};
+    try std.testing.expectError(error.InvalidMetadata, encodeChunk(allocator, uuid, chunk));
 }
 
 test "hand craft player wire preserves exact schedules rejects malformed fields and reads mixed legacy records" {

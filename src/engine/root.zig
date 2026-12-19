@@ -27,6 +27,7 @@ pub const config = @import("engine_config");
 pub const WorldSettings = @import("world_layout.zig").WorldSettings;
 pub const WorldLayout = @import("world_layout.zig").WorldLayout;
 pub const chunk_utils = @import("./chunk_utils.zig");
+pub const chunk_visibility = @import("./chunk_visibility.zig");
 pub const world_math = @import("./world_math.zig");
 pub const frustum = @import("./frustum.zig");
 pub const ChunkCoords = world_math.ChunkCoords;

@@ -8,11 +8,17 @@ const utils = @import("utils.zig");
 const BlockType = @import("voxel/voxel_chunk.zig").BlockType;
 const Pipeline = @import("pipeline.zig").Pipeline;
 const BindGroup = @import("bind_group.zig").BindGroup;
+const food_container = @import("food_container.zig");
 
-pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/pallet_geometry.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/held_block.wgsl");
+pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/pallet_geometry.wgsl") ++ food_container.shader ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/held_block.wgsl");
 
 pub fn vertexCount(block: BlockType) u32 {
-    return if (block == .pallet) 288 else if (block == .country_road_adaptive or block == .custom) @import("voxel/custom_block.zig").adaptive_vertex_count else 36;
+    return switch (block) {
+        .pallet => 288,
+        .basket, .food_crate => food_container.vertex_count,
+        .country_road_adaptive, .custom => @import("voxel/custom_block.zig").adaptive_vertex_count,
+        else => 36,
+    };
 }
 
 pub const Pose = @import("held_item_pose.zig").Pose;
@@ -23,12 +29,12 @@ pub const GPU_Uniform = extern struct {
     view_from_block: GPU_Mat,
     material: [4]u32,
 
-    pub fn init(projection: zmath.Mat, block: BlockType, pose: Pose) GPU_Uniform {
+    pub fn init(projection: zmath.Mat, block: BlockType, fill_level: u4, pose: Pose) GPU_Uniform {
         const view = pose.viewFromItem(projection);
         return .{
             .clip_from_block = GPU_Mat.init(utils.matMul(projection, view)),
             .view_from_block = GPU_Mat.init(view),
-            .material = .{ @backingInt(block), 0, 0, 0 },
+            .material = .{ @backingInt(block), fill_level, 0, 0 },
         };
     }
 };
@@ -88,7 +94,11 @@ pub const Renderer = struct {
     }
 
     pub fn draw(renderer: *const Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, atlas: wgpu.BindGroup, projection: zmath.Mat, block: BlockType, pose: Pose) void {
-        const uniform = GPU_Uniform.init(projection, block, pose);
+        renderer.drawWithFill(gctx, pass, atlas, projection, block, 0, pose);
+    }
+
+    pub fn drawWithFill(renderer: *const Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, atlas: wgpu.BindGroup, projection: zmath.Mat, block: BlockType, fill_level: u4, pose: Pose) void {
+        const uniform = GPU_Uniform.init(projection, block, fill_level, pose);
         gctx.queue.writeBuffer(gctx.lookupResource(renderer.buffer).?, 0, GPU_Uniform, &.{uniform});
         pass.setPipeline(renderer.pipeline.pipeline_gpu);
         pass.setBindGroup(0, renderer.binding.wgpu_bind_group, null);
@@ -101,7 +111,7 @@ test "held block pose is centred below the crosshair and clipped by the bottom e
     const pose: Pose = .{};
     for ([_]f32{ 1, 4.0 / 3.0, 16.0 / 9.0, 21.0 / 9.0 }) |aspect| {
         const projection = zmath.perspectiveFovRh(std.math.pi / 4.0, aspect, 0.01, 200);
-        const uniform = GPU_Uniform.init(projection, .tree_trunk, pose);
+        const uniform = GPU_Uniform.init(projection, .tree_trunk, 0, pose);
         const centre = utils.resolvePosition(utils.matApply(uniform.clip_from_block.toMath(), .{ 0.5, 0.5, 0.5, 1 }));
         try std.testing.expectApproxEqAbs(pose.screen_position[0], centre[0], 0.00001);
         try std.testing.expectApproxEqAbs(pose.screen_position[1], centre[1], 0.00001);

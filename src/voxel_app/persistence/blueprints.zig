@@ -239,7 +239,7 @@ fn validName(name: []const u8) !void {
 }
 pub fn validMaterial(material: u8) bool {
     return switch (material) {
-        0, 2, 5, 8...13, 24, 26 => true,
+        0, 2, 5, 8...13, 24, 26, 27 => true,
         else => false,
     };
 }
@@ -1041,6 +1041,32 @@ test "names count Unicode scalars and trim Unicode whitespace" {
     try std.testing.expectError(error.InvalidBlueprintName, trimmedName("\xff"));
     try std.testing.expectError(error.InvalidBlueprintName, trimmedName(&@as([101]u8, @splat('a'))));
 }
+
+test "blueprint persistence accepts basket material and rejects food crates" {
+    const a = std.testing.allocator;
+    const dimensions: [3]u32 = .{ 4, 4, 4 };
+    var state = State.init(a);
+    defer state.deinit();
+    const definition: DefinitionView = .{ .id = 1, .owner = 9, .name = "Basket on floor", .size = .{ 1, 1, 2 }, .cells = &.{ 10, 27 }, .target_count = 2 };
+    const changes = try encodeOps(a, &.{.{ .definition = definition }});
+    defer a.free(changes);
+    var prepared = try state.prepare(changes, dimensions, .{});
+    defer prepared.deinit();
+    state.apply(&prepared);
+    const encoded = try encodeState(a, &state);
+    defer a.free(encoded);
+    var restored = try decodeState(a, encoded, dimensions, .{});
+    defer restored.deinit();
+    try std.testing.expectEqualSlices(u8, definition.cells, restored.definitions.get(1).?.cells);
+
+    var with_food = definition;
+    with_food.id = 2;
+    with_food.cells = &.{ 10, 28 };
+    const invalid = try encodeOps(a, &.{.{ .definition = with_food }});
+    defer a.free(invalid);
+    try std.testing.expectError(error.InvalidBlueprint, state.prepare(invalid, dimensions, .{}));
+}
+
 test "incremental fulfillment preflight is atomic, checkpoints retain progress and retired ID" {
     const a = std.testing.allocator;
     var state = State.init(a);

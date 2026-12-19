@@ -68,6 +68,10 @@ pub fn buildChunk(allocator: std.mem.Allocator, world: *const World, id: ChunkId
             const material = saved.definition.cells[index];
             if (material == .none) return error.MissingConstructionData;
             const local: [3]u8 = .{ @intCast(cell[0] % chunk_size), @intCast(cell[1] % chunk_size), @intCast(cell[2] % chunk_size) };
+            if (material == .basket) {
+                try result.food_containers.append(allocator, .{ .coords = local, .material = .basket });
+                continue;
+            }
             for (std.enums.values(voxel.Side)) |side| {
                 const offset = side.getOffset();
                 const adjacent = coordinates.fromStorage(world.layout, @as(coordinates.Cell, .{ cell[0], cell[1], cell[2] }) + @as(coordinates.Cell, @intCast(offset)));

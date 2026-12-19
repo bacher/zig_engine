@@ -14,6 +14,7 @@ const WORLD_SIZE = test_layout.size_in_chunks;
 const boundary_mask = @import("./boundary_mask.zig");
 const WorldLayout = @import("engine").WorldLayout;
 const transformations = @import("block_transformations.zig");
+const food = @import("food.zig");
 const ChunkMetadata = @import("chunk_metadata.zig").Metadata;
 const roads = @import("roads.zig");
 pub const block_rules = @import("block_rules.zig");
@@ -227,6 +228,7 @@ pub const WorldChunk = struct {
                 if (existing != .none) return .already_exists;
                 if (material == .custom or material == .country_road_adaptive)
                     try self.metadata.roads.ensureUnusedCapacity(allocator, 1);
+                if (material == .food_crate) try self.metadata.food_crates.ensureUnusedCapacity(allocator, 1);
             },
             .remove => {
                 if (existing == .none) return .already_removed;
@@ -326,6 +328,7 @@ pub const EditResult = struct {
     status: OperationStatus,
     failure: ?block_rules.Failure = null,
     mined_type: ?BlockType = null,
+    mined_crate: ?food.CrateState = null,
 };
 
 /// Commands contain global block coordinates and intent, never chunk snapshots.
@@ -334,6 +337,8 @@ pub const BlockOperation = struct {
     action: BlockAction,
     /// Player transfers are checked by the authority; observer/NPC edits omit this.
     player: ?struct { id: u64, expected_sequence: u64, inventory_revision: ?u64 = null } = null,
+    /// Used for optimistic placement. The service derives the amount from the hand.
+    crate: ?food.CrateState = null,
     /// Frozen planned-target identity. An ordinary command must never silently
     /// become a fulfillment after a new site appears at its destination.
     blueprint: ?blueprint_runtime.Fulfill = null,
@@ -350,6 +355,7 @@ const CellState = struct {
     material: BlockType,
     road: ?@import("road_data.zig").Road,
     timed: ?transformations.Event,
+    crate: ?food.PlacedCrate,
     constructed: bool,
     cell_changes: @import("cell_changes.zig").History,
 
@@ -364,6 +370,7 @@ const CellState = struct {
             .material = chunk.content.getBlock(local),
             .road = chunk.metadata.road(index),
             .timed = timed,
+            .crate = chunk.metadata.food_crates.get(index),
             .constructed = std.mem.indexOfScalar(transformations.BlockIndex, chunk.metadata.constructed.items, index) != null,
             .cell_changes = chunk.cell_changes,
         };
@@ -382,6 +389,7 @@ const CellState = struct {
         chunk.metadata.remove(index);
         if (self.road) |road| chunk.metadata.roads.appendAssumeCapacity(road);
         if (self.timed) |event| chunk.metadata.timed.scheduleAssumeCapacity(event);
+        if (self.crate) |crate| chunk.metadata.food_crates.putAssumeCapacity(index, crate);
         if (self.constructed) chunk.metadata.markConstructedAssumeCapacity(index);
         chunk.cell_changes = self.cell_changes;
     }
@@ -1050,7 +1058,7 @@ pub const World = struct {
     /// Undo records are regenerated after each snapshot, so none outlive the
     /// baseline they describe. Work is limited to sections changed by pending edits.
     fn rollbackPending(self: *World) !void {
-        const Reserve = struct { roads: usize = 0, constructed: usize = 0, timers: usize = 0, blocks: bool = false };
+        const Reserve = struct { roads: usize = 0, constructed: usize = 0, timers: usize = 0, crates: usize = 0, blocks: bool = false };
         var required: std.AutoHashMapUnmanaged(u32, Reserve) = .empty;
         defer required.deinit(self.allocator);
         var undo_count: usize = 0;
@@ -1063,6 +1071,7 @@ pub const World = struct {
                 entry.value_ptr.roads += @intFromBool(state.road != null);
                 entry.value_ptr.constructed += @intFromBool(state.constructed);
                 entry.value_ptr.timers += @intFromBool(state.timed != null);
+                entry.value_ptr.crates += @intFromBool(state.crate != null);
                 entry.value_ptr.blocks = entry.value_ptr.blocks or state.material != .none;
             }
         }
@@ -1071,6 +1080,7 @@ pub const World = struct {
         while (reserves.next()) |entry| if (self.chunks.getPtr(entry.key_ptr.*)) |chunk| {
             const need = entry.value_ptr.*;
             try chunk.metadata.reserve(self.allocator, need.roads, need.constructed, need.timers);
+            try chunk.metadata.food_crates.ensureUnusedCapacity(self.allocator, need.crates);
             if (need.blocks) _ = try chunk.tryEnsureData(self.allocator);
         };
 
@@ -1190,6 +1200,9 @@ pub const World = struct {
         }
         if (can_apply) {
             _ = chunk.applyPrepared(self.allocator, local, pending.operation.action);
+            if (pending.operation.crate) |crate| if (pending.operation.action.replacement() == .food_crate) {
+                chunk.metadata.food_crates.putAssumeCapacity(transformations.index(local), .{ .item = crate, .lifetime = 0 });
+            };
             pending.cell_undo = before;
             if (pending.mark_constructed and pending.operation.action == .put) chunk.metadata.markConstructedAssumeCapacity(transformations.index(local));
             if (stamp_material) {
@@ -1497,6 +1510,12 @@ pub const World = struct {
         return self.chunks.get(self.layout.encodeChunkCoords(coords));
     }
 
+    pub fn placedFood(self: *const World, block: [3]u32) ?food.CrateState {
+        const coords, const local = splitBlockCoords(block);
+        const chunk = self.chunks.getPtr(self.layout.encodeChunkCoords(coords)) orelse return null;
+        return if (chunk.metadata.food_crates.get(transformations.index(local))) |crate| crate.item else null;
+    }
+
     pub fn ensureChunkData(self: *World, coords: ChunkCoords) *WorldChunkData {
         return self.chunks.getPtr(self.layout.encodeChunkCoords(coords)).?.ensureData(self.allocator);
     }
@@ -1695,6 +1714,9 @@ pub const World = struct {
             counter.* += 1;
         };
         operation.validate(self.layout);
+        if (operation.action.replacement() == .food_crate and
+            (operation.crate == null or !operation.crate.?.crate.isValid()))
+            return .{ .status = .inventory_mismatch };
         if (operation.blueprint != null) return validateBlueprintFulfillment(self.reader(), &self.blueprints, operation);
         if (comptime @import("builtin").is_test) if (self.ordinary_preview_counter) |counter| {
             counter.* += 1;
@@ -1709,11 +1731,13 @@ pub const World = struct {
         else
             &.{};
         defer if (collect) self.allocator.free(cells);
-        const result = if (quarry_prediction)
+        var result = if (quarry_prediction)
             validateExtractionSource(self.reader(), &self.blueprints, operation)
         else
             validateCompletedEdit(self.allocator, self.reader(), &self.blueprints, cells, operation);
         if (result.status != .success) return result;
+        if (result.mined_type == .food_crate)
+            result.mined_crate = self.placedFood(operation.block) orelse return .{ .status = .missing_data };
         const coords, const local = splitBlockCoords(operation.block);
         const chunk = self.chunks.get(self.layout.encodeChunkCoords(coords)) orelse return .{ .status = .missing_data };
         var changed: std.ArrayList(u32) = .empty;
@@ -1844,6 +1868,9 @@ pub const World = struct {
         std.debug.assert(status == .success);
         // All remaining operations are allocation-free.
         _ = chunk.applyPrepared(self.allocator, local, operation.action);
+        if (operation.action.replacement() == .food_crate) {
+            chunk.metadata.food_crates.putAssumeCapacity(transformations.index(local), .{ .item = operation.crate.?, .lifetime = 0 });
+        }
         if (mark_constructed) chunk.metadata.markConstructedAssumeCapacity(transformations.index(local));
         plan.applyPrepared(context);
         self.validation_revision +%= 1;
@@ -2390,6 +2417,42 @@ test "failed optimistic put restores authority while preserving later edits" {
     try std.testing.expectEqual(BlockType.grass, reconciled.content.getBlock(.{ 4, 5, 6 }));
     try std.testing.expectEqual(1, reconciled.chunk_revision);
     try std.testing.expectEqual(1, world.pending_operations.items.len);
+}
+
+test "food crate predictions preserve quantities when rebasing and undoing pickup" {
+    const allocator = std.testing.allocator;
+    const coords: ChunkCoords = .{ 0, 0, 0 };
+    const local: [3]u5 = .{ 10, 10, 11 };
+    const cell: [3]u32 = .{ 10, 10, 11 };
+    const index = transformations.index(local);
+    var world = try World.init(allocator, &test_layout);
+    defer world.deinit();
+    var authority = WorldChunk.initEmpty();
+    defer authority.deinit(allocator);
+    _ = authority.apply(allocator, .{ 10, 10, 10 }, .{ .put = .stone });
+    try world.insertChunk(coords, authority.clone(allocator));
+    const before: food.CrateState = .{ .crate = .{ .units = .init(51) }, .settled_tick = .zero };
+    const placement: BlockOperation = .{ .block = cell, .action = .{ .put = .food_crate }, .crate = before };
+    try std.testing.expectEqual(.success, world.tryOperation(placement).status);
+    world.pending_operations.items[0].request_id = 1;
+    try world.insertChunk(coords, authority.clone(allocator));
+    try std.testing.expectEqualDeep(before, world.placedFood(cell).?);
+
+    const after = before.project(.at(.{ .milliseconds = 30_000 })).?;
+    _ = authority.apply(allocator, local, .{ .put = .food_crate });
+    authority.chunk_revision = 1;
+    authority.metadata.food_crates.putAssumeCapacity(index, .{ .item = after, .lifetime = 1 });
+    world.acknowledgeOperation(1);
+    try world.insertChunk(coords, authority.clone(allocator));
+    try std.testing.expectEqualDeep(after, world.placedFood(cell).?);
+    const removal: BlockOperation = .{ .block = cell, .action = .remove };
+    const picked = world.tryOperation(removal);
+    try std.testing.expectEqual(.success, picked.status);
+    try std.testing.expectEqualDeep(after, picked.mined_crate.?);
+    world.pending_operations.items[0].request_id = 2;
+    try std.testing.expectEqual(null, world.placedFood(cell));
+    world.acknowledgeOperationResult(2, .target_changed);
+    try std.testing.expectEqualDeep(after, world.placedFood(cell).?);
 }
 
 test "acknowledging edits in order preserves pending remove and put on the same block" {

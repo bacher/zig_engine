@@ -4,12 +4,14 @@ const world = @import("world.zig");
 const OperationResult = @import("world_data_service.zig").OperationResult;
 const BlockType = @import("engine").voxel_chunk.BlockType;
 const extraction_timing = @import("extraction_timing.zig");
+const food = @import("food.zig");
 
 pub const placement_seconds: f64 = 1;
 pub const Source = enum { key, mouse };
 
 pub const Interaction = struct {
     inventory: ?BlockType = null,
+    crate: ?food.CrateState = null,
     inventory_revision: u64 = 0,
     holding: ?Hold = null,
     pending: ?struct { request_id: ?u64 = null, resolved: bool = false } = null,
@@ -69,6 +71,7 @@ pub const Interaction = struct {
             .remove => result.mined_type,
             .put => null,
         };
+        self.crate = if (hold.operation.action == .remove) result.mined_crate else null;
         self.pending = .{};
     }
 
@@ -87,6 +90,7 @@ pub const Interaction = struct {
         if (inventory.revision > self.inventory_revision) self.cancelHold();
         self.inventory_revision = inventory.revision;
         self.inventory = inventory.material;
+        self.crate = inventory.crate;
     }
 
     /// Returns whether this result belongs to the current transfer. Terrain may

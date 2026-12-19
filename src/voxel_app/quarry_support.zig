@@ -397,7 +397,7 @@ test "quarry removal orders least-support proof agrees with all schedules after 
 }
 
 test "quarry intermediate support agrees with every small same-layer and lower-foundation order" {
-    for ([_]rules.BlockType{ .dirt, .sand, .tree_trunk, .planks, .crushed_stone, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet, .toolbox, .metal_ore, .limestone, .clay, .coal, .cement, .plain_concrete }) |material| {
+    for ([_]rules.BlockType{ .dirt, .sand, .tree_trunk, .planks, .crushed_stone, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet, .toolbox, .metal_ore, .limestone, .clay, .coal, .cement, .plain_concrete, .basket }) |material| {
         var fixture: OrderFixture = .{ .candidate = .{ .min = .{ 40, 40, 69 }, .size = .{ 2, 1, 2 } } };
         defer fixture.deinit();
         // Both bottom cells remain until every top cell is physically gone.

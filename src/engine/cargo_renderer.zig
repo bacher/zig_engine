@@ -1,4 +1,4 @@
-//! Ordinary depth-tested cargo cubes, independent of gameplay and blueprints.
+//! Depth-tested world items, independent of gameplay and blueprints.
 const GPU_Mat = @import("gpu_types.zig").GPU_Mat;
 const std = @import("std");
 const zgpu = @import("zgpu");
@@ -8,10 +8,11 @@ const Camera = @import("camera.zig").Camera;
 const Frustum = @import("frustum.zig").Frustum;
 const BlockType = @import("voxel/voxel_chunk.zig").BlockType;
 const chunks = @import("chunk_utils.zig");
+const food_container = @import("food_container.zig");
 
 pub const side: f32 = 0.5;
 pub const vertex_count: u32 = 36;
-pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/cargo.wgsl");
+pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ food_container.shader ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/cargo.wgsl");
 
 pub const GPU_Instance = extern struct {
     center: [3]f32,
@@ -41,11 +42,27 @@ pub fn cubeInstance(camera: *const Camera, center: [3]f64, material: BlockType) 
     return result;
 }
 
+pub fn foodContainerInstance(camera: *const Camera, center: [3]f64, material: BlockType, fill_level: u4) GPU_Instance {
+    std.debug.assert(material == .basket or material == .food_crate);
+    var instance = cubeInstance(camera, center, material);
+    // The container shader decodes the material byte and the four-bit fill level.
+    instance.material |= @as(u32, fill_level) << 8;
+    return instance;
+}
+
+fn visibleWithSide(frustum: *const Frustum, instance: GPU_Instance, width: f32) bool {
+    const center: zmath.Vec = .{ instance.center[0], instance.center[1], instance.center[2], 1 };
+    const half: zmath.Vec = .{ width / 2, width / 2, width / 2, 0 };
+    return frustum.classify(center - half, center + half) != .outside;
+}
+
 /// Conservative world-frustum AABB test. No terrain or world cache is read.
 pub fn visibleInFrustum(frustum: *const Frustum, instance: GPU_Instance) bool {
-    const center: zmath.Vec = .{ instance.center[0], instance.center[1], instance.center[2], 1 };
-    const half: zmath.Vec = .{ side / 2, side / 2, side / 2, 0 };
-    return frustum.classify(center - half, center + half) != .outside;
+    return visibleWithSide(frustum, instance, side);
+}
+
+pub fn foodContainerVisible(frustum: *const Frustum, instance: GPU_Instance) bool {
+    return visibleWithSide(frustum, instance, 1.0);
 }
 
 pub fn visible(camera: *const Camera, instance: GPU_Instance) bool {
@@ -53,14 +70,25 @@ pub fn visible(camera: *const Camera, instance: GPU_Instance) bool {
 }
 
 pub const Renderer = struct {
+    pub const Geometry = enum { cube, food_container };
+
     layout: zgpu.BindGroupLayoutHandle,
     uniform: zgpu.BufferHandle,
     instances: zgpu.BufferHandle,
     binding: zgpu.BindGroupHandle,
     pipeline: zgpu.RenderPipelineHandle,
+    vertices: u32,
     allocated_capacity: usize = 1,
 
     pub fn init(gctx: *zgpu.GraphicsContext, atlas_layout: zgpu.BindGroupLayoutHandle, format: wgpu.TextureFormat) Renderer {
+        return initGeometry(gctx, atlas_layout, format, .cube);
+    }
+
+    pub fn initFoodContainers(gctx: *zgpu.GraphicsContext, atlas_layout: zgpu.BindGroupLayoutHandle, format: wgpu.TextureFormat) Renderer {
+        return initGeometry(gctx, atlas_layout, format, .food_container);
+    }
+
+    fn initGeometry(gctx: *zgpu.GraphicsContext, atlas_layout: zgpu.BindGroupLayoutHandle, format: wgpu.TextureFormat, geometry: Geometry) Renderer {
         const layout = gctx.createBindGroupLayout(&.{
             zgpu.bufferEntry(0, .{ .vertex = true }, .uniform, false, @sizeOf(GPU_Transform)),
             zgpu.bufferEntry(1, .{ .vertex = true }, .read_only_storage, false, @sizeOf(GPU_Instance)),
@@ -80,10 +108,16 @@ pub const Renderer = struct {
             .label = "cargo cubes",
             .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .back },
             .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .less_equal },
-            .vertex = .{ .module = module, .entry_point = "vs" },
+            .vertex = .{ .module = module, .entry_point = switch (geometry) {
+                .cube => "vs",
+                .food_container => "foodContainerVs",
+            } },
             .fragment = &.{ .module = module, .entry_point = "fs", .targets = &targets, .target_count = targets.len },
         });
-        return .{ .layout = layout, .uniform = uniform, .instances = instances, .binding = binding, .pipeline = pipeline };
+        return .{ .layout = layout, .uniform = uniform, .instances = instances, .binding = binding, .pipeline = pipeline, .vertices = switch (geometry) {
+            .cube => vertex_count,
+            .food_container => food_container.vertex_count,
+        } };
     }
 
     pub fn deinit(self: Renderer, gctx: *zgpu.GraphicsContext) void {
@@ -121,7 +155,7 @@ pub const Renderer = struct {
         pass.setPipeline(gctx.lookupResource(self.pipeline).?);
         pass.setBindGroup(0, gctx.lookupResource(self.binding).?, null);
         pass.setBindGroup(1, atlas, null);
-        pass.draw(vertex_count, @intCast(values.len), 0, 0);
+        pass.draw(self.vertices, @intCast(values.len), 0, 0);
     }
 };
 

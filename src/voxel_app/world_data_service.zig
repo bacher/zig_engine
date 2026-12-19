@@ -30,6 +30,8 @@ const standing_space = @import("standing_space.zig");
 const blueprint = @import("blueprint.zig");
 const blueprint_runtime = @import("blueprint_runtime.zig");
 const blueprint_wire = @import("persistence/blueprints.zig");
+const food_items = @import("food.zig");
+const DeadlineQueue = @import("deadline_queue.zig");
 const deferred_work = @import("deferred_world_work.zig");
 const blueprint_admission = @import("blueprint_admission.zig");
 const blueprint_soil = @import("blueprint_soil.zig");
@@ -177,6 +179,7 @@ pub const OperationResult = struct {
     status: OperationStatus,
     failure: ?rules.Failure = null,
     mined_type: ?@import("engine").voxel_chunk.BlockType = null,
+    mined_crate: ?food_items.CrateState = null,
     counted: bool = false,
     player_inventory: ?hand_crafting.Inventory = null,
 };
@@ -1453,7 +1456,10 @@ pub const WorldDataService = struct {
     wal_revisions: std.AutoHashMapUnmanaged(ChunkId, u64) = .empty,
     base_revisions: std.AutoHashMapUnmanaged(ChunkId, u64) = .empty,
     players: std.AutoHashMapUnmanaged(u64, format.Player) = .empty,
-    hand_craft_deadlines: hand_crafting.Deadlines = .{},
+    hand_craft_deadlines: DeadlineQueue = .{},
+    hand_food_deadlines: DeadlineQueue = .{},
+    placed_food_deadlines: DeadlineQueue = .{},
+    food_expiry_waiting: bool = false,
     /// Extra encoded bytes above each player's compact 53-byte baseline.
     /// Maintained with inventory/craft commits; no per-edit player scan.
     player_expansion_bytes: usize = 0,
@@ -1599,6 +1605,8 @@ pub const WorldDataService = struct {
         errdefer if (self.catalog) |*catalog| catalog.deinit();
         errdefer self.players.deinit(allocator);
         errdefer self.hand_craft_deadlines.deinit(allocator);
+        errdefer self.hand_food_deadlines.deinit(allocator);
+        errdefer self.placed_food_deadlines.deinit(allocator);
         errdefer self.restored_players.deinit(allocator);
         errdefer self.worker_state.blueprints.deinit(allocator);
         errdefer self.worker_state.warehouses.deinit(allocator);
@@ -1636,12 +1644,19 @@ pub const WorldDataService = struct {
             self.status.durable_sequence = saved.sequence;
             var player_reader: format.Reader = .{ .bytes = saved.players };
             for (0..@intCast(saved.player_count)) |_| {
-                const player = try format.readPlayer(&player_reader);
+                const player = try format.readPlayerAt(&player_reader, .at(self.initial_time));
                 try self.players.put(allocator, player.id, player);
                 self.player_expansion_bytes = try std.math.add(usize, self.player_expansion_bytes, format.encodedPlayerSize(player) - 53);
-                if (player.craft) |craft| try self.hand_craft_deadlines.insert(allocator, .{ .player_id = player.id, .deadline = craft.deadline });
+                if (player.craft) |craft| try self.hand_craft_deadlines.insert(allocator, .{ .id = player.id, .deadline = craft.deadline });
+                if (player.crate) |crate| if (crate.expiry()) |expiry| {
+                    try self.hand_food_deadlines.insert(allocator, .{ .id = player.id, .deadline = expiry });
+                };
                 try self.restored_players.put(allocator, player.id, player);
             }
+            var chunk_locations = saved.index.iterator();
+            while (chunk_locations.next()) |entry| if (entry.value_ptr.food_expiry) |expiry| {
+                try self.placed_food_deadlines.insert(allocator, .{ .id = entry.key_ptr.*, .deadline = expiry });
+            };
             try self.restoreBlueprints(saved);
             try self.restoreExtractionZones(saved);
             try self.restoreWarehouses(saved);
@@ -2107,6 +2122,8 @@ pub const WorldDataService = struct {
         self.base_revisions.deinit(self.allocator);
         self.players.deinit(self.allocator);
         self.hand_craft_deadlines.deinit(self.allocator);
+        self.hand_food_deadlines.deinit(self.allocator);
+        self.placed_food_deadlines.deinit(self.allocator);
         self.restored_players.deinit(self.allocator);
         self.blueprint_journal.deinit(self.allocator);
         self.construction_publications.deinit(self.allocator);
@@ -2180,7 +2197,7 @@ pub const WorldDataService = struct {
                 // ending, including registration and terminal read completions.
                 self.requests.takeAll(self.io, &batch);
                 if (batch.items.len == 0) break;
-            } else if (self.async_progress or self.handCraftDeadlinesReady() or self.workbenchDeadlinesReady() or self.constructionJobDeadlinesReady() or self.warehouseHaulDeadlinesReady() or self.quarryDeadlinesReady() or self.quarrySchedulingReady() or self.constructionSchedulingReady() or self.warehouseHaulSchedulingReady() or self.workbenchSchedulingReady() or self.workbenchFreightSchedulingReady() or (self.blueprint_task != null and self.blueprint_task.?.future == null and !self.blueprint_task.?.waiting_for_data and !self.blueprint_task.?.waiting_for_journal and !self.blueprint_task.?.waiting_for_capture) or (self.blueprint_road_queue.count != 0 and !self.blueprint_road_waiting) or ((self.construction_work.items.len != 0 or self.construction_grass.items.len != 0) and !self.construction_waiting) or (self.next_surface_load < self.surface_loads.items.len and !self.is_shutting_down.load(.monotonic))) {
+            } else if (self.async_progress or self.playerDeadlinesReady() or self.foodExpiriesRunnable() or self.workbenchDeadlinesReady() or self.constructionJobDeadlinesReady() or self.warehouseHaulDeadlinesReady() or self.quarryDeadlinesReady() or self.quarrySchedulingReady() or self.constructionSchedulingReady() or self.warehouseHaulSchedulingReady() or self.workbenchSchedulingReady() or self.workbenchFreightSchedulingReady() or (self.blueprint_task != null and self.blueprint_task.?.future == null and !self.blueprint_task.?.waiting_for_data and !self.blueprint_task.?.waiting_for_journal and !self.blueprint_task.?.waiting_for_capture) or (self.blueprint_road_queue.count != 0 and !self.blueprint_road_waiting) or ((self.construction_work.items.len != 0 or self.construction_grass.items.len != 0) and !self.construction_waiting) or (self.next_surface_load < self.surface_loads.items.len and !self.is_shutting_down.load(.monotonic))) {
                 self.requests.takeAll(self.io, &batch);
             } else if (!self.waitForWork(&batch)) break;
             self.drainPersistenceEvents();
@@ -2190,6 +2207,7 @@ pub const WorldDataService = struct {
             }
             if (!self.shutdown_started) {
                 self.processHandCraftDeadlines();
+                self.processFoodExpiries();
                 self.processWorkbenchDeadlines();
                 self.processQuarryDeadlines();
                 self.processConstructionJobDeadlines();
@@ -2207,6 +2225,7 @@ pub const WorldDataService = struct {
             self.processConstructionWork();
             self.processBlueprintRoadUpdates();
             self.processHandCraftDeadlines();
+            self.processFoodExpiries();
             self.processWorkbenchDeadlines();
             self.processQuarryDeadlines();
             self.processConstructionJobDeadlines();
@@ -2959,6 +2978,7 @@ pub const WorldDataService = struct {
         defer self.updateSimulationPause();
         self.internal_capture_suspended = false;
         self.blueprint_road_waiting = false;
+        self.food_expiry_waiting = false;
         self.retryReadFailures();
         self.retryWaitingReads();
         self.retryWaitingBlueprintApplication();
@@ -3056,7 +3076,16 @@ pub const WorldDataService = struct {
     }
 
     fn playerStateAt(self: *WorldDataService, player: format.Player) hand_crafting.State {
-        return .{ .world_session = self.world_session, .revision = self.player_generation, .player_id = player.id, .time = self.worker_state.time, .inventory = if (player.inventory) |raw| @fromBackingInt(raw) else null, .inventory_revision = player.inventory_revision, .craft_generation = player.craft_generation, .craft = player.craft };
+        const inventory = playerInventory(player);
+        return .{ .world_session = self.world_session, .revision = self.player_generation, .player_id = player.id, .time = self.worker_state.time, .inventory = inventory.material, .inventory_revision = inventory.revision, .craft_generation = player.craft_generation, .craft = player.craft, .crate = inventory.crate };
+    }
+
+    fn playerInventory(player: format.Player) hand_crafting.Inventory {
+        return .{ .player_id = player.id, .revision = player.inventory_revision, .material = if (player.inventory) |raw| @fromBackingInt(raw) else null, .crate = player.crate };
+    }
+
+    fn operationInventory(self: *const WorldDataService, id: u64) hand_crafting.Inventory {
+        return if (self.players.get(id)) |player| playerInventory(player) else .{ .player_id = id, .material = null };
     }
 
     fn finishPlayerRegistration(self: *WorldDataService, endpoint: ?*Client, id: u64, ready: bool) void {
@@ -3093,24 +3122,40 @@ pub const WorldDataService = struct {
     }
 
     fn canChangePlayerInventory(self: *const WorldDataService, player: format.Player, material: ?u8) bool {
-        if (player.inventory == material) return true;
+        return self.canChangePlayerItem(player, material, null);
+    }
+
+    fn canChangePlayerItem(self: *const WorldDataService, player: format.Player, material: ?u8, crate: ?food_items.CrateState) bool {
+        if ((material == @backingInt(rules.BlockType.food_crate)) != (crate != null)) return false;
+        if (player.inventory == material and std.meta.eql(player.crate, crate)) return true;
         var next = player;
         next.inventory = material;
+        next.crate = crate;
         next.inventory_revision = std.math.add(u64, next.inventory_revision, 1) catch return false;
+        if (crate != null and next.inventory_revision == std.math.maxInt(u64)) return false;
         next.craft = null;
         return self.canEncodePlayer(player, next);
     }
 
     /// Called only after all destination validation/allocation has succeeded.
     fn changePlayerInventory(self: *WorldDataService, player: *format.Player, material: ?u8) void {
-        if (player.inventory == material) return;
-        std.debug.assert(self.canChangePlayerInventory(player.*, material));
+        self.changePlayerItem(player, material, null);
+    }
+
+    fn changePlayerItem(self: *WorldDataService, player: *format.Player, material: ?u8, crate: ?food_items.CrateState) void {
+        if (player.inventory == material and std.meta.eql(player.crate, crate)) return;
+        std.debug.assert(self.canChangePlayerItem(player.*, material, crate));
         const old_size = format.encodedPlayerSize(player.*);
         self.hand_craft_deadlines.remove(player.id);
+        self.hand_food_deadlines.remove(player.id);
         player.craft = null;
         player.inventory = material;
+        player.crate = crate;
+        if (crate) |carried| if (carried.expiry()) |expiry| {
+            self.hand_food_deadlines.setAssumeCapacity(.{ .id = player.id, .deadline = expiry });
+        };
         player.inventory_revision = std.math.add(u64, player.inventory_revision, 1) catch @panic("inventory generations exhausted");
-        self.player_expansion_bytes += format.encodedPlayerSize(player.*) - old_size;
+        self.player_expansion_bytes = self.player_expansion_bytes - (old_size - 53) + (format.encodedPlayerSize(player.*) - 53);
         self.player_generation +%= 1;
         self.lifecycle.unsaved_work = true;
         self.publishPlayerState(player.id);
@@ -3126,9 +3171,10 @@ pub const WorldDataService = struct {
         }
     }
 
-    fn playerUseStatus(self: *WorldDataService, operation: BlockOperation, mined: ?rules.BlockType) OperationStatus {
+    fn playerUseStatus(self: *WorldDataService, operation: BlockOperation, mined: ?rules.BlockType, crate: ?food_items.CrateState) OperationStatus {
         const transfer = operation.player orelse return .success;
-        self.settleHandCraft(transfer.id);
+        self.settleHandFoodAtCurrentTime(transfer.id);
+        self.settleHandCraftAtCurrentTime(transfer.id);
         const player = self.players.get(transfer.id) orelse return .inventory_mismatch;
         const matches = playerInventoryMatches(player, transfer.inventory_revision) and switch (operation.action) {
             .remove => player.inventory == null,
@@ -3136,12 +3182,19 @@ pub const WorldDataService = struct {
         };
         if (!matches) return .inventory_mismatch;
         const material: ?u8 = if (operation.action == .remove) (if (mined) |item| @backingInt(item) else null) else null;
-        return if (self.canChangePlayerInventory(player, material)) .success else .resource_exhausted;
+        return if (self.canChangePlayerItem(player, material, crate)) .success else .resource_exhausted;
     }
 
     fn settleHandCraft(self: *WorldDataService, id: u64) void {
         self.admitPendingClock();
+        self.settleHandFoodAtCurrentTime(id);
         self.settleHandCraftAtCurrentTime(id);
+    }
+
+    fn settleHandFoodAtCurrentTime(self: *WorldDataService, id: u64) void {
+        const player = self.players.getPtr(id) orelse return;
+        const crate = player.crate orelse return;
+        if (crate.project(.at(self.worker_state.time)) == null) self.changePlayerInventory(player, null);
     }
 
     fn settleHandCraftAtCurrentTime(self: *WorldDataService, id: u64) void {
@@ -3157,21 +3210,158 @@ pub const WorldDataService = struct {
         return world_clock.Time.order(first.deadline, self.worker_state.time) != .gt;
     }
 
+    fn handFoodDeadlinesReady(self: *const WorldDataService) bool {
+        const first = self.hand_food_deadlines.first() orelse return false;
+        return world_clock.Time.order(first.deadline, self.worker_state.time) != .gt;
+    }
+
+    fn playerDeadlinesReady(self: *const WorldDataService) bool {
+        return self.handCraftDeadlinesReady() or self.handFoodDeadlinesReady();
+    }
+
     fn processHandCraftDeadlines(self: *WorldDataService) void {
         self.admitPendingClock();
         for (0..128) |_| {
             if (!self.handCraftDeadlinesReady()) break;
-            self.settleHandCraftAtCurrentTime(self.hand_craft_deadlines.first().?.player_id);
+            self.settleHandCraftAtCurrentTime(self.hand_craft_deadlines.first().?.id);
+        }
+        for (0..128) |_| {
+            if (!self.handFoodDeadlinesReady()) break;
+            self.settleHandFoodAtCurrentTime(self.hand_food_deadlines.first().?.id);
         }
         // A save waiting for a coherent deadline cut must get another chance
         // when the bounded heap drain finishes, even with no clients or clock wake.
-        if (!self.handCraftDeadlinesReady()) {
+        if (!self.playerDeadlinesReady()) {
             if (self.hand_craft_capture) |capture| {
                 self.hand_craft_capture = null;
                 self.beginCapture(capture.id, capture.final) catch |err| self.noteDrainFailure(err);
             }
             self.advanceSaveDrain();
         }
+    }
+
+    fn noteFoodPlacement(self: *WorldDataService, id: ChunkId, crate: food_items.CrateState) void {
+        const due = crate.expiry() orelse return;
+        if (self.placed_food_deadlines.deadline(id)) |previous| {
+            if (world_clock.Time.order(previous, due) != .gt) return;
+        }
+        self.placed_food_deadlines.setAssumeCapacity(.{ .id = id, .deadline = due });
+    }
+
+    fn noteFoodRemoval(self: *WorldDataService, id: ChunkId, chunk: *const WorldChunk, crate: food_items.CrateState) void {
+        const removed = crate.expiry() orelse return;
+        const previous = self.placed_food_deadlines.deadline(id) orelse return;
+        if (world_clock.Time.order(removed, previous) != .eq) return;
+        self.reindexFoodExpiry(id, chunk);
+    }
+
+    fn reindexFoodExpiry(self: *WorldDataService, id: ChunkId, chunk: *const WorldChunk) void {
+        const previous = self.placed_food_deadlines.deadline(id).?;
+        var earliest: ?world_clock.Time = null;
+        for (chunk.metadata.food_crates.values()) |crate| if (crate.item.expiry()) |due| {
+            // Removing one item cannot move the remaining minimum earlier.
+            if (world_clock.Time.order(due, previous) == .eq) return;
+            if (earliest == null or world_clock.Time.order(due, earliest.?) == .lt) earliest = due;
+        };
+        if (earliest) |due| {
+            self.placed_food_deadlines.setAssumeCapacity(.{ .id = id, .deadline = due });
+        } else {
+            self.placed_food_deadlines.remove(id);
+        }
+    }
+
+    fn foodExpiriesRunnable(self: *const WorldDataService) bool {
+        if (self.food_expiry_waiting) return false;
+        const first = self.placed_food_deadlines.first() orelse return false;
+        return world_clock.Time.order(first.deadline, self.worker_state.time) != .gt;
+    }
+
+    fn foodExpiryDueAt(self: *const WorldDataService, id: ChunkId) bool {
+        const due = self.placed_food_deadlines.deadline(id) orelse return false;
+        return world_clock.Time.order(due, self.worker_state.time) != .gt;
+    }
+
+    fn foodExpiryInBounds(self: *const WorldDataService, bounds: extraction_zone.Bounds) bool {
+        var chunks = bounds.chunks(self.layout.size_in_blocks);
+        while (chunks.next()) |coords| {
+            if (self.foodExpiryDueAt(self.layout.encodeChunkCoords(@bitCast(coords)))) return true;
+        }
+        return false;
+    }
+
+    fn foodExpiryBlocksRequest(self: *const WorldDataService, request: Request) bool {
+        const first = self.placed_food_deadlines.first() orelse return false;
+        if (world_clock.Time.order(first.deadline, self.worker_state.time) == .gt) return false;
+        switch (request) {
+            .operation => |edit| {
+                const dependencies = self.operationDependencies(edit.operation);
+                for (dependencies.ids[0..dependencies.count]) |id| if (self.foodExpiryDueAt(id)) return true;
+            },
+            .register_extraction_zone => |edit| {
+                const bounds = edit.registration.bounds;
+                bounds.validate(self.layout.size_in_blocks, self.limits.extraction_zone_budgets) catch return false;
+                return self.foodExpiryInBounds(bounds);
+            },
+            .blueprint_apply => |apply| {
+                const saved = self.worker_state.blueprints.definitions.get(apply.definition_id) orelse return false;
+                if (!blueprint_runtime.validFootprint(self.layout, apply.origin, saved.definition.size, apply.rotation)) return false;
+                return self.foodExpiryInBounds(.{ .min = apply.origin, .size = blueprint.rotatedSize(saved.definition.size, apply.rotation) });
+            },
+            else => {},
+        }
+        return false;
+    }
+
+    fn processFoodExpiries(self: *WorldDataService) void {
+        var committed = false;
+        for (0..32) |_| {
+            if (!self.foodExpiriesRunnable()) break;
+            const next = self.placed_food_deadlines.first().?;
+            self.read_discovered = false;
+            self.blocked_dependency_error = null;
+            committed = (self.tryExpirePlacedFood(@intCast(next.id), next.deadline) catch |err| {
+                self.food_expiry_waiting = true;
+                if (err != error.DependencyPending and err != error.CapturePending) self.noteDeferredWorkFailure(err);
+                if (self.blocked_dependency_error) |failure| self.noteDeferredWorkFailure(failure);
+                break;
+            }) or committed;
+        }
+        if (committed and self.pending.len != 0) self.retryPending();
+    }
+
+    fn tryExpirePlacedFood(self: *WorldDataService, id: ChunkId, due: world_clock.Time) !bool {
+        if (!self.requireBase(id)) return error.DependencyPending;
+        const chunk = self.worker_state.modified_chunks.getPtr(id) orelse {
+            self.placed_food_deadlines.remove(id);
+            return false;
+        };
+        var selected: ?transformations.BlockIndex = null;
+        var lifetime: u64 = undefined;
+        for (chunk.metadata.food_crates.keys(), chunk.metadata.food_crates.values()) |cell, crate| {
+            const expiry = crate.item.expiry() orelse continue;
+            if (world_clock.Time.order(expiry, due) != .eq or (selected != null and selected.? < cell)) continue;
+            selected = cell;
+            lifetime = crate.lifetime;
+        }
+        const cell = selected orelse {
+            self.reindexFoodExpiry(id, chunk);
+            return false;
+        };
+        const block = absoluteCell(self.layout.decodeChunkId(id), cell);
+        const operation: BlockOperation = .{ .block = block, .action = .remove };
+        if (self.source_holds.count() != 0) {
+            const dependencies = self.operationDependencies(operation);
+            for (dependencies.ids[0..dependencies.count]) |dependency| if (self.source_holds.contains(dependency)) {
+                if (self.job) |job| job.prioritize(dependencies.ids[0..dependencies.count]);
+                return error.CapturePending;
+            };
+        }
+        const result = try self.worker_state.tryApplyOperationCommit(self.allocator, operation, false, .{ .lifetime = lifetime, .at = due });
+        defer result.chunk.deinit(self.allocator);
+        if (result.status != .success) return error.InvalidFoodExpiry;
+        self.lifecycle.unsaved_work = true;
+        self.publishPhysicalEdit(block, result, null);
+        return true;
     }
 
     fn processHandCraft(self: *WorldDataService, request: @FieldType(Request, "hand_craft")) void {
@@ -3221,7 +3411,7 @@ pub const WorldDataService = struct {
                         result.rejection = .capacity;
                         break :transition;
                     }
-                    self.hand_craft_deadlines.insert(self.allocator, .{ .player_id = player.id, .deadline = craft.deadline }) catch {
+                    self.hand_craft_deadlines.insert(self.allocator, .{ .id = player.id, .deadline = craft.deadline }) catch {
                         result.rejection = .capacity;
                         break :transition;
                     };
@@ -3290,7 +3480,8 @@ pub const WorldDataService = struct {
             }
         }
         // Discover and prioritize the player's dependencies even behind a FIFO head.
-        const dependencies_ready = if (ordered) self.dependenciesReady(request) else true;
+        if (ordered and self.placed_food_deadlines.first() != null) self.admitPendingClock();
+        const dependencies_ready = if (ordered) !self.foodExpiryBlocksRequest(request) and self.dependenciesReady(request) else true;
         const admission_ready = if (ordered) self.admissible(request) else true;
         if (ordered and (self.blueprint_task != null or self.pending.len != 0 or !dependencies_ready or !admission_ready)) {
             if (jobStartCompletion(request) == null and !requestClient(request).simulation) {
@@ -3376,6 +3567,7 @@ pub const WorldDataService = struct {
                     };
                     var player = initial;
                     player.inventory = null;
+                    player.crate = null;
                     player.inventory_revision = 0;
                     player.craft_generation = 0;
                     player.craft = null;
@@ -3395,6 +3587,7 @@ pub const WorldDataService = struct {
                 self.publishPlayerState(initial.id);
             },
             .chunk_loaded => |loaded| {
+                self.food_expiry_waiting = false;
                 self.quarry_opportunities.wakeWaiters(.read);
                 self.construction_opportunities.wakeReads();
                 if (self.blueprint_task) |task| task.waiting_for_data = false;
@@ -3538,7 +3731,7 @@ pub const WorldDataService = struct {
             },
             .operation => |edit| {
                 if (edit.operation.blueprint != null) return self.processBlueprintFulfillment(edit);
-                const coords, _ = world_module.splitBlockCoords(edit.operation.block);
+                const coords, const local = world_module.splitBlockCoords(edit.operation.block);
                 const position = self.layout.encodeChunkCoords(coords);
                 self.read_discovered = false;
                 self.operation_deferred = false;
@@ -3549,7 +3742,20 @@ pub const WorldDataService = struct {
                     return;
                 };
                 const zone_target = self.worker_state.zoneChunk(coords) != null;
-                const result = self.worker_state.applyOperationFrom(self.allocator, edit.operation, edit.client.simulation, !zone_target);
+                const uses_food = edit.operation.action.replacement() == .food_crate or
+                    (edit.operation.action == .remove and if (self.worker_state.modified_chunks.getPtr(position)) |chunk|
+                        chunk.metadata.food_crates.contains(transformations.index(local))
+                    else
+                        false);
+                const invalid_owner = if (edit.operation.player) |actor|
+                    uses_food and edit.client.registeredPlayerId() != actor.id
+                else
+                    false;
+                const result = if (invalid_owner)
+                    self.worker_state.rejectOperation(self.allocator, coords, .{ .status = .inventory_mismatch }, !zone_target) catch
+                        self.worker_state.rejectOperation(self.allocator, coords, .{ .status = .resource_exhausted }, false) catch unreachable
+                else
+                    self.worker_state.applyOperationFrom(self.allocator, edit.operation, edit.client.simulation, !zone_target);
                 var reply_moved = false;
                 defer if (!reply_moved) result.chunk.deinit(self.allocator);
                 if (self.read_discovered or self.operation_deferred) {
@@ -3562,11 +3768,21 @@ pub const WorldDataService = struct {
                         // The player record exists and was checked before the terrain
                         // commit. This part of the same service turn cannot allocate.
                         const player = self.players.getPtr(transfer.id).?;
-                        self.changePlayerInventory(player, if (edit.operation.action == .remove) if (result.diagnostics.mined_type) |item| @backingInt(item) else null else null);
+                        self.changePlayerItem(player, if (edit.operation.action == .remove) if (result.diagnostics.mined_type) |item| @backingInt(item) else null else null, result.diagnostics.mined_crate);
                     }
                     self.lifecycle.unsaved_work = true;
                 }
-                self.completeExternal(edit.client, edit.command, .{ .operation = .{ .status = result.status, .failure = result.diagnostics.failure, .mined_type = result.diagnostics.mined_type } });
+                const inventory = if (edit.operation.player) |transfer|
+                    if (!invalid_owner) self.operationInventory(transfer.id) else null
+                else
+                    null;
+                self.completeExternal(edit.client, edit.command, .{ .operation = .{
+                    .status = result.status,
+                    .failure = result.diagnostics.failure,
+                    .mined_type = result.diagnostics.mined_type,
+                    .mined_crate = result.diagnostics.mined_crate,
+                    .player_inventory = inventory,
+                } });
                 if (self.is_shutting_down.load(.monotonic)) {
                     if (edit.counted) _ = self.outstanding_operations.fetchSub(1, .release);
                     edit.client.resolved_request = edit.request_id;
@@ -3579,12 +3795,16 @@ pub const WorldDataService = struct {
                 else
                     self.blockResponse(coords, if (sub) |value| value.id else null, result.chunk);
                 if (response.data == .blocks) reply_moved = true;
-                response.operation = .{ .request_id = edit.request_id, .command = edit.command, .status = result.status, .failure = result.diagnostics.failure, .mined_type = result.diagnostics.mined_type, .counted = edit.counted };
-                if (edit.operation.player) |transfer| {
-                    const player = self.players.get(transfer.id);
-                    const material = if (player) |p| p.inventory else null;
-                    response.operation.?.player_inventory = .{ .player_id = transfer.id, .revision = if (self.players.get(transfer.id)) |p| p.inventory_revision else 0, .material = if (material) |raw| @fromBackingInt(@intCast(raw)) else null };
-                }
+                response.operation = .{
+                    .request_id = edit.request_id,
+                    .command = edit.command,
+                    .status = result.status,
+                    .failure = result.diagnostics.failure,
+                    .mined_type = result.diagnostics.mined_type,
+                    .mined_crate = result.diagnostics.mined_crate,
+                    .counted = edit.counted,
+                    .player_inventory = inventory,
+                };
                 edit.client.pending.responses.appendAssumeCapacity(response);
                 edit.client.resolved_request = edit.request_id;
                 self.status.confirmed_operations +%= 1;
@@ -3909,7 +4129,7 @@ pub const WorldDataService = struct {
             result.workbench = self.workbenchSnapshot(entry.record);
         }
         if (edit.payload.actor.player_id) |id| if (edit.client.registeredPlayerId() == id) if (self.players.get(id)) |player| {
-            result.player_inventory = .{ .player_id = id, .revision = player.inventory_revision, .material = if (player.inventory) |raw| @fromBackingInt(@intCast(raw)) else null };
+            result.player_inventory = playerInventory(player);
         };
         self.completeExternal(edit.client, edit.command, .{ .workbench = result });
         if (edit.command == null) {
@@ -4536,7 +4756,7 @@ pub const WorldDataService = struct {
             if (action.target()) |identity| result.warehouse = self.worker_state.warehouses.get(identity);
         }
         if (edit.payload.actor.player_id) |id| if (self.players.get(id)) |player| {
-            result.player_inventory = .{ .player_id = id, .revision = player.inventory_revision, .material = if (player.inventory) |raw| @fromBackingInt(@intCast(raw)) else null };
+            result.player_inventory = playerInventory(player);
         };
         if (result.status == .success) self.lifecycle.unsaved_work = true;
         result.resolved_sequence = self.evaluatedCommandPrefixIncluding(edit.client, if (edit.command) |identity| identity.sequence else null);
@@ -4887,7 +5107,7 @@ pub const WorldDataService = struct {
                     if (resolved_sequence == null) resolved_sequence = self.evaluatedCommandPrefix(client);
                     var snapshot: warehouse_stream.Snapshot = .{ .identity = value.identity, .record = value, .subscription_id = known.token, .resolved_sequence = resolved_sequence.? };
                     if (client.registeredPlayerId()) |id| if (self.players.get(id)) |player| {
-                        snapshot.player_inventory = .{ .player_id = id, .revision = player.inventory_revision, .material = if (player.inventory) |material| @fromBackingInt(@intCast(material)) else null };
+                        snapshot.player_inventory = playerInventory(player);
                     };
                     try self.queueWarehouseUpdate(client, .{ .snapshot = snapshot });
                     known.revision = value.revision;
@@ -7780,8 +8000,7 @@ pub const WorldDataService = struct {
         }
         var response: ChunkResponse = .{ .coords = coords, .subscription_id = if (edit.client.subscriptions.get(id)) |sub| sub.id else null, .chunk_revision = if (self.worker_state.modified_chunks.get(id)) |chunk| chunk.chunk_revision else 0, .surface_revision = self.worker_state.surfaceRevision(coords), .data = .acknowledgement, .operation = .{ .request_id = edit.request_id, .command = edit.command, .status = result.diagnostics.status, .failure = result.diagnostics.failure, .counted = edit.counted } };
         if (edit.operation.player) |transfer| {
-            const material = if (self.players.get(transfer.id)) |player| player.inventory else null;
-            response.operation.?.player_inventory = .{ .player_id = transfer.id, .revision = if (self.players.get(transfer.id)) |p| p.inventory_revision else 0, .material = if (material) |raw| @fromBackingInt(@intCast(raw)) else null };
+            response.operation.?.player_inventory = self.operationInventory(transfer.id);
         }
         edit.client.pending.responses.appendAssumeCapacity(response);
         edit.client.resolved_request = edit.request_id;
@@ -8380,6 +8599,7 @@ pub const WorldDataService = struct {
         // Checkpoints publish movement only. A delayed optimistic client checkpoint
         // must never overwrite inventory owned by accepted world operations.
         player.inventory = old.inventory;
+        player.crate = old.crate;
         player.inventory_revision = old.inventory_revision;
         player.craft_generation = old.craft_generation;
         player.craft = old.craft;
@@ -8509,7 +8729,7 @@ pub const WorldDataService = struct {
     }
 
     const Dependencies = struct { ids: [27]u32, count: usize };
-    fn operationDependencies(self: *WorldDataService, operation: BlockOperation) Dependencies {
+    fn operationDependencies(self: *const WorldDataService, operation: BlockOperation) Dependencies {
         const center, _ = world_module.splitBlockCoords(operation.block);
         var result: Dependencies = .{ .ids = undefined, .count = 0 };
         for (0..3) |z| for (0..3) |y| for (0..3) |x| {
@@ -8528,7 +8748,7 @@ pub const WorldDataService = struct {
         self.selectSaveDrain();
         if (self.hand_craft_capture != null) return;
         self.admitPendingClock();
-        if (self.handCraftDeadlinesReady()) return;
+        if (self.playerDeadlinesReady()) return;
         // A preceding writer may have been the last source of wakes.
         // Revisit retained query failures when this drain takes over.
         if (self.lifecycle.needsQueryRecheck(self.lifecycleObservations())) self.retryWaitingReads();
@@ -8540,6 +8760,7 @@ pub const WorldDataService = struct {
             self.advanceSaveDrain();
             if (self.pending.len == 0) break;
             if (self.internal_capture_suspended and self.pending.frontPtr().?.waiting_for_journal) break;
+            if (self.foodExpiryBlocksRequest(self.pending.frontPtr().?.request)) break;
             self.blocked_dependency_error = null;
             if (!self.dependenciesReady(self.pending.frontPtr().?.request)) {
                 if (self.blocked_dependency_error) |err| self.noteDrainFailure(err);
@@ -8689,7 +8910,7 @@ pub const WorldDataService = struct {
 
     fn beginCapture(self: *WorldDataService, intent: u64, final: bool) !void {
         self.admitPendingClock();
-        if (self.handCraftDeadlinesReady()) {
+        if (self.playerDeadlinesReady()) {
             std.debug.assert(self.hand_craft_capture == null);
             self.hand_craft_capture = .{ .id = intent, .final = final };
             return;
@@ -8809,7 +9030,7 @@ pub const WorldDataService = struct {
         for (player_ids) |id| {
             const player = self.players.get(id).?;
             const size = format.encodedPlayerSize(player);
-            try format.writePlayer(player, players[offset..][0..size]);
+            try format.writePlayerAt(player, players[offset..][0..size], .at(self.worker_state.time));
             offset += size;
         }
         const job = try self.allocator.create(persistence.Job);
@@ -8856,6 +9077,7 @@ pub const WorldDataService = struct {
             .released => |released| {
                 if (released.epoch != job.epoch or self.source_holds.get(released.id) != released.revision) return;
                 _ = self.source_holds.remove(released.id);
+                self.food_expiry_waiting = false;
                 self.blueprint_road_waiting = false;
                 self.status.progress_generation +%= 1;
                 if (self.source_holds.count() == 0) {
@@ -9081,6 +9303,8 @@ pub const WorldDataService = struct {
             } else null });
         }
         for (decoded_metadata.construction) |cell| try chunk.metadata.constructed.append(live, @intCast(cell));
+        try chunk.metadata.food_crates.ensureUnusedCapacity(live, decoded_metadata.food_crates.len);
+        for (decoded_metadata.food_crates) |row| chunk.metadata.food_crates.putAssumeCapacity(@intCast(row.cell), row.placed);
         // The decoder validated one event per cell; bulk import avoids the
         // replacement scans and shifts needed by interactive timer scheduling.
         try chunk.metadata.timed.reserve(live, decoded_metadata.timers.len);
@@ -10054,14 +10278,20 @@ const WorkerState = struct {
     }
 
     fn tryApplyOperationWithReply(self: *WorkerState, allocator: std.mem.Allocator, operation: BlockOperation, include_reply: bool) !ApplyResult {
+        return self.tryApplyOperationCommit(allocator, operation, include_reply, null);
+    }
+
+    const FoodExpiry = struct { lifetime: u64, at: world_clock.Time };
+
+    fn tryApplyOperationCommit(self: *WorkerState, allocator: std.mem.Allocator, operation: BlockOperation, include_reply: bool, expiry: ?FoodExpiry) !ApplyResult {
         const live = self.liveAllocator(allocator);
         self.road_changes.clearRetainingCapacity();
-        if (operation.action == .remove) if (self.persistence_service) |service| if (service.run_gate_failure) |err| return err;
+        if (operation.action == .remove and expiry == null) if (self.persistence_service) |service| if (service.run_gate_failure) |err| return err;
         // Recheck against the complete current state on every retry, rather
         // than trusting a queued decision or a client-supplied layer/certificate.
         const certified_source = operation.blueprint == null and operation.action == .remove and self.zones.isTopLayerSource(operation.block);
         if (certified_source) self.certified_extraction_calls +%= 1 else self.ordinary_validation_calls +%= 1;
-        const collect = operation.action == .remove and !certified_source;
+        const collect = operation.action == .remove and !certified_source and expiry == null;
         const cells: []const rules.Cell = if (collect)
             try world_module.tryCollectConstructedWithZones(allocator, self.layout, &self.modified_chunks, operation.block, &self.zones)
         else
@@ -10069,7 +10299,18 @@ const WorkerState = struct {
         defer if (collect) allocator.free(cells);
         var context: ReadContext = .{ .state = self, .allocator = allocator };
         defer context.deinit();
-        var diagnostics = if (certified_source)
+        const coords, const local = world_module.splitBlockCoords(operation.block);
+        const position = self.layout.encodeChunkCoords(coords);
+        const local_index = transformations.index(local);
+        const placed = if (self.modified_chunks.getPtr(position)) |chunk| chunk.metadata.food_crates.get(local_index) else null;
+        const placing_food = operation.action.replacement() == .food_crate;
+        var diagnostics = if (expiry) |event| edit: {
+            const crate = placed orelse break :edit world_module.EditResult{ .status = .already_removed };
+            if (crate.lifetime != event.lifetime or crate.item.project(.at(event.at)) != null or
+                self.modified_chunks.getPtr(position).?.content.getBlock(local) != .food_crate)
+                break :edit world_module.EditResult{ .status = .target_changed };
+            break :edit world_module.EditResult{ .status = .success };
+        } else if (certified_source)
             world_module.validateExtractionSource(context.reader(), &self.blueprints, operation)
         else
             world_module.validateCompletedEdit(allocator, context.reader(), &self.blueprints, cells, operation);
@@ -10079,12 +10320,18 @@ const WorkerState = struct {
         }
         if (context.failure) |err| return err;
         if (self.persistence_service) |service| if (service.read_discovered) return error.DependencyPending;
-        const coords, const local = world_module.splitBlockCoords(operation.block);
-        const position = self.layout.encodeChunkCoords(coords);
         const zone_removal = self.zones.cellAt(operation.block) != null;
+        const taking_food = diagnostics.status == .success and diagnostics.mined_type == .food_crate;
+        if (expiry == null and (placing_food or taking_food) and operation.player == null)
+            diagnostics = .{ .status = .inventory_mismatch };
         if (operation.player) |transfer| {
             const service = self.persistence_service orelse return error.MissingPlayer;
-            const inventory_status = service.playerUseStatus(operation, diagnostics.mined_type);
+            service.admitPendingClock();
+            if (taking_food) {
+                diagnostics.mined_crate = if (placed) |crate| crate.item.project(.at(self.time)) else null;
+                if (diagnostics.mined_crate == null) diagnostics = .{ .status = .already_removed };
+            }
+            const inventory_status = service.playerUseStatus(operation, diagnostics.mined_type, diagnostics.mined_crate);
             if (inventory_status != .success) {
                 diagnostics = .{ .status = inventory_status };
             } else if (diagnostics.status == .success and operation.action != .put) {
@@ -10194,6 +10441,7 @@ const WorkerState = struct {
         errdefer reply.deinit(allocator);
         if (include_reply) {
             reply = try target.tryClone(allocator);
+            if (placing_food) try reply.metadata.food_crates.ensureUnusedCapacity(allocator, 1);
             try self.reserveZoneComposition(allocator, coords, &reply, .{
                 .blocks = operation.action == .put,
                 .roads = road_growth,
@@ -10222,16 +10470,33 @@ const WorkerState = struct {
         if (self.persistence_service) |service| try service.dirty_surfaces.ensureUnusedCapacity(allocator, @intCast(changed_ids.items.len + 7));
         var benches = try self.prepareEditWorkbenches(&context, writes[0]);
         defer benches.deinit(live);
+        if (context.failure) |err| return err;
+        if (self.persistence_service) |service| if (service.read_discovered) return error.DependencyPending;
         // A preceding validation/allocation can outlive the input's deadline.
         // Select the final inventory/time decision immediately before mutation.
+        var placed_item: ?food_items.CrateState = null;
         if (operation.player != null) if (self.persistence_service) |service| {
-            const inventory_status = service.playerUseStatus(operation, diagnostics.mined_type);
+            const actor = operation.player.?;
+            if (taking_food) try service.hand_food_deadlines.reserve(allocator, actor.id);
+            if (placing_food) try service.placed_food_deadlines.reserve(allocator, position);
+            service.admitPendingClock();
+            if (taking_food) {
+                diagnostics.mined_crate = placed.?.item.project(.at(self.time));
+                if (diagnostics.mined_crate == null) {
+                    reply.deinit(allocator);
+                    reply = WorldChunk.initEmpty();
+                    return self.rejectOperation(allocator, coords, .{ .status = .already_removed }, include_reply);
+                }
+            }
+            const inventory_status = service.playerUseStatus(operation, diagnostics.mined_type, diagnostics.mined_crate);
             if (inventory_status != .success) {
                 reply.deinit(allocator);
                 reply = WorldChunk.initEmpty();
                 return self.rejectOperation(allocator, coords, .{ .status = inventory_status }, include_reply);
             }
+            if (placing_food) placed_item = service.players.get(actor.id).?.crate.?.project(.at(self.time)).?;
         };
+        const edit_time = if (expiry) |event| event.at else self.time;
         // All fallible work is complete. Commit every persistent field/cache together.
         if (zone_removal) {
             std.debug.assert(operation.action == .remove);
@@ -10239,19 +10504,22 @@ const WorkerState = struct {
             target.cell_changes.record(transformations.index(local));
         } else std.debug.assert(target.applyPrepared(live, local, operation.action) == .success);
         if (operation.action == .put) {
-            target.metadata.markConstructedAssumeCapacity(transformations.index(local));
+            target.metadata.markConstructedAssumeCapacity(local_index);
+            if (placed_item) |item| {
+                target.metadata.food_crates.putAssumeCapacity(local_index, .{ .item = item, .lifetime = target.chunk_revision + 1 });
+            }
             if (target_grass) {
                 target.metadata.timed.scheduleAssumeCapacity(.{
                     .block = transformations.index(local),
                     .kind = .grow_grass,
-                    .due_tick = self.time.terrainTick() +| transformations.transformation_delay,
+                    .due_tick = edit_time.terrainTick() +| transformations.transformation_delay,
                 });
             }
         }
         if (below_coords) |value| {
             const below = self.modified_chunks.getPtr(self.layout.encodeChunkCoords(value)).?;
             if (below_zone) |cell| {
-                self.zones.setGrassAssumeCapacity(cell, if (operation.action == .put) null else self.time.terrainTick() +| transformations.transformation_delay);
+                self.zones.setGrassAssumeCapacity(cell, if (operation.action == .put) null else edit_time.terrainTick() +| transformations.transformation_delay);
                 if (below_changed) {
                     self.zones.setSoilMaterial(cell, .dirt);
                     below.cell_changes.record(transformations.index(below_local));
@@ -10262,7 +10530,7 @@ const WorkerState = struct {
             } else below.metadata.timed.scheduleAssumeCapacity(.{
                 .block = transformations.index(below_local),
                 .kind = .grow_grass,
-                .due_tick = self.time.terrainTick() +| transformations.transformation_delay,
+                .due_tick = edit_time.terrainTick() +| transformations.transformation_delay,
             });
         }
         for (revealed) |neighbor| if (neighbor) |value| {
@@ -10270,6 +10538,10 @@ const WorkerState = struct {
         };
         self.applyRoadPlan(road_plan, road_context, self.persistence_service, if (include_reply) position else null);
         if (self.persistence_service) |service| service.publishWorkbenchRegistrations(&benches);
+        if (self.persistence_service) |service| {
+            if (placed_item) |item| service.noteFoodPlacement(position, item);
+            if (operation.action == .remove) if (placed) |crate| service.noteFoodRemoval(position, target, crate.item);
+        }
         benches.commit(&self.workbenches, live);
         self.next_surface_revision = next_surface;
         for (changed_ids.items) |id| {
@@ -10432,7 +10704,8 @@ const WorkerState = struct {
         if (self.persistence_service) |service| if (service.read_discovered) return error.DependencyPending;
         if (operation.player != null) {
             const service = self.persistence_service orelse return error.MissingPlayer;
-            const inventory_status = if (operation.action == .put) service.playerUseStatus(operation, null) else OperationStatus.inventory_mismatch;
+            service.admitPendingClock();
+            const inventory_status = if (operation.action == .put) service.playerUseStatus(operation, null, null) else OperationStatus.inventory_mismatch;
             if (inventory_status != .success) diagnostics = .{ .status = inventory_status };
         }
         return diagnostics;
@@ -10473,6 +10746,10 @@ const WorkerState = struct {
         target.metadata.constructed.appendSliceAssumeCapacity(source.metadata.constructed.items);
         target.metadata.timed.events.clearRetainingCapacity();
         target.metadata.timed.events.appendSliceAssumeCapacity(source.metadata.timed.events.items);
+        target.metadata.food_crates.clearRetainingCapacity();
+        for (source.metadata.food_crates.keys(), source.metadata.food_crates.values()) |cell, crate| {
+            target.metadata.food_crates.putAssumeCapacity(cell, crate);
+        }
     }
 
     fn hasExecutableTimer(chunk: WorldChunk) bool {
@@ -12419,6 +12696,9 @@ const PersistenceFixture = struct {
         return initMode(limits, true);
     }
     fn initMode(limits: persistence.Limits, automatic: bool) !*PersistenceFixture {
+        return initWithPlayers(limits, automatic, &.{}, .{});
+    }
+    fn initWithPlayers(limits: persistence.Limits, automatic: bool, initial_players: []const format.Player, now: world_clock.Time) !*PersistenceFixture {
         const a = std.testing.allocator;
         const self = try a.create(PersistenceFixture);
         errdefer a.destroy(self);
@@ -12430,8 +12710,14 @@ const PersistenceFixture = struct {
         self.automatic_quarries = automatic;
         const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = format.generator_id, .seed = 0, .settings = &format.flat_settings });
         defer a.free(descriptor);
-        const global = format.encodeGlobal(.{});
-        self.store = try storage.Store.create(a, self.path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
+        const global = format.encodeGlobal(now);
+        var player_bytes: std.ArrayList(u8) = .empty;
+        defer player_bytes.deinit(a);
+        for (initial_players) |player| {
+            const encoded = try player_bytes.addManyAsSlice(a, format.encodedPlayerSize(player));
+            try format.writePlayerAt(player, encoded, .at(now));
+        }
+        self.store = try storage.Store.create(a, self.path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = player_bytes.items, .player_count = initial_players.len }, .{});
         errdefer self.store.deinit();
         self.service = if (automatic) try WorldDataService.createPersistent(std.testing.io, a, &self.layout, .flat, &self.store, limits) else try WorldDataService.createPersistentManualFixture(std.testing.io, a, &self.layout, .flat, &self.store, limits);
         return self;
@@ -31882,6 +32168,180 @@ const HandCraftTest = struct {
     }
 };
 
+const FoodCrateTest = struct {
+    const player: format.Player = .{
+        .id = 1,
+        .feet = .{ 0, 0, 0 },
+        .yaw = 0,
+        .pitch = 0,
+        .inventory = @backingInt(rules.BlockType.food_crate),
+        .inventory_revision = 4,
+        .crate = .{ .crate = .{ .units = .init(51) }, .settled_tick = .zero },
+    };
+
+    fn connect(f: *PersistenceFixture) !*Client {
+        const client = try f.service.createClient();
+        client.publishCheckpoint(.{ .id = player.id, .feet = player.feet, .yaw = 0, .pitch = 0 });
+        return client;
+    }
+
+    fn place(cell: [3]u32, revision: u64) BlockOperation {
+        return .{
+            .block = cell,
+            .action = .{ .put = .food_crate },
+            .player = .{ .id = player.id, .expected_sequence = 0, .inventory_revision = revision },
+            .crate = .{ .crate = .{ .units = .init(900) }, .settled_tick = .zero },
+        };
+    }
+
+    fn load(client: *Client, cell: [3]u32, view: *world_module.World) !WorldChunk {
+        const coords, _ = world_module.splitBlockCoords(cell);
+        _ = client.requestChunks(.{ coords[0], coords[1] }, coords[2], coords[2] + 1);
+        return waitForExtractionClientView(client, view, coords, null);
+    }
+};
+
+test "food crate transfers settle exact boundaries and reconcile stale requests and saves" {
+    const T = FoodCrateTest;
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{T.player}, .{ .milliseconds = 29_999, .sub_ms_ns = 999_999 });
+    defer f.deinit();
+    const cell: [3]u32 = .{ 10, 10, 48 };
+    var client = try T.connect(f);
+    try std.testing.expectEqual(.inventory_mismatch, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = .food_crate } }));
+    const placed = try PersistenceFixture.operationResult(client, T.place(cell, 4));
+    try std.testing.expectEqual(.success, placed.status);
+    try std.testing.expectEqual(null, placed.player_inventory.?.crate);
+
+    var view = try world_module.World.init(a, &f.layout);
+    defer view.deinit();
+    _ = try T.load(client, cell, &view);
+    try std.testing.expectEqual(51, view.placedFood(cell).?.crate.units.count());
+    const registration: extraction_zone_commands.Registration = .{ .bounds = .{ .min = cell, .size = .{ 1, 1, 1 } } };
+    const submitted = try client.tryRegisterExtractionZone(registration);
+    try std.testing.expectEqual(.unsupported_material, (try PersistenceFixture.waitZoneResult(client, submitted.command, registration)).status);
+    _ = client.acknowledgeExternalCommand(submitted.command);
+
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    client = try T.connect(f);
+    view.removeChunk(world_module.splitBlockCoords(cell)[0]);
+    const snapshot = try T.load(client, cell, &view);
+    try std.testing.expectEqual(51, view.placedFood(cell).?.crate.units.count());
+    try f.service.advanceTo(.{ .milliseconds = 30_000 });
+    const pickup: BlockOperation = .{ .block = cell, .action = .remove, .player = .{
+        .id = 1,
+        .expected_sequence = snapshot.cell_changes.sequence,
+        .inventory_revision = 5,
+    } };
+    const identity = client.nextExternalCommand();
+    const request = (try client.trySubmitOperationCommand(identity, pickup, null)).request_id;
+    const cutoff = persistence.now(std.testing.io) + 10 * std.time.ns_per_s;
+    const picked = while (persistence.now(std.testing.io) < cutoff) {
+        const retry = try client.trySubmitOperationCommand(identity, pickup, null);
+        if (retry.outcome) |outcome| break outcome.operation;
+        try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestPickupTimeout;
+    try std.testing.expectEqual(.success, picked.status);
+    try std.testing.expectEqual(1, picked.mined_crate.?.crate.units.count());
+    try std.testing.expectEqualDeep(picked.mined_crate, picked.player_inventory.?.crate);
+    try std.testing.expectEqual(6, picked.player_inventory.?.revision);
+    try std.testing.expectEqualDeep(picked, (try client.trySubmitOperationCommand(identity, pickup, null)).outcome.?.operation);
+    var replies: std.ArrayList(ChunkResponse) = .empty;
+    defer deinitResponses(&replies);
+    var acknowledged = false;
+    while (!acknowledged and try client.waitResponses(&replies)) {
+        for (replies.items) |reply| if (reply.operation) |op| {
+            if (op.request_id != request) continue;
+            try std.testing.expectEqualDeep(picked.player_inventory, op.player_inventory);
+            try std.testing.expectEqualDeep(picked.mined_crate, op.mined_crate);
+            acknowledged = true;
+        };
+        for (replies.items) |reply| reply.deinit(a);
+        replies.clearRetainingCapacity();
+    }
+    try std.testing.expect(acknowledged);
+    try std.testing.expectEqual(.inventory_mismatch, try PersistenceFixture.operation(client, T.place(cell, 5)));
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    try std.testing.expectEqualDeep(picked.mined_crate, f.service.restoredPlayer(1).?.crate);
+
+    client = try T.connect(f);
+    try f.service.advanceTo(.{ .milliseconds = 60_000 });
+    try std.testing.expectEqual(.inventory_mismatch, try PersistenceFixture.operation(client, T.place(cell, 6)));
+    try std.testing.expectEqual(null, client.playerState().?.inventory);
+    try std.testing.expectEqual(null, client.playerState().?.crate);
+    try std.testing.expectEqual(7, client.playerState().?.inventory_revision);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    try std.testing.expectEqual(null, f.service.restoredPlayer(1).?.inventory);
+}
+
+test "food crate expiry recognizes a workbench with no clients after opening its cold terrain" {
+    const T = FoodCrateTest;
+    var player = T.player;
+    player.crate.?.crate.units = .init(50);
+    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{player}, .{});
+    defer f.deinit();
+    const builder = try T.connect(f);
+    const geometry: workbench.Geometry = .{ .middle = .{ 31, 30, 49 }, .front = .north };
+    const obstruction = geometry.cell(&f.layout, 2, 1, 0).?;
+    for (0..2) |row| for (0..5) |column| {
+        const cell = geometry.cell(&f.layout, @as(i8, @intCast(column)) - 2, @intCast(row), -1).?;
+        try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = cell, .action = .{ .put = .limestone } }));
+    };
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, T.place(obstruction, 4)));
+    for ([_]i8{ -1, 0, 1 }) |right| {
+        const cell = geometry.cell(&f.layout, right, 0, 0).?;
+        try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, .{ .block = cell, .action = .{ .put = if (right == 1) .toolbox else .planks } }));
+    }
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try std.testing.expectEqual(format.global_size, f.store.global.len);
+    try f.reopen();
+    const Probe = struct {
+        geometry: workbench.Geometry,
+        obstruction: [3]u32,
+        material: ?rules.BlockType = null,
+        record: ?workbench.Record = null,
+        queued: usize = 0,
+
+        fn run(service: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const state = &service.worker_state;
+            const coords, const local = world_module.splitBlockCoords(self.obstruction);
+            const id = state.layout.encodeChunkCoords(coords);
+            self.material = if (state.modified_chunks.get(id)) |chunk| chunk.content.getBlock(local) else null;
+            self.record = WorkbenchTest.record(state, self.geometry);
+            self.queued = service.placed_food_deadlines.events.items.len;
+        }
+
+        fn inspect(self: *@This(), service: *WorldDataService) void {
+            var call: QuarryWorkloadBenchmark.Call = .{ .context = self, .run = run };
+            QuarryWorkloadBenchmark.invoke(service, &call);
+        }
+    };
+    var probe: Probe = .{ .geometry = geometry, .obstruction = obstruction };
+    probe.inspect(f.service);
+    try std.testing.expectEqual(null, probe.material);
+    try std.testing.expectEqual(null, probe.record);
+    try std.testing.expectEqual(1, probe.queued);
+    try f.service.advanceTo(.{ .milliseconds = 30_000 });
+    const until = persistence.now(std.testing.io) + 10 * std.time.ns_per_s;
+    while (probe.record == null and persistence.now(std.testing.io) < until) {
+        probe.inspect(f.service);
+        if (probe.record == null) try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(.none, probe.material.?);
+    try std.testing.expectEqual(0, probe.queued);
+    const bench = probe.record orelse return error.WorkbenchMissing;
+    try std.testing.expectEqual(.enabled, bench.phase);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    probe.inspect(f.service);
+    try std.testing.expectEqual(0, probe.queued);
+    try std.testing.expectEqualDeep(bench, probe.record.?);
+}
+
 test "hand craft recipes retain input until the exact fractional world deadline and save output once" {
     for (std.enums.values(hand_crafting.Recipe)) |recipe| {
         const f = try PersistenceFixture.init(.{});
@@ -31891,7 +32351,7 @@ test "hand craft recipes retain input until the exact fractional world deadline 
         const acquired = try HandCraftTest.acquire(client, .{ 10, 10, 48 }, 0, recipe.input());
         try std.testing.expectEqual(.success, acquired.status);
         const revision = acquired.player_inventory.?.revision;
-        const wrong_recipe: hand_crafting.Recipe = if (recipe == .pallet) .planks else .pallet;
+        const wrong_recipe: hand_crafting.Recipe = if (recipe.input() == .planks) .planks else .pallet;
         const rejected = try HandCraftTest.craft(client, .{ .player_id = 1, .action = .{ .start = .{ .recipe = wrong_recipe, .inventory_revision = revision } } });
         try std.testing.expectEqual(.inventory_mismatch, rejected.rejection.?);
         try f.service.advanceTo(.{ .milliseconds = 100, .sub_ms_ns = 999_999 });
@@ -32095,7 +32555,7 @@ test "hand craft deadline work is bounded and idle inventories have no scheduled
         const id: u64 = @intCast(index + 2);
         const schedule: hand_crafting.Schedule = .{ .generation = 1, .input_revision = 0, .recipe = .planks, .started = .{}, .deadline = .{ .milliseconds = 10_000 } };
         try f.service.players.put(std.testing.allocator, id, .{ .id = id, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = @backingInt(rules.BlockType.tree_trunk), .craft_generation = 1, .craft = schedule });
-        try f.service.hand_craft_deadlines.insert(std.testing.allocator, .{ .player_id = id, .deadline = schedule.deadline });
+        try f.service.hand_craft_deadlines.insert(std.testing.allocator, .{ .id = id, .deadline = schedule.deadline });
     }
     f.service.worker_state.time = .{ .milliseconds = 10_000 };
     f.service.processHandCraftDeadlines();
@@ -32174,7 +32634,7 @@ test "hand craft internal capture defers past due inputs and resumes after bound
     for (1..301) |id| {
         const schedule: hand_crafting.Schedule = .{ .generation = 1, .input_revision = 0, .recipe = .planks, .started = .{}, .deadline = .{ .milliseconds = 10_000 } };
         try f.service.players.put(std.testing.allocator, id, .{ .id = id, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = @backingInt(rules.BlockType.tree_trunk), .craft_generation = 1, .craft = schedule });
-        try f.service.hand_craft_deadlines.insert(std.testing.allocator, .{ .player_id = id, .deadline = schedule.deadline });
+        try f.service.hand_craft_deadlines.insert(std.testing.allocator, .{ .id = id, .deadline = schedule.deadline });
     }
     f.service.player_expansion_bytes = 300 * (format.player_record_size - 53);
     f.service.pending_time = .{ .milliseconds = 10_000 };

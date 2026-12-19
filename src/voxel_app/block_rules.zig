@@ -1102,8 +1102,8 @@ test "soil and sand footprint rules match every 3x3 gap pattern" {
     }
 }
 
-test "pallets toolboxes and cement require exactly one eligible real floor and supply no construction support" {
-    for ([_]BlockType{ .pallet, .toolbox, .cement }) |fixture_material| {
+test "floor-dependent fixtures require exactly one eligible real floor and supply no construction support" {
+    for ([_]BlockType{ .pallet, .toolbox, .cement, .basket, .food_crate }) |fixture_material| {
         const cell: Cell = .{ 20, 20, 20 };
         for (std.enums.values(BlockType)) |floor| {
             var fixture: Fixture = .{};

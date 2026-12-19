@@ -39,11 +39,7 @@ pub fn readItem(reader: *format.Reader, captured_tick: food.Tick) Error!food.Cra
     return item;
 }
 
-pub const PlacedItem = struct {
-    item: food.CrateState,
-    /// The committed chunk revision that placed this crate at the enclosing cell.
-    lifetime: u64,
-};
+pub const PlacedItem = food.PlacedCrate;
 
 fn validateLifetime(lifetime: u64, chunk_revision: u64) Error!void {
     if (lifetime == 0 or lifetime > chunk_revision) return error.InvalidFoodItem;
