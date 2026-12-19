@@ -137,6 +137,9 @@ pub const PreparedWorldGenerator = struct {
     pub fn isCanonicalDeeprock(self: *const PreparedWorldGenerator, block: [3]u32) bool {
         return block[2] < self.deeprockThickness(block[0], block[1]);
     }
+    pub fn gathererClimate(self: *const PreparedWorldGenerator) ?environment.ClimateField {
+        return if (self.kind == .natural) self.kind.natural.climate else null;
+    }
     pub fn climateAt(self: *const PreparedWorldGenerator, x: i64, y: u32) environment.ClimateId {
         std.debug.assert(y < self.layout.size_in_blocks[1]);
         return if (self.kind == .natural) self.kind.natural.climate.at(x, y) else .temperate;

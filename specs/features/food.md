@@ -567,10 +567,17 @@ settled quantity and tick for local fill prediction between authority updates.
 
 ### Phase 3 — Gatherers
 
-- [ ] T5: Implement climate weighting, overlap indexing, harvest deadlines and
+- [x] T5: Implement climate weighting, overlap indexing, harvest deadlines and
   persisted progress with change-time settlement.
-- [ ] T6: Register baskets at committed placement and site completion. Add claims,
+- [x] T6: Register baskets at committed placement and site completion. Add claims,
   Stop, Enable, Unregister, pickup and the English dialog with separate progress.
+
+World saves v24 store registered basket lifetimes, stock and cycle progress with
+the world clock. Overlap and harvest scheduling rebuild from those records and
+the fixed climate field. Existing loose baskets stay ordinary. The world holds
+up to 100,000 registrations and reserves slots at site acceptance for each basket
+the site will install. Use `zig build test-gatherers` for gathering rules and
+`zig build test-world-service -Dtest-filter=gatherer` for placement, pickup and reopening.
 
 ### Phase 4 — Food storage
 

@@ -7,6 +7,7 @@ const food = @import("../food.zig");
 pub const blueprint_records = @import("blueprints.zig");
 const deferred_work = @import("../deferred_world_work.zig");
 const workbench_records = @import("workbenches.zig");
+const gatherer_records = @import("gatherers.zig");
 pub const warehouse_records = @import("warehouses.zig");
 pub const zone_records = @import("extraction_zones.zig");
 pub const Uuid = [16]u8;
@@ -14,7 +15,21 @@ pub const Digest = [32]u8;
 pub const SnapshotIdentity = struct { sequence: u64, digest: Digest };
 fn validateGlobal(bytes: []const u8, dimensions: [3]u32) !void {
     const time = try format.decodeGlobal(bytes);
-    try workbench_records.validate(bytes[format.global_size..], dimensions, time);
+    try validateGlobalSimulation(try format.globalSimulation(bytes), dimensions, time);
+}
+
+fn validateGlobalSimulation(simulation: format.GlobalSimulation, dimensions: [3]u32, time: format.WorldTime) !void {
+    try workbench_records.validate(simulation.workbenches, dimensions, time);
+    var records: format.Reader = .{ .bytes = simulation.gatherer_records };
+    var previous_id: u64 = 0;
+    while (records.pos != records.bytes.len) {
+        const record = try gatherer_records.read(&records, time);
+        if (record.id <= previous_id or record.id >= simulation.next_gatherer or record.position[2] == 0) return error.InvalidGatherer;
+        for (record.position, dimensions) |coordinate, dimension| {
+            if (coordinate / 32 >= dimension) return error.InvalidGatherer;
+        }
+        previous_id = record.id;
+    }
 }
 
 pub const Limits = struct { max_chunks: usize = 1_000_000, max_segments: usize = 128, max_players_bytes: usize = 16 * 1024 * 1024, max_pending_work: usize = 4096, blueprints: blueprint_records.Limits = .{}, warehouses: warehouse_records.Limits = .{}, zones: zone_records.Limits = .{} };
@@ -386,15 +401,14 @@ pub const Store = struct {
 
     /// A non-null zone value is an incremental ZGEXDL02 update. Empty bytes do
     /// not clear permanent claims; null retains the preceding zone cut.
-    pub fn beginSnapshotWithZones(self: *Store, sequence: u64, clock_and_workbenches: []const u8, players: []const u8, player_count: u64, changed_count: u64, blueprint_changes: []const u8, pending_work: []const u8, warehouses: ?[]const u8, zones: ?[]const u8) !void {
+    pub fn beginSnapshotWithZones(self: *Store, sequence: u64, global_snapshot: []const u8, players: []const u8, player_count: u64, changed_count: u64, blueprint_changes: []const u8, pending_work: []const u8, warehouses: ?[]const u8, zones: ?[]const u8) !void {
         if (self.phase != .ready or self.transaction != null) return error.WriterBusy;
         if (sequence <= self.sequence) return error.InvalidSequence;
         if (players.len > self.limits.max_players_bytes or changed_count > self.limits.max_chunks) return error.Capacity;
-        // Clock-only callers retain the last workbench state and its schema.
-        const time = try format.decodeGlobal(clock_and_workbenches);
-        const retain = clock_and_workbenches.len == format.global_size and self.global.len > format.global_size;
-        const workbenches = if (retain) self.global[format.global_size..] else clock_and_workbenches[format.global_size..];
-        try workbench_records.validate(workbenches, self.dimensions, time);
+        // Clock-only callers retain the last simulation snapshot and its schema.
+        const time = try format.decodeGlobal(global_snapshot);
+        const retain = global_snapshot.len == format.global_size and self.global.len > format.global_size;
+        try validateGlobalSimulation(try format.globalSimulation(if (retain) self.global else global_snapshot), self.dimensions, time);
         try format.validatePlayersAt(players, player_count, .at(time));
         try deferred_work.validate(pending_work, self.dimensions, self.limits.max_pending_work);
         if (warehouses) |bytes| try validateWarehouses(self.allocator, bytes, self.dimensions, self.limits.warehouses);
@@ -408,9 +422,9 @@ pub const Store = struct {
             s.established = true;
         }
         const global = if (retain)
-            try std.mem.concat(self.allocator, u8, &.{ clock_and_workbenches, workbenches })
+            try std.mem.concat(self.allocator, u8, &.{ global_snapshot, self.global[format.global_size..] })
         else
-            try self.allocator.dupe(u8, clock_and_workbenches);
+            try self.allocator.dupe(u8, global_snapshot);
         errdefer if (self.transaction == null) self.allocator.free(global);
         if (retain) @memcpy(global[0..2], self.global[0..2]);
         const p = try self.allocator.dupe(u8, players);

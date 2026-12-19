@@ -40,6 +40,8 @@ const player_interaction = @import("player_interaction.zig");
 const hand_crafting = @import("hand_crafting.zig");
 const food = @import("food.zig");
 const food_presentation = @import("food_presentation.zig");
+const gatherer_commands = @import("gatherer_commands.zig");
+const gatherer_stream = @import("gatherer_stream.zig");
 const terrain_collision = @import("terrain_collision.zig");
 const consts = @import("./consts.zig");
 const world_engine = @import("./world_engine_glue.zig");
@@ -100,6 +102,14 @@ const Game = struct {
     const SurfaceVersion = struct { chunk_revision: u64, surface_revision: u64 };
     const BoundarySnapshot = struct { masks: world_engine.BoundaryMasks, surface_revision: u64 };
     const Overlay = enum { none, menu, world_map };
+    const GathererDialog = struct {
+        target: gatherer_commands.Target,
+        pending: ?struct {
+            request_id: u64,
+            wait_revision: ?u64 = null,
+        } = null,
+        error_message: ?[]const u8 = null,
+    };
     const map_teleport_timeout_seconds: f64 = 30;
     allocator: std.mem.Allocator,
     engine: *Engine,
@@ -179,6 +189,8 @@ const Game = struct {
     food_render_warning: bool = false,
     warehouse_tool: warehouse_tool_module.Tool = .{},
     workbench_tool: workbench_tool_module.Tool = .{},
+    gatherer_dialog: ?GathererDialog = null,
+    gatherer_pending_take: ?u64 = null,
     warehouse_subscriptions_dirty: bool = false,
     packed_cache: packed_geometry.Cache = .{},
     packed_extra_pallets: std.ArrayList(u16) = .empty,
@@ -243,7 +255,7 @@ const Game = struct {
     }
 
     fn updateGameplayInputBlock(game: *Game) void {
-        game.engine.setGameplayInputBlocked(game.hand_craft_open or game.overlay != .none or game.blueprint_tool.controlsBlocked() or game.warehouse_tool.dialog != null or game.workbench_tool.dialog != null or game.extraction_draft.stage == .confirmation or game.quarry_management_open);
+        game.engine.setGameplayInputBlocked(game.hand_craft_open or game.overlay != .none or game.blueprint_tool.controlsBlocked() or game.warehouse_tool.dialog != null or game.workbench_tool.dialog != null or game.gatherer_dialog != null or game.extraction_draft.stage == .confirmation or game.quarry_management_open);
     }
 
     fn openHandCraft(game: *Game) void {
@@ -456,7 +468,7 @@ const Game = struct {
     }
 
     fn enterExtractionDraft(game: *Game) void {
-        if (game.world == null or game.overlay != .none or game.blueprint_tool.mode != .none or game.blueprint_tool.chooser_open or game.warehouse_tool.dialog != null or game.workbench_tool.dialog != null or game.quarry_management_open) return;
+        if (game.world == null or game.overlay != .none or game.blueprint_tool.mode != .none or game.blueprint_tool.chooser_open or game.warehouse_tool.dialog != null or game.workbench_tool.dialog != null or game.gatherer_dialog != null or game.quarry_management_open) return;
         if (game.control_mode != .player) {
             game.block_action_error.show("Extraction zones require player control.", game.engine.time);
             return;
@@ -584,7 +596,7 @@ const Game = struct {
     }
 
     fn openQuarryManagement(game: *Game) void {
-        if (game.world == null or game.overlay != .none or game.blueprint_tool.mode != .none or game.blueprint_tool.chooser_open or game.warehouse_tool.dialog != null or game.workbench_tool.dialog != null or game.extraction_draft.active()) return;
+        if (game.world == null or game.overlay != .none or game.blueprint_tool.mode != .none or game.blueprint_tool.chooser_open or game.warehouse_tool.dialog != null or game.workbench_tool.dialog != null or game.gatherer_dialog != null or game.extraction_draft.active()) return;
         if (game.control_mode != .player) {
             game.block_action_error.show("Quarry management requires player control.", game.engine.time);
             return;
@@ -1294,6 +1306,207 @@ const Game = struct {
         if (zgui.button("Close", .{})) game.closeWarehouseDialog();
     }
 
+    fn gathererTarget(game: *const Game, hit: ?block_targeting.Hit) ?gatherer_stream.Snapshot {
+        const target = hit orelse return null;
+        const world = if (game.world) |*world| world else return null;
+        if (target.planned or world.physicalBlock(target.block) != .basket) return null;
+        return world.gathererAt(target.block);
+    }
+
+    fn openGatherer(game: *Game, snapshot: gatherer_stream.Snapshot) void {
+        game.gatherer_dialog = .{ .target = .{ .identity = snapshot.identity, .aim_cell = snapshot.record.position } };
+        game.updateBlueprintInputBlock();
+    }
+
+    fn closeGatherer(game: *Game) void {
+        game.gatherer_dialog = null;
+        game.updateBlueprintInputBlock();
+    }
+
+    fn gathererTime(game: *const Game) food.Time {
+        return if (game.world_data) |service|
+            .{ .milliseconds = service.presentationMilliseconds() }
+        else if (game.regional_jobs.time_reference) |reference|
+            reference.time
+        else
+            .{};
+    }
+
+    fn gathererMessage(reason: gatherer_commands.Rejection) []const u8 {
+        return switch (reason) {
+            .unknown_gatherer, .invalid_target => "This gatherer's hut is no longer available.",
+            .out_of_reach => "The basket is out of reach.",
+            .invalid_actor => "The current player is unavailable.",
+            .inventory_mismatch => "You need empty hands to take food.",
+            .empty => "The basket is empty.",
+            .enabled => "Stop gathering before unregistering.",
+            .obligations => "Wait for outgoing trips to finish before unregistering.",
+            .busy => "The world is busy. Try again shortly.",
+        };
+    }
+
+    fn canTakeGathererFood(game: *const Game) bool {
+        const carried = &game.block_interaction;
+        return game.control_mode == .player and carried.inventory == null and carried.pending == null and
+            game.gatherer_pending_take == null and game.world.?.pending_operations.items.len == 0;
+    }
+
+    fn submitGathererAction(game: *Game, action: gatherer_commands.Action) ?u64 {
+        const taking = action == .take;
+        if (taking and !game.canTakeGathererFood()) return null;
+        const client = game.world_client orelse return null;
+        const camera = (game.engine.active_scene orelse return null).camera;
+        const submission = client.trySubmitGatherer(.{
+            .actor = .{
+                .player_id = if (game.control_mode == .player) game.player_id else null,
+                .inventory_revision = if (taking) game.block_interaction.inventory_revision else null,
+                .viewpoint = .{ camera.position[0], camera.position[1], camera.position[2] },
+            },
+            .action = action,
+        }) catch return null;
+        if (taking) {
+            game.block_interaction.pending = .{ .request_id = submission.request_id };
+            game.gatherer_pending_take = submission.request_id;
+            game.clearBlockFocus();
+        }
+        return submission.request_id;
+    }
+
+    fn submitGathererManagement(game: *Game, action: gatherer_commands.Action) void {
+        const dialog = if (game.gatherer_dialog) |*dialog| dialog else return;
+        if (dialog.pending != null) return;
+        const request_id = game.submitGathererAction(action) orelse {
+            dialog.error_message = gathererMessage(.busy);
+            return;
+        };
+        dialog.pending = .{ .request_id = request_id };
+        dialog.error_message = null;
+    }
+
+    fn updatePlayerGathererTool(game: *Game, hit: ?block_targeting.Hit) bool {
+        const carried = &game.block_interaction;
+        if (game.gatherer_pending_take != null) return true;
+        if (carried.inventory != null) return false;
+        const snapshot = game.gathererTarget(hit) orelse return false;
+        carried.holding = null;
+        _ = carried.requested orelse return true;
+        carried.requested = null;
+        if (!game.canTakeGathererFood()) return true;
+        const stock = snapshot.project(game.gathererTime()).units;
+        if (stock == .zero) {
+            game.block_action_error.show(gathererMessage(.empty), game.engine.time);
+            return true;
+        }
+        const target: gatherer_commands.Target = .{ .identity = snapshot.identity, .aim_cell = snapshot.record.position };
+        if (game.submitGathererAction(.{ .take = target }) == null) game.block_action_error.show(gathererMessage(.busy), game.engine.time);
+        return true;
+    }
+
+    fn gathererSnapshot(game: *const Game, target: gatherer_commands.Target) ?gatherer_stream.Snapshot {
+        const world = if (game.world) |*world| world else return null;
+        const snapshot = world.gathererAt(target.aim_cell) orelse return null;
+        return if (std.meta.eql(snapshot.identity, target.identity)) snapshot else null;
+    }
+
+    fn receiveGathererResults(game: *Game) void {
+        const client = game.world_client orelse return;
+        var results: std.ArrayList(gatherer_commands.Result) = .empty;
+        defer results.deinit(game.allocator);
+        client.takeGathererResults(&results);
+        for (results.items) |result| {
+            if (!game.commandResultCurrent(result.command)) continue;
+            const dialog = if (game.gatherer_dialog) |*dialog| dialog else null;
+            const matched_dialog = dialog != null and dialog.?.pending != null and dialog.?.pending.?.request_id == result.request_id;
+            const took_food = game.gatherer_pending_take == result.request_id;
+            if (took_food) {
+                const carried = &game.block_interaction;
+                if (result.player_inventory) |inventory| if (inventory.player_id == game.player_id) {
+                    carried.observeInventory(inventory);
+                };
+                if (carried.pending) |pending| if (pending.request_id == result.request_id) {
+                    carried.pending = null;
+                };
+                game.gatherer_pending_take = null;
+                if (!matched_dialog and result.rejection != null) game.block_action_error.show(gathererMessage(result.rejection.?), game.engine.time);
+            }
+            if (!matched_dialog) continue;
+            const current = dialog.?;
+            current.pending = null;
+            if (result.rejection) |reason| {
+                current.error_message = gathererMessage(reason);
+                continue;
+            }
+            if (result.retired) |identity| if (std.meta.eql(identity, current.target.identity)) {
+                current.pending = .{ .request_id = result.request_id, .wait_revision = result.revision };
+                continue;
+            };
+            // A command reply can arrive ahead of its chunk cut. Keep its controls
+            // gated only while the cut differs, including no-op command replies.
+            if (result.gatherer) |authoritative| if (game.gathererSnapshot(current.target)) |visible| {
+                if (visible.record.enabled != authoritative.record.enabled or (took_food and !std.meta.eql(visible.record, authoritative.record)))
+                    current.pending = .{ .request_id = result.request_id, .wait_revision = result.revision };
+            };
+        }
+    }
+
+    fn updateGathererDialog(game: *Game) void {
+        const dialog = if (game.gatherer_dialog) |*dialog| dialog else return;
+        const world = &game.world.?;
+        const camera = (game.engine.active_scene orelse return).camera;
+        const cell = dialog.target.aim_cell;
+        if (game.gathererSnapshot(dialog.target) == null or world.physicalBlock(cell) != .basket or !block_targeting.withinReach(world.layout, camera.position, cell)) {
+            game.closeGatherer();
+            return;
+        }
+        const pending = dialog.pending orelse return;
+        const revision = pending.wait_revision orelse return;
+        const coords, _ = world_module.splitBlockCoords(cell);
+        if (world.gatherers.revisionAt(world.layout.encodeChunkCoords(coords)) >= revision) dialog.pending = null;
+    }
+
+    fn drawGathererUI(game: *Game) void {
+        const dialog = game.gatherer_dialog orelse return;
+        const snapshot = game.gathererSnapshot(dialog.target) orelse return;
+        const projected = snapshot.project(game.gathererTime());
+        const screen = zgui.io.getDisplaySize();
+        const scale = zgui.getStyle().font_scale_dpi;
+        zgui.setNextWindowPos(.{ .x = screen[0] / 2, .y = screen[1] / 2, .pivot_x = 0.5, .pivot_y = 0.5 });
+        zgui.setNextWindowSize(.{ .w = @min(360 * scale, @max(1, screen[0] - 32 * scale)), .h = 0 });
+        const visible = zgui.begin("Gatherer's hut", .{ .flags = .{ .always_auto_resize = true, .no_collapse = true, .no_saved_settings = true } });
+        defer zgui.end();
+        if (!visible) return;
+        zgui.pushTextWrapPos(zgui.getCursorPosX() + @max(1, zgui.getContentRegionAvail()[0]));
+        defer zgui.popTextWrapPos();
+
+        zgui.text("Food   {d}/{d}", .{ projected.units.count(), food.units_per_crate });
+        zgui.text("Efficiency   {d:.2}%", .{projected.efficiency * 100});
+        const enabled = snapshot.record.enabled;
+        const yield_rate: f64 = if (projected.cycle_seconds) |seconds| @as(f64, food.units_per_crate * 60) / @as(f64, @floatFromInt(seconds)) else 0;
+        zgui.text("Expected yield   {d:.1} per world minute", .{yield_rate});
+        zgui.separator();
+        zgui.textUnformatted("Harvest progress");
+        zgui.progressBar(.{ .fraction = @floatCast(projected.progress), .w = -1 });
+        if (projected.remaining_ms) |ms| {
+            zgui.text("{d:.1} world seconds remaining", .{@as(f64, @floatFromInt(ms)) / 1000});
+        } else zgui.textUnformatted(if (enabled) "Stalled" else "Stopped");
+        zgui.separator();
+
+        zgui.beginDisabled(.{ .disabled = dialog.pending != null });
+        if (zgui.button(if (enabled) "Stop" else "Enable", .{})) game.submitGathererManagement(if (enabled) .{ .stop = dialog.target } else .{ .enable = dialog.target });
+        zgui.sameLine(.{});
+        zgui.beginDisabled(.{ .disabled = enabled or snapshot.record.outstanding_trips != 0 });
+        if (zgui.button("Unregister", .{})) game.submitGathererManagement(.{ .unregister = dialog.target });
+        zgui.endDisabled();
+        zgui.sameLine(.{});
+        zgui.beginDisabled(.{ .disabled = projected.units == .zero or !game.canTakeGathererFood() });
+        if (zgui.button("Take food", .{})) game.submitGathererManagement(.{ .take = dialog.target });
+        zgui.endDisabled();
+        zgui.endDisabled();
+        if (dialog.error_message) |message| zgui.textUnformatted(message);
+        if (dialog.pending != null) zgui.textUnformatted("Waiting for authority...");
+        if (zgui.button("Close", .{})) game.closeGatherer();
+    }
+
     fn workbenchTarget(game: *Game, hit: ?block_targeting.Hit) ?workbench_commands.Target {
         const cell = (hit orelse return null).block;
         const world = if (game.world) |*world| world else return null;
@@ -1608,7 +1821,7 @@ const Game = struct {
         const draft = &game.extraction_draft;
         const pending = game.extraction_pending != null;
         const status = if (game.engine.real_time < game.extraction_status_until) game.extraction_status else null;
-        const hint = !game.quarry_management_open and game.overlay == .none and game.blueprint_tool.mode == .none and !game.blueprint_tool.chooser_open and game.warehouse_tool.dialog == null and game.workbench_tool.dialog == null and game.control_mode == .player and game.world != null and game.world.?.extraction_claims.count() != 0;
+        const hint = !game.quarry_management_open and game.overlay == .none and game.blueprint_tool.mode == .none and !game.blueprint_tool.chooser_open and game.warehouse_tool.dialog == null and game.workbench_tool.dialog == null and game.gatherer_dialog == null and game.control_mode == .player and game.world != null and game.world.?.extraction_claims.count() != 0;
         if (!draft.active() and !pending and status == null and !hint) return;
 
         const screen = zgui.io.getDisplaySize();
@@ -1752,12 +1965,22 @@ const Game = struct {
     fn buildFoodRenderInstances(game: *Game, scene: *Scene, now: food.Tick) !void {
         const list = &game.food_render_instances;
         list.clearRetainingCapacity();
+        const gatherer_time = game.gathererTime();
         const view = @import("engine").chunk_visibility.View.init(scene.layout, scene.camera.chunk, scene.camera.clip_from_world_chunked);
         const frustum = @import("engine").frustum.Frustum.init(scene.camera.clip_from_world_chunked);
         const grid = scene.voxel_grid;
         for (grid.visibleChunks(&view)) |slot| {
             const chunk = &grid.chunks.items[slot];
-            for (chunk.food_containers.items) |draw| {
+            const chunk_id = scene.layout.encodeChunkCoords(chunk.chunk_origin);
+            for (chunk.food_containers.items) |container| {
+                var draw = container;
+                if (draw.material == .basket and chunk.layer == .terrain) if (game.world) |*world| {
+                    const local: [3]u5 = .{ @intCast(draw.coords[0]), @intCast(draw.coords[1]), @intCast(draw.coords[2]) };
+                    if (world.gatherers.at(chunk_id, local)) |snapshot| {
+                        const stock = snapshot.project(gatherer_time).units;
+                        draw.units = @intCast(stock.count());
+                    }
+                };
                 const fill = food_presentation.placedFill(draw, now) orelse continue;
                 var center: [3]f64 = undefined;
                 inline for (0..3) |axis| {
@@ -2055,6 +2278,8 @@ const Game = struct {
         game.hand_craft_open = false;
         game.hand_craft_state = null;
         game.hand_craft_pending = null;
+        game.gatherer_dialog = null;
+        game.gatherer_pending_take = null;
     }
 
     fn startWorldClock(game: *Game) void {
@@ -2115,6 +2340,8 @@ const Game = struct {
         game.flushConstructionRequests();
         game.receiveWarehouseResults();
         game.receiveWorkbenchResults();
+        game.receiveGathererResults();
+        game.updateGathererDialog();
         game.updateHandCraft();
         game.flushWarehouseSubscriptions();
         // Synchronize blocks first, then resolve local movement against that cache.
@@ -2208,6 +2435,7 @@ const Game = struct {
         game.extraction_draft.leave();
         game.quarry_management_open = false;
         game.hand_craft_open = false;
+        game.gatherer_dialog = null;
         game.leaveBlueprintTool();
         game.exit_requested = true;
         game.overlay = .none;
@@ -2462,6 +2690,10 @@ const Game = struct {
                 game.allocator.free(snapshots);
                 response.workbench_refs = null;
                 if (changed) if (game.player) |*player| player.terrainChanged();
+            }
+            if (response.gatherer_refs) |snapshots| {
+                const installed = world.gatherers.install(game.allocator, id, token, response.gatherer_revision, snapshots) catch return false;
+                if (installed) _ = response.takeGathererRefs();
             }
             if (response.pallet_visuals) |indices| {
                 _ = game.packed_cache.installPallets(game.allocator, id, token, response.pallet_visual_revision, indices) catch return false;
@@ -2861,6 +3093,7 @@ const Game = struct {
         if (game.chunk_subscriptions.contains(id) and game.chunk_modes.get(id) == mode) return;
         const token = game.world_client.?.tryRequestChunksInMode(.{ coords[0], coords[1] }, coords[2], coords[2] + 1, mode) catch return;
         game.world.?.invalidateExtractionSource(id);
+        game.world.?.gatherers.remove(game.allocator, id);
         game.engine.active_scene.?.voxel_grid.cancelPendingChunkLayer(coords, .terrain);
         game.engine.active_scene.?.voxel_grid.cancelPendingChunkLayer(coords, .construction);
         game.chunk_subscriptions.put(game.allocator, id, token) catch @panic("OOM");
@@ -2997,6 +3230,7 @@ const Game = struct {
         game.construction_cache.evictChunk(game.allocator, chunk_id);
         game.world.?.warehouses.removeChunk(game.allocator, chunk_id);
         game.world.?.workbenches.removeChunk(game.allocator, chunk_id);
+        game.world.?.gatherers.remove(game.allocator, chunk_id);
         game.world.?.forgetExtractionClaims(chunk_id);
         game.packed_cache.releaseTerrain(game.allocator, chunk_id);
         game.warehouse_subscriptions_dirty = true;
@@ -3038,6 +3272,7 @@ const Game = struct {
         // An existing hold owns the press until completion or cancellation.
         if (game.warehouse_tool.hold != null and game.updatePlayerWarehouseTool(hit)) return;
         if (game.updatePlayerWorkbenchTool(hit) or game.updatePlayerWarehouseTool(hit)) return;
+        if (game.updatePlayerGathererTool(hit)) return;
         const target = if (aim) |value| value.terrainTarget(world.layout, camera.position, mode, block_targeting.reach) else null;
         if (interaction.requested) |source| {
             interaction.requested = null;
@@ -4146,6 +4381,10 @@ fn handleUIKeyPress(game: *Game, key_params: KeyParams) bool {
         if (key_params.key == .escape) game.closeWorkbench();
         return true;
     }
+    if (game.gatherer_dialog != null) {
+        if (key_params.key == .escape) game.closeGatherer();
+        return true;
+    }
     const action: BlueprintTool.Action = switch (key_params.key) {
         .escape => .escape,
         .z => .capture,
@@ -4299,7 +4538,12 @@ fn handleMouseButtonPress(game: *Game, params: MouseButtonParams) void {
         return;
     }
     if (params.button == .right) {
-        if (game.workbenchTarget(game.blockHitInReach())) |target| game.openWorkbench(target) else game.openWarehouseInView();
+        const hit = game.blockHitInReach();
+        if (game.gathererTarget(hit)) |snapshot| {
+            game.openGatherer(snapshot);
+        } else if (game.workbenchTarget(hit)) |target| {
+            game.openWorkbench(target);
+        } else game.openWarehouseInView();
         return;
     }
     if (game.control_mode == .player) {
@@ -4403,6 +4647,7 @@ fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque)
     game.drawQuarryManagement();
     game.drawWarehouseUI();
     game.drawWorkbenchUI();
+    game.drawGathererUI();
     if (game.overlay == .none) {
         Game.drawHandCraftProgress(craft_progress, simulation_inset);
         drawHeldFood(game);
@@ -5811,6 +6056,113 @@ test "food container surface stays visible and changes fill between chunk update
     try std.testing.expectEqualSlices(cargo_renderer.GPU_Instance, &.{cargo_renderer.foodContainerInstance(&fixture.camera, center, .food_crate, 1)}, game.food_render_instances.items);
     try game.buildFoodRenderInstances(&fixture.scene, @fromBackingInt(7));
     try std.testing.expectEqual(0, game.food_render_instances.items.len);
+}
+
+test "gatherer Mouse2 management and empty-hand pickup use the streamed basket lifetime" {
+    const allocator = std.testing.allocator;
+    const service = try WorldDataService.create(std.testing.io, allocator, &test_layout, .flat);
+    defer service.destroy();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const world = &game.world.?;
+    game.world_data = service;
+    game.world_client = try service.createClient();
+    game.world_client.?.publishCheckpoint(.{ .id = game.player_id, .feet = .{ 0, 0, -16 }, .yaw = 0, .pitch = 0 });
+    fixture.input.focused = true;
+    fixture.camera.updatePosition(.{ 0.5, 0.5, -15.5 });
+    const target = StreamingTest.toolTarget();
+    const cell: [3]u32 = .{ target[0], target[1], target[2] - consts.CHUNK_SIZE / 2 };
+    const coords, const local = world_module.splitBlockCoords(cell);
+    const edit = try StreamingTest.serviceOperation(try service.createClient(), .{ .block = cell, .action = .{ .put = .basket } });
+    try std.testing.expectEqual(.success, edit.status);
+    game.requestChunkMode(coords, .blocks);
+
+    const View = struct {
+        const Stage = enum { registered, stopped, picked_up, enabled, retired };
+
+        fn wait(current: *Game, basket: [3]u32, stage: Stage) !void {
+            for (0..5000) |_| {
+                _ = current.receiveChunks();
+                current.receiveGathererResults();
+                current.updateGathererDialog();
+                const record = if (current.world.?.gathererAt(basket)) |snapshot| snapshot.record else null;
+                const settled = switch (stage) {
+                    .registered => record != null and current.world.?.physicalBlock(basket) == .basket,
+                    .stopped => record != null and !record.?.enabled and current.gatherer_dialog.?.pending == null,
+                    .picked_up => record != null and record.?.units == .zero and current.gatherer_pending_take == null,
+                    .enabled => record != null and record.?.enabled and current.gatherer_dialog.?.pending == null,
+                    .retired => record == null and current.gatherer_dialog == null,
+                };
+                if (settled) return;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+            return error.GathererClientTimeout;
+        }
+    };
+    try View.wait(game, cell, .registered);
+    const chunk_id = game.layout().encodeChunkCoords(coords);
+    const registration = world.gathererAt(cell).?;
+    const registration_revision = world.gatherers.revisionAt(chunk_id);
+    const right_click: MouseButtonParams = .{ .button = .right, .mods = .{} };
+    handleMouseButtonPress(game, right_click);
+    const dialog_target = game.gatherer_dialog.?.target;
+    try std.testing.expectEqual(cell, dialog_target.aim_cell);
+    try std.testing.expect(game.engine.gameplay_input_blocked);
+
+    try fixture.grid.chunks.append(allocator, .{ .chunk_origin = coords });
+    try fixture.grid.chunks.items[0].food_containers.append(allocator, .{ .coords = .{ local[0], local[1], local[2] }, .material = .basket });
+    const center: [3]f64 = .{ @as(f64, @floatFromInt(cell[0])) + 0.5, @as(f64, @floatFromInt(cell[1])) + 0.5, @as(f64, @floatFromInt(cell[2])) + 0.5 };
+    try service.advanceTo(.{ .milliseconds = 30_000 });
+    try game.buildFoodRenderInstances(&fixture.scene, game.foodTick());
+    try std.testing.expectEqualSlices(cargo_renderer.GPU_Instance, &.{cargo_renderer.foodContainerInstance(&fixture.camera, center, .basket, 0)}, game.food_render_instances.items);
+    try service.advanceTo(.{ .milliseconds = 75_000 });
+    try game.buildFoodRenderInstances(&fixture.scene, game.foodTick());
+    try std.testing.expectEqualSlices(cargo_renderer.GPU_Instance, &.{cargo_renderer.foodContainerInstance(&fixture.camera, center, .basket, 10)}, game.food_render_instances.items);
+
+    game.submitGathererManagement(.{ .stop = dialog_target });
+    try std.testing.expect(game.gatherer_dialog.?.pending != null);
+    try View.wait(game, cell, .stopped);
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
+    try service.advanceTo(.{ .milliseconds = 90_000 });
+    handleMouseButtonPress(game, .{ .button = .left, .mods = .{} });
+    game.updateBlockTool();
+    try std.testing.expect(game.gatherer_pending_take != null);
+    handleMouseButtonRelease(game, .{ .button = .left, .mods = .{} });
+    try View.wait(game, cell, .picked_up);
+    try std.testing.expectEqual(.food_crate, game.block_interaction.inventory.?);
+    try std.testing.expectEqual(@as(u32, 950), game.block_interaction.crate.?.crate.units.count());
+    try std.testing.expectEqual(null, game.block_interaction.pending);
+    try std.testing.expectEqual(@as(f64, 0.25), world.gathererAt(cell).?.record.project(game.gathererTime()).progress);
+
+    handleMouseButtonPress(game, right_click);
+    game.submitGathererManagement(.{ .enable = dialog_target });
+    try View.wait(game, cell, .enabled);
+    game.submitGathererManagement(.{ .stop = dialog_target });
+    try View.wait(game, cell, .stopped);
+    const removal: world_module.BlockOperation = .{ .block = cell, .action = .remove };
+    try std.testing.expectEqual(.gatherer_claim, world.previewOperation(removal).failure.?.reason);
+    const floor: world_module.BlockOperation = .{ .block = .{ cell[0], cell[1], cell[2] - 1 }, .action = .remove };
+    try std.testing.expectEqual(.gatherer_claim, world.previewOperation(floor).failure.?.reason);
+    game.submitGathererManagement(.{ .unregister = dialog_target });
+    try View.wait(game, cell, .retired);
+    try std.testing.expectEqual(.basket, world.physicalBlock(cell).?);
+    try std.testing.expectEqual(.success, world.previewOperation(removal).status);
+    try std.testing.expect(!game.engine.gameplay_input_blocked);
+
+    var late: world_data_service.ResponsePackage = .{ .world_session = service.world_session };
+    defer late.deinit(allocator);
+    try late.responses.append(allocator, .{
+        .coords = coords,
+        .subscription_id = game.chunk_subscriptions.get(chunk_id),
+        .gatherer_refs = try allocator.dupe(gatherer_stream.Snapshot, &.{registration}),
+        .gatherer_revision = registration_revision,
+        .data = .acknowledgement,
+    });
+    try std.testing.expect(game.applyPackage(&late));
+    late.responses.clearRetainingCapacity();
+    try std.testing.expectEqual(null, world.gathererAt(cell));
 }
 
 test "hand crafting real F and ImGui clicks select recipes cancel escape and show progress" {

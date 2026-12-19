@@ -4,10 +4,12 @@ const generation_settings = @import("../generation_settings.zig");
 const workbenches = @import("workbenches.zig");
 const food = @import("../food.zig");
 const food_codec = @import("food.zig");
+const gatherers = @import("gatherers.zig");
+const gatherer_state = @import("../gatherer_state.zig");
 pub const WorldTime = @import("../world_clock.zig").Time;
-// Version 23 adds basket material and sparse crate contents in terrain and hands.
+// Version 24 adds registered gatherers to the global simulation snapshot.
 // Readable versions 16–18 default absent normal pairs to idle.
-pub const current_write_version: u32 = 23;
+pub const current_write_version: u32 = 24;
 pub const minimum_readable_version: u32 = 16;
 pub const Uuid = [16]u8;
 pub const Digest = [32]u8;
@@ -283,8 +285,46 @@ pub fn encodeChunk(allocator: std.mem.Allocator, uuid: Uuid, chunk: ChunkView) !
 
 pub const global_size = 14;
 pub const global_workbench_version = workbenches.global_version;
+pub const global_gatherer_version = 6;
+pub const gatherer_header_size = 4 + 8 + 4;
 pub fn validGlobalSize(len: usize) bool {
-    return len >= global_size and workbenches.validLength(len - global_size);
+    if (len < global_size) return false;
+    const payload = len - global_size;
+    return workbenches.validLength(payload) or
+        (payload >= gatherer_header_size and payload <= gatherer_header_size + workbenches.max_bytes + gatherer_state.max_records * gatherers.record_size);
+}
+
+pub const GlobalSimulation = struct {
+    workbenches: []const u8 = &.{},
+    gatherer_records: []const u8 = &.{},
+    next_gatherer: u64 = 1,
+};
+
+pub fn globalSimulation(bytes: []const u8) Error!GlobalSimulation {
+    if (!validGlobalSize(bytes.len)) return error.InvalidFormat;
+    const schema = std.mem.readInt(u16, bytes[0..2], .little);
+    const payload = bytes[global_size..];
+    return switch (schema) {
+        2 => if (payload.len == 0) .{} else error.InvalidFormat,
+        workbenches.legacy_global_version, workbenches.production_global_version, global_workbench_version => blk: {
+            const reader = workbenches.Reader.init(payload) catch return error.InvalidFormat;
+            if (reader.schema != schema) return error.InvalidFormat;
+            break :blk .{ .workbenches = payload };
+        },
+        global_gatherer_version => blk: {
+            var reader: Reader = .{ .bytes = payload };
+            const workbench_bytes = try reader.int(u32);
+            const next_gatherer = try reader.int(u64);
+            const count = try reader.int(u32);
+            if (next_gatherer <= count or count > gatherer_state.max_records) return error.InvalidFormat;
+            const bench_payload = try reader.take(workbench_bytes);
+            _ = workbenches.Reader.init(bench_payload) catch return error.InvalidFormat;
+            const gatherer_records = try reader.take(@as(usize, count) * gatherers.record_size);
+            try reader.done();
+            break :blk .{ .workbenches = bench_payload, .gatherer_records = gatherer_records, .next_gatherer = next_gatherer };
+        },
+        else => error.UnsupportedVersion,
+    };
 }
 pub fn encodeGlobal(time: WorldTime) [global_size]u8 {
     std.debug.assert(time.isValid());
@@ -296,17 +336,9 @@ pub fn encodeGlobal(time: WorldTime) [global_size]u8 {
     return out;
 }
 pub fn decodeGlobal(bytes: []const u8) Error!WorldTime {
-    if (!validGlobalSize(bytes.len)) return error.InvalidFormat;
+    _ = try globalSimulation(bytes);
     var r: Reader = .{ .bytes = bytes[0..global_size] };
-    const schema = try r.int(u16);
-    switch (schema) {
-        2 => if (bytes.len != global_size) return error.InvalidFormat,
-        workbenches.legacy_global_version, workbenches.production_global_version, global_workbench_version => {
-            const reader = workbenches.Reader.init(bytes[global_size..]) catch return error.InvalidFormat;
-            if (reader.schema != schema) return error.InvalidFormat;
-        },
-        else => return error.UnsupportedVersion,
-    }
+    _ = try r.int(u16);
     const time: WorldTime = .{ .milliseconds = try r.int(u64), .sub_ms_ns = try r.int(u32) };
     if (!time.isValid()) return error.InvalidFormat;
     try r.done();

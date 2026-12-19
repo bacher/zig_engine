@@ -48,6 +48,7 @@ pub const Reason = enum {
     extraction_zone_claim,
     earth_missing_center,
     earth_split_gaps,
+    gatherer_claim,
 };
 
 /// Target-relative coordinates remain continuous across the wrapped x seam.
