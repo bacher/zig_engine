@@ -256,6 +256,17 @@ pub fn build(b: *std.Build) void {
     const run_food_tests = b.addRunArtifact(food_tests);
     b.step("test-food", "Run exact food accounting and shipment tests").dependOn(&run_food_tests.step);
 
+    const gatherer_tests = b.addTest(.{
+        .filters = test_filters,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/voxel_app/gatherer_state.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_gatherer_tests = b.addRunArtifact(gatherer_tests);
+    b.step("test-gatherers", "Run isolated gatherer climate, progress and scheduling tests").dependOn(&run_gatherer_tests.step);
+
     const blueprint_unit_tests = b.addTest(.{
         .filters = test_filters,
         .root_module = b.createModule(.{
@@ -732,6 +743,7 @@ pub fn build(b: *std.Build) void {
 
     const test_step = b.step("test", "Run unit tests for both application wrapping modes");
     test_step.dependOn(&run_food_tests.step);
+    test_step.dependOn(&run_gatherer_tests.step);
     test_step.dependOn(&run_construction_client_tests.step);
     test_step.dependOn(&run_construction_geometry_tests.step);
     test_step.dependOn(&run_blueprint_service_tests.step);

@@ -18,6 +18,7 @@ pub fn description(reason: rules.Reason) []const u8 {
         .immutable_cell => "Deeprock cannot be changed.",
         .warehouse_claim => "This space is reserved by a warehouse.",
         .workbench_claim => "This space is reserved by a workbench.",
+        .gatherer_claim => "The registered basket and its floor are protected. Unregister the gatherer's hut to remove them.",
         .extraction_zone_claim => "Blocks cannot be placed in an extraction zone.",
         .earth_requires_stable_platform => "Building on soil requires a filled 3x3x3 platform below the block.",
         .incompatible_support => "The material below cannot support this block.",

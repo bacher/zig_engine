@@ -450,11 +450,13 @@ pub const ValidationWindow = struct {
     construction_read_revision: u64 = 0,
     warehouse_revision: u64 = 0,
     workbench_revision: u64 = 0,
+    gatherer_claim_revision: u64 = 0,
 
     pub fn isCurrent(self: *const ValidationWindow, world: *const World) bool {
         if (self.blueprint_revision != world.blueprints.revision) return false;
         if (self.warehouse_revision != world.warehouses.revision) return false;
         if (self.workbench_revision != world.workbenches.revision) return false;
+        if (self.gatherer_claim_revision != world.gatherers.claim_revision) return false;
         if (self.construction_read_revision != world.constructionReadRevision()) return false;
         for (self.chunks.ids[0..self.chunks.count], 0..) |id, i| {
             const revision = if (world.chunks.get(id)) |chunk| chunk.validation_revision else null;
@@ -778,6 +780,7 @@ pub const World = struct {
     blueprints: blueprint_runtime.State = .{},
     warehouses: @import("warehouse_client.zig").Cache = .{},
     workbenches: @import("workbench_client.zig").Cache = .{},
+    gatherers: @import("gatherer_client.zig").Cache = .{},
     /// Claim membership only grows during a subscription; mode metadata may change.
     extraction_claims: std.AutoHashMapUnmanaged(ChunkId, []const extraction_zone_state.Record) = .empty,
     extraction_sources: std.AutoHashMapUnmanaged(ChunkId, ZoneSource) = .empty,
@@ -822,6 +825,7 @@ pub const World = struct {
         self.blueprints.deinit(self.allocator);
         self.warehouses.deinit(self.allocator);
         self.workbenches.deinit(self.allocator);
+        self.gatherers.deinit(self.allocator);
         var claims = self.extraction_claims.valueIterator();
         while (claims.next()) |records| self.allocator.free(records.*);
         self.extraction_claims.deinit(self.allocator);
@@ -1532,6 +1536,11 @@ pub const World = struct {
         return self.workbenches.occupancy(self.layout, self.layout.encodeChunkCoords(coords), block);
     }
 
+    pub fn gathererAt(self: *const World, block: [3]u32) ?@import("gatherer_stream.zig").Snapshot {
+        const coords, const local = splitBlockCoords(block);
+        return self.gatherers.at(self.layout.encodeChunkCoords(coords), local);
+    }
+
     pub fn installExtractionClaims(self: *World, id: ChunkId, records: []const @import("extraction_zone_state.zig").Record) !void {
         const previous = self.extraction_claims.get(id) orelse &.{};
         for (records) |record| _ = try self.canonicalExtractionRecord(record);
@@ -1606,6 +1615,11 @@ pub const World = struct {
         }
         if (self.workbenches.blocksMutation(id, self.layout.size_in_blocks[0], block, replacement))
             return .{ .reason = .workbench_claim, .subject = .{ block[0], block[1], block[2] } };
+        const above = [3]u32{ block[0], block[1], block[2] + 1 };
+        if (self.gathererAt(block) != null or (above[2] < self.layout.size_in_blocks[2] and self.gathererAt(above) != null)) {
+            const before = self.physicalBlock(block) orelse return .{ .reason = .missing_data, .subject = .{ block[0], block[1], block[2] } };
+            if (before != replacement) return .{ .reason = .gatherer_claim, .subject = .{ block[0], block[1], block[2] } };
+        }
         return null;
     }
 
@@ -1767,7 +1781,7 @@ pub const World = struct {
     }
 
     pub fn validationWindow(self: *const World, target: [3]u32) ValidationWindow {
-        var window: ValidationWindow = .{ .chunks = validationChunks(self.layout, target), .blueprint_revision = self.blueprints.revision, .construction_read_revision = self.constructionReadRevision(), .warehouse_revision = self.warehouses.revision, .workbench_revision = self.workbenches.revision };
+        var window: ValidationWindow = .{ .chunks = validationChunks(self.layout, target), .blueprint_revision = self.blueprints.revision, .construction_read_revision = self.constructionReadRevision(), .warehouse_revision = self.warehouses.revision, .workbench_revision = self.workbenches.revision, .gatherer_claim_revision = self.gatherers.claim_revision };
         for (window.chunks.ids[0..window.chunks.count], 0..) |id, i|
             window.revisions[i] = if (self.chunks.get(id)) |chunk| chunk.validation_revision else null;
         return window;

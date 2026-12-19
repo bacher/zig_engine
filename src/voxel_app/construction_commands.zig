@@ -13,6 +13,7 @@ pub const Intent = union(enum) {
     save: struct { owner: u64, name: []const u8, definition: blueprint.Definition },
     warehouse: @import("warehouse_commands.zig").Payload,
     workbench: @import("workbench_commands.zig").Payload,
+    gatherer: @import("gatherer_commands.zig").Payload,
     register_extraction_zone: @import("extraction_zone_commands.zig").Registration,
     quarry_mode: @import("extraction_zone_commands.zig").SetEnabled,
     hand_craft: @import("hand_crafting.zig").Payload,
@@ -24,6 +25,7 @@ pub const Intent = union(enum) {
             .apply => |value| std.meta.eql(value, b.apply),
             .warehouse => |value| std.meta.eql(value, b.warehouse),
             .workbench => |value| std.meta.eql(value, b.workbench),
+            .gatherer => |value| std.meta.eql(value, b.gatherer),
             .register_extraction_zone => |value| std.meta.eql(value, b.register_extraction_zone),
             .quarry_mode => |value| std.meta.eql(value, b.quarry_mode),
             .hand_craft => |value| std.meta.eql(value, b.hand_craft),
@@ -67,6 +69,7 @@ pub const Outcome = union(enum) {
     blueprint: @import("blueprint_result.zig").Result,
     warehouse: @import("warehouse_commands.zig").Result,
     workbench: @import("workbench_commands.zig").Result,
+    gatherer: @import("gatherer_commands.zig").Result,
     extraction_zone: @import("extraction_zone_commands.zig").Result,
     hand_craft: @import("hand_crafting.zig").Result,
 };

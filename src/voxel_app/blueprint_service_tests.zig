@@ -120,6 +120,12 @@ const Harness = struct {
                 };
                 block_count += 1;
             };
+            for (package.responses.items) |*response| if (response.gatherer_refs) |refs| {
+                const chunk = self.layout.encodeChunkCoords(response.coords);
+                if (try self.local.gatherers.install(a, chunk, response.subscription_id.?, response.gatherer_revision, refs)) {
+                    _ = response.takeGathererRefs();
+                }
+            };
             if (has_fill) {
                 var block_ids: std.AutoHashMapUnmanaged(u32, void) = .empty;
                 defer block_ids.deinit(a);
@@ -207,6 +213,33 @@ const Harness = struct {
     }
     fn edit(self: *Harness, operation: world.BlockOperation) !service_api.OperationResult {
         return self.waitOperation(try self.client.?.trySubmitOperation(operation));
+    }
+    fn waitGatherer(self: *Harness, cell: [3]u32) !service_api.gatherer_stream.Snapshot {
+        const end = deadline();
+        while (persistence.now(io) < end) {
+            try self.pump();
+            if (self.local.gathererAt(cell)) |snapshot| return snapshot;
+            try pause();
+        }
+        return error.TestGathererTimeout;
+    }
+    fn manageGatherer(self: *Harness, action: service_api.gatherer_commands.Action) !service_api.gatherer_commands.Result {
+        var viewpoint: [3]f64 = undefined;
+        inline for (0..3) |axis| {
+            viewpoint[axis] = @as(f64, @floatFromInt(action.target().aim_cell[axis])) -
+                @as(f64, @floatFromInt(self.layout.origin_chunk[axis] * engine.chunk_utils.CHUNK_SIZE)) + 0.5;
+        }
+        const submitted = try self.client.?.trySubmitGatherer(.{ .actor = .{ .viewpoint = viewpoint }, .action = action });
+        var results: std.ArrayList(service_api.gatherer_commands.Result) = .empty;
+        defer results.deinit(a);
+        const end = deadline();
+        while (persistence.now(io) < end) {
+            self.client.?.takeGathererResults(&results);
+            for (results.items) |result| if (result.request_id == submitted.request_id) return result;
+            results.clearRetainingCapacity();
+            try pause();
+        }
+        return error.TestGathererResultTimeout;
     }
     fn publish(self: *Harness, size: blueprint.Size, cells: []const blueprint.BlockType, name: []const u8) !u64 {
         const result = try blueprint.compile(a, .{ .size = size, .cells = cells }, .{ .horizontal_limit = blueprint.horizontalLimit(&self.layout) });
@@ -418,6 +451,16 @@ fn expectRotatedFixtureBlueprint(fixture: blueprint.BlockType, name: []const u8)
     try std.testing.expectEqual(fixture, f.local.blueprints.targetAt(target).?.material);
     try std.testing.expectEqual(@as(?blueprint.BlockType, .none), f.local.physicalBlock(origin));
     try std.testing.expectEqual(@as(?blueprint.BlockType, .planks), f.local.plannedBlock(origin));
+    if (fixture == .basket) {
+        const registered = try f.waitGatherer(source_fixture);
+        try std.testing.expect(registered.record.enabled);
+        const protected_basket = try f.edit(.{ .block = source_fixture, .action = .remove });
+        try std.testing.expectEqual(.constraint_violation, protected_basket.status);
+        try std.testing.expectEqual(.gatherer_claim, protected_basket.failure.?.reason);
+        const hut: service_api.gatherer_commands.Target = .{ .identity = registered.identity, .aim_cell = source_fixture };
+        try std.testing.expectEqual(.success, (try f.manageGatherer(.{ .stop = hut })).status);
+        try std.testing.expectEqual(.success, (try f.manageGatherer(.{ .unregister = hut })).status);
+    }
     const mined = try f.edit(.{
         .block = source_fixture,
         .action = .remove,
@@ -454,6 +497,19 @@ fn expectRotatedFixtureBlueprint(fixture: blueprint.BlockType, name: []const u8)
     try std.testing.expectEqual(@as(u32, 1), f.local.blueprints.instances.get(instance).?.remaining);
     try std.testing.expectEqual(@as(?blueprint.BlockType, fixture), f.local.physicalBlock(target));
     try std.testing.expectEqual(@as(?u8, null), f.service.?.restoredPlayer(1).?.inventory);
+    if (fixture == .basket) {
+        try std.testing.expectEqual(null, f.local.gathererAt(target));
+        const remaining = runtime.worldCell(&f.layout, origin, size, 1, blueprint.cellAtIndex(size, 0)).?;
+        const completed = try f.edit(.{ .block = remaining, .action = .{ .put = .planks }, .blueprint = .{ .instance_id = instance, .cell_index = 0 } });
+        try std.testing.expectEqual(.success, completed.status);
+        try f.waitComplete(instance);
+        const registered = try f.waitGatherer(target);
+        try std.testing.expect(registered.record.enabled);
+        try std.testing.expectEqual(0, registered.record.units.count());
+        const protected_floor = try f.edit(.{ .block = origin, .action = .remove });
+        try std.testing.expectEqual(.constraint_violation, protected_floor.status);
+        try std.testing.expectEqual(.gatherer_claim, protected_floor.failure.?.reason);
+    }
 }
 
 test "rotated toolbox blueprint survives reopen and consumes one toolbox only after its floor is real" {

@@ -99,14 +99,15 @@ pub const ClimateField = struct {
         return out;
     }
 
+    pub const bands = [_]ClimateId{ .frozen, .steppe, .temperate, .desert, .temperate, .steppe, .frozen };
+
     pub fn sample(self: ClimateField, x: i64, y: u32) ClimateSample {
         std.debug.assert(y < self.height);
         const b = self.boundaries(x);
-        const sequence = [_]ClimateId{ .frozen, .steppe, .temperate, .desert, .temperate, .steppe, .frozen };
         var climate: ClimateId = .frozen;
         for (b, 0..) |boundary, i| {
             if (y < boundary) {
-                climate = sequence[i];
+                climate = bands[i];
                 break;
             }
         }

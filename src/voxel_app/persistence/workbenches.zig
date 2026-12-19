@@ -62,6 +62,10 @@ pub fn size(state: *const workbench.State, schedule: *const scheduler.Scheduler)
     return len;
 }
 
+pub fn sizeUpperBound(state: *const workbench.State) usize {
+    return if (state.max_id == 0) 0 else header_size + state.records.count() * max_record_size;
+}
+
 fn putBuffer(out: []u8, pos: *usize, buffer: production.Buffer) void {
     const materials: [buffer_size]BlockType = buffer.materials;
     for (materials) |material| format.put(u8, out, pos, @backingInt(material));

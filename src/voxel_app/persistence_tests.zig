@@ -4,6 +4,7 @@ test {
     _ = @import("persistence/warehouses.zig");
     _ = @import("persistence/extraction_zones.zig");
     _ = @import("persistence/food.zig");
+    _ = @import("persistence/gatherers.zig");
 }
 
 test "player inventory save eligibility matches every carried material capability" {
