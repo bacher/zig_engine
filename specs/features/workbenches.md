@@ -52,6 +52,8 @@ in the warehouse-balancing feature were specified for transfers **between wareho
   a member, supplies the last missing floor cell or clears an obstruction, including one
   in the upper front row. R13 covers candidates inside a construction site. A miniature,
   an unconfirmed edit and warehouse cargo cannot complete a pattern.
+  Under the planned [food rules](food.md#food-and-storage), expiry of a placed
+  food crate counts as clearing an obstruction even when nobody observes the area.
   In a readable save from before workbenches, an existing pattern stays ordinary
   terrain when the world opens or its chunks load. A committed edit to its members,
   required floor or clearance triggers a local check of the resulting pattern.

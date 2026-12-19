@@ -23,6 +23,7 @@ work guarantees and [warehouse lifecycle](warehouses.md), with explicit exceptio
 The [game vision](../../docs/game-vision.md#food-as-the-cost-of-labor-and-delivery)
 also describes later dispensers and preservation. This document records approved
 design and a seven-phase implementation plan. The current game still uses unlimited food.
+Review proposals Q5–Q7 and their scenarios AC44–AC46 await confirmation.
 
 ## Requirements
 
@@ -40,6 +41,8 @@ design and a seven-phase implementation plan. The current game still uses unlimi
   `Unregister` requires Stop and no outstanding trips. Discard stock and progress
   without a warning. Leave the ordinary empty basket available for removal. Loading
   or observing it cannot register it again. Fresh placement starts a new lifetime.
+  A registered basket and its required floor remain protected from quarry designation.
+  See Q5 for extraction after unregistering.
 - R3: Sample the basket's horizontal chunk column and three columns in each direction
   (7×7). Each 32×32 column contributes its mean climate weight over all 1,024 XY
   positions. Temperate counts as 1, steppe 0.5, frozen and desert 0. Use the world's
@@ -72,6 +75,11 @@ design and a seven-phase implementation plan. The current game still uses unlimi
   cell. A food crate provides no support, cannot enter a blueprint and prevents
   quarry designation while present. Loose and held crates never pay for NPC work.
   A basket captured in a blueprint contributes only its basket material.
+
+  Expiry of a placed crate counts as a committed removal at its expiry boundary.
+  Clearing the last obstruction triggers the usual local [workbench recognition
+  rules](workbenches.md#requirements), even without an observer. Revalidate the
+  cell's identity before applying deferred work so it cannot remove a replacement.
 - R8: Use global 30-second world-time boundaries. A crate loses 50 per boundary,
   clamped at zero. Only food inside an enabled registered basket is exempt.
   Settle the old owner through the boundary before a transfer at that time.
@@ -147,7 +155,8 @@ design and a seven-phase implementation plan. The current game still uses unlimi
   claim job slots and create the job, cargo and reservations in one acceptance.
   Failure leaves no partial debit or commitment.
   A later food shortage cannot interrupt an accepted job. Keep existing
-  construction support-loss recovery and never charge again at completion.
+  construction support-loss recovery. Return the material, leave the food spent
+  and never charge again at completion.
 - R15: Among objects competing for food consider the longest waiting first. Give
   each object one successful start per pass across eligible operations. Skip an
   unaffordable object without losing its wait age or reserving food. Requeue a
@@ -155,6 +164,7 @@ design and a seven-phase implementation plan. The current game still uses unlimi
   more immediately, subject to ordinary concurrency and departure limits.
   Count a quarry or site once regardless of ready cells. Keep existing scarce
   material turns independent of food turns. Only successful starts spend a turn.
+  Q6 describes arbitration when the two queues disagree.
   Food freight takes ordinary turns alongside other work without priority.
   This cannot guarantee a start for a job whose full cost is never available.
 
@@ -183,7 +193,8 @@ design and a seven-phase implementation plan. The current game still uses unlimi
   | Requesting | `2D >= C + P` | At least 1/3 |
 
   Apply the same tests when paying out of cargo. Do not impose another minimum
-  arrival size. Zero-duration trips cross no boundary.
+  arrival size. Zero-duration trips cross no boundary. See Q7 when the receiving
+  warehouse is also a local payer.
 - R18: For normal neighbors use projected units `F + incoming` divided by target,
   including over-target stock. Preserve the existing start gap above 10 percentage
   points and stop gap at or below 5 points. Simulate source removal, actual debits
@@ -193,11 +204,20 @@ design and a seven-phase implementation plan. The current game still uses unlimi
   normal source drains under the existing special rule, without a ratio or a relay
   role. It cannot receive new balancing shipments. Preserve pair state on save.
 - R19: Reconsider affected work on harvest, stock changes, arrivals, configuration,
-  relevant spoilage, export eligibility and capacity changes. A rejected route
-  may become efficient at the next 30-second boundary solely because of its
-  departure phase. Schedule that retry when relevant. Avoid retry loops for
-  permanently impossible routes. Use scheduled arrival for splitting in-transit
-  and stored spoilage even when completion processing is late.
+  relevant spoilage, export eligibility and capacity changes. For a candidate
+  departing at time `t` with duration `T`, the number of spoilage ticks in transit
+  can change when **either** `t` **or** `t + T` reaches a 30-second boundary.
+  Evaluate coincident crossings together. For a blocked candidate, schedule the
+  earliest future change that can permit dispatch. Fewer ticks can satisfy R17.
+  One more tick can make the projected load fit or reduce the fill gap under R18.
+  Recheck all conditions at actual acceptance. Never delay an eligible trip to
+  optimize its arrival. Avoid retry loops for permanently impossible routes.
+
+  Use scheduled arrival to split in-transit and stored spoilage even when
+  processing is late. Before spending, packing or publishing authoritative stock
+  at a later time, settle that warehouse's earlier due arrivals and intervening
+  ticks in order. At a shared boundary decay existing stock and cargo separately,
+  then merge the arriving amount once. Never retroactively change a paid start.
 
 ### Player feedback and persistence
 
@@ -245,6 +265,25 @@ design and a seven-phase implementation plan. The current game still uses unlimi
 - Q4: Does the warehouse box extend the 100 m basket link?
   A4: No. The box determines local payment coverage. Freight eligibility uses
   centers, while actual endpoints determine travel time, cost and spoilage.
+- Q5: Can a quarry extract an unregistered basket?
+  A5 (proposed): Apply the toolbox extraction rules to an ordinary basket. Return
+  one empty basket after 3 s of player extraction or 9 s of NPC extraction before
+  hauling. Apply ordinary quarry support, demand and payment checks.
+- Q6: What if a warehouse's scarce-material turn and the food queue disagree?
+  A6 (proposed): First select the next ready contender in the warehouse's
+  [material rotation](warehouse-balancing.md#clarifications), skipping jobs that
+  cannot pay in full. Apply R15 among the resulting offers and other feasible
+  work. A contender waiting for a material turn cannot veto the chosen offer.
+  Selection spends nothing. Revalidate on acceptance and reconsider alternatives
+  on a failed start without advancing either cursor. Only an accepted job advances
+  its applicable turns.
+- Q7: Can a requesting warehouse pay more for an incoming trip than it receives?
+  A7 (proposed): Apply the ordinary R14 order, including an eligible receiver.
+  Let `B` be the part of `E` drawn from that receiver. Require `D > B` as well
+  as R17. Otherwise reject this plan without charging any source. Keep the 500-unit
+  directed deficit test on pre-dispatch stock so a trip cannot create its own demand.
+  Count the receiver's payment once in `C`. This check still permits an overall
+  loss for a requester if the receiver gains food.
 
 ## Acceptance Criteria
 
@@ -332,8 +371,10 @@ design and a seven-phase implementation plan. The current game still uses unlimi
 - AC32: GIVEN a stopped basket outside a warehouse's center-based 60 m cube
   but 60 m from the warehouse box WHEN a courier departs that warehouse THEN
   the basket can pay. Changing the active pallets leaves that result unchanged.
-- AC33: GIVEN an unobserved placed crate with 50 food WHEN the next boundary
-  passes THEN its cell is free on the next edit, read or load without a pickup.
+- AC33: GIVEN a placed crate with 50 food blocking an otherwise valid workbench
+  aisle WHEN the next boundary passes without observers THEN the crate expires
+  and the bench registers once without player input. The aisle is now protected.
+  Outside any claim the expired cell is free on the next edit, read or load.
 - AC34: GIVEN a normal source with no active pallets and remaining food WHEN
   matching neighbors THEN it may fund work and drain to an eligible receiver
   but cannot relay, divide by zero or accept new balancing deliveries.
@@ -356,10 +397,29 @@ design and a seven-phase implementation plan. The current game still uses unlimi
   THEN the hand holds 1,000 and storage contains 300.
 - AC41: GIVEN an earlier affordable non-food job and a later food trip competing
   for the same balance WHEN only one can start THEN the earlier job goes first.
-- AC42: GIVEN a basket and warehouse with a center distance of exactly 100 m
-  WHEN matching food freight THEN the link is in range and the chosen side cell
-  determines cost and time. A center distance above 100 m fails even if a side
-  cell is closer.
+- AC42: GIVEN a basket and a 1×1 warehouse with wrapped center offsets in metres
+  WHEN testing `(99, 14, 0.5)` and `(100, 0, 0.5)` THEN the first link passes
+  (9,997.25 m²) and the second fails (10,000.25 m²) even if a side cell is closer.
+  Use the chosen side cell for the first haul's cost and time. Test equality at
+  100 m separately with synthetic centers. Real center heights differ by a
+  half-integer because the warehouse spans six levels.
+- AC43: GIVEN normal neighbors with one active pallet each, 2,300 and 1,300
+  units, no promises and a 20 m level haul paid from the sender's remaining stock
+  WHEN evaluated at 19 s THEN a 1,000-unit arrival would increase the gap from
+  1,000 to 1,040. Retry at 20 s without any other change. Arrival at 30 s
+  delivers 950 and the projected balances of 1,260 and 2,250 reduce the gap
+  to 990. The trip now passes both R17 and R18.
+- AC44: GIVEN a registered basket on eligible floor WHEN a quarry would include
+  it THEN designation fails. After Stop and Unregister, independent player and
+  quarry fixtures yield one empty basket after 3 s and 9 s of extraction respectively.
+- AC45: GIVEN a single block, the material turn at site A and an older food wait
+  at site B WHEN either site could pay for its delivery THEN A gets the block.
+  If only B can pay, B gets it. Neither case can stall on opposing queue choices.
+- AC46: GIVEN a basket shipping 500 units vertically up 60 m to a requesting
+  warehouse that would pay all 600 units WHEN the 60 s journey would lose 100
+  in transit THEN R17 permits 400 delivered but Q7 rejects the receiver's net
+  loss of 200. No food moves. With a separate nearer warehouse paying all 600,
+  the same route passes both tests.
 
 ## Constraints
 
@@ -414,7 +474,12 @@ and the manual bootstrap are usable. Keep each phase independently testable.
   Check stock, task slots, destination, item claims and revision validity under the
   existing authoritative commit protocol. Apply each affected balance once even
   if a payer is also a freight endpoint. Publish and save only coherent results.
-- Derive wakeups from the next meaningful crossing. Before evaluating a late arrival,
+- Index placed-crate expiry by chunk and earliest due boundary, preserving pending
+  removals through save/load. Process due cells in bounded batches with ordinary
+  terrain invalidation and recognition. A stale deadline cannot remove a newer crate.
+  Avoid a repeating timer for each crate.
+- Derive route wakeups from the next meaningful crossing of either endpoint
+  in time (R19). Before evaluating a late arrival,
   settle older changes to that stock in world-time order. Handle equal-time spoilage
   before transfers. Save and recover outstanding transitions without replaying paid
   starts. Limit catch-up work per turn without skipping an intervening payment.
@@ -517,7 +582,7 @@ decisions at execution even if the client has a stale preview.
   wrapped bounds, stale views, distant trips and dialog dismissal in game.
 - [ ] T13: Measure the workloads above. Update the simulation, game vision,
   warehouse, workbench and persistence documentation with the implemented rules.
-- [ ] T-val: Run acceptance criteria verification for AC1–AC42. Run the relevant
+- [ ] T-val: Run acceptance criteria verification for AC1–AC46. Run the relevant
   [build test targets](../../README.md), including persistence, world service,
   schedulers, warehouse clients, packed geometry and regional observation.
   Record results, remaining gaps and actual performance separately from estimates.

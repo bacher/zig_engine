@@ -283,6 +283,10 @@ After its outstanding obligations finish, the object remains intact and inactive
 
 This lets players take even a continuously busy object out of service while preserving accepted work. The [warehouse lifecycle](../specs/features/warehouses.md#q4--empty-is-not-obligation-free-wh-04) keeps manual extraction available while stopped and requires all accepted deliveries to finish and stored goods to be removed before unregister or material change. General production follow-up obligations remain separately specified. The [simulation notes](simulation-notes.md#stopping-is-separate-from-dismantling) preserve these boundaries without selecting an implementation.
 
+The planned [food rules](../specs/features/food.md#gathering) let stopped baskets
+and food warehouses keep feeding local jobs. A stopped basket can still ship its
+remaining stock. Unregistering waits for outstanding shipments and discards leftovers.
+
 A later [warehouse Retire mode](simulation-notes.md#future-warehouse-retire-mode) will
 prioritize emptying stock, preferably into normal warehouses. A normal warehouse in that
 mode may evacuate goods over roads to other normal warehouses beyond the 100-metre limit.

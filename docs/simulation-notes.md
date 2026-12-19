@@ -499,6 +499,11 @@ A player may stop a workstation. It stops accepting new work, finishes already a
 
 ## Stopping is separate from dismantling
 
+The [food design](../specs/features/food.md#gathering) makes two exceptions to
+the general Stop rule below. Baskets and food warehouses still supply local work.
+A stopped basket also permits new exports of its remaining food, so an accepted
+export must finish before unregistering. A stopped warehouse starts no trips.
+
 For the first simulation version, Stop is sufficient: there is no player cancellation
 of already accepted operations or deliveries. Stopping future work preserves completion
 of accepted obligations. This settles the cancellation-feature scope of **SIM-16**;
