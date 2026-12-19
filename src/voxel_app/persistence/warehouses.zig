@@ -74,10 +74,6 @@ pub fn activeBalancePairCount(state: *const model.State) usize {
     return count;
 }
 
-fn capturedPairDirection(state: *const model.State, pair: balance_state.Pair, at: food.Tick) ?balance_state.Direction {
-    return state.activeBalanceDirectionAt(pair, at);
-}
-
 fn encodedSizeFor(warehouse_count: usize, delivery_count: usize, warehouse_size: usize) !usize {
     return std.math.add(usize, legacy_header_size, try std.math.add(usize, try std.math.mul(usize, warehouse_size, warehouse_count), try std.math.mul(usize, delivery_size, delivery_count)));
 }
@@ -122,7 +118,7 @@ fn encodePairs(a: std.mem.Allocator, bytes: []u8, state: *const model.State, ids
     var pairs = state.balance_state.iterator();
     var count: usize = 0;
     while (pairs.next()) |entry| {
-        const direction = capturedPairDirection(state, entry.pair, captured_tick) orelse continue;
+        const direction = state.activeBalanceDirectionAt(entry.pair, captured_tick) orelse continue;
         const first = try warehouseOrdinal(ids, entry.pair.first.id);
         const second = try warehouseOrdinal(ids, entry.pair.second.id);
         if (first >= second) return error.InvalidBalancePair;
@@ -155,7 +151,7 @@ pub fn encodeStateAt(a: std.mem.Allocator, state: *const model.State, limits: Li
     var food_pair = false;
     var pairs = state.balance_state.iterator();
     while (pairs.next()) |entry| {
-        if (capturedPairDirection(state, entry.pair, captured_tick) == null) continue;
+        if (state.activeBalanceDirectionAt(entry.pair, captured_tick) == null) continue;
         pair_count += 1;
         if (state.get(entry.pair.first).?.material == .food_crate) food_pair = true;
     }
