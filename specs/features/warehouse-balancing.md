@@ -249,7 +249,10 @@ evaluating the design, measure dense layouts, topology changes and long-flight o
 cost, including clients that see only the middle of a flight. Keep the existing
 [haul-time formula](../../docs/simulation-notes.md#extraction-duration-travel-and-food),
 straight flight through terrain, and save/restore contracts. A horizontal 5,000 m journey
-between pickup and drop-off cells takes 2,500 simulation seconds. Food remains unlimited.
+between pickup and drop-off cells takes 2,500 simulation seconds. This release uses
+unlimited food. The [food extension](food.md#deliveries) retains these links and
+departure intervals. It checks projected edible arrivals and losses before dispatch,
+and applies the fill-gap test in units for normal neighbors.
 
 ## Out of Scope
 

@@ -283,6 +283,10 @@ After its outstanding obligations finish, the object remains intact and inactive
 
 This lets players take even a continuously busy object out of service while preserving accepted work. The [warehouse lifecycle](../specs/features/warehouses.md#q4--empty-is-not-obligation-free-wh-04) keeps manual extraction available while stopped and requires all accepted deliveries to finish and stored goods to be removed before unregister or material change. General production follow-up obligations remain separately specified. The [simulation notes](simulation-notes.md#stopping-is-separate-from-dismantling) preserve these boundaries without selecting an implementation.
 
+The planned [food rules](../specs/features/food.md#gathering) let stopped baskets
+and food warehouses keep feeding local jobs. A stopped basket can still ship its
+remaining stock. Unregistering waits for outstanding shipments and discards leftovers.
+
 A later [warehouse Retire mode](simulation-notes.md#future-warehouse-retire-mode) will
 prioritize emptying stock, preferably into normal warehouses. A normal warehouse in that
 mode may evacuate goods over roads to other normal warehouses beyond the 100-metre limit.
@@ -291,22 +295,33 @@ rules are future design work. Retire is not part of the first simulation version
 
 ### Food as the cost of labor and delivery
 
-For initial simulation development, food is always available and never depleted for any work. Food dispensers and their coverage are not prerequisites until that feature is implemented. The finite-food economy below remains the intended later model. Initial quarry transport already has an agreed [duration and food-cost formula](simulation-notes.md#extraction-duration-travel-and-food).
+The current game uses unlimited food. The approved [food design](../specs/features/food.md)
+lets the player start automation by crafting a basket from one block of planks.
+Gatherers share nearby land and water according to climate. Each harvest refills
+the basket to 1,000. A working basket keeps food fresh. Elsewhere each crate loses
+up to 50 units every 30 world seconds, including during travel.
 
-Food spoils over time. It also pays for work and transport: for example, producing one unit at a workstation consumes food, and a courier consumes food to move goods. Food deliveries have higher priority than ordinary goods.
+Food warehouses and baskets supply jobs within 60 metres along each axis. Jobs
+draw from warehouses first to keep more baskets ready for export. Each group
+supplies food in order of proximity, even when stopped. Food deliveries take the
+same fair turns as other work. A requesting warehouse accepts higher losses than ordinary storage,
+so players can choose to supply a distant settlement at a premium.
 
-A delivery starts only when enough food is available from the configured supply source. Longer deliveries require more food, including the cost of transporting that food itself. This can impose a practical delivery radius: roads permit longer journeys by reducing travel time and food cost, while off-road travel supports shorter ones. Better preservation technologies extend reach by keeping food usable for longer.
+Ingredients and operating costs are paid in full at acceptance. If local stocks
+cannot cover a food delivery, the courier can spend part of the intended load
+before departure. Only the remaining cargo travels and decays. A later food
+shortage cannot invalidate a paid job. See [payment at start](simulation-notes.md#consume-resources-at-start).
 
-All required inputs and operating resources are consumed in full when an operation or delivery starts. Production consumes its recipe ingredients and full food cost at launch; a delivery pays its full operating cost at departure. There is no progressive consumption or additional charge at completion. Later food shortages cannot interrupt work already paid for, and food consumed as payment no longer has a spoilage lifecycle. Goods being transported remain cargo, separate from the resources consumed to transport them. See the [resource consumption rule](simulation-notes.md#consume-resources-at-start).
+### Future food dispensers
 
-The player can set a food-consumption rate limit for a dispenser. The proposed operating loop is:
+A later dispenser could give players control over the local consumption rate.
 
 1. If work exists within its service area, the dispenser requests food from its assigned source.
 2. A courier transports it, consuming part of the supply as the delivery cost.
 3. Once food is available, local NPC work can proceed.
 4. If food accumulates because consumption is lower than supply, the dispenser reduces subsequent orders.
 
-The precise meaning of the rate limit, replenishment thresholds, and allocation between competing jobs still needs design. The goal is a controllable flow of labor and supplies that avoids unnecessary stockpiling and spoilage.
+The dispenser rate limit and its interaction with the shared work queue remain open. The goal is a controllable flow of labor and supplies that avoids unnecessary stockpiling and spoilage.
 
 ### Food preservation and storage
 
@@ -418,16 +433,19 @@ Visualization will likely separate displayed movement to reduce overlap between 
 
 ### Accepting a delivery and paying for it
 
-A delivery from A to B requires a planned route and its start prerequisites. No existing courier has to be found or brought to A. The simplest payment model takes the required food from a dispenser in A; if it is unavailable, the task does not start.
+The [first finite-food rules](../specs/features/food.md#payment-and-scheduling)
+take payment where work starts. Construction pays at the sending warehouse,
+extraction at the quarry, and production at the workbench. A job can start as
+soon as it meets its prerequisites, without finding a persistent courier.
 
-A more flexible route configuration could choose one of four policies:
+A future route from A to B could offer four payment policies.
 
 - Always pay from A.
 - Always pay from B.
 - Prefer A, falling back to B.
 - Prefer B, falling back to A.
 
-Whichever supply source is selected, including payment from the destination, consume the full food cost when the delivery starts. The food must be available and usable at that point; it is not reserved for consumption on arrival. The choice of source policy remains open, but the time of consumption is fixed at departure.
+Whichever supply source is selected, including payment from the destination, consume the full food cost when the delivery starts. The food must be available and usable at that point; it is not reserved for consumption on arrival. Configurable payment policies remain outside the first food release.
 
 Calculate travel duration when transport starts. Its accepted food cost and travel duration remain fixed in simulation time despite subsequent changes along the route. The first version does not recheck or replan active routes. Stopping a destination preserves accepted deliveries, and dismantling must wait until its outstanding obligations finish, as described in the [object lifecycle](#stopping-reactivating-and-dismantling-objects).
 
@@ -507,11 +525,11 @@ The [simulation open questions](simulation-open-questions.md) turn the simulatio
 | Area | Decision still needed |
 | --- | --- |
 | Economy and power | Food-only energy versus separate fuel/electricity; which progression stages earn their complexity. |
-| Logistics | Hybrid matching implementation, production supply reach, food payment source, allocation between competing jobs, replenishment controls, and non-warehouse production obligations when stopping or dismantling. All required resources are consumed at the start of an operation or delivery. |
+| Logistics | Hybrid matching implementation, future production supply reach, configurable food payment and dispenser limits, and non-warehouse production obligations when stopping or dismantling. All required resources are consumed at the start of an operation or delivery. |
 | Routing | Mixed terrain versus road-centered travel; route representation; visual adaptation to changed terrain; cargo/task outcomes for future cancellation and exceptional failures. Active routes are not rechecked in the first version; destinations cannot be dismantled while deliveries remain outstanding. |
 | Settlements | Building recognition, service coverage, settlement growth, and needs at each technology level, using local workforce rather than persistent individual NPCs. |
 | Construction | Long-term weight/span rules and large-scale concrete workflows. The blueprint specification fixes its first-iteration gameplay; technical resource limits need implementation measurements. |
-| Storage | Spoilage, preservation, permafrost, and food-crate stack behavior. |
+| Storage | Advanced preservation, refrigeration and permafrost storage. |
 | Geography | Biome overlap, a separate fertile-soil category, and eventual rivers/lakes. |
 
 For current implementation behavior, consult [architecture](architecture.md), [voxel world](voxel-world.md), [coordinates](coordinates.md), [world configuration](world-configuration.md), [block placement](block-placement.md), and [country roads](country-roads.md). Feature specifications under [`specs/features/`](../specs/features/) define concrete feature scope and acceptance criteria. This vision supplies intent and tradeoff context; it does not silently replace those documents or turn every exploratory idea into a requirement.

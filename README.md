@@ -57,6 +57,7 @@ The subsystem documents describe the current implementation, extracted from exis
 | [Blueprint specification](specs/features/blueprints.md) | Capture/application, isolated and composed validation, five-neighbor assembly, and the 100×100×32 workload; see [implementation validation](docs/blueprints-validation.md). |
 | [Extraction zone specification](specs/features/resource-extraction-zones.md) | Quarry designation, automatic delivery, manual mining, streaming, and persistence. |
 | [Warehouse specification](specs/features/warehouses.md) | Pallet-storage behavior, implementation contracts, acceptance criteria, rendering choices and remaining validation. |
+| [Food specification](specs/features/food.md) | Approved design and implementation plan for gatherers, perishable stock, local NPC payment and food freight. The current game still uses unlimited food. |
 | [Construction state ownership](specs/features/construction-state-ownership.md) | Core construction ownership and streaming implemented; spec partially complete pending broader performance validation. Warehouse integration extends the same state/capture boundary. Includes remaining follow-ups and evidence. |
 | [Packed blocks](docs/packed-blocks.md) | Reusable cube/irregular cargo rendering, collision, support and transfer contracts. |
 | [Multiblock structures](docs/multiblock-structures.md) | Shared vocabulary for registration, claims, lifecycle, and visual substitution. |

@@ -52,6 +52,8 @@ in the warehouse-balancing feature were specified for transfers **between wareho
   a member, supplies the last missing floor cell or clears an obstruction, including one
   in the upper front row. R13 covers candidates inside a construction site. A miniature,
   an unconfirmed edit and warehouse cargo cannot complete a pattern.
+  Under the planned [food rules](food.md#food-and-storage), expiry of a placed
+  food crate counts as clearing an obstruction even when nobody observes the area.
   In a readable save from before workbenches, an existing pattern stays ordinary
   terrain when the world opens or its chunks load. A committed edit to its members,
   required floor or clearance triggers a local check of the resulting pattern.
@@ -273,6 +275,9 @@ in the warehouse-balancing feature were specified for transfers **between wareho
 - **Q1. Food availability in the first release (resolved).** With unlimited food,
   `Work one batch` is unavailable in ordinary play. Verify the manual start in game
   once finite food is introduced. AC10 describes the food-shortage scenario.
+  The approved [food extension](food.md) adds one plank → one basket (10 s player,
+  30 s NPC, 50 food). It activates local payment at the middle plank for production
+  and outbound freight, and replaces the R9 travel multiplier with 2.
 - **Q2. Initial setup, recipe changes and dismantling (resolved).** R5 covers
   registration and first recipe selection. R4 and R11 cover pickup of leftovers,
   changing an existing recipe and dismantling.
