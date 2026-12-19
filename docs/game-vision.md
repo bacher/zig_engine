@@ -283,9 +283,9 @@ After its outstanding obligations finish, the object remains intact and inactive
 
 This lets players take even a continuously busy object out of service while preserving accepted work. The [warehouse lifecycle](../specs/features/warehouses.md#q4--empty-is-not-obligation-free-wh-04) keeps manual extraction available while stopped and requires all accepted deliveries to finish and stored goods to be removed before unregister or material change. General production follow-up obligations remain separately specified. The [simulation notes](simulation-notes.md#stopping-is-separate-from-dismantling) preserve these boundaries without selecting an implementation.
 
-The planned [food rules](../specs/features/food.md#gathering) let stopped baskets
-and food warehouses keep feeding local jobs. A stopped basket can still ship its
-remaining stock. Unregistering waits for outstanding shipments and discards leftovers.
+Stopped baskets and food warehouses keep feeding local jobs. A stopped basket
+can still ship its remaining stock. Unregistering waits for outstanding shipments
+and discards leftovers. [Gathering rules](../specs/features/food.md#gathering)
 
 A later [warehouse Retire mode](simulation-notes.md#future-warehouse-retire-mode) will
 prioritize emptying stock, preferably into normal warehouses. A normal warehouse in that
@@ -295,17 +295,18 @@ rules are future design work. Retire is not part of the first simulation version
 
 ### Food as the cost of labor and delivery
 
-The current game uses unlimited food. The approved [food design](../specs/features/food.md)
-lets the player start automation by crafting a basket from one block of planks.
-Gatherers share nearby land and water according to climate. Each harvest refills
-the basket to 1,000. A working basket keeps food fresh. Elsewhere each crate loses
-up to 50 units every 30 world seconds, including during travel.
+Players can bootstrap automation by crafting a basket from one block of planks
+and placing it on real floor. Gatherers share nearby land and water according to
+climate. Each harvest refills the basket to 1,000. An enabled basket keeps food
+fresh. Elsewhere each crate loses up to 50 units at common 30-second world-time
+boundaries, including during travel. [Food specification](../specs/features/food.md)
 
-Food warehouses and baskets supply jobs within 60 metres along each axis. Jobs
-draw from warehouses first to keep more baskets ready for export. Each group
-supplies food in order of proximity, even when stopped. Food deliveries take the
-same fair turns as other work. A requesting warehouse accepts higher losses than ordinary storage,
-so players can choose to supply a distant settlement at a premium.
+Food warehouses and baskets supply jobs whose closest shape gaps are within
+60 metres along each axis. Jobs draw from warehouses first to keep more baskets
+ready for export. Each group supplies food in order of proximity, even when
+stopped. The basket and food warehouse dialogs show the coverage boundary.
+Food deliveries take the same turns as other work. A requesting warehouse accepts
+higher losses than ordinary storage, so players can supply a distant settlement at a premium.
 
 Ingredients and operating costs are paid in full at acceptance. If local stocks
 cannot cover a food delivery, the courier can spend part of the intended load
@@ -389,9 +390,10 @@ The initial performance target is 100,000 simultaneous work and delivery tasks, 
 
 The [first simulation prototype](simulation-notes.md#first-simulation-prototype) covers
 automated quarry extraction and delivery to storage with save/recovery partway through
-either phase. Food is temporarily unlimited and transport ignores terrain under the agreed
-timing rules. Players can watch material cubes fly to warehouses and construction
-sites, including after reopening a world mid-delivery. NPC models and worker
+either phase. Extraction and its haul charge local food at acceptance, and
+transport ignores terrain. Players can watch material cubes fly to warehouses and
+construction sites and food crates fly to food warehouses, including after reopening
+a world mid-delivery. NPC models and worker
 animations remain future work.
 
 The planned [strict quarry admission](../specs/features/resource-extraction-zones.md#planned-quarry-support-rules)
@@ -433,10 +435,10 @@ Visualization will likely separate displayed movement to reduce overlap between 
 
 ### Accepting a delivery and paying for it
 
-The [first finite-food rules](../specs/features/food.md#payment-and-scheduling)
-take payment where work starts. Construction pays at the sending warehouse,
-extraction at the quarry, and production at the workbench. A job can start as
-soon as it meets its prerequisites, without finding a persistent courier.
+Jobs pay where work starts. Construction and inbound workbench freight pay at
+the sending warehouse, extraction at the quarry, and production and outbound
+workbench freight at the bench. A job can start as soon as it meets its
+prerequisites, without finding a persistent courier. [Payment rules](../specs/features/food.md#payment-and-scheduling)
 
 A future route from A to B could offer four payment policies.
 

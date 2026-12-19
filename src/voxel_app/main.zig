@@ -39,7 +39,9 @@ const PlayerController = player_module.PlayerController;
 const player_interaction = @import("player_interaction.zig");
 const hand_crafting = @import("hand_crafting.zig");
 const food = @import("food.zig");
+const food_coverage = @import("food_coverage.zig");
 const food_presentation = @import("food_presentation.zig");
+const ObjectIdentity = @import("construction_state.zig").Identity;
 const gatherer_commands = @import("gatherer_commands.zig");
 const gatherer_stream = @import("gatherer_stream.zig");
 const terrain_collision = @import("terrain_collision.zig");
@@ -51,6 +53,7 @@ const block_coordinates = @import("block_coordinates.zig");
 const block_rules = @import("block_rules.zig");
 const blueprint = @import("blueprint.zig");
 const blueprint_capture = @import("blueprint_capture.zig");
+const blueprint_runtime = @import("blueprint_runtime.zig");
 const BlueprintTool = @import("blueprint_tool.zig").BlueprintTool;
 const blueprint_renderer = @import("engine").blueprint_renderer;
 const cargo_renderer = @import("engine").cargo_renderer;
@@ -109,6 +112,15 @@ const Game = struct {
             wait_revision: ?u64 = null,
         } = null,
         error_message: ?[]const u8 = null,
+    };
+    const ConstructionInspection = struct { identity: ObjectIdentity, cell: [3]u32 };
+    const FoodWaitView = struct {
+        identity: ObjectIdentity,
+        request_id: ?u64 = null,
+        wait: ?world_data_service.FoodWait = null,
+        last_viewed: f64 = 0,
+        next_request: f64 = 0,
+        expires: f64 = 0,
     };
     const map_teleport_timeout_seconds: f64 = 30;
     allocator: std.mem.Allocator,
@@ -192,6 +204,10 @@ const Game = struct {
     workbench_tool: workbench_tool_module.Tool = .{},
     gatherer_dialog: ?GathererDialog = null,
     gatherer_pending_take: ?u64 = null,
+    construction_inspection: ?ConstructionInspection = null,
+    // Enough slots for the visible quarry rows or a single management dialog.
+    food_wait_views: [16]?FoodWaitView = @splat(null),
+    food_wait_poll_until: f64 = 0,
     warehouse_subscriptions_dirty: bool = false,
     packed_cache: packed_geometry.Cache = .{},
     packed_extra_pallets: std.ArrayList(u16) = .empty,
@@ -200,6 +216,7 @@ const Game = struct {
     blueprint_render_instances: std.ArrayList(blueprint_renderer.Instance) = .empty,
     blueprint_render_preview: ?blueprint_renderer.Preview = null,
     blueprint_selection_frame_start: ?u32 = null,
+    food_coverage_frame: ?blueprint_renderer.FrameDraw = null,
     blueprint_visible_chunks: std.ArrayList(u32) = .empty,
     blueprint_visible_miniatures: u32 = 0,
     miniature_cells: std.ArrayList(blueprint_renderer.MiniatureCell) = .empty,
@@ -252,11 +269,84 @@ const Game = struct {
 
     fn updateBlueprintInputBlock(game: *Game) void {
         game.clearToolInputs();
+        game.food_wait_views = @splat(null);
+        if (game.food_coverage_frame) |frame| {
+            game.blueprint_render_instances.shrinkRetainingCapacity(frame.start);
+            game.food_coverage_frame = null;
+        }
         game.updateGameplayInputBlock();
     }
 
     fn updateGameplayInputBlock(game: *Game) void {
-        game.engine.setGameplayInputBlocked(game.hand_craft_open or game.overlay != .none or game.blueprint_tool.controlsBlocked() or game.warehouse_tool.dialog != null or game.workbench_tool.dialog != null or game.gatherer_dialog != null or game.extraction_draft.stage == .confirmation or game.quarry_management_open);
+        game.engine.setGameplayInputBlocked(game.hand_craft_open or game.overlay != .none or game.blueprint_tool.controlsBlocked() or game.warehouse_tool.dialog != null or game.workbench_tool.dialog != null or game.gatherer_dialog != null or game.construction_inspection != null or game.extraction_draft.stage == .confirmation or game.quarry_management_open);
+    }
+
+    fn foodWait(game: *Game, identity: ObjectIdentity, visible: bool) ?world_data_service.FoodWait {
+        const now = game.engine.real_time;
+        var replace: *?FoodWaitView = &game.food_wait_views[0];
+        const view = for (&game.food_wait_views) |*slot| {
+            if (slot.*) |*current| {
+                if (current.identity.eql(identity)) break current;
+                if (replace.* != null and current.last_viewed < replace.*.?.last_viewed) replace = slot;
+            } else replace = slot;
+        } else new: {
+            if (!visible or (replace.* != null and replace.*.?.last_viewed == now)) return null;
+            replace.* = .{ .identity = identity };
+            break :new &replace.*.?;
+        };
+        if (!visible) return if (now < view.expires) view.wait else null;
+        view.last_viewed = now;
+        if (now >= view.next_request) if (game.world_client) |client| {
+            // Keep inspections off the simulation's per-frame update path.
+            view.next_request = now + 0.5;
+            if (client.tryInspectFoodWait(identity)) |request_id| {
+                view.request_id = request_id;
+                view.next_request = now + 2;
+                game.food_wait_poll_until = view.next_request;
+            } else |_| {}
+        };
+        return if (now < view.expires) view.wait else null;
+    }
+
+    fn receiveFoodWaitResponses(game: *Game) void {
+        if (game.engine.real_time >= game.food_wait_poll_until) return;
+        const client = game.world_client orelse return;
+        var responses: std.ArrayList(world_data_service.FoodWaitResponse) = .empty;
+        defer responses.deinit(game.allocator);
+        client.takeFoodWaitResponses(&responses);
+        for (responses.items) |response| game.acceptFoodWait(response);
+    }
+
+    fn acceptFoodWait(game: *Game, response: world_data_service.FoodWaitResponse) void {
+        for (&game.food_wait_views) |*slot| if (slot.*) |*view| {
+            if (!view.identity.eql(response.object) or view.request_id != response.request_id) continue;
+            view.request_id = null;
+            view.wait = response.wait;
+            view.next_request = game.engine.real_time + 0.5;
+            view.expires = game.engine.real_time + 2;
+            break;
+        };
+    }
+
+    fn forgetFoodWait(game: *Game, identity: ObjectIdentity) void {
+        for (&game.food_wait_views) |*slot| if (slot.* != null and slot.*.?.identity.eql(identity)) {
+            slot.* = null;
+            break;
+        };
+    }
+
+    fn drawFoodWait(wait: world_data_service.FoodWait) void {
+        const shortage = wait.shortage;
+        zgui.textUnformatted("Waiting for food");
+        zgui.text("Required total   {d} units", .{shortage.cost.total()});
+        zgui.text("Available nearby   {d} units", .{shortage.available});
+        if (shortage.cost.labor != 0) zgui.text("{s}   {d} units", .{ switch (wait.kind) {
+            .quarry => @as([]const u8, "Mining"),
+            .construction => "Installation",
+            else => "Production",
+        }, shortage.cost.labor });
+        if (shortage.cost.delivery != 0 or wait.kind == .quarry or wait.kind == .construction) zgui.text("Delivery   {d} units", .{shortage.cost.delivery});
+        if (wait.kind == .construction or wait.kind == .workbench_inbound) zgui.textUnformatted("Payment location   Source warehouse");
     }
 
     fn openHandCraft(game: *Game) void {
@@ -648,6 +738,7 @@ const Game = struct {
             return;
         };
         game.quarry_mode_pending = .{ .request_id = submitted.request_id, .id = id };
+        game.forgetFoodWait(.{ .world_session = client.service.world_session, .kind = .quarry, .id = id, .lifetime = id });
     }
 
     fn discardBlueprintDraft(game: *Game) void {
@@ -1040,10 +1131,12 @@ const Game = struct {
 
     fn submitWarehouseAction(game: *Game, action: warehouse_commands.Action) ?@import("construction_commands.zig").Submission {
         const client = game.world_client orelse return null;
-        return client.trySubmitWarehouse(.{ .actor = game.warehouseActor(), .action = action }) catch {
+        const submission = client.trySubmitWarehouse(.{ .actor = game.warehouseActor(), .action = action }) catch {
             game.warehouse_tool.error_message = warehouse_tool_module.message(.busy);
             return null;
         };
+        game.food_wait_views = @splat(null);
+        return submission;
     }
 
     fn confirmWarehouseCreation(game: *Game) void {
@@ -1302,9 +1395,13 @@ const Game = struct {
     fn drawWarehouseUI(game: *Game) void {
         const dialog = game.warehouse_tool.dialog orelse return;
         const screen = zgui.io.getDisplaySize();
+        const scale = zgui.getStyle().font_scale_dpi;
         zgui.setNextWindowPos(.{ .x = screen[0] / 2, .y = screen[1] / 2, .pivot_x = 0.5, .pivot_y = 0.5 });
+        zgui.setNextWindowSize(.{ .w = @min(475 * scale, @max(1, screen[0] - 32 * scale)), .h = 0 });
         _ = zgui.begin("Warehouse", .{ .flags = .{ .always_auto_resize = true, .no_collapse = true, .no_saved_settings = true } });
         defer zgui.end();
+        zgui.pushTextWrapPos(zgui.getCursorPosX() + @max(1, zgui.getContentRegionAvail()[0]));
+        defer zgui.popTextWrapPos();
         const busy = game.warehouse_tool.pending_dialog != null;
         switch (dialog) {
             .creation => |candidate| {
@@ -1339,6 +1436,7 @@ const Game = struct {
                     zgui.text("Automatic work: {s}  Obligations: {d}", .{ if (record.enabled) @as([]const u8, "Enabled") else "Stopped", record.obligations });
                     const order = &game.world.?.warehouses.objects.getPtr(identity).?.derived_layout;
                     const nearby = game.warehouseWithinReach(record.geometry, order, record.packedStock(), record.active);
+                    if (record.enabled and nearby and !busy) if (game.foodWait(identity, true)) |wait| drawFoodWait(wait);
                     zgui.beginDisabled(.{ .disabled = busy or !nearby });
                     zgui.textUnformatted("Warehouse role (applies immediately):");
                     for (warehouse_tool_module.roles) |role| {
@@ -1365,7 +1463,7 @@ const Game = struct {
                     zgui.endDisabled();
                     if (!nearby) zgui.textUnformatted(warehouse_tool_module.message(.out_of_reach));
                     if (!record.canManage()) zgui.textUnformatted("Material changes and unregister require stopped, empty, obligation-free storage.");
-                } else zgui.textUnformatted("Waiting for current warehouse data or registration retirement.");
+                } else zgui.textUnformatted("Waiting for current warehouse data.");
             },
         }
         if (game.warehouse_tool.error_message) |message| zgui.textUnformatted(message);
@@ -1448,6 +1546,7 @@ const Game = struct {
         };
         dialog.pending = .{ .request_id = request_id };
         dialog.error_message = null;
+        game.food_wait_views = @splat(null);
     }
 
     fn updatePlayerGathererTool(game: *Game, hit: ?block_targeting.Hit) bool {
@@ -1556,6 +1655,10 @@ const Game = struct {
         if (projected.remaining_ms) |ms| {
             zgui.text("{d:.1} world seconds remaining", .{@as(f64, @floatFromInt(ms)) / 1000});
         } else zgui.textUnformatted(if (enabled) "Stalled" else "Stopped");
+        if (enabled and dialog.pending == null) {
+            const identity = dialog.target.identity;
+            if (game.foodWait(.{ .world_session = identity.world_session, .kind = .gatherer, .id = identity.id, .lifetime = identity.id }, true)) |wait| drawFoodWait(wait);
+        }
         zgui.separator();
 
         zgui.beginDisabled(.{ .disabled = dialog.pending != null });
@@ -1595,6 +1698,52 @@ const Game = struct {
         game.updateBlueprintInputBlock();
     }
 
+    fn constructionInspectionTarget(game: *Game) ?ConstructionInspection {
+        const world = if (game.world) |*world| world else return null;
+        const scene = game.engine.active_scene orelse return null;
+        const hit = (block_targeting.castForMode(world, scene.camera.position, scene.camera.forwardDirection(), .putting) catch return null) orelse return null;
+        if (!block_targeting.withinReach(world.layout, scene.camera.position, hit.block)) return null;
+        const member = world.blueprints.memberAt(hit.block) orelse return null;
+        const instance = world.blueprints.instances.get(member.target.instance_id) orelse return null;
+        return .{
+            .identity = .{ .world_session = game.construction_cache.world_session, .id = instance.id, .lifetime = instance.lifetime },
+            .cell = hit.block,
+        };
+    }
+
+    fn constructionInspected(game: *Game) ?blueprint_runtime.Instance {
+        const target = game.construction_inspection orelse return null;
+        if (target.identity.world_session != game.construction_cache.world_session) return null;
+        const world = if (game.world) |*world| world else return null;
+        const scene = game.engine.active_scene orelse return null;
+        if (!block_targeting.withinReach(world.layout, scene.camera.position, target.cell)) return null;
+        const instance = world.blueprints.instances.get(target.identity.id) orelse return null;
+        if (!instance.active or instance.lifetime != target.identity.lifetime) return null;
+        return instance;
+    }
+
+    fn closeConstructionInspection(game: *Game) void {
+        game.construction_inspection = null;
+        game.updateBlueprintInputBlock();
+    }
+
+    fn drawConstructionInspection(game: *Game) void {
+        const instance = game.constructionInspected() orelse return;
+        const screen = zgui.io.getDisplaySize();
+        const scale = zgui.getStyle().font_scale_dpi;
+        zgui.setNextWindowPos(.{ .x = screen[0] / 2, .y = screen[1] / 2, .pivot_x = 0.5, .pivot_y = 0.5 });
+        zgui.setNextWindowSize(.{ .w = @min(360 * scale, @max(1, screen[0] - 32 * scale)), .h = 0 });
+        _ = zgui.begin("Construction site", .{ .flags = .{ .always_auto_resize = true, .no_collapse = true, .no_saved_settings = true } });
+        defer zgui.end();
+        zgui.pushTextWrapPos(zgui.getCursorPosX() + @max(1, zgui.getContentRegionAvail()[0]));
+        defer zgui.popTextWrapPos();
+        if (instance.phase == .building) {
+            zgui.text("{d} blocks remaining", .{instance.remaining});
+            if (game.foodWait(game.construction_inspection.?.identity, true)) |wait| drawFoodWait(wait);
+        } else zgui.textUnformatted("Finishing construction");
+        if (zgui.button("Close", .{})) game.closeConstructionInspection();
+    }
+
     fn submitWorkbenchAction(game: *Game, action: workbench_commands.Action, inventory_revision: ?u64) ?u64 {
         const client = game.world_client orelse return null;
         const camera = (game.engine.active_scene orelse return null).camera;
@@ -1618,6 +1767,7 @@ const Game = struct {
         };
         tool.pending_dialog = .{ .request_id = request_id };
         tool.error_message = null;
+        game.food_wait_views = @splat(null);
     }
 
     fn previewWorkbenchTransfer(game: *Game, target: workbench_commands.Target, material: ?voxel_chunk_module.BlockType) ?workbench_commands.Transfer {
@@ -1717,7 +1867,7 @@ const Game = struct {
         }
     }
 
-    fn drawWorkbenchRun(game: *Game, snapshot: workbench_stream.Snapshot) void {
+    fn drawWorkbenchRun(game: *Game, snapshot: workbench_stream.Snapshot, wait: ?world_data_service.FoodWait) void {
         const production = &snapshot.record.production;
         if (production.batch) |batch| {
             if (batch.waiting_for_output) {
@@ -1734,9 +1884,9 @@ const Game = struct {
             zgui.text("{s} batch of {s} • {d:.1} s remaining", .{ if (batch.worker == .player) @as([]const u8, "Player") else "NPC", workbench_tool_module.recipeLabel(batch.recipe), progress.remaining });
             zgui.progressBar(.{ .fraction = progress.fraction, .w = -1 });
         } else if (snapshot.record.phase == .enabled and production.recipe != null) {
-            const available_food: workbench_production.Food = if (snapshot.npc_food_available) .unlimited else .{ .limited = 0 };
-            const worker = production.eligibleWorker(true, available_food);
-            zgui.textUnformatted(if (worker == .npc) "Ready for automatic production" else if (worker == .player) "Waiting for NPC food" else "Waiting for ingredients");
+            if (production.eligibleWorker(true, .unlimited) == null) {
+                zgui.textUnformatted("Waiting for ingredients");
+            } else if (snapshot.npc_food_available and (wait == null or wait.?.kind != .workbench_batch)) zgui.textUnformatted("Ready for automatic production");
         }
     }
 
@@ -1761,7 +1911,12 @@ const Game = struct {
             const nearby = workbench_stream.withinReach(game.layout(), record, camera.position);
             zgui.textUnformatted(if (enabled) "Automatic work enabled" else "Automatic work stopped");
             if (production.recipe) |recipe| zgui.text("Current recipe   {s}", .{workbench_tool_module.recipeLabel(recipe)}) else zgui.textUnformatted("No recipe selected");
-            game.drawWorkbenchRun(snapshot);
+            const wait = if (enabled and nearby and !busy) wait: {
+                const identity = target.identity;
+                break :wait game.foodWait(.{ .world_session = identity.world_session, .kind = .workbench, .id = identity.id, .lifetime = identity.id }, true);
+            } else null;
+            game.drawWorkbenchRun(snapshot, wait);
+            if (wait) |details| drawFoodWait(details);
             zgui.separator();
             drawWorkbenchBuffer("Input on the left", &production.input);
             if (production.inbound.len != 0) zgui.text("{d} incoming", .{production.inbound.len});
@@ -1931,10 +2086,13 @@ const Game = struct {
     fn drawQuarryManagement(game: *Game) void {
         if (!game.quarry_management_open) return;
         const screen = zgui.io.getDisplaySize();
+        const scale = zgui.getStyle().font_scale_dpi;
         zgui.setNextWindowPos(.{ .x = screen[0] / 2, .y = screen[1] / 2, .pivot_x = 0.5, .pivot_y = 0.5 });
-        zgui.setNextWindowSize(.{ .w = @min(520, screen[0] - 24), .h = @min(420, screen[1] - 24) });
+        zgui.setNextWindowSize(.{ .w = @min(520 * scale, @max(1, screen[0] - 24 * scale)), .h = @min(420 * scale, @max(1, screen[1] - 24 * scale)) });
         _ = zgui.begin("Nearby quarries", .{ .flags = .{ .no_collapse = true, .no_saved_settings = true } });
         defer zgui.end();
+        zgui.pushTextWrapPos(zgui.getCursorPosX() + @max(1, zgui.getContentRegionAvail()[0]));
+        defer zgui.popTextWrapPos();
         zgui.textWrapped("Discovered quarries within 30 m of their bounds.", .{});
         zgui.textWrapped("Stop prevents new work. Accepted work finishes.", .{});
         zgui.textWrapped("Claims stay reserved; manual mining remains available.", .{});
@@ -1951,7 +2109,12 @@ const Game = struct {
         for (records.items) |record| {
             zgui.separator();
             zgui.text("Quarry #{d}: {s}", .{ record.id, if (record.enabled) @as([]const u8, "Enabled") else "Stopped" });
+            const visible = zgui.isItemVisible();
             zgui.text("At {d}, {d}, {d}; size {d} x {d} x {d}", .{ record.bounds.min[0], record.bounds.min[1], record.bounds.min[2], record.bounds.size[0], record.bounds.size[1], record.bounds.size[2] });
+            if (record.enabled and (game.quarry_mode_pending == null or game.quarry_mode_pending.?.id != record.id)) {
+                const session = game.construction_cache.world_session;
+                if (game.foodWait(.{ .world_session = session, .kind = .quarry, .id = record.id, .lifetime = record.id }, visible or zgui.isItemVisible())) |wait| drawFoodWait(wait);
+            }
             game.drawQuarryModeButton(record);
         }
     }
@@ -2080,8 +2243,30 @@ const Game = struct {
         try renderer.draw(game.engine.gctx, pass, game.engine.bind_group_minecraft_texture.wgpu_bind_group, scene.camera, game.food_render_instances.items);
     }
 
+    fn foodCoverageShape(game: *Game) ?food_coverage.Shape {
+        if (game.overlay != .none or game.exit_requested) return null;
+        const world = if (game.world) |*world| world else return null;
+        const scene = game.engine.active_scene orelse return null;
+        const size = world.layout.size_in_blocks;
+        const supply: food_coverage.Shape = if (game.gatherer_dialog) |dialog| shape: {
+            const cell = dialog.target.aim_cell;
+            if (game.gathererSnapshot(dialog.target) == null or world.physicalBlock(cell) != .basket or !block_targeting.withinReach(world.layout, scene.camera.position, cell)) return null;
+            break :shape .point(cell);
+        } else if (game.warehouse_tool.dialog) |dialog| shape: {
+            if (dialog != .management) return null;
+            const identity = dialog.management;
+            const record = world.warehouses.record(identity) orelse return null;
+            if (record.material != .food_crate) return null;
+            const order = &world.warehouses.objects.getPtr(identity).?.derived_layout;
+            if (!game.warehouseWithinReach(record.geometry, order, record.packedStock(), record.active)) return null;
+            break :shape .warehouse(size, record.geometry);
+        } else return null;
+        return supply.expanded(size, food_coverage.radius);
+    }
+
     fn buildBlueprintRenderInstances(game: *Game) void {
         game.blueprint_selection_frame_start = null;
+        game.food_coverage_frame = null;
         game.blueprint_render_preview = null;
         const list = &game.blueprint_render_instances;
         list.clearRetainingCapacity();
@@ -2154,6 +2339,10 @@ const Game = struct {
                 .rotation = preview.rotation,
             };
         };
+        if (game.foodCoverageShape()) |shape| {
+            if (list.items.len + blueprint_renderer.coverage_frame_max_instances > dynamic_capacity) return game.blueprintRenderLimit();
+            game.food_coverage_frame = blueprint_renderer.appendCoverageFrame(list, game.allocator, scene.camera, shape.min, shape.max) catch return game.blueprintRenderLimit();
+        }
     }
     fn blueprintRenderLimit(game: *Game) void {
         game.blueprint_tool.error_message = "Visible blueprints exceed the rendering resource budget; some previews are unavailable.";
@@ -2367,6 +2556,9 @@ const Game = struct {
         game.hand_craft_pending = null;
         game.gatherer_dialog = null;
         game.gatherer_pending_take = null;
+        game.construction_inspection = null;
+        game.food_wait_views = @splat(null);
+        game.food_wait_poll_until = 0;
     }
 
     fn startWorldClock(game: *Game) void {
@@ -2432,6 +2624,12 @@ const Game = struct {
         game.receiveWorkbenchResults();
         game.receiveGathererResults();
         game.updateGathererDialog();
+        if (game.warehouse_tool.dialog) |dialog| if (dialog == .management) {
+            const entry = game.world.?.warehouses.objects.get(dialog.management);
+            if (entry == null or entry.?.retired) game.closeWarehouseDialog();
+        };
+        if (game.construction_inspection != null and game.constructionInspected() == null) game.closeConstructionInspection();
+        game.receiveFoodWaitResponses();
         game.updateHandCraft();
         game.flushWarehouseSubscriptions();
         // Synchronize blocks first, then resolve local movement against that cache.
@@ -4475,6 +4673,10 @@ fn handleUIKeyPress(game: *Game, key_params: KeyParams) bool {
         if (key_params.key == .escape) game.closeGatherer();
         return true;
     }
+    if (game.construction_inspection != null) {
+        if (key_params.key == .escape) game.closeConstructionInspection();
+        return true;
+    }
     const action: BlueprintTool.Action = switch (key_params.key) {
         .escape => .escape,
         .z => .capture,
@@ -4633,6 +4835,9 @@ fn handleMouseButtonPress(game: *Game, params: MouseButtonParams) void {
             game.openGatherer(snapshot);
         } else if (game.workbenchTarget(hit)) |target| {
             game.openWorkbench(target);
+        } else if (game.constructionInspectionTarget()) |target| {
+            game.construction_inspection = target;
+            game.updateBlueprintInputBlock();
         } else game.openWarehouseInView();
         return;
     }
@@ -4656,7 +4861,8 @@ fn onRenderWorldOverlay3D(engine: *Engine, pass: wgpu.RenderPassEncoder, game_op
         renderer.draw(engine.gctx, pass, engine.bind_group_minecraft_texture.wgpu_bind_group, scene.camera, game.cargo_render_instances.items) catch game.cargoRenderLimit();
     };
     if (game.blueprint_renderer) |*renderer| if (engine.active_scene) |scene| {
-        renderer.drawWithPreview(engine.gctx, pass, engine.bind_group_minecraft_texture.wgpu_bind_group, scene.camera, game.blueprint_render_instances.items, game.blueprint_selection_frame_start, game.allocator, game.blueprint_render_preview) catch game.blueprintRenderLimit();
+        const frame: ?blueprint_renderer.FrameDraw = if (game.food_coverage_frame) |coverage| coverage else if (game.blueprint_selection_frame_start) |start| .{ .start = start, .count = blueprint_renderer.frame_instance_count } else null;
+        renderer.drawWithFrame(engine.gctx, pass, engine.bind_group_minecraft_texture.wgpu_bind_group, scene.camera, game.blueprint_render_instances.items, frame, game.allocator, game.blueprint_render_preview) catch game.blueprintRenderLimit();
         const preview_count = if (game.blueprint_render_preview) |preview| (if (preview.origin != null) preview.target_count else @as(u32, 0)) else @as(u32, 0);
         renderer.drawMiniatures(engine.gctx, pass, engine.bind_group_minecraft_texture.wgpu_bind_group, scene.camera, game.blueprint_visible_chunks.items, @intCast(@as(usize, blueprint_renderer.capacity) -| game.blueprint_render_instances.items.len -| preview_count)) catch game.blueprintRenderLimit();
     };
@@ -4738,6 +4944,7 @@ fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque)
     game.drawWarehouseUI();
     game.drawWorkbenchUI();
     game.drawGathererUI();
+    game.drawConstructionInspection();
     if (game.overlay == .none) {
         Game.drawHandCraftProgress(craft_progress, simulation_inset);
         drawHeldFood(game);
@@ -6214,7 +6421,14 @@ test "gatherer Mouse2 management and empty-hand pickup use the streamed basket l
     game.submitGathererManagement(.{ .stop = dialog_target });
     try std.testing.expect(game.gatherer_dialog.?.pending != null);
     try View.wait(game, cell, .stopped);
+    game.buildBlueprintRenderInstances();
+    try std.testing.expectEqual(blueprint_renderer.frame_instance_count, game.food_coverage_frame.?.count);
+    const coverage = game.foodCoverageShape().?;
+    try std.testing.expectEqual(@as(i64, 240), coverage.max[0] - coverage.min[0]);
+    try std.testing.expectEqual(@as(i64, 105), coverage.min[2]);
     try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
+    try std.testing.expectEqual(null, game.food_coverage_frame);
+    try std.testing.expectEqual(0, game.blueprint_render_instances.items.len);
     try service.advanceTo(.{ .milliseconds = 90_000 });
     handleMouseButtonPress(game, .{ .button = .left, .mods = .{} });
     game.updateBlockTool();
@@ -6237,6 +6451,8 @@ test "gatherer Mouse2 management and empty-hand pickup use the streamed basket l
     try std.testing.expectEqual(.gatherer_claim, world.previewOperation(floor).failure.?.reason);
     game.submitGathererManagement(.{ .unregister = dialog_target });
     try View.wait(game, cell, .retired);
+    game.buildBlueprintRenderInstances();
+    try std.testing.expectEqual(null, game.food_coverage_frame);
     try std.testing.expectEqual(.basket, world.physicalBlock(cell).?);
     try std.testing.expectEqual(.success, world.previewOperation(removal).status);
     try std.testing.expect(!game.engine.gameplay_input_blocked);
@@ -6253,6 +6469,147 @@ test "gatherer Mouse2 management and empty-hand pickup use the streamed basket l
     try std.testing.expect(game.applyPackage(&late));
     late.responses.clearRetainingCapacity();
     try std.testing.expectEqual(null, world.gathererAt(cell));
+}
+
+test "food coverage opens with Mouse2 on a stopped wrapped warehouse and follows current data" {
+    const allocator = std.testing.allocator;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 8, 4, 4 } });
+    var fixture: StreamingTest = .{};
+    fixture.initWithLayout(&layout);
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const world = &game.world.?;
+    const cell: [3]u32 = .{ 0, 2, 122 };
+    const coords, _ = world_module.splitBlockCoords(cell);
+    try world.insertChunk(coords, WorldChunk.initEmpty());
+    world.setBlockUnchecked(cell, .pallet);
+    world.pending_operations.clearRetainingCapacity();
+    fixture.camera.updatePosition(.{ -127.5, -63.5, 58.1 });
+    fixture.camera.updateView(zmath.identity());
+
+    const cache = &world.warehouses;
+    const record: @import("warehouse_state.zig").Record = .{
+        .identity = .{ .kind = .warehouse, .world_session = 91, .id = 8, .lifetime = 8 },
+        .geometry = try warehouse_layout.Geometry.fromMinimum(layout.size_in_blocks, .{ 254, 2, 122 }, .{ 5, 4 }),
+        .material = .food_crate,
+        .active = 0,
+        .enabled = false,
+        .revision = 1,
+    };
+    _ = cache.acceptSession(91);
+    _ = try cache.installChunk(allocator, layout.encodeChunkCoords(coords), 1, 1, &.{.{ .identity = record.identity, .geometry = record.geometry }});
+    cache.subscribed(record.identity, 1);
+    try std.testing.expect(cache.apply(.{ .snapshot = .{ .identity = record.identity, .record = record, .subscription_id = 1 } }));
+    const mouse2: MouseButtonParams = .{ .button = .right, .mods = .{} };
+    handleMouseButtonPress(game, mouse2);
+    try std.testing.expectEqual(record.identity, game.warehouse_tool.dialog.?.management);
+    game.buildBlueprintRenderInstances();
+    try std.testing.expectEqual(blueprint_renderer.FrameDraw{ .start = 0, .count = 12 }, game.food_coverage_frame.?);
+    const rail = game.blueprint_render_instances.items[0];
+    const half_thickness = rail.scale[1] / 2;
+    try std.testing.expectApproxEqAbs(@as(f32, -62), rail.position[0] + half_thickness, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), rail.position[1] + half_thickness, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, -34), rail.position[2] + half_thickness, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 63), rail.position[0] + rail.scale[0] - half_thickness, 0.0001);
+    const opposite = game.blueprint_render_instances.items[3];
+    try std.testing.expectApproxEqAbs(@as(f32, 66), opposite.position[1] + half_thickness, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 32), opposite.position[2] + half_thickness, 0.0001);
+
+    fixture.camera.updatePosition(.{ 128.5, -63.5, 58.1 });
+    game.buildBlueprintRenderInstances();
+    try std.testing.expectEqualDeep(rail, game.blueprint_render_instances.items[0]);
+    fixture.camera.updatePosition(.{ -127.5, -46, 58.1 });
+    game.buildBlueprintRenderInstances();
+    try std.testing.expectEqual(null, game.food_coverage_frame);
+    fixture.camera.updatePosition(.{ -127.5, -63.5, 58.1 });
+
+    try std.testing.expect(cache.apply(.{ .unavailable = .{ .identity = record.identity, .subscription_id = 1 } }));
+    game.buildBlueprintRenderInstances();
+    try std.testing.expectEqual(null, game.food_coverage_frame);
+    try std.testing.expect(cache.apply(.{ .snapshot = .{ .identity = record.identity, .record = record, .subscription_id = 1 } }));
+    game.buildBlueprintRenderInstances();
+    try std.testing.expectEqualDeep(rail, game.blueprint_render_instances.items[0]);
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
+    try std.testing.expectEqual(null, game.food_coverage_frame);
+    try std.testing.expectEqual(0, game.blueprint_render_instances.items.len);
+
+    handleMouseButtonPress(game, mouse2);
+    try std.testing.expectEqual(record.identity, game.warehouse_tool.dialog.?.management);
+    try std.testing.expect(cache.apply(.{ .retired = .{ .identity = record.identity, .subscription_id = 1 } }));
+    game.buildBlueprintRenderInstances();
+    try std.testing.expectEqual(null, game.food_coverage_frame);
+}
+
+test "food wait UI ignores an earlier inspection and draws current construction and quarry costs" {
+    const allocator = std.testing.allocator;
+    HandCraftUITest.initGUI();
+    defer zgui.deinit();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    try prepareMiniatureSite(&fixture, 2);
+    const game = &fixture.game;
+    const world = &game.world.?;
+    var service: WorldDataService = .{ .world_session = 91, .layout = &test_layout, .io = std.testing.io, .allocator = allocator, .worker = undefined, .worker_state = undefined };
+    defer service.requests.items.deinit(allocator);
+    var client: world_data_service.Client = .{ .service = &service, .client_session = 12 };
+    defer client.food_wait_responses.items.deinit(allocator);
+    game.world_client = &client;
+    _ = game.construction_cache.acceptSession(service.world_session);
+    const origin: Position = @floatFromInt(game.layout().origin_chunk * @as(ChunkCoords, @splat(consts.CHUNK_SIZE)));
+    fixture.camera.updatePosition(Position{ 40.5, 37.5, 40.5 } - origin);
+    fixture.camera.updateView(zmath.identity());
+    const mouse2: MouseButtonParams = .{ .button = .right, .mods = .{} };
+    handleMouseButtonPress(game, mouse2);
+    const target = game.construction_inspection orelse return error.ConstructionDialogDidNotOpen;
+    try std.testing.expectEqual([3]u32{ 40, 40, 40 }, target.cell);
+    try std.testing.expect(game.engine.gameplay_input_blocked);
+    HandCraftUITest.frame(game);
+    const first = service.requests.items.items[0].inspect_food_wait;
+    try std.testing.expect(target.identity.eql(first.object));
+
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
+    try std.testing.expect(!game.engine.gameplay_input_blocked);
+    handleMouseButtonPress(game, mouse2);
+    HandCraftUITest.frame(game);
+    const second = service.requests.items.items[1].inspect_food_wait;
+    try std.testing.expect(first.request_id != second.request_id);
+    const wait: world_data_service.FoodWait = .{ .kind = .construction, .shortage = .{ .cost = .{ .labor = 20, .delivery = 50 }, .available = 55 } };
+    try client.food_wait_responses.items.append(allocator, .{ .request_id = first.request_id, .object = first.object, .wait = wait });
+    game.receiveFoodWaitResponses();
+    try std.testing.expectEqual(null, game.foodWait(first.object, true));
+
+    try client.food_wait_responses.items.append(allocator, .{ .request_id = second.request_id, .object = second.object, .wait = wait });
+    game.receiveFoodWaitResponses();
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    try HandCraftUITest.expectDrawnText("Construction site", .{ 1, 1, 1, 1 }, "Construction site\n2 blocks remaining\nWaiting for food\nRequired total   70 units\nAvailable nearby   55 units\nInstallation   20 units\nDelivery   50 units\nPayment location   Source warehouse\nClose", 16);
+
+    fixture.engine.real_time = 0.5;
+    HandCraftUITest.frame(game);
+    const refresh = service.requests.items.items[2].inspect_food_wait;
+    try client.food_wait_responses.items.append(allocator, .{ .request_id = refresh.request_id, .object = refresh.object, .wait = null });
+    game.receiveFoodWaitResponses();
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    try HandCraftUITest.expectDrawnText("Construction site", .{ 1, 1, 1, 1 }, "Construction site\n2 blocks remaining\nClose", 16);
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
+
+    try world.installExtractionClaims(game.layout().encodeChunkCoords(.{ 1, 1, 1 }), &.{.{ .id = 7, .bounds = .{ .min = .{ 40, 40, 40 }, .size = .{ 1, 1, 1 } } }});
+    game.control_mode = .player;
+    game.openQuarryManagement();
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    const quarry = service.requests.items.items[3].inspect_food_wait;
+    try std.testing.expectEqual(.quarry, quarry.object.kind);
+    try client.food_wait_responses.items.append(allocator, .{
+        .request_id = quarry.request_id,
+        .object = quarry.object,
+        .wait = .{ .kind = .quarry, .shortage = .{ .cost = .{ .labor = 30, .delivery = 40 }, .available = 55 } },
+    });
+    game.receiveFoodWaitResponses();
+    HandCraftUITest.frame(game);
+    try HandCraftUITest.expectDrawnText("Nearby quarries", .{ 1, 1, 1, 1 }, "Nearby quarries\nDiscovered quarries within 30 m of their bounds.\nStop prevents new work. Accepted work finishes.\nClaims stay reserved; manual mining remains available.\nClose (Esc / Shift+G)\nQuarry #7: Enabled\nAt 40, 40, 40; size 1 x 1 x 1\nWaiting for food\nRequired total   70 units\nAvailable nearby   55 units\nMining   30 units\nDelivery   40 units\nStop automatic work", 16);
 }
 
 test "hand crafting real F and ImGui clicks select recipes cancel escape and show progress" {
@@ -14813,7 +15170,7 @@ test "cargo render shows both workbench freight materials moving through a middl
     }
 }
 
-test "cargo render shows flying food crate fill changing at the spoilage boundary" {
+test "cargo render shows a distant food trip changing fill at the spoilage boundary" {
     const T = CargoGameTest;
     const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
     var fixture: StreamingTest = .{};
@@ -14838,6 +15195,11 @@ test "cargo render shows flying food crate fill changing at the spoilage boundar
     const before: food.Time = .{ .milliseconds = 29_999 };
     try T.baseline(&fixture, record, .{ .time = before, .paused = true, .serial = 1 });
     T.aimAt(game, .{ 115.5, 10.5, 49.5 });
+    const frustum = @import("engine").frustum.Frustum.init(fixture.camera.clip_from_world_chunked);
+    for ([_][3]u32{ record.work.food_haul.pickup, record.work.food_haul.dropoff }) |endpoint| {
+        const crate = cargo_renderer.foodContainerInstance(&fixture.camera, T.center(endpoint), .food_crate, 10);
+        try std.testing.expect(!cargo_renderer.foodContainerVisible(&frustum, crate));
+    }
     game.buildCargoRenderInstances();
     try std.testing.expectEqual(0, game.cargo_render_instances.items.len);
     const center = cargo_presentation.positionAt(record, layout.size_in_blocks, before).?;

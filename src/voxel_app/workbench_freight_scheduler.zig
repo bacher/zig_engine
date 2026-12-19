@@ -508,6 +508,12 @@ pub const Scheduler = struct {
         self.changed(entry, now);
     }
 
+    pub fn foodStockChanged(self: *Scheduler, source: Identity) void {
+        if (self.stock_verifier) |verifier| {
+            if (verifier.candidate.start.source.eql(source)) self.stock_verifier = null;
+        }
+    }
+
     fn warehouseRegion(self: *const Scheduler, source: Identity) ?geometry.BucketRange {
         const storage = self.storage orelse return null;
         const record = storage.get(source) orelse return null;

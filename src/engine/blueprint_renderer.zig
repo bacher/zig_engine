@@ -15,6 +15,8 @@ const chunks = @import("chunk_utils.zig");
 const shader = (if (WorldLayout.wrap_x) "const BLUEPRINT_WRAP_X = true;\n" else "const BLUEPRINT_WRAP_X = false;\n") ++ @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/blueprint.wgsl");
 pub const capacity = 1_100_000;
 pub const frame_instance_count: u32 = 12;
+pub const coverage_frame_max_instances: u32 = 16;
+pub const FrameDraw = struct { start: u32, count: u32 };
 pub const Cell = @Vector(3, i64);
 pub const ChunkId = chunks.ChunkId;
 pub const miniature_chunk_capacity = 4096;
@@ -61,17 +63,73 @@ pub fn appendFrame(list: *std.ArrayList(Instance), allocator: std.mem.Allocator,
     const center_offset: i64 = if (WorldLayout.wrap_x) size[0] / 2 else 0;
     const base = relativePosition(camera, minimum + Cell{ center_offset, 0, 0 }) -
         @Vector(3, f32){ @floatFromInt(center_offset), 0, 0 };
-    const thickness: f32 = 0.035;
+    try list.ensureUnusedCapacity(allocator, frame_instance_count);
+    appendFrameRails(list, base, @floatFromInt(@as(@Vector(3, u32), size)), 0.035, .both);
+}
+
+/// Draw a continuous boundary in half-metres. A full-width cylinder has
+/// four longitudinal rails and no end caps at the arbitrary X seam.
+pub fn appendCoverageFrame(list: *std.ArrayList(Instance), allocator: std.mem.Allocator, camera: *const Camera, minimum: Cell, maximum: Cell) !FrameDraw {
+    const thickness = 0.16;
+    const extent = maximum - minimum;
+    const two: Cell = @splat(2);
+    const anchor = @divFloor(minimum, two);
+    const half: @Vector(3, f32) = @splat(0.5);
+    var base = relativePosition(camera, anchor) + @as(@Vector(3, f32), @floatFromInt(minimum - two * anchor)) * half;
+    var size = @as(@Vector(3, f32), @floatFromInt(extent)) * half;
+    const start: u32 = @intCast(list.items.len);
+    if (comptime WorldLayout.wrap_x) {
+        // Match getChunkDelta's strict half-world tie. Split only if the
+        // boundary crosses this view's image cut, without adding seam caps.
+        const half_chunks = @divExact(camera.layout.size_in_chunks[0], 2);
+        const first_chunk = -@as(i64, half_chunks) + @intFromBool(camera.chunk[0] < half_chunks);
+        const first_x = first_chunk * (2 * chunks.CHUNK_SIZE);
+        const image_min = first_x + @as(i64, camera.chunk[0]) * (2 * chunks.CHUNK_SIZE);
+        const period = 2 * @as(i64, camera.layout.size_in_blocks[0]);
+        if (extent[0] == period) {
+            try list.ensureUnusedCapacity(allocator, 4);
+            base[0] = half[0] * @as(f32, @floatFromInt(first_x));
+            appendFrameRails(list, base, size, thickness, .none);
+        } else {
+            const offset = @mod(minimum[0] - image_min, period);
+            base[0] = half[0] * @as(f32, @floatFromInt(first_x + offset));
+            const overflow = offset + extent[0] - period;
+            if (overflow > 0) {
+                try list.ensureUnusedCapacity(allocator, coverage_frame_max_instances);
+                size[0] = half[0] * @as(f32, @floatFromInt(period - offset));
+                appendFrameRails(list, base, size, thickness, .first);
+                base[0] = half[0] * @as(f32, @floatFromInt(first_x));
+                size[0] = half[0] * @as(f32, @floatFromInt(overflow));
+                appendFrameRails(list, base, size, thickness, .last);
+            } else {
+                try list.ensureUnusedCapacity(allocator, frame_instance_count);
+                appendFrameRails(list, base, size, thickness, .both);
+            }
+        }
+    } else {
+        try list.ensureUnusedCapacity(allocator, frame_instance_count);
+        appendFrameRails(list, base, size, thickness, .both);
+    }
+    return .{ .start = start, .count = @as(u32, @intCast(list.items.len)) - start };
+}
+
+const EndCaps = enum { both, first, last, none };
+
+fn appendFrameRails(list: *std.ArrayList(Instance), base: @Vector(3, f32), size: @Vector(3, f32), thickness: f32, caps: EndCaps) void {
     inline for (0..3) |axis| {
         const other_a = (axis + 1) % 3;
         const other_b = (axis + 2) % 3;
         for (0..4) |corner| {
+            if (axis != 0) {
+                const at_last = corner & (if (other_a == 0) @as(usize, 1) else 2) != 0;
+                if (caps == .none or (at_last and caps == .first) or (!at_last and caps == .last)) continue;
+            }
             var position = base - @as(@Vector(3, f32), @splat(thickness / 2));
-            position[other_a] += if ((corner & 1) != 0) @as(f32, @floatFromInt(size[other_a])) else 0;
-            position[other_b] += if ((corner & 2) != 0) @as(f32, @floatFromInt(size[other_b])) else 0;
+            position[other_a] += if ((corner & 1) != 0) size[other_a] else 0;
+            position[other_b] += if ((corner & 2) != 0) size[other_b] else 0;
             var scale: [4]f32 = .{ thickness, thickness, thickness, 0 };
-            scale[axis] = @as(f32, @floatFromInt(size[axis])) + thickness;
-            try list.append(allocator, .{ .position = .{ position[0], position[1], position[2], 0 }, .scale = scale, .material = .{ 1, 1, 0, 0 } });
+            scale[axis] = size[axis] + thickness;
+            list.appendAssumeCapacity(.{ .position = .{ position[0], position[1], position[2], 0 }, .scale = scale, .material = .{ 1, 1, 0, 0 } });
         }
     }
 }
@@ -432,10 +490,16 @@ pub const Renderer = struct {
     /// instance buffer. Preview source upload happens only when its immutable
     /// definition key changes; movement and rotation update its own uniform.
     pub fn drawWithPreview(self: *Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, atlas: wgpu.BindGroup, camera: *const Camera, instances: []const Instance, selection_frame_start: ?u32, allocator: std.mem.Allocator, preview: ?Preview) PreviewError!void {
+        const frame: ?FrameDraw = if (selection_frame_start) |start| .{ .start = start, .count = frame_instance_count } else null;
+        return self.drawWithFrame(gctx, pass, atlas, camera, instances, frame, allocator, preview);
+    }
+
+    /// The optional frame selects the rails that also show through terrain.
+    pub fn drawWithFrame(self: *Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, atlas: wgpu.BindGroup, camera: *const Camera, instances: []const Instance, frame: ?FrameDraw, allocator: std.mem.Allocator, preview: ?Preview) PreviewError!void {
         std.debug.assert(instances.len <= capacity);
-        if (selection_frame_start) |start| {
-            std.debug.assert(@as(usize, start) + frame_instance_count <= instances.len);
-            for (instances[start..][0..frame_instance_count]) |rail| std.debug.assert(rail.material[1] == 1);
+        if (frame) |selected| {
+            std.debug.assert(@as(usize, selected.start) + selected.count <= instances.len);
+            for (instances[selected.start..][0..selected.count]) |rail| std.debug.assert(rail.material[1] == 1);
         }
         // Clear stale sources before drawing even when this replacement fails.
         // Dynamic miniatures/rails still render before surfacing a preview error.
@@ -463,9 +527,9 @@ pub const Renderer = struct {
             gctx.queue.writeBuffer(gctx.lookupResource(self.instances).?, 0, Instance, instances);
             pass.setBindGroup(0, gctx.lookupResource(self.binding).?, null);
             pass.setBindGroup(1, atlas, null);
-            if (selection_frame_start) |start| {
+            if (frame) |selected| {
                 pass.setPipeline(gctx.lookupResource(self.occluded_pipeline).?);
-                pass.draw(36, frame_instance_count, 0, start);
+                pass.draw(36, selected.count, 0, selected.start);
             }
             pass.setPipeline(gctx.lookupResource(self.pipeline).?);
             pass.draw(36, @intCast(instances.len), 0, 0);
@@ -497,6 +561,39 @@ test "frame consists of twelve square section rails" {
     const miniature = blockInstance(&camera, .{ 128, 128, 128 }, .planks, true, false);
     try std.testing.expectEqual(@as(f32, 0.25), miniature.scale[0]);
     try std.testing.expectApproxEqAbs(@as(f32, 0.375), miniature.position[0], 0.00001);
+}
+
+test "full-width coverage has no seam caps" {
+    if (comptime !WorldLayout.wrap_x) return error.SkipZigTest;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 2, 4, 4 } });
+    const camera = Camera.init(&layout, 1);
+    var list: std.ArrayList(Instance) = .empty;
+    defer list.deinit(std.testing.allocator);
+    const frame = try appendCoverageFrame(&list, std.testing.allocator, &camera, .{ 0, 0, 0 }, .{ 128, 121, 126 });
+    try std.testing.expectEqual(FrameDraw{ .start = 0, .count = 4 }, frame);
+    for (list.items) |rail| {
+        try std.testing.expectApproxEqAbs(@as(f32, 64), rail.scale[0] - rail.scale[1], 0.0001);
+        try std.testing.expectApproxEqAbs(@as(f32, -32), rail.position[0] + rail.scale[1] / 2, 0.0001);
+    }
+}
+
+test "coverage keeps real end caps when the displayed image splits its X interval" {
+    if (comptime !WorldLayout.wrap_x) return error.SkipZigTest;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const camera = Camera.init(&layout, 1);
+    var list: std.ArrayList(Instance) = .empty;
+    defer list.deinit(std.testing.allocator);
+    const frame = try appendCoverageFrame(&list, std.testing.allocator, &camera, .{ 210, 0, 0 }, .{ 450, 121, 126 });
+    try std.testing.expectEqual(FrameDraw{ .start = 0, .count = coverage_frame_max_instances }, frame);
+    const first = list.items[0];
+    const second = list.items[8];
+    const inset = first.scale[1] / 2;
+    try std.testing.expectApproxEqAbs(@as(f32, 41), first.position[0] + inset, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 64), first.position[0] + first.scale[0] - inset, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, -64), second.position[0] + inset, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 33), second.position[0] + second.scale[0] - inset, 0.0001);
+    for (list.items[4..8]) |rail| try std.testing.expectApproxEqAbs(@as(f32, 41), rail.position[0] + inset, 0.0001);
+    for (list.items[12..16]) |rail| try std.testing.expectApproxEqAbs(@as(f32, 33), rail.position[0] + inset, 0.0001);
 }
 
 test "frame anchors its continuous interval by the middle cell near half a world" {

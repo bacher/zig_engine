@@ -3,7 +3,7 @@
 This is the normative format reference for the
 [world-persistence feature spec](../features/world-persistence.md). It contains the existing
 binary layouts, encoding rules, compatibility policy, checksums, and metadata bounds
-for current format 22. Formats 16–21 remain readable. Formats 1–15 are rejected as
+for current format 27. Formats 16–26 remain readable. Formats 1–15 are rejected as
 incompatible development worlds.
 Version 16 adds timed warehouse-to-construction deliveries in the warehouse image.
 Version 15 replaces the contiguous completed-delivery frontier with a sparse active
@@ -71,7 +71,7 @@ range, with actual decoding support for every accepted version. These are distin
 snapshot sequences, world ticks, and generator versions. The minimum is an engine support
 policy; a second per-file version field is not required for this initial design.
 
-The current writer uses version 22 and the minimum reader uses version 16. Development formats 1–15
+The current writer uses version 27 and the minimum reader uses version 16. Development formats 1–15
 are rejected before their gameplay records are interpreted. A version bump alone does
 not implement compatibility: incompatible changes must also raise the minimum unless
 the engine supplies every required older decoding path. Pre-release development saves
@@ -121,8 +121,9 @@ initially zero. Initial section schema versions are 1, with these stable type as
 | 1 | Custom-block records |
 | 2 | Construction markers |
 | 3 | Pending transformations |
+| 4 | Placed food crate state |
 
-All three initial section types are required to understand when present. Emit only nonempty
+All four section types are required to understand when present. Emit only nonempty
 sections, once each, in ascending type order; reject duplicates or out-of-order sections.
 An absent section denotes an empty collection. Custom records must still match custom cells
 exactly, so their section cannot be absent when custom cells exist. The enclosing metadata
@@ -242,6 +243,11 @@ Version 20 adds toolbox material 24 and inventory schema 2 with item revisions a
 Version 21 adds cement material 25 and plain concrete material 26, and gives toolbox its own
 quarry-cell code 27. Record widths and the inventory schema are unchanged.
 Version 22 adds two delivery kinds for timed workbench freight in `ZGWARE08`.
+Version 23 adds basket material 27, food crate material 28, inventory schema 3 and
+chunk metadata section 4. Version 24 adds global schema 6 for gatherer registrations.
+Version 25 adds sparse food warehouse balances in `ZGWARE09`. Version 26 uses
+`ZGWARE10` for current local food tariffs. Version 27 uses `ZGWARE11` for food
+shipments and active food balancing pairs.
 The reader also accepts `ZGWARE04`, assigning Normal to every registration, and
 `ZGWARE05`; both restore zero cooldown. Unchanged older warehouse images
 may be retained in newer base/WAL files. The initial sequence-zero digest includes
@@ -399,7 +405,7 @@ deferred patterns. The count and payload tags determine exact record lengths.
 | Accepted at, assigned start, deadline | Three timestamps, each u64 milliseconds and u32 sub-millisecond nanoseconds |
 | Accepted products | Four material bytes |
 
-Recipe IDs from zero are planks, toolbox, cement and plain concrete. Buffers
+Recipe IDs from zero are planks, toolbox, cement, plain concrete, pallets and basket. Buffers
 store one byte per material unit in buffer order, followed by zeros for unused
 slots. Repeated units and mixed output retain their order. Readers check the
 record limit, exact payload consumption, valid recipe and materials, projected
@@ -432,6 +438,17 @@ player records. Schema 2 remains readable and represents an empty workbench stat
 Clock-only WAL updates retain the prior workbench bytes and their schema when present.
 Schema 1 is incompatible with format 12. [Runtime clock policy](../../docs/world-clock.md).
 
+Global schema 6 keeps the 14-byte clock header, followed by the workbench image
+size (u32), next gatherer identity (u64), record count (u32), the workbench image
+and the gatherer records. The clock-only schema has no gatherer records. Each
+68-byte gatherer record stores, in order, codec version 1 (u8), enabled (u8),
+registration ID (u64), basket cell ([3]u32), units (u16), anchor time (u64
+milliseconds and u32 sub-millisecond nanoseconds), cycle basis (u64 seconds),
+progress and rounding count (low 96 bits and high 32 bits of a u128), and progress
+basis (u64 seconds). The completed fraction is progress divided by the progress
+basis in nanoseconds. Rebuild climate overlap and harvest deadlines at restore.
+[Gatherer codec](../../src/voxel_app/persistence/gatherers.zig)
+
 Each player record has this layout:
 
 | Field, in order | Encoding |
@@ -458,21 +475,27 @@ and 102-byte total record. Its fields are:
 | Carried material, 0 for empty | u8 |
 | Inventory revision | u64 |
 | Latest accepted craft generation | u64 |
-| Recipe: 0 none, 1 planks, 2 toolbox | u8 |
+| Recipe: 0 none, 1 planks, 2 toolbox, 3 pallet, 4 basket | u8 |
 | Craft input revision | u64 |
 | Craft accepted start milliseconds and nanosecond remainder | u64, u32 |
 | Craft deadline milliseconds and nanosecond remainder | u64, u32 |
 
 All fields are little endian. Without an active craft, input revision and both times
-must be zero; the latest accepted generation remains. An active craft requires log
-material 9, a nonzero latest generation, matching input/inventory revisions, canonical
-clock remainders, and deadline exactly 10,000 or 20,000 milliseconds after the accepted
-start with the same remainder. Checked addition rejects overflow. The active craft's
+must be zero; the latest accepted generation remains. An active craft requires its
+recipe's material (log 9 or planks 10), a nonzero latest generation, matching
+input/inventory revisions, canonical clock remainders, and a deadline exactly one
+recipe duration after the accepted start with the same remainder. Checked addition
+rejects overflow. The active craft's
 generation is the latest accepted generation. Completion and successful spending clear
 its schedule and advance the item revision in the same authoritative inventory change.
 Cancellation clears the schedule while retaining the item and its revision.
 
-Carried IDs are 2, 4, 5, 6, 8–14, 16–19, and 23–26. Reject other values,
+Inventory schema 3 appends the 12-byte crate item to schema 2, with a 62-byte
+payload and 114-byte total record. Its fields are codec version 1 (u16), units
+from 1–1,000 (u16) and the last settled 30-second food tick (u64) at or before
+capture. Only a player holding a food crate has this payload.
+
+Carried IDs are 2, 4, 5, 6, 8–14, 16–19, and 23–28. Reject other values,
 unsupported inventory schemas, incorrect payload lengths, invalid schedules, and nonfinite
 coordinates/angles. Player schema remains 1. Read each player using its declared record
 length, then validate exactly the declared player count in ascending ID order.
@@ -602,18 +625,18 @@ empty initial state. A current nonempty image starts with this exact 53-byte hea
 
 | Field, in order | Encoding |
 | --- | --- |
-| Magic `ZGWARE08` (`ZGWARE04`–`ZGWARE07` also readable) | 8 bytes |
+| Magic `ZGWARE10`, or `ZGWARE11` with food hauls or food pair directions (`ZGWARE04`–`ZGWARE09` also readable) | 8 bytes |
 | Next warehouse ID | u64 |
 | Warehouse domain generation | u64 |
 | Next delivery ID | u64 |
 | Cumulative retired-delivery count | u64 |
 | Warehouse record count | u32 |
 | Active delivery record count | u32 |
-| Pair encoding (`ZGWARE07` and `ZGWARE08`), sparse = 0, dense = 1 | u8 |
-| Active normal-pair count (`ZGWARE07` and `ZGWARE08`) | u32 |
+| Pair encoding (`ZGWARE07`–`ZGWARE11`), sparse = 0, dense = 1 | u8 |
+| Active normal-pair count (`ZGWARE07`–`ZGWARE11`) | u32 |
 
-Warehouse records follow in strictly increasing ID order, each exactly 60 bytes
-(52 bytes in `ZGWARE05`, 51 bytes in `ZGWARE04`):
+Warehouse records follow in strictly increasing ID order. The fixed part has
+60 bytes, 52 bytes in `ZGWARE05`, or 51 bytes in `ZGWARE04`:
 
 | Field, in order | Encoding |
 | --- | --- |
@@ -626,8 +649,8 @@ Warehouse records follow in strictly increasing ID order, each exactly 60 bytes
 | Enabled | u8 boolean, 0 or 1 |
 | Accepted task obligation count | u32 |
 | Record revision | u64 |
-| Role (`ZGWARE05`–`ZGWARE08`), Normal = 0, Requesting = 1, Providing = 2 | u8 |
-| Earliest next warehouse dispatch in simulation milliseconds (`ZGWARE06`–`ZGWARE08`) | u64 |
+| Role (`ZGWARE05`–`ZGWARE11`), Normal = 0, Requesting = 1, Providing = 2 | u8 |
+| Earliest next warehouse dispatch in simulation milliseconds (`ZGWARE06`–`ZGWARE11`) | u64 |
 
 Unknown role values are rejected. A `ZGWARE04` record has the Normal role. Role
 edits preserve material, enabled state, stock, incoming promises, refund places and
@@ -636,12 +659,17 @@ Cooldown is zero or at least 1,000 ms; a smaller nonzero value cannot follow a
 valid departure. Both older warehouse encodings restore zero dispatch cooldown. An accepted legacy
 kind-0 transfer remains an unscheduled transfer; restore does not start its timer.
 
+In `ZGWARE09`–`ZGWARE11`, a food warehouse (material 28) appends 18 bytes and
+sets both u16 stock and promise fields to zero. The extension stores codec
+version 1 (u16), food stock (u32), last settled 30-second food tick (u64) and
+edible incoming units (u32). Stock plus promises must fit physical capacity.
+
 Active delivery records follow in strictly increasing ID order, each exactly 122 bytes:
 
 | Field, in order | Encoding |
 | --- | --- |
 | Delivery ID | u64 |
-| Delivery kind (unscheduled warehouse transfer = 0, quarry to warehouse = 1, warehouse to construction = 2, timed warehouse haul = 3, warehouse to workbench = 4, workbench to warehouse = 5) | u8 |
+| Delivery kind (unscheduled warehouse transfer = 0, quarry to warehouse = 1, warehouse to construction = 2, timed warehouse haul = 3, warehouse to workbench = 4, workbench to warehouse = 5, warehouse food haul = 6, gatherer food haul = 7) | u8 |
 | Source ID and lifetime | [2]u64 |
 | Destination ID and lifetime | [2]u64 |
 | Cargo material | u8 |
@@ -655,7 +683,10 @@ phase (`u8`: extracting = 0, hauling = 1). Quarry quantity is exactly one. The
 source ID/lifetime identify its permanent quarry; no source warehouse is required.
 Current ordinary starts have equal assigned and actual timestamps. Durations must
 match the source material, and arrival equals extraction deadline plus haul duration.
-The cost records the agreed travel tariff under unlimited food, with no mining tariff.
+The cost is the paid haul tariff plus 30 for extraction in `ZGWARE10` and
+`ZGWARE11`. Earlier images store the old travel annotation. Verify it against
+the historical tariff before deriving the current cost on restore. Preserve
+the accepted job and do not replay its payment.
 
 A construction schedule stores the following fields in order:
 
@@ -664,15 +695,17 @@ A construction schedule stores the following fields in order:
 | 0–11 | Blueprint target X, Y, Z (three u32) |
 | 12–15 | Definition cell index (u32) |
 | 16–27 | Warehouse pickup X, Y, Z (three u32) |
-| 28–59 | Dispatch, arrival and installation deadline in milliseconds, then paid travel food (four u64) |
+| 28–59 | Dispatch, arrival and installation deadline in milliseconds, then food cost (four u64) |
 | 60–73 | Fourteen zero bytes |
 
-The installation deadline is 3,000 simulation milliseconds after arrival. Restoring the job claims the pending
+The cost in `ZGWARE10` and `ZGWARE11` includes 20 for installation and the haul
+tariff. Older travel annotations are verified and converted on restore. The installation
+deadline is 3,000 simulation milliseconds after arrival. Restoring the job claims the pending
 target, occupies one site place until completion, and holds one physical place for a
 possible refund at the original warehouse. A missing source registration owns no
 refund place. Installation may still succeed using the job's cargo.
 
-A timed warehouse haul (`ZGWARE06`–`ZGWARE08`) stores pickup X/Y/Z and dropoff X/Y/Z
+A timed warehouse haul (`ZGWARE06`–`ZGWARE11`) stores pickup X/Y/Z and dropoff X/Y/Z
 (six `u32`, bytes 0–23), dispatch time, arrival time and fixed travel food cost
 (three `u64`, bytes 24–47), then 26 zero bytes. Quantity is exactly one. Both
 endpoints must identify existing warehouses with the cargo material. Coordinates,
@@ -686,7 +719,7 @@ do not invalidate already accepted work. Restore rebuilds one arrival deadline
 per live haul, preserving its original dispatch, arrival and paid food. Handover
 retires the task and leaves the source cooldown durable even when no task remains.
 
-Workbench freight uses the same 74-byte schedule layout in `ZGWARE08`. Each trip
+Workbench freight uses the same 74-byte schedule layout in `ZGWARE08`–`ZGWARE11`. Each trip
 owns one unit of cargo and one destination promise. Kind 4 reserves an ingredient
 at the workbench and owns a source warehouse obligation. Kind 5 owns a workbench
 outbound obligation and reserves one place at the destination warehouse. The workbench
@@ -696,6 +729,16 @@ including the workbench center range. Live outbound dispatches from the same wor
 must be at least 1,000 ms apart, consistent with its saved next-departure time.
 Stopped endpoints retain accepted cargo and promises. Each restored trip retains
 its original arrival deadline and consumes the matching promise once on handover.
+
+Food haul kinds 6 and 7 use the first 48 bytes of the timed schedule in
+`ZGWARE11`. The following 11 bytes hold intended units (u16), external payment
+(u32), receiver payment included in that external payment (u32) and the
+acceptance threshold (u8, majority = 0, one-third = 1). The remaining 15 bytes
+are zero. The accepted quantity is one crate. The owned cargo and remaining promise
+fields count departing and edible arrival units respectively. Recovery recomputes
+them from the intended load, payment and transit ticks. A gatherer source must
+match the saved registration. Recovery validates payment, eligibility at the
+saved acceptance threshold and the edible promise. [Warehouse codec](../../src/voxel_app/persistence/warehouses.zig)
 
 Normal-pair directions follow the delivery records. Each reference is a zero-based
 ordinal into this image's sorted warehouse table, so it binds the complete current ID
@@ -722,20 +765,21 @@ role, Stop, material, active-column and relevant topology edits clear affected
 history before a later save. A pair cannot attach to another registration lifetime.
 All image pairs are validated before recovery allocates durable pair rows.
 
-Nonempty image length is exactly `53 + 60*N + 122*delivery_count + pair_bytes`
-for `ZGWARE07` and `ZGWARE08`, `48 + 60*N + 122*delivery_count` for `ZGWARE06`,
+Nonempty image length is exactly `53 + 60*N + 18*food_warehouse_count + 122*delivery_count + pair_bytes`
+for `ZGWARE09`–`ZGWARE11`, with no food warehouse rows in `ZGWARE07` and `ZGWARE08`.
+It is `48 + 60*N + 122*delivery_count` for `ZGWARE06`,
 `48 + 52*N + 122*delivery_count` for `ZGWARE05`, or
 `48 + 51*N + 122*delivery_count` for `ZGWARE04`.
 The current limits are 4,096 warehouses, 131,072 simultaneously active tasks worldwide
 and 18 MiB image bytes. The full task-cap image without pairs is 16,236,597 bytes.
 Conservatively modeling every one of the 8,386,560 unordered pairs adds 2,096,640
-bytes, for 18,333,237 bytes with 541,131 bytes of image headroom. This bound does not
-assert that every pair can satisfy the geometry and gap rules simultaneously.
-Two such images plus admitted preparation scratch require 42,253,930 bytes, below
-the unchanged 64 MiB save working limit. Runtime pair rows are separately bounded
+bytes, for 18,333,237 bytes before food rows. The 18-byte extensions can add
+up to 73,728 bytes, leaving at least 467,403 bytes of headroom under the 18 MiB
+image limit. Actual pair counts depend on geometry and the fill gap.
+The save working limit is 64 MiB. Runtime pair rows are separately bounded
 by participating registrations, not pair count: at most 4 MiB of direction bits
 plus the bounded identity-slot table and endpoint metadata. Counts, multiplication,
-mode, exact byte length and bounds are checked before allocation. Cargo materials are IDs 2, 5, 6, 8–14, 16–19, and 23–26. The image has no separate checksum:
+mode, exact byte length and bounds are checked before allocation. Cargo materials are IDs 2, 5, 6, 8–14, 16–19, and 23–28. The image has no separate checksum:
 its enclosing base physical checksum, initial anchor or WAL digest covers all its bytes.
 
 IDs/lifetimes are nonzero; warehouse endpoint IDs lie below the next warehouse ID.
@@ -824,7 +868,8 @@ Only chunks with occupied zone cells follow. Chunks are sorted by Z, Y, then X. 
 starts with canonical X/Y/Z chunk coordinates ([3]u32) and occupied cell count (u16), a
 14-byte chunk header. Each cell has its local x-fast index (u16) and flags (u8), and entries
 are sorted by local index. The low five flag bits store the material ID, with code 24
-for custom material 255 and code 27 for toolbox material 24. Earlier toolbox writes used
+for custom material 255, code 27 for toolbox material 24 and code 29 for basket
+material 27. Earlier toolbox writes used
 the same code as unformed adaptive roads, so historical code 24 still decodes as a road.
 Flag bit 5 records construction provenance. Flag bit 6
 appends a formed-road descriptor with high endpoint ([3]u32), downhill direction (u8),
@@ -1089,6 +1134,7 @@ The initial independent section limits are:
 | Construction markers | 32,768 per chunk | Unique cell index in 0-32,767 |
 | Pending transformations | 32,768 per chunk | Unique cell index in 0-32,767, irrespective of event kind |
 | Custom-block records | Number of custom cells, at most 32,768 | One record per byte-255 cell in x-fast block order |
+| Food crates | Number of food crate cells, at most 32,768 | One record per material-28 cell, sorted by cell index |
 
 Uniqueness is local to a section. A construction marker and a timer for the same cell are
 valid together; do not impose a shared 32,768-entry limit across all sections. Multiple
@@ -1106,10 +1152,13 @@ without padding:
 | Pending transformations | Cell index u16, kind u8, deadline tick or lifetime token u64 | 11 bytes |
 | Custom blocks: unformed adaptive road | Custom type u8, road state u8 | 2 bytes |
 | Custom blocks: formed adaptive road | Custom type u8, road state u8, high endpoint [3]u32, downhill direction u8, formation length u32, section index u32 | 23 bytes |
+| Placed food crate | Cell index u16, 12-byte crate item, placement lifetime u64 | 22 bytes |
 
 Construction and timer payloads contain no additional entry count: divide the section length
 by 2 or 11 respectively, rejecting a remainder or count above 32,768 before allocation.
 Cell indices use x-fast order and must be below 32,768 despite their u16 storage width.
+Food lifetimes are nonzero and at most the chunk revision. A crate may be due at
+capture. The saved anchor determines expiry, and the lifetime fences deferred removal.
 Transformation kind 0 is removed and rejected. Kind 1 is `grow_grass`, whose u64 is an
 executable logical deadline. Kind 2 is `initialize_grass`, accepted only on raw bare dirt
 (ID 2) with a nonzero construction lifetime token. Reject all other kinds. Kind 2 never
@@ -1135,14 +1184,14 @@ The initial serialized bounds are:
 | Construction markers | 32,768 | 65,536 bytes | 65,545 bytes |
 | Pending transformations | 32,768 | 360,448 bytes | 360,457 bytes |
 | Custom blocks (all formed roads) | 32,768 | 753,664 bytes | 753,673 bytes |
+| Placed food crates | 32,768 | 720,896 bytes | 720,905 bytes |
 
-The conservative combined bound is `32,768 * (2 + 11 + 23) + 3 * 9 = 1,179,675` bytes,
-about 1.125 MiB. It allows every section to reach its independent limit and does not assert
-that every such combination is valid gameplay state. All existing semantic checks remain
-required. Empty collections omit their sections, so entirely empty metadata is zero bytes.
+Food crate rows and custom block rows correspond to disjoint cells. The conservative
+combined bound is `32,768 * (2 + 11 + 23) + 4 * 9 = 1,179,684` bytes. Empty collections
+omit their sections, so entirely empty metadata is zero bytes.
 These caps concern serialized data, not native array capacity or expected chunk usage;
 never preallocate the maximum solely because it is permitted. For reference, the maximum
-initial chunk-record bound is `58 + 32,768 + 1,179,675 = 1,212,501` bytes.
+chunk-record bound is `58 + 32,768 + 1,179,684 = 1,212,510` bytes.
 
 Use checked arithmetic and retain the u32 local-length/record framing constraints. Native
 struct padding and allocated capacities do not determine serialized size. Validate

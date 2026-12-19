@@ -34,7 +34,7 @@ versions only, not intermediate development builds, including builds between rel
 
 The game runs one current gameplay/construction logic. It does not select historical rules
 from a world or blueprint. Compatibility with older file encodings is separate: the current
-implementation writes format 22 and reads formats 16–22. Formats 1–15 are incompatible development
+implementation writes format 27 and reads formats 16–27. Formats 1–15 are incompatible development
 saves and are rejected as whole worlds. The base and WAL readers enforce the supported inclusive
 range through `minimum_readable_version` and `current_write_version`.
 
@@ -70,6 +70,18 @@ registrations with empty buffers, no selected recipe, and no accepted work.
 Schema 4 (`WB02`) restores production and rebuilds arrival eligibility at the saved clock.
 [Binary format and compatibility](../specs/formats/world-persistence-v1.md#warehouse-registrations-and-accepted-cargo)
 
+Format 23 adds ordinary baskets (material 27) and food crates (28). A held crate
+uses inventory schema 3. A placed crate adds a sparse metadata row with actual
+units, the last settled spoilage boundary and the placement lifetime. Format 24
+adds registered gatherers to global schema 6, preserving identity, stock, enabled
+state and progress. A basket without a registration in a save stays ordinary terrain.
+Format 25 adds perishable warehouse balances and edible incoming units. Format 26
+uses `ZGWARE10` for the new tariff. Older accepted jobs keep their cargo, deadlines
+and obligations. The reader verifies the old route cost before updating its
+annotation and does not debit food on restore. Format 27 uses `ZGWARE11` for food
+freight and active food warehouse pairs, preserving the post-payment load,
+scheduled handover and edible promise. [Food save records](../specs/formats/world-persistence-v1.md#global-and-player-records)
+
 Version 19 uses `ZGWARE07` to retain active Normal-pair directions after cargo
 arrives. A reopened pair whose fill gap remains above five and at most ten percentage
 points continues its active direction; absent pairs and format-16–18 images begin
@@ -77,7 +89,7 @@ idle. Pair references bind current warehouse IDs and lifetimes through the sorte
 registration table. Sparse saves store only actual active pairs; a two-bit dense
 fallback bounds exceptionally dense state. The image cap is 18 MiB; the save
 working/output maxima stay 64/32 MiB. Full tasks plus every modeled pair need
-18,333,237 encoded bytes and 42,253,930 admitted capture bytes.
+18,333,237 encoded bytes before sparse food extensions.
 
 Version 18 uses `ZGWARE06` to save timed warehouse hauls with fixed pickup, dropoff,
 dispatch, arrival and paid travel cost, plus each source's next dispatch time.
@@ -249,7 +261,8 @@ Capture admits the encoded snapshot and conservative validation/replacement memo
 allocating it. Defaults bound records to 4,096 warehouses, 131,072 simultaneously active delivery tasks
 worldwide and 18 MiB encoded bytes; these limits are separate from terrain manifests and native state.
 The full-count warehouse image is 16,236,597 bytes without pair directions. Its
-conservative all-pair bound is 18,333,237 bytes. The save working/output maxima remain
+conservative all-pair bound is 18,406,965 bytes with 4,096 food warehouse extensions.
+The save working/output maxima remain
 64/32 MiB; capture can reduce its output queue within those existing bounds. See
 [production capacity and measurement](validation/worldwide-active-capacity.md).
 
@@ -267,10 +280,12 @@ caches are derived.
 An accepted delivery retains cargo and its reserved capacity across restart; repeated handover
 cannot duplicate stock. [Automatic quarry scheduling](validation/automatic-quarry-scheduling.md)
 now reconstructs retained opportunities from registered objects and job-derived slots.
-The planned [food save contract](../specs/features/food.md#data-model-changes)
-adds perishable balances and settled ticks, gathering progress, and post-payment
-cargo with promised arrival quantities. All use the same captured world clock.
-These changes are pending. Time with the game closed does not advance spoilage.
+Recovery rebuilds gatherer overlap, placed-crate expiry and food freight deadlines
+from sparse state and the captured world clock. It retains accepted export
+obligations, payment and arrival reservations. Handover settles transit separately,
+decays existing stock through the scheduled arrival, merges once, then applies
+later storage ticks. Time with the game closed does not advance spoilage.
+[Food persistence evidence](validation/food.md)
 
 New automatic quarry starts and terrain timer mutations wait while snapshot sources are held. The encoder releases sources as independent records become available, allowing gameplay to resume before disk synchronization. Accepted extraction/haul phase changes and warehouse-local transitions can continue against their frozen byte snapshot. Conflicting player edits remain pending. Ordinary waits can cancel capture safely; saving that falls sufficiently behind can prioritize completion with visible status. UI/rendering continue, but world-changing actions may wait. Actual disk errors cannot be solved by prioritization; unsaved state stays dirty for retry.
 
@@ -280,7 +295,7 @@ The exit drain includes submitted blueprint applications while their detached ad
 pending, and preserves their order with later mutations. A failed application resolves its
 command fence without publishing an instance.
 
-Saved player state includes identity, feet position, yaw, pitch, the material and revision of the one-slot inventory, and any accepted hand-crafting schedule. Inventory changes belong to authoritative transfers, including coherent construction fulfillment across the world-data inventory and simulation target owners, and are captured in the same snapshot. Movement checkpoints preserve the service-owned inventory. Velocity, climbing state, partial interaction holds, pending client predictions, and transient movement history are reset on startup. Formats 16–19 use inventory schema 1 (material only). Formats 20–22 write schema 2 with revision and craft schedule once either has a generation. Untouched legacy-equivalent players retain the compact schema 1 record. Legacy players restore revision zero with no accepted craft. Restored collision is checked against authoritative terrain before gameplay starts.
+Saved player state includes identity, feet position, yaw, pitch, the material and revision of the one-slot inventory, and any accepted hand-crafting schedule. Inventory changes belong to authoritative transfers, including coherent construction fulfillment across the world-data inventory and simulation target owners, and are captured in the same snapshot. Movement checkpoints preserve the service-owned inventory. Velocity, climbing state, partial interaction holds, pending client predictions, and transient movement history are reset on startup. Inventory schema 1 stores material only. Schema 2 stores the revision and craft schedule once either has a generation. Schema 3 also stores units and the spoilage anchor for a held food crate. Untouched legacy-equivalent players retain the compact schema 1 record. Legacy players restore revision zero with no accepted craft. Restored collision is checked against authoritative terrain before gameplay starts.
 
 ## Storage and ownership
 

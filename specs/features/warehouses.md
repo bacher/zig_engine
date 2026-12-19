@@ -62,9 +62,8 @@ historical context, not a requirement to restore them for warehouses.
 - [Simulation notes](../../docs/simulation-notes.md) require accepted deliveries to retain
   cargo and complete after an object stops. [WH-01 through WH-05](../../docs/simulation-open-questions.md#warehouse-contracts-and-logistics-follow-ups)
   track capacity, inventory, demand, lifecycle, and perishability. This spec resolves the
-  warehouse contracts. The planned [food extension](food.md#food-and-storage)
-  measures stock and promises in units. Its target is 4,000 per active pallet.
-  Stopped food warehouses continue local supply and spoilage.
+  ordinary warehouse contracts. Food warehouses use the unit and spoilage
+  rules below. [Food specification](food.md#food-and-storage)
 - [Persistence](../../docs/persistence.md) requires coherent world/inventory capture and
   permits rejection of incompatible development saves without migrations.
 - [Game vision](../../docs/game-vision.md#warehouses-and-material-orders) describes storage's
@@ -75,6 +74,26 @@ historical context, not a requirement to restore them for warehouses.
   contracts, not existing implementation.
 
 ## Requirements
+
+### Food storage
+
+Food warehouses store an aggregate balance in food units and pack full 1,000-unit
+crates before one remainder in ordinary pallet order. Every global 30-second
+boundary removes up to 50 units from each packed crate, then repacks the result.
+A fast manual withdrawal takes up to 1,000 surviving units. A deposit moves the
+entire surviving crate only when it fits after counting accepted reservations.
+
+For each active pallet, the target is 4,000 units and admission capacity is 6,000
+units, subject to physical capacity and existing commitments. Directed deliveries
+need at least a 500-unit deficit before the proposed payment, including edible
+promised arrivals. Normal balancing compares projected fill and the change in gap.
+A capacity reduction preserves incoming promises. Handover exchanges the edible
+reservation for stock at the scheduled boundary.
+
+All roles can pay local jobs from current stock using the fixed footprint across
+six levels. Stop closes automatic departures and incoming offers while preserving
+local payment, manual access, spoilage and accepted handovers. The management
+dialog shows exact units and the local coverage boundary. [Food specification](food.md)
 
 ### Pallets and creation
 
@@ -3094,7 +3113,7 @@ interests. Accepted cargo is never discarded to satisfy a cap.
   and local invalidation. No additional render representation choice blocks the initial feature.
 
 T19 remains the explicitly deferred evaluation of incremental object publication. Road-aware
-courier routing, finite-food payment and broader exceptional delivery policies remain separate
+courier routing and broader exceptional delivery policies remain separate
 features. First-version role dispatch and supplier selection are covered by the
 [warehouse balancing evidence](../../docs/validation/warehouse-balancing.md). The spec stays
 partially implemented while required broader validation remains open;

@@ -6,8 +6,8 @@ real designation and warehouse demand produce extraction, hauling and one stock
 handover, with recovery during either phase. Save format 15 introduced
 [immediate active-ledger retirement](completed-delivery-retirement.md); observation
 still receives the complete terminal payload from its own bounded derived index.
-NPC graphics, object task panels,
-pathfinding, axis order and finite food remain future work.
+Later food freight uses the same regional client boundary. NPC graphics,
+pathfinding and axis order remain future work. [Food acceptance evidence](food.md)
 
 ## Construction deliveries
 

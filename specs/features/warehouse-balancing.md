@@ -249,14 +249,15 @@ evaluating the design, measure dense layouts, topology changes and long-flight o
 cost, including clients that see only the middle of a flight. Keep the existing
 [haul-time formula](../../docs/simulation-notes.md#extraction-duration-travel-and-food),
 straight flight through terrain, and save/restore contracts. A horizontal 5,000 m journey
-between pickup and drop-off cells takes 2,500 simulation seconds. This release uses
-unlimited food. The [food extension](food.md#deliveries) retains these links and
-departure intervals. It checks projected edible arrivals and losses before dispatch,
-and applies the fill-gap test in units for normal neighbors.
+between pickup and drop-off cells takes 2,500 simulation seconds. Each accepted
+trip pays the directional food tariff at its sender. Food uses the same links and
+departure intervals with an edible arrival reservation. Its normal balancing check
+includes cargo removal, both endpoints' actual payment and the predicted edible
+arrival, and requires a smaller fill gap. [Food freight rules](food.md#deliveries)
 
 ## Out of Scope
 
-Road-aware routing, end-to-end orders through a chain, Retire evacuation, finite food,
+Road-aware routing, end-to-end orders through a chain, Retire evacuation,
 backpack upgrades and production mechanics. The roadless radius does not select a later road-network policy.
 
 ## Implementation and evidence

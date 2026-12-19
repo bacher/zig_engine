@@ -81,6 +81,7 @@ pub const Prepared = struct {
 };
 
 pub const Evaluation = union(enum) { ready: Prepared, retry: Time, blocked, shortage: payment.Shortage };
+pub const Shortfall = struct { offer: Offer, shortage: payment.Shortage };
 
 const Candidate = struct {
     offer: Offer,
@@ -187,7 +188,38 @@ fn economicsPossibleForLoad(threshold: food.Threshold, trip: geometry.Haul, unit
     };
 }
 
-pub fn evaluate(a: std.mem.Allocator, storage: *const warehouses.State, baskets: *const gatherer.State, now: Time, offer: Offer) !Evaluation {
+/// Recheck the retained route now. Inspection has no need to forecast future
+/// retry deadlines or search the sender's neighborhood for another route.
+pub fn inspectShortfall(storage: *const warehouses.State, baskets: *const gatherer.State, now: Time, offer: Offer) ?payment.Shortage {
+    const candidate = switch (departureCandidate(storage, baskets, now, offer)) {
+        .candidate => |value| value,
+        .blocked, .retry => return null,
+    };
+    if (!candidate.wantsTrip()) return null;
+    const load = candidate.intended(now) orelse return null;
+    const shape = offer.shape(storage).?;
+    const cost: payment.Cost = .{ .delivery = offer.route.haul.food };
+    const reason = payment.currentShortage(storage, baskets, now, shape, cost, load) orelse return null;
+    const arrival = scheduledArrival(now, offer.route.haul) orelse return null;
+    const fee: food.Units = .init(@intCast(cost.delivery));
+    const best = food.Shipment.project(load.crate, .{ .cost = fee, .external = fee }, now, arrival) catch return null;
+    if (!best.admits(candidate.threshold)) return null;
+
+    // Consider the smallest delivery that can meet the route's threshold.
+    // Even an otherwise profitable route may have too little room or fail
+    // pair balancing independently of the local balance.
+    const loss = cost.delivery + best.spoiled.count();
+    const minimum = switch (candidate.threshold) {
+        .majority => loss + 1,
+        .one_third => (loss + 1) / 2,
+    };
+    const from_cargo = @min(cost.delivery, best.delivered.?.units.count() - minimum);
+    const shipment = food.Shipment.project(load.crate, .{ .cost = fee, .external = .init(@intCast(cost.delivery - from_cargo)) }, now, arrival) catch return null;
+    if (candidate.admit(shipment, load.crate.units) == null) return null;
+    return reason;
+}
+
+fn departureCandidate(storage: *const warehouses.State, baskets: *const gatherer.State, now: Time, offer: Offer) union(enum) { candidate: Candidate, retry: Time, blocked } {
     const destination = storage.get(offer.destination) orelse return .blocked;
     if (destination.material != .food_crate or !destination.enabled or destination.active == 0) return .blocked;
     var candidate: Candidate = .{ .offer = offer, .destination = destination, .threshold = if (destination.role == .requesting) .one_third else .majority };
@@ -218,6 +250,15 @@ pub fn evaluate(a: std.mem.Allocator, storage: *const warehouses.State, baskets:
         },
     }
     candidate.settle(.at(now));
+    return .{ .candidate = candidate };
+}
+
+pub fn evaluate(a: std.mem.Allocator, storage: *const warehouses.State, baskets: *const gatherer.State, now: Time, offer: Offer) !Evaluation {
+    var candidate = switch (departureCandidate(storage, baskets, now, offer)) {
+        .candidate => |value| value,
+        .retry => |at| return .{ .retry = at },
+        .blocked => return .blocked,
+    };
     const load = candidate.intended(now) orelse return .blocked;
     if (!economicsPossibleForLoad(candidate.threshold, offer.route.haul, load.crate.units.count())) return .blocked;
     const shape = offer.shape(storage).?;
@@ -341,6 +382,7 @@ const Scan = struct {
     witness: ?balance.WitnessQuery = null,
     route: ?Offer = null,
     nearest: ?Offer = null,
+    shortfall: ?Shortfall = null,
     retry_at: ?Time = null,
     valid_until: ?Time = null,
 
@@ -676,7 +718,8 @@ pub const Scheduler = struct {
                 scan.valid_until = earlierDeadline(scan.valid_until, nextCrossing(now, offer.route.haul.milliseconds));
             },
             .retry => |deadline| scan.retry(deadline),
-            .blocked, .shortage => {},
+            .shortage => |reason| scan.shortfall = .{ .offer = offer, .shortage = reason },
+            .blocked => {},
         }
         return .done;
     }
@@ -688,12 +731,17 @@ pub const Scheduler = struct {
         if (scan.query.generation != storage.balance_topology.generation) return .invalidated;
         if (scan.route != null) {
             const previous = scan.nearest;
+            const previous_shortfall = scan.shortfall;
             const result = try self.stepRoute(scan, a, now, context, check);
             if (result != .done) return result;
             if (alternative_to != null and scan.nearest != null) return .done;
             if (previous) |selected| {
                 if (scan.nearest == null or !self.betterDestination(storage, now, scan.nearest.?, selected)) scan.nearest = selected;
             }
+            if (previous_shortfall) |selected| if (scan.shortfall) |current| {
+                if (!current.offer.destination.eql(selected.offer.destination) and
+                    !self.betterDestination(storage, now, current.offer, selected.offer)) scan.shortfall = selected;
+            };
             return .pending;
         }
         switch (scan.query.step()) {
@@ -725,7 +773,7 @@ pub const Scheduler = struct {
         return .pending;
     }
 
-    fn match(self: *Scheduler, a: std.mem.Allocator, storage: *const warehouses.State, baskets: *const gatherer.State, now: Time, context: anytype, comptime check: anytype, comptime submit: anytype) !void {
+    fn match(self: *Scheduler, a: std.mem.Allocator, storage: *const warehouses.State, baskets: *const gatherer.State, now: Time, context: anytype, comptime check: anytype, comptime submit: anytype, comptime note_shortfall: anytype) !void {
         const scan = &self.scan.?;
         switch (try self.stepScan(scan, a, storage, baskets, now, null, context, check)) {
             .pending => {},
@@ -737,6 +785,7 @@ pub const Scheduler = struct {
             .done => {
                 const completed = scan.*;
                 self.scan = null;
+                try note_shortfall(context, completed.id, if (completed.nearest == null) completed.shortfall else null);
                 if (completed.nearest) |candidate| {
                     // Earlier checks may have evaluated a still preferable
                     // receiver on the other side of its next retry boundary.
@@ -865,7 +914,7 @@ pub const Scheduler = struct {
         }
     }
 
-    pub fn run(self: *Scheduler, a: std.mem.Allocator, storage: *const warehouses.State, baskets: *const gatherer.State, now: Time, quota: usize, context: anytype, comptime check: anytype, comptime submit: anytype) !void {
+    pub fn run(self: *Scheduler, a: std.mem.Allocator, storage: *const warehouses.State, baskets: *const gatherer.State, now: Time, quota: usize, context: anytype, comptime check: anytype, comptime submit: anytype, comptime note_shortfall: anytype) !void {
         for (0..quota) |_| {
             if (!self.ready(now)) return;
             self.stats.examinations += 1;
@@ -908,7 +957,7 @@ pub const Scheduler = struct {
                 try self.discover(a, storage, baskets);
             } else if (self.scan != null) {
                 const starts = self.stats.starts;
-                try self.match(a, storage, baskets, now, context, check, submit);
+                try self.match(a, storage, baskets, now, context, check, submit, note_shortfall);
                 if (self.stats.starts != starts) return;
             } else if (self.pending.pop()) |id| {
                 try self.begin(a, storage, baskets, id, now);
@@ -956,6 +1005,8 @@ fn testOffer(storage: *const warehouses.State, source: warehouses.Record, destin
         .proof = .{ .source = source.identity, .destination = destination.identity, .generation = storage.balance_topology.generation },
     };
 }
+
+fn ignoreShortfall(_: anytype, _: Identity, _: ?Shortfall) !void {}
 
 test "food freight uses wrapped center radius but the fastest canonical side cell" {
     const size = test_world;
@@ -1089,14 +1140,14 @@ test "food freight scheduler keeps a selected stopped basket and sleeps until a 
     var context: Test = .{ .storage = &storage, .baskets = &baskets };
     for (0..64) |_| {
         if (!scheduler.ready(.{})) break;
-        try scheduler.run(allocator, &storage, &baskets, .{}, 1, &context, Test.check, Test.submit);
+        try scheduler.run(allocator, &storage, &baskets, .{}, 1, &context, Test.check, Test.submit, ignoreShortfall);
     }
     const sender = object(1, .{ .basket = id });
     try std.testing.expect(scheduler.waiting.contains(sender));
     try std.testing.expect(!scheduler.ready(.{}));
     context.allowed = true;
     scheduler.wakeFood(sender);
-    try scheduler.run(allocator, &storage, &baskets, .{}, 1, &context, Test.check, Test.submit);
+    try scheduler.run(allocator, &storage, &baskets, .{}, 1, &context, Test.check, Test.submit, ignoreShortfall);
     try std.testing.expectEqual(1, scheduler.stats.starts);
 }
 
@@ -1209,14 +1260,14 @@ test "food freight prefers a ready provider at a normal receiver" {
     for (0..64) |_| {
         if (!scheduler.ready(.{})) break;
         const before = scheduler.stats.examinations;
-        try scheduler.run(allocator, &storage, &baskets, .{}, 1, &context, Test.check, Test.submit);
+        try scheduler.run(allocator, &storage, &baskets, .{}, 1, &context, Test.check, Test.submit, ignoreShortfall);
         try std.testing.expectEqual(1, scheduler.stats.examinations - before);
     }
     try std.testing.expect(!scheduler.ready(.{}));
     try std.testing.expect(scheduler.waiting.get(provider.identity).?.destination.eql(receiver.identity));
     try std.testing.expect(!scheduler.waiting.contains(normal_source.identity));
     const before = scheduler.stats.examinations;
-    try scheduler.run(allocator, &storage, &baskets, .{}, 512, &context, Test.check, Test.submit);
+    try scheduler.run(allocator, &storage, &baskets, .{}, 512, &context, Test.check, Test.submit, ignoreShortfall);
     try std.testing.expectEqual(before, scheduler.stats.examinations);
 }
 
@@ -1247,16 +1298,16 @@ test "food freight rotates among eligible requesters only after acceptance" {
     defer scheduler.deinit(allocator);
     try scheduler.rebuild(allocator, &storage, &baskets);
     var context: Test = .{ .storage = &storage, .baskets = &baskets };
-    try scheduler.run(allocator, &storage, &baskets, .{}, 128, &context, Test.check, Test.submit);
+    try scheduler.run(allocator, &storage, &baskets, .{}, 128, &context, Test.check, Test.submit, ignoreShortfall);
     try std.testing.expect(context.selected.?.eql(first.identity));
     try std.testing.expectEqual(null, scheduler.requester_turns.get(source.identity));
     scheduler.wakeFood(source.identity);
     context.attempt = .accepted;
-    try scheduler.run(allocator, &storage, &baskets, .{}, 128, &context, Test.check, Test.submit);
+    try scheduler.run(allocator, &storage, &baskets, .{}, 128, &context, Test.check, Test.submit, ignoreShortfall);
     try std.testing.expect(context.selected.?.eql(first.identity));
     try std.testing.expect(scheduler.requester_turns.get(source.identity).?.eql(first.identity));
     context.attempt = .food_pending;
-    try scheduler.run(allocator, &storage, &baskets, .{}, 128, &context, Test.check, Test.submit);
+    try scheduler.run(allocator, &storage, &baskets, .{}, 128, &context, Test.check, Test.submit, ignoreShortfall);
     try std.testing.expect(context.selected.?.eql(second.identity));
     try std.testing.expect(scheduler.requester_turns.get(source.identity).?.eql(first.identity));
 }
@@ -1301,7 +1352,7 @@ test "food freight resolves receiver preference before the first dispatch even a
         for (0..256) |_| {
             try std.testing.expect(scheduler.ready(.{}));
             const before = scheduler.stats.examinations;
-            try scheduler.run(allocator, &storage, &baskets, .{}, 1, &context, Test.check, Test.submit);
+            try scheduler.run(allocator, &storage, &baskets, .{}, 1, &context, Test.check, Test.submit, ignoreShortfall);
             try std.testing.expectEqual(1, scheduler.stats.examinations - before);
             if (context.accepted != null) break;
             if (context.offered) |sender| {
@@ -1346,7 +1397,7 @@ test "food freight skips a preferred sender already dispatching to a better rece
     var context: Test = .{ .storage = &storage, .baskets = &baskets };
     for (0..256) |_| {
         if (context.accepted != null) break;
-        try scheduler.run(allocator, &storage, &baskets, .{}, 1, &context, Test.check, Test.submit);
+        try scheduler.run(allocator, &storage, &baskets, .{}, 1, &context, Test.check, Test.submit, ignoreShortfall);
     }
     const accepted = context.accepted orelse return error.MissingDelivery;
     try std.testing.expect(accepted.origin.warehouse.eql(first.identity));
@@ -1390,7 +1441,7 @@ test "food freight refreshes sender preference when a better destination becomes
         try scheduler.enqueue(allocator, source.identity);
         for (0..256) |_| {
             if (context.chosen != null) break;
-            try scheduler.run(allocator, &storage, &baskets, context.now, 1, &context, Test.check, Test.submit);
+            try scheduler.run(allocator, &storage, &baskets, context.now, 1, &context, Test.check, Test.submit, ignoreShortfall);
         }
         const held = context.chosen orelse return error.MissingOffer;
         try std.testing.expect(held.destination.eql(fallback.identity));
@@ -1404,11 +1455,86 @@ test "food freight refreshes sender preference when a better destination becomes
         scheduler.wakeFood(source.identity);
         for (0..256) |_| {
             if (context.chosen != null) break;
-            try scheduler.run(allocator, &storage, &baskets, context.now, 1, &context, Test.check, Test.submit);
+            try scheduler.run(allocator, &storage, &baskets, context.now, 1, &context, Test.check, Test.submit, ignoreShortfall);
         }
         const accepted = context.chosen orelse return error.MissingDelivery;
         try std.testing.expectEqual(1, scheduler.stats.starts);
         try std.testing.expect(accepted.origin.warehouse.eql(source.identity));
         try std.testing.expect(accepted.destination.eql(target.identity));
+    }
+}
+
+test "food freight opens basket export at eighty percent and requires exactly five hundred units" {
+    var storage: warehouses.State = .init(1, test_world);
+    defer storage.deinit(allocator);
+    var baskets: gatherer.State = .{};
+    defer baskets.deinit(allocator);
+    const pos: geometry.Cell = .{ 20, 20, 40 };
+    const id = try placeBasket(&baskets, pos, .{}, .{
+        .id = 0,
+        .position = pos,
+        .units = .init(499),
+        .progress_basis = 60,
+        .cycle_seconds = 60,
+    });
+    const receiver = try placeWarehouse(&storage, .{ 30, 20, 40 }, .normal, 0);
+    const offer: Offer = .{ .origin = .{ .basket = id }, .destination = receiver.identity, .route = basketRoute(test_world, pos, receiver.geometry).? };
+    const just_before: Time = .{ .milliseconds = 47_999, .sub_ms_ns = 999_999 };
+    const eligible: Time = .{ .milliseconds = 48_000 };
+
+    try std.testing.expect((try evaluate(allocator, &storage, &baskets, just_before, offer)) == .blocked);
+    try std.testing.expect((try evaluate(allocator, &storage, &baskets, eligible, offer)) == .blocked);
+    try std.testing.expectEqual(499, baskets.get(id).?.units.count());
+
+    baskets.records.getPtr(id).?.record.units = .init(500);
+    const early = try evaluate(allocator, &storage, &baskets, just_before, offer);
+    try std.testing.expect(early == .retry);
+    try std.testing.expectEqual(eligible, early.retry);
+    const at_threshold = try evaluate(allocator, &storage, &baskets, eligible, offer);
+    try std.testing.expect(at_threshold == .ready);
+    var prepared = at_threshold.ready;
+    defer prepared.payment.deinit(allocator);
+    try std.testing.expectEqual(500, prepared.payment.load.?.crate.units.count());
+    try std.testing.expectEqual(482, prepared.shipment.delivered.?.units.count());
+    try std.testing.expectEqual(500, baskets.get(id).?.units.count());
+    try std.testing.expectEqual(food.Units.zero, storage.get(receiver.identity).?.food_incoming);
+}
+
+test "food freight can use a stopped basket sixty metres from the full sending warehouse with any active count" {
+    var storage: warehouses.State = .init(1, test_world);
+    defer storage.deinit(allocator);
+    var baskets: gatherer.State = .{};
+    defer baskets.deinit(allocator);
+    const layout = try warehouses.Geometry.fromMinimum(test_world, .{ 80, 40, 40 }, .{ 5, 5 });
+    const sender = try storage.registerWithRole(allocator, layout, .food_crate, .providing);
+    const payer: geometry.Cell = .{ 20, 42, 40 };
+    const id = try placeBasket(&baskets, payer, .{}, .{
+        .id = 0,
+        .position = payer,
+        .units = .init(500),
+        .enabled = false,
+    });
+    const receiver = try placeWarehouse(&storage, .{ 105, 42, 40 }, .requesting, 0);
+    const source_shape: coverage.Shape = .warehouse(test_world, layout);
+    try std.testing.expect(!coverage.Shape.point(layout.origin).covers(test_world[0], .point(payer)));
+    try std.testing.expect(source_shape.covers(test_world[0], .point(payer)));
+    try std.testing.expect(!source_shape.covers(test_world[0], .point(.{ payer[0] - 1, payer[1], payer[2] })));
+
+    const record = storage.getPtr(sender.identity).?;
+    try record.putFood(try .init(.init(1000)), .zero);
+    for ([_]u8{ 25, 1, 0 }) |active| {
+        const before = record.*;
+        _ = try record.setActive(active);
+        storage.warehouseChanged(before);
+        const offer = try testOffer(&storage, record.*, receiver);
+        const evaluation = try evaluate(allocator, &storage, &baskets, .{}, offer);
+        try std.testing.expect(evaluation == .ready);
+        var prepared = evaluation.ready;
+        defer prepared.payment.deinit(allocator);
+        try std.testing.expectEqual(offer.route.haul.food, prepared.shipment.payment.external.count());
+        try std.testing.expectEqual(1000, prepared.shipment.departing.units.count());
+        try std.testing.expectEqual(2, prepared.payment.debits.items.len);
+        try std.testing.expectEqualDeep(payment.Source{ .basket = id }, prepared.payment.debits.items[1].source);
+        try std.testing.expectEqual(offer.route.haul.food, prepared.payment.debits.items[1].units.count());
     }
 }

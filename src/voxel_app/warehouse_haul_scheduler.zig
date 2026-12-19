@@ -887,6 +887,12 @@ pub const Scheduler = struct {
         if (!record.identity.eql(identity) or self.nodes[slot].queue != .food) return;
         self.wake(slot);
     }
+
+    pub fn foodStockChanged(self: *Scheduler, source: Identity) void {
+        if (self.stock_verifier) |verifier| {
+            if (verifier.candidate.start.source.eql(source)) self.stock_verifier = null;
+        }
+    }
     pub fn currentError(self: *const Scheduler) ?anyerror {
         const head = self.queues[@backingInt(Wait.failed)].head;
         return if (head != nil) self.nodes[head].failure else null;

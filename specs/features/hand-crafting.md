@@ -35,9 +35,10 @@ pause independently of rendering. [Player interaction](../../src/voxel_app/playe
   | Log (`tree_trunk`) | Planks (`planks`) | 10 s |
   | Log (`tree_trunk`) | Toolbox | 20 s |
   | Planks (`planks`) | Pallet | 10 s |
+  | Planks (`planks`) | Basket | 20 s |
 
-  The planned [food extension](food.md#gathering) adds a second choice for planks.
-  One block makes one basket in 20 world seconds under the same hand-slot rules.
+  Committed placement on real floor registers a gatherer's hut.
+  [Gathering rules](food.md#gathering)
 
 - R2. A fresh `F` press in ordinary player control opens the crafting dialog for the carried
   material. With empty hands, show the action error `You need a block in your hands to craft.`

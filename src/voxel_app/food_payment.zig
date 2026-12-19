@@ -59,6 +59,25 @@ pub fn canPay(warehouses: *const storage.State, baskets: *const gatherers.State,
     return false;
 }
 
+/// Inspect an already selected job without allocating or staging any debits.
+pub fn currentShortage(warehouses: *const storage.State, baskets: *const gatherers.State, now: food.Time, location: coverage.Shape, cost: Cost, load: ?Load) ?Shortage {
+    var sources = Sources.init(warehouses, baskets, now, location);
+    const from_cargo = if (load) |cargo| cargo.crate.units.count() - 1 else 0;
+    var found_origin = load == null;
+    var available: u64 = 0;
+    while (sources.next()) |source| {
+        var units = source.expected.count();
+        if (load) |cargo| if (source.source.eql(cargo.origin)) {
+            units -= cargo.crate.units.count();
+            found_origin = true;
+        };
+        available += units;
+        if (available + from_cargo >= cost.total()) return null;
+    }
+    if (!found_origin or sources.arrival_pending or available + from_cargo >= cost.total()) return null;
+    return .{ .cost = cost, .available = available };
+}
+
 const Sources = struct {
     warehouses: *const storage.State,
     baskets: *const gatherers.State,
