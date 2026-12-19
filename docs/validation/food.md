@@ -1,13 +1,15 @@
 # Food acceptance evidence
 
-The normal build completed all 50 steps. The CPU suite passed 11,084 tests with
-34 skipped across 118 build steps.
-The food-filtered application run passed all 111 tests. The headless GPU suite
-passed 144 with two skipped. The application tests drive the game's input,
-dialog, replica and render-preparation code. Interactive live play remains unverified.
-The later ReleaseSafe workload and freight check completed all 44 build steps.
-The food-filtered authority, payment, construction and haul scheduler targets
-also passed after extending the mixed save test and correcting material rotation.
+The final normal build completed all 50 steps. The latest broad CPU run completed
+all 118 steps with 10,920 tests passed and 34 skipped. An earlier run reported
+11,084 passed and 34 skipped. Reported test totals vary with cache reuse.
+
+The final food-filtered application, authority, payment and warehouse haul run
+passed all 279 tests. An earlier food-filtered application run passed all 111
+tests. The headless GPU suite passed 144 with two skipped. The ReleaseSafe
+workload and freight check completed all 44 build steps. The application tests
+drive the game's input, dialog, replica and render-preparation code. Interactive
+live play remains unverified.
 
 ```sh
 zig build -j5
@@ -15,10 +17,12 @@ zig build test test-food test-gatherers test-app test-warehouse test-warehouse-c
   test-world-service test-persistence test-regional-observation test-quarry-supply test-quarry-scheduler \
   test-construction-scheduler test-warehouse-haul-scheduler test-food-payment test-food-freight \
   test-construction-client test-construction-geometry -j6
+zig build test-app test-world-service test-food-payment test-warehouse-haul-scheduler -Dtest-filter=food -j5
 zig build test-app -Dtest-filter=food
 zig build test-gpu
 zig build test-food-workload test-food-freight -Doptimize=ReleaseSafe -j3 --summary all
 zig build test-world-service test-food-payment test-construction-scheduler test-warehouse-haul-scheduler -Dtest-filter=food -j3
+zig build test-world-service -Dtest-filter='gatherer stopped basket' -j3
 ```
 
 The table maps the [food acceptance criteria](../../specs/features/food.md#acceptance-criteria)

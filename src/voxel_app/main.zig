@@ -1655,7 +1655,7 @@ const Game = struct {
         if (projected.remaining_ms) |ms| {
             zgui.text("{d:.1} world seconds remaining", .{@as(f64, @floatFromInt(ms)) / 1000});
         } else zgui.textUnformatted(if (enabled) "Stalled" else "Stopped");
-        if (enabled and dialog.pending == null) {
+        if (dialog.pending == null) {
             const identity = dialog.target.identity;
             if (game.foodWait(.{ .world_session = identity.world_session, .kind = .gatherer, .id = identity.id, .lifetime = identity.id }, true)) |wait| drawFoodWait(wait);
         }
@@ -6610,6 +6610,54 @@ test "food wait UI ignores an earlier inspection and draws current construction 
     game.receiveFoodWaitResponses();
     HandCraftUITest.frame(game);
     try HandCraftUITest.expectDrawnText("Nearby quarries", .{ 1, 1, 1, 1 }, "Nearby quarries\nDiscovered quarries within 30 m of their bounds.\nStop prevents new work. Accepted work finishes.\nClaims stay reserved; manual mining remains available.\nClose (Esc / Shift+G)\nQuarry #7: Enabled\nAt 40, 40, 40; size 1 x 1 x 1\nWaiting for food\nRequired total   70 units\nAvailable nearby   55 units\nMining   30 units\nDelivery   40 units\nStop automatic work", 16);
+}
+
+test "food wait UI displays the authority's freight shortage for a stopped basket" {
+    const allocator = std.testing.allocator;
+    HandCraftUITest.initGUI();
+    defer zgui.deinit();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    try fixture.preparePlayerToolTest();
+    fixture.changeToolMaterial(.basket);
+    const game = &fixture.game;
+    const cell = StreamingTest.toolTarget();
+    const coords, _ = world_module.splitBlockCoords(cell);
+    var service: WorldDataService = .{ .world_session = 91, .layout = &test_layout, .io = std.testing.io, .allocator = allocator, .worker = undefined, .worker_state = undefined };
+    defer service.requests.items.deinit(allocator);
+    var client: world_data_service.Client = .{ .service = &service, .client_session = 12 };
+    defer client.food_wait_responses.items.deinit(allocator);
+    game.world_client = &client;
+    {
+        const snapshots = try allocator.dupe(gatherer_stream.Snapshot, &.{.{
+            .identity = .{ .world_session = service.world_session, .id = 5 },
+            .record = .{ .id = 5, .position = cell, .enabled = false, .units = .init(500) },
+            .time = .{},
+        }});
+        errdefer allocator.free(snapshots);
+        try std.testing.expect(try game.world.?.gatherers.install(allocator, game.layout().encodeChunkCoords(coords), 1, 1, snapshots));
+    }
+    handleMouseButtonPress(game, .{ .button = .right, .mods = .{} });
+    try std.testing.expectEqual(cell, game.gatherer_dialog.?.target.aim_cell);
+    game.gatherer_dialog.?.pending = .{ .request_id = 100 };
+    HandCraftUITest.frame(game);
+    try std.testing.expectEqual(0, service.requests.items.items.len);
+    game.gatherer_dialog.?.pending = null;
+
+    HandCraftUITest.frame(game);
+    try std.testing.expectEqual(1, service.requests.items.items.len);
+    const inspection = service.requests.items.items[0].inspect_food_wait;
+    try std.testing.expectEqual(ObjectIdentity{ .world_session = 91, .kind = .gatherer, .id = 5, .lifetime = 5 }, inspection.object);
+    try client.food_wait_responses.items.append(allocator, .{
+        .request_id = inspection.request_id,
+        .object = inspection.object,
+        .wait = .{ .kind = .food_freight, .shortage = .{ .cost = .{ .delivery = 600 }, .available = 500 } },
+    });
+    game.receiveFoodWaitResponses();
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    try HandCraftUITest.expectDrawnText("Gatherer's hut", .{ 1, 1, 1, 1 }, "Gatherer's hut\nFood   500/1000\nEfficiency   0.00%\nExpected yield   0.0 per world minute\nHarvest progress\n0%\nStopped\nWaiting for food\nRequired total   600 units\nAvailable nearby   500 units\nDelivery   600 units\nEnable\nUnregister\nTake food\nClose", 16);
 }
 
 test "hand crafting real F and ImGui clicks select recipes cancel escape and show progress" {

@@ -167,6 +167,7 @@ pub const Entry = struct {
     ready_arrival: ?struct { due: Time, food_generation: u64 } = null,
     freight_bucket_index: ?usize = null,
     freight_queue: enum { idle, ready, capacity, retry, food, failed } = .idle,
+    freight_food_wait_serial: u64 = 0,
     freight_node: std.DoublyLinkedList.Node = .{},
     freight_deadline_index: ?usize = null,
 };

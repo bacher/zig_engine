@@ -206,7 +206,7 @@ pub const Scheduler = struct {
     finished_offer_scan: ?FinishedOfferScan = null,
     by_id: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     free: std.ArrayList(u32) = .empty,
-    queues: [6]Queue = @splat(.{}),
+    queues: [std.enums.values(Wait).len]Queue = @splat(.{}),
     offers: Queue = .{},
     wakes: Queue = .{},
     deadlines: std.ArrayList(u32) = .empty,
@@ -892,6 +892,10 @@ pub const Scheduler = struct {
         if (self.stock_verifier) |verifier| {
             if (verifier.candidate.start.source.eql(source)) self.stock_verifier = null;
         }
+        // A restarted rotation may reach this sender before its ordinary
+        // food wake is drained. Expose it now; the shared turn still checks
+        // the route, cooldown and complete payment before committing.
+        self.wakeFood(source);
     }
     pub fn currentError(self: *const Scheduler) ?anyerror {
         const head = self.queues[@backingInt(Wait.failed)].head;

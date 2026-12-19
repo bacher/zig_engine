@@ -242,8 +242,8 @@ pub const State = struct {
     /// the accepted operation's reason even if several routes share this shape.
     pub fn clearShortageAt(self: *State, work: Work, shape: coverage.Shape, operation: Operation) void {
         const location = self.locations.get(.{ .work = work, .shape = shape }) orelse return;
-        const blocked = location.pending orelse return;
-        if (std.meta.eql(blocked.operation, operation)) location.pending = null;
+        const blocked = if (location.pending) |*pending_work| pending_work else return;
+        if (std.meta.eql(blocked.operation, operation)) blocked.shortage = null;
     }
 
     fn unlink(self: *State, watch: *Watch) void {

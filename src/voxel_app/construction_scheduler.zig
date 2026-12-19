@@ -73,6 +73,8 @@ const Target = struct {
     failure: ?anyerror = null,
     opportunity_previous: u32 = nil,
     opportunity_next: u32 = nil,
+    food_source_id: u64 = 0,
+    food_source_lifetime: u64 = 0,
 };
 const Site = struct {
     identity: jobs.Identity,
@@ -426,7 +428,7 @@ pub const Scheduler = struct {
         const site = &self.sites.items[slot];
         if (!site.identity.eql(candidate.start.site) or ordinal >= site.discovered or site.targets[ordinal].index != candidate.start.cell_index) return result;
         self.stats.attempts +|= 1;
-        const applied = self.applyAttempt(a, candidate.target_ref, result);
+        const applied = self.applyAttempt(a, candidate.target_ref, candidate.start.source, result);
         if (result != .capacity) self.refreshSite(slot);
         return applied;
     }
@@ -556,6 +558,7 @@ pub const Scheduler = struct {
         }
         if (was_failed and self.failed.getPtr(entry.dependency).?.queue.head == none) self.reportDependency(entry.dependency, false);
         entry.wait = wait;
+        if (wait != .food) entry.food_source_id = 0;
         entry.previous = none;
         entry.next = none;
         if (self.queueFor(ref)) |queue| {
@@ -611,6 +614,47 @@ pub const Scheduler = struct {
     pub fn targetWaitingForFood(self: *const Scheduler, instance: runtime.Instance, index: u32, chunk: u32) bool {
         const ref = self.reference(instance, index, chunk) orelse return false;
         return self.sites.items[@intCast(ref >> 32)].targets[@as(u32, @truncate(ref))].wait == .food;
+    }
+
+    pub const FoodWaitCursor = struct {
+        material: usize = 0,
+        next: u64 = none,
+        serial: u64 = 0,
+    };
+    pub const FoodWaitCandidate = struct {
+        index: u32,
+        material: Material,
+        source: jobs.Identity,
+    };
+    pub const FoodWaitStep = union(enum) { pending, done, candidate: FoodWaitCandidate };
+
+    /// Find another real shortage when the selected target no longer waits.
+    /// Each step reads at most one entry from a material's existing food queue.
+    pub fn stepFoodWait(self: *const Scheduler, object: jobs.Identity, cursor: *FoodWaitCursor) FoodWaitStep {
+        const slot = self.by_site.get(object.id) orelse return .done;
+        const site = &self.sites.items[slot];
+        if (!site.identity.eql(object) or site.complete or cursor.material >= material_count) return .done;
+        const ref = if (cursor.next != none) current: {
+            const saved = site.targets[@as(u32, @truncate(cursor.next))];
+            if (saved.wait == .food and saved.serial == cursor.serial) break :current cursor.next;
+            break :current site.food[cursor.material].head;
+        } else site.food[cursor.material].head;
+        if (ref == none) {
+            cursor.material += 1;
+            cursor.next = none;
+            return .pending;
+        }
+        const target_entry = site.targets[@as(u32, @truncate(ref))];
+        cursor.next = target_entry.next;
+        if (cursor.next != none) {
+            cursor.serial = site.targets[@as(u32, @truncate(cursor.next))].serial;
+        } else cursor.material += 1;
+        if (target_entry.food_source_id == 0) return .pending;
+        return .{ .candidate = .{
+            .index = target_entry.index,
+            .material = target_entry.material,
+            .source = .{ .world_session = object.world_session, .kind = .warehouse, .id = target_entry.food_source_id, .lifetime = target_entry.food_source_lifetime },
+        } };
     }
 
     pub fn targetChanged(self: *Scheduler, instance: runtime.Instance, index: u32, chunk: u32, fulfilled: bool) void {
@@ -976,10 +1020,10 @@ pub const Scheduler = struct {
         const result: Attempt = start(context, request);
         site.pending_stock = if (result == .stock_pending) .{ .target_ref = ref, .source = source } else null;
         if (result != .stock_pending and result != .stock_dispatched and result != .stock_reselect) self.stats.attempts +|= 1;
-        return self.applyAttempt(a, ref, result);
+        return self.applyAttempt(a, ref, source, result);
     }
 
-    fn applyAttempt(self: *Scheduler, a: std.mem.Allocator, ref: u64, result: Attempt) Attempt {
+    fn applyAttempt(self: *Scheduler, a: std.mem.Allocator, ref: u64, source: jobs.Identity, result: Attempt) Attempt {
         const slot: u32 = @intCast(ref >> 32);
         const site = &self.sites.items[slot];
         const entry = self.target(ref);
@@ -996,7 +1040,11 @@ pub const Scheduler = struct {
                 site.awake.unset(materialIndex(entry.material));
             },
             .no_slot => site.full = true,
-            .no_food, .food_pending => self.moveTarget(ref, .food),
+            .no_food, .food_pending => {
+                entry.food_source_id = if (result == .no_food) source.id else 0;
+                entry.food_source_lifetime = source.lifetime;
+                self.moveTarget(ref, .food);
+            },
             .capacity => {
                 self.stats.capacity_blocks +|= 1;
                 self.moveSite(slot, .capacity);
