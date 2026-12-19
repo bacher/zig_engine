@@ -1384,6 +1384,9 @@ pub const WorldDataService = struct {
     warehouse_discovery_revision: u64 = 0,
     workbench_discovery_revision: u64 = 0,
     gatherer_revision: u64 = 0,
+    /// Independently bounded so a complete dense gatherer chunk can publish
+    /// under a small construction publication budget.
+    gatherer_publication_budget: ?*PublicationBudget = null,
     construction_publication_budget: ?*PublicationBudget = null,
     construction_publication_wakeup: bool = false,
     outstanding_construction_controls: std.atomic.Value(usize) = .init(0),
@@ -2152,6 +2155,7 @@ pub const WorldDataService = struct {
         self.requests.mutex.unlock(self.io);
         self.worker.await(self.io);
         if (self.construction_publication_budget) |publication| publication.detach();
+        if (self.gatherer_publication_budget) |publication| publication.detach();
         for (self.blueprint_retired.items) |task| {
             if (task.future) |*future| future.await(self.io);
             self.allocator.destroy(task);
@@ -2197,6 +2201,7 @@ pub const WorldDataService = struct {
         self.blueprint_journal.deinit(self.allocator);
         self.construction_publications.deinit(self.allocator);
         if (self.construction_publication_budget) |publication| publication.release();
+        if (self.gatherer_publication_budget) |publication| publication.release();
         self.blueprint_road_queue.deinit(self.allocator);
         for (self.construction_work.items) |*work| work.workbenches.deinit(self.allocator);
         self.construction_work.deinit(self.allocator);
@@ -4308,7 +4313,11 @@ pub const WorldDataService = struct {
             };
             if (combined) |response| if (response.gatherer_refs != null) continue;
             const bytes = records.len * @sizeOf(gatherer_stream.Snapshot);
-            const publication = self.construction_publication_budget;
+            if (bytes != 0 and self.gatherer_publication_budget == null) {
+                const maximum_chunk = format.cell_count * @sizeOf(gatherer_stream.Snapshot);
+                self.gatherer_publication_budget = try PublicationBudget.create(self.allocator, self.io, maximum_chunk, self, wakeConstructionPublication);
+            }
+            const publication = if (bytes == 0) null else self.gatherer_publication_budget;
             if (publication) |budget| try budget.reserve(bytes);
             errdefer if (publication) |budget| budget.releaseBytes(bytes);
             const refs = try self.allocator.alloc(gatherer_stream.Snapshot, records.len);
@@ -7441,27 +7450,31 @@ pub const WorldDataService = struct {
     /// largest legal metadata scratch. A fill can additionally dirty its target
     /// chunk. No chunk or journal scan is needed here.
     fn blueprintJournalAllowance(self: *const WorldDataService) !usize {
-        return self.blueprintJournalTerrainAllowance(1);
+        return self.blueprintJournalTerrainAllowance(1, 0);
     }
 
-    fn blueprintJournalTerrainAllowance(self: *const WorldDataService, additional_chunks: usize) !usize {
+    fn blueprintJournalTerrainAllowance(self: *const WorldDataService, additional_chunks: usize, additional_gatherers: usize) !usize {
         const sources = @min(self.limits.manifest_entries, try std.math.add(usize, self.worker_state.modified_chunks.count(), additional_chunks));
-        const overhead = try self.captureWorkingOverhead(sources, persistence.maximumScratchBound());
+        var overhead = try self.captureAdmissionOverhead(sources, persistence.maximumScratchBound(), additional_gatherers);
+        if (additional_gatherers != 0) {
+            overhead = try std.math.add(usize, overhead, try self.warehouseCaptureWorkingBytes());
+            overhead = try std.math.add(usize, overhead, try zoneCaptureWorkingBytes(try self.currentZoneCapturePlan()));
+        }
         return self.limits.working_bytes -| self.limits.output_bytes -| overhead;
     }
 
     /// Constant-time journal admission precedes terrain/inventory changes. Never
     /// inspect writer-owned persisted state or rescan the journal on a fill.
     fn reserveBlueprintJournal(self: *WorldDataService, operation: blueprint_wire.Op) !void {
-        return self.reserveBlueprintJournalWithTerrain(operation, 1);
+        return self.reserveBlueprintJournalWithTerrain(operation, 1, 0);
     }
 
-    fn reserveBlueprintJournalWithTerrain(self: *WorldDataService, operation: blueprint_wire.Op, additional_chunks: usize) !void {
+    fn reserveBlueprintJournalWithTerrain(self: *WorldDataService, operation: blueprint_wire.Op, additional_chunks: usize, additional_gatherers: usize) !void {
         if (self.store == null) return;
         const limits = self.store.?.limits.blueprints;
         var one: blueprint_wire.PrepareSummary = .{};
         try self.addBlueprintSummary(&one, operation);
-        const allowance = try self.blueprintJournalTerrainAllowance(additional_chunks);
+        const allowance = try self.blueprintJournalTerrainAllowance(additional_chunks, additional_gatherers);
         const initial_capacity = std.ArrayList(blueprint_wire.Op).growCapacity(1);
         if (one.operation_count > limits.max_operations or one.encoded_bytes > limits.max_changes_bytes or
             (operation == .definition and operation.definition.cells.len > limits.max_cells) or
@@ -8262,7 +8275,7 @@ pub const WorldDataService = struct {
         const proposed = prepared.publication.instance;
         if (self.worker_state.zones.intersects(.{ .min = proposed.origin, .size = blueprint.rotatedSize(task.definition.size, proposed.rotation) })) return error.Overlap;
         try self.checkClaimedBlueprintTargets(task.definition, proposed);
-        try self.reserveBlueprintJournalWithTerrain(.{ .instance = .{ .id = proposed.id, .definition_id = proposed.definition_id, .owner = proposed.owner, .origin = proposed.origin, .rotation = proposed.rotation } }, additional_chunks);
+        try self.reserveBlueprintJournalWithTerrain(.{ .instance = .{ .id = proposed.id, .definition_id = proposed.definition_id, .owner = proposed.owner, .origin = proposed.origin, .rotation = proposed.rotation } }, additional_chunks, gatherer_slots);
         var native = try self.constructionWindow(0);
         state.reservePublication(native.allocator(), self.layout, &prepared.publication) catch |err| {
             if (native.rejected) return error.Capacity;
@@ -8624,7 +8637,7 @@ pub const WorldDataService = struct {
         }
         const revision = try std.math.add(u64, chunk.chunk_revision, 1);
         const transfer: blueprint_runtime.Transfer = .{ .instance_id = instance_id, .chunk_id = group.chunk_id, .terrain_revision = revision };
-        try self.reserveBlueprintJournalWithTerrain(.{ .transfer = .{ .instance_id = instance_id, .chunk_id = group.chunk_id, .terrain_revision = revision } }, 0);
+        try self.reserveBlueprintJournalWithTerrain(.{ .transfer = .{ .instance_id = instance_id, .chunk_id = group.chunk_id, .terrain_revision = revision } }, 0, 0);
         try self.tryReserveConstructionPublication(1);
         const live = state.liveAllocator(self.allocator);
         try chunk.metadata.reserve(live, 0, indices.len, soil_count);
@@ -9332,33 +9345,92 @@ pub const WorldDataService = struct {
         self.requests.not_empty.signal(self.io);
     }
 
-    fn ensureExtractionZoneSaveCapacity(self: *const WorldDataService, bounds: extraction_zone.Bounds, cells: []const extraction_zone_state.SourceCell, touched: []const ChunkId) !void {
-        const store = self.store orelse return;
-        const zone = try zone_wire.admissionBound(&self.worker_state.zones, bounds, cells, store.limits.zones);
-        var sources: usize = 0;
-        var scratch: usize = 0;
-        var output: usize = 0;
+    const CaptureTerrainBound = struct { sources: usize = 0, scratch: usize = 0, output: usize = 0 };
+
+    fn captureTerrainBound(self: *const WorldDataService, touched: []const ChunkId, basket_chunk: ?ChunkId) !CaptureTerrainBound {
+        var bound: CaptureTerrainBound = .{};
         var modified = self.worker_state.modified_chunks.iterator();
         while (modified.next()) |entry| {
             const id = entry.key_ptr.*;
             const chunk = entry.value_ptr;
             const dirty = chunk.chunk_revision != 0 and self.wal_revisions.get(id) != chunk.chunk_revision;
             if (!dirty and std.mem.indexOfScalar(ChunkId, touched, id) == null) continue;
-            sources += 1;
+            bound.sources += 1;
+            if (bound.sources > self.limits.manifest_entries) return error.ManifestCapacityExceeded;
             const source = persistence.Source.freeze(id, 0, chunk);
-            scratch = @max(scratch, try persistence.scratchBound(source));
-            output = @max(output, try persistence.outputBound(source));
+            const constructed_growth: usize = if (basket_chunk == id) 2 + @as(usize, if (source.constructed.len == 0) 9 else 0) else 0;
+            bound.scratch = @max(bound.scratch, try persistence.scratchBound(source) + constructed_growth + @as(usize, if (basket_chunk == id) @sizeOf(u16) else 0));
+            bound.output = @max(bound.output, try persistence.outputBound(source) + constructed_growth);
         }
-        if (output > self.limits.output_bytes) return error.OutputCapacityTooSmall;
-        var required = try self.captureWorkingOverhead(sources, scratch);
-        required = try std.math.add(usize, required, output);
+        if (bound.output > self.limits.output_bytes) return error.OutputCapacityTooSmall;
+        return bound;
+    }
+
+    fn warehouseCaptureWorkingBytes(self: *const WorldDataService) !usize {
+        const state = &self.worker_state.warehouses;
+        if (state.revision == self.durable_warehouse_revision) return 0;
+        const warehouses = state.records.count();
+        const deliveries = state.delivery_state.records.count();
+        const pairs = state.balance_state.count();
+        const snapshot = try warehouse_wire.encodedSizeWithBalance(warehouses, deliveries, pairs);
+        const scratch = try warehouse_wire.preparationMemoryBoundCountsWithBalance(warehouses, deliveries, pairs, self.store.?.limits.warehouses);
+        return std.math.add(usize, try std.math.mul(usize, 2, snapshot), scratch);
+    }
+
+    fn currentZoneCapturePlan(self: *const WorldDataService) !?zone_wire.CapturePlan {
+        if (self.worker_state.zones.revision == self.durable_zone_revision) return null;
+        return try zone_wire.CapturePlan.init(&self.worker_state.zones, self.store.?.limits.zones);
+    }
+
+    fn zoneCaptureWorkingBytes(plan: ?zone_wire.CapturePlan) !usize {
+        const zones = plan orelse return 0;
+        return std.math.add(usize, try std.math.mul(usize, 2, zones.encoded_size), zones.overhead_bytes);
+    }
+
+    const GlobalCaptureBound = struct { retained: usize, scratch: usize };
+
+    fn globalCaptureBound(self: *const WorldDataService, additional_gatherers: usize, comptime cut: enum { admission, capture }) GlobalCaptureBound {
+        const state = &self.worker_state;
+        const workbench_payload = switch (cut) {
+            .admission => workbench_wire.sizeUpperBound(&state.workbenches),
+            .capture => workbench_wire.size(&state.workbenches, &state.workbench_schedule),
+        };
+        const workbench_bytes = if (workbench_payload == 0) 0 else format.global_size + workbench_payload;
+        const workbench_scratch = state.workbenches.records.count() * @sizeOf(workbench.Id);
+        if (state.gatherers.next_id == 1 and additional_gatherers == 0) {
+            return .{ .retained = 2 * workbench_bytes, .scratch = workbench_scratch };
+        }
+        const records = state.gatherers.records.count() + additional_gatherers;
+        return .{
+            .retained = 2 * (format.global_size + workbench_payload + format.gatherer_header_size + records * gatherer_wire.record_size),
+            .scratch = @max(workbench_scratch, workbench_bytes + records * @sizeOf(gatherer.Id)),
+        };
+    }
+
+    fn captureAdmissionOverhead(self: *const WorldDataService, sources: usize, scratch: usize, additional_gatherers: usize) !usize {
+        // An accepted site must still fit after handing back all of its baskets.
+        const global = self.globalCaptureBound(self.worker_state.reserved_gatherers + additional_gatherers, .admission);
+        return std.math.add(usize, try self.captureWorkingOverhead(sources, scratch), global.retained + global.scratch);
+    }
+
+    fn captureAdmissionWorkingBytes(self: *const WorldDataService, terrain: CaptureTerrainBound, additional_gatherers: usize) !usize {
+        var required = try self.captureAdmissionOverhead(terrain.sources, terrain.scratch, additional_gatherers);
+        required = try std.math.add(usize, required, terrain.output);
         required = try std.math.add(usize, required, try self.blueprintJournalMemory(self.blueprint_journal_summary, self.blueprint_journal.capacity));
-        if (self.worker_state.warehouses.revision != self.durable_warehouse_revision) {
-            const warehouses = self.worker_state.warehouses.records.count();
-            const deliveries = self.worker_state.warehouses.delivery_state.records.count();
-            required = try std.math.add(usize, required, try std.math.mul(usize, 2, try warehouse_wire.encodedSizeWithBalance(warehouses, deliveries, self.worker_state.warehouses.balance_state.count())));
-            required = try std.math.add(usize, required, try warehouse_wire.preparationMemoryBoundCountsWithBalance(warehouses, deliveries, self.worker_state.warehouses.balance_state.count(), store.limits.warehouses));
-        }
+        return std.math.add(usize, required, try self.warehouseCaptureWorkingBytes());
+    }
+
+    fn ensureGathererPlacementSaveCapacity(self: *const WorldDataService, chunk: ChunkId, touched: []const ChunkId) !void {
+        if (self.store == null) return;
+        const base = try self.captureAdmissionWorkingBytes(try self.captureTerrainBound(touched, chunk), 1);
+        const required = try std.math.add(usize, base, try zoneCaptureWorkingBytes(try self.currentZoneCapturePlan()));
+        if (required > self.limits.working_bytes) return error.WorkingCapacityExceeded;
+    }
+
+    fn ensureExtractionZoneSaveCapacity(self: *const WorldDataService, bounds: extraction_zone.Bounds, cells: []const extraction_zone_state.SourceCell, touched: []const ChunkId) !void {
+        const store = self.store orelse return;
+        const zone = try zone_wire.admissionBound(&self.worker_state.zones, bounds, cells, store.limits.zones);
+        var required = try self.captureAdmissionWorkingBytes(try self.captureTerrainBound(touched, null), 0);
         required = try std.math.add(usize, required, try std.math.mul(usize, 2, zone.changes_size));
         required = try std.math.add(usize, required, zone.scratch);
         if (required > self.limits.working_bytes) return error.WorkingCapacityExceeded;
@@ -9417,21 +9489,12 @@ pub const WorldDataService = struct {
         self.blueprint_journal_summary = blueprint_summary;
         const blueprint_prepare_bytes = try blueprint_wire.prepareMemoryBound(blueprint_summary, store.limits.blueprints);
         const journal_capacity_bytes = try std.math.mul(usize, self.blueprint_journal.capacity, @sizeOf(blueprint_wire.Op));
-        const workbench_payload = workbench_wire.size(&self.worker_state.workbenches, &self.worker_state.workbench_schedule);
-        const gathers = &self.worker_state.gatherers;
-        const global_payload = workbench_payload + if (gathers.next_id == 1) @as(usize, 0) else format.gatherer_header_size + gathers.records.count() * gatherer_wire.record_size;
-        const global_capture_bytes = if (global_payload == 0) 0 else 2 * (format.global_size + global_payload);
-        const global_capture_scratch = if (gathers.next_id == 1)
-            self.worker_state.workbenches.records.count() * @sizeOf(workbench.Id)
-        else
-            @max(self.worker_state.workbenches.records.count() * @sizeOf(workbench.Id), (if (workbench_payload == 0) 0 else format.global_size + workbench_payload) + gathers.records.count() * @sizeOf(gatherer.Id));
+        const global_bound = self.globalCaptureBound(0, .capture);
         const warehouse_changed = self.worker_state.warehouses.revision != self.durable_warehouse_revision;
-        const warehouse_snapshot_bytes = if (warehouse_changed) try warehouse_wire.encodedSizeWithBalance(self.worker_state.warehouses.records.count(), self.worker_state.warehouses.delivery_state.records.count(), self.worker_state.warehouses.balance_state.count()) else 0;
-        const warehouse_prepare_bytes = if (warehouse_changed) try warehouse_wire.preparationMemoryBoundCountsWithBalance(self.worker_state.warehouses.records.count(), self.worker_state.warehouses.delivery_state.records.count(), self.worker_state.warehouses.balance_state.count(), store.limits.warehouses) else 0;
-        const warehouse_capture_bytes = try std.math.add(usize, try std.math.mul(usize, warehouse_snapshot_bytes, 2), warehouse_prepare_bytes);
-        const zone_changed = self.worker_state.zones.revision != self.durable_zone_revision;
-        const zone_plan = if (zone_changed) try zone_wire.CapturePlan.init(&self.worker_state.zones, store.limits.zones) else null;
-        const zone_capture_bytes = if (zone_plan) |plan| try std.math.add(usize, try std.math.mul(usize, plan.encoded_size, 2), plan.overhead_bytes) else 0;
+        const warehouse_capture_bytes = try self.warehouseCaptureWorkingBytes();
+        const zone_plan = try self.currentZoneCapturePlan();
+        const zone_changed = zone_plan != null;
+        const zone_capture_bytes = try zoneCaptureWorkingBytes(zone_plan);
         for (self.clients.items) |client| {
             client.checkpoint_mutex.lockUncancelable(self.io);
             if (client.latest_checkpoint) |latest| {
@@ -9444,34 +9507,22 @@ pub const WorldDataService = struct {
                 if (self.players.contains(checkpoint.player.id) and client.resolved_request >= checkpoint.after_request) return error.OutOfMemory;
             }
         }
-        var source_count: usize = 0;
-        var scratch_peak: usize = 0;
-        var largest_output: usize = 0;
-        var preflight_chunks = self.worker_state.modified_chunks.iterator();
-        while (preflight_chunks.next()) |entry| {
-            if (entry.value_ptr.chunk_revision == 0 or self.wal_revisions.get(entry.key_ptr.*) == entry.value_ptr.chunk_revision) continue;
-            source_count = try std.math.add(usize, source_count, 1);
-            if (source_count > self.limits.manifest_entries) return error.ManifestCapacityExceeded;
-            const source = persistence.Source.freeze(entry.key_ptr.*, 0, entry.value_ptr);
-            scratch_peak = @max(scratch_peak, try persistence.scratchBound(source));
-            largest_output = @max(largest_output, try persistence.outputBound(source));
-            if (try persistence.outputBound(source) > self.limits.output_bytes) return error.OutputCapacityTooSmall;
-        }
+        const terrain = try self.captureTerrainBound(&.{}, null);
         // Before allocating any capture manifest or growing bookkeeping, reserve
         // a conservative peak including old/new hash-table and ring overlap.
-        var preflight_bytes = try std.math.add(usize, self.limits.output_bytes, try self.captureWorkingOverhead(source_count, scratch_peak));
+        var preflight_bytes = try std.math.add(usize, self.limits.output_bytes, try self.captureWorkingOverhead(terrain.sources, terrain.scratch));
         preflight_bytes = try std.math.add(usize, preflight_bytes, blueprint_change_bytes);
         preflight_bytes = try std.math.add(usize, preflight_bytes, blueprint_prepare_bytes);
         preflight_bytes = try std.math.add(usize, preflight_bytes, journal_capacity_bytes);
         preflight_bytes = try std.math.add(usize, preflight_bytes, warehouse_capture_bytes);
-        preflight_bytes = try std.math.add(usize, preflight_bytes, global_capture_bytes + global_capture_scratch);
+        preflight_bytes = try std.math.add(usize, preflight_bytes, global_bound.retained + global_bound.scratch);
         preflight_bytes = try std.math.add(usize, preflight_bytes, zone_capture_bytes);
         // A bounded smaller queue lets an admitted journal drain without
         // dropping operations or separating blueprint progress from terrain.
         var job_limits = self.limits;
         if (preflight_bytes > self.limits.working_bytes) {
             const excess = preflight_bytes - self.limits.working_bytes;
-            if (excess > job_limits.output_bytes -| largest_output) return error.WorkingCapacityExceeded;
+            if (excess > job_limits.output_bytes -| terrain.output) return error.WorkingCapacityExceeded;
             job_limits.output_bytes -= excess;
             preflight_bytes -= excess;
         }
@@ -9490,7 +9541,7 @@ pub const WorldDataService = struct {
         errdefer if (zone_capture) |*capture| capture.deinit(self.allocator);
         var sources: std.ArrayList(persistence.Source) = .empty;
         errdefer sources.deinit(self.allocator);
-        try sources.ensureTotalCapacityPrecise(self.allocator, source_count);
+        try sources.ensureTotalCapacityPrecise(self.allocator, terrain.sources);
         self.capture_epoch = try std.math.add(u64, self.capture_epoch, 1);
         var chunks = self.worker_state.modified_chunks.iterator();
         while (chunks.next()) |entry| {
@@ -9532,8 +9583,8 @@ pub const WorldDataService = struct {
         const frozen = try sources.toOwnedSlice(self.allocator);
         errdefer self.allocator.free(frozen);
         job.* = .{ .allocator = self.allocator, .io = self.io, .store = store, .store_mutex = &self.store_mutex, .limits = job_limits, .notify = .{ .context = self, .send = notifyPersistence }, .epoch = self.capture_epoch, .sequence = try std.math.add(u64, self.status.durable_sequence, 1), .time = self.worker_state.time, .final = final, .sources = frozen, .players = players, .player_count = self.players.count(), .blueprint_changes = blueprint_changes, .blueprint_summary = blueprint_summary, .blueprint_journal_reserved_bytes = journal_capacity_bytes, .pending_work = pending_work, .warehouse_snapshot = warehouse_snapshot, .global_snapshot = global_snapshot, .zone_capture = zone_capture };
-        const job_manifest = try std.math.mul(usize, source_count, @sizeOf(persistence.Source) + 2 + @sizeOf([]u8));
-        const job_baseline = try std.math.add(usize, try std.math.add(usize, warehouse_capture_bytes + global_capture_bytes, zone_capture_bytes), try std.math.add(usize, try std.math.add(usize, blueprint_prepare_bytes, try persistence.pendingWorkMemoryBound(pending_work.len)), try std.math.add(usize, job_limits.output_bytes, try std.math.add(usize, job_manifest, try std.math.add(usize, players.len + blueprint_changes.len, try std.math.add(usize, scratch_peak, @sizeOf(persistence.Job)))))));
+        const job_manifest = try std.math.mul(usize, terrain.sources, @sizeOf(persistence.Source) + 2 + @sizeOf([]u8));
+        const job_baseline = try std.math.add(usize, try std.math.add(usize, warehouse_capture_bytes + global_bound.retained, zone_capture_bytes), try std.math.add(usize, try std.math.add(usize, blueprint_prepare_bytes, try persistence.pendingWorkMemoryBound(pending_work.len)), try std.math.add(usize, job_limits.output_bytes, try std.math.add(usize, job_manifest, try std.math.add(usize, players.len + blueprint_changes.len, try std.math.add(usize, terrain.scratch, @sizeOf(persistence.Job)))))));
         job.extra_working_bytes = @max(bookkeeping, preflight_bytes - job_baseline);
         for (frozen) |source| self.source_holds.putAssumeCapacity(source.id, source.revision);
         errdefer self.source_holds.clearRetainingCapacity();
@@ -11009,7 +11060,19 @@ const WorkerState = struct {
         for (changed_ids.items) |id| _ = try std.math.add(u64, self.modified_chunks.get(id).?.chunk_revision, 1);
         const next_surface = try std.math.add(u64, self.next_surface_revision, 1);
 
-        if (self.persistence_service) |service| try service.dirty_surfaces.ensureUnusedCapacity(allocator, @intCast(changed_ids.items.len + 7));
+        if (self.persistence_service) |service| {
+            if (operation.action.replacement() == .basket) {
+                service.ensureGathererPlacementSaveCapacity(position, changed_ids.items) catch |err| switch (err) {
+                    error.WorkingCapacityExceeded, error.ManifestCapacityExceeded, error.OutputCapacityTooSmall, error.Capacity => {
+                        reply.deinit(allocator);
+                        reply = WorldChunk.initEmpty();
+                        return self.rejectOperation(allocator, coords, .{ .status = .resource_exhausted }, include_reply);
+                    },
+                    else => return err,
+                };
+            }
+            try service.dirty_surfaces.ensureUnusedCapacity(allocator, @intCast(changed_ids.items.len + 7));
+        }
         var benches = try self.prepareEditWorkbenches(&context, writes[0]);
         defer benches.deinit(live);
         if (context.failure) |err| return err;
@@ -32918,6 +32981,114 @@ test "gatherer startup leaves a legacy terrain basket ordinary" {
     const removed = try PersistenceFixture.operationResult(client, .{ .block = GathererAuthorityTest.cell, .action = .remove });
     try std.testing.expectEqual(.success, removed.status);
     try std.testing.expectEqual(.basket, removed.mined_type.?);
+}
+
+test "gatherer and quarry admission retain enough working memory for the next save" {
+    const f = try PersistenceFixture.init(.{});
+    defer f.deinit();
+    const cell = GathererAuthorityTest.cell;
+    const quarry: extraction_zone_commands.Registration = .{ .bounds = .{ .min = .{ 12, cell[1], cell[2] }, .size = .{ 1, 1, 1 } } };
+    const client = try f.service.createClient();
+    _ = client.requestChunks(.{ 0, 0 }, 1, 2);
+    const Probe = struct {
+        phase: enum { basket, quarry },
+        admit: bool = false,
+        result: anyerror!void = {},
+
+        fn run(service: *WorldDataService, raw: *anyopaque) void {
+            const probe: *@This() = @ptrCast(@alignCast(raw));
+            probe.result = probe.setLimit(service);
+        }
+
+        fn setLimit(probe: *@This(), service: *WorldDataService) !void {
+            const coords, _ = world_module.splitBlockCoords(cell);
+            const chunk = service.layout.encodeChunkCoords(coords);
+            try service.worker_state.ensureResident(service.allocator, coords);
+            const upcoming_basket = probe.phase == .basket;
+            const terrain = try service.captureTerrainBound(&.{chunk}, if (upcoming_basket) chunk else null);
+            var required = try service.captureAdmissionWorkingBytes(terrain, @intFromBool(upcoming_basket));
+            if (!upcoming_basket) {
+                const zone = try zone_wire.admissionBound(&service.worker_state.zones, quarry.bounds, &.{}, service.store.?.limits.zones);
+                required += 2 * zone.changes_size + zone.scratch;
+            }
+            service.limits.working_bytes = required - @as(usize, @intFromBool(!probe.admit));
+        }
+
+        fn apply(probe: *@This(), service: *WorldDataService) !void {
+            var call: QuarryWorkloadBenchmark.Call = .{ .context = probe, .run = run };
+            QuarryWorkloadBenchmark.invoke(service, &call);
+            try probe.result;
+        }
+    };
+    var probe: Probe = .{ .phase = .basket };
+    try probe.apply(f.service);
+    const put: BlockOperation = .{ .block = cell, .action = .{ .put = .basket } };
+    try std.testing.expectEqual(.resource_exhausted, try PersistenceFixture.operation(client, put));
+    probe.admit = true;
+    try probe.apply(f.service);
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, put));
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+
+    probe = .{ .phase = .quarry };
+    try probe.apply(f.service);
+    const denied = try client.tryRegisterExtractionZone(quarry);
+    try std.testing.expectEqual(.resource_exhausted, (try PersistenceFixture.waitZoneResult(client, denied.command, quarry)).status);
+    _ = client.acknowledgeExternalCommand(denied.command);
+    probe.admit = true;
+    try probe.apply(f.service);
+    try PersistenceFixture.registerZone(client, quarry);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+}
+
+test "dense gatherer chunks publish beside later subscriptions under a tight construction budget" {
+    const T = GathererAuthorityTest;
+    const f = try PersistenceFixture.init(.{ .construction_publication_bytes = @sizeOf(gatherer_stream.Snapshot) });
+    defer f.deinit();
+    const client = try f.service.createClient();
+    for ([_][3]u32{ T.cell, .{ 11, 10, 48 }, .{ 40, 10, 48 } }) |cell| {
+        try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = .basket } }));
+    }
+    const observer = try f.service.createClient();
+    const dense = observer.requestChunks(.{ 0, 0 }, 1, 2);
+    const single = observer.requestChunks(.{ 1, 0 }, 1, 2);
+    const Cut = struct {
+        fn wait(client_arg: *Client, dense_token: u64, single_token: u64, revision: u64) !gatherer_stream.Snapshot {
+            var replies: std.ArrayList(ChunkResponse) = .empty;
+            defer deinitResponses(&replies);
+            var first: ?gatherer_stream.Snapshot = null;
+            var received_single = false;
+            const deadline = persistence.now(std.testing.io) + 10 * std.time.ns_per_s;
+            while (persistence.now(std.testing.io) < deadline) {
+                client_arg.takeResponses(&replies);
+                for (replies.items) |reply| {
+                    if (reply.gatherer_revision < revision) continue;
+                    const refs = reply.gatherer_refs orelse continue;
+                    if (reply.subscription_id == dense_token) {
+                        try std.testing.expectEqual(@as(usize, 2), refs.len);
+                        for (refs) |snapshot| if (std.meta.eql(snapshot.record.position, T.cell)) {
+                            first = snapshot;
+                        };
+                    } else if (reply.subscription_id == single_token) {
+                        try std.testing.expectEqual(@as(usize, 1), refs.len);
+                        received_single = true;
+                    }
+                }
+                if (received_single and first != null) return first.?;
+                for (replies.items) |reply| reply.deinit(std.testing.allocator);
+                replies.clearRetainingCapacity();
+                try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+            return error.TestGathererObserverTimeout;
+        }
+    };
+    const first = try Cut.wait(observer, dense, single, 0);
+    const stopped = try T.command(client, .{
+        .actor = .{ .viewpoint = T.view(&f.layout, T.cell) },
+        .action = .{ .stop = .{ .identity = first.identity, .aim_cell = T.cell } },
+    });
+    try std.testing.expectEqual(.success, stopped.status);
+    const after = try Cut.wait(observer, dense, single, stopped.revision);
+    try std.testing.expect(!after.record.enabled);
 }
 
 test "food crate transfers settle exact boundaries and reconcile stale requests and saves" {

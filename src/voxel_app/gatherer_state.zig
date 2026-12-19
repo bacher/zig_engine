@@ -13,7 +13,6 @@ const max_columns = diameter * diameter;
 const full_weight = 2 * column_side * column_side;
 const fastest_cycle_seconds = 60;
 const max_cycle_seconds = fastest_cycle_seconds * full_weight * max_columns * max_records;
-const work_per_ns = 1 << 32;
 const Column = [2]u32;
 const Cell = [3]u32;
 
@@ -76,16 +75,25 @@ pub const Projection = struct {
     remaining_ms: ?u64,
 };
 
+const CycleBoundary = struct {
+    after_ns: u128,
+    snapped: bool = false,
+};
+
 pub const Record = struct {
     id: Id,
     position: Cell,
     enabled: bool = true,
     units: food.Units = .zero,
     anchor: Time = .{},
-    /// Progress expressed in 2^-32 ns at the last productive cycle duration.
-    /// Rescaling rounds down once at a rate change. A stopped or barren basket
-    /// keeps its previous basis, so a toggle at the same rate loses no progress.
+    /// Completed fraction is progress_work / (progress_basis * ns_per_s).
+    /// Changing the rate leaves this fraction intact.
     progress_work: u128 = 0,
+    progress_basis: u64 = 1,
+    /// Number of downward quantizations still reflected in this remainder.
+    progress_roundings: u32 = 0,
+    /// Most recent productive duration. A saved active rate must match overlap
+    /// at restore, regardless of the basis needed to retain earned progress.
     basis_seconds: u64 = 0,
     outstanding_trips: u32 = 0,
 
@@ -95,8 +103,8 @@ pub const Record = struct {
     pub fn isValidAt(self: Record, captured_at: Time) bool {
         return self.id != 0 and self.position[2] != 0 and self.units.count() <= food.units_per_crate and
             self.anchor.isValid() and captured_at.isValid() and Time.order(self.anchor, captured_at) != .gt and
-            if (self.basis_seconds == 0) self.progress_work == 0 else self.basis_seconds >= fastest_cycle_seconds and self.basis_seconds <= max_cycle_seconds and
-                self.progress_work < cycleWork(self.basis_seconds);
+            self.progress_work < cycleNs(self.progress_basis) and
+            if (self.basis_seconds == 0) self.progress_work == 0 and self.progress_roundings == 0 else self.basis_seconds >= fastest_cycle_seconds and self.basis_seconds <= max_cycle_seconds;
     }
 
     pub fn project(self: Record, now: Time) Projection {
@@ -104,11 +112,11 @@ pub const Record = struct {
         projected.settle(now);
         return .{
             .units = projected.units,
-            .progress = if (projected.basis_seconds == 0) 0 else @as(f64, @floatFromInt(projected.progress_work)) / @as(f64, @floatFromInt(cycleWork(projected.basis_seconds))),
+            .progress = @as(f64, @floatFromInt(projected.progress_work)) / @as(f64, @floatFromInt(cycleNs(projected.progress_basis))),
             .efficiency = projected.efficiency,
             .cycle_seconds = projected.cycle_seconds,
             .remaining_ms = if (projected.cycle_seconds) |seconds|
-                @intCast(ceilDiv(cycleWork(seconds) - projected.progress_work, work_per_ns * std.time.ns_per_ms))
+                @intCast(ceilDiv(projected.cycleBoundary(seconds).after_ns, std.time.ns_per_ms))
             else
                 null,
         };
@@ -117,10 +125,7 @@ pub const Record = struct {
     pub fn settle(self: *Record, now: Time) void {
         if (Time.order(now, self.anchor) != .gt) return;
         if (self.cycle_seconds) |seconds| {
-            const duration = cycleWork(seconds);
-            const work = self.progress_work + (toNs(now) - toNs(self.anchor)) * work_per_ns;
-            if (work >= duration) self.units = .init(food.units_per_crate);
-            self.progress_work = work % duration;
+            self.accrue(toNs(now) - toNs(self.anchor), seconds);
         } else if (!self.enabled) {
             const ticks = food.Tick.at(now).elapsedSince(.at(self.anchor));
             self.units = .init(@intCast(self.units.count() -| (ticks *| food.units_lost_per_tick)));
@@ -128,29 +133,97 @@ pub const Record = struct {
         self.anchor = now;
     }
 
+    fn accrue(self: *Record, elapsed_ns: u128, seconds: u64) void {
+        const duration = cycleNs(seconds);
+        if (self.progress_roundings != 0) {
+            const boundary = self.cycleBoundary(seconds);
+            if (boundary.snapped and elapsed_ns % duration == boundary.after_ns) {
+                self.units = .init(food.units_per_crate);
+                self.progress_work = 0;
+                self.progress_basis = seconds;
+                self.progress_roundings = 0;
+                return;
+            }
+        }
+        if (self.progress_basis == seconds or self.progress_work == 0) {
+            const work = self.progress_work + elapsed_ns;
+            if (work >= duration) self.units = .init(food.units_per_crate);
+            self.progress_work = work % duration;
+            self.progress_basis = seconds;
+            return;
+        }
+        if (elapsed_ns >= duration) self.units = .init(food.units_per_crate);
+        const elapsed = elapsed_ns % duration;
+        if (elapsed == 0) return;
+        const shared = std.math.gcd(self.progress_basis, seconds);
+        const old_scale = seconds / shared;
+        const new_scale = self.progress_basis / shared;
+        const combined_basis = @as(u128, self.progress_basis) * old_scale;
+        if (std.math.cast(u64, combined_basis)) |basis| {
+            const full = cycleNs(basis);
+            const combined = self.progress_work * old_scale + elapsed * new_scale;
+            if (combined >= full) self.units = .init(food.units_per_crate);
+            self.progress_work = combined % full;
+            self.progress_basis = basis;
+            return;
+        }
+
+        // Long sequences of unrelated cycle lengths can exceed the stored
+        // denominator. Decide the harvest exactly before reducing the fraction.
+        const full = @as(u192, combined_basis) * std.time.ns_per_s;
+        const combined = @as(u192, self.progress_work) * old_scale + @as(u192, elapsed) * new_scale;
+        if (combined >= full) self.units = .init(food.units_per_crate);
+        const remainder = combined % full;
+        const reduction = std.math.gcd(combined_basis, @as(u128, @intCast(remainder % combined_basis)));
+        if (std.math.cast(u64, combined_basis / reduction)) |basis| {
+            self.progress_work = @intCast(remainder / reduction);
+            self.progress_basis = basis;
+            return;
+        }
+        // Use the largest denominator divisible by the current rate, so further
+        // accrual at this rate remains exact. Round the remainder down only here.
+        // One discarded unit is less than 4e-8 ns at any supported rate.
+        const max_basis = std.math.maxInt(u64);
+        self.progress_basis = max_basis - max_basis % seconds;
+        const scaled = @as(u256, remainder) * self.progress_basis;
+        self.progress_work = @intCast(scaled / combined_basis);
+        if (scaled != @as(u256, self.progress_work) * combined_basis) self.progress_roundings +|= 1;
+    }
+
     fn deadline(self: Record) ?Time {
         const seconds = self.cycle_seconds orelse return null;
-        const ns = toNs(self.anchor) + ceilDiv(cycleWork(seconds) - self.progress_work, work_per_ns);
+        const ns = toNs(self.anchor) + self.cycleBoundary(seconds).after_ns;
         return nsToTime(ns);
+    }
+
+    fn cycleBoundary(self: Record, seconds: u64) CycleBoundary {
+        if (self.progress_work == 0) return .{ .after_ns = cycleNs(seconds) };
+        const work = cycleNs(self.progress_basis) - self.progress_work;
+        if (self.progress_basis == seconds) return .{ .after_ns = work };
+        const fractional_ns = (work % self.progress_basis) * seconds;
+        const whole_ns = (work / self.progress_basis) * seconds + fractional_ns / self.progress_basis;
+        const remainder = fractional_ns % self.progress_basis;
+        if (remainder == 0) return .{ .after_ns = whole_ns };
+        // A compressed fraction is a lower bound. Resolve a possible exact
+        // crossing only when its error can explain the gap and the gap is
+        // below 1/4096 ns. Never turn that allowance into next-cycle progress.
+        if (self.progress_roundings != 0 and whole_ns != 0 and remainder * 4096 < self.progress_basis) {
+            const minimum_fallback_basis = std.math.maxInt(u64) - max_cycle_seconds;
+            const loss_bound = (@as(u128, self.progress_roundings) * seconds) *| self.progress_basis;
+            if (remainder * minimum_fallback_basis < loss_bound) return .{ .after_ns = whole_ns, .snapped = true };
+        }
+        return .{ .after_ns = whole_ns + 1 };
     }
 
     fn applyRate(self: *Record, rate: Rate) void {
         self.efficiency = rate.efficiency;
         self.cycle_seconds = rate.cycle_seconds;
-        if (rate.cycle_seconds) |seconds| {
-            const old = self.basis_seconds;
-            if (old != 0 and old != seconds) {
-                const whole = self.progress_work / old;
-                const remainder = self.progress_work % old;
-                self.progress_work = whole * seconds + remainder * seconds / old;
-            }
-            self.basis_seconds = seconds;
-        }
+        if (rate.cycle_seconds) |seconds| self.basis_seconds = seconds;
     }
 };
 
-fn cycleWork(seconds: u64) u128 {
-    return @as(u128, seconds) * std.time.ns_per_s * work_per_ns;
+fn cycleNs(seconds: u64) u128 {
+    return @as(u128, seconds) * std.time.ns_per_s;
 }
 
 fn toNs(time: Time) u128 {
@@ -898,4 +971,129 @@ test "repeated gatherer toggling cannot advance the harvest clock" {
     }
     try std.testing.expect(state.setEnabled(second, false, now, null));
     try std.testing.expectEqual(@as(?Time, harvest_at), state.nextDeadline());
+}
+
+test "gatherer harvests at the exact stop boundary after changing overlap rates" {
+    const allocator = std.testing.allocator;
+    const climate: ClimateSource = .{ .world_columns = .{ 16, 16 } };
+    var state: State = .{};
+    defer state.deinit(allocator);
+
+    const first = state.commitRegistration(try state.prepareRegistration(allocator, climate, &.{.{ 4 * 32, 5 * 32, 10 }}), .{}, null);
+    const second = state.commitRegistration(try state.prepareRegistration(allocator, climate, &.{.{ 10 * 32, 5 * 32, 10 }}), .{ .milliseconds = 1_000 }, null);
+    try std.testing.expectEqual(@as(?u64, 65), state.get(first).?.cycle_seconds);
+    const changed_at: Time = .{ .milliseconds = 14_000 };
+    try std.testing.expect(state.setEnabled(second, false, changed_at, null));
+    const earned = state.get(first).?.*;
+    for (0..100) |_| {
+        try std.testing.expect(state.setEnabled(second, true, changed_at, null));
+        try std.testing.expect(state.setEnabled(second, false, changed_at, null));
+    }
+    try std.testing.expectEqual(earned.progress_work, state.get(first).?.progress_work);
+    try std.testing.expectEqual(earned.progress_basis, state.get(first).?.progress_basis);
+
+    // 1/60 + 13/65 + 47/60 is exactly one cycle.
+    const due: Time = .{ .milliseconds = 61_000 };
+    const before_due: Time = .{ .milliseconds = 60_999, .sub_ms_ns = 999_999 };
+    try std.testing.expectEqual(@as(?Time, due), state.nextDeadline());
+    try std.testing.expectEqual(null, state.settleNext(before_due));
+    try std.testing.expectEqual(.zero, state.get(first).?.project(before_due).units);
+    try std.testing.expect(state.setEnabled(first, false, due, null));
+    try std.testing.expectEqual(food.Units.init(1000), state.get(first).?.units);
+    try std.testing.expectEqual(0.0, state.get(first).?.project(due).progress);
+    try std.testing.expectEqual(null, state.nextDeadline());
+}
+
+test "gatherer fractional nanosecond completion rounds up to the next clock instant" {
+    var record: Record = .{ .id = 1, .position = .{ 0, 0, 10 } };
+    record.applyRate(.{ .cycle_seconds = 60 });
+    record.settle(.{ .sub_ms_ns = 1 });
+    record.applyRate(.{ .cycle_seconds = 100 });
+
+    const due: Time = .{ .milliseconds = 100_000 };
+    const before_due: Time = .{ .milliseconds = 99_999, .sub_ms_ns = 999_999 };
+    try std.testing.expectEqual(@as(?Time, due), record.deadline());
+    try std.testing.expectEqual(.zero, record.project(before_due).units);
+    try std.testing.expectEqual(food.Units.init(1000), record.project(due).units);
+}
+
+test "gatherer bounds large progress denominators without granting work" {
+    const basis = std.math.maxInt(u64) - 1;
+    var record: Record = .{
+        .id = 1,
+        .position = .{ 0, 0, 10 },
+        .progress_work = cycleNs(basis) / 2 + 1,
+        .progress_basis = basis,
+    };
+    record.applyRate(.{ .cycle_seconds = 61 });
+    record.settle(.{ .sub_ms_ns = 1 });
+    try std.testing.expectEqual(0, record.progress_basis % 61);
+    try std.testing.expectEqual(.zero, record.units);
+    const scale = @as(u192, basis) * 61;
+    const represented = @as(u192, record.progress_work) * scale;
+    const exact = (@as(u192, cycleNs(basis) / 2 + 1) * 61 + basis) * record.progress_basis;
+    try std.testing.expect(represented <= exact);
+    try std.testing.expect(exact - represented < scale);
+}
+
+test "gatherer settles the exact stop boundary after compressing progress" {
+    const allocator = std.testing.allocator;
+    const climate: ClimateSource = .{ .world_columns = .{ 16, 16 } };
+    var state: State = .{};
+    defer state.deinit(allocator);
+    const first = state.commitRegistration(try state.prepareRegistration(allocator, climate, &.{.{ 7 * 32, 7 * 32, 10 }}), .{}, null);
+    const rates = [_]u64{ 61, 63, 62, 64, 66, 65, 68, 67, 71, 75, 81, 74, 79, 86, 95 };
+    const shared_axes = [_][2]u32{
+        .{ 1, 1 }, .{ 2, 2 }, .{ 1, 3 }, .{ 1, 6 }, .{ 3, 3 },
+        .{ 2, 4 }, .{ 2, 6 }, .{ 2, 5 }, .{ 3, 5 }, .{ 4, 5 },
+        .{ 5, 5 }, .{ 3, 6 }, .{ 4, 6 }, .{ 5, 6 }, .{ 6, 6 },
+    };
+    var now: Time = .{};
+    for (0..2) |pass| {
+        for (rates, shared_axes) |rate, shared| {
+            const neighbor: Cell = .{ (14 - shared[0]) * 32, (14 - shared[1]) * 32, 10 };
+            const second = state.commitRegistration(try state.prepareRegistration(allocator, climate, &.{neighbor}), now, null);
+            try std.testing.expectEqual(@as(?u64, rate), state.get(first).?.cycle_seconds);
+            now.milliseconds += if (pass == 0) 100 else 10 * rate - 100;
+            try std.testing.expect(state.setEnabled(second, false, now, null));
+            try std.testing.expect(state.unregister(allocator, second));
+        }
+    }
+    try std.testing.expect(state.get(first).?.progress_roundings != 0);
+
+    // Each pair contributes 1%, leaving exactly 51 seconds at the full rate.
+    const due: Time = .{ .milliseconds = 61_770 };
+    const before_due: Time = .{ .milliseconds = due.milliseconds - 1, .sub_ms_ns = std.time.ns_per_ms - 1 };
+    try std.testing.expectEqual(@as(?Time, due), state.nextDeadline());
+    try std.testing.expectEqual(null, state.settleNext(before_due));
+    try std.testing.expectEqual(.zero, state.get(first).?.project(before_due).units);
+    try std.testing.expect(state.setEnabled(first, false, due, null));
+    try std.testing.expectEqual(food.Units.init(1000), state.get(first).?.units);
+    try std.testing.expectEqual(0, state.get(first).?.progress_work);
+    try std.testing.expectEqual(0, state.get(first).?.progress_roundings);
+    try std.testing.expect(state.setEnabled(first, true, due, null));
+    try std.testing.expectEqual(@as(?Time, .{ .milliseconds = 121_770 }), state.nextDeadline());
+}
+
+test "gatherer only snaps when compression can explain a sub-nanosecond gap" {
+    const basis = std.math.maxInt(u64) - 15;
+    const cases = [_]struct { basis: u64, remaining_work: u128, rate: u64, roundings: u32 }{
+        // A tiny gap larger than the recorded compression error.
+        .{ .basis = basis, .remaining_work = ceilDiv(basis, 60) + 100, .rate = 60, .roundings = 1 },
+        // A half-nanosecond gap with a saturated error count still rounds up.
+        .{ .basis = 2 * max_cycle_seconds, .remaining_work = 3, .rate = max_cycle_seconds, .roundings = std.math.maxInt(u32) },
+    };
+    for (cases) |case| {
+        var record: Record = .{
+            .id = 1,
+            .position = .{ 0, 0, 10 },
+            .progress_basis = case.basis,
+            .progress_work = cycleNs(case.basis) - case.remaining_work,
+            .progress_roundings = case.roundings,
+        };
+        record.applyRate(.{ .cycle_seconds = case.rate });
+        try std.testing.expectEqual(@as(?Time, .{ .sub_ms_ns = 2 }), record.deadline());
+        try std.testing.expectEqual(.zero, record.project(.{ .sub_ms_ns = 1 }).units);
+        try std.testing.expectEqual(food.Units.init(1000), record.project(.{ .sub_ms_ns = 2 }).units);
+    }
 }
