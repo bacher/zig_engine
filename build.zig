@@ -245,6 +245,17 @@ pub fn build(b: *std.Build) void {
     world_unit_tests.root_module.addImport("zmath", zmath.module("root"));
     b.step("test-world", "Run chunk, road, timer, and optimistic world tests without the application lifecycle").dependOn(&b.addRunArtifact(world_unit_tests).step);
 
+    const food_tests = b.addTest(.{
+        .filters = test_filters,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/voxel_app/food.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const run_food_tests = b.addRunArtifact(food_tests);
+    b.step("test-food", "Run exact food accounting and shipment tests").dependOn(&run_food_tests.step);
+
     const blueprint_unit_tests = b.addTest(.{
         .filters = test_filters,
         .root_module = b.createModule(.{
@@ -720,6 +731,7 @@ pub fn build(b: *std.Build) void {
     const run_slot_buffer_manager_unit_tests = b.addRunArtifact(slot_buffer_manager_unit_tests);
 
     const test_step = b.step("test", "Run unit tests for both application wrapping modes");
+    test_step.dependOn(&run_food_tests.step);
     test_step.dependOn(&run_construction_client_tests.step);
     test_step.dependOn(&run_construction_geometry_tests.step);
     test_step.dependOn(&run_blueprint_service_tests.step);

@@ -541,10 +541,17 @@ decisions at execution even if the client has a stale preview.
 
 ### Phase 1 — Food arithmetic and persistence
 
-- [ ] T1: Add typed quantities, projections, boundary arithmetic and conservation
+- [x] T1: Add typed quantities, projections, boundary arithmetic and conservation
   tests for R7–R10 and R17, including exhaustive remainders and long elapsed times.
-- [ ] T2: Add versioned item, cargo and storage encodings with capacity and
+- [x] T2: Add versioned item, cargo and storage encodings with capacity and
   lifetime validation. Cover malformed saves and coherent reloads.
+
+Phase 1 adds shared projections in `food.zig` and versioned field encodings in
+`persistence/food.zig`. The player and chunk records will embed the item fields in
+T3, and the warehouse and delivery records will embed the stock and cargo fields in
+T7 and T10. Those integrations establish the containing schemas and the save
+version gates. Run `zig build test-food` for accounting and
+`zig build test-persistence -Dtest-filter="food "` for the food codecs.
 
 ### Phase 2 — Player items and recipes
 
