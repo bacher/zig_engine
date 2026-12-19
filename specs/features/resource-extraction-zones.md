@@ -464,7 +464,10 @@ normal client boundary are implemented.
 See [prototype validation](../../docs/validation/regional-quarry-jobs.md).
 
 The approved [food extension](food.md) excludes food crates from quarry designation.
-It charges 30 food plus the full haul at acceptance. The quarry box determines
+Registered baskets and their required floors remain protected even after Stop.
+After `Unregister`, a basket yields one empty basket at the toolbox extraction
+rate of 3 s for a player or 9 s for a quarry, plus any haul time.
+Each automatic extraction costs 30 food plus the full haul at acceptance. The quarry box determines
 access to local food, while the extracted cell determines the actual haul.
 
 The isolated [quarry supply selector](../../src/voxel_app/quarry_supply.zig) now reads

@@ -23,7 +23,6 @@ work guarantees and [warehouse lifecycle](warehouses.md), with explicit exceptio
 The [game vision](../../docs/game-vision.md#food-as-the-cost-of-labor-and-delivery)
 also describes later dispensers and preservation. This document records approved
 design and a seven-phase implementation plan. The current game still uses unlimited food.
-Only the extraction proposal in Q5 and its scenario AC44 await confirmation.
 
 ## Requirements
 
@@ -42,7 +41,8 @@ Only the extraction proposal in Q5 and its scenario AC44 await confirmation.
   without a warning. Leave the ordinary empty basket available for removal. Loading
   or observing it cannot register it again. Fresh placement starts a new lifetime.
   A registered basket and its required floor remain protected from quarry designation.
-  See Q5 for extraction after unregistering.
+  After `Unregister`, extraction yields one empty basket. A player takes 3 world
+  seconds to extract it. A quarry takes 9 world seconds before hauling it.
 - R3: Sample the basket's horizontal chunk column and three columns in each direction
   (7×7). Each 32×32 column contributes its mean climate weight over all 1,024 XY
   positions. Temperate counts as 1, steppe 0.5, frozen and desert 0. Use the world's
@@ -271,9 +271,9 @@ Only the extraction proposal in Q5 and its scenario AC44 await confirmation.
   A4: No. The box determines local payment coverage. Freight eligibility uses
   centers, while actual endpoints determine travel time, cost and spoilage.
 - Q5: Can a quarry extract an unregistered basket?
-  A5 (proposed): Apply the toolbox extraction rules to an ordinary basket. Return
-  one empty basket after 3 s of player extraction or 9 s of NPC extraction before
-  hauling. Apply ordinary quarry support, demand and payment checks.
+  A5: Yes. Use the [toolbox extraction timing](resource-extraction-zones.md#material-yields-and-extraction-duration)
+  and the usual quarry support, demand and payment checks. Stop alone leaves
+  the basket protected.
 - Q6: What if a warehouse's scarce-material turn and the food queue disagree?
   A6: The [material rotation](warehouse-balancing.md#clarifications) decides who
   may request payment for the last block. An older food wait at another site cannot
@@ -409,9 +409,10 @@ Only the extraction proposal in Q5 and its scenario AC44 await confirmation.
   1,000 to 1,040. Retry at 20 s without any other change. Arrival at 30 s
   delivers 950 and the projected balances of 1,260 and 2,250 reduce the gap
   to 990. The trip now passes both R17 and R18.
-- AC44: GIVEN a registered basket on eligible floor WHEN a quarry would include
-  it THEN designation fails. After Stop and Unregister, independent player and
-  quarry fixtures yield one empty basket after 3 s and 9 s of extraction respectively.
+- AC44: GIVEN a stopped, registered basket WHEN a player tries to extract it or
+  include it in a quarry THEN both actions fail. After `Unregister`, a player
+  takes one empty basket in 3 s. In a separate run, an eligible quarry extracts
+  one empty basket in 9 s and then begins hauling it.
 - AC45: GIVEN a single block, the material turn at site A and an older food wait
   at site B WHEN either site could pay for its delivery THEN A gets the block.
   If only B can pay, B gets it. Neither case can stall on opposing queue choices.
