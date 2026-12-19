@@ -34,7 +34,7 @@ const Chunk = struct { subscription_id: u64, revision: u64, references: []const 
 const FoodTransfer = struct {
     item: food.CrateState,
     material_revision: u64,
-    inventory_revision: u64,
+    inventory_revision: ?u64,
 };
 const FoodHand = struct { item: ?food.CrateState };
 pub const Pending = struct {
@@ -372,13 +372,14 @@ pub const Cache = struct {
     /// An unevaluated snapshot may change the amount available to withdraw or
     /// the room for a deposit. Use the same replay for the carried model.
     pub fn predictedFoodHand(self: *const Cache, request_id: u64, inventory_revision: u64) ?FoodHand {
-        for (self.pending.items) |prediction| {
+        for (self.pending.items, 0..) |prediction, index| {
             if (prediction.request_id != request_id) continue;
             const transfer = prediction.food_transfer orelse return null;
             if (transfer.inventory_revision != inventory_revision) return null;
             const entry = self.objects.get(prediction.identity) orelse return null;
             if (entry.resync or entry.retired or prediction.command.sequence <= entry.resolved_sequence) return null;
             var value = entry.record orelse return null;
+            for (self.pending.items[0..index]) |earlier| applyPrediction(&value, earlier, entry.resolved_sequence);
             return replayFoodTransfer(&value, prediction, transfer);
         }
         return null;
@@ -405,16 +406,18 @@ pub const Cache = struct {
         const entry = self.objects.get(identity) orelse return null;
         if (entry.retired or entry.resync) return null;
         var value = entry.record orelse return null;
-        for (self.pending.items) |prediction| {
-            if (!std.meta.eql(prediction.identity, identity) or prediction.command.sequence <= entry.resolved_sequence or prediction.material != value.material) continue;
-            if (prediction.food_transfer) |transfer| {
-                _ = replayFoodTransfer(&value, prediction, transfer);
-            } else if (prediction.delta > 0) {
-                if (value.canAdd(1)) value.stock += 1;
-            } else if (value.stock != 0) value.stock -= 1;
-        }
+        for (self.pending.items) |prediction| applyPrediction(&value, prediction, entry.resolved_sequence);
         if (value.material == .food_crate) value.food_stock = value.food_stock.project(tick);
         return value;
+    }
+
+    fn applyPrediction(value: *state.Record, prediction: Pending, resolved_sequence: u64) void {
+        if (!std.meta.eql(prediction.identity, value.identity) or prediction.command.sequence <= resolved_sequence or prediction.material != value.material) return;
+        if (prediction.food_transfer) |transfer| {
+            _ = replayFoodTransfer(value, prediction, transfer);
+        } else if (prediction.delta > 0) {
+            if (value.canAdd(1)) value.stock += 1;
+        } else if (value.stock != 0) value.stock -= 1;
     }
 
     pub fn chunkReferences(self: *const Cache, id: ChunkId) []const stream.Reference {
@@ -541,6 +544,34 @@ test "food warehouse transfer replay follows authoritative units reservations an
     try std.testing.expectEqual(@as(u32, 5700), cache.record(identity).?.food_stock.units.count());
     try std.testing.expectEqual(@as(u32, 300), cache.predictedFoodHand(2, 6).?.item.?.crate.units.count());
     try std.testing.expect(cache.predictedFoodHand(2, 7) == null);
+}
+
+test "food warehouse hand prediction follows pending observer discards" {
+    const a = std.testing.allocator;
+    var cache = try testCache(a);
+    defer cache.deinit(a);
+    var record = testRecord();
+    record.stock = 0;
+    record.material = .food_crate;
+    record.food_stock.units = .init(1300);
+    record.revision = 2;
+    try std.testing.expect(cache.acceptResultRecord(record, 0));
+
+    var observer = testPrediction(1);
+    observer.material = .food_crate;
+    observer.delta = -1;
+    observer.food_transfer = .{ .item = .{ .crate = .{ .units = .init(1000) }, .settled_tick = .zero }, .material_revision = 0, .inventory_revision = null };
+    try cache.predict(a, observer);
+    var hand = observer;
+    hand.request_id = 2;
+    hand.command.sequence = 2;
+    hand.food_transfer.?.item.crate.units = .init(300);
+    hand.food_transfer.?.inventory_revision = 4;
+    try cache.predict(a, hand);
+
+    try std.testing.expectEqual(@as(u32, 0), cache.record(record.identity).?.food_stock.units.count());
+    try std.testing.expect(cache.predictedFoodHand(1, 4) == null);
+    try std.testing.expectEqual(@as(u32, 300), cache.predictedFoodHand(2, 4).?.item.?.crate.units.count());
 }
 
 test "warehouse snapshot fence absorbs only evaluated predictions and retains result ownership" {

@@ -5438,37 +5438,42 @@ pub const WorldDataService = struct {
     }
 
     fn transferWarehouseFood(self: *WorldDataService, record: *warehouse_state.Record, actor: warehouse_commands.Actor, direction: @FieldType(warehouse_commands.Transfer, "direction")) !void {
-        const id = actor.player_id orelse return error.InvalidActor;
-        const expected = actor.inventory_revision orelse return error.InventoryMismatch;
-        self.settleHandFoodAtCurrentTime(id);
-        self.settleHandCraftAtCurrentTime(id);
-        const owner = self.players.getPtr(id).?;
-        if (owner.inventory_revision != expected) return error.InventoryMismatch;
+        const owner = if (actor.player_id) |id| player: {
+            const expected = actor.inventory_revision orelse return error.InventoryMismatch;
+            self.settleHandFoodAtCurrentTime(id);
+            self.settleHandCraftAtCurrentTime(id);
+            const player = self.players.getPtr(id).?;
+            if (player.inventory_revision != expected) return error.InventoryMismatch;
+            break :player player;
+        } else null;
         const now: food_items.Tick = .at(self.worker_state.time);
         var next = record.*;
         const material: u8 = @backingInt(rules.BlockType.food_crate);
         var received: ?food_items.CrateState = null;
         switch (direction) {
             .put => {
-                const held = owner.crate orelse return error.InventoryMismatch;
-                if (owner.inventory != material) return error.InventoryMismatch;
+                const player = owner orelse return error.InvalidActor;
+                const held = player.crate orelse return error.InventoryMismatch;
+                if (player.inventory != material) return error.InventoryMismatch;
                 const surviving = held.project(now) orelse return error.InventoryMismatch;
                 try next.putFood(surviving.crate, now);
             },
             .take => {
-                if (owner.inventory != null) return error.InventoryMismatch;
+                if (owner) |player| if (player.inventory != null) return error.InventoryMismatch;
                 received = try next.takeFood(now);
             },
         }
         const received_material: ?u8 = if (received != null) material else null;
-        if (!self.canChangePlayerItem(owner.*, received_material, received)) return error.Capacity;
+        if (owner) |player| {
+            if (!self.canChangePlayerItem(player.*, received_material, received)) return error.Capacity;
+            if (received) |crate| if (crate.expiry() != null) try self.hand_food_deadlines.reserve(self.allocator, player.id);
+        }
         const expiry = next.food_stock.expiry();
         if (expiry != null) try self.warehouse_food_deadlines.reserve(self.allocator, record.identity.id);
-        if (received) |crate| if (crate.expiry() != null) try self.hand_food_deadlines.reserve(self.allocator, id);
         record.* = next;
         self.worker_state.warehouses.commitChanged();
         self.setWarehouseFoodExpiry(record.identity.id, expiry);
-        self.changePlayerItem(owner, received_material, received);
+        if (owner) |player| self.changePlayerItem(player, received_material, received);
     }
 
     fn processWarehouseControl(self: *WorldDataService, request: Request, control: WarehouseControl) void {
@@ -33264,6 +33269,63 @@ test "food warehouse deposits are atomic after settling both owners and incoming
     try std.testing.expectEqual(food_items.Tick.at(service.pending_time), deposited.warehouse.?.food_stock.settled_tick);
     try std.testing.expectEqual(null, deposited.player_inventory.?.material);
     try std.testing.expectEqual(2, deposited.player_inventory.?.revision);
+}
+
+test "food warehouse observer discards settled stock once and preserves carried inventory" {
+    const a = std.testing.allocator;
+    var f: WarehouseAuthorityFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state.warehouses;
+    const pallet: [3]u32 = .{ 10, 10, 70 };
+    const geometry = try f.base(pallet, .{ 1, 1 });
+    const record = state.getPtr((try state.register(a, geometry, .food_crate)).identity).?;
+    try record.putFood(try .init(.init(1000)), .zero);
+    try record.putFood(try .init(.init(300)), .zero);
+    _ = try record.setEnabled(false);
+    try service.warehouse_food_deadlines.insert(a, .{ .id = record.identity.id, .deadline = record.food_stock.expiry().? });
+    service.changePlayerInventory(service.players.getPtr(1).?, @backingInt(rules.BlockType.dirt));
+    const player = service.players.get(1).?;
+
+    var edit: WarehouseRequest = .{ .client = &f.client, .request_id = 1, .payload = .{
+        .actor = .{ .viewpoint = WarehouseAuthorityFixture.view(pallet) },
+        .action = .{ .transfer = .{ .identity = record.identity, .aim_cell = pallet, .material = .food_crate, .direction = .take, .material_revision = 0 } },
+    } };
+    try std.testing.expectError(error.WrongMaterial, service.tryWarehouseAction(edit, null));
+    edit.payload.action.transfer.material_revision = record.balance_configuration_revision;
+    edit.payload.action.transfer.material = .dirt;
+    edit.payload.action.transfer.direction = .put;
+    try std.testing.expectError(error.WrongMaterial, service.tryWarehouseAction(edit, null));
+    try std.testing.expectEqual(1300, record.food_stock.units.count());
+    edit.payload.action.transfer.direction = .take;
+    edit.payload.action.transfer.material = .food_crate;
+
+    service.pending_time = .{ .milliseconds = 30_000 };
+    const command = f.client.nextExternalCommand();
+    _ = try f.client.tryWarehouseCommand(command, edit.payload);
+    f.drainRequests();
+    const discarded = try f.client.tryWarehouseCommand(command, edit.payload);
+    try std.testing.expectEqual(.replayed, discarded.disposition);
+    const result = discarded.outcome.?.warehouse;
+    try std.testing.expectEqual(.success, result.status);
+    try std.testing.expectEqual(200, result.warehouse.?.food_stock.units.count());
+    try std.testing.expectEqual(null, result.player_inventory);
+    try std.testing.expectEqual(@as(u64, 150_000), service.warehouse_food_deadlines.deadline(record.identity.id).?.milliseconds);
+
+    service.pending_time = .{ .milliseconds = 60_000 };
+    try std.testing.expectEqualDeep(result, (try f.client.tryWarehouseCommand(command, edit.payload)).outcome.?.warehouse);
+    try std.testing.expectEqual(200, record.food_stock.units.count());
+    try std.testing.expect(f.client.acknowledgeExternalCommand(command));
+    const next = f.client.nextExternalCommand();
+    _ = try f.client.tryWarehouseCommand(next, edit.payload);
+    f.drainRequests();
+    try std.testing.expectEqual(.success, (try f.client.tryWarehouseCommand(next, edit.payload)).outcome.?.warehouse.status);
+    try std.testing.expectEqual(0, record.food_stock.units.count());
+    try std.testing.expectEqual(null, service.warehouse_food_deadlines.deadline(record.identity.id));
+    try std.testing.expectError(error.EmptyStock, service.tryWarehouseAction(edit, null));
+    try std.testing.expectEqual(.pallet, readStateBlock(&service.worker_state, pallet));
+    try std.testing.expectEqualDeep(player, service.players.get(1).?);
 }
 
 test "food warehouse manual commands replay and stopped stock spoils after save reopen" {
