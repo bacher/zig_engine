@@ -397,7 +397,16 @@ Logical inconsistency also does not permit memory races, torn reads of compound 
 
 ## Consume resources at start
 
-Until food dispensers are implemented, all work uses a temporary unlimited-food assumption: food is always available and never runs out. Initial simulation work does not require dispenser coverage, a food source, or finite food inventory. The consumption rules below define the eventual finite-food model; this temporary assumption does not relax accounting for materials, cargo, or warehouse reservations.
+The current simulation treats food as unlimited while enforcing material, cargo and
+reservation accounting. The approved [food specification](../specs/features/food.md)
+introduces local payment without requiring a separate dispenser. At acceptance use
+nearby baskets first, then food warehouses, then the intended load for food freight
+only. A stopped source still supplies local work. Stop freezes gathering but allows
+basket exports. Stopped warehouses start no new journeys.
+
+Give each waiting object one feasible start per pass. Preserve wait age when skipping
+an unaffordable job. Food freight has no special priority. Keep this queue separate
+from the turns for scarce warehouse materials. A failed payment advances neither.
 
 All inputs and operating resources required for an operation or delivery are consumed in full at its successful start. For production, this includes the recipe ingredients and the full food cost. For delivery, the full food cost and any other required operating consumables are paid at departure. If the necessary resources are unavailable, the work cannot start.
 
@@ -405,7 +414,7 @@ The [late-processing exception](#late-processing-and-dependent-work) permits an 
 
 Consumption and cargo transfers must remain consistent under concurrent work and player actions. A recent positive condition check does not entitle a task to resources that have already been spent or transferred elsewhere. The relaxed validation policy above does not permit double spending, duplicate cargo ownership, or partial accounting that starts unpaid work.
 
-Started work does not reserve these resources for later consumption, consume them gradually, or pay again at completion. Later depletion of the dispenser cannot interrupt already paid work. Food already consumed as payment can no longer spoil and invalidate that payment. This does not change spoilage rules for food still stored or carried as cargo.
+Started work does not reserve these resources for later consumption, consume them gradually, or pay again at completion. Later depletion of a source cannot interrupt already paid work. Food already consumed as payment can no longer spoil and invalidate that payment. This does not change spoilage rules for food still stored or carried as cargo.
 
 Transported goods remain cargo: at departure they leave available source stock and belong to the delivery until handed over. They are distinct from resources consumed to perform transport. Saving and loading must preserve started work and its paid status without charging those resources again. This is a gameplay and persistence requirement; no resource coordination mechanism is selected here.
 
@@ -483,7 +492,7 @@ named storage slot. Subsequent endpoint/route loss follows the existing accepted
 policy and cannot block handover. These are warehouse endpoint contracts; remaining route
 search, endpoint selection, caching, and supplier allocation belong to logistics design.
 
-Relevant changes, such as input delivery or food arriving at the dispenser, must cause the prerequisites to be reconsidered. When all conditions are met and the workstation is enabled, production can start, consuming all recipe inputs and the full food cost at that moment. This describes the triggering behavior without selecting how checks are scheduled or combined.
+Relevant changes, such as input delivery or food becoming available nearby, must cause the prerequisites to be reconsidered. When all conditions are met and the workstation is enabled, production can start, consuming all recipe inputs and the full food cost at that moment. This describes the triggering behavior without selecting how checks are scheduled or combined.
 
 A player may stop a workstation. It stops accepting new work, finishes already accepted operations and deliveries, and then stays inactive until explicitly enabled again. Materials arriving for accepted deliveries do not automatically restart production while it is stopped. An operation already in progress completes normally.
 
@@ -818,7 +827,7 @@ travel_seconds = (abs(dx) + abs(dy) + 2 * abs(dz)) * 0.5
 
 A horizontal block takes 0.5 seconds; a vertical block takes 1 second in either direction. Future NPC transport animations move along one axis at a time, with no diagonal motion. The precise axis order remains open. After selecting the warehouse by center distance, choose the existing base-level side-halo candidate with minimum transport time, breaking equal-time ties by canonical (X,Y,Z) lexicographic order. Source and endpoint positions use their unit-cell centers; their displacement is therefore an integer number of blocks. Equal half-world X alternatives choose positive X. Terrain does not introduce detours or block transport in this version.
 
-The food cost of transport is:
+The current unlimited-food build records this transport cost.
 
 ```text
 travel_food = (abs(dx) + abs(dy) + abs(dz) * (dz > 0 ? 5 : 2)) * 10
@@ -830,7 +839,12 @@ The shared [haul calculation](../src/voxel_app/quarry_supply.zig) returns exact 
 milliseconds (`500 * (abs(dx) + abs(dy) + 2*abs(dz))`) and integer food units. Endpoint
 selection uses this same calculation. It reads no terrain and performs no food payment.
 
-Set the extraction and delivery schedule and their operating costs when accepting the combined task. The temporary unlimited-food assumption above covers both phases and all other work. Finite dispenser integration and the food cost of extraction itself remain to be specified before food becomes a limited resource.
+The [approved finite-food tariff](../specs/features/food.md#payment-and-scheduling)
+keeps travel times and changes the multiplier from 10 to 2 for all freight.
+Horizontal, upward and downward steps cost 2, 10 and 4 respectively. Add 30 for
+extraction or 20 for installation and pay the combined amount at acceptance.
+Food shipments also check the projected arrival against the
+[loss limits](../specs/features/food.md#deliveries) before committing.
 
 ## Production and outbound delivery are separate jobs
 

@@ -463,6 +463,10 @@ phase/status, and timing is required in that prototype. Automatic gameplay sched
 normal client boundary are implemented.
 See [prototype validation](../../docs/validation/regional-quarry-jobs.md).
 
+The approved [food extension](food.md) excludes food crates from quarry designation.
+It charges 30 food plus the full haul at acceptance. The quarry box determines
+access to local food, while the extracted cell determines the actual haul.
+
 The isolated [quarry supply selector](../../src/voxel_app/quarry_supply.zig) now reads
 registered zone bounds and current source yields, reuses whole-object warehouse candidates,
 and filters current warehouse demand, material, capacity and lifecycle before ranking from

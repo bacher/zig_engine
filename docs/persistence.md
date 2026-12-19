@@ -267,7 +267,10 @@ caches are derived.
 An accepted delivery retains cargo and its reserved capacity across restart; repeated handover
 cannot duplicate stock. [Automatic quarry scheduling](validation/automatic-quarry-scheduling.md)
 now reconstructs retained opportunities from registered objects and job-derived slots.
-Broader economy scheduling, finite food and offline simulation remain later work.
+The planned [food save contract](../specs/features/food.md#data-model-changes)
+adds perishable balances and settled ticks, gathering progress, and post-payment
+cargo with promised arrival quantities. All use the same captured world clock.
+These changes are pending. Time with the game closed does not advance spoilage.
 
 New automatic quarry starts and terrain timer mutations wait while snapshot sources are held. The encoder releases sources as independent records become available, allowing gameplay to resume before disk synchronization. Accepted extraction/haul phase changes and warehouse-local transitions can continue against their frozen byte snapshot. Conflicting player edits remain pending. Ordinary waits can cancel capture safely; saving that falls sufficiently behind can prioritize completion with visible status. UI/rendering continue, but world-changing actions may wait. Actual disk errors cannot be solved by prioritization; unsaved state stays dirty for retry.
 

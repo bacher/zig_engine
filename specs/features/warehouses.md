@@ -62,7 +62,9 @@ historical context, not a requirement to restore them for warehouses.
 - [Simulation notes](../../docs/simulation-notes.md) require accepted deliveries to retain
   cargo and complete after an object stops. [WH-01 through WH-05](../../docs/simulation-open-questions.md#warehouse-contracts-and-logistics-follow-ups)
   track capacity, inventory, demand, lifecycle, and perishability. This spec resolves the
-  warehouse contracts; full logistics allocation and perishable goods remain separate work.
+  warehouse contracts. The planned [food extension](food.md#food-and-storage)
+  measures stock and promises in units. Its target is 4,000 per active pallet.
+  Stopped food warehouses continue local supply and spoilage.
 - [Persistence](../../docs/persistence.md) requires coherent world/inventory capture and
   permits rejection of incompatible development saves without migrations.
 - [Game vision](../../docs/game-vision.md#warehouses-and-material-orders) describes storage's
