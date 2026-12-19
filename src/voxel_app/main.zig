@@ -1066,15 +1066,45 @@ const Game = struct {
         const record = world.warehouses.record(dialog.management) orelse return;
         if (record.role == role) return;
         const order = &world.warehouses.objects.getPtr(record.identity).?.derived_layout;
-        if (!game.warehouseWithinReach(record.geometry, order, record.stock, record.active)) return;
+        if (!game.warehouseWithinReach(record.geometry, order, record.packedStock(), record.active)) return;
         const submission = game.submitWarehouseAction(.{ .set_role = .{ .identity = record.identity, .role = role } }) orelse return;
         game.warehouse_tool.pending_dialog = submission.request_id;
         game.warehouse_tool.pending_role_change = record.identity;
         game.warehouse_tool.error_message = null;
     }
 
-    fn beginWarehouseTransfer(game: *Game, record: @import("warehouse_state.zig").Record, cell: [3]u32, putting: bool, material: voxel_chunk_module.BlockType, player: bool, inventory_revision: ?u64) bool {
-        const rejection: ?warehouse_commands.Rejection = if (putting and material != record.material) .wrong_material else if (putting and !record.canAdd(1)) .full else if (!putting and record.stock == 0) .empty else null;
+    fn beginWarehouseTransfer(game: *Game, record: @import("warehouse_state.zig").Record, transfer: warehouse_commands.Transfer, inventory_revision: ?u64) bool {
+        const player = game.control_mode == .player;
+        const putting = transfer.direction == .put;
+        var food_item: ?food.CrateState = null;
+        const rejection: ?warehouse_commands.Rejection = check: {
+            if (transfer.material != record.material) break :check .wrong_material;
+            if (transfer.material == .food_crate) {
+                if (!player) {
+                    game.block_action_error.show("Use your player's hands to transfer food.", game.engine.time);
+                    return false;
+                }
+                if (transfer.material_revision != record.balance_configuration_revision) break :check .wrong_material;
+                if (inventory_revision != game.block_interaction.inventory_revision) break :check .inventory_mismatch;
+                const held_tick = if (game.block_interaction.crate) |item| item.settled_tick else food.Tick.zero;
+                const tick: food.Tick = @fromBackingInt(@max(@backingInt(game.foodTick()), @backingInt(record.food_stock.settled_tick), @backingInt(held_tick)));
+                var projected = record;
+                projected.food_stock = projected.food_stock.project(tick);
+                if (putting) {
+                    const item = game.heldFood(tick) orelse break :check .inventory_mismatch;
+                    if (item.crate.units.count() > projected.foodAdmissionRoom().count()) break :check .full;
+                    food_item = .{ .crate = item.crate, .settled_tick = tick };
+                } else {
+                    const crate = projected.food_stock.crateAt(0) orelse break :check .empty;
+                    food_item = .{ .crate = crate, .settled_tick = tick };
+                }
+            } else if (putting and !record.canAdd(1)) {
+                break :check .full;
+            } else if (!putting and record.stock == 0) {
+                break :check .empty;
+            }
+            break :check null;
+        };
         if (rejection) |reason| {
             game.block_action_error.show(warehouse_tool_module.message(reason), game.engine.time);
             return false;
@@ -1086,10 +1116,18 @@ const Game = struct {
         const client = game.world_client orelse return false;
         var actor = game.warehouseActor();
         actor.inventory_revision = inventory_revision;
-        const submission = client.trySubmitWarehouse(.{ .actor = actor, .action = .{ .transfer = .{ .identity = record.identity, .aim_cell = cell, .material = material, .direction = if (putting) .put else .take } } }) catch return false;
-        cache.predict(game.allocator, .{ .request_id = submission.request_id, .command = submission.command, .identity = record.identity, .delta = if (putting) 1 else -1, .material = record.material }) catch unreachable;
+        const submission = client.trySubmitWarehouse(.{ .actor = actor, .action = .{ .transfer = transfer } }) catch return false;
+        cache.predict(game.allocator, .{
+            .request_id = submission.request_id,
+            .command = submission.command,
+            .identity = record.identity,
+            .delta = if (putting) 1 else -1,
+            .material = record.material,
+            .food_transfer = if (food_item) |item| .{ .item = item, .material_revision = transfer.material_revision.?, .inventory_revision = inventory_revision.? } else null,
+        }) catch unreachable;
         if (player) {
             game.block_interaction.inventory = if (putting) null else record.material;
+            game.block_interaction.crate = if (putting) null else food_item;
             game.block_interaction.pending = .{ .request_id = submission.request_id };
             game.warehouse_tool.pending_player = submission.request_id;
             game.warehouse_tool.pending_player_sequence = submission.command.sequence;
@@ -1109,7 +1147,8 @@ const Game = struct {
             else => null,
         } else null;
         if (game.warehouse_tool.hold) |*hold| {
-            if (hit == null or record == null or !std.meta.eql(hold.identity, record.?.identity) or !std.meta.eql(hold.aim_cell, hit.?.block)) {
+            const current_material_revision: ?u64 = if (record != null and record.?.material == .food_crate) record.?.balance_configuration_revision else null;
+            if (hit == null or record == null or !std.meta.eql(hold.identity, record.?.identity) or !std.meta.eql(hold.aim_cell, hit.?.block) or hold.material_revision != current_material_revision) {
                 game.warehouse_tool.cancelHold();
                 return true;
             }
@@ -1117,7 +1156,13 @@ const Game = struct {
             if (hold.elapsed >= warehouse_tool_module.transfer_seconds) {
                 const captured = hold.*;
                 game.warehouse_tool.hold = null;
-                _ = game.beginWarehouseTransfer(record.?, captured.aim_cell, captured.putting, captured.material, true, captured.inventory_revision);
+                _ = game.beginWarehouseTransfer(record.?, .{
+                    .identity = captured.identity,
+                    .aim_cell = captured.aim_cell,
+                    .material = captured.material,
+                    .direction = if (captured.putting) .put else .take,
+                    .material_revision = captured.material_revision,
+                }, captured.inventory_revision);
             }
             return true;
         }
@@ -1126,7 +1171,15 @@ const Game = struct {
             if (interaction.requested) |source| {
                 interaction.requested = null;
                 if (interaction.pending != null or world.pending_operations.items.len != 0) return true;
-                game.warehouse_tool.hold = .{ .source = source, .identity = value.identity, .aim_cell = hit.?.block, .material = interaction.inventory orelse value.material, .putting = interaction.inventory != null, .inventory_revision = interaction.inventory_revision };
+                game.warehouse_tool.hold = .{
+                    .source = source,
+                    .identity = value.identity,
+                    .aim_cell = hit.?.block,
+                    .material = interaction.inventory orelse value.material,
+                    .putting = interaction.inventory != null,
+                    .inventory_revision = interaction.inventory_revision,
+                    .material_revision = if (value.material == .food_crate) value.balance_configuration_revision else null,
+                };
             }
             return true;
         }
@@ -1139,7 +1192,12 @@ const Game = struct {
             .unknown => return true,
             else => return false,
         };
-        _ = game.beginWarehouseTransfer(record, hit.block, action == .place, if (action == .place) action.place else record.material, false, null);
+        _ = game.beginWarehouseTransfer(record, .{
+            .identity = record.identity,
+            .aim_cell = hit.block,
+            .material = if (action == .place) action.place else record.material,
+            .direction = if (action == .place) .put else .take,
+        }, null);
         return true;
     }
 
@@ -1267,11 +1325,17 @@ const Game = struct {
             .management => |identity| {
                 if (game.world.?.warehouses.record(identity)) |record| {
                     zgui.text("Material: {s}", .{warehouse_tool_module.materialLabel(record.material)});
-                    zgui.text("Stock: {d}  Incoming: {d}", .{ record.stock, record.incoming });
-                    zgui.text("Target: {d}  Active capacity: {d}  Physical capacity: {d}", .{ @as(u16, record.active) * 4, record.activeCapacity(), record.physicalCapacity() });
+                    if (record.material == .food_crate) {
+                        const capacity = record.foodCapacity();
+                        zgui.text("Food: {d} units  Incoming: {d} units", .{ record.food_stock.units.count(), record.food_incoming.count() });
+                        zgui.text("Target: {d}  Active capacity: {d}  Physical capacity: {d}", .{ capacity.target().count(), @as(u32, record.activeCapacity()) * food.units_per_crate, capacity.physical().count() });
+                    } else {
+                        zgui.text("Stock: {d}  Incoming: {d}", .{ record.stock, record.incoming });
+                        zgui.text("Target: {d}  Active capacity: {d}  Physical capacity: {d}", .{ @as(u16, record.active) * 4, record.activeCapacity(), record.physicalCapacity() });
+                    }
                     zgui.text("Automatic work: {s}  Obligations: {d}", .{ if (record.enabled) @as([]const u8, "Enabled") else "Stopped", record.obligations });
                     const order = &game.world.?.warehouses.objects.getPtr(identity).?.derived_layout;
-                    const nearby = game.warehouseWithinReach(record.geometry, order, record.stock, record.active);
+                    const nearby = game.warehouseWithinReach(record.geometry, order, record.packedStock(), record.active);
                     zgui.beginDisabled(.{ .disabled = busy or !nearby });
                     zgui.textUnformatted("Warehouse role (applies immediately):");
                     for (warehouse_tool_module.roles) |role| {
@@ -2210,8 +2274,9 @@ const Game = struct {
 
     fn heldMaterialAt(game: *const Game, now: food.Tick) ?voxel_chunk_module.BlockType {
         if (game.control_mode == .player) {
+            if (game.heldFood(now) != null) return .food_crate;
             const material = game.block_interaction.inventory orelse return null;
-            if (material == .food_crate and game.heldFood(now) == null) return null;
+            if (material == .food_crate) return null;
             return material;
         }
         return if (game.block_mode == .putting) game.selected_material else null;
@@ -2225,7 +2290,13 @@ const Game = struct {
     }
 
     fn heldFood(game: *const Game, now: food.Tick) ?food.CrateState {
-        if (game.control_mode != .player or game.block_interaction.inventory != .food_crate) return null;
+        if (game.control_mode != .player) return null;
+        if (game.warehouse_tool.pending_player) |request| if (game.world) |*world| {
+            if (world.warehouses.predictedFoodHand(request, game.block_interaction.inventory_revision)) |prediction| {
+                return (prediction.item orelse return null).project(now);
+            }
+        };
+        if (game.block_interaction.inventory != .food_crate) return null;
         const crate = game.block_interaction.crate orelse return null;
         return crate.project(now);
     }
@@ -2332,6 +2403,9 @@ const Game = struct {
         defer game.buildCargoRenderInstances();
         defer game.retireConstructionSources();
 
+        if (game.world.?.warehouses.advanceFoodTick(game.foodTick())) {
+            if (game.player) |*player| player.terrainChanged();
+        }
         game.flushBlockOperations();
         game.updateMapTeleport();
         game.updateChunksAroundCamera(false);
@@ -13369,6 +13443,82 @@ test "warehouse dialog reach follows current camera and includes member edges an
     try std.testing.expect(game.warehouseWithinReach(geometry, &order, 150, 25));
     fixture.camera.updatePosition(.{ 2.5, 5.5, 12 });
     try std.testing.expect(!game.warehouseWithinReach(geometry, &order, 150, 25));
+}
+
+test "food warehouse fast hand transfer predicts exact units and rejects deposits without room" {
+    const a = std.testing.allocator;
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    try fixture.preparePlayerToolTest();
+    fixture.changeToolMaterial(.pallet);
+    const game = &fixture.game;
+    game.player_id = 77;
+    game.block_interaction.inventory_revision = 4;
+    const target = StreamingTest.toolTarget();
+    var record: @import("warehouse_state.zig").Record = .{
+        .identity = .{ .kind = .warehouse, .world_session = 91, .id = 1, .lifetime = 1 },
+        .geometry = try warehouse_layout.Geometry.fromMinimum(game.layout().size_in_blocks, target, .{ 1, 1 }),
+        .material = .food_crate,
+        .active = 1,
+        .food_stock = .{ .units = .init(1300) },
+        .revision = 1,
+        .balance_configuration_revision = 8,
+        .enabled = false,
+    };
+    const cache = &game.world.?.warehouses;
+    try std.testing.expect(cache.acceptSession(91));
+    const coords, _ = world_module.splitBlockCoords(target);
+    _ = try cache.installChunk(a, game.layout().encodeChunkCoords(coords), 1, 1, &.{.{ .identity = record.identity, .geometry = record.geometry }});
+    cache.subscribed(record.identity, 7);
+    try std.testing.expect(cache.apply(.{ .snapshot = .{ .identity = record.identity, .record = record, .subscription_id = 7 } }));
+    var service: WorldDataService = .{ .world_session = 91, .layout = &test_layout, .io = std.testing.io, .allocator = a, .worker = undefined, .worker_state = undefined };
+    defer service.requests.items.deinit(a);
+    var client: world_data_service.Client = .{ .service = &service, .client_session = 12 };
+    defer client.command_ledger.deinit(a, &service.command_budget);
+    defer client.warehouse_results.items.deinit(a);
+    game.world_client = &client;
+
+    handleKeyPress(game, .{ .key = .e, .mods = .{} });
+    game.updateBlockTool();
+    try std.testing.expect(game.warehouse_tool.hold != null);
+    fixture.engine.frame_delta = warehouse_tool_module.transfer_seconds;
+    game.updateBlockTool();
+    handleKeyRelease(game, .{ .key = .e, .mods = .{} });
+    try std.testing.expectEqual(@as(u32, 1000), game.heldFood(.zero).?.crate.units.count());
+    try std.testing.expectEqual(@as(u32, 300), cache.record(record.identity).?.food_stock.units.count());
+    const take = service.requests.items.items[0].warehouse.payload;
+    try std.testing.expectEqual(.take, take.action.transfer.direction);
+    try std.testing.expectEqual(@as(?u64, 77), take.actor.player_id);
+    try std.testing.expectEqual(@as(?u64, 4), take.actor.inventory_revision);
+    try std.testing.expectEqual(@as(?u64, 8), take.action.transfer.material_revision);
+
+    const request_id = game.warehouse_tool.pending_player.?;
+    const sequence = game.warehouse_tool.pending_player_sequence.?;
+    record.revision += 1;
+    record.food_stock = .{ .units = .init(200), .settled_tick = @fromBackingInt(1) };
+    try client.warehouse_results.items.append(a, .{
+        .request_id = request_id,
+        .resolved_sequence = sequence,
+        .status = .success,
+        .warehouse = record,
+        .player_inventory = .{ .player_id = 77, .material = .food_crate, .revision = 5, .crate = .{ .crate = .{ .units = .init(950) }, .settled_tick = @fromBackingInt(1) } },
+    });
+    game.receiveWarehouseResults();
+    try std.testing.expectEqual(@as(u32, 950), game.heldFood(@fromBackingInt(1)).?.crate.units.count());
+    try std.testing.expectEqual(@as(u32, 200), cache.record(record.identity).?.food_stock.units.count());
+    try std.testing.expectEqual(null, game.warehouse_tool.pending_player);
+
+    record.revision += 1;
+    record.food_stock.units = .init(5700);
+    try std.testing.expect(cache.acceptResultRecord(record, sequence));
+    handleKeyPress(game, .{ .key = .e, .mods = .{} });
+    game.updateBlockTool();
+    game.updateBlockTool();
+    try std.testing.expectEqual(@as(usize, 1), service.requests.items.items.len);
+    try std.testing.expectEqual(@as(u32, 950), game.heldFood(@fromBackingInt(1)).?.crate.units.count());
+    try std.testing.expectEqual(@as(u32, 5700), cache.record(record.identity).?.food_stock.units.count());
+    try std.testing.expectEqualStrings(warehouse_tool_module.message(.full), game.block_action_error.message(game.engine.time).?);
 }
 
 test "warehouse Q mode switches require a fresh transfer press and preserve submitted ownership" {

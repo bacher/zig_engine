@@ -121,8 +121,12 @@ pub const BlockType = enum(u8) {
         return self.isStablePlatformMaterial() or self.isWood();
     }
 
-    /// Eligibility for warehouses that count stock in whole blocks.
+    /// Material selection for warehouses, including food stored by units.
     pub fn canStoreInWarehouse(self: BlockType) bool {
+        return self == .food_crate or self.canStoreAsWarehouseBlock();
+    }
+
+    pub fn canStoreAsWarehouseBlock(self: BlockType) bool {
         return switch (self) {
             .dirt, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet, .toolbox, .cement, .plain_concrete, .basket => true,
             else => false,

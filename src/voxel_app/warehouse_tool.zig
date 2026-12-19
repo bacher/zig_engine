@@ -6,7 +6,7 @@ const layout = @import("warehouse_layout.zig");
 const interaction = @import("player_interaction.zig");
 const BlockType = @import("engine").voxel_chunk.BlockType;
 pub const transfer_seconds: f64 = 0.1;
-pub const materials = [_]BlockType{ .dirt, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet, .metal_ore, .limestone, .clay, .coal, .toolbox, .cement, .plain_concrete, .basket };
+pub const materials = [_]BlockType{ .dirt, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet, .metal_ore, .limestone, .clay, .coal, .toolbox, .cement, .plain_concrete, .basket, .food_crate };
 pub const roles = [_]state.Role{ .normal, .requesting, .providing };
 pub const Tool = struct {
     pub const Dialog = union(enum) {
@@ -20,6 +20,7 @@ pub const Tool = struct {
         material: BlockType,
         putting: bool,
         inventory_revision: ?u64 = null,
+        material_revision: ?u64 = null,
         elapsed: f64 = 0,
     };
     dialog: ?Dialog = null,
@@ -81,10 +82,27 @@ pub const Tool = struct {
 
 pub fn materialLabel(material: BlockType) [:0]const u8 {
     return switch (material) {
+        .dirt => "Dirt",
+        .sand => "Sand",
+        .snow => "Snow",
+        .crushed_stone => "Crushed stone",
+        .tree_trunk => "Log",
+        .planks => "Planks",
+        .rebar => "Rebar",
+        .reinforced_concrete => "Reinforced concrete",
+        .country_road_solid => "Solid country road",
+        .country_road_adaptive => "Adaptive country road",
+        .pallet => "Pallet",
+        .metal_ore => "Metal ore",
+        .limestone => "Limestone",
+        .clay => "Clay",
+        .coal => "Coal",
+        .toolbox => "Toolbox",
         .cement => "Cement",
         .plain_concrete => "Plain concrete",
         .basket => "Basket",
-        else => @tagName(material),
+        .food_crate => "Food crate",
+        else => unreachable,
     };
 }
 
@@ -99,9 +117,10 @@ pub fn roleLabel(role: state.Role) [:0]const u8 {
 
 pub fn message(reason: commands.Rejection) []const u8 {
     return switch (reason) {
-        .wrong_material, .inventory_mismatch => "The held material does not match this warehouse.",
+        .wrong_material => "The held material does not match this warehouse.",
+        .inventory_mismatch => "Your carried item changed. Try again.",
         .empty => "This warehouse is empty.",
-        .full => "No unreserved active capacity remains.",
+        .full => "The warehouse lacks unreserved active capacity.",
         .out_of_reach => "Warehouse is out of reach.",
         .missing_data => "Waiting for warehouse or terrain data.",
         .invalid_registration => "This warehouse registration is no longer available.",

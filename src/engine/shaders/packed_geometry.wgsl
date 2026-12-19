@@ -7,6 +7,7 @@ struct PackedMarker { x: u32, y: u32, z: u32, material: u32, disabled: u32, owne
 @group(PACKED_SOURCE_GROUP) @binding(3) var<storage, read> packed_packaging: array<PackedInstance>;
 @group(PACKED_SOURCE_GROUP) @binding(4) var<storage, read> packed_pallets: array<PackedInstance>;
 @group(PACKED_SOURCE_GROUP) @binding(5) var<storage, read> packed_markers: array<PackedMarker>;
+@group(PACKED_SOURCE_GROUP) @binding(6) var<storage, read> packed_containers: array<PackedInstance>;
 
 struct PackedVertex {
     vertex: VoxelVertex,
@@ -66,6 +67,14 @@ fn loosePalletVertex(instance: u32, index: u32) -> PackedVertex {
     let item = packed_pallets[instance];
     var vertex = palletVertex(index);
     let p = vertex.position.xyz;
+    vertex.position = packedPosition(item.owner, vec3u(item.x, item.y, item.z), p);
+    return PackedVertex(vertex, p, 1u, 0u);
+}
+
+fn containerVertex(instance: u32, index: u32) -> PackedVertex {
+    let item = packed_containers[instance];
+    var vertex = foodContainerVertex(index, item.material & 255u, item.material >> 8u);
+    let p = vertex.position.xyz + vec3f(0.0, 0.0, 0.2);
     vertex.position = packedPosition(item.owner, vec3u(item.x, item.y, item.z), p);
     return PackedVertex(vertex, p, 1u, 0u);
 }

@@ -581,8 +581,16 @@ the site will install. Use `zig build test-gatherers` for gathering rules and
 
 ### Phase 4 — Food storage
 
-- [ ] T7: Implement aggregated food stock, manual transfers, reservation accounting,
+- [x] T7: Implement aggregated food stock, manual transfers, reservation accounting,
   projected demand, spoilage wakeups and packed storage presentation.
+
+World saves v25 carry sparse food warehouse balances and decay anchors. Manual
+transfers use the player's current inventory and the warehouse's material revision.
+Deposits fit in full after reservations, and withdrawals take a full crate first.
+The service settles a warehouse when it is used and schedules one expiry for each
+nonempty store. Replicas project intermediate changes in stock and packed fills
+from their snapshots. `zig build test-world-service -Dtest-filter='food warehouse'`
+covers transfer rejection, command replay, save and reopen, and expiry publication.
 
 ### Phase 5 — Local supply and fair payment
 

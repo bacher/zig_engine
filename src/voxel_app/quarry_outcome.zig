@@ -17,7 +17,7 @@ pub fn forSource(source: BlockType) ?Outcome {
         .yields => |material| material,
         .forbidden, .remove_without_item => return null,
     };
-    if (!material.canStoreInWarehouse()) return null;
+    if (!material.canStoreAsWarehouseBlock()) return null;
     const seconds = timing.npcSeconds(source) orelse return null;
     if (!std.math.isFinite(seconds) or seconds <= 0) return null;
     return .{ .material = material, .extraction_seconds = seconds };

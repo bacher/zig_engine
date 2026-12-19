@@ -12,7 +12,7 @@ pub const Actor = struct {
 };
 pub const Action = union(enum) {
     register: struct { aim_cell: [3]u32, material: rules.BlockType, role: state.Role = .normal },
-    transfer: struct { identity: Identity, aim_cell: [3]u32, material: rules.BlockType, direction: enum { put, take } },
+    transfer: Transfer,
     configure: struct { identity: Identity, active_columns: u8 },
     stop: Identity,
     enable: Identity,
@@ -30,6 +30,14 @@ pub const Action = union(enum) {
             .stop, .enable, .unregister => |v| v,
         };
     }
+};
+pub const Transfer = struct {
+    identity: Identity,
+    aim_cell: [3]u32,
+    material: rules.BlockType,
+    direction: enum { put, take },
+    /// Food transfers bind the material and configuration seen when aiming.
+    material_revision: ?u64 = null,
 };
 pub const Payload = struct { actor: Actor, action: Action };
 pub const Rejection = enum {

@@ -62,7 +62,7 @@ pub fn identityLess(a: Identity, b: Identity) bool {
 }
 
 pub fn relayCapable(node: Node) bool {
-    return node.enabled and node.role == .normal and node.active > 0;
+    return node.material != .food_crate and node.enabled and node.role == .normal and node.active > 0;
 }
 
 pub fn distanceSquared(world_width: u32, a: Geometry, c: Geometry) u128 {
@@ -77,7 +77,7 @@ pub fn inRange(world_width: u32, a: Geometry, c: Geometry) bool {
 /// requires active room; a source with no active pallets can drain physical stock.
 pub fn eligiblePair(world_width: u32, source: Node, destination: Node) bool {
     return !source.identity.eql(destination.identity) and source.enabled and destination.enabled and
-        source.material == destination.material and directionAllowed(source.role, destination.role) and
+        source.material != .food_crate and source.material == destination.material and directionAllowed(source.role, destination.role) and
         destination.active > 0 and inRange(world_width, source.geometry, destination.geometry);
 }
 

@@ -10,6 +10,7 @@ const stream = @import("warehouse_stream.zig");
 const workbench_client = @import("workbench_client.zig");
 const workbench = @import("workbench_registration.zig");
 const workbench_production = @import("workbench_production.zig");
+const food_presentation = @import("food_presentation.zig");
 
 pub const Geometry = struct {
     faces: std.ArrayList(renderer.Face) = .empty,
@@ -17,6 +18,7 @@ pub const Geometry = struct {
     packaging: std.ArrayList(renderer.Instance) = .empty,
     pallets: std.ArrayList(renderer.Instance) = .empty,
     markers: std.ArrayList(renderer.Marker) = .empty,
+    containers: std.ArrayList(renderer.Instance) = .empty,
     visited_objects: usize = 0,
     visited_slots: usize = 0,
 
@@ -26,23 +28,24 @@ pub const Geometry = struct {
         self.packaging.deinit(allocator);
         self.pallets.deinit(allocator);
         self.markers.deinit(allocator);
+        self.containers.deinit(allocator);
         self.* = .{};
     }
 
     pub fn bytes(self: Geometry) usize {
         return self.faces.items.len * @sizeOf(renderer.Face) +
-            (self.models.items.len + self.packaging.items.len + self.pallets.items.len) * @sizeOf(renderer.Instance) +
+            (self.models.items.len + self.packaging.items.len + self.pallets.items.len + self.containers.items.len) * @sizeOf(renderer.Instance) +
             self.markers.items.len * @sizeOf(renderer.Marker);
     }
 
     pub fn allocatedBytes(self: Geometry) usize {
         return self.faces.capacity * @sizeOf(renderer.Face) +
-            (self.models.capacity + self.packaging.capacity + self.pallets.capacity) * @sizeOf(renderer.Instance) +
+            (self.models.capacity + self.packaging.capacity + self.pallets.capacity + self.containers.capacity) * @sizeOf(renderer.Instance) +
             self.markers.capacity * @sizeOf(renderer.Marker);
     }
 
     pub fn source(self: Geometry, chunk: engine.ChunkCoords, revision: u64) renderer.Source {
-        return .{ .chunk = chunk, .revision = revision, .faces = self.faces.items, .models = self.models.items, .packaging = self.packaging.items, .pallets = self.pallets.items, .markers = self.markers.items };
+        return .{ .chunk = chunk, .revision = revision, .faces = self.faces.items, .models = self.models.items, .packaging = self.packaging.items, .pallets = self.pallets.items, .markers = self.markers.items, .containers = self.containers.items };
     }
 };
 
@@ -132,17 +135,24 @@ fn build(allocator: std.mem.Allocator, cache: *const client.Cache, references: [
         // for each adjacent face. Its one-cell padding handles exterior faces.
         var occupied: [8][7][7]bool = @splat(@splat(@splat(false)));
         var slots: [layout.max_stock]layout.Offset = undefined;
+        const stock = record.packedStock();
         var index: u16 = 0;
-        while (index < record.stock) : (index += 1) {
+        while (index < stock) : (index += 1) {
             const offset = order.slotAt(record.active, index).?;
             slots[index] = offset;
             occupied[@as(usize, @intCast(offset[2])) + 1][@as(usize, @intCast(offset[1] - record.geometry.bounds.ymin)) + 1][@as(usize, @intCast(offset[0] - record.geometry.bounds.xmin)) + 1] = true;
         }
-        for (slots[0..record.stock]) |offset| {
+        for (slots[0..stock], 0..) |offset, slot| {
             result.visited_slots += 1;
             const cell = record.geometry.worldCell(cache.world_size, offset).?;
             if (!inChunk(cell, chunk)) continue;
             const local = toLocal(cell);
+            if (record.material == .food_crate) {
+                const crate = record.food_stock.crateAt(slot).?;
+                try result.containers.append(allocator, renderer.foodCrate(local, food_presentation.fillLevel(crate.units)));
+                pallets.set(localIndex(local));
+                continue;
+            }
             cargo.set(localIndex(local));
             if (irregular(record.material)) {
                 try appendIrregular(allocator, &result, local, record.material);
@@ -443,6 +453,40 @@ test "packed markers require real empty bases and share the predicted cargo cut"
     try std.testing.expectEqual(@as(usize, 0), unknown.faces.items.len);
     try std.testing.expectEqual(@as(usize, 0), unknown.markers.items.len);
     try std.testing.expectEqual(occupied.pallets.items.len + 1, unknown.pallets.items.len);
+}
+
+test "packed food crates draw over their pallets and repack with projected decay" {
+    const a = std.testing.allocator;
+    var cache = try testWarehouse(a, .food_crate, 0, 1);
+    defer cache.deinit(a);
+    const identity = cache.chunkReferences(1)[0].identity;
+    var record = cache.record(identity).?;
+    try record.putFood(.{ .units = .init(1000) }, .zero);
+    try record.putFood(.{ .units = .init(101) }, .zero);
+    try std.testing.expect(cache.acceptResultRecord(record, 0));
+    const order = cache.objects.get(identity).?.derived_layout;
+    const first = record.geometry.worldCell(cache.world_size, order.slotAt(1, 0).?).?;
+    const base_chunk: engine.ChunkCoords = .{ @intCast(first[0] / 32), @intCast(first[1] / 32), 0 };
+    const upper_chunk = base_chunk + @as(engine.ChunkCoords, .{ 0, 0, 1 });
+    var base = try buildChunk(a, &cache, 1, base_chunk, &.{}, &.{}, .{});
+    defer base.deinit(a);
+    try std.testing.expectEqualSlices(renderer.Instance, &.{renderer.foodCrate(toLocal(first), 10)}, base.containers.items);
+    try std.testing.expectEqual(@as(usize, 0), base.faces.items.len);
+    const upper = record.geometry.worldCell(cache.world_size, order.slotAt(1, 1).?).?;
+    var packed_upper = try buildChunk(a, &cache, 1, upper_chunk, &.{}, &.{}, .{});
+    defer packed_upper.deinit(a);
+    try std.testing.expectEqualSlices(renderer.Instance, &.{renderer.foodCrate(toLocal(upper), 2)}, packed_upper.containers.items);
+    try std.testing.expectEqualSlices(renderer.Instance, &.{.{ .local = toLocal(upper), .material = @backingInt(voxel.BlockType.pallet) }}, packed_upper.pallets.items);
+
+    try std.testing.expect(!cache.advanceFoodTick(@fromBackingInt(1)));
+    var remainder = try buildChunk(a, &cache, 1, upper_chunk, &.{}, &.{}, .{});
+    defer remainder.deinit(a);
+    try std.testing.expectEqualSlices(renderer.Instance, &.{renderer.foodCrate(toLocal(upper), 1)}, remainder.containers.items);
+
+    try std.testing.expect(cache.advanceFoodTick(@fromBackingInt(2)));
+    var empty = try buildChunk(a, &cache, 1, upper_chunk, &.{}, &.{}, .{});
+    defer empty.deinit(a);
+    try std.testing.expectEqual(@as(usize, 0), empty.bytes());
 }
 
 test "packed auxiliary sources retain latest tokens through surface block handoff" {

@@ -5,6 +5,7 @@ const wgpu = zgpu.wgpu;
 const WorldLayout = @import("world_layout.zig").WorldLayout;
 const BindGroupLayouts = @import("bind_group_layouts.zig").BindGroupLayouts;
 const targets = @import("pipelines/_first_pass_color_targets.zig").first_pass_color_with_normals_targets;
+const food_container = @import("food_container.zig");
 
 pub const Face = extern struct { local: [3]u32, material: u32, direction: u32 };
 pub const Instance = extern struct { local: [3]u32, material: u32 };
@@ -17,18 +18,25 @@ pub const Source = struct {
     packaging: []const Instance = &.{},
     pallets: []const Instance = &.{},
     markers: []const Marker = &.{},
+    containers: []const Instance = &.{},
 };
+
+pub fn foodCrate(local: [3]u32, fill_level: u4) Instance {
+    return .{ .local = local, .material = food_container.materialWithFill(.food_crate, fill_level) };
+}
+
 pub const GPU_Face = extern struct { local: [3]u32, material: u32, direction: u32, owner: u32 };
 pub const GPU_Instance = extern struct { local: [3]u32, material: u32, owner: u32 };
 pub const GPU_Marker = extern struct { local: [3]u32, material: u32, disabled: u32, owner: u32 };
 pub const model_vertex_count: u32 = 288;
 pub const packaging_vertex_count: u32 = model_vertex_count + 36;
-pub const category_count = 5;
+const batch_names = .{ "faces", "models", "packaging", "pallets", "markers", "containers" };
+pub const category_count = batch_names.len;
 const color_source_group = 3;
 const shadow_source_group = 2;
-const vertex_counts = [category_count]u32{ 6, model_vertex_count, packaging_vertex_count, model_vertex_count, 6 };
-const entry_points = [category_count][*:0]const u8{ "faces", "models", "packaging", "pallets", "markers" };
-pub const geometry_shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/pallet_geometry.wgsl") ++ @embedFile("shaders/packed_geometry.wgsl");
+const vertex_counts = [category_count]u32{ 6, model_vertex_count, packaging_vertex_count, model_vertex_count, 6, food_container.vertex_count };
+const entry_points: [category_count][*:0]const u8 = batch_names;
+pub const geometry_shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/pallet_geometry.wgsl") ++ food_container.shader ++ @embedFile("shaders/packed_geometry.wgsl");
 pub const color_shader = std.fmt.comptimePrint("const PACKED_SOURCE_GROUP = {d}u;\n", .{color_source_group}) ++ geometry_shader ++ @embedFile("shaders/packed_vs.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/shadow_map/sampling.wgsl") ++ @embedFile("shaders/packed_appearance.wgsl") ++ @embedFile("shaders/packed_fs.wgsl");
 pub const shadow_shader = std.fmt.comptimePrint("const PACKED_SOURCE_GROUP = {d}u;\n", .{shadow_source_group}) ++ geometry_shader ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/packed_appearance.wgsl") ++ @embedFile("shaders/packed_shadow.wgsl");
 
@@ -131,6 +139,7 @@ pub const Renderer = struct {
     packaging: Dense(GPU_Instance),
     pallets: Dense(GPU_Instance),
     markers: Dense(GPU_Marker),
+    containers: Dense(GPU_Instance),
     layout: zgpu.BindGroupLayoutHandle,
     binding: zgpu.BindGroupHandle,
     pipelines: [category_count]zgpu.RenderPipelineHandle,
@@ -149,6 +158,7 @@ pub const Renderer = struct {
             zgpu.bufferEntry(3, .{ .vertex = true }, .read_only_storage, false, @sizeOf(GPU_Instance)),
             zgpu.bufferEntry(4, .{ .vertex = true }, .read_only_storage, false, @sizeOf(GPU_Instance)),
             zgpu.bufferEntry(5, .{ .vertex = true }, .read_only_storage, false, @sizeOf(GPU_Marker)),
+            zgpu.bufferEntry(6, .{ .vertex = true }, .read_only_storage, false, @sizeOf(GPU_Instance)),
         });
         const pipeline_layout = gctx.createPipelineLayout(&.{ layouts.scene.bind_group_layout_handle, layouts.regular.bind_group_layout_handle, layouts.shadow_map.bind_group_layout_handle, layout });
         defer gctx.releaseResource(pipeline_layout);
@@ -169,7 +179,7 @@ pub const Renderer = struct {
             pipelines[i] = gctx.createRenderPipeline(pipeline_layout, .{ .label = "packed cargo", .primitive = primitive, .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .less }, .vertex = .{ .module = module, .entry_point = entry }, .fragment = &.{ .module = module, .entry_point = "main", .targets = &targets, .target_count = targets.len } });
             shadows[i] = gctx.createRenderPipeline(shadow_pipeline_layout, .{ .label = "packed cargo shadow", .primitive = primitive, .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .less }, .vertex = .{ .module = shadow_module, .entry_point = entry }, .fragment = &.{ .module = shadow_module, .entry_point = "main", .targets = &shadow_targets, .target_count = shadow_targets.len } });
         }
-        var result: Renderer = .{ .allocator = allocator, .sources = .init(allocator), .chunk_buffer = gctx.createBuffer(.{ .label = "packed source chunks", .usage = .{ .storage = true, .copy_dst = true }, .size = 16 }), .faces = .init(gctx), .models = .init(gctx), .packaging = .init(gctx), .pallets = .init(gctx), .markers = .init(gctx), .layout = layout, .binding = undefined, .pipelines = pipelines, .shadow_pipelines = shadows };
+        var result: Renderer = .{ .allocator = allocator, .sources = .init(allocator), .chunk_buffer = gctx.createBuffer(.{ .label = "packed source chunks", .usage = .{ .storage = true, .copy_dst = true }, .size = 16 }), .faces = .init(gctx), .models = .init(gctx), .packaging = .init(gctx), .pallets = .init(gctx), .markers = .init(gctx), .containers = .init(gctx), .layout = layout, .binding = undefined, .pipelines = pipelines, .shadow_pipelines = shadows };
         result.binding = result.createBinding(gctx);
         return result;
     }
@@ -182,6 +192,7 @@ pub const Renderer = struct {
             .{ .binding = 3, .buffer_handle = self.packaging.buffer, .size = self.packaging.gpu_capacity * @sizeOf(GPU_Instance) },
             .{ .binding = 4, .buffer_handle = self.pallets.buffer, .size = self.pallets.gpu_capacity * @sizeOf(GPU_Instance) },
             .{ .binding = 5, .buffer_handle = self.markers.buffer, .size = self.markers.gpu_capacity * @sizeOf(GPU_Marker) },
+            .{ .binding = 6, .buffer_handle = self.containers.buffer, .size = self.containers.gpu_capacity * @sizeOf(GPU_Instance) },
         });
     }
 
@@ -193,7 +204,7 @@ pub const Renderer = struct {
         gctx.releaseResource(self.binding);
         gctx.releaseResource(self.chunk_buffer);
         gctx.releaseResource(self.layout);
-        inline for (.{ "faces", "models", "packaging", "pallets", "markers" }) |name| @field(self, name).deinit(self.allocator, gctx);
+        inline for (batch_names) |name| @field(self, name).deinit(self.allocator, gctx);
         for (self.pipelines) |pipeline| gctx.releaseResource(pipeline);
         for (self.shadow_pipelines) |pipeline| gctx.releaseResource(pipeline);
     }
@@ -203,12 +214,17 @@ pub const Renderer = struct {
         if (self.sources.get(id)) |old| if (old.revision == source.revision and @reduce(.And, old.chunk == source.chunk)) return;
         for (source.faces) |face| if (face.direction >= 6) return error.InvalidPackedFace;
         for (source.models) |model| if (model.material != 14 and model.material != 23) return error.InvalidPackedModel;
+        for (source.containers) |container| {
+            const fill = container.material >> 8;
+            if (fill == 0 or fill > 10 or container.material != food_container.materialWithFill(.food_crate, @intCast(fill))) return error.InvalidPackedContainer;
+        }
         const needed = self.chunks.items.len + @intFromBool(self.sources.get(id) == null and self.free_chunks.items.len == 0);
         var limits: wgpu.SupportedLimits = .{};
         if (!gctx.device.getLimits(&limits)) return error.DeviceLimitsUnavailable;
         const max_chunks = @min(limits.limits.max_buffer_size, limits.limits.max_storage_buffer_binding_size) / 16;
         if (needed > max_chunks or needed > std.math.maxInt(u32)) return error.PackedCapacityExceeded;
-        const lengths = [category_count]usize{ source.faces.len, source.models.len, source.packaging.len, source.pallets.len, source.markers.len };
+        var lengths: [category_count]usize = undefined;
+        inline for (batch_names, 0..) |name, i| lengths[i] = @field(source, name).len;
         var indices: [category_count][]u32 = undefined;
         var allocated: usize = 0;
         errdefer for (indices[0..allocated]) |list| self.allocator.free(list);
@@ -226,7 +242,7 @@ pub const Renderer = struct {
             gctx.releaseResource(self.binding);
             self.binding = binding;
         };
-        inline for (.{ "faces", "models", "packaging", "pallets", "markers" }, 0..) |name, i| {
+        inline for (batch_names, 0..) |name, i| {
             const removed = if (self.sources.get(id)) |old| old.indices[i].len else 0;
             if (try @field(self, name).reserve(self.allocator, gctx, lengths[i], removed)) {
                 binding_changed = true;
@@ -259,7 +275,7 @@ pub const Renderer = struct {
         gctx.queue.writeBuffer(gctx.lookupResource(self.chunk_buffer).?, @as(usize, slot) * 16, [4]i32, self.chunks.items[slot..][0..1]);
         self.counters.source_upload_bytes += 16;
         self.counters.source_upload_calls += 1;
-        inline for (.{ "faces", "models", "packaging", "pallets", "markers" }, 0..) |name, category| {
+        inline for (batch_names, 0..) |name, category| {
             const batch = &@field(self, name);
             for (@field(source, name), 0..) |input, position| {
                 const index: u32 = @intCast(batch.entries.items.len);
@@ -274,7 +290,7 @@ pub const Renderer = struct {
     }
 
     fn removeRecords(self: *Renderer, cache: *Cache) void {
-        inline for (.{ "faces", "models", "packaging", "pallets", "markers" }, 0..) |name, category| {
+        inline for (batch_names, 0..) |name, category| {
             const allocation = cache.indices[category];
             const batch = &@field(self, name);
             while (cache.indices[category].len > 0) {
@@ -310,7 +326,7 @@ pub const Renderer = struct {
         self.sources.clearRetainingCapacity();
         self.chunks.clearRetainingCapacity();
         self.free_chunks.clearRetainingCapacity();
-        inline for (.{ "faces", "models", "packaging", "pallets", "markers" }) |name| {
+        inline for (batch_names) |name| {
             @field(self, name).entries.clearRetainingCapacity();
             @field(self, name).refs.clearRetainingCapacity();
             @field(self, name).dirty.clearRetainingCapacity();
@@ -324,7 +340,7 @@ pub const Renderer = struct {
         result.sources = self.sourceCount();
         result.gpu_capacity_bytes = self.chunk_gpu_capacity * 16;
         result.cpu_capacity_bytes = self.chunks.capacity * 16 + self.free_chunks.capacity * @sizeOf(u32);
-        inline for (.{ "faces", "models", "packaging", "pallets", "markers" }, 0..) |name, i| {
+        inline for (batch_names, 0..) |name, i| {
             const batch = &@field(self, name);
             const T = std.meta.Child(@TypeOf(batch.entries.items));
             result.counts[i] = batch.entries.items.len;
@@ -336,13 +352,13 @@ pub const Renderer = struct {
     }
     /// Upload once before any scene pass; shadow and color share the same source.
     pub fn upload(self: *Renderer, gctx: *zgpu.GraphicsContext) void {
-        inline for (.{ "faces", "models", "packaging", "pallets", "markers" }) |name| @field(self, name).upload(gctx, &self.counters);
+        inline for (batch_names) |name| @field(self, name).upload(gctx, &self.counters);
     }
     /// Caller supplies scene/atlas groups0..1 and the sampled-light group2 only
     /// for color rendering. All retained sources draw together; there is no
     /// camera-facing index or side grouping.
     pub fn draw(self: *Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, shadow: bool) void {
-        inline for (.{ "faces", "models", "packaging", "pallets", "markers" }, 0..) |name, i| {
+        inline for (batch_names, 0..) |name, i| {
             // Flat advisory icons do not cast shadows onto their own pallet.
             const count: u32 = @intCast(@field(self, name).entries.items.len);
             if (count != 0 and (!shadow or i != 4)) {

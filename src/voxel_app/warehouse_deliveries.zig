@@ -74,7 +74,7 @@ pub const Delivery = struct {
     }
 
     pub fn validate(self: Delivery, next_id: u64) Error!void {
-        if (self.id == 0 or self.id >= next_id or self.intent.quantity == 0 or !self.intent.material.canStoreInWarehouse()) return error.InvalidDeliveryState;
+        if (self.id == 0 or self.id >= next_id or self.intent.quantity == 0 or !self.intent.material.canStoreAsWarehouseBlock()) return error.InvalidDeliveryState;
         if (self.work != .transfer and self.intent.quantity != 1) return error.InvalidDeliveryState;
         const source = self.intent.source;
         const destination = self.intent.destination;

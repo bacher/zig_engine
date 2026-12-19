@@ -7,9 +7,9 @@ const food_codec = @import("food.zig");
 const gatherers = @import("gatherers.zig");
 const gatherer_state = @import("../gatherer_state.zig");
 pub const WorldTime = @import("../world_clock.zig").Time;
-// Version 24 adds registered gatherers to the global simulation snapshot.
+// Version 25 adds unit balances and decay anchors to the warehouse snapshot.
 // Readable versions 16–18 default absent normal pairs to idle.
-pub const current_write_version: u32 = 24;
+pub const current_write_version: u32 = 25;
 pub const minimum_readable_version: u32 = 16;
 pub const Uuid = [16]u8;
 pub const Digest = [32]u8;

@@ -12,7 +12,7 @@ const side = 128;
 const pixels = side * side;
 const bytes = pixels * 4;
 const background = [4]u8{ 32, 64, 96, 255 };
-const Case = enum { cube_front, cube_top, cube_hidden, cube_shadowed, cube_seam, packaging_front, packaging_inside, packaging_top, pallet_top, road_top, cargo_pallet_top, marker, stopped_marker, cube_oblique, road_oblique, cargo_pallet_oblique, marker_oblique, stopped_oblique, mixed_batch, shadow_pallet, shadow_front, shadow_inside, shadow_top };
+const Case = enum { cube_front, cube_top, cube_hidden, cube_shadowed, cube_seam, packaging_front, packaging_inside, packaging_top, pallet_top, road_top, cargo_pallet_top, marker, stopped_marker, cube_oblique, road_oblique, cargo_pallet_oblique, marker_oblique, stopped_oblique, mixed_batch, crate_full_side, crate_low_side, crate_low_top, shadow_pallet, shadow_front, shadow_inside, shadow_top, shadow_crate_top };
 const cases = std.enums.values(Case);
 
 pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
@@ -137,11 +137,14 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     const pallet_item = cargo.Instance{ .local = .{ 0, 0, 0 }, .material = 23 };
     for (cases, 0..) |case, index| {
         const top = switch (case) {
-            .cube_top, .packaging_top, .pallet_top, .road_top, .cargo_pallet_top, .marker, .stopped_marker, .shadow_pallet, .shadow_top => true,
+            .cube_top, .packaging_top, .pallet_top, .road_top, .cargo_pallet_top, .marker, .stopped_marker, .crate_low_top, .shadow_pallet, .shadow_top, .shadow_crate_top => true,
             else => false,
         };
         const inside = case == .packaging_inside or case == .shadow_inside;
-        const shadow = case == .shadow_pallet or case == .shadow_front or case == .shadow_inside or case == .shadow_top;
+        const shadow = switch (case) {
+            .shadow_pallet, .shadow_front, .shadow_inside, .shadow_top, .shadow_crate_top => true,
+            else => false,
+        };
         const oblique = case == .cube_oblique or case == .road_oblique or case == .cargo_pallet_oblique or case == .marker_oblique or case == .stopped_oblique;
         var matrix: zmath.Mat = @splat(@splat(0));
         matrix[0][0] = 1.6;
@@ -194,6 +197,10 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
             .mixed_batch => {
                 source.models = &.{item};
                 source.packaging = &.{item};
+            },
+            .crate_full_side, .crate_low_side, .crate_low_top, .shadow_crate_top => {
+                source.pallets = &.{pallet_item};
+                source.containers = &.{cargo.foodCrate(.{ 0, 0, 0 }, if (case == .crate_full_side) 10 else 1)};
             },
             .marker, .stopped_marker => {
                 source.pallets = &.{pallet_item};
@@ -294,6 +301,13 @@ fn floatAt(data: []const u8, case: Case, x: f32, y: f32, depth: bool) f32 {
     return @bitCast(data[@as(usize, @backingInt(case)) * bytes * 2 + (if (depth) @as(usize, bytes) else 0) + pixel(x, y) * 4 ..][0..4].*);
 }
 fn inspect(data: []const u8) !void {
+    const full_side = colorAt(data, .crate_full_side, 0.5, 0.65);
+    try std.testing.expect(full_side[1] > @as(u16, full_side[0]) * 2 and full_side[1] > @as(u16, full_side[2]) * 2);
+    try std.testing.expectEqual(background, colorAt(data, .crate_low_side, 0.5, 0.65));
+    const low_top = colorAt(data, .crate_low_top, 0.5, 0.5);
+    try std.testing.expect(low_top[1] > @as(u16, low_top[0]) * 2 and low_top[1] > @as(u16, low_top[2]) * 2);
+    // The low fill casts a shadow at z = 0.2 + 0.09 + 0.061 above the pallet.
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8 - 0.5 * 0.351), floatAt(data, .shadow_crate_top, 0.5, 0.5, false), 1e-5);
     const resource = colorAt(data, .cube_front, 0.25, 0.7);
     try std.testing.expectEqual(resource, colorAt(data, .cube_seam, 0.25, 0.7));
     try std.testing.expectEqual(floatAt(data, .cube_front, 0.25, 0.7, true), floatAt(data, .cube_seam, 0.25, 0.7, true));
