@@ -400,8 +400,9 @@ Logical inconsistency also does not permit memory races, torn reads of compound 
 The current simulation treats food as unlimited while enforcing material, cargo and
 reservation accounting. The approved [food specification](../specs/features/food.md)
 introduces local payment without requiring a separate dispenser. At acceptance use
-nearby baskets first, then food warehouses, then the intended load for food freight
-only. A stopped source still supplies local work. Stop freezes gathering but allows
+food warehouses first, then baskets, nearest first within each group regardless of
+Stop or Enable. For food freight, set aside the intended load before counting local
+stock and use it last to cover any shortfall. Stop freezes gathering but allows
 basket exports. Stopped warehouses start no new journeys.
 
 Give each waiting object one feasible start per pass. Preserve wait age when skipping

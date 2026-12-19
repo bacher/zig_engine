@@ -134,13 +134,18 @@ design and a seven-phase implementation plan. The current game still uses unlimi
   The construction site and the delivery destination incur no second charge.
   A stocked idle bench with insufficient local food can use the established
   `Work one batch` path. It pays no NPC fee, uses player time and grants one batch.
-- R14: Combine nearby balances in order, nearest baskets first, then nearest food
-  warehouses, including stopped sources in each class. Break exact ties by stable
-  identity. For food freight set aside the intended load before computing available
-  balances. Remaining stock at the origin is eligible. Take any shortfall from the
-  load last. Prove affordability, arrival, room, eligibility and all effects before
-  committing. Consume ingredients, food, stock and job slots and create cargo, job
-  and reservations in one acceptance. Failure leaves no partial debit or commitment.
+- R14: Combine eligible balances in range. Draw from food warehouses first, then
+  baskets. Within each group use the nearest source first, breaking distance ties by
+  stable identity. Stop and Enable leave this order unchanged. Even the closest
+  basket contributes only after all eligible warehouse stock has been spent.
+  This keeps more harvests above the 500-unit export threshold.
+
+  For food freight set aside the intended load before computing available balances.
+  Include any remaining stock at the origin in its ordinary group. Pay from the
+  load only for a shortfall after both groups. Prove affordability, arrival, room,
+  eligibility and all effects before committing. Debit ingredients, food and stock,
+  claim job slots and create the job, cargo and reservations in one acceptance.
+  Failure leaves no partial debit or commitment.
   A later food shortage cannot interrupt an accepted job. Keep existing
   construction support-loss recovery and never charge again at completion.
 - R15: Among objects competing for food consider the longest waiting first. Give
@@ -280,9 +285,11 @@ design and a seven-phase implementation plan. The current game still uses unlimi
 - AC17: GIVEN a 20 m horizontal haul WHEN accepted for mining or installation THEN
   it takes 10 s of travel and costs 70 at the quarry or 60 at the sending warehouse.
   A further 5 m ascent adds 50 food and 5 s. A 5 m descent adds 20 food and 5 s.
-- AC18: GIVEN a 200-unit job with 90 and 60 in baskets and 100 in a warehouse
-  WHEN accepted THEN both baskets empty and 50 remains in storage. With 199
-  total, no resource, slot or reservation changes.
+- AC18: GIVEN a 200-unit job with 100 in a warehouse, 90 in a nearer basket
+  and 60 in a farther basket WHEN accepted THEN the warehouse and nearer
+  basket empty and 50 remains in the farther basket. Swapping which basket is
+  stopped gives the same result. With 199 total, no resource, slot or reservation
+  changes.
 - AC19: GIVEN an idle concrete bench with inputs and 199 nearby WHEN the player
   starts one batch THEN it completes after 60 s without food. At 200 the ordinary
   NPC start takes 180 s, charges once and survives a later loss of all sources.
@@ -336,9 +343,10 @@ design and a seven-phase implementation plan. The current game still uses unlimi
 - AC36: GIVEN a stopped basket with 650 units WHEN the player takes its contents
   and attempts to return the crate THEN the basket stays empty, its progress
   stays frozen and the player keeps the surviving units.
-- AC37: GIVEN a mixed set of reachable baskets and warehouses WHEN a job spends
-  less than their combined balance THEN it empties the nearest baskets first,
-  using the nearest warehouse only after all eligible baskets are exhausted.
+- AC37: GIVEN a full basket 1 m away, a stopped food warehouse with 300 at 10 m
+  and an enabled one with 800 at 40 m WHEN a job spends 550 THEN the nearer
+  warehouse empties, the farther retains 550 and the basket keeps all 1,000
+  for export. Swapping the warehouses' enabled states gives the same result.
 - AC38: GIVEN an all-temperate narrow world near a Y edge WHEN a basket's 7×7
   area crosses that edge and wraps onto itself THEN each valid column contributes
   once and a lone basket still completes a cycle in 60 s.

@@ -297,9 +297,10 @@ Gatherers share nearby land and water according to climate. Each harvest refills
 the basket to 1,000. A working basket keeps food fresh. Elsewhere each crate loses
 up to 50 units every 30 world seconds, including during travel.
 
-Baskets and food warehouses supply jobs within 60 metres along each axis. A job
-can draw from several nearby sources. Food deliveries take the same fair turns
-as other work. A requesting warehouse accepts higher losses than ordinary storage,
+Food warehouses and baskets supply jobs within 60 metres along each axis. Jobs
+draw from warehouses first to keep more baskets ready for export. Each group
+supplies food in order of proximity, even when stopped. Food deliveries take the
+same fair turns as other work. A requesting warehouse accepts higher losses than ordinary storage,
 so players can choose to supply a distant settlement at a premium.
 
 Ingredients and operating costs are paid in full at acceptance. If local stocks
