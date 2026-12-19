@@ -27,3 +27,4 @@ fn packedOutput(input: PackedVertex) -> PackedOutput {
 @vertex fn packaging(@builtin(instance_index) i: u32, @builtin(vertex_index) v: u32) -> PackedOutput { return packedOutput(packagingVertex(i, v)); }
 @vertex fn pallets(@builtin(instance_index) i: u32, @builtin(vertex_index) v: u32) -> PackedOutput { return packedOutput(loosePalletVertex(i, v)); }
 @vertex fn markers(@builtin(instance_index) i: u32, @builtin(vertex_index) v: u32) -> PackedOutput { return packedOutput(markerVertex(i, v)); }
+@vertex fn containers(@builtin(instance_index) i: u32, @builtin(vertex_index) v: u32) -> PackedOutput { return packedOutput(containerVertex(i, v)); }

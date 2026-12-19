@@ -159,7 +159,7 @@ pub const Record = struct {
 
     pub fn matchesSession(self: Record, session: u64) bool {
         if (session == 0 or self.identity.world_session != session or self.identity.id == 0 or
-            !self.material.canStoreInWarehouse() or self.quantity != 1 or
+            !self.material.canStoreAsWarehouseBlock() or self.quantity != 1 or
             self.cargo != (if (self.terminal()) @as(u16, 0) else self.quantity)) return false;
         return switch (self.work) {
             .quarry => |job| job.quarry.world_session == session and job.destination.world_session == session and

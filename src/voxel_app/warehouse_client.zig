@@ -5,6 +5,8 @@ const stream = @import("warehouse_stream.zig");
 const state = @import("warehouse_state.zig");
 const layout = @import("warehouse_layout.zig");
 const command = @import("construction_state.zig");
+const food = @import("food.zig");
+const food_presentation = @import("food_presentation.zig");
 const ChunkId = @import("consts.zig").ChunkId;
 pub const Identity = stream.Identity;
 
@@ -29,13 +31,27 @@ pub const Entry = struct {
     }
 };
 const Chunk = struct { subscription_id: u64, revision: u64, references: []const stream.Reference };
-pub const Pending = struct { request_id: u64, command: command.CommandIdentity, identity: Identity, delta: i8, material: @import("engine").voxel_chunk.BlockType };
+const FoodTransfer = struct {
+    item: food.CrateState,
+    material_revision: u64,
+    inventory_revision: ?u64,
+};
+const FoodHand = struct { item: ?food.CrateState };
+pub const Pending = struct {
+    request_id: u64,
+    command: command.CommandIdentity,
+    identity: Identity,
+    delta: i8,
+    material: state.BlockType,
+    food_transfer: ?FoodTransfer = null,
+};
 pub const Occupancy = union(enum) { unowned, unknown, empty, cargo: state.Record, member: state.Record };
 
 pub const Cache = struct {
     world_session: u64 = 0,
     world_size: layout.Cell = .{ 1024, 1024, 1024 },
     revision: u64 = 0,
+    food_tick: food.Tick = .zero,
     limits: Limits = .{},
     objects: std.AutoHashMapUnmanaged(Identity, Entry) = .empty,
     chunks: std.AutoHashMapUnmanaged(ChunkId, Chunk) = .empty,
@@ -74,9 +90,42 @@ pub const Cache = struct {
         entry.control_queued = true;
     }
 
-    fn visualKey(self: *const Cache, identity: Identity) ?struct { stock: u16, active: u8, material: @import("engine").voxel_chunk.BlockType } {
-        const value = self.record(identity) orelse return null;
-        return .{ .stock = value.stock, .active = value.active, .material = value.material };
+    const VisualKey = struct {
+        stock: u16,
+        active: u8,
+        material: state.BlockType,
+        last_fill: u4 = 0,
+    };
+
+    fn visualKey(self: *const Cache, identity: Identity) ?VisualKey {
+        return self.visualKeyAt(identity, self.food_tick);
+    }
+
+    fn visualKeyAt(self: *const Cache, identity: Identity, tick: food.Tick) ?VisualKey {
+        const value = self.recordAt(identity, tick) orelse return null;
+        const stock = value.packedStock();
+        const last = if (stock != 0) value.food_stock.crateAt(stock - 1) else null;
+        return .{ .stock = stock, .active = value.active, .material = value.material, .last_fill = if (last) |crate| food_presentation.fillLevel(crate.units) else 0 };
+    }
+
+    /// UI, targets, collision and packed geometry use the same projected tick.
+    /// Only occupied-slot changes require refreshing local collision.
+    pub fn advanceFoodTick(self: *Cache, tick: food.Tick) bool {
+        const previous = self.food_tick;
+        if (tick.elapsedSince(previous) == 0) return false;
+        self.food_tick = tick;
+        var collision_changed = false;
+        var entries = self.objects.valueIterator();
+        while (entries.next()) |entry| {
+            const authoritative = entry.record orelse continue;
+            if (authoritative.material != .food_crate) continue;
+            const before = self.visualKeyAt(entry.identity, previous) orelse continue;
+            const after = self.visualKey(entry.identity).?;
+            if (!std.meta.eql(before, after)) self.queueVisual(entry.identity);
+            collision_changed = collision_changed or before.stock != after.stock;
+        }
+        if (collision_changed) self.revision +%= 1;
+        return collision_changed;
     }
 
     pub fn queueVisual(self: *Cache, identity: Identity) void {
@@ -317,16 +366,58 @@ pub const Cache = struct {
     }
 
     pub fn record(self: *const Cache, identity: Identity) ?state.Record {
+        return self.recordAt(identity, self.food_tick);
+    }
+
+    /// An unevaluated snapshot may change the amount available to withdraw or
+    /// the room for a deposit. Use the same replay for the carried model.
+    pub fn predictedFoodHand(self: *const Cache, request_id: u64, inventory_revision: u64) ?FoodHand {
+        for (self.pending.items, 0..) |prediction, index| {
+            if (prediction.request_id != request_id) continue;
+            const transfer = prediction.food_transfer orelse return null;
+            if (transfer.inventory_revision != inventory_revision) return null;
+            const entry = self.objects.get(prediction.identity) orelse return null;
+            if (entry.resync or entry.retired or prediction.command.sequence <= entry.resolved_sequence) return null;
+            var value = entry.record orelse return null;
+            for (self.pending.items[0..index]) |earlier| applyPrediction(&value, earlier, entry.resolved_sequence);
+            return replayFoodTransfer(&value, prediction, transfer);
+        }
+        return null;
+    }
+
+    fn replayFoodTransfer(value: *state.Record, prediction: Pending, transfer: FoodTransfer) FoodHand {
+        const putting = prediction.delta > 0;
+        const unchanged: FoodHand = .{ .item = if (putting) transfer.item else null };
+        if (value.material != .food_crate or transfer.material_revision != value.balance_configuration_revision) return unchanged;
+        // A newer cut may have settled stock past the predicted transfer time.
+        // Age any held food to that boundary before applying the transfer.
+        const tick: food.Tick = @fromBackingInt(@max(@backingInt(transfer.item.settled_tick), @backingInt(value.food_stock.settled_tick)));
+        const revision = value.revision;
+        defer value.revision = revision;
+        if (putting) {
+            const item = transfer.item.project(tick) orelse return .{ .item = null };
+            value.putFood(item.crate, tick) catch return .{ .item = item };
+            return .{ .item = null };
+        }
+        return .{ .item = value.takeFood(tick) catch null };
+    }
+
+    fn recordAt(self: *const Cache, identity: Identity, tick: food.Tick) ?state.Record {
         const entry = self.objects.get(identity) orelse return null;
         if (entry.retired or entry.resync) return null;
         var value = entry.record orelse return null;
-        for (self.pending.items) |prediction| {
-            if (!std.meta.eql(prediction.identity, identity) or prediction.command.sequence <= entry.resolved_sequence or prediction.material != value.material) continue;
-            if (prediction.delta > 0) {
-                if (value.canAdd(1)) value.stock += 1;
-            } else if (value.stock != 0) value.stock -= 1;
-        }
+        for (self.pending.items) |prediction| applyPrediction(&value, prediction, entry.resolved_sequence);
+        if (value.material == .food_crate) value.food_stock = value.food_stock.project(tick);
         return value;
+    }
+
+    fn applyPrediction(value: *state.Record, prediction: Pending, resolved_sequence: u64) void {
+        if (!std.meta.eql(prediction.identity, value.identity) or prediction.command.sequence <= resolved_sequence or prediction.material != value.material) return;
+        if (prediction.food_transfer) |transfer| {
+            _ = replayFoodTransfer(value, prediction, transfer);
+        } else if (prediction.delta > 0) {
+            if (value.canAdd(1)) value.stock += 1;
+        } else if (value.stock != 0) value.stock -= 1;
     }
 
     pub fn chunkReferences(self: *const Cache, id: ChunkId) []const stream.Reference {
@@ -340,7 +431,7 @@ pub const Cache = struct {
             const entry = self.objects.get(reference.identity) orelse return .unknown;
             if (entry.retired) continue;
             const value = self.record(reference.identity) orelse return .unknown;
-            if (entry.derived_layout.occupied(value.stock, value.active, relative)) return .{ .cargo = value };
+            if (entry.derived_layout.occupied(value.packedStock(), value.active, relative)) return .{ .cargo = value };
             if (value.geometry.containsMember(relative)) return .{ .member = value };
             return .empty;
         }
@@ -375,6 +466,112 @@ fn testCache(allocator: std.mem.Allocator) !Cache {
 
 fn testPrediction(sequence: u64) Pending {
     return .{ .request_id = sequence, .command = .{ .world_session = 91, .client_session = 5, .sequence = sequence }, .identity = testRecord().identity, .delta = 1, .material = .dirt };
+}
+
+test "food warehouse projected spoilage removes cargo collision before a snapshot" {
+    const a = std.testing.allocator;
+    var cache = try testCache(a);
+    defer cache.deinit(a);
+    var record = testRecord();
+    record.stock = 0;
+    record.material = .food_crate;
+    record.food_stock.units = .init(1001);
+    record.revision = 2;
+    const identity = record.identity;
+    try std.testing.expect(cache.apply(.{ .snapshot = .{ .identity = identity, .record = record, .subscription_id = 7 } }));
+    cache.clearVisualChanges();
+    const upper = .{ record.geometry.origin[0], record.geometry.origin[1], record.geometry.origin[2] + 1 };
+    try std.testing.expect(cache.occupancy(1, cache.world_size[0], upper) == .cargo);
+    try std.testing.expect(cache.advanceFoodTick(@fromBackingInt(1)));
+    try std.testing.expect(cache.occupancy(1, cache.world_size[0], upper) == .empty);
+    try std.testing.expectEqual(@as(u32, 950), cache.record(identity).?.food_stock.units.count());
+    try std.testing.expectEqualSlices(Identity, &.{identity}, cache.visual_changes.items);
+    cache.clearVisualChanges();
+    try std.testing.expect(!cache.advanceFoodTick(@fromBackingInt(2)));
+    try std.testing.expectEqual(@as(u32, 900), cache.record(identity).?.food_stock.units.count());
+    try std.testing.expectEqualSlices(Identity, &.{identity}, cache.visual_changes.items);
+    try std.testing.expectEqual(@as(u64, 2), cache.record(identity).?.revision);
+}
+
+test "food warehouse transfer replay follows authoritative units reservations and fences" {
+    const a = std.testing.allocator;
+    var cache = try testCache(a);
+    defer cache.deinit(a);
+    var record = testRecord();
+    record.stock = 0;
+    record.material = .food_crate;
+    record.food_stock.units = .init(1300);
+    record.revision = 2;
+    const identity = record.identity;
+    var snapshot: stream.Snapshot = .{ .identity = identity, .record = record, .subscription_id = 7 };
+    try std.testing.expect(cache.apply(.{ .snapshot = snapshot }));
+
+    var prediction = testPrediction(1);
+    prediction.material = .food_crate;
+    prediction.delta = -1;
+    prediction.food_transfer = .{ .item = .{ .crate = .{ .units = .init(1000) }, .settled_tick = .zero }, .material_revision = 0, .inventory_revision = 6 };
+    try cache.predict(a, prediction);
+    try std.testing.expectEqual(@as(u32, 300), cache.record(identity).?.food_stock.units.count());
+    try std.testing.expectEqual(@as(u32, 1000), cache.predictedFoodHand(1, 6).?.item.?.crate.units.count());
+
+    snapshot.record.food_stock = .{ .units = .init(950), .settled_tick = @fromBackingInt(1) };
+    snapshot.record.revision += 1;
+    try std.testing.expect(cache.apply(.{ .snapshot = snapshot }));
+    try std.testing.expectEqual(@as(u32, 0), cache.record(identity).?.food_stock.units.count());
+    try std.testing.expectEqual(@as(u32, 950), cache.predictedFoodHand(1, 6).?.item.?.crate.units.count());
+
+    snapshot.record.food_stock.units = .zero;
+    snapshot.record.revision += 1;
+    snapshot.resolved_sequence = 1;
+    try std.testing.expect(cache.apply(.{ .snapshot = snapshot }));
+    try std.testing.expect(cache.predictedFoodHand(1, 6) == null);
+    try std.testing.expect(cache.resolveResult(1, record, null, 1));
+    try std.testing.expectEqual(@as(u32, 0), cache.record(identity).?.food_stock.units.count());
+
+    snapshot.record.food_stock.units = .init(5700);
+    snapshot.record.revision += 1;
+    try std.testing.expect(cache.apply(.{ .snapshot = snapshot }));
+    prediction.request_id = 2;
+    prediction.command.sequence = 2;
+    prediction.delta = 1;
+    prediction.food_transfer.?.item = .{ .crate = .{ .units = .init(300) }, .settled_tick = @fromBackingInt(1) };
+    try cache.predict(a, prediction);
+    try std.testing.expectEqual(@as(u32, 6000), cache.record(identity).?.food_stock.units.count());
+    try std.testing.expect(cache.predictedFoodHand(2, 6).?.item == null);
+    snapshot.record.food_incoming = .init(1);
+    snapshot.record.revision += 1;
+    try std.testing.expect(cache.apply(.{ .snapshot = snapshot }));
+    try std.testing.expectEqual(@as(u32, 5700), cache.record(identity).?.food_stock.units.count());
+    try std.testing.expectEqual(@as(u32, 300), cache.predictedFoodHand(2, 6).?.item.?.crate.units.count());
+    try std.testing.expect(cache.predictedFoodHand(2, 7) == null);
+}
+
+test "food warehouse hand prediction follows pending observer discards" {
+    const a = std.testing.allocator;
+    var cache = try testCache(a);
+    defer cache.deinit(a);
+    var record = testRecord();
+    record.stock = 0;
+    record.material = .food_crate;
+    record.food_stock.units = .init(1300);
+    record.revision = 2;
+    try std.testing.expect(cache.acceptResultRecord(record, 0));
+
+    var observer = testPrediction(1);
+    observer.material = .food_crate;
+    observer.delta = -1;
+    observer.food_transfer = .{ .item = .{ .crate = .{ .units = .init(1000) }, .settled_tick = .zero }, .material_revision = 0, .inventory_revision = null };
+    try cache.predict(a, observer);
+    var hand = observer;
+    hand.request_id = 2;
+    hand.command.sequence = 2;
+    hand.food_transfer.?.item.crate.units = .init(300);
+    hand.food_transfer.?.inventory_revision = 4;
+    try cache.predict(a, hand);
+
+    try std.testing.expectEqual(@as(u32, 0), cache.record(record.identity).?.food_stock.units.count());
+    try std.testing.expect(cache.predictedFoodHand(1, 4) == null);
+    try std.testing.expectEqual(@as(u32, 300), cache.predictedFoodHand(2, 4).?.item.?.crate.units.count());
 }
 
 test "warehouse snapshot fence absorbs only evaluated predictions and retains result ownership" {

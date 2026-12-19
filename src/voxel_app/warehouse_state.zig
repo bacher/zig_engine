@@ -12,12 +12,13 @@ const WorkbenchGeometry = @import("workbench_registration.zig").Geometry;
 pub const balance = @import("warehouse_balance.zig");
 pub const balance_pairs = @import("warehouse_balance_state.zig");
 const supply_geometry = @import("supply_geometry.zig");
+const food = @import("food.zig");
 pub const Identity = @import("construction_state.zig").Identity;
 pub const BlockType = @import("engine").voxel_chunk.BlockType;
 pub const Cell = layout.Cell;
 pub const Geometry = layout.Geometry;
 pub const Transition = deliveries.Transition;
-pub const Error = error{ InvalidIdentity, InvalidMaterial, InvalidRole, InvalidQuantity, InvalidStock, InvalidActiveCount, CapacityExceeded, EmptyStock, Stopped, Busy, NotStopped, MissingWarehouse, ConflictingClaim, IdentityExhausted, RevisionExhausted, SameWarehouse, InvalidObligations, InvalidJobSchedule, InvalidBalanceState, BalanceNotReady, Overflow, QuarryTimingRequired, ConstructionTimingRequired, WarehouseHaulTimingRequired, WorkbenchHaulTimingRequired, DispatchCooldown, SourceOutOfRange, TargetClaimed, NotDue } || layout.Error || deliveries.Error || std.mem.Allocator.Error;
+pub const Error = error{ InvalidIdentity, InvalidMaterial, InvalidRole, InvalidQuantity, InvalidStock, InvalidTime, InvalidActiveCount, CapacityExceeded, EmptyStock, Stopped, Busy, NotStopped, MissingWarehouse, ConflictingClaim, IdentityExhausted, RevisionExhausted, SameWarehouse, InvalidObligations, InvalidJobSchedule, InvalidBalanceState, BalanceNotReady, Overflow, QuarryTimingRequired, ConstructionTimingRequired, WarehouseHaulTimingRequired, WorkbenchHaulTimingRequired, DispatchCooldown, SourceOutOfRange, TargetClaimed, NotDue } || layout.Error || deliveries.Error || std.mem.Allocator.Error;
 /// A warehouse's redistribution policy. Quarry, construction and workbench
 /// freight use stock or demand independently of this role.
 pub const Role = balance.Role;
@@ -56,6 +57,8 @@ pub const Record = struct {
     role: Role = .normal,
     stock: u16 = 0,
     incoming: u16 = 0,
+    food_stock: food.WarehouseStock = .{},
+    food_incoming: food.Units = .zero,
     /// Rebuilt from accepted outgoing construction cargo. This holds only
     /// physical room for a refund; it is neither stock nor incoming demand.
     refund_slots: u16 = 0,
@@ -89,6 +92,11 @@ pub const Record = struct {
         if (self.next_warehouse_dispatch_ms != 0 and self.next_warehouse_dispatch_ms < warehouse_haul_jobs.dispatch_interval_ms) return error.InvalidJobSchedule;
         if (self.active > self.geometry.bounds.count()) return error.InvalidActiveCount;
         if (@as(u32, self.stock) + self.incoming + self.refund_slots > self.physicalCapacity()) return error.InvalidStock;
+        if (self.material == .food_crate) {
+            if (self.stock != 0 or self.incoming != 0 or self.refund_slots != 0 or
+                @as(u64, self.food_stock.units.count()) + self.food_incoming.count() > self.foodCapacity().physical().count()) return error.InvalidStock;
+            if (self.food_stock.settled_tick.boundary() == null) return error.InvalidTime;
+        } else if (self.food_stock.units != .zero or self.food_stock.settled_tick != .zero or self.food_incoming != .zero) return error.InvalidStock;
     }
 
     pub fn physicalCapacity(self: Record) u16 {
@@ -100,10 +108,12 @@ pub const Record = struct {
     }
 
     pub fn demand(self: Record) u16 {
+        if (self.material == .food_crate) return 0;
         return @as(u16, self.active) * 4 -| (self.stock + self.incoming);
     }
 
     pub fn admissionRoom(self: Record) u16 {
+        if (self.material == .food_crate) return 0;
         return @min(self.activeCapacity() -| (self.stock + self.incoming), self.physicalCapacity() -| (self.stock + self.incoming + self.refund_slots));
     }
 
@@ -112,7 +122,8 @@ pub const Record = struct {
     }
 
     pub fn canManage(self: Record) bool {
-        return !self.enabled and self.stock == 0 and self.incoming == 0 and self.refund_slots == 0 and self.obligations == 0;
+        return !self.enabled and self.stock == 0 and self.incoming == 0 and self.refund_slots == 0 and
+            self.food_stock.units == .zero and self.food_incoming == .zero and self.obligations == 0;
     }
 
     pub fn ensureRevision(self: Record) Error!void {
@@ -120,7 +131,7 @@ pub const Record = struct {
     }
 
     pub fn put(self: *Record, material: BlockType, quantity: u16) Error!void {
-        if (material != self.material or !material.canStoreInWarehouse()) return error.InvalidMaterial;
+        if (material != self.material or !material.canStoreAsWarehouseBlock()) return error.InvalidMaterial;
         if (quantity == 0) return error.InvalidQuantity;
         if (!self.canAdd(quantity)) return error.CapacityExceeded;
         try self.ensureRevision();
@@ -129,12 +140,92 @@ pub const Record = struct {
     }
 
     pub fn take(self: *Record, quantity: u16) Error!BlockType {
+        if (!self.material.canStoreAsWarehouseBlock()) return error.InvalidMaterial;
         if (quantity == 0) return error.InvalidQuantity;
         if (quantity > self.stock) return error.EmptyStock;
         try self.ensureRevision();
         self.stock -= quantity;
         self.revision += 1;
         return self.material;
+    }
+
+    pub fn foodCapacity(self: Record) food.WarehouseCapacity {
+        return .{ .physical_pallets = self.geometry.bounds.count(), .active_pallets = self.active };
+    }
+
+    pub fn foodDirectedDeficit(self: Record) food.Units {
+        if (self.material != .food_crate) return .zero;
+        return self.foodCapacity().directedDeficit(self.food_stock.units, self.food_incoming);
+    }
+
+    pub fn foodAdmissionRoom(self: Record) food.Units {
+        if (self.material != .food_crate) return .zero;
+        return self.foodCapacity().admissionRoom(self.food_stock.units, self.food_incoming, .zero);
+    }
+
+    pub fn packedStock(self: Record) u16 {
+        if (self.material != .food_crate) return self.stock;
+        return @intCast(std.math.divCeil(u32, self.food_stock.units.count(), food.units_per_crate) catch unreachable);
+    }
+
+    fn foodAt(self: Record, now: food.Tick) Error!food.WarehouseStock {
+        if (self.material != .food_crate) return error.InvalidMaterial;
+        if (@backingInt(now) < @backingInt(self.food_stock.settled_tick) or now.boundary() == null) return error.InvalidTime;
+        return self.food_stock.project(now);
+    }
+
+    pub fn settleFood(self: *Record, now: food.Tick) Error!bool {
+        const projected = try self.foodAt(now);
+        if (projected.units == self.food_stock.units) return false;
+        try self.ensureRevision();
+        self.food_stock = projected;
+        self.revision += 1;
+        return true;
+    }
+
+    pub fn putFood(self: *Record, crate: food.Crate, now: food.Tick) Error!void {
+        if (!crate.isValid()) return error.InvalidQuantity;
+        const projected = try self.foodAt(now);
+        const room = self.foodCapacity().admissionRoom(projected.units, self.food_incoming, .zero);
+        if (crate.units.count() > room.count()) return error.CapacityExceeded;
+        try self.ensureRevision();
+        self.food_stock = .{ .units = .init(projected.units.count() + crate.units.count()), .settled_tick = now };
+        self.revision += 1;
+    }
+
+    pub fn takeFood(self: *Record, now: food.Tick) Error!food.CrateState {
+        const projected = try self.foodAt(now);
+        const crate = projected.crateAt(0) orelse return error.EmptyStock;
+        try self.ensureRevision();
+        self.food_stock = .{ .units = .init(projected.units.count() - crate.units.count()), .settled_tick = now };
+        self.revision += 1;
+        return .{ .crate = crate, .settled_tick = now };
+    }
+
+    /// Freight admission reserves edible arrival units after the caller checks
+    /// the route's demand and payment policy.
+    pub fn reserveFood(self: *Record, crate: food.Crate, now: food.Tick) Error!void {
+        if (!crate.isValid()) return error.InvalidQuantity;
+        if (!self.enabled) return error.Stopped;
+        const projected = try self.foodAt(now);
+        const room = self.foodCapacity().admissionRoom(projected.units, self.food_incoming, .zero);
+        if (crate.units.count() > room.count()) return error.CapacityExceeded;
+        try self.ensureRevision();
+        self.food_stock = projected;
+        self.food_incoming = .init(self.food_incoming.count() + crate.units.count());
+        self.revision += 1;
+    }
+
+    /// The caller owns and retires the accepted cargo identity. Settle existing
+    /// stock at scheduled arrival before merging the already decayed cargo.
+    pub fn receiveFood(self: *Record, crate: food.Crate, arrival: food.Tick) Error!void {
+        if (!crate.isValid()) return error.InvalidQuantity;
+        const projected = try self.foodAt(arrival);
+        if (crate.units.count() > self.food_incoming.count()) return error.InvalidObligations;
+        try self.ensureRevision();
+        self.food_stock = .{ .units = .init(projected.units.count() + crate.units.count()), .settled_tick = arrival };
+        self.food_incoming = .init(self.food_incoming.count() - crate.units.count());
+        self.revision += 1;
     }
 
     pub fn setActive(self: *Record, active: u8) Error!bool {
@@ -165,6 +256,7 @@ pub const Record = struct {
         try self.ensureRevision();
         if (self.balance_configuration_revision == std.math.maxInt(u64)) return error.RevisionExhausted;
         self.material = material;
+        self.food_stock = .{};
         self.balance_configuration_revision += 1;
         self.revision += 1;
         return true;
@@ -184,7 +276,7 @@ pub const Record = struct {
 
     pub fn occupied(self: Record, derived: layout.Layout, world_width: u32, cell: Cell) bool {
         const relative = self.geometry.relativeCell(world_width, cell) orelse return false;
-        return derived.occupied(self.stock, self.active, relative);
+        return derived.occupied(self.packedStock(), self.active, relative);
     }
 };
 
@@ -209,6 +301,7 @@ pub const State = struct {
     /// Rebuilt with claims on restore; never part of the saved warehouse image.
     geometry_revision: u64 = 0,
     record_limit: usize = 4096,
+    food_count: usize = 0,
 
     pub fn init(world_session: u64, world_size: Cell) State {
         return .{ .world_session = world_session, .world_size = world_size, .balance_topology = balance.Index.init(world_size[0]) };
@@ -342,6 +435,7 @@ pub const State = struct {
         };
         self.records.putAssumeCapacityNoClobber(identity.id, record);
         self.layouts.putAssumeCapacityNoClobber(identity.id, layout.Layout.init(geometry));
+        if (material == .food_crate) self.food_count += 1;
         self.invalidateBalanceRelay(record);
         self.next_id += 1;
         self.geometry_revision += 1;
@@ -359,6 +453,7 @@ pub const State = struct {
         self.claims.remove(allocator, self.world_size, .{ .identity = identity, .geometry = record.geometry });
         _ = self.records.remove(identity.id);
         _ = self.layouts.remove(identity.id);
+        if (record.material == .food_crate) self.food_count -= 1;
         self.geometry_revision += 1;
         self.commitChanged();
         return record;
@@ -371,6 +466,7 @@ pub const State = struct {
         var rebuilt_layouts: std.AutoHashMapUnmanaged(u64, layout.Layout) = .empty;
         errdefer rebuilt_layouts.deinit(allocator);
         try rebuilt_layouts.ensureTotalCapacity(allocator, self.records.count());
+        var food_count: usize = 0;
         var iterator = self.records.valueIterator();
         while (iterator.next()) |record| {
             try record.validate();
@@ -381,6 +477,7 @@ pub const State = struct {
                 else => |failure| return failure,
             };
             rebuilt_layouts.putAssumeCapacityNoClobber(record.identity.id, layout.Layout.init(record.geometry));
+            if (record.material == .food_crate) food_count += 1;
         }
         var rebuilt_topology: balance.Index = .{};
         errdefer rebuilt_topology.deinit(allocator);
@@ -395,6 +492,7 @@ pub const State = struct {
         self.layouts = rebuilt_layouts;
         self.balance_topology.deinit(allocator);
         self.balance_topology = rebuilt_topology;
+        self.food_count = food_count;
         self.geometry_revision += 1;
     }
 
@@ -402,6 +500,10 @@ pub const State = struct {
     /// its previous value. No allocation or world scan occurs for stock edits.
     pub fn warehouseChanged(self: *State, before: Record) void {
         const after = self.get(before.identity) orelse return;
+        if (before.material != after.material) {
+            if (before.material == .food_crate) self.food_count -= 1;
+            if (after.material == .food_crate) self.food_count += 1;
+        }
         if (before.balance_configuration_revision != after.balance_configuration_revision) {
             self.balance_state.clearEndpoint(after.identity, after.balance_configuration_revision);
             self.balance_topology.changed(balance.Node.fromRecord(after));
@@ -490,7 +592,7 @@ pub const State = struct {
         const source = self.getPtr(source_id) orelse return error.MissingWarehouse;
         const destination = self.getPtr(destination_id) orelse return error.MissingWarehouse;
         if (!source.enabled or !destination.enabled) return error.Stopped;
-        if (material != source.material or material != destination.material or !material.canStoreInWarehouse()) return error.InvalidMaterial;
+        if (material != source.material or material != destination.material or !material.canStoreAsWarehouseBlock()) return error.InvalidMaterial;
         if (quantity == 0) return error.InvalidQuantity;
         if (source.stock < quantity) return error.EmptyStock;
         if (!destination.canAdd(quantity)) return error.CapacityExceeded;
@@ -516,6 +618,7 @@ pub const State = struct {
     /// The executor must commit this immediately after successful removal, with
     /// no intervening mutation or fallible work. No player inventory is involved.
     pub fn prepareQuarryDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source: Identity, destination_id: Identity, material: BlockType, schedule: quarry_jobs.Schedule) Error!deliveries.Delivery {
+        if (!material.canStoreAsWarehouseBlock()) return error.InvalidMaterial;
         if (source.kind != .quarry or source.id == 0 or source.lifetime != source.id or source.world_session != self.world_session) return error.InvalidIdentity;
         const intent: deliveries.Intent = .{ .source = source, .destination = destination_id, .material = material, .quantity = 1 };
         if (try self.delivery_state.existing(id, intent)) |_| return error.ConflictingDelivery;
@@ -562,7 +665,7 @@ pub const State = struct {
         const source = self.get(source_id) orelse return error.MissingWarehouse;
         const destination = self.get(destination_id) orelse return error.MissingWarehouse;
         if (!source.enabled or !destination.enabled) return error.Stopped;
-        if (material != source.material or material != destination.material or !material.canStoreInWarehouse()) return error.InvalidMaterial;
+        if (material != source.material or material != destination.material or !material.canStoreAsWarehouseBlock()) return error.InvalidMaterial;
         if (!warehouseDirectionAllowed(source.role, destination.role)) return error.InvalidRole;
         if (!supply_geometry.inWarehouseRange(self.world_size, source.geometry, destination.geometry)) return error.SourceOutOfRange;
         if (dispatch_ms < source.next_warehouse_dispatch_ms) return error.DispatchCooldown;
@@ -624,7 +727,7 @@ pub const State = struct {
         const source = self.get(source_id) orelse return error.MissingWarehouse;
         const destination = self.get(destination_id) orelse return error.MissingWarehouse;
         if (!source.enabled or !destination.enabled) return error.Stopped;
-        if (material != source.material or material != destination.material or !material.canStoreInWarehouse()) return error.InvalidMaterial;
+        if (material != source.material or material != destination.material or !material.canStoreAsWarehouseBlock()) return error.InvalidMaterial;
         if (!warehouseDirectionAllowed(source.role, destination.role)) return error.InvalidRole;
         if (!supply_geometry.inWarehouseRange(self.world_size, source.geometry, destination.geometry)) return error.SourceOutOfRange;
         if (dispatch_ms < source.next_warehouse_dispatch_ms) return error.DispatchCooldown;
@@ -702,7 +805,7 @@ pub const State = struct {
         if (bench_id.id == 0 or bench_id.lifetime != bench_id.id or bench_id.world_session != self.world_session) return error.InvalidIdentity;
         const warehouse = self.get(if (direction == .inbound) source_id else destination_id) orelse return error.MissingWarehouse;
         if (!warehouse.enabled) return error.Stopped;
-        if (material != warehouse.material or !material.canStoreInWarehouse()) return error.InvalidMaterial;
+        if (material != warehouse.material or !material.canStoreAsWarehouseBlock()) return error.InvalidMaterial;
         switch (direction) {
             .inbound => if (warehouse.stock == 0) return error.EmptyStock,
             .outbound => if (warehouse.demand() == 0 or !warehouse.canAdd(1)) return error.CapacityExceeded,
@@ -776,7 +879,7 @@ pub const State = struct {
         try self.ensureRevision();
         const source = self.get(source_id) orelse return error.MissingWarehouse;
         if (!source.enabled) return error.Stopped;
-        if (source.material != material or !material.canStoreInWarehouse()) return error.InvalidMaterial;
+        if (source.material != material or !material.canStoreAsWarehouseBlock()) return error.InvalidMaterial;
         if (source.stock == 0) return error.EmptyStock;
         if (source.obligations == std.math.maxInt(u32) or self.construction_work.count(site) == std.math.maxInt(u32)) return error.Busy;
         try source.ensureRevision();
@@ -922,14 +1025,20 @@ pub const State = struct {
         defer allocator.free(dispatches);
         var target_count: usize = 0;
         var dispatch_count: usize = 0;
+        var food_count: usize = 0;
         var records = self.records.iterator();
         while (records.next()) |entry| {
             const record = entry.value_ptr.*;
             try record.validate();
+            // Food cargo is introduced with its own ledger. Until then every
+            // live promise belongs to the whole-block ledger checked below.
+            if (record.food_incoming != .zero) return error.InvalidObligations;
+            if (record.material == .food_crate) food_count += 1;
             try record.geometry.validate(self.world_size);
             if (entry.key_ptr.* != record.identity.id or record.identity.id >= self.next_id or record.identity.world_session != self.world_session) return error.InvalidIdentity;
             accounting.putAssumeCapacityNoClobber(record.identity.id, .{});
         }
+        if (food_count != self.food_count) return error.InvalidStock;
         var accepted = self.delivery_state.records.valueIterator();
         while (accepted.next()) |delivery| {
             if (delivery.intent.source.id == 0 or delivery.intent.source.lifetime == 0 or
@@ -989,6 +1098,101 @@ pub const State = struct {
         }
     }
 };
+
+test "food warehouse packs aggregate stock and decays while stopped with no active pallets" {
+    const a = std.testing.allocator;
+    var state = testState();
+    defer state.deinit(a);
+    const geometry = try Geometry.fromMinimum(state.world_size, .{ 10, 10, 31 }, .{ 2, 1 });
+    const record = try state.register(a, geometry, .food_crate);
+    const warehouse = state.getPtr(record.identity).?;
+    const tick_one: food.Tick = .at(.{ .milliseconds = 30_000 });
+    const tick_two: food.Tick = .at(.{ .milliseconds = 60_000 });
+    for (0..10) |_| try warehouse.putFood(try food.Crate.init(.init(750)), .zero);
+    try std.testing.expectEqual(7500, warehouse.food_stock.units.count());
+    try std.testing.expectEqual(8, warehouse.packedStock());
+    try std.testing.expectEqual(500, warehouse.food_stock.crateAt(7).?.units.count());
+    try std.testing.expectEqual(0, warehouse.stock);
+    try std.testing.expectEqual(0, warehouse.demand());
+    try std.testing.expectEqual(0, warehouse.admissionRoom());
+    try std.testing.expectError(error.InvalidMaterial, warehouse.put(.food_crate, 1));
+    try std.testing.expectError(error.InvalidMaterial, warehouse.take(1));
+
+    _ = try warehouse.setActive(0);
+    _ = try warehouse.setEnabled(false);
+    try std.testing.expect(!warehouse.canManage());
+    try std.testing.expect(try warehouse.settleFood(tick_one));
+    try std.testing.expectEqual(7100, warehouse.food_stock.units.count());
+    try std.testing.expectEqual(100, warehouse.food_stock.crateAt(7).?.units.count());
+    const slots = layout.Layout.init(geometry);
+    const last = geometry.worldCell(state.world_size, slots.slotAt(0, 7).?).?;
+    try std.testing.expect(state.occupied(record.identity, last));
+    try std.testing.expect(!try warehouse.settleFood(tick_one));
+    try std.testing.expectError(error.CapacityExceeded, warehouse.putFood(try food.Crate.init(.init(1)), tick_one));
+    const taken = try warehouse.takeFood(tick_one);
+    try std.testing.expectEqual(1000, taken.crate.units.count());
+    try std.testing.expectEqual(tick_one, taken.settled_tick);
+    const later = try warehouse.takeFood(tick_two);
+    try std.testing.expectEqual(1000, later.crate.units.count());
+    try std.testing.expectEqual(4750, warehouse.food_stock.units.count());
+    try std.testing.expectEqual(tick_two, later.settled_tick);
+    try std.testing.expect(try warehouse.settleFood(.at(.{ .milliseconds = 1_000_000_000 })));
+    try std.testing.expect(warehouse.canManage());
+    _ = try state.unregister(a, record.identity);
+    try std.testing.expectEqual(0, state.food_count);
+}
+
+test "food warehouse reservations use projected units and survive Stop and active reduction" {
+    const a = std.testing.allocator;
+    var state = testState();
+    defer state.deinit(a);
+    const geometry = try Geometry.fromMinimum(state.world_size, .{ 10, 10, 31 }, .{ 1, 1 });
+    const record = try state.register(a, geometry, .food_crate);
+    const warehouse = state.getPtr(record.identity).?;
+    const full = try food.Crate.init(.init(1000));
+    const load = try food.Crate.init(.init(900));
+    const boundary: food.Tick = .at(.{ .milliseconds = 30_000 });
+    for (0..3) |_| try warehouse.putFood(full, .zero);
+    try warehouse.putFood(try food.Crate.init(.init(500)), .zero);
+    try std.testing.expectEqual(food.directed_minimum_deficit, warehouse.foodDirectedDeficit().count());
+    var over = warehouse.*;
+    try over.putFood(try food.Crate.init(.init(1)), .zero);
+    try std.testing.expectEqual(food.directed_minimum_deficit - 1, over.foodDirectedDeficit().count());
+    try std.testing.expect(!over.foodCapacity().needsRestock(over.food_stock.units, over.food_incoming));
+    try warehouse.reserveFood(load, .zero);
+    try std.testing.expectEqual(0, warehouse.foodDirectedDeficit().count());
+    try std.testing.expectEqual(1600, warehouse.foodAdmissionRoom().count());
+    over = warehouse.*;
+    try over.putFood(full, .zero);
+    const before = over;
+    try std.testing.expectError(error.CapacityExceeded, over.putFood(load, .zero));
+    try std.testing.expectEqualDeep(before, over);
+
+    _ = try warehouse.setActive(0);
+    _ = try warehouse.setEnabled(false);
+    try std.testing.expectError(error.Stopped, warehouse.reserveFood(load, boundary));
+    try warehouse.receiveFood(load, boundary);
+    try std.testing.expectEqual(4200, warehouse.food_stock.units.count());
+    try std.testing.expectEqual(food.Units.zero, warehouse.food_incoming);
+    try std.testing.expectError(error.InvalidObligations, warehouse.receiveFood(load, boundary));
+    try warehouse.validate();
+    try state.validate(a);
+}
+
+test "food warehouse cannot move stock through the whole-block cargo path" {
+    const a = std.testing.allocator;
+    var state = testState();
+    defer state.deinit(a);
+    const first = try state.register(a, try Geometry.fromMinimum(state.world_size, .{ 10, 10, 31 }, .{ 1, 1 }), .food_crate);
+    const second = try state.register(a, try Geometry.fromMinimum(state.world_size, .{ 20, 10, 31 }, .{ 1, 1 }), .food_crate);
+    try state.getPtr(first.identity).?.putFood(try food.Crate.init(.init(1000)), .zero);
+    try std.testing.expectError(error.InvalidMaterial, state.startDelivery(a, 1, first.identity, second.identity, .food_crate, 1));
+    try std.testing.expectError(error.InvalidMaterial, state.startWarehouseHaulDelivery(a, 1, first.identity, second.identity, .food_crate, 0));
+    try std.testing.expectError(error.InvalidMaterial, state.startBalancedWarehouseHaulDelivery(a, 1, first.identity, second.identity, .food_crate, 0));
+    try std.testing.expectEqual(1000, state.get(first.identity).?.food_stock.units.count());
+    try std.testing.expectEqual(0, state.delivery_state.records.count());
+    try std.testing.expect(!balance.eligiblePair(state.world_size[0], balance.Node.fromRecord(first), balance.Node.fromRecord(second)));
+}
 
 test "warehouse aggregate APIs cover all supported footprint A C I states" {
     for (1..6) |width| for (1..6) |height| {

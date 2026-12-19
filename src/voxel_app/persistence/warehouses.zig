@@ -2,6 +2,8 @@
 //! by capture and recovery; it never stores derived claims or rendered cubes.
 const std = @import("std");
 const format = @import("format.zig");
+const food = @import("../food.zig");
+const food_wire = @import("food.zig");
 const model = @import("../warehouse_state.zig");
 const deliveries = @import("../warehouse_deliveries.zig");
 const quarry_jobs = @import("../quarry_jobs.zig");
@@ -46,6 +48,11 @@ fn pairEncoding(warehouses: usize, pairs: usize) !PairEncoding {
 
 pub fn encodedSizeWithBalance(warehouses: usize, tasks: usize, pairs: usize) !usize {
     return std.math.add(usize, header_size - legacy_header_size + (try pairEncoding(warehouses, pairs)).bytes, try encodedSizeFor(warehouses, tasks, record_size));
+}
+
+pub fn encodedSizeWithBalanceAndFood(warehouses: usize, tasks: usize, pairs: usize, food_count: usize) !usize {
+    if (food_count > warehouses) return error.Capacity;
+    return std.math.add(usize, try encodedSizeWithBalance(warehouses, tasks, pairs), try std.math.mul(usize, food_count, food_wire.storage_size));
 }
 
 pub fn activeBalancePairCount(state: *const model.State) usize {
@@ -121,14 +128,18 @@ fn encodePairs(a: std.mem.Allocator, bytes: []u8, state: *const model.State, ids
 }
 
 pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limits) ![]u8 {
+    return encodeStateAt(a, state, limits, .zero);
+}
+
+pub fn encodeStateAt(a: std.mem.Allocator, state: *const model.State, limits: Limits, captured_tick: food.Tick) ![]u8 {
     if (state.records.count() > limits.max_warehouses or state.delivery_state.records.count() > limits.max_deliveries) return error.Capacity;
-    if (try encodedSize(state.records.count(), state.delivery_state.records.count()) > limits.max_bytes) return error.Capacity;
+    if (try encodedSizeWithBalanceAndFood(state.records.count(), state.delivery_state.records.count(), 0, state.food_count) > limits.max_bytes) return error.Capacity;
     // Pair iteration assumes valid endpoint bits and identity slots. Validate
     // those invariants before even counting the effective active directions.
     try state.validate(a);
     const pair_count = activeBalancePairCount(state);
     const encoding = try pairEncoding(state.records.count(), pair_count);
-    const size = try encodedSizeWithBalance(state.records.count(), state.delivery_state.records.count(), pair_count);
+    const size = try encodedSizeWithBalanceAndFood(state.records.count(), state.delivery_state.records.count(), pair_count, state.food_count);
     if (size > limits.max_bytes) return error.Capacity;
     const warehouses = try sortedKeys(a, state.records);
     defer a.free(warehouses);
@@ -136,7 +147,7 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
     defer a.free(tasks);
     const bytes = try a.alloc(u8, size);
     errdefer a.free(bytes);
-    @memcpy(bytes[0..8], "ZGWARE08");
+    @memcpy(bytes[0..8], if (state.food_count != 0) "ZGWARE09" else "ZGWARE08");
     var pos: usize = 8;
     format.put(u64, bytes, &pos, state.next_id);
     format.put(u64, bytes, &pos, state.revision);
@@ -160,6 +171,11 @@ pub fn encodeState(a: std.mem.Allocator, state: *const model.State, limits: Limi
         format.put(u64, bytes, &pos, record.revision);
         format.put(u8, bytes, &pos, @backingInt(record.role));
         format.put(u64, bytes, &pos, record.next_warehouse_dispatch_ms);
+        if (record.material == .food_crate) {
+            const stored = try food_wire.encodeStorage(.{ .stock = record.food_stock, .incoming = record.food_incoming }, captured_tick, record.foodCapacity(), .zero);
+            @memcpy(bytes[pos..][0..food_wire.storage_size], &stored);
+            pos += food_wire.storage_size;
+        }
     }
     for (tasks) |id| {
         const task = state.delivery_state.records.get(id).?;
@@ -226,6 +242,7 @@ const Header = struct {
     has_roles: bool,
     has_warehouse_hauls: bool,
     has_workbench_hauls: bool = false,
+    food_count: usize = 0,
     next_id: u64,
     revision: u64,
     delivery_next_id: u64,
@@ -239,7 +256,8 @@ const Header = struct {
     fn read(reader: *format.Reader, limits: Limits) !Header {
         if (reader.bytes.len > limits.max_bytes) return error.Capacity;
         const magic = try reader.take(8);
-        const has_workbench_hauls = std.mem.eql(u8, magic, "ZGWARE08");
+        const has_food = std.mem.eql(u8, magic, "ZGWARE09");
+        const has_workbench_hauls = has_food or std.mem.eql(u8, magic, "ZGWARE08");
         const has_pairs = has_workbench_hauls or std.mem.eql(u8, magic, "ZGWARE07");
         const warehouse_size: usize = if (has_pairs or std.mem.eql(u8, magic, "ZGWARE06")) record_size else if (std.mem.eql(u8, magic, "ZGWARE05")) role_record_size else if (std.mem.eql(u8, magic, "ZGWARE04")) legacy_record_size else return error.InvalidWarehouse;
         var self: Header = .{
@@ -260,9 +278,19 @@ const Header = struct {
             if (encoding.dense != self.dense_pairs) return error.InvalidBalancePair;
             self.pair_bytes = encoding.bytes;
         }
-        if (self.warehouse_count > limits.max_warehouses or self.delivery_count > limits.max_deliveries or
-            reader.bytes.len != try std.math.add(usize, (if (has_pairs) header_size - legacy_header_size else @as(usize, 0)) + self.pair_bytes, try encodedSizeFor(self.warehouse_count, self.delivery_count, warehouse_size))) return error.InvalidWarehouse;
+        if (self.warehouse_count > limits.max_warehouses or self.delivery_count > limits.max_deliveries) return error.InvalidWarehouse;
+        const ordinary_size = try std.math.add(usize, (if (has_pairs) header_size - legacy_header_size else @as(usize, 0)) + self.pair_bytes, try encodedSizeFor(self.warehouse_count, self.delivery_count, warehouse_size));
+        if (has_food) {
+            const food_bytes = reader.bytes.len -| ordinary_size;
+            if (food_bytes == 0 or food_bytes % food_wire.storage_size != 0) return error.InvalidWarehouse;
+            self.food_count = food_bytes / food_wire.storage_size;
+            if (self.food_count > self.warehouse_count) return error.InvalidWarehouse;
+        } else if (reader.bytes.len != ordinary_size) return error.InvalidWarehouse;
         return self;
+    }
+
+    fn checkDeliveryOffset(self: Header, reader: *const format.Reader) !void {
+        if (reader.bytes.len - reader.pos != self.pair_bytes + @as(usize, self.delivery_count) * delivery_size) return error.InvalidWarehouse;
     }
 };
 
@@ -318,7 +346,7 @@ const PairReader = struct {
     }
 };
 
-fn readWarehouse(reader: *format.Reader, session: u64, header: Header) !model.Record {
+fn readWarehouse(reader: *format.Reader, session: u64, header: Header, captured_tick: food.Tick) !model.Record {
     var record: model.Record = .{ .identity = try readIdentity(reader, session), .geometry = undefined, .material = undefined, .active = undefined };
     for (&record.geometry.origin) |*coordinate| coordinate.* = try reader.int(u32);
     inline for (.{ "xmin", "xmax", "ymin", "ymax" }) |field| @field(record.geometry.bounds, field) = try reader.int(i8);
@@ -334,6 +362,15 @@ fn readWarehouse(reader: *format.Reader, session: u64, header: Header) !model.Re
         if (!record.role.isValid()) return error.InvalidRole;
     }
     if (header.has_warehouse_hauls) record.next_warehouse_dispatch_ms = try reader.int(u64);
+    if (record.material == .food_crate) {
+        if (header.food_count == 0) return error.InvalidWarehouse;
+        try record.geometry.bounds.validate();
+        const stored = try food_wire.readStorage(reader, captured_tick, record.foodCapacity(), .zero);
+        // Phase 4 has manual storage and no accepted food cargo ledger.
+        if (stored.incoming != .zero) return error.InvalidObligations;
+        record.food_stock = stored.stock;
+        record.food_incoming = stored.incoming;
+    }
     return record;
 }
 
@@ -357,6 +394,7 @@ fn readDelivery(reader: *format.Reader, session: u64, header: Header) !deliverie
     if ((source.kind == .warehouse and source.id >= header.next_id) or
         (destination.kind == .warehouse and destination.id >= header.next_id) or source.eql(destination)) return error.InvalidWarehouse;
     const material = try readMaterial(reader);
+    if (!material.canStoreAsWarehouseBlock()) return error.InvalidDeliveryState;
     const quantity = try reader.int(u16);
     var task: deliveries.Delivery = .{ .id = id, .intent = .{ .source = source, .destination = destination, .material = material, .quantity = quantity }, .cargo = try reader.int(u16), .remaining_promise = try reader.int(u16) };
     if (kind == 1) {
@@ -395,6 +433,10 @@ fn readDelivery(reader: *format.Reader, session: u64, header: Header) !deliverie
 /// World sessions are deliberately renewed after restart. Persistent task and
 /// registration identities keep their stable id/lifetime within the new session.
 pub fn decodeState(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32, session: u64, limits: Limits) !model.State {
+    return decodeStateAt(a, bytes, world_size, session, limits, .zero);
+}
+
+pub fn decodeStateAt(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32, session: u64, limits: Limits, captured_tick: food.Tick) !model.State {
     var state = model.State.init(session, world_size);
     state.record_limit = limits.max_warehouses;
     state.delivery_state.record_limit = limits.max_deliveries;
@@ -405,22 +447,24 @@ pub fn decodeState(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32, 
     // Nonempty pairs need all witnesses checked before any durable pair rows
     // are allocated. Legacy and idle images use the ordinary model validation
     // below, without decoding and validating their complete cargo image twice.
-    if (header.pair_count != 0) try validate(a, bytes, world_size, limits);
+    if (header.pair_count != 0) try validateAt(a, bytes, world_size, limits, captured_tick);
     state.next_id = header.next_id;
     state.revision = header.revision;
     state.delivery_state.next_id = header.delivery_next_id;
     state.delivery_state.retired_count = header.retired_count;
+    state.food_count = header.food_count;
     const ids = try a.alloc(u64, if (header.pair_count != 0) header.warehouse_count else 0);
     defer a.free(ids);
     try state.records.ensureTotalCapacity(a, header.warehouse_count);
     var previous: u64 = 0;
     for (0..header.warehouse_count) |index| {
-        const record = try readWarehouse(&reader, session, header);
+        const record = try readWarehouse(&reader, session, header, captured_tick);
         if (record.identity.id <= previous) return error.InvalidWarehouse;
         previous = record.identity.id;
         if (ids.len != 0) ids[index] = record.identity.id;
         state.records.putAssumeCapacityNoClobber(record.identity.id, record);
     }
+    try header.checkDeliveryOffset(&reader);
     try state.delivery_state.records.ensureTotalCapacity(a, header.delivery_count);
     previous = 0;
     for (0..header.delivery_count) |_| {
@@ -525,6 +569,10 @@ fn validateClaims(a: std.mem.Allocator, records: []const ValidationWarehouse, wo
 /// Sorted IDs allow streaming cargo with bounded warehouse aggregate scratch.
 /// A compact construction target array checks uniqueness without live indexes.
 pub fn validate(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cell, limits: Limits) !void {
+    return validateAt(a, bytes, world_size, limits, .zero);
+}
+
+pub fn validateAt(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cell, limits: Limits, captured_tick: food.Tick) !void {
     if (bytes.len == 0) return;
     var reader: format.Reader = .{ .bytes = bytes };
     const header = try Header.read(&reader, limits);
@@ -535,7 +583,7 @@ pub fn validate(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cell,
     defer a.free(records);
     var previous: u64 = 0;
     for (records) |*entry| {
-        entry.* = .{ .record = try readWarehouse(&reader, 0, header) };
+        entry.* = .{ .record = try readWarehouse(&reader, 0, header, captured_tick) };
         const record = entry.record;
         if (record.identity.id <= previous) return error.InvalidWarehouse;
         previous = record.identity.id;
@@ -543,6 +591,7 @@ pub fn validate(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cell,
         try record.geometry.validate(world_size);
         if (record.identity.id >= header.next_id) return error.InvalidIdentity;
     }
+    try header.checkDeliveryOffset(&reader);
     {
         // Header.read established exact fixed-width bounds. Count only the new
         // kinds so quarry-only worlds retain warehouse-sized validation scratch.
@@ -627,6 +676,61 @@ pub fn validate(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cell,
         try entry.record.validate();
     }
     try validateClaims(a, records, world_size);
+}
+
+test "food warehouse image preserves a stopped balance and clock anchor alongside ordinary cargo" {
+    const a = std.testing.allocator;
+    var state = model.State.init(7, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    const storage = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 10, 10, 31 }, .{ 1, 1 }), .food_crate);
+    const first = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 20, 10, 31 }, .{ 1, 1 }), .dirt);
+    const second = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 30, 10, 31 }, .{ 1, 1 }), .dirt);
+    const tick_one: food.Tick = .at(.{ .milliseconds = 30_000 });
+    const tick_two: food.Tick = .at(.{ .milliseconds = 60_000 });
+    const record = state.getPtr(storage.identity).?;
+    try record.putFood(try food.Crate.init(.init(1000)), tick_one);
+    try record.putFood(try food.Crate.init(.init(1)), tick_one);
+    _ = try record.setEnabled(false);
+    _ = try record.setActive(0);
+    try state.getPtr(first.identity).?.put(.dirt, 4);
+    _ = try state.startDelivery(a, 1, first.identity, second.identity, .dirt, 2);
+    const bytes = try encodeStateAt(a, &state, .{}, tick_two);
+    defer a.free(bytes);
+    try std.testing.expectEqualSlices(u8, "ZGWARE09", bytes[0..8]);
+    try std.testing.expectEqual(try encodedSize(3, 1) + food_wire.storage_size, bytes.len);
+    try validateAt(a, bytes, state.world_size, .{}, tick_two);
+    var restored = try decodeStateAt(a, bytes, state.world_size, 9, .{}, tick_two);
+    defer restored.deinit(a);
+    const loaded = restored.records.getPtr(storage.identity.id).?;
+    try std.testing.expectEqual(9, loaded.identity.world_session);
+    try std.testing.expectEqual(1, restored.food_count);
+    try std.testing.expectEqualDeep(record.food_stock, loaded.food_stock);
+    try std.testing.expect(!loaded.enabled);
+    try std.testing.expectEqual(0, loaded.active);
+    try std.testing.expectEqual(950, (try loaded.takeFood(tick_two)).crate.units.count());
+    try std.testing.expectError(error.EmptyStock, loaded.takeFood(tick_two));
+    try std.testing.expectEqual(.applied, try restored.handover(1));
+    try std.testing.expectEqual(2, restored.records.get(second.identity.id).?.stock);
+
+    try std.testing.expectError(error.InvalidFoodStorage, validateAt(a, bytes, state.world_size, .{}, .zero));
+    try std.testing.expectError(error.InvalidFoodStorage, decodeStateAt(a, bytes, state.world_size, 9, .{}, .zero));
+    try std.testing.expectError(error.InvalidFoodStorage, encodeStateAt(a, &state, .{}, .zero));
+    const malformed = try a.dupe(u8, bytes);
+    defer a.free(malformed);
+    const storage_at = header_size + record_size;
+    std.mem.writeInt(u32, malformed[storage_at + 2 ..][0..4], 6001, .little);
+    try std.testing.expectError(error.InvalidFoodStorage, validateAt(a, malformed, state.world_size, .{}, tick_two));
+    @memcpy(malformed, bytes);
+    std.mem.writeInt(u32, malformed[storage_at + 14 ..][0..4], 1, .little);
+    try std.testing.expectError(error.InvalidObligations, validateAt(a, malformed, state.world_size, .{}, tick_two));
+    @memcpy(malformed, bytes);
+    const cargo_material = header_size + 3 * record_size + food_wire.storage_size + 41;
+    malformed[cargo_material] = @backingInt(model.BlockType.food_crate);
+    try std.testing.expectError(error.InvalidDeliveryState, validateAt(a, malformed, state.world_size, .{}, tick_two));
+    const legacy = malformed[0 .. malformed.len - food_wire.storage_size];
+    @memcpy(legacy[0..8], "ZGWARE08");
+    @memcpy(legacy[storage_at..], bytes[storage_at + food_wire.storage_size ..]);
+    try std.testing.expectError(error.InvalidWarehouse, validateAt(a, legacy, state.world_size, .{}, tick_two));
 }
 
 test "warehouse codec restores one cargo promise cut under a fresh session" {
@@ -986,7 +1090,10 @@ test "warehouse haul image validation checks source pacing in exact compact scra
     _ = try state.startWarehouseHaulDelivery(a, 2, from, to, .dirt, 1100);
     const bytes = try encodeState(a, &state, .{});
     defer a.free(bytes);
-    const required = 2 * @sizeOf(ValidationWarehouse) + @max(2 * model.claims_module.max_chunks_per_warehouse * @sizeOf(ValidationClaim), 2 * @sizeOf(warehouse_haul_jobs.ValidationDispatch));
+    const claim_bytes: usize = 2 * model.claims_module.max_chunks_per_warehouse * @sizeOf(ValidationClaim);
+    const dispatch_bytes: usize = 2 * @sizeOf(warehouse_haul_jobs.ValidationDispatch);
+    const temporary_bytes: usize = @max(claim_bytes, dispatch_bytes);
+    const required = 2 * @sizeOf(ValidationWarehouse) + temporary_bytes;
     for ([_]usize{ required - 1, required }) |limit| {
         var meter = Budget.init(a, limit);
         if (limit == required) {
@@ -1411,12 +1518,12 @@ test "warehouse codec raw resources and workbench materials preserve stock accep
     }
 }
 
-test "warehouse codec material bytes accept only supported cargo including raw resources" {
+test "warehouse codec material bytes accept only supported warehouse materials" {
     for (0..256) |raw| {
         const bytes = [_]u8{@intCast(raw)};
         var reader: format.Reader = .{ .bytes = &bytes };
         switch (raw) {
-            2, 5, 6, 8...14, 16...19, 23...27 => try std.testing.expectEqual(raw, @backingInt(try readMaterial(&reader))),
+            2, 5, 6, 8...14, 16...19, 23...28 => try std.testing.expectEqual(raw, @backingInt(try readMaterial(&reader))),
             else => try std.testing.expectError(error.InvalidWarehouse, readMaterial(&reader)),
         }
     }
@@ -1746,7 +1853,11 @@ pub fn preparationMemoryBoundCounts(warehouses: usize, tasks: usize, limits: Lim
 }
 
 pub fn preparationMemoryBoundCountsWithBalance(warehouses: usize, tasks: usize, pairs: usize, limits: Limits) !usize {
-    if (warehouses > limits.max_warehouses or tasks > limits.max_deliveries or try encodedSizeWithBalance(warehouses, tasks, pairs) > limits.max_bytes) return error.Capacity;
+    return preparationMemoryBoundCountsWithBalanceAndFood(warehouses, tasks, pairs, 0, limits);
+}
+
+pub fn preparationMemoryBoundCountsWithBalanceAndFood(warehouses: usize, tasks: usize, pairs: usize, food_count: usize, limits: Limits) !usize {
+    if (warehouses > limits.max_warehouses or tasks > limits.max_deliveries or try encodedSizeWithBalanceAndFood(warehouses, tasks, pairs, food_count) > limits.max_bytes) return error.Capacity;
     return preparationScratchBound(warehouses, tasks, pairs);
 }
 

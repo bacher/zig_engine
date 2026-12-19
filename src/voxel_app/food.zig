@@ -103,11 +103,18 @@ pub const WarehouseStock = struct {
         var ticks = now.elapsedSince(self.settled_tick);
         if (ticks == 0) return self;
         while (remaining != 0 and ticks != 0) : (ticks -= 1) {
-            const full = remaining / units_per_crate;
-            const partial = remaining % units_per_crate;
-            remaining = full * (units_per_crate - units_lost_per_tick) + (partial -| units_lost_per_tick);
+            remaining = decayWarehouseTick(remaining);
         }
         return .{ .units = .init(remaining), .settled_tick = now };
+    }
+
+    pub fn expiry(self: WarehouseStock) ?Time {
+        var remaining = self.units.count();
+        if (remaining == 0) return null;
+        var ticks: u64 = 0;
+        while (remaining != 0) : (ticks += 1) remaining = decayWarehouseTick(remaining);
+        const tick: Tick = @fromBackingInt(std.math.add(u64, @backingInt(self.settled_tick), ticks) catch return null);
+        return tick.boundary();
     }
 
     /// Slots are in pallet order. Slot zero also gives the next manual or courier load.
@@ -119,6 +126,12 @@ pub const WarehouseStock = struct {
         return null;
     }
 };
+
+fn decayWarehouseTick(units: u32) u32 {
+    const full = units / units_per_crate;
+    const partial = units % units_per_crate;
+    return full * (units_per_crate - units_lost_per_tick) + (partial -| units_lost_per_tick);
+}
 
 pub const WarehouseCapacity = struct {
     physical_pallets: u8,
@@ -276,6 +289,7 @@ test "food warehouse exact repacking agrees with per-crate decay at every legal 
         try std.testing.expectEqual(remaining, full.project(at).units.count());
     }
     try std.testing.expectEqual(109, elapsed);
+    try std.testing.expectEqual(@as(u64, 109 * decay_interval_ms), full.expiry().?.milliseconds);
     const far_future: Tick = .at(.{ .milliseconds = std.math.maxInt(u64) });
     try std.testing.expectEqualDeep(WarehouseStock{ .settled_tick = far_future }, full.project(far_future));
     try std.testing.expectEqual(950, (WarehouseStock{ .units = .init(1001) }).project(tick).units.count());

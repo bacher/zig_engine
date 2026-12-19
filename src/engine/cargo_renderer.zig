@@ -43,10 +43,8 @@ pub fn cubeInstance(camera: *const Camera, center: [3]f64, material: BlockType) 
 }
 
 pub fn foodContainerInstance(camera: *const Camera, center: [3]f64, material: BlockType, fill_level: u4) GPU_Instance {
-    std.debug.assert(material == .basket or material == .food_crate);
     var instance = cubeInstance(camera, center, material);
-    // The container shader decodes the material byte and the four-bit fill level.
-    instance.material |= @as(u32, fill_level) << 8;
+    instance.material = food_container.materialWithFill(material, fill_level);
     return instance;
 }
 

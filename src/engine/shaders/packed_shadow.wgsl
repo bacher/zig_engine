@@ -17,6 +17,7 @@ fn shadowOutput(input: PackedVertex) -> PackedShadowOutput {
 @vertex fn packaging(@builtin(instance_index) i: u32, @builtin(vertex_index) v: u32) -> PackedShadowOutput { return shadowOutput(packagingVertex(i, v)); }
 @vertex fn pallets(@builtin(instance_index) i: u32, @builtin(vertex_index) v: u32) -> PackedShadowOutput { return shadowOutput(loosePalletVertex(i, v)); }
 @vertex fn markers(@builtin(instance_index) i: u32, @builtin(vertex_index) v: u32) -> PackedShadowOutput { return shadowOutput(markerVertex(i, v)); }
+@vertex fn containers(@builtin(instance_index) i: u32, @builtin(vertex_index) v: u32) -> PackedShadowOutput { return shadowOutput(containerVertex(i, v)); }
 @fragment fn main(input: PackedShadowOutput) -> @location(0) f32 {
     let sampled = materialColor(input.material_and_side, textureSample(color_texture, texture_sampler, input.uv), input.uv);
     if input.kind == 2u && !strapCoverage(input.cell_position, input.material_and_side.y) { discard; }
