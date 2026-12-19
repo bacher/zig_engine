@@ -63,7 +63,6 @@ pub const Outcome = union(enum) {
         failure: ?rules.Failure = null,
         mined_type: ?rules.BlockType = null,
         mined_crate: ?@import("food.zig").CrateState = null,
-        player_inventory: ?@import("hand_crafting.zig").Inventory = null,
     },
     blueprint: @import("blueprint_result.zig").Result,
     warehouse: @import("warehouse_commands.zig").Result,

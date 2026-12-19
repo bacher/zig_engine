@@ -50,6 +50,10 @@ pub fn reserve(self: *Queue, allocator: std.mem.Allocator, id: u64) !void {
     try self.events.ensureUnusedCapacity(allocator, 1);
     try self.indices.ensureUnusedCapacity(allocator, 1);
 }
+pub fn ensureTotalCapacity(self: *Queue, allocator: std.mem.Allocator, capacity: usize) !void {
+    try self.events.ensureTotalCapacity(allocator, capacity);
+    try self.indices.ensureTotalCapacity(allocator, @intCast(capacity));
+}
 pub fn insert(self: *Queue, allocator: std.mem.Allocator, event: Event) !void {
     try self.reserve(allocator, event.id);
     self.setAssumeCapacity(event);

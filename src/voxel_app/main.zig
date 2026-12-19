@@ -149,6 +149,7 @@ const Game = struct {
     placement_validation: ?struct {
         block: [3]u32,
         material: voxel_chunk_module.BlockType,
+        crate: ?food.CrateState,
         window: world_module.ValidationWindow,
         result: world_module.EditResult,
     } = null,
@@ -3153,22 +3154,31 @@ const Game = struct {
                 return;
             }
         }
-        const material = game.heldMaterial() orelse game.selected_material;
         const block = aim.terrainTarget(world.layout, camera.position, mode, block_targeting.reach) orelse return;
         if (mode == .removing) {
             scene.highlighted_block = block;
             return;
         }
+        const now = game.foodTick();
+        const material = game.heldMaterialAt(now) orelse return;
+        const crate = game.heldFood(now);
         if (game.placement_validation == null or
             !std.meta.eql(game.placement_validation.?.block, block) or
             game.placement_validation.?.material != material or
+            !std.meta.eql(game.placement_validation.?.crate, crate) or
             !game.placement_validation.?.window.isCurrent(world))
         {
             game.placement_validation = .{
                 .block = block,
                 .material = material,
+                .crate = crate,
                 .window = world.validationWindow(block),
-                .result = world.previewOperation(.{ .block = block, .action = .{ .put = material }, .blueprint = if (world.blueprints.targetAt(block)) |target| .{ .instance_id = target.instance_id, .cell_index = target.cell_index } else null }),
+                .result = world.previewOperation(.{
+                    .block = block,
+                    .action = .{ .put = material },
+                    .crate = crate,
+                    .blueprint = if (world.blueprints.targetAt(block)) |target| .{ .instance_id = target.instance_id, .cell_index = target.cell_index } else null,
+                }),
             };
         }
         preview = .{ .block = block, .material = material, .result = game.placement_validation.?.result };
@@ -7136,6 +7146,43 @@ test "placement preview checks the frozen player each frame independently of str
     try std.testing.expectEqualDeep(placement_preview.allowed_color, fixture.scene.block_overlays.cells[0].color);
     try std.testing.expectEqual(1, validation_calls);
     try std.testing.expectEqual(0, fixture.game.world.?.pending_operations.items.len);
+}
+
+test "food crate placement preview agrees with projected placement on a real floor" {
+    const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, .flat);
+    defer service.destroy();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    try fixture.preparePlayerToolTest();
+    const game = &fixture.game;
+    game.world_data = service;
+    game.block_interaction.inventory = .food_crate;
+    game.block_interaction.crate = .{ .crate = .{ .units = .init(151) }, .settled_tick = .zero };
+
+    try service.advanceTo(.{ .milliseconds = 30_000 });
+    game.updateBlockFocus();
+    const target = StreamingTest.toolTarget();
+    const cell = [3]u32{ target[0], target[1] - 1, target[2] };
+    const preview = game.current_placement_preview.?;
+    try std.testing.expectEqual(cell, preview.block);
+    try std.testing.expectEqual(.food_crate, preview.material);
+    try std.testing.expectEqual(.success, preview.result.status);
+    try std.testing.expectEqualDeep(placement_preview.allowed_color, fixture.scene.block_overlays.cells[0].color);
+    try std.testing.expectEqual(0, game.world.?.pending_operations.items.len);
+    try std.testing.expectEqual(101, game.placement_validation.?.crate.?.crate.units.count());
+
+    try service.advanceTo(.{ .milliseconds = 60_000 });
+    game.updateBlockFocus();
+    try std.testing.expectEqual(.success, game.current_placement_preview.?.result.status);
+    const projected = game.placement_validation.?.crate.?;
+    try std.testing.expectEqual(51, projected.crate.units.count());
+    game.block_interaction.press(.mouse);
+    game.updateBlockTool();
+    fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
+    game.updateBlockTool();
+    try std.testing.expectEqual(.food_crate, game.world.?.physicalBlock(cell).?);
+    try std.testing.expectEqualDeep(projected, game.world.?.placedFood(cell).?);
 }
 
 test "camera placement keeps structural validation and targets no block in empty air" {
