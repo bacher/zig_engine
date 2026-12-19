@@ -62,7 +62,7 @@ const directions = [_]rules.Cell{ .{ 1, 0, 0 }, .{ -1, 0, 0 }, .{ 0, 1, 0 }, .{ 
 
 fn allowed(material: BlockType) bool {
     return switch (material) {
-        .none, .dirt, .sand, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .plain_concrete, .country_road_solid, .toolbox => true,
+        .none, .dirt, .sand, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .plain_concrete, .country_road_solid, .toolbox, .basket => true,
         else => false,
     };
 }
@@ -467,7 +467,7 @@ test "raw shape and unsupported contents reject before empty layers could rescue
     const budget = try compile(std.testing.allocator, .{ .size = .{ 100, 100, 32 }, .cells = &.{} }, .{ .horizontal_limit = 32767, .max_cells = 319999 });
     try std.testing.expectEqual(DiagnosticCode.budget_exceeded, budget.invalid.code);
     try std.testing.expectEqual(DiagnosticCode.empty, (try compileTest(.{ 1, 1, 1 }, &.{.none})).invalid.code);
-    for ([_]BlockType{ .leaves, .metal_ore, .limestone, .coal, .clay, .deeprock, .water, .snow, .country_road_adaptive, .custom, .packed_dirt, .pallet, .cement }) |material| {
+    for ([_]BlockType{ .leaves, .metal_ore, .limestone, .coal, .clay, .deeprock, .water, .snow, .country_road_adaptive, .custom, .packed_dirt, .pallet, .cement, .food_crate }) |material| {
         const result = try compileTest(.{ 1, 1, 1 }, &.{material});
         try std.testing.expectEqual(DiagnosticCode.invalid_contents, result.invalid.code);
         try std.testing.expectEqualDeep(LocalCell{ 0, 0, 0 }, result.invalid.highlights[0]);
@@ -482,21 +482,23 @@ test "laterally supported blueprint planks retain soil beneath them" {
     try std.testing.expectEqualSlices(BlockType, &source, result.valid.definition.cells);
 }
 
-test "construction certifies toolbox targets with eligible floors only" {
-    const source = [_]BlockType{ .planks, .planks, .planks, .planks, .planks, .toolbox };
-    var result = try compileTest(.{ 3, 1, 2 }, &source);
-    try std.testing.expect(result == .valid);
-    defer result.valid.deinit(std.testing.allocator);
-    try std.testing.expectEqualSlices(BlockType, &source, result.valid.definition.cells);
+test "construction certifies toolbox and basket targets with eligible floors only" {
+    for ([_]BlockType{ .toolbox, .basket }) |fixture| {
+        const source = [_]BlockType{ .planks, .planks, .planks, .planks, .planks, fixture };
+        var result = try compileTest(.{ 3, 1, 2 }, &source);
+        try std.testing.expect(result == .valid);
+        defer result.valid.deinit(std.testing.allocator);
+        try std.testing.expectEqualSlices(BlockType, &source, result.valid.definition.cells);
 
-    const missing = try compileTest(.{ 2, 1, 2 }, &.{ .planks, .none, .toolbox, .toolbox });
-    try std.testing.expectEqual(rules.Reason.incompatible_support, missing.invalid.failure.?.reason);
-    try std.testing.expectEqualDeep(LocalCell{ 1, 0, 1 }, missing.invalid.highlights[0]);
-    const sand = try compileTest(.{ 1, 1, 2 }, &.{ .sand, .toolbox });
-    try std.testing.expectEqual(rules.Reason.incompatible_support, sand.invalid.failure.?.reason);
-    const above = try compileTest(.{ 1, 1, 2 }, &.{ .toolbox, .planks });
-    try std.testing.expectEqual(DiagnosticCode.structural, above.invalid.code);
-    try std.testing.expectEqualDeep(LocalCell{ 0, 0, 1 }, above.invalid.highlights[0]);
+        const missing = try compileTest(.{ 2, 1, 2 }, &.{ .planks, .none, fixture, fixture });
+        try std.testing.expectEqual(rules.Reason.incompatible_support, missing.invalid.failure.?.reason);
+        try std.testing.expectEqualDeep(LocalCell{ 1, 0, 1 }, missing.invalid.highlights[0]);
+        const sand = try compileTest(.{ 1, 1, 2 }, &.{ .sand, fixture });
+        try std.testing.expectEqual(rules.Reason.incompatible_support, sand.invalid.failure.?.reason);
+        const above = try compileTest(.{ 1, 1, 2 }, &.{ fixture, .planks });
+        try std.testing.expectEqual(DiagnosticCode.structural, above.invalid.code);
+        try std.testing.expectEqualDeep(LocalCell{ 0, 0, 1 }, above.invalid.highlights[0]);
+    }
 }
 
 test "grass normalization certifies stacked soil on a six-cell footprint" {
@@ -667,7 +669,7 @@ test "fulfillment uses at most five physical reads and shared directed material 
     // Unknown XY data does not veto a later known eligible XY route.
     try std.testing.expect(checkFulfillment(reader, .{ 10, 10, 10 }, .reinforced_concrete));
     try std.testing.expectEqual(@as(usize, 5), physical.reads);
-    for ([_]BlockType{ .pallet, .toolbox, .cement }) |floor_cargo| {
+    for ([_]BlockType{ .pallet, .toolbox, .cement, .basket, .food_crate }) |floor_cargo| {
         physical.below = floor_cargo;
         physical.neighbors = @splat(floor_cargo);
         try std.testing.expect(!checkFulfillment(reader, .{ 10, 10, 10 }, .planks));

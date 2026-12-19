@@ -143,7 +143,10 @@ pub const VoxelGrid = struct {
         self.custom_upload.deinit(self.allocator);
         self.visibility_index.deinit(self.allocator);
 
-        for (self.chunks.items) |*chunk| chunk.custom_blocks.deinit(self.allocator);
+        for (self.chunks.items) |*chunk| {
+            chunk.custom_blocks.deinit(self.allocator);
+            chunk.food_containers.deinit(self.allocator);
+        }
         self.chunks.deinit(self.allocator);
 
         for (self.chunks_to_upload.items) |*chunk| {
@@ -155,7 +158,10 @@ pub const VoxelGrid = struct {
     }
 
     pub fn clearChunks(self: *Self) void {
-        for (self.chunks.items) |*chunk| chunk.custom_blocks.deinit(self.allocator);
+        for (self.chunks.items) |*chunk| {
+            chunk.custom_blocks.deinit(self.allocator);
+            chunk.food_containers.deinit(self.allocator);
+        }
         self.custom_dirty = self.custom_dirty or self.custom_block_count > 0;
         self.custom_block_count = 0;
         self.custom_slope_count = 0;
@@ -223,6 +229,7 @@ pub const VoxelGrid = struct {
         }
         self.custom_dirty = self.custom_dirty or chunk.custom_blocks.items.len > 0;
         chunk.custom_blocks.deinit(self.allocator);
+        chunk.food_containers.deinit(self.allocator);
     }
 
     fn removeResidentLayer(self: *Self, chunk_coords: ChunkCoords, layer: Layer) void {
@@ -329,14 +336,22 @@ pub const VoxelGrid = struct {
         }
         for (self.chunks_to_upload.items, slots) |*upload_chunk, slot| {
             self.custom_dirty = self.custom_dirty or upload_chunk.chunk_surface_data.custom_blocks.items.len > 0;
+            var chunk_inner_data: VoxelChunk = .{
+                .chunk_origin = upload_chunk.chunk_coords,
+                .layer = upload_chunk.layer,
+                .geometry_stamp = upload_chunk.geometry_stamp,
+                .custom_blocks = upload_chunk.chunk_surface_data.custom_blocks,
+                .food_containers = upload_chunk.chunk_surface_data.food_containers,
+            };
+            upload_chunk.chunk_surface_data.custom_blocks = .empty;
+            upload_chunk.chunk_surface_data.food_containers = .empty;
             var total_data_size_total: usize = 0;
             for (upload_chunk.chunk_surface_data.blocks_grouped_by_side) |side| {
                 total_data_size_total += side.items.len;
             }
 
             if (total_data_size_total == 0) {
-                self.install(slot, .{ .chunk_origin = upload_chunk.chunk_coords, .layer = upload_chunk.layer, .geometry_stamp = upload_chunk.geometry_stamp, .custom_blocks = upload_chunk.chunk_surface_data.custom_blocks });
-                upload_chunk.chunk_surface_data.custom_blocks = .empty;
+                self.install(slot, chunk_inner_data);
                 continue;
             }
 
@@ -384,15 +399,6 @@ pub const VoxelGrid = struct {
             );
 
             chunk_info.view_side_data_indices = perspective_data.view_side_data_indices;
-
-            var chunk_inner_data: VoxelChunk = .{
-                .chunk_origin = upload_chunk.chunk_coords,
-                .layer = upload_chunk.layer,
-                .geometry_stamp = upload_chunk.geometry_stamp,
-                .gpu_residence_info = null,
-                .custom_blocks = upload_chunk.chunk_surface_data.custom_blocks,
-            };
-            upload_chunk.chunk_surface_data.custom_blocks = .empty;
 
             if (total_data_size > 0) {
                 const chunk_index = self.gpu_chunk_info_buffer_manager.occupyBlock() catch

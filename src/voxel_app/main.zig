@@ -38,6 +38,8 @@ const player_module = @import("player_controller.zig");
 const PlayerController = player_module.PlayerController;
 const player_interaction = @import("player_interaction.zig");
 const hand_crafting = @import("hand_crafting.zig");
+const food = @import("food.zig");
+const food_presentation = @import("food_presentation.zig");
 const terrain_collision = @import("terrain_collision.zig");
 const consts = @import("./consts.zig");
 const world_engine = @import("./world_engine_glue.zig");
@@ -83,6 +85,7 @@ const persistence_launch = @import("persistence/launch.zig");
 
 // Shared camera-space held pose for player and spectator modes.
 const held_block_pose: held_block.Pose = .{};
+const held_container_pose: held_block.Pose = .{ .screen_position = .{ 0, -0.88 }, .rotation_degrees = .{ 28, 36, -0.1 } };
 
 const DEBUG = true;
 
@@ -146,6 +149,7 @@ const Game = struct {
     placement_validation: ?struct {
         block: [3]u32,
         material: voxel_chunk_module.BlockType,
+        crate: ?food.CrateState,
         window: world_module.ValidationWindow,
         result: world_module.EditResult,
     } = null,
@@ -170,6 +174,9 @@ const Game = struct {
     cargo_renderer: ?cargo_renderer.Renderer = null,
     cargo_render_instances: std.ArrayList(cargo_renderer.GPU_Instance) = .empty,
     cargo_render_warning: bool = false,
+    food_container_renderer: ?cargo_renderer.Renderer = null,
+    food_render_instances: std.ArrayList(cargo_renderer.GPU_Instance) = .empty,
+    food_render_warning: bool = false,
     warehouse_tool: warehouse_tool_module.Tool = .{},
     workbench_tool: workbench_tool_module.Tool = .{},
     warehouse_subscriptions_dirty: bool = false,
@@ -191,7 +198,7 @@ const Game = struct {
     construction_eviction_head: usize = 0,
     construction_handoff_stamps: std.AutoHashMapUnmanaged(u32, construction_stream.GeometryStamp) = .empty,
     miniature_revision: u64 = 0,
-    package_pending_cells: std.ArrayList(struct { block: [3]u32, material: ?voxel_chunk_module.BlockType }) = .empty,
+    package_pending_cells: std.ArrayList(struct { block: [3]u32, material: ?voxel_chunk_module.BlockType, crate: ?food.CrateState }) = .empty,
     /// Active subscriptions, including loads still in flight. Kept until cache eviction.
     chunk_subscriptions: std.AutoHashMapUnmanaged(u32, u64) = .empty,
     /// Last accepted block snapshot's subscription; retained blocks may predate a promotion.
@@ -275,7 +282,7 @@ const Game = struct {
         }
         game.hand_craft_state = state;
         if (state.inventory_revision > game.block_interaction.inventory_revision) {
-            game.block_interaction.observeInventory(.{ .player_id = state.player_id, .material = state.inventory, .revision = state.inventory_revision });
+            game.block_interaction.observeInventory(.{ .player_id = state.player_id, .material = state.inventory, .revision = state.inventory_revision, .crate = state.crate });
             game.warehouse_tool.cancelHold();
             game.workbench_tool.hold = null;
         }
@@ -400,7 +407,7 @@ const Game = struct {
             } else {
                 zgui.textUnformatted(switch (input) {
                     .tree_trunk => "One log makes one block:",
-                    .planks => "One block of planks makes one pallet:",
+                    .planks => "One plank makes one item:",
                     else => "Choose a recipe.",
                 });
                 const ready = game.handCraftInventoryReady();
@@ -1447,8 +1454,8 @@ const Game = struct {
             zgui.text("{s} batch of {s} • {d:.1} s remaining", .{ if (batch.worker == .player) @as([]const u8, "Player") else "NPC", workbench_tool_module.recipeLabel(batch.recipe), progress.remaining });
             zgui.progressBar(.{ .fraction = progress.fraction, .w = -1 });
         } else if (snapshot.record.phase == .enabled and production.recipe != null) {
-            const food: workbench_production.Food = if (snapshot.npc_food_available) .unlimited else .{ .limited = 0 };
-            const worker = production.eligibleWorker(true, food);
+            const available_food: workbench_production.Food = if (snapshot.npc_food_available) .unlimited else .{ .limited = 0 };
+            const worker = production.eligibleWorker(true, available_food);
             zgui.textUnformatted(if (worker == .npc) "Ready for automatic production" else if (worker == .player) "Waiting for NPC food" else "Waiting for ingredients");
         }
     }
@@ -1742,6 +1749,34 @@ const Game = struct {
         std.debug.print("Could not allocate the visible cargo cube batch.\n", .{});
     }
 
+    fn buildFoodRenderInstances(game: *Game, scene: *Scene, now: food.Tick) !void {
+        const list = &game.food_render_instances;
+        list.clearRetainingCapacity();
+        const view = @import("engine").chunk_visibility.View.init(scene.layout, scene.camera.chunk, scene.camera.clip_from_world_chunked);
+        const frustum = @import("engine").frustum.Frustum.init(scene.camera.clip_from_world_chunked);
+        const grid = scene.voxel_grid;
+        for (grid.visibleChunks(&view)) |slot| {
+            const chunk = &grid.chunks.items[slot];
+            for (chunk.food_containers.items) |draw| {
+                const fill = food_presentation.placedFill(draw, now) orelse continue;
+                var center: [3]f64 = undefined;
+                inline for (0..3) |axis| {
+                    const origin: f64 = @floatFromInt(chunk.chunk_origin[axis]);
+                    const local: f64 = @floatFromInt(draw.coords[axis]);
+                    center[axis] = origin * consts.CHUNK_SIZE + local + 0.5;
+                }
+                const instance = cargo_renderer.foodContainerInstance(scene.camera, center, draw.material, fill);
+                if (cargo_renderer.foodContainerVisible(&frustum, instance)) try list.append(game.allocator, instance);
+            }
+        }
+    }
+
+    fn drawFoodContainers(game: *Game, scene: *Scene, pass: wgpu.RenderPassEncoder) !void {
+        const renderer = if (game.food_container_renderer) |*renderer| renderer else return;
+        try game.buildFoodRenderInstances(scene, game.foodTick());
+        try renderer.draw(game.engine.gctx, pass, game.engine.bind_group_minecraft_texture.wgpu_bind_group, scene.camera, game.food_render_instances.items);
+    }
+
     fn buildBlueprintRenderInstances(game: *Game) void {
         game.blueprint_selection_frame_start = null;
         game.blueprint_render_preview = null;
@@ -1947,8 +1982,29 @@ const Game = struct {
     }
 
     fn heldMaterial(game: *const Game) ?voxel_chunk_module.BlockType {
-        if (game.control_mode == .player) return game.block_interaction.inventory;
+        return game.heldMaterialAt(game.foodTick());
+    }
+
+    fn heldMaterialAt(game: *const Game, now: food.Tick) ?voxel_chunk_module.BlockType {
+        if (game.control_mode == .player) {
+            const material = game.block_interaction.inventory orelse return null;
+            if (material == .food_crate and game.heldFood(now) == null) return null;
+            return material;
+        }
         return if (game.block_mode == .putting) game.selected_material else null;
+    }
+
+    fn foodTick(game: *const Game) food.Tick {
+        const time: food.Time = if (game.world_data) |service|
+            .{ .milliseconds = service.presentationMilliseconds() }
+        else if (game.hand_craft_state) |state| state.time else .{};
+        return .at(time);
+    }
+
+    fn heldFood(game: *const Game, now: food.Tick) ?food.CrateState {
+        if (game.control_mode != .player or game.block_interaction.inventory != .food_crate) return null;
+        const crate = game.block_interaction.crate orelse return null;
+        return crate.project(now);
     }
 
     fn blockMode(game: *const Game) block_targeting.Mode {
@@ -2018,6 +2074,7 @@ const Game = struct {
         game.deinitMiniatureState();
         if (game.blueprint_renderer) |renderer| renderer.deinit(game.engine.gctx);
         if (game.cargo_renderer) |renderer| renderer.deinit(game.engine.gctx);
+        if (game.food_container_renderer) |renderer| renderer.deinit(game.engine.gctx);
         if (game.player) |*player| player.deinit();
         game.chunk_subscriptions.deinit(game.allocator);
         game.block_snapshot_tokens.deinit(game.allocator);
@@ -2355,7 +2412,12 @@ const Game = struct {
         game.package_pending_cells.ensureTotalCapacity(game.allocator, world.pending_operations.items.len) catch return false;
         for (world.pending_operations.items) |pending| {
             const block = pending.operation.block;
-            game.package_pending_cells.appendAssumeCapacity(.{ .block = block, .material = world.reader().get(.{ block[0], block[1], block[2] }) });
+            const material = world.reader().get(.{ block[0], block[1], block[2] });
+            game.package_pending_cells.appendAssumeCapacity(.{
+                .block = block,
+                .material = material,
+                .crate = if (material == .food_crate) world.placedFood(block) else null,
+            });
         }
         world.applyBlueprintChangesObserved(package.blueprint_changes.items, .{
             .context = game,
@@ -2589,7 +2651,9 @@ const Game = struct {
         }
         for (game.package_pending_cells.items) |before| {
             const block = before.block;
-            if (world.reader().get(.{ block[0], block[1], block[2] }) != before.material) game.markChunksAroundBlockDirty(block);
+            const material = world.reader().get(.{ block[0], block[1], block[2] });
+            if (material != before.material or (material == .food_crate and !std.meta.eql(world.placedFood(block), before.crate)))
+                game.markChunksAroundBlockDirty(block);
         }
         return true;
     }
@@ -3031,7 +3095,13 @@ const Game = struct {
         if (std.math.isFinite(elapsed) and elapsed > 0) hold.elapsed += elapsed;
         if (hold.elapsed < hold.duration()) return;
 
-        const operation = hold.operation;
+        var operation = hold.operation;
+        if (operation.action == .put and operation.action.put == .food_crate) {
+            operation.crate = game.heldFood(game.foodTick()) orelse {
+                interaction.cancelHold();
+                return;
+            };
+        }
         const result = world.tryOperation(operation);
         interaction.completePrediction(result);
         if (result.status != .success) {
@@ -3084,22 +3154,31 @@ const Game = struct {
                 return;
             }
         }
-        const material = game.heldMaterial() orelse game.selected_material;
         const block = aim.terrainTarget(world.layout, camera.position, mode, block_targeting.reach) orelse return;
         if (mode == .removing) {
             scene.highlighted_block = block;
             return;
         }
+        const now = game.foodTick();
+        const material = game.heldMaterialAt(now) orelse return;
+        const crate = game.heldFood(now);
         if (game.placement_validation == null or
             !std.meta.eql(game.placement_validation.?.block, block) or
             game.placement_validation.?.material != material or
+            !std.meta.eql(game.placement_validation.?.crate, crate) or
             !game.placement_validation.?.window.isCurrent(world))
         {
             game.placement_validation = .{
                 .block = block,
                 .material = material,
+                .crate = crate,
                 .window = world.validationWindow(block),
-                .result = world.previewOperation(.{ .block = block, .action = .{ .put = material }, .blueprint = if (world.blueprints.targetAt(block)) |target| .{ .instance_id = target.instance_id, .cell_index = target.cell_index } else null }),
+                .result = world.previewOperation(.{
+                    .block = block,
+                    .action = .{ .put = material },
+                    .crate = crate,
+                    .blueprint = if (world.blueprints.targetAt(block)) |target| .{ .instance_id = target.instance_id, .cell_index = target.cell_index } else null,
+                }),
             };
         }
         preview = .{ .block = block, .material = material, .result = game.placement_validation.?.result };
@@ -3546,6 +3625,7 @@ const Game = struct {
         game.construction_cache.deinit(game.allocator);
         game.regional_jobs.deinit(game.allocator);
         game.cargo_render_instances.deinit(game.allocator);
+        game.food_render_instances.deinit(game.allocator);
         game.blueprint_visible_chunks.deinit(game.allocator);
         game.miniature_cells.deinit(game.allocator);
         game.miniature_dirty_chunks.deinit(game.allocator);
@@ -3813,6 +3893,7 @@ pub fn main(init: std.process.Init) !void {
     game.engine = engine;
     game.blueprint_renderer = blueprint_renderer.Renderer.init(engine.gctx, engine.bind_group_layouts.regular.bind_group_layout_handle, engine.gctx.swapchain_descriptor.format);
     game.cargo_renderer = cargo_renderer.Renderer.init(engine.gctx, engine.bind_group_layouts.regular.bind_group_layout_handle, engine.gctx.swapchain_descriptor.format);
+    game.food_container_renderer = cargo_renderer.Renderer.initFoodContainers(engine.gctx, engine.bind_group_layouts.regular.bind_group_layout_handle, engine.gctx.swapchain_descriptor.format);
     game.held_block_renderer = held_block.Renderer.init(
         engine.gctx,
         engine.bind_group_layouts.regular.bind_group_layout_handle,
@@ -3868,6 +3949,7 @@ pub fn main(init: std.process.Init) !void {
         game.player.?.pitch = saved.pitch;
         game.block_interaction.inventory_revision = saved.inventory_revision;
         game.block_interaction.inventory = if (saved.inventory) |raw| @fromBackingInt(@intCast(raw)) else null;
+        game.block_interaction.crate = saved.crate;
         // Fresh controller state discards velocity, climbing, and transient history.
     } else game.player.?.grounded = true;
     game.checkpoint();
@@ -4232,6 +4314,10 @@ fn handleMouseButtonPress(game: *Game, params: MouseButtonParams) void {
 
 fn onRenderWorldOverlay3D(engine: *Engine, pass: wgpu.RenderPassEncoder, game_opaque: *anyopaque) void {
     const game: *Game = @ptrCast(@alignCast(game_opaque));
+    if (engine.active_scene) |scene| game.drawFoodContainers(scene, pass) catch {
+        if (!game.food_render_warning) std.debug.print("Could not allocate the visible food container batch.\n", .{});
+        game.food_render_warning = true;
+    };
     if (game.cargo_renderer) |*renderer| if (engine.active_scene) |scene| {
         renderer.draw(engine.gctx, pass, engine.bind_group_minecraft_texture.wgpu_bind_group, scene.camera, game.cargo_render_instances.items) catch game.cargoRenderLimit();
     };
@@ -4244,15 +4330,19 @@ fn onRenderWorldOverlay3D(engine: *Engine, pass: wgpu.RenderPassEncoder, game_op
 
 fn onRenderOverlay3D(engine: *Engine, pass: wgpu.RenderPassEncoder, game_opaque: *anyopaque) void {
     const game: *Game = @ptrCast(@alignCast(game_opaque));
-    if (game.heldMaterial()) |material| {
+    const now = game.foodTick();
+    if (game.heldMaterialAt(now)) |material| {
+        const fill = if (game.heldFood(now)) |item| food_presentation.fillLevel(item.crate.units) else 0;
+        const pose = if (material == .basket or material == .food_crate) held_container_pose else held_block_pose;
         if (game.held_block_renderer) |*renderer| {
-            if (engine.active_scene) |scene| renderer.draw(
+            if (engine.active_scene) |scene| renderer.drawWithFill(
                 engine.gctx,
                 pass,
                 engine.bind_group_minecraft_texture.wgpu_bind_group,
                 scene.camera.clip_from_view,
                 material,
-                held_block_pose.withMotion(game.held_motion.offset),
+                fill,
+                pose.withMotion(game.held_motion.offset),
             );
         }
     } else if (game.control_mode == .player) {
@@ -4260,6 +4350,27 @@ fn onRenderOverlay3D(engine: *Engine, pass: wgpu.RenderPassEncoder, game_opaque:
             if (engine.active_scene) |scene| renderer.draw(engine.gctx, pass, scene.camera.clip_from_view, game.held_motion.offset);
         }
     }
+}
+
+fn drawHeldFood(game: *const Game) void {
+    const held = game.heldFood(game.foodTick()) orelse return;
+    const screen = zgui.io.getDisplaySize();
+    const scale = zgui.getStyle().font_scale_dpi;
+    const margin = 16 * scale;
+    zgui.setNextWindowPos(.{ .x = screen[0] - margin, .y = screen[1] - margin, .pivot_x = 1, .pivot_y = 1 });
+    _ = zgui.begin("##held-food", .{ .flags = .{
+        .always_auto_resize = true,
+        .no_title_bar = true,
+        .no_move = true,
+        .no_saved_settings = true,
+        .no_mouse_inputs = true,
+        .no_nav_inputs = true,
+        .no_nav_focus = true,
+        .no_focus_on_appearing = true,
+        .no_bring_to_front_on_focus = true,
+    } });
+    defer zgui.end();
+    zgui.text("{d} / {d} food", .{ held.crate.units.count(), food.units_per_crate });
 }
 
 fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque) void {
@@ -4292,7 +4403,10 @@ fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque)
     game.drawQuarryManagement();
     game.drawWarehouseUI();
     game.drawWorkbenchUI();
-    if (game.overlay == .none) Game.drawHandCraftProgress(craft_progress, simulation_inset);
+    if (game.overlay == .none) {
+        Game.drawHandCraftProgress(craft_progress, simulation_inset);
+        drawHeldFood(game);
+    }
     game.drawHandCraftUI(craft_progress);
     drawPersistence(game);
     if (game.overlay == .menu) if (menu.draw(engine.paused)) |action| game.handleMenuAction(action);
@@ -5500,6 +5614,7 @@ fn handRecipeName(recipe: hand_crafting.Recipe) [:0]const u8 {
         .planks => "Planks",
         .toolbox => "Toolbox",
         .pallet => "Pallet",
+        .basket => "Basket",
     };
 }
 
@@ -5625,10 +5740,83 @@ const HandCraftUITest = struct {
     }
 };
 
+test "held food crate shows exact projected units and reconciles without double decay" {
+    HandCraftUITest.initGUI();
+    defer zgui.deinit();
+    const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, .flat);
+    defer service.destroy();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    game.world_data = service;
+    game.world_client = try service.createClient();
+    const initial: hand_crafting.State = .{
+        .world_session = service.world_session,
+        .revision = 1,
+        .player_id = game.player_id,
+        .time = .{},
+        .inventory = .food_crate,
+        .crate = .{ .crate = .{ .units = .init(151) }, .settled_tick = .zero },
+        .inventory_revision = 1,
+        .craft_generation = 0,
+        .craft = null,
+    };
+    game.acceptHandCraftState(initial);
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    try HandCraftUITest.expectDrawnText("##held-food", .{ 1, 1, 1, 1 }, "151 / 1000 food", 16);
+
+    try service.advanceTo(.{ .milliseconds = 30_000 });
+    HandCraftUITest.frame(game);
+    try HandCraftUITest.expectDrawnText("##held-food", .{ 1, 1, 1, 1 }, "101 / 1000 food", 16);
+    var settled = initial;
+    settled.revision = 2;
+    settled.inventory_revision = 2;
+    settled.time = .{ .milliseconds = 30_000 };
+    settled.crate = initial.crate.?.project(.at(settled.time));
+    game.acceptHandCraftState(settled);
+    game.acceptHandCraftState(initial);
+    HandCraftUITest.frame(game);
+    try HandCraftUITest.expectDrawnText("##held-food", .{ 1, 1, 1, 1 }, "101 / 1000 food", 16);
+
+    try service.advanceTo(.{ .milliseconds = 120_000 });
+    HandCraftUITest.frame(game);
+    try std.testing.expectEqual(null, HandCraftUITest.window("##held-food"));
+    try std.testing.expectEqual(null, game.heldMaterial());
+}
+
+test "food container surface stays visible and changes fill between chunk updates" {
+    const allocator = std.testing.allocator;
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    fixture.camera.updatePosition(.{ 0.5, 0.5, 0.5 });
+    try fixture.grid.chunks.append(allocator, .{ .chunk_origin = fixture.camera.chunk });
+    try fixture.grid.chunks.items[0].food_containers.append(allocator, .{
+        .coords = .{ 0, 5, 0 },
+        .material = .food_crate,
+        .units = 151,
+        .settled_tick = 3,
+    });
+    const center: [3]f64 = .{
+        @as(f64, @floatFromInt(fixture.camera.chunk[0])) * consts.CHUNK_SIZE + 0.5,
+        @as(f64, @floatFromInt(fixture.camera.chunk[1])) * consts.CHUNK_SIZE + 5.5,
+        @as(f64, @floatFromInt(fixture.camera.chunk[2])) * consts.CHUNK_SIZE + 0.5,
+    };
+    const game = &fixture.game;
+    try game.buildFoodRenderInstances(&fixture.scene, @fromBackingInt(4));
+    try std.testing.expectEqualSlices(cargo_renderer.GPU_Instance, &.{cargo_renderer.foodContainerInstance(&fixture.camera, center, .food_crate, 2)}, game.food_render_instances.items);
+    try game.buildFoodRenderInstances(&fixture.scene, @fromBackingInt(5));
+    try std.testing.expectEqualSlices(cargo_renderer.GPU_Instance, &.{cargo_renderer.foodContainerInstance(&fixture.camera, center, .food_crate, 1)}, game.food_render_instances.items);
+    try game.buildFoodRenderInstances(&fixture.scene, @fromBackingInt(7));
+    try std.testing.expectEqual(0, game.food_render_instances.items.len);
+}
+
 test "hand crafting real F and ImGui clicks select recipes cancel escape and show progress" {
     HandCraftUITest.initGUI();
     defer zgui.deinit();
-    const pallet_recipe_text = "Hand crafting\nOne block of planks makes one pallet:\nPallet — 10 s";
+    const plank_recipe_text = "Hand crafting\nOne plank makes one item:\nPallet — 10 s\nBasket — 20 s";
     for (std.enums.values(hand_crafting.Recipe)) |recipe| {
         const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, .flat);
         defer service.destroy();
@@ -5642,14 +5830,13 @@ test "hand crafting real F and ImGui clicks select recipes cancel escape and sho
         try HandCraftUITest.acquire(game, recipe.input());
         try HandCraftUITest.open(game);
         const log_recipe = recipe.input() == .tree_trunk;
-        const recipe_count: usize = if (log_recipe) 2 else 1;
-        const recipe_index: usize = if (recipe == .toolbox) 1 else 0;
+        const recipe_index: usize = if (recipe == .toolbox or recipe == .basket) 1 else 0;
         const recipe_text = if (log_recipe)
             "Hand crafting\nOne log makes one block:\nPlanks — 10 s\nToolbox — 20 s"
         else
-            pallet_recipe_text;
+            plank_recipe_text;
         try HandCraftUITest.expectDrawnText(hand_craft_title, .{ 1, 1, 1, 1 }, recipe_text, 16);
-        try HandCraftUITest.click(game, recipe_index, recipe_count);
+        try HandCraftUITest.click(game, recipe_index, 2);
         try std.testing.expect(!game.hand_craft_open and !fixture.engine.gameplay_input_blocked);
         try std.testing.expectEqual(null, game.block_interaction.holding);
         try std.testing.expectEqual(0, game.world.?.pending_operations.items.len);
@@ -5703,7 +5890,7 @@ test "hand crafting real F and ImGui clicks select recipes cancel escape and sho
         try std.testing.expect(cancel_bounds.max[0] - cancel_bounds.min[0] >= 376);
         try HandCraftUITest.settle(game, false);
         try std.testing.expectEqual(recipe.input(), game.heldMaterial().?);
-        try HandCraftUITest.click(game, recipe_index, recipe_count);
+        try HandCraftUITest.click(game, recipe_index, 2);
         try HandCraftUITest.settle(game, true);
         const second = game.hand_craft_state.?.craft.?;
         try std.testing.expect(second.generation > first.generation);
@@ -5732,8 +5919,8 @@ test "hand crafting real F and ImGui clicks select recipes cancel escape and sho
         if (recipe == .planks) {
             const planks_revision = game.block_interaction.inventory_revision;
             try std.testing.expectEqual(second.input_revision + 1, planks_revision);
-            try HandCraftUITest.expectDrawnText(hand_craft_title, .{ 1, 1, 1, 1 }, pallet_recipe_text, 16);
-            try HandCraftUITest.click(game, 0, 1);
+            try HandCraftUITest.expectDrawnText(hand_craft_title, .{ 1, 1, 1, 1 }, plank_recipe_text, 16);
+            try HandCraftUITest.click(game, 0, 2);
             try std.testing.expect(!game.hand_craft_open);
             try HandCraftUITest.settle(game, true);
             const pallet_craft = game.hand_craft_state.?.craft.?;
@@ -6959,6 +7146,43 @@ test "placement preview checks the frozen player each frame independently of str
     try std.testing.expectEqualDeep(placement_preview.allowed_color, fixture.scene.block_overlays.cells[0].color);
     try std.testing.expectEqual(1, validation_calls);
     try std.testing.expectEqual(0, fixture.game.world.?.pending_operations.items.len);
+}
+
+test "food crate placement preview agrees with projected placement on a real floor" {
+    const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, .flat);
+    defer service.destroy();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    try fixture.preparePlayerToolTest();
+    const game = &fixture.game;
+    game.world_data = service;
+    game.block_interaction.inventory = .food_crate;
+    game.block_interaction.crate = .{ .crate = .{ .units = .init(151) }, .settled_tick = .zero };
+
+    try service.advanceTo(.{ .milliseconds = 30_000 });
+    game.updateBlockFocus();
+    const target = StreamingTest.toolTarget();
+    const cell = [3]u32{ target[0], target[1] - 1, target[2] };
+    const preview = game.current_placement_preview.?;
+    try std.testing.expectEqual(cell, preview.block);
+    try std.testing.expectEqual(.food_crate, preview.material);
+    try std.testing.expectEqual(.success, preview.result.status);
+    try std.testing.expectEqualDeep(placement_preview.allowed_color, fixture.scene.block_overlays.cells[0].color);
+    try std.testing.expectEqual(0, game.world.?.pending_operations.items.len);
+    try std.testing.expectEqual(101, game.placement_validation.?.crate.?.crate.units.count());
+
+    try service.advanceTo(.{ .milliseconds = 60_000 });
+    game.updateBlockFocus();
+    try std.testing.expectEqual(.success, game.current_placement_preview.?.result.status);
+    const projected = game.placement_validation.?.crate.?;
+    try std.testing.expectEqual(51, projected.crate.units.count());
+    game.block_interaction.press(.mouse);
+    game.updateBlockTool();
+    fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
+    game.updateBlockTool();
+    try std.testing.expectEqual(.food_crate, game.world.?.physicalBlock(cell).?);
+    try std.testing.expectEqualDeep(projected, game.world.?.placedFood(cell).?);
 }
 
 test "camera placement keeps structural validation and targets no block in empty air" {

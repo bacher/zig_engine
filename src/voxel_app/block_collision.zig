@@ -23,6 +23,8 @@ pub fn movementCollision(block: engine.voxel_chunk.BlockType) MovementCollision 
         .planks,
         .toolbox,
         .cement,
+        .basket,
+        .food_crate,
         .rebar,
         .reinforced_concrete,
         .plain_concrete,

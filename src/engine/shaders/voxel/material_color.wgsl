@@ -44,6 +44,10 @@ fn materialColor(material_and_side: vec2u, sampled: vec4f, uv: vec2f) -> vec4f {
             return vec4f(color, 1.0);
         }
         case 26u: { return vec4f(vec3f(0.32, 0.34, 0.35) + sampled.rgb * 0.22, 1.0); }
+        case 27u: { return vec4f(sampled.rgb * vec3f(1.25, 0.98, 0.63), 1.0); }
+        case 28u: { return vec4f(sampled.rgb * vec3f(0.94, 0.75, 0.57), 1.0); }
+        // The food fill is a shader appearance, outside the 8-bit block IDs.
+        case 256u: { return vec4f(vec3f(0.19, 0.59, 0.14) * (0.84 + 0.22 * sampled.r), 1.0); }
         case 21u: {
             if (material_and_side.y == 5u) {
                 let brightness = dot(sampled.rgb, vec3f(0.299, 0.587, 0.114));

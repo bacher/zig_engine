@@ -11,6 +11,7 @@ const world = @import("../world.zig");
 const transformations = @import("../block_transformations.zig");
 const world_clock = @import("../world_clock.zig");
 const Road = @import("../road_data.zig").Road;
+const food = @import("../food.zig");
 
 pub const Limits = struct {
     output_bytes: usize = 32 * 1024 * 1024,
@@ -84,14 +85,34 @@ pub const Source = struct {
     roads: []const Road,
     constructed: []const transformations.BlockIndex,
     events: []const transformations.Event,
+    crate_cells: []const transformations.BlockIndex = &.{},
+    crates: []const food.PlacedCrate = &.{},
     retained_bytes: ?usize = null,
 
     pub fn freeze(id: u32, epoch: u64, chunk: *const world.WorldChunk) Source {
-        return .{ .id = id, .revision = chunk.chunk_revision, .epoch = epoch, .is_unreachable = chunk.flags.is_unreachable, .blocks = if (chunk.content == .blocks) @ptrCast(&chunk.content.blocks.blocks) else null, .roads = chunk.metadata.roads.items, .constructed = chunk.metadata.constructed.items, .events = chunk.metadata.timed.events.items, .retained_bytes = (if (chunk.content == .blocks) @as(usize, 32768) else 0) + chunk.metadata.roads.capacity * @sizeOf(Road) + chunk.metadata.constructed.capacity * @sizeOf(transformations.BlockIndex) + chunk.metadata.timed.events.capacity * @sizeOf(transformations.Event) };
+        const crates = &chunk.metadata.food_crates;
+        return .{
+            .id = id,
+            .revision = chunk.chunk_revision,
+            .epoch = epoch,
+            .is_unreachable = chunk.flags.is_unreachable,
+            .blocks = if (chunk.content == .blocks) @ptrCast(&chunk.content.blocks.blocks) else null,
+            .roads = chunk.metadata.roads.items,
+            .constructed = chunk.metadata.constructed.items,
+            .events = chunk.metadata.timed.events.items,
+            .crate_cells = crates.keys(),
+            .crates = crates.values(),
+            .retained_bytes = (if (chunk.content == .blocks) @as(usize, 32768) else 0) +
+                chunk.metadata.roads.capacity * @sizeOf(Road) +
+                chunk.metadata.constructed.capacity * @sizeOf(transformations.BlockIndex) +
+                chunk.metadata.timed.events.capacity * @sizeOf(transformations.Event) +
+                crates.capacity() * (@sizeOf(transformations.BlockIndex) + @sizeOf(food.PlacedCrate)),
+        };
     }
     pub fn pinnedBytes(self: Source) usize {
         return self.retained_bytes orelse ((if (self.blocks != null) @as(usize, 32768) else 0) + self.roads.len * @sizeOf(Road) +
-            self.constructed.len * @sizeOf(transformations.BlockIndex) + self.events.len * @sizeOf(transformations.Event));
+            self.constructed.len * @sizeOf(transformations.BlockIndex) + self.events.len * @sizeOf(transformations.Event) +
+            self.crates.len * (@sizeOf(transformations.BlockIndex) + @sizeOf(food.PlacedCrate)));
     }
 };
 pub const Event = union(enum) {
@@ -346,7 +367,7 @@ pub const Job = struct {
             try self.reserveOutput(reserved);
             defer if (reserved != 0) self.releaseOutput(reserved);
             const started = now(self.io);
-            const record = try encodeSource(self.allocator, self.store.world_uuid, source);
+            const record = try encodeSource(self.allocator, self.store.world_uuid, source, .at(self.time));
             var owned = true;
             defer if (owned) self.allocator.free(record);
             self.mutex.lockUncancelable(self.io);
@@ -453,7 +474,7 @@ pub fn pendingWorkMemoryBound(encoded_len: usize) !usize {
     return std.math.mul(usize, encoded_len, 2);
 }
 
-fn encodeSource(allocator: std.mem.Allocator, uuid: [16]u8, source: Source) ![]u8 {
+fn encodeSource(allocator: std.mem.Allocator, uuid: [16]u8, source: Source, captured_tick: food.Tick) ![]u8 {
     const sorted = try allocator.dupe(Road, source.roads);
     defer allocator.free(sorted);
     std.mem.sort(Road, sorted, {}, struct {
@@ -475,18 +496,33 @@ fn encodeSource(allocator: std.mem.Allocator, uuid: [16]u8, source: Source) ![]u
     const timers = try allocator.alloc(format.Timer, source.events.len);
     defer allocator.free(timers);
     for (source.events, timers) |event, *encoded| encoded.* = .{ .cell = event.block, .kind = @backingInt(event.kind), .deadline = event.due_tick };
-    const encoded_metadata = try format.encodeMetadata(allocator, .{ .roads = roads, .construction = constructed, .timers = timers });
+    const crates = try allocator.alloc(format.FoodRow, source.crates.len);
+    defer allocator.free(crates);
+    for (source.crate_cells, source.crates, crates) |cell, crate, *encoded| encoded.* = .{ .cell = cell, .placed = crate };
+    std.mem.sort(format.FoodRow, crates, {}, struct {
+        fn less(_: void, a: format.FoodRow, b: format.FoodRow) bool {
+            return a.cell < b.cell;
+        }
+    }.less);
+    const encoded_metadata = try format.encodeMetadata(allocator, .{
+        .roads = roads,
+        .construction = constructed,
+        .timers = timers,
+        .food_crates = crates,
+        .food_context = .{ .captured_tick = captured_tick, .revision = source.revision },
+    });
     defer allocator.free(encoded_metadata);
     const air = @as([32768]u8, @splat(0));
     return format.encodeChunk(allocator, uuid, .{ .id = source.id, .revision = source.revision, .is_unreachable = source.is_unreachable, .blocks = if (source.blocks) |blocks| blocks else &air, .metadata = encoded_metadata });
 }
 
 fn metadataBound(source: Source) !usize {
-    if (source.roads.len > format.cell_count or source.constructed.len > format.cell_count or source.events.len > format.cell_count) return error.InvalidMetadata;
+    if (source.roads.len + source.crates.len > format.cell_count or source.crate_cells.len != source.crates.len or source.constructed.len > format.cell_count or source.events.len > format.cell_count) return error.InvalidMetadata;
     var size: usize = 0;
     if (source.roads.len != 0) size += 9 + source.roads.len * 23;
     if (source.constructed.len != 0) size += 9 + source.constructed.len * 2;
     if (source.events.len != 0) size += 9 + source.events.len * 11;
+    if (source.crates.len != 0) size += 9 + source.crates.len * format.food_chunk_stride;
     return size;
 }
 pub fn outputBound(source: Source) !usize {
@@ -495,12 +531,12 @@ pub fn outputBound(source: Source) !usize {
 pub fn scratchBound(source: Source) !usize {
     // Temporary encoded metadata overlaps the final record. RLE uses a bounded
     // stack buffer; allocator/stack overhead remains outside process-RAM claims.
-    return try metadataBound(source) + source.roads.len * (@sizeOf(Road) + @sizeOf(format.CustomRoad)) + source.constructed.len * @sizeOf(u16) + source.events.len * @sizeOf(format.Timer);
+    return try metadataBound(source) + source.roads.len * (@sizeOf(Road) + @sizeOf(format.CustomRoad)) + source.constructed.len * @sizeOf(u16) + source.events.len * @sizeOf(format.Timer) + source.crates.len * @sizeOf(format.FoodRow);
 }
 
 /// Admission can reserve a legal source's scratch without scanning chunk data.
 pub fn maximumScratchBound() usize {
-    return format.maximum_metadata_size + format.cell_count * (@sizeOf(Road) + @sizeOf(format.CustomRoad) + @sizeOf(u16) + @sizeOf(format.Timer));
+    return format.maximum_metadata_size + format.cell_count * (@max(@sizeOf(Road) + @sizeOf(format.CustomRoad), @sizeOf(format.FoodRow)) + @sizeOf(u16) + @sizeOf(format.Timer));
 }
 
 test "job reserves blueprint preparation before allocating or starting workers" {

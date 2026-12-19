@@ -74,10 +74,47 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse) !voi
     try checkBatch(&fixture, &camera, center, visible.coverage());
     try checkCoordinates(&fixture, &world, eye, center, visible);
     try checkDepthAndCoexistence(&fixture, &camera, center, visible);
+    try checkFoodContainers(&fixture, &world, center);
     const directory = if (std.c.getenv("CARGO_RENDER_ARTIFACT_DIR")) |path| std.mem.span(path) else null;
     if (directory) |path| try visible.write(path, "half-block-yield");
     try checkTravelSamples(&fixture, &world, directory);
     std.debug.print("Cargo GPU readback: real atlas, half-block geometry, yield appearance, perspective/rebasing, opaque depth, selection and cached miniatures ({s})\n", .{if (WorldLayout.wrap_x) "wrapped" else "finite"});
+}
+
+fn checkFoodContainers(fixture: *Fixture, world: *const WorldLayout, center: [3]f64) !void {
+    var atlas_layout = @import("bind_group_layouts/regular.zig").RegularBindGroupLayout.init(fixture.gctx, .tvdim_2d);
+    defer atlas_layout.deinit(fixture.gctx);
+    var renderer = cargo.Renderer.initFoodContainers(fixture.gctx, atlas_layout.bind_group_layout_handle, .rgba8_unorm);
+    defer renderer.deinit(fixture.gctx);
+    // Creating the held pipeline validates the same geometry in the camera-space vertex entry point.
+    const held = @import("held_block.zig").Renderer.init(fixture.gctx, atlas_layout.bind_group_layout_handle, .rgba8_unorm);
+    defer held.deinit(fixture.gctx);
+    const previous = fixture.renderer;
+    fixture.renderer = &renderer;
+    defer fixture.renderer = previous;
+
+    const camera = perspectiveCamera(world, .{ center[0], center[1] - 2.5, center[2] + 3 }, 1, 0.87, 0);
+    const empty = try fixture.capture(&camera, .{ .cargo_values = &.{cargo.foodContainerInstance(&camera, center, .basket, 0)} });
+    defer empty.deinit();
+    try std.testing.expect(empty.coverage() > 100);
+    try std.testing.expectEqual(null, firstFoodPixel(empty));
+
+    var previous_row: ?usize = null;
+    for (1..11) |level| {
+        const crate = cargo.foodContainerInstance(&camera, center, .food_crate, @intCast(level));
+        const frame = try fixture.capture(&camera, .{ .cargo_values = &.{crate} });
+        defer frame.deinit();
+        const row = firstFoodPixel(frame) orelse return error.CrateFillNotVisible;
+        if (previous_row) |lower| try std.testing.expect(row < lower);
+        previous_row = row;
+    }
+}
+
+fn firstFoodPixel(frame: Snapshot) ?usize {
+    for (frame.color, 0..) |color, i| {
+        if (color[1] > @as(u16, color[0]) * 2 and color[1] > @as(u16, color[2]) * 2) return i / frame.width;
+    }
+    return null;
 }
 
 fn checkBatch(fixture: *Fixture, camera: *const Camera, center: [3]f64, one_cube_pixels: usize) !void {

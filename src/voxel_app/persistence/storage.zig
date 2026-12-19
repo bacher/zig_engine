@@ -3,6 +3,7 @@
 const std = @import("std");
 pub const io = @import("io.zig");
 const format = @import("format.zig");
+const food = @import("../food.zig");
 pub const blueprint_records = @import("blueprints.zig");
 const deferred_work = @import("../deferred_world_work.zig");
 const workbench_records = @import("workbenches.zig");
@@ -19,8 +20,8 @@ fn validateGlobal(bytes: []const u8, dimensions: [3]u32) !void {
 pub const Limits = struct { max_chunks: usize = 1_000_000, max_segments: usize = 128, max_players_bytes: usize = 16 * 1024 * 1024, max_pending_work: usize = 4096, blueprints: blueprint_records.Limits = .{}, warehouses: warehouse_records.Limits = .{}, zones: zone_records.Limits = .{} };
 pub const Initial = struct { world_uuid: Uuid, descriptor: []const u8, global: []const u8, players: []const u8, player_count: u64, chunks: []const []const u8 = &.{}, blueprints: []const u8 = &.{}, pending_work: []const u8 = &.{}, warehouses: []const u8 = &.{}, zones: []const u8 = &.{} };
 const HeaderSize = 120;
-const MaxRecord = 1_212_501;
-const Location = struct { file: io.File, offset: u64, length: u32, revision: u64 };
+const MaxRecord = format.maximum_chunk_size;
+const Location = struct { file: io.File, offset: u64, length: u32, revision: u64, food_expiry: ?food.Time = null };
 const Segment = struct { name: [:0]u8, file: io.File, header: [120]u8, predecessor: SnapshotIdentity, end: u64, final: SnapshotIdentity, tail: bool = false, used: bool = false, established: bool = true };
 pub const Phase = enum { ready, appending, committing, repair_required };
 const Transaction = struct {
@@ -90,7 +91,8 @@ pub const Store = struct {
         if (existing_segments.len != 0) return error.AlreadyExists;
         const desc = try format.decodeDescriptor(initial.descriptor);
         try validateGlobal(initial.global, desc.dimensions);
-        try format.validatePlayers(initial.players, initial.player_count);
+        const captured_tick: food.Tick = .at(try format.decodeGlobal(initial.global));
+        try format.validatePlayersAt(initial.players, initial.player_count, captured_tick);
         if (initial.players.len > limits.max_players_bytes) return error.Capacity;
         try deferred_work.validate(initial.pending_work, desc.dimensions, limits.max_pending_work);
         try validateWarehouses(a, initial.warehouses, desc.dimensions, limits.warehouses);
@@ -120,7 +122,7 @@ pub const Store = struct {
         if (initial.chunks.len > limits.max_chunks) return error.Capacity;
         var last_id: ?u32 = null;
         for (initial.chunks) |bytes| {
-            try format.validateChunkRecord(initial.world_uuid, bytes, desc.dimensions);
+            _ = try format.validateChunkRecordAt(initial.world_uuid, bytes, desc.dimensions, captured_tick);
             const id = get(u32, bytes, 4);
             if (last_id != null and id <= last_id.?) return error.Corruption;
             last_id = id;
@@ -158,7 +160,8 @@ pub const Store = struct {
         var source_offset: u64 = 0;
         for (initial.chunks) |bytes| {
             try source.write(bytes, source_offset);
-            try self.index.put(get(u32, bytes, 4), .{ .file = source, .offset = source_offset, .length = @intCast(bytes.len), .revision = get(u64, bytes, 8) });
+            const expiry = try format.validateChunkRecordAt(initial.world_uuid, bytes, desc.dimensions, captured_tick);
+            try self.index.put(get(u32, bytes, 4), .{ .file = source, .offset = source_offset, .length = @intCast(bytes.len), .revision = get(u64, bytes, 8), .food_expiry = expiry });
             source_offset = try add(source_offset, bytes.len);
         }
         try self.writeBase(candidate);
@@ -237,7 +240,8 @@ pub const Store = struct {
         try validateGlobal(global, desc.dimensions);
         const players = try readAlloc(a, base, player_start, player_len);
         errdefer if (!owned) a.free(players);
-        try format.validatePlayers(players, player_count);
+        const captured_tick: food.Tick = .at(try format.decodeGlobal(global));
+        try format.validatePlayersAt(players, player_count, captured_tick);
         var self: Store = .{ .allocator = a, .directory = dir, .limits = limits, .world_uuid = header[24..40].*, .dimensions = desc.dimensions, .descriptor = descriptor, .global = global, .players = players, .player_count = player_count, .sequence = get(u64, &header, 40), .digest = header[48..80].*, .base = base, .base_sequence = get(u64, &header, 40), .index = std.AutoHashMap(u32, Location).init(a) };
         self.initial_version = version;
         owned = true;
@@ -285,11 +289,12 @@ pub const Store = struct {
             const id = get(u32, &entry, 0);
             if (previous != null and id <= previous.?) return error.Corruption;
             if (get(u64, &entry, 4) != cursor) return error.Corruption;
-            const encoded = try self.record(base, cursor, size - 32);
+            var expiry: ?food.Time = null;
+            const encoded = try self.record(base, cursor, size - 32, captured_tick, &expiry);
             defer a.free(encoded);
             if (get(u32, encoded, 4) != id) return error.Corruption;
             if (self.sequence == 0) anchor.update(encoded);
-            try self.index.put(id, .{ .file = base, .offset = cursor, .length = @intCast(encoded.len), .revision = get(u64, encoded, 8) });
+            try self.index.put(id, .{ .file = base, .offset = cursor, .length = @intCast(encoded.len), .revision = get(u64, encoded, 8), .food_expiry = expiry });
             cursor = try add(cursor, encoded.len);
             previous = id;
         }
@@ -390,7 +395,7 @@ pub const Store = struct {
         const retain = clock_and_workbenches.len == format.global_size and self.global.len > format.global_size;
         const workbenches = if (retain) self.global[format.global_size..] else clock_and_workbenches[format.global_size..];
         try workbench_records.validate(workbenches, self.dimensions, time);
-        try format.validatePlayers(players, player_count);
+        try format.validatePlayersAt(players, player_count, .at(time));
         try deferred_work.validate(pending_work, self.dimensions, self.limits.max_pending_work);
         if (warehouses) |bytes| try validateWarehouses(self.allocator, bytes, self.dimensions, self.limits.warehouses);
 
@@ -452,13 +457,13 @@ pub const Store = struct {
     }
     pub fn appendChunk(self: *Store, bytes: []const u8) !void {
         if (self.phase != .appending) return error.WriterBusy;
-        try format.validateChunkRecord(self.world_uuid, bytes, self.dimensions);
         const tx = &self.transaction.?;
+        const expiry = try format.validateChunkRecordAt(self.world_uuid, bytes, self.dimensions, .at(try format.decodeGlobal(tx.global)));
         if (tx.count >= tx.expected) return error.Corruption;
         const id = get(u32, bytes, 4);
         if (tx.chunks.contains(id)) return error.Corruption;
         const s = self.segments.items[self.active.?];
-        try tx.chunks.put(id, .{ .file = s.file, .offset = tx.cursor, .length = @intCast(bytes.len), .revision = get(u64, bytes, 8) });
+        try tx.chunks.put(id, .{ .file = s.file, .offset = tx.cursor, .length = @intCast(bytes.len), .revision = get(u64, bytes, 8), .food_expiry = expiry });
         errdefer self.phase = .repair_required;
         try self.append(bytes);
         self.transaction.?.count += 1;
@@ -726,7 +731,7 @@ pub const Store = struct {
         const location = self.index.get(id) orelse return null;
         return if (location.file.fd == self.base.fd) location.revision else null;
     }
-    fn record(self: *Store, file: io.File, offset: u64, end: u64) ![]u8 {
+    fn record(self: *Store, file: io.File, offset: u64, end: u64, captured_tick: food.Tick, expiry: *?food.Time) ![]u8 {
         if (offset > end or end - offset < 4) return error.UnexpectedEof;
         var prefix: [4]u8 = undefined;
         try file.read(&prefix, offset);
@@ -735,7 +740,7 @@ pub const Store = struct {
         if (length > end - offset) return error.UnexpectedEof;
         const bytes = try readAlloc(self.allocator, file, offset, length);
         errdefer self.allocator.free(bytes);
-        try format.validateChunkRecord(self.world_uuid, bytes, self.dimensions);
+        expiry.* = try format.validateChunkRecordAt(self.world_uuid, bytes, self.dimensions, captured_tick);
         return bytes;
     }
     fn recover(self: *Store) !void {
@@ -847,7 +852,8 @@ pub const Store = struct {
             const players = try readAlloc(self.allocator, file, cursor, plen);
             defer self.allocator.free(players);
             cursor = try add(cursor, plen);
-            try format.validatePlayers(players, pcount);
+            const captured_tick: food.Tick = .at(try format.decodeGlobal(global));
+            try format.validatePlayersAt(players, pcount, captured_tick);
             if (size - cursor < 8) {
                 segment.tail = true;
                 break;
@@ -940,7 +946,8 @@ pub const Store = struct {
             var n: u64 = 0;
             while (n < count) : (n += 1) {
                 try self.checkpoint();
-                const bytes = self.record(file, cursor, size) catch |err| switch (err) {
+                var expiry: ?food.Time = null;
+                const bytes = self.record(file, cursor, size, captured_tick, &expiry) catch |err| switch (err) {
                     error.UnexpectedEof => {
                         segment.tail = true;
                         break;
@@ -950,7 +957,7 @@ pub const Store = struct {
                 defer self.allocator.free(bytes);
                 const id = get(u32, bytes, 4);
                 if (changed.contains(id)) return error.Corruption;
-                try changed.put(id, .{ .file = file, .offset = cursor, .length = @intCast(bytes.len), .revision = get(u64, bytes, 8) });
+                try changed.put(id, .{ .file = file, .offset = cursor, .length = @intCast(bytes.len), .revision = get(u64, bytes, 8), .food_expiry = expiry });
                 hash.update(bytes);
                 cursor = try add(cursor, bytes.len);
             }
@@ -1120,12 +1127,14 @@ pub const Store = struct {
         try output.write(&zone_prefix, zone_start);
         try output.write(zone_bytes, zone_start + 8);
         var cursor = chunk_start;
+        const captured_tick: food.Tick = .at(try format.decodeGlobal(self.global));
         for (ids, 0..) |id, i| {
             try self.checkpoint();
             const location = self.index.get(id).?;
-            const bytes = try self.record(location.file, location.offset, try location.file.size());
+            var expiry: ?food.Time = null;
+            const bytes = try self.record(location.file, location.offset, try location.file.size(), captured_tick, &expiry);
             defer self.allocator.free(bytes);
-            if (get(u32, bytes, 4) != id or get(u64, bytes, 8) != location.revision or bytes.len != location.length) return error.Corruption;
+            if (get(u32, bytes, 4) != id or get(u64, bytes, 8) != location.revision or bytes.len != location.length or !std.meta.eql(expiry, location.food_expiry)) return error.Corruption;
             var entry: [12]u8 = undefined;
             put(u32, &entry, 0, id);
             put(u64, &entry, 4, cursor);
@@ -1411,8 +1420,8 @@ test "workbench production global survives clock-only commits WAL reopen and com
     try std.testing.expect(try record.production.selectRecipe(true, .planks));
     try std.testing.expect(record.production.depositInput(.tree_trunk));
     const started: format.WorldTime = .{ .milliseconds = 20, .sub_ms_ns = 100 };
-    var food: production.Food = .unlimited;
-    try std.testing.expect(record.production.start(true, .npc, started, started, &food));
+    var workbench_food: production.Food = .unlimited;
+    try std.testing.expect(record.production.start(true, .npc, started, started, &workbench_food));
     var state: workbench.State = .{};
     defer state.deinit(a);
     try state.restoreEntry(a, &layout, record);

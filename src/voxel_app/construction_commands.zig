@@ -58,7 +58,12 @@ pub const Intent = union(enum) {
 };
 
 pub const Outcome = union(enum) {
-    operation: struct { status: world.OperationStatus, failure: ?rules.Failure = null, mined_type: ?rules.BlockType = null },
+    operation: struct {
+        status: world.OperationStatus,
+        failure: ?rules.Failure = null,
+        mined_type: ?rules.BlockType = null,
+        mined_crate: ?@import("food.zig").CrateState = null,
+    },
     blueprint: @import("blueprint_result.zig").Result,
     warehouse: @import("warehouse_commands.zig").Result,
     workbench: @import("workbench_commands.zig").Result,

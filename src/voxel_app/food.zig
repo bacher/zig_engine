@@ -86,6 +86,12 @@ pub const CrateState = struct {
     }
 };
 
+pub const PlacedCrate = struct {
+    item: CrateState,
+    /// The committed chunk revision that placed the crate in this cell.
+    lifetime: u64,
+};
+
 pub const WarehouseStock = struct {
     units: Units = .zero,
     settled_tick: Tick = .zero,

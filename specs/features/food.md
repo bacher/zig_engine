@@ -555,9 +555,15 @@ version gates. Run `zig build test-food` for accounting and
 
 ### Phase 2 — Player items and recipes
 
-- [ ] T3: Add basket and crate materials, both basket recipes, placement and
+- [x] T3: Add basket and crate materials, both basket recipes, placement and
   quantity-preserving hand operations. Implement expiry, blueprint and quarry rules.
-- [ ] T4: Add hand and placed-crate rendering, predicted fill and reconciliation.
+- [x] T4: Add hand and placed-crate rendering, predicted fill and reconciliation.
+
+World saves v23 store optional crate contents with the held item or sparse real
+terrain cell. Opening the save rebuilds the next expiry for each affected chunk
+from its records. Expiry uses the committed removal path and can recognize a
+workbench in a chunk with no clients. Chunk and hand snapshots carry the
+settled quantity and tick for local fill prediction between authority updates.
 
 ### Phase 3 — Gatherers
 

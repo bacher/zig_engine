@@ -11,6 +11,8 @@ pub const Outcome = struct {
 /// A configured duration alone does not grant removal or cargo eligibility.
 /// Destination availability and demand are checked when work starts, not here.
 pub fn forSource(source: BlockType) ?Outcome {
+    // Quantity-bearing crates are recoverable by hand only.
+    if (source == .food_crate) return null;
     const material = switch (source.miningPolicy()) {
         .yields => |material| material,
         .forbidden, .remove_without_item => return null,
@@ -33,6 +35,7 @@ test "quarry outcomes retain mining conversions and source material duration" {
         .{ .source = .coal, .material = .coal },
         .{ .source = .cement, .material = .cement },
         .{ .source = .plain_concrete, .material = .plain_concrete },
+        .{ .source = .basket, .material = .basket },
     }) |case| {
         const outcome = forSource(case.source).?;
         try std.testing.expectEqual(case.material, outcome.material);
@@ -41,7 +44,7 @@ test "quarry outcomes retain mining conversions and source material duration" {
 }
 
 test "quarry outcomes reject no-item clearing non-cargo yields and immutable sources" {
-    for ([_]BlockType{ .leaves, .water, .deeprock, .packed_dirt, .none }) |source| {
+    for ([_]BlockType{ .leaves, .water, .deeprock, .packed_dirt, .none, .food_crate }) |source| {
         try std.testing.expectEqual(null, forSource(source));
     }
 }

@@ -75,10 +75,15 @@ pub const BlockType = enum(u8) {
     toolbox = 24,
     cement = 25,
     plain_concrete = 26,
+    basket = 27,
+    food_crate = 28,
     custom = 255,
 
     pub fn occludesFaces(self: BlockType) bool {
-        return self != .none and self != .custom and self != .country_road_adaptive and self != .pallet;
+        return switch (self) {
+            .none, .custom, .country_road_adaptive, .pallet, .basket, .food_crate => false,
+            else => true,
+        };
     }
 
     pub fn isRoad(self: BlockType) bool {
@@ -116,10 +121,10 @@ pub const BlockType = enum(u8) {
         return self.isStablePlatformMaterial() or self.isWood();
     }
 
-    /// Cargo eligibility is independent of terrain shape and floor support.
+    /// Eligibility for warehouses that count stock in whole blocks.
     pub fn canStoreInWarehouse(self: BlockType) bool {
         return switch (self) {
-            .dirt, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet, .toolbox, .cement, .plain_concrete => true,
+            .dirt, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet, .toolbox, .cement, .plain_concrete, .basket => true,
             else => false,
         };
     }
@@ -129,14 +134,14 @@ pub const BlockType = enum(u8) {
         return self.isPlaceable();
     }
 
-    /// Pallets, toolboxes and cement use one real, eligible material directly below them.
+    /// Floor-dependent fixtures use one real, eligible material directly below them.
     pub fn canSupportPallet(self: BlockType) bool {
         return self.isStructural() or self == .country_road_solid;
     }
 
     pub fn requiresDirectFloor(self: BlockType) bool {
         return switch (self) {
-            .pallet, .toolbox, .cement => true,
+            .pallet, .toolbox, .cement, .basket, .food_crate => true,
             else => false,
         };
     }
@@ -148,7 +153,7 @@ pub const BlockType = enum(u8) {
 
     pub fn isPlaceable(self: BlockType) bool {
         return switch (self) {
-            .dirt, .water, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet, .toolbox, .cement, .plain_concrete => true,
+            .dirt, .water, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet, .toolbox, .cement, .plain_concrete, .basket, .food_crate => true,
             else => false,
         };
     }
@@ -159,7 +164,7 @@ pub const BlockType = enum(u8) {
             .stone => .{ .yields = .crushed_stone },
             .dirt, .grass => .{ .yields = .dirt },
             .custom => .{ .yields = .country_road_adaptive },
-            .water, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet, .toolbox, .cement, .plain_concrete => .{ .yields = self },
+            .water, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet, .toolbox, .cement, .plain_concrete, .basket, .food_crate => .{ .yields = self },
             .leaves => .remove_without_item,
             else => .forbidden,
         };
@@ -208,6 +213,8 @@ pub const RenderMaterial = enum(u8) {
     toolbox = 24,
     cement = 25,
     plain_concrete = 26,
+    basket = 27,
+    food_crate = 28,
     custom = 255,
 
     pub fn fromBlock(block: BlockType) RenderMaterial {
@@ -267,6 +274,15 @@ pub const GeometryStamp = struct {
     composition_revision: u64 = 0,
 };
 
+/// Sparse container appearance. Loose crates carry their decay anchor so the
+/// client can project their fill between chunk updates.
+pub const FoodContainerDraw = struct {
+    coords: [3]u8,
+    material: BlockType,
+    units: u16 = 0,
+    settled_tick: u64 = 0,
+};
+
 pub const VoxelChunk = struct {
     pub const Self = @This();
 
@@ -278,12 +294,13 @@ pub const VoxelChunk = struct {
     // if null, then it means that the chunk is not resident on the GPU most likely because does not have visible faces
     gpu_residence_info: ?GpuResidenceInfo = null,
     custom_blocks: std.ArrayList(custom_block.Draw) = .empty,
+    food_containers: std.ArrayList(FoodContainerDraw) = .empty,
 
     // Half-open instance ranges in the formed/adaptive GPU batches.
     custom_ranges: [2]@import("../chunk_visibility.zig").InstanceRange = @splat(.{}),
 
     pub fn hasGeometry(self: *const Self) bool {
-        return self.gpu_residence_info != null or self.custom_blocks.items.len != 0;
+        return self.gpu_residence_info != null or self.custom_blocks.items.len != 0 or self.food_containers.items.len != 0;
     }
 
     pub fn init(chunk_origin: ChunkCoords) Self {
@@ -313,12 +330,13 @@ pub const GpuResidenceInfo = struct {
 };
 
 /// Chunk surface payload: exposed block coordinates/materials grouped by face side,
-/// plus separate custom block draw records. Fully occluded ordinary blocks are omitted.
+/// plus separate custom blocks and food containers. Fully occluded ordinary blocks are omitted.
 pub const ChunkSurfaceData = struct {
     const Self = @This();
 
     blocks_grouped_by_side: [6]BlockCoordList = @splat(BlockCoordList.empty),
     custom_blocks: std.ArrayList(custom_block.Draw) = .empty,
+    food_containers: std.ArrayList(FoodContainerDraw) = .empty,
 
     pub fn clone(self: Self, allocator: std.mem.Allocator) Self {
         return self.tryClone(allocator) catch @panic("OOM");
@@ -328,6 +346,7 @@ pub const ChunkSurfaceData = struct {
         var copy: Self = .{};
         errdefer copy.deinit(allocator);
         try copy.custom_blocks.appendSlice(allocator, self.custom_blocks.items);
+        try copy.food_containers.appendSlice(allocator, self.food_containers.items);
         for (self.blocks_grouped_by_side, &copy.blocks_grouped_by_side) |source, *dest| {
             try dest.appendSlice(allocator, source.items);
         }
@@ -336,6 +355,7 @@ pub const ChunkSurfaceData = struct {
 
     pub fn deinit(self: *Self, allocator: std.mem.Allocator) void {
         self.custom_blocks.deinit(allocator);
+        self.food_containers.deinit(allocator);
         for (&self.blocks_grouped_by_side) |*block| {
             block.deinit(allocator);
         }

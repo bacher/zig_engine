@@ -1,6 +1,7 @@
 //! Sparse per-chunk construction and scheduled transformation state.
 const std = @import("std");
 const transformations = @import("block_transformations.zig");
+const food = @import("food.zig");
 pub const BlockIndex = transformations.BlockIndex;
 
 pub const Metadata = struct {
@@ -9,11 +10,13 @@ pub const Metadata = struct {
     /// Only player/service placements are revalidated after an edit. Generated terrain
     /// remains mineable without applying building rules to natural cliffs and hills.
     constructed: std.ArrayList(BlockIndex) = .empty,
+    food_crates: std.AutoArrayHashMapUnmanaged(BlockIndex, food.PlacedCrate) = .empty,
 
     pub fn deinit(self: *Metadata, allocator: std.mem.Allocator) void {
         self.roads.deinit(allocator);
         self.timed.deinit(allocator);
         self.constructed.deinit(allocator);
+        self.food_crates.deinit(allocator);
     }
 
     pub fn tryClone(self: Metadata, allocator: std.mem.Allocator) !Metadata {
@@ -22,6 +25,7 @@ pub const Metadata = struct {
         copy.timed = try self.timed.tryClone(allocator);
         try copy.roads.appendSlice(allocator, self.roads.items);
         try copy.constructed.appendSlice(allocator, self.constructed.items);
+        copy.food_crates = try self.food_crates.clone(allocator);
         return copy;
     }
 
@@ -64,6 +68,7 @@ pub const Metadata = struct {
             break;
         };
         self.timed.cancel(block);
+        _ = self.food_crates.swapRemove(block);
         if (std.mem.indexOfScalar(BlockIndex, self.constructed.items, block)) |i|
             _ = self.constructed.swapRemove(i);
     }

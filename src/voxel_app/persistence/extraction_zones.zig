@@ -20,13 +20,15 @@ const zone_size = 33;
 const mode_size = 17;
 const chunk_header_size = 14;
 const custom_wire_material: u5 = 24;
-// Keep the original adaptive-road code and give toolboxes a distinct quarry code.
+// Preserve the existing adaptive-road and toolbox codes when adding baskets.
 const toolbox_wire_material: u5 = 27;
+const basket_wire_material: u5 = 29;
 
 comptime {
     for (std.meta.tags(BlockType)) |material| {
         const code = @backingInt(material);
-        if (code == toolbox_wire_material or (code == custom_wire_material and material != .toolbox))
+        if ((code == custom_wire_material and material != .toolbox) or
+            (code == toolbox_wire_material and material != .basket) or code == basket_wire_material)
             @compileError(@tagName(material) ++ " conflicts with a reserved quarry wire material code");
     }
 }
@@ -151,6 +153,7 @@ fn writeChunk(bytes: []u8, pos: *usize, state: *const model.State, coords: model
             .material = switch (cell.material) {
                 .custom => custom_wire_material,
                 .toolbox => toolbox_wire_material,
+                .basket => basket_wire_material,
                 else => @intCast(@backingInt(cell.material)),
             },
             .constructed = cell.constructed,
@@ -304,6 +307,7 @@ fn readCell(reader: *format.Reader, world_size: model.Cell) !model.OwnedCell {
     const material: u8 = switch (flags.material) {
         custom_wire_material => @backingInt(BlockType.custom),
         toolbox_wire_material => @backingInt(BlockType.toolbox),
+        basket_wire_material => @backingInt(BlockType.basket),
         else => flags.material,
     };
     if (!format.validBlockMaterial(material)) return error.InvalidExtractionZone;
@@ -693,7 +697,7 @@ test "extraction zones preserve seam claims protected air road shapes and deadli
     try std.testing.checkAllAllocationFailures(std.testing.allocator, sparseStateRoundtrip, .{});
 }
 
-test "quarry base and journal distinguish cement plain concrete toolbox and adaptive road" {
+test "quarry base and journal distinguish cement plain concrete toolbox basket and adaptive road" {
     const a = std.testing.allocator;
     const world_size: model.Cell = .{ 128, 128, 128 };
     const cells = [_]model.SourceCell{
@@ -701,6 +705,7 @@ test "quarry base and journal distinguish cement plain concrete toolbox and adap
         .{ .cell = .{ 11, 10, 20 }, .value = .{ .material = .cement, .constructed = true } },
         .{ .cell = .{ 12, 10, 20 }, .value = .{ .material = .plain_concrete, .constructed = true } },
         .{ .cell = .{ 13, 10, 20 }, .value = .{ .material = .toolbox, .constructed = true } },
+        .{ .cell = .{ 14, 10, 20 }, .value = .{ .material = .basket, .constructed = true } },
     };
     var state = model.State.init(world_size);
     defer state.deinit(a);
@@ -709,7 +714,7 @@ test "quarry base and journal distinguish cement plain concrete toolbox and adap
     const base = try encodeState(a, &state, .{});
     defer a.free(base);
     const first_flags = header_size + zone_size + chunk_header_size + 2;
-    for ([_]u8{ 24, 25, 26, 27 }, 0..) |wire_id, index| {
+    for ([_]u8{ 24, 25, 26, 27, 29 }, 0..) |wire_id, index| {
         try std.testing.expectEqual(wire_id, base[first_flags + index * 3] & 0x1f);
     }
     var decoded = try decodeState(a, base, world_size, .{});
@@ -740,7 +745,7 @@ test "extraction zone current schema rejects unsupported sources and older recor
     const wire = try a.dupe(u8, canonical);
     defer a.free(wire);
     const flags_index = header_size + zone_size + chunk_header_size + 2;
-    for ([_]u8{ @backingInt(engine.voxel_chunk.BlockType.water), @backingInt(engine.voxel_chunk.BlockType.leaves), @backingInt(engine.voxel_chunk.BlockType.deeprock), @backingInt(engine.voxel_chunk.BlockType.packed_dirt) }) |material| {
+    for ([_]u8{ @backingInt(BlockType.water), @backingInt(BlockType.leaves), @backingInt(BlockType.deeprock), @backingInt(BlockType.packed_dirt), @backingInt(BlockType.food_crate) }) |material| {
         wire[flags_index] = material;
         try std.testing.expectError(error.InvalidExtractionZone, validate(wire, world_size, .{}));
         try std.testing.expectError(error.InvalidExtractionZone, decodeState(a, wire, world_size, .{}));

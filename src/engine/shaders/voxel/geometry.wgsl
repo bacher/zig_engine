@@ -7,13 +7,6 @@ struct GPU_ChunkInfo {
 // Keep in sync with voxel/voxel_consts.zig.
 const BLOCKS_PER_SLOT = 256;
 
-struct VoxelVertex {
-    position: vec4f,
-    normal: vec3f,
-    uv: vec2f,
-    material_and_side: vec2u,
-}
-
 fn voxelVertex(
     instance_index: u32,
     vertex_index: u32,
