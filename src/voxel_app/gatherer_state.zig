@@ -122,6 +122,12 @@ pub const Record = struct {
         };
     }
 
+    pub fn foodUnits(self: Record, now: Time) food.Units {
+        var projected = self;
+        projected.settle(now);
+        return projected.units;
+    }
+
     pub fn settle(self: *Record, now: Time) void {
         if (Time.order(now, self.anchor) != .gt) return;
         if (self.cycle_seconds) |seconds| {
@@ -536,6 +542,15 @@ pub const State = struct {
         return .{ .crate = crate, .settled_tick = .at(now) };
     }
 
+    /// Payment has already checked the registration and its settled balance.
+    pub fn commitFoodDebit(self: *State, id: Id, now: Time, units: food.Units) void {
+        const entry = self.records.getPtr(id).?;
+        self.removeDeadline(entry);
+        entry.record.settle(now);
+        entry.record.units = .init(entry.record.units.count() - units.count());
+        self.insertDeadline(entry);
+    }
+
     pub fn unregister(self: *State, allocator: std.mem.Allocator, id: Id) bool {
         const entry = self.records.getPtr(id) orelse return false;
         if (entry.record.enabled or entry.record.outstanding_trips != 0) return false;
@@ -661,14 +676,22 @@ pub const State = struct {
     /// Settle one due basket, even after several elapsed cycles. Overwriting
     /// stock makes intermediate harvests redundant in the absence of a transfer.
     pub fn settleNext(self: *State, now: Time) ?Id {
+        return if (self.settleNextChanged(now)) |result| result.id else null;
+    }
+
+    pub const Settlement = struct { id: Id, changed: bool, increased: bool };
+
+    pub fn settleNextChanged(self: *State, now: Time) ?Settlement {
         const due = self.nextDeadline() orelse return null;
         if (Time.order(due, now) == .gt) return null;
         const id = self.deadlines.items[0];
         const entry = self.records.getPtr(id).?;
+        const before = entry.record.units.count();
         self.removeDeadline(entry);
         entry.record.settle(now);
         self.insertDeadline(entry);
-        return id;
+        const after = entry.record.units.count();
+        return .{ .id = id, .changed = before != after, .increased = before < after };
     }
 
     fn deadlineLess(self: *const State, a: Id, b: Id) bool {

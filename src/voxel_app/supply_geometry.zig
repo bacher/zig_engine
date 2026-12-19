@@ -245,8 +245,8 @@ pub const Haul = struct {
     food: u64,
 };
 
-/// Direct cell-center displacement; no terrain reads, material multiplier or
-/// finite-food payment. Coordinates are canonical storage cells, Z upwards.
+/// Travel duration and directional food tariff from canonical storage cells.
+/// Only travel is priced here. Mining and installation have separate fees.
 pub fn haul(world_size: Cell, source: Cell, endpoint: Cell) error{InvalidCell}!Haul {
     for (world_size, source, endpoint) |limit, from, to| if (limit == 0 or from >= limit or to >= limit) return error.InvalidCell;
     const dx: u64 = @abs(wrappedDelta(source[0], endpoint[0], world_size[0]));
@@ -256,7 +256,7 @@ pub fn haul(world_size: Cell, source: Cell, endpoint: Cell) error{InvalidCell}!H
     // Widening u32 differences to u64 also bounds both products below 2^44.
     return .{
         .milliseconds = (dx + dy + 2 * vertical) * 500,
-        .food = (dx + dy + vertical * @as(u64, if (dz > 0) 5 else 2)) * 10,
+        .food = 2 * (dx + dy) + vertical * @as(u64, if (dz > 0) 10 else 4),
     };
 }
 
@@ -343,7 +343,7 @@ test "construction job pickup uses actual warehouse-to-target signed food across
         try std.testing.expectEqualDeep(Cell{ 0, 20, 40 }, pickup.cell);
         try std.testing.expectEqualDeep(pickup.cell, reverse.cell);
         try std.testing.expectEqual(@as(u64, 6000), pickup.haul.milliseconds);
-        try std.testing.expectEqual(@as(u64, if (target[2] > 40) 270 else 120), pickup.haul.food);
+        try std.testing.expectEqual(@as(u64, if (target[2] > 40) 54 else 24), pickup.haul.food);
         try std.testing.expect(pickup.haul.food != reverse.haul.food);
     }
 }
@@ -367,11 +367,11 @@ test "warehouse haul geometry globally minimizes side pair and canonical wrapped
     try std.testing.expectEqualDeep(Cell{ 0, 20, 40 }, pair.pickup);
     try std.testing.expectEqualDeep(Cell{ 2, 20, 45 }, pair.dropoff);
     try std.testing.expectEqual(@as(u64, 6000), pair.haul.milliseconds);
-    try std.testing.expectEqual(@as(u64, 270), pair.haul.food);
+    try std.testing.expectEqual(@as(u64, 54), pair.haul.food);
     const reverse = try bestWarehousePair(world_size, destination, source);
     try std.testing.expectEqualDeep(pair.pickup, reverse.dropoff);
     try std.testing.expectEqualDeep(pair.dropoff, reverse.pickup);
-    try std.testing.expectEqual(@as(u64, 120), reverse.haul.food);
+    try std.testing.expectEqual(@as(u64, 24), reverse.haul.food);
 }
 
 fn expectFlightChunks(world_size: Cell, from: Cell, to: Cell, expected: []const Cell) !void {

@@ -598,7 +598,7 @@ test "quarry supply crosses both seams and uses the authoritative mining yield" 
     try std.testing.expect(selected.destination.eql(stone.identity));
     try std.testing.expectEqual(warehouses.BlockType.crushed_stone, selected.material);
     try std.testing.expectEqualDeep(@as(Cell, .{ 2, 30, 20 }), selected.endpoint);
-    try std.testing.expectEqual(Haul{ .milliseconds = 2000, .food = 40 }, selected.haul);
+    try std.testing.expectEqual(Haul{ .milliseconds = 2000, .food = 8 }, selected.haul);
     try std.testing.expect((try f.select(quarry.id, .{ 1, 30, 20 })).?.destination.eql(dirt.identity));
     try std.testing.expectEqual(@as(usize, 2), f.cache.candidateCount());
     try std.testing.expectError(error.InvalidSource, f.select(quarry.id, .{ 3, 30, 20 }));
@@ -766,15 +766,15 @@ test "quarry supply breaks equal center distances by identity and ranks Euclidea
 
 test "quarry supply haul preserves integer axis timing signed height food and world edge endpoints" {
     const size: Cell = .{ 128, 128, 128 };
-    try std.testing.expectEqual(Haul{ .milliseconds = 5500, .food = 170 }, try haul(size, .{ 10, 10, 10 }, .{ 13, 14, 12 }));
-    try std.testing.expectEqual(Haul{ .milliseconds = 5500, .food = 110 }, try haul(size, .{ 10, 10, 12 }, .{ 13, 14, 10 }));
-    try std.testing.expectEqual(Haul{ .milliseconds = 3500, .food = 70 }, try haul(size, .{ 10, 10, 10 }, .{ 13, 14, 10 }));
-    try std.testing.expectEqual(Haul{ .milliseconds = 500, .food = 10 }, try haul(size, .{ 127, 10, 10 }, .{ 0, 10, 10 }));
+    try std.testing.expectEqual(Haul{ .milliseconds = 5500, .food = 34 }, try haul(size, .{ 10, 10, 10 }, .{ 13, 14, 12 }));
+    try std.testing.expectEqual(Haul{ .milliseconds = 5500, .food = 22 }, try haul(size, .{ 10, 10, 12 }, .{ 13, 14, 10 }));
+    try std.testing.expectEqual(Haul{ .milliseconds = 3500, .food = 14 }, try haul(size, .{ 10, 10, 10 }, .{ 13, 14, 10 }));
+    try std.testing.expectEqual(Haul{ .milliseconds = 500, .food = 2 }, try haul(size, .{ 127, 10, 10 }, .{ 0, 10, 10 }));
     try std.testing.expectError(error.InvalidCell, haul(size, .{ 128, 0, 0 }, .{ 0, 0, 0 }));
     const limit = std.math.maxInt(u32);
     const extreme = try haul(.{ limit, limit, limit }, .{ 0, 0, 0 }, .{ limit - 1, limit - 1, limit - 1 });
     try std.testing.expectEqual((@as(u64, 1) + 3 * @as(u64, limit - 1)) * 500, extreme.milliseconds);
-    try std.testing.expectEqual((@as(u64, 1) + 6 * @as(u64, limit - 1)) * 10, extreme.food);
+    try std.testing.expectEqual(@as(u64, 2) + 12 * @as(u64, limit - 1), extreme.food);
 
     const bottom = try layout.Geometry.fromMinimum(size, .{ 127, 1, 1 }, .{ 1, 1 });
     try bottom.validate(size);
@@ -783,14 +783,14 @@ test "quarry supply haul preserves integer axis timing signed height food and wo
     try std.testing.expectEqual(Haul{ .milliseconds = 0, .food = 0 }, wrapped.haul);
     const lower = try bestEndpoint(size, .{ 127, 0, 0 }, bottom);
     try std.testing.expectEqualDeep(@as(Cell, .{ 127, 0, 1 }), lower.cell);
-    try std.testing.expectEqual(Haul{ .milliseconds = 1000, .food = 50 }, lower.haul);
+    try std.testing.expectEqual(Haul{ .milliseconds = 1000, .food = 10 }, lower.haul);
     // All four are equal-time from the base: canonical X makes the seam win.
     try std.testing.expectEqualDeep(@as(Cell, .{ 0, 1, 1 }), (try bestEndpoint(size, bottom.origin, bottom)).cell);
     const top = try layout.Geometry.fromMinimum(size, .{ 127, 122, 122 }, .{ 5, 5 });
     try top.validate(size);
     const upper = try bestEndpoint(size, .{ 0, 127, 127 }, top);
     try std.testing.expectEqualDeep(@as(Cell, .{ 0, 127, 122 }), upper.cell);
-    try std.testing.expectEqual(Haul{ .milliseconds = 5000, .food = 100 }, upper.haul);
+    try std.testing.expectEqual(Haul{ .milliseconds = 5000, .food = 20 }, upper.haul);
 }
 
 test "quarry supply bounds cold discovery for a valid thin large quarry and no warehouses" {

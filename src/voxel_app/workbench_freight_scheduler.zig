@@ -20,7 +20,24 @@ pub const StockStep = union(enum) { candidate: StockCandidate, skipped, done };
 pub const StockPreference = union(enum) { preferred: StockCandidate, rejected: StockCandidate, pending };
 pub const Outbound = struct { entry: *Entry, destination: Identity, index: usize, arrival_ms: u64 };
 pub const CompetitionStep = union(enum) { pending, earlier: Outbound, ready };
-pub const Attempt = union(enum) { accepted, changed, capacity, retry: anyerror, food, failed: anyerror };
+pub const Attempt = union(enum) { accepted, changed, capacity, retry: anyerror, no_food, food_pending, failed: anyerror };
+pub const Payment = union(enum) {
+    unlimited,
+    limited: u64,
+    local: struct {
+        context: *anyopaque,
+        can_pay: *const fn (*anyopaque, Identity, u64) bool,
+        revision: u64 = 0,
+    },
+
+    fn canPay(self: Payment, source: Identity, cost: u64) bool {
+        return switch (self) {
+            .unlimited => true,
+            .limited => |balance| balance >= cost,
+            .local => |local| local.can_pay(local.context, source, cost),
+        };
+    }
+};
 pub const Stats = struct { starts: u64 = 0, examinations: u64 = 0 };
 const Queue = @FieldType(Entry, "freight_queue");
 
@@ -61,7 +78,7 @@ pub const Plan = struct {
     inbound: RouteSearch = .{},
     outbound: RouteSearch = .{},
     next: jobs.Direction = .outbound,
-    food: production.Food = .unlimited,
+    food: Payment = .unlimited,
     earlier_warehouse: ?warehouse_hauls.EarlierWarehouse = null,
 
     pub fn direction(self: *Plan) ?jobs.Direction {
@@ -99,7 +116,7 @@ const Bucket = struct {
 };
 
 const CompetitionBucket = struct { count: usize = 0, revisions: Revisions = @splat(0) };
-const BenchOffer = struct { bench: Identity, duration_ms: u64 };
+const BenchOffer = struct { bench: Identity, duration_ms: u64, food_cost: u64 };
 const Competition = struct {
     target: Identity,
     material: BlockType,
@@ -107,7 +124,7 @@ const Competition = struct {
     warehouse_revision: u64,
     output_revision: u64,
     links_revision: u64,
-    food: production.Food,
+    food: Payment,
     position: usize = 0,
     best: ?BenchOffer = null,
     checking: ?struct {
@@ -434,7 +451,7 @@ pub const Scheduler = struct {
         switch (result) {
             .capacity => self.move(entry, .capacity),
             .retry => self.move(entry, .retry),
-            .food => self.move(entry, .food),
+            .no_food, .food_pending => self.move(entry, .food),
             .accepted => self.stats.starts +|= 1,
             .failed => self.move(entry, .failed),
             .changed => {},
@@ -458,8 +475,15 @@ pub const Scheduler = struct {
         self.wakeWaiters(.retry);
     }
 
-    pub fn wakeFood(self: *Scheduler) void {
+    pub fn wakeAllFood(self: *Scheduler) void {
         self.wakeWaiters(.food);
+    }
+
+    pub fn wakeFood(self: *Scheduler, bench: Identity, now: Time) void {
+        const entry = self.entryFor(self.storage orelse return, bench) orelse return;
+        if (entry.freight_queue != .food) return;
+        self.finishPlan(entry);
+        self.changed(entry, now);
     }
 
     fn warehouseRegion(self: *const Scheduler, source: Identity) ?geometry.BucketRange {
@@ -591,7 +615,7 @@ pub const Scheduler = struct {
         if (verifier.nearer(storage.world_size, bench.record.geometry, record)) verifier.invalidated = true;
     }
 
-    pub fn preparePlan(self: *Scheduler, allocator: std.mem.Allocator, entry: *const Entry, now: Time, food: production.Food) !*Plan {
+    pub fn preparePlan(self: *Scheduler, allocator: std.mem.Allocator, entry: *const Entry, now: Time, food: Payment) !*Plan {
         const item = try self.plans.getOrPut(allocator, entry.record.id);
         if (!item.found_existing) item.value_ptr.* = .{};
         const plan = item.value_ptr;
@@ -599,6 +623,7 @@ pub const Scheduler = struct {
         const food_increased = switch (food) {
             .unlimited => plan.food == .limited,
             .limited => |balance| plan.food == .limited and balance > plan.food.limited,
+            .local => false, // Local stock notifications discard a parked plan.
         };
         _ = refreshSearch(&plan.inbound, recipeMaterials(entry), &row.source_revisions, food_increased);
         if (refreshSearch(&plan.outbound, outputMaterials(entry, now), &row.receiver_revisions, food_increased)) {
@@ -661,7 +686,9 @@ pub const Scheduler = struct {
                 return .{ .inbound = .{ .start = .{ .source = identity_, .bench = identity(storage, entry), .material = material } } };
             }
             const schedule = jobs.route(storage.world_size, entry.record.geometry, record.geometry, .outbound, now.milliseconds) catch break :chosen;
-            if (!plan.food.canPay(schedule.food_cost)) {
+            // Local affordability is checked by the admission callback so it
+            // can track the payment location and register a targeted wake.
+            if (plan.food == .limited and schedule.food_cost > plan.food.limited) {
                 search.food_shortfall = true;
                 search.position += 1;
                 search.chosen = null;
@@ -702,7 +729,7 @@ pub const Scheduler = struct {
         return .pending;
     }
 
-    pub fn holdInboundForFood(self: *Scheduler, allocator: std.mem.Allocator, entry: *Entry, now: Time, food: production.Food) bool {
+    pub fn holdInboundForFood(self: *Scheduler, allocator: std.mem.Allocator, entry: *Entry, now: Time, food: Payment) bool {
         const plan = self.preparePlan(allocator, entry, now, food) catch return false;
         if (!plan.outbound.more()) return false;
         plan.inbound.position = plan.inbound.materials.len;
@@ -716,7 +743,7 @@ pub const Scheduler = struct {
     /// Continue the race for this receiver a bench or warehouse at a time.
     /// A passed prefix remains valid through changes outside the receiver's
     /// possible routes. Both kinds of arriving shipper use the same verdict.
-    pub fn earlierOutboundStep(self: *Scheduler, allocator: std.mem.Allocator, storage: *const warehouses.State, target: warehouses.Record, now: Time, food: production.Food, before_ms: u64) !CompetitionStep {
+    pub fn earlierOutboundStep(self: *Scheduler, allocator: std.mem.Allocator, storage: *const warehouses.State, target: warehouses.Record, now: Time, food: Payment, before_ms: u64) !CompetitionStep {
         if (before_ms <= now.milliseconds or self.configured == 0) return .ready;
         const material_index = std.mem.indexOfScalar(BlockType, &freight_materials, target.material) orelse return .ready;
         const region = self.warehouseRegion(target.identity) orelse return .ready;
@@ -764,6 +791,13 @@ pub const Scheduler = struct {
         const best = contest.best orelse return .ready;
         if (best.duration_ms >= before_ms - now.milliseconds) return .ready;
         const entry = self.entryFor(storage, best.bench) orelse return .ready;
+        if (!food.canPay(best.bench, best.food_cost)) {
+            contest.complete = false;
+            contest.position = 0;
+            contest.best = null;
+            contest.checking = null;
+            return .pending;
+        }
         const index = std.mem.indexOfScalar(BlockType, entry.record.production.output.items(), target.material) orelse return .ready;
         return .{ .earlier = .{ .entry = entry, .destination = target.identity, .index = index, .arrival_ms = now.milliseconds + best.duration_ms } };
     }
@@ -806,7 +840,7 @@ pub const Scheduler = struct {
             !jobs.inReach(storage.world_size, entry.record.geometry, target.geometry)) return;
         const route = jobs.route(storage.world_size, entry.record.geometry, target.geometry, .outbound, 0) catch return;
         if (contest.best) |best| if (route.arrival_ms >= best.duration_ms) return;
-        if (!contest.food.canPay(route.food_cost)) return;
+        if (!contest.food.canPay(identity(storage, entry), route.food_cost)) return;
         if (!outboundReady(entry, now)) {
             const due = entry.record.production.next_outbound;
             if (Time.order(due, now) == .gt) contest.next_outbound = if (contest.next_outbound) |known| (if (Time.order(known, due) == .lt) known else due) else due;
@@ -815,7 +849,7 @@ pub const Scheduler = struct {
         const reach = jobs.reach(storage.world_size[0], entry.record.geometry);
         const radius: u128 = @intCast(reach.search_radius);
         contest.checking = .{
-            .offer = .{ .bench = identity(storage, entry), .duration_ms = route.arrival_ms },
+            .offer = .{ .bench = identity(storage, entry), .duration_ms = route.arrival_ms, .food_cost = route.food_cost },
             .reach = reach,
             .distance = jobs.bufferDistanceSquared(storage.world_size, entry.record.geometry, target.geometry, .outbound).?,
             .neighbours = storage.balance_topology.queryCenters(reach.center, radius * radius),

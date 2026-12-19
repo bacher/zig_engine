@@ -202,6 +202,14 @@ pub const Record = struct {
         return .{ .crate = crate, .settled_tick = now };
     }
 
+    pub fn spendFood(self: *Record, units: food.Units, now: food.Tick) Error!void {
+        const projected = try self.foodAt(now);
+        if (units == .zero or units.count() > projected.units.count()) return error.InvalidQuantity;
+        try self.ensureRevision();
+        self.food_stock = .{ .units = .init(projected.units.count() - units.count()), .settled_tick = now };
+        self.revision += 1;
+    }
+
     /// Freight admission reserves edible arrival units after the caller checks
     /// the route's demand and payment policy.
     pub fn reserveFood(self: *Record, crate: food.Crate, now: food.Tick) Error!void {
@@ -1231,7 +1239,7 @@ test "quarry job same timestamp extraction and zero haul handover are causal and
         .extraction_due_ms = 18100,
         .arrival_due_ms = 18100,
         .haul_ms = 0,
-        .food_cost = 0,
+        .food_cost = quarry_jobs.mining_food,
     };
     const prepared = try state.prepareQuarryDelivery(a, 1, .{ .world_session = 7, .kind = .quarry, .id = 100, .lifetime = 100 }, destination.identity, .crushed_stone, schedule);
     state.commitQuarryDelivery(prepared);
@@ -1626,10 +1634,10 @@ test "warehouse all roles independently admit quarry and construction work" {
         try state.getPtr(source.identity).?.put(.crushed_stone, 1);
         const quarry: Identity = .{ .world_session = 7, .kind = .quarry, .id = 1, .lifetime = 1 };
         const extraction = quarry_jobs.extractionMilliseconds(.stone).?;
-        state.commitQuarryDelivery(try state.prepareQuarryDelivery(a, 1, quarry, source.identity, .crushed_stone, .{ .source_cell = .{ 5, 10, 20 }, .source_material = .stone, .endpoint = .{ 9, 10, 20 }, .actual_start_ms = 0, .assigned_start_ms = 0, .extraction_due_ms = extraction, .arrival_due_ms = extraction + 2000, .haul_ms = 2000, .food_cost = 40 }));
+        state.commitQuarryDelivery(try state.prepareQuarryDelivery(a, 1, quarry, source.identity, .crushed_stone, .{ .source_cell = .{ 5, 10, 20 }, .source_material = .stone, .endpoint = .{ 9, 10, 20 }, .actual_start_ms = 0, .assigned_start_ms = 0, .extraction_due_ms = extraction, .arrival_due_ms = extraction + 2000, .haul_ms = 2000, .food_cost = 38 }));
         const site: Identity = .{ .world_session = 7, .kind = .construction, .id = 1, .lifetime = 1 };
         const travel = try @import("supply_geometry.zig").haul(state.world_size, .{ 11, 10, 20 }, .{ 20, 10, 20 });
-        state.commitConstructionDelivery(a, try state.prepareConstructionDelivery(a, 2, source.identity, site, .crushed_stone, .{ .target_cell = .{ 20, 10, 20 }, .cell_index = 0, .pickup = .{ 11, 10, 20 }, .dispatch_ms = 0, .arrival_ms = travel.milliseconds, .finish_ms = travel.milliseconds + 3000, .food_cost = travel.food }));
+        state.commitConstructionDelivery(a, try state.prepareConstructionDelivery(a, 2, source.identity, site, .crushed_stone, .{ .target_cell = .{ 20, 10, 20 }, .cell_index = 0, .pickup = .{ 11, 10, 20 }, .dispatch_ms = 0, .arrival_ms = travel.milliseconds, .finish_ms = travel.milliseconds + 3000, .food_cost = construction_jobs.foodCost(travel.food) }));
         const record = state.get(source.identity).?;
         try std.testing.expectEqual(role, record.role);
         try std.testing.expectEqual(@as(u16, 0), record.stock);
@@ -2107,7 +2115,7 @@ test "construction job physical refund room constrains manual transfer and quarr
     try state.getPtr(other.identity).?.put(.crushed_stone, 6);
     const site: Identity = .{ .world_session = 7, .kind = .construction, .id = 1, .lifetime = 1 };
     const travel = try @import("supply_geometry.zig").haul(state.world_size, .{ 12, 10, 20 }, .{ 20, 10, 20 });
-    state.commitConstructionDelivery(a, try state.prepareConstructionDelivery(a, 1, source.identity, site, .crushed_stone, .{ .target_cell = .{ 20, 10, 20 }, .cell_index = 0, .pickup = .{ 12, 10, 20 }, .dispatch_ms = 0, .arrival_ms = travel.milliseconds, .finish_ms = travel.milliseconds + 3000, .food_cost = travel.food }));
+    state.commitConstructionDelivery(a, try state.prepareConstructionDelivery(a, 1, source.identity, site, .crushed_stone, .{ .target_cell = .{ 20, 10, 20 }, .cell_index = 0, .pickup = .{ 12, 10, 20 }, .dispatch_ms = 0, .arrival_ms = travel.milliseconds, .finish_ms = travel.milliseconds + 3000, .food_cost = construction_jobs.foodCost(travel.food) }));
     const from = state.getPtr(source.identity).?;
     try std.testing.expectEqual(@as(u16, 5), from.demand());
     _ = try state.startDelivery(a, 2, other.identity, source.identity, .crushed_stone, 4);
@@ -2123,7 +2131,7 @@ test "construction job physical refund room constrains manual transfer and quarr
     try std.testing.expectEqual(@as(u16, 0), from.admissionRoom());
     try std.testing.expectError(error.CapacityExceeded, state.startDelivery(a, 3, other.identity, source.identity, .crushed_stone, 1));
     const quarry: Identity = .{ .world_session = 7, .kind = .quarry, .id = 1, .lifetime = 1 };
-    try std.testing.expectError(error.CapacityExceeded, state.prepareQuarryDelivery(a, 3, quarry, source.identity, .crushed_stone, .{ .source_cell = .{ 5, 10, 20 }, .source_material = .stone, .endpoint = .{ 9, 10, 20 }, .actual_start_ms = 0, .assigned_start_ms = 0, .extraction_due_ms = quarry_jobs.extractionMilliseconds(.stone).?, .arrival_due_ms = quarry_jobs.extractionMilliseconds(.stone).? + 2000, .haul_ms = 2000, .food_cost = 40 }));
+    try std.testing.expectError(error.CapacityExceeded, state.prepareQuarryDelivery(a, 3, quarry, source.identity, .crushed_stone, .{ .source_cell = .{ 5, 10, 20 }, .source_material = .stone, .endpoint = .{ 9, 10, 20 }, .actual_start_ms = 0, .assigned_start_ms = 0, .extraction_due_ms = quarry_jobs.extractionMilliseconds(.stone).?, .arrival_due_ms = quarry_jobs.extractionMilliseconds(.stone).? + 2000, .haul_ms = 2000, .food_cost = 38 }));
     _ = try from.setActive(0);
     _ = try from.setEnabled(false);
     _ = try state.handover(2);

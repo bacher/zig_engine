@@ -51,6 +51,8 @@ pub const Attempt = union(enum) {
     stock_pending,
     stock_dispatched,
     stock_reselect,
+    no_food,
+    food_pending,
     read,
     retry: anyerror,
     failed: struct { dependency: u32, failure: anyerror },
@@ -59,7 +61,7 @@ pub const Attempt = union(enum) {
 const Queue = struct { head: u64 = none, tail: u64 = none };
 const OpportunityQueue = struct { head: u32 = nil, tail: u32 = nil };
 const SiteQueue = struct { head: u32 = nil, tail: u32 = nil };
-const Wait = enum { idle, ready, stock, support, claimed, read, retry, failed, terminal, done };
+const Wait = enum { idle, ready, stock, support, claimed, read, retry, failed, terminal, done, food };
 const Target = struct {
     index: u32,
     material: Material,
@@ -81,6 +83,8 @@ const Site = struct {
     discovered: u32 = 0,
     ready: Queue = .{},
     stock: [material_count]Queue = @splat(.{}),
+    food: Queue = .{},
+    food_through: u64 = 0,
     // Ready and stock-waiting targets share this second intrusive membership.
     // One material head represents a site, regardless of its number of cells.
     opportunities: [material_count]OpportunityQueue = @splat(.{}),
@@ -109,7 +113,11 @@ const Site = struct {
     fn runnable(self: *const Site) bool {
         if (self.retired) return false;
         return (self.complete and self.targets.len != 0) or (!self.complete and !self.full and
-            (self.discovered < self.targets.len or self.ready.head != none or self.awake.count() != 0));
+            (self.discovered < self.targets.len or self.ready.head != none or self.awake.count() != 0 or self.foodReady()));
+    }
+
+    fn foodReady(self: *const Site) bool {
+        return self.food.head != none and self.targets[@as(u32, @truncate(self.food.head))].serial <= self.food_through;
     }
 };
 const Source = struct {
@@ -497,6 +505,7 @@ pub const Scheduler = struct {
         return switch (entry.wait) {
             .ready => &site.ready,
             .stock => &site.stock[materialIndex(entry.material)],
+            .food => &site.food,
             .read => &self.waiting[0],
             .retry => &self.waiting[1],
             .failed => &self.failed.getPtr(entry.dependency).?.queue,
@@ -542,7 +551,7 @@ pub const Scheduler = struct {
             };
         }
         self.refreshPermanentError();
-        if (wait == .read or wait == .retry or wait == .failed) {
+        if (wait == .read or wait == .retry or wait == .failed or wait == .food) {
             self.serial +|= 1;
             entry.serial = self.serial;
         }
@@ -600,6 +609,13 @@ pub const Scheduler = struct {
     pub fn wakeCapacity(self: *Scheduler) void {
         self.capacity_through = self.serial;
         self.wake_stamp_ms = self.ready_stamp_ms;
+    }
+    pub fn wakeFood(self: *Scheduler, identity: jobs.Identity) void {
+        const slot = self.by_site.get(identity.id) orelse return;
+        const site = &self.sites.items[slot];
+        if (!site.identity.eql(identity) or site.food.head == none) return;
+        site.food_through = self.serial;
+        self.refreshSite(slot);
     }
     pub fn recoverDependency(self: *Scheduler, id: u32) void {
         const entry = self.failed.getPtr(id) orelse return;
@@ -846,6 +862,10 @@ pub const Scheduler = struct {
             site.full = true;
             return .no_slot;
         }
+        if (site.foodReady()) {
+            self.moveTarget(site.food.head, .ready);
+            return null;
+        }
         if (site.ready.head == none and site.awake.count() != 0) {
             for (0..material_count) |_| {
                 const material = site.material_cursor;
@@ -928,6 +948,7 @@ pub const Scheduler = struct {
                 site.awake.unset(materialIndex(entry.material));
             },
             .no_slot => site.full = true,
+            .no_food, .food_pending => self.moveTarget(ref, .food),
             .capacity => {
                 self.stats.capacity_blocks +|= 1;
                 self.moveSite(slot, .capacity);
@@ -1123,7 +1144,7 @@ const TestWorld = struct {
             .dispatch_ms = 0,
             .arrival_ms = pickup.haul.milliseconds,
             .finish_ms = pickup.haul.milliseconds + jobs.installation_ms,
-            .food_cost = pickup.haul.food,
+            .food_cost = jobs.foodCost(pickup.haul.food),
         }) catch |err| return if (err == error.Busy) .capacity else .{ .retry = err };
         self.storage.commitConstructionDelivery(a, delivery);
         self.scheduler.warehouseChanged(self.storage.get(start.source).?);

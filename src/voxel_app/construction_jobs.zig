@@ -9,6 +9,11 @@ pub const Cell = geometry.Cell;
 /// same identity after selecting a source; it does not own a second claim.
 pub const Start = struct { id: u64, source: Identity, site: Identity, cell_index: u32 };
 pub const installation_ms = 3000;
+pub const installation_food = 20;
+
+pub fn foodCost(delivery_food: u64) u64 {
+    return installation_food + delivery_food;
+}
 
 pub const Schedule = struct {
     target_cell: Cell,
@@ -23,7 +28,7 @@ pub const Schedule = struct {
         const travel = geometry.haul(world_size, self.pickup, self.target_cell) catch return error.InvalidJobSchedule;
         if (self.arrival_ms != try std.math.add(u64, self.dispatch_ms, travel.milliseconds) or
             self.finish_ms != try std.math.add(u64, self.arrival_ms, installation_ms) or
-            self.food_cost != travel.food) return error.InvalidJobSchedule;
+            self.food_cost != foodCost(travel.food)) return error.InvalidJobSchedule;
     }
 };
 
@@ -214,7 +219,7 @@ test "construction job dependency recovery splices distinct parked lists and pop
         const target: Cell = .{ @intCast(3 + offset), 10, 20 };
         const pickup: Cell = .{ 1, 10, 20 };
         const travel = try geometry.haul(.{ 128, 128, 128 }, pickup, target);
-        const schedule: Schedule = .{ .target_cell = target, .cell_index = @intCast(offset), .pickup = pickup, .dispatch_ms = 0, .arrival_ms = travel.milliseconds, .finish_ms = travel.milliseconds + installation_ms, .food_cost = travel.food };
+        const schedule: Schedule = .{ .target_cell = target, .cell_index = @intCast(offset), .pickup = pickup, .dispatch_ms = 0, .arrival_ms = travel.milliseconds, .finish_ms = travel.milliseconds + installation_ms, .food_cost = foodCost(travel.food) };
         try store.prepare(a);
         try index.prepare(a, site, schedule.cell_index);
         store.install(.{ .id = id, .intent = .{ .source = source, .destination = site, .material = .planks, .quantity = 1 }, .cargo = 1, .remaining_promise = 0, .work = .{ .construction = schedule } });

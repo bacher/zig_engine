@@ -10,6 +10,7 @@ const quarry_jobs = @import("../quarry_jobs.zig");
 const construction_jobs = @import("../construction_jobs.zig");
 const warehouse_haul_jobs = @import("../warehouse_haul_jobs.zig");
 const workbench_jobs = @import("../workbench_jobs.zig");
+const supply_geometry = @import("../supply_geometry.zig");
 const balance = @import("../warehouse_balance.zig");
 const balance_state = @import("../warehouse_balance_state.zig");
 pub const Limits = struct {
@@ -147,7 +148,7 @@ pub fn encodeStateAt(a: std.mem.Allocator, state: *const model.State, limits: Li
     defer a.free(tasks);
     const bytes = try a.alloc(u8, size);
     errdefer a.free(bytes);
-    @memcpy(bytes[0..8], if (state.food_count != 0) "ZGWARE09" else "ZGWARE08");
+    @memcpy(bytes[0..8], "ZGWARE10");
     var pos: usize = 8;
     format.put(u64, bytes, &pos, state.next_id);
     format.put(u64, bytes, &pos, state.revision);
@@ -242,6 +243,7 @@ const Header = struct {
     has_roles: bool,
     has_warehouse_hauls: bool,
     has_workbench_hauls: bool = false,
+    local_tariffs: bool = false,
     food_count: usize = 0,
     next_id: u64,
     revision: u64,
@@ -256,7 +258,8 @@ const Header = struct {
     fn read(reader: *format.Reader, limits: Limits) !Header {
         if (reader.bytes.len > limits.max_bytes) return error.Capacity;
         const magic = try reader.take(8);
-        const has_food = std.mem.eql(u8, magic, "ZGWARE09");
+        const local_tariffs = std.mem.eql(u8, magic, "ZGWARE10");
+        const has_food = local_tariffs or std.mem.eql(u8, magic, "ZGWARE09");
         const has_workbench_hauls = has_food or std.mem.eql(u8, magic, "ZGWARE08");
         const has_pairs = has_workbench_hauls or std.mem.eql(u8, magic, "ZGWARE07");
         const warehouse_size: usize = if (has_pairs or std.mem.eql(u8, magic, "ZGWARE06")) record_size else if (std.mem.eql(u8, magic, "ZGWARE05")) role_record_size else if (std.mem.eql(u8, magic, "ZGWARE04")) legacy_record_size else return error.InvalidWarehouse;
@@ -264,6 +267,7 @@ const Header = struct {
             .has_roles = warehouse_size >= role_record_size,
             .has_warehouse_hauls = warehouse_size == record_size,
             .has_workbench_hauls = has_workbench_hauls,
+            .local_tariffs = local_tariffs,
             .next_id = try reader.int(u64),
             .revision = try reader.int(u64),
             .delivery_next_id = try reader.int(u64),
@@ -281,8 +285,9 @@ const Header = struct {
         if (self.warehouse_count > limits.max_warehouses or self.delivery_count > limits.max_deliveries) return error.InvalidWarehouse;
         const ordinary_size = try std.math.add(usize, (if (has_pairs) header_size - legacy_header_size else @as(usize, 0)) + self.pair_bytes, try encodedSizeFor(self.warehouse_count, self.delivery_count, warehouse_size));
         if (has_food) {
-            const food_bytes = reader.bytes.len -| ordinary_size;
-            if (food_bytes == 0 or food_bytes % food_wire.storage_size != 0) return error.InvalidWarehouse;
+            if (reader.bytes.len < ordinary_size) return error.InvalidWarehouse;
+            const food_bytes = reader.bytes.len - ordinary_size;
+            if ((!local_tariffs and food_bytes == 0) or food_bytes % food_wire.storage_size != 0) return error.InvalidWarehouse;
             self.food_count = food_bytes / food_wire.storage_size;
             if (self.food_count > self.warehouse_count) return error.InvalidWarehouse;
         } else if (reader.bytes.len != ordinary_size) return error.InvalidWarehouse;
@@ -374,7 +379,20 @@ fn readWarehouse(reader: *format.Reader, session: u64, header: Header, captured_
     return record;
 }
 
-fn readDelivery(reader: *format.Reader, session: u64, header: Header) !deliveries.Delivery {
+/// Old accepted jobs stored a travel annotation under unlimited food. Check it
+/// against the original tariff before converting that annotation. Acceptance,
+/// cargo ownership, and deadlines are unchanged and do not replay on reload.
+fn migrateTravelFood(world_size: model.Cell, pickup: model.Cell, dropoff: model.Cell, old_food: u64) !u64 {
+    const travel = supply_geometry.haul(world_size, pickup, dropoff) catch return error.InvalidJobSchedule;
+    const dz = @as(i64, dropoff[2]) - pickup[2];
+    const vertical = @abs(dz);
+    const horizontal = travel.milliseconds / 500 - 2 * vertical;
+    const legacy_food = 10 * (horizontal + vertical * @as(u64, if (dz > 0) 5 else 2));
+    if (old_food != legacy_food) return error.InvalidJobSchedule;
+    return travel.food;
+}
+
+fn readDelivery(reader: *format.Reader, session: u64, header: Header, world_size: model.Cell) !deliveries.Delivery {
     const id = try reader.int(u64);
     const kind = try reader.int(u8);
     const max_kind: u8 = if (header.has_workbench_hauls) 5 else if (header.has_warehouse_hauls) 3 else 2;
@@ -410,6 +428,7 @@ fn readDelivery(reader: *format.Reader, session: u64, header: Header) !deliverie
             1 => .hauling,
             else => return error.InvalidWarehouse,
         };
+        if (!header.local_tariffs) job.food_cost = quarry_jobs.foodCost(try migrateTravelFood(world_size, job.source_cell, job.endpoint, job.food_cost));
         task.work = .{ .quarry = job };
     } else if (kind == 2) {
         var job: construction_jobs.Schedule = undefined;
@@ -418,6 +437,7 @@ fn readDelivery(reader: *format.Reader, session: u64, header: Header) !deliverie
         for (&job.pickup) |*coordinate| coordinate.* = try reader.int(u32);
         inline for (.{ "dispatch_ms", "arrival_ms", "finish_ms", "food_cost" }) |field| @field(job, field) = try reader.int(u64);
         if (!std.mem.allEqual(u8, try reader.take(payload_size - construction_size), 0)) return error.InvalidWarehouse;
+        if (!header.local_tariffs) job.food_cost = construction_jobs.foodCost(try migrateTravelFood(world_size, job.pickup, job.target_cell, job.food_cost));
         task.work = .{ .construction = job };
     } else if (kind >= 3) {
         var job: warehouse_haul_jobs.Schedule = undefined;
@@ -425,6 +445,7 @@ fn readDelivery(reader: *format.Reader, session: u64, header: Header) !deliverie
         for (&job.dropoff) |*coordinate| coordinate.* = try reader.int(u32);
         inline for (.{ "dispatch_ms", "arrival_ms", "food_cost" }) |field| @field(job, field) = try reader.int(u64);
         if (!std.mem.allEqual(u8, try reader.take(payload_size - warehouse_haul_size), 0)) return error.InvalidWarehouse;
+        if (!header.local_tariffs) job.food_cost = try migrateTravelFood(world_size, job.pickup, job.dropoff, job.food_cost);
         task.work = if (kind == 3) .{ .warehouse_haul = job } else .{ .workbench_haul = job };
     } else if (!std.mem.allEqual(u8, try reader.take(payload_size), 0)) return error.InvalidWarehouse;
     return task;
@@ -468,7 +489,7 @@ pub fn decodeStateAt(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32
     try state.delivery_state.records.ensureTotalCapacity(a, header.delivery_count);
     previous = 0;
     for (0..header.delivery_count) |_| {
-        const task = try readDelivery(&reader, session, header);
+        const task = try readDelivery(&reader, session, header, world_size);
         if (task.id <= previous) return error.InvalidWarehouse;
         previous = task.id;
         state.delivery_state.records.putAssumeCapacityNoClobber(task.id, task);
@@ -612,7 +633,7 @@ pub fn validateAt(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cel
         var dispatch_index: usize = 0;
         previous = 0;
         for (0..header.delivery_count) |_| {
-            const task = try readDelivery(&reader, 0, header);
+            const task = try readDelivery(&reader, 0, header, world_size);
             if (task.id <= previous) return error.InvalidWarehouse;
             previous = task.id;
             try task.validate(header.delivery_next_id);
@@ -696,7 +717,7 @@ test "food warehouse image preserves a stopped balance and clock anchor alongsid
     _ = try state.startDelivery(a, 1, first.identity, second.identity, .dirt, 2);
     const bytes = try encodeStateAt(a, &state, .{}, tick_two);
     defer a.free(bytes);
-    try std.testing.expectEqualSlices(u8, "ZGWARE09", bytes[0..8]);
+    try std.testing.expectEqualSlices(u8, "ZGWARE10", bytes[0..8]);
     try std.testing.expectEqual(try encodedSize(3, 1) + food_wire.storage_size, bytes.len);
     try validateAt(a, bytes, state.world_size, .{}, tick_two);
     var restored = try decodeStateAt(a, bytes, state.world_size, 9, .{}, tick_two);
@@ -830,7 +851,7 @@ test "warehouse role codec reads legacy Normal and rejects unknown role bytes" {
     try std.testing.expectEqual(model.Role.normal, restored.records.get(second.identity.id).?.role);
     const upgraded = try encodeState(a, &restored, .{});
     defer a.free(upgraded);
-    try std.testing.expectEqualSlices(u8, "ZGWARE08", upgraded[0..8]);
+    try std.testing.expectEqualSlices(u8, "ZGWARE10", upgraded[0..8]);
     var reopened = try decodeState(a, upgraded, state.world_size, 9, .{});
     defer reopened.deinit(a);
     _ = try reopened.handover(1);
@@ -896,7 +917,7 @@ fn warehouseHaulRoundtrip(a: std.mem.Allocator) !void {
     const bytes = try encodeState(a, &state, .{});
     defer a.free(bytes);
     try std.testing.expectEqual(header_size + 2 * record_size + delivery_size, bytes.len);
-    try std.testing.expectEqualSlices(u8, "ZGWARE08", bytes[0..8]);
+    try std.testing.expectEqualSlices(u8, "ZGWARE10", bytes[0..8]);
     try std.testing.expectEqual(@as(u8, 3), bytes[header_size + 2 * record_size + 8]);
     try std.testing.expect(std.mem.allEqual(u8, bytes[bytes.len - 26 ..], 0));
     try validate(a, bytes, state.world_size, .{});
@@ -1124,7 +1145,7 @@ fn quarryRoundtrip(a: std.mem.Allocator, malformed_checks: bool) !void {
         .extraction_due_ms = 18100,
         .arrival_due_ms = 22600,
         .haul_ms = 4500,
-        .food_cost = 90,
+        .food_cost = 48,
     };
     const prepared = try state.prepareQuarryDelivery(a, 1, .{ .world_session = 7, .kind = .quarry, .id = 9, .lifetime = 9 }, destination.identity, .crushed_stone, job);
     state.commitQuarryDelivery(prepared);
@@ -1155,6 +1176,23 @@ fn quarryRoundtrip(a: std.mem.Allocator, malformed_checks: bool) !void {
         @memcpy(malformed, bytes);
         malformed[start + 97] +%= 1; // Arrival must equal extraction plus paid travel.
         try std.testing.expectError(error.InvalidJobSchedule, decodeState(a, malformed, state.world_size, 9, .{}));
+        @memcpy(malformed, bytes);
+        const fee_at = start + 113;
+        malformed[fee_at] = 90;
+        try expectImageError(error.InvalidJobSchedule, malformed, state.world_size);
+        @memcpy(malformed[0..8], "ZGWARE08");
+        try validate(a, malformed, state.world_size, .{});
+        var upgraded = try decodeState(a, malformed, state.world_size, 9, .{});
+        defer upgraded.deinit(a);
+        const saved = upgraded.delivery_state.records.get(1).?;
+        try std.testing.expectEqualDeep(job, saved.quarrySchedule().?);
+        try std.testing.expectEqual(@as(u16, 1), saved.cargo);
+        try std.testing.expectEqual(@as(u16, 1), saved.remaining_promise);
+        const rewritten = try encodeState(a, &upgraded, .{});
+        defer a.free(rewritten);
+        try std.testing.expectEqualSlices(u8, bytes, rewritten);
+        malformed[fee_at] = 48;
+        try expectImageError(error.InvalidJobSchedule, malformed, state.world_size);
     }
     while (decoded.quarry_work.peek()) |event| {
         _ = try decoded.advanceQuarryEvent(event, job.arrival_due_ms);
@@ -1177,7 +1215,7 @@ const construction_schedule: construction_jobs.Schedule = .{
     .dispatch_ms = 100,
     .arrival_ms = 5600,
     .finish_ms = 8600,
-    .food_cost = 140,
+    .food_cost = 48,
 };
 
 fn constructionFixture(a: std.mem.Allocator) !model.State {
@@ -1197,7 +1235,7 @@ fn constructionRoundtrip(a: std.mem.Allocator) !void {
     const bytes = try encodeState(a, &state, .{});
     defer a.free(bytes);
     try std.testing.expectEqual(header_size + record_size + delivery_size, bytes.len);
-    try std.testing.expectEqualSlices(u8, "ZGWARE08", bytes[0..8]);
+    try std.testing.expectEqualSlices(u8, "ZGWARE10", bytes[0..8]);
     try std.testing.expectEqual(@as(u8, 2), bytes[header_size + record_size + 8]);
     try std.testing.expect(std.mem.allEqual(u8, bytes[bytes.len - 14 ..], 0));
     try validate(a, bytes, state.world_size, .{});
@@ -1267,7 +1305,7 @@ fn workbenchFreightRoundtrip(a: std.mem.Allocator, malformed_checks: bool) !void
     const bytes = try encodeState(a, &state, .{});
     defer a.free(bytes);
     try std.testing.expectEqual(try encodedSize(2, 2), bytes.len);
-    try std.testing.expectEqualSlices(u8, "ZGWARE08", bytes[0..8]);
+    try std.testing.expectEqualSlices(u8, "ZGWARE10", bytes[0..8]);
     const inbound_start = header_size + 2 * record_size;
     const outbound_start = inbound_start + delivery_size;
     try std.testing.expectEqual(@as(u8, 4), bytes[inbound_start + 8]);
@@ -1443,7 +1481,7 @@ test "construction streamed validation checks target claims within its exact scr
         const travel = try geometry.haul(state.world_size, schedule.pickup, schedule.target_cell);
         schedule.arrival_ms = schedule.dispatch_ms + travel.milliseconds;
         schedule.finish_ms = schedule.arrival_ms + construction_jobs.installation_ms;
-        schedule.food_cost = travel.food;
+        schedule.food_cost = construction_jobs.foodCost(travel.food);
         var site = construction_site;
         site.id += index;
         site.lifetime += index;
@@ -1629,7 +1667,7 @@ test "warehouse sparse codec restore work depends on live count rather than ID a
         .extraction_due_ms = 18100,
         .arrival_due_ms = 22600,
         .haul_ms = 4500,
-        .food_cost = 90,
+        .food_cost = 48,
     };
     state.commitQuarryDelivery(try state.prepareQuarryDelivery(a, 3, .{ .world_session = 7, .kind = .quarry, .id = 9, .lifetime = 9 }, destination.identity, .crushed_stone, schedule));
     const young = try encodeState(a, &state, .{});
@@ -1708,7 +1746,7 @@ fn validationFixture(a: std.mem.Allocator) ![]u8 {
         .extraction_due_ms = 18100,
         .arrival_due_ms = 25100,
         .haul_ms = 7000,
-        .food_cost = 140,
+        .food_cost = 58,
         .phase = .hauling,
     }));
     _ = try state.startDelivery(a, 3, source.identity, wrapped.identity, .crushed_stone, 1);
@@ -1720,7 +1758,7 @@ fn validationFixture(a: std.mem.Allocator) ![]u8 {
         .dispatch_ms = 100,
         .arrival_ms = 4600,
         .finish_ms = 7600,
-        .food_cost = 120,
+        .food_cost = 44,
     }));
     _ = try state.startWarehouseHaulDelivery(a, 5, source.identity, destination.identity, .crushed_stone, 100);
     _ = try state.getPtr(destination.identity).?.setEnabled(false);
