@@ -3504,7 +3504,7 @@ pub const WorldDataService = struct {
         for (std.enums.values(FoodWork.Kind)) |kind| self.forgetFoodWork(.{ .object = object, .kind = kind });
     }
 
-    fn commitWorkerPayment(self: *WorldDataService, work: FoodWork, payment: *const WorkerPayment) void {
+    fn commitWorkerPayment(self: *WorldDataService, work: FoodWork, payment: *const WorkerPayment, freight: ?@import("warehouse_deliveries.zig").Delivery) void {
         const state = &self.worker_state;
         switch (payment.*) {
             .fixture => |food| self.setWorkbenchFood(food),
@@ -3519,7 +3519,13 @@ pub const WorldDataService = struct {
                         self.food_availability.changed(self.layout.size_in_blocks, .point(basket.position));
                     }
                 };
-                plan.commit(&state.warehouses, &state.gatherers);
+                if (freight) |delivery| {
+                    const tick: food_items.Tick = .at(plan.now);
+                    state.warehouses.pruneWarehouseFoodBalance(delivery.intent.destination, tick);
+                    plan.applyDebits(&state.warehouses, &state.gatherers);
+                    state.warehouses.commitFoodHaulDelivery(self.allocator, delivery, tick);
+                    plan.refreshWarehouseBalance(&state.warehouses);
+                } else plan.commit(&state.warehouses, &state.gatherers);
                 for (plan.debits.items) |debit| switch (debit.source) {
                     .warehouse => |id| {
                         const source = state.warehouses.get(id).?;
@@ -3657,7 +3663,12 @@ pub const WorldDataService = struct {
         if (record.food_stock.units == .zero or now.elapsedSince(record.food_stock.settled_tick) == 0) return;
         const state = &self.worker_state.warehouses;
         try state.ensureRevision();
-        if (!try record.settleFood(now)) return;
+        const before = record.*;
+        var next = before;
+        if (!try next.settleFood(now)) return;
+        state.pruneWarehouseFoodBalance(before.identity, now);
+        record.* = next;
+        state.warehouseChanged(before);
         state.commitChanged();
         // Reanchoring a surviving balance preserves its original expiry.
         if (record.food_stock.units == .zero) self.warehouse_food_deadlines.remove(record.identity.id);
@@ -4607,7 +4618,7 @@ pub const WorldDataService = struct {
             const work: FoodWork = .{ .object = object, .kind = .workbench_batch };
             var payment = try self.prepareWorkerPayment(work, location, .{ .labor = recipe.npc_food }, 0);
             defer payment.deinit(self.allocator);
-            self.commitWorkerPayment(work, &payment);
+            self.commitWorkerPayment(work, &payment, null);
         } else {
             if (self.canPayAt(location, recipe.npc_food)) return error.WorkbenchNotReady;
             self.forgetFoodWork(.{ .object = object, .kind = .workbench_batch });
@@ -5859,7 +5870,8 @@ pub const WorldDataService = struct {
             break :player player;
         } else null;
         const now: food_items.Tick = .at(self.worker_state.time);
-        var next = record.*;
+        const before = record.*;
+        var next = before;
         const material: u8 = @backingInt(rules.BlockType.food_crate);
         var received: ?food_items.CrateState = null;
         switch (direction) {
@@ -5882,8 +5894,11 @@ pub const WorldDataService = struct {
         }
         const expiry = next.food_stock.expiry();
         if (expiry != null) try self.warehouse_food_deadlines.reserve(self.allocator, record.identity.id);
+        const warehouses = &self.worker_state.warehouses;
+        warehouses.pruneWarehouseFoodBalance(before.identity, now);
         record.* = next;
-        self.worker_state.warehouses.commitChanged();
+        warehouses.warehouseChanged(before);
+        warehouses.commitChanged();
         self.setWarehouseFoodExpiry(record.identity.id, expiry);
         if (owner) |player| self.changePlayerItem(player, received_material, received);
         self.foodWarehouseChanged(record.*, direction == .put);
@@ -6384,7 +6399,7 @@ pub const WorldDataService = struct {
         std.debug.assert(removed.diagnostics.mined_type == yielded.material);
         // No failure point remains between physical extraction and this promise.
         state.warehouses.commitQuarryDelivery(delivery);
-        self.commitWorkerPayment(work, &payment);
+        self.commitWorkerPayment(work, &payment, null);
         self.observeDelivery(delivery);
         self.notifyWarehouseChanged(state.warehouses.get(selected.destination).?);
         self.lifecycle.unsaved_work = true;
@@ -6457,7 +6472,7 @@ pub const WorldDataService = struct {
         var payment = try self.prepareWorkerPayment(work, .warehouse(storage_state.world_size, source.geometry), fee, 1);
         defer payment.deinit(self.allocator);
         storage_state.commitConstructionDelivery(self.allocator, delivery);
-        self.commitWorkerPayment(work, &payment);
+        self.commitWorkerPayment(work, &payment, null);
         self.observeDelivery(delivery);
         self.notifyWarehouseChanged(storage_state.get(start.source).?);
         self.lifecycle.unsaved_work = true;
@@ -6513,7 +6528,7 @@ pub const WorldDataService = struct {
         var payment = try self.prepareWorkerPayment(work, .warehouse(state.world_size, source.geometry), .{ .delivery = delivery.work.warehouse_haul.food_cost }, 1);
         defer payment.deinit(self.allocator);
         if (balancing) state.commitBalancedWarehouseHaulDelivery(delivery) else state.commitWarehouseHaulDelivery(delivery);
-        self.commitWorkerPayment(work, &payment);
+        self.commitWorkerPayment(work, &payment, null);
         self.observeDelivery(delivery);
         // These are authoritative inventory changes even without task observers.
         for ([_]warehouse_state.Identity{ start.source, start.destination }) |identity| {
@@ -6558,7 +6573,7 @@ pub const WorldDataService = struct {
         defer payment.deinit(self.allocator);
 
         state.commitWorkbenchHaulDelivery(delivery);
-        self.commitWorkerPayment(work, &payment);
+        self.commitWorkerPayment(work, &payment, null);
         self.commitWorkbenchProduction(entry, next);
         self.observeDelivery(delivery);
         self.notifyWarehouseChanged(state.get(warehouse).?);
@@ -7144,6 +7159,10 @@ pub const WorldDataService = struct {
         if (self.clock_driver.paused or self.is_shutting_down.load(.acquire) or self.lifecycle.finalPolicy() or
             self.blueprint_task != null or self.source_holds.count() != 0) return .paused;
         self.admitPendingClock();
+        if (offer.preference_until) |until| if (world_clock.Time.order(self.worker_state.time, until) != .lt) {
+            self.yieldFoodPermission(work);
+            return .changed;
+        };
         const evaluated = self.checkFoodFreight(offer) catch |err| return .{ .retry = err };
         if (evaluated != .ready) {
             self.yieldFoodPermission(work);
@@ -7201,8 +7220,7 @@ pub const WorldDataService = struct {
             .threshold = prepared.threshold,
         });
         try food_freight.preparePair(self.allocator, warehouses, prepared.pair);
-        self.commitWorkerPayment(work, &.{ .local = plan.* });
-        warehouses.commitFoodHaulDelivery(self.allocator, delivery, .at(state.time));
+        self.commitWorkerPayment(work, &.{ .local = plan.* }, delivery);
         food_freight.commitPair(warehouses, prepared.pair);
         if (offer.origin == .basket) state.gatherers.beginExport(offer.origin.basket) else self.notifyWarehouseChanged(warehouses.get(work.object).?);
         self.notifyWarehouseChanged(warehouses.get(offer.destination).?);
@@ -38078,6 +38096,65 @@ test "food freight and other work share the oldest feasible food turn" {
     try std.testing.expectEqual(@as(usize, 0), state.warehouses.delivery_state.records.count());
     try std.testing.expectEqual(food_items.Units.zero, state.warehouses.get(payer).?.food_stock.units);
     try std.testing.expectEqual(@as(u32, 550), state.gatherers.get(basket).?.units.count());
+}
+
+test "food freight manual deposit stops a pair even when taking food restores the gap" {
+    const a = std.testing.allocator;
+    var f: WarehouseAuthorityFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.service;
+    const warehouses = &service.worker_state.warehouses;
+    const from = try warehouses.register(a, try f.base(.{ 10, 10, 130 }, .{ 2, 5 }), .food_crate);
+    const to = try warehouses.register(a, try f.base(.{ 32, 10, 130 }, .{ 2, 5 }), .food_crate);
+    warehouses.getPtr(from.identity).?.food_stock.units = .init(4000);
+    const receiver = warehouses.getPtr(to.identity).?;
+    receiver.food_stock.units = .init(1000);
+    const pair = warehouse_state.balance_pairs.Pair.init(from.identity, to.identity);
+    try warehouses.restoreBalancePair(a, pair, .first_to_second);
+
+    try LocalWorkerFoodTest.deposit(service, to.identity, 1000);
+    try std.testing.expectEqual(@as(u32, 2000), receiver.food_stock.units.count());
+    try std.testing.expectEqual(null, warehouses.balance_state.direction(pair));
+
+    try service.transferWarehouseFood(receiver, .{
+        .viewpoint = .{ 0, 0, 0 },
+        .player_id = 1,
+        .inventory_revision = service.players.get(1).?.inventory_revision,
+    }, .take);
+    try std.testing.expectEqual(@as(u32, 1000), receiver.food_stock.units.count());
+    try std.testing.expectEqual(null, warehouses.balance_state.direction(pair));
+}
+
+test "food freight checks other balance pairs after payment and reservation together" {
+    const a = std.testing.allocator;
+    var f: WarehouseAuthorityFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.service;
+    service.worker_state.test_food_fixture = false;
+    const warehouses = &service.worker_state.warehouses;
+    const receiver = try warehouses.register(a, try f.base(.{ 10, 10, 180 }, .{ 2, 5 }), .food_crate);
+    const neighbor = try warehouses.register(a, try f.base(.{ 110, 10, 180 }, .{ 2, 5 }), .food_crate);
+    warehouses.getPtr(receiver.identity).?.food_stock.units = .init(3400);
+    warehouses.getPtr(neighbor.identity).?.food_stock.units = .init(1000);
+    const pair = warehouse_state.balance_pairs.Pair.init(receiver.identity, neighbor.identity);
+    try warehouses.restoreBalancePair(a, pair, .first_to_second);
+
+    const position = [3]u32{ 10, 10, 130 };
+    const basket = try LocalWorkerFoodTest.basket(service, position, 1000, true);
+    const offer: food_freight.Offer = .{
+        .origin = .{ .basket = basket },
+        .destination = receiver.identity,
+        .route = food_freight.basketRoute(warehouses.world_size, position, receiver.geometry).?,
+    };
+    var proposed = try service.checkFoodFreight(offer);
+    if (proposed != .ready) return error.ExpectedFeasibleFoodFreight;
+    defer proposed.ready.payment.deinit(a);
+    try std.testing.expect(proposed.ready.shipment.payment.receiver.count() >= 400);
+    const work: FoodWork = .{ .object = food_freight.object(service.world_session, offer.origin), .kind = .food_freight };
+    try service.acceptFoodFreight(work, offer, &proposed.ready);
+    try std.testing.expectEqual(warehouse_state.balance_pairs.Direction.first_to_second, warehouses.balance_state.direction(pair).?);
 }
 
 test "food freight resumes a paid basket departure after reopening" {

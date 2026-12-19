@@ -2,6 +2,7 @@
 //! cargo and promises; this arrival heap is disposable and bounded by live jobs.
 const std = @import("std");
 const geometry = @import("supply_geometry.zig");
+const food = @import("food.zig");
 pub const Identity = @import("construction_state.zig").Identity;
 pub const Cell = geometry.Cell;
 pub const Start = struct { id: u64, source: Identity, destination: Identity };
@@ -176,48 +177,85 @@ pub const Index = struct {
 /// warehouse are always applied in (scheduled time, delivery ID) order.
 pub const FoodArrivals = struct {
     const Queue = std.PriorityQueue(Event, void, Event.compare);
-    destinations: std.AutoHashMapUnmanaged(u64, Queue) = .empty,
+    // Positive cargo can cross at most 19 spoilage ticks. A destination may
+    // accept another trip only before its earliest outstanding arrival.
+    pub const tick_slots = food.units_per_crate / food.units_lost_per_tick;
+    const Destination = struct {
+        events: Queue = .empty,
+        units: [tick_slots]u32 = @splat(0),
+    };
+
+    pub const BatchIterator = struct {
+        units: *const [tick_slots]u32,
+        tick: u64,
+        remaining: usize = tick_slots,
+
+        pub fn peek(self: BatchIterator) ?food.Tick {
+            return if (self.remaining == 0) null else @fromBackingInt(self.tick);
+        }
+
+        pub fn take(self: *BatchIterator) u32 {
+            std.debug.assert(self.remaining != 0);
+            const amount = self.units[self.tick % tick_slots];
+            self.tick += 1;
+            self.remaining -= 1;
+            return amount;
+        }
+    };
+
+    destinations: std.AutoHashMapUnmanaged(u64, Destination) = .empty,
 
     pub fn deinit(self: *FoodArrivals, a: std.mem.Allocator) void {
         var queues = self.destinations.valueIterator();
-        while (queues.next()) |queue| queue.deinit(a);
+        while (queues.next()) |queue| queue.events.deinit(a);
         self.destinations.deinit(a);
         self.* = .{};
     }
 
     pub fn prepare(self: *FoodArrivals, a: std.mem.Allocator, destination: u64) !void {
         const entry = try self.destinations.getOrPut(a, destination);
-        if (!entry.found_existing) entry.value_ptr.* = .empty;
+        if (!entry.found_existing) entry.value_ptr.* = .{};
         errdefer if (!entry.found_existing) {
             _ = self.destinations.remove(destination);
         };
-        try entry.value_ptr.ensureUnusedCapacity(a, 1);
+        try entry.value_ptr.events.ensureUnusedCapacity(a, 1);
     }
 
-    pub fn install(self: *FoodArrivals, a: std.mem.Allocator, destination: u64, event: Event) void {
+    pub fn install(self: *FoodArrivals, a: std.mem.Allocator, destination: u64, event: Event, units: u16) void {
         const queue = self.destinations.getPtr(destination).?;
-        std.debug.assert(queue.capacity() > queue.count());
-        queue.push(a, event) catch unreachable;
+        std.debug.assert(queue.events.capacity() > queue.events.count());
+        const tick = food.Tick.at(.{ .milliseconds = event.at });
+        queue.units[@backingInt(tick) % tick_slots] += units;
+        queue.events.push(a, event) catch unreachable;
     }
 
     pub fn peek(self: *const FoodArrivals, destination: u64) ?Event {
         const queue = self.destinations.getPtr(destination) orelse return null;
-        return queue.peek();
+        return queue.events.peek();
     }
 
-    pub fn pop(self: *FoodArrivals, a: std.mem.Allocator, destination: u64) void {
+    pub fn batches(self: *const FoodArrivals, destination: u64) ?BatchIterator {
+        const queue = self.destinations.getPtr(destination) orelse return null;
+        const first = queue.events.peek() orelse return null;
+        const tick = food.Tick.at(.{ .milliseconds = first.at });
+        return .{ .units = &queue.units, .tick = @backingInt(tick) };
+    }
+
+    pub fn pop(self: *FoodArrivals, a: std.mem.Allocator, destination: u64, units: u16) void {
         const queue = self.destinations.getPtr(destination).?;
-        _ = queue.pop().?;
-        if (queue.items.len == 0) {
-            queue.deinit(a);
+        const event = queue.events.pop().?;
+        const tick = food.Tick.at(.{ .milliseconds = event.at });
+        queue.units[@backingInt(tick) % tick_slots] -= units;
+        if (queue.events.items.len == 0) {
+            queue.events.deinit(a);
             _ = self.destinations.remove(destination);
         }
     }
 
     pub fn estimatedOwnedBytes(self: FoodArrivals) usize {
-        var size: usize = @as(usize, self.destinations.capacity()) * (@sizeOf(u64) + @sizeOf(Queue) + 1);
+        var size: usize = @as(usize, self.destinations.capacity()) * (@sizeOf(u64) + @sizeOf(Destination) + 1);
         var queues = self.destinations.valueIterator();
-        while (queues.next()) |queue| size += queue.capacity() * @sizeOf(Event);
+        while (queues.next()) |queue| size += queue.events.capacity() * @sizeOf(Event);
         return size;
     }
 };
@@ -284,13 +322,13 @@ test "food freight settles an arbitrary destination without disturbing earlier g
         try destinations.prepare(a, job.destination);
         const event: Event = .{ .id = job.id, .at = job.at };
         global.installFood(job.id, .{ .pickup = undefined, .dropoff = undefined, .dispatch_ms = 0, .arrival_ms = job.at, .food_cost = 0 });
-        destinations.install(a, job.destination, event);
+        destinations.install(a, job.destination, event, 1);
     }
     for ([_]u64{ 3, 1, 6, 4 }) |id| {
         try std.testing.expectEqual(id, destinations.peek(2).?.id);
         try std.testing.expectEqual(2, global.peek().?.id);
         global.removeFood(id);
-        destinations.pop(a, 2);
+        destinations.pop(a, 2, 1);
     }
     try std.testing.expectEqual(null, destinations.peek(2));
     global.pop();

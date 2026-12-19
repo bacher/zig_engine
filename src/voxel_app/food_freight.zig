@@ -36,6 +36,7 @@ pub const Offer = struct {
     destination: Identity,
     route: geometry.WarehousePair,
     proof: ?balance.NeighborProof = null,
+    preference_until: ?Time = null,
 
     pub fn shape(self: Offer, storage: *const warehouses.State) ?coverage.Shape {
         return switch (self.origin) {
@@ -314,6 +315,16 @@ const Pending = struct {
 
 const Change = union(enum) { warehouse: geometry.Cell, payer: coverage.Shape };
 
+fn earlierDeadline(a: ?Time, b: ?Time) ?Time {
+    const first = a orelse return b;
+    const second = b orelse return a;
+    return if (Time.order(first, second) == .lt) first else second;
+}
+
+fn expired(deadline: ?Time, now: Time) bool {
+    return if (deadline) |at| Time.order(now, at) != .lt else false;
+}
+
 const Discovery = struct {
     change: Change,
     warehouses: balance.Query,
@@ -331,11 +342,33 @@ const Scan = struct {
     route: ?Offer = null,
     nearest: ?Offer = null,
     retry_at: ?Time = null,
+    valid_until: ?Time = null,
 
     fn retry(self: *Scan, at: Time) void {
-        self.retry_at = if (self.retry_at) |old| (if (Time.order(at, old) == .lt) at else old) else at;
+        self.retry_at = earlierDeadline(self.retry_at, at);
     }
 };
+
+const Challenger = struct {
+    direct: Offer,
+    scan: Scan,
+    checking_direct: bool = true,
+};
+
+const ReceiverScan = struct {
+    original: Offer,
+    best: Offer,
+    peers: balance.Query,
+    challenger: ?Challenger = null,
+    valid_until: ?Time,
+    invalidated: bool = false,
+
+    fn expires(self: *ReceiverScan, deadline: ?Time) void {
+        self.valid_until = earlierDeadline(self.valid_until, deadline);
+    }
+};
+
+const ScanStep = enum { pending, done, invalidated };
 
 /// Events retain one scan cursor, one deadline per sender, and one selected
 /// offer while a sender awaits its food turn. The existing center and basket
@@ -351,9 +384,9 @@ pub const Scheduler = struct {
     discovery: ?Discovery = null,
     rediscover: bool = false,
     scan: ?Scan = null,
+    receiver: ?ReceiverScan = null,
     deadlines: [2]DeadlineQueue = .{ .{}, .{} },
     waiting: std.AutoHashMapUnmanaged(Identity, Offer) = .empty,
-    preferred: std.AutoHashMapUnmanaged(Identity, Identity) = .empty,
     requester_turns: std.AutoHashMapUnmanaged(Identity, Identity) = .empty,
     allowed: ?Identity = null,
     discover_first: bool = true,
@@ -366,7 +399,6 @@ pub const Scheduler = struct {
         self.change_keys.deinit(a);
         for (&self.deadlines) |*queue| queue.deinit(a);
         self.waiting.deinit(a);
-        self.preferred.deinit(a);
         self.requester_turns.deinit(a);
         self.* = .{};
     }
@@ -398,7 +430,7 @@ pub const Scheduler = struct {
         {
             try self.enqueue(a, record.identity);
         } else {
-            self.removeWait(record.identity);
+            _ = self.waiting.remove(record.identity);
             self.deadlines[deadlineIndex(.warehouse)].remove(record.identity.id);
         }
         if (after == null or record.material != .food_crate) _ = self.requester_turns.remove(record.identity);
@@ -413,6 +445,17 @@ pub const Scheduler = struct {
     }
 
     fn change(self: *Scheduler, a: std.mem.Allocator, event: Change) !void {
+        if (self.receiver) |*verification| {
+            const center = switch (event) {
+                .warehouse => |cell| geometry.cellCenter(cell),
+                .payer => |shape| cellCenterForShape(self.world_size, shape),
+            };
+            // A changed sender, its alternative receiver or the payers for
+            // either can change the outcome of this one local comparison.
+            const reach = 2 * candidate_range + 128;
+            if (geometry.distanceSquared(self.world_size[0], verification.peers.center, center) <= 4 * reach * reach)
+                verification.invalidated = true;
+        }
         if (self.change_keys.contains(event)) {
             // The pending scan may already have passed an affected sender.
             if (self.discovery) |active| {
@@ -425,18 +468,10 @@ pub const Scheduler = struct {
         self.change_keys.putAssumeCapacityNoClobber(event, {});
     }
 
-    fn removeWait(self: *Scheduler, id: Identity) void {
-        if (self.waiting.fetchRemove(id)) |entry| {
-            if (self.preferred.get(entry.value.destination)) |owner| if (owner.eql(id)) {
-                _ = self.preferred.remove(entry.value.destination);
-            };
-        }
-    }
-
     fn enqueue(self: *Scheduler, a: std.mem.Allocator, id: Identity) !void {
         try self.pending.put(a, id);
         self.deadlines[deadlineIndex(id.kind)].remove(id.id);
-        self.removeWait(id);
+        _ = self.waiting.remove(id);
     }
 
     pub fn retryOrigin(self: *Scheduler, a: std.mem.Allocator, origin: Origin) !void {
@@ -449,11 +484,15 @@ pub const Scheduler = struct {
 
     pub fn foodTurnRunnable(self: *const Scheduler, id: Identity) bool {
         return (self.allowed != null and self.allowed.?.eql(id) and self.waiting.contains(id)) or
-            self.pending.members.contains(id) or (self.scan != null and self.scan.?.id.eql(id));
+            self.pending.members.contains(id) or (self.scan != null and self.scan.?.id.eql(id)) or
+            (self.receiver != null and self.receiver.?.original.origin.warehouse.eql(id));
     }
 
     pub fn wakeCapacity(self: *Scheduler) void {
         self.capacity_ready = self.capacity.queue.len;
+        if (self.capacity_ready != 0) if (self.receiver) |*verification| {
+            verification.invalidated = true;
+        };
     }
 
     fn deadlineIndex(kind: @FieldType(Identity, "kind")) usize {
@@ -471,7 +510,7 @@ pub const Scheduler = struct {
     }
 
     pub fn ready(self: *const Scheduler, now: Time) bool {
-        if (self.pending.queue.len != 0 or self.capacity_ready != 0 or self.changes.len != 0 or self.scan != null) return true;
+        if (self.pending.queue.len != 0 or self.capacity_ready != 0 or self.changes.len != 0 or self.scan != null or self.receiver != null) return true;
         if (self.allowed) |id| if (self.waiting.contains(id)) return true;
         return if (self.nextDeadline()) |deadline| Time.order(deadline, now) != .gt else false;
     }
@@ -548,7 +587,7 @@ pub const Scheduler = struct {
     }
 
     fn begin(self: *Scheduler, a: std.mem.Allocator, storage: *const warehouses.State, baskets: *const gatherer.State, id: Identity, now: Time) !void {
-        if (storage.food_count == 0) return;
+        if (storage.food_count == 0 or self.waiting.contains(id)) return;
         const center: geometry.Center, const squared: u128 = switch (originFor(id)) {
             .warehouse => |source| blk: {
                 const record = storage.get(source) orelse return;
@@ -604,112 +643,218 @@ pub const Scheduler = struct {
         return first < second or (first == second and balance.identityLess(next.destination, current.destination));
     }
 
-    fn betterSource(storage: *const warehouses.State, next: Offer, current: Offer) bool {
-        if (next.origin != .warehouse or current.origin != .warehouse) return false;
-        const destination = storage.get(next.destination) orelse return false;
-        const a = storage.get(next.origin.warehouse) orelse return false;
-        const b = storage.get(current.origin.warehouse) orelse return true;
-        return balance.sourceLess(storage.world_size[0], .fromRecord(destination), .fromRecord(a), .fromRecord(b));
+    fn warehouseRoute(storage: *const warehouses.State, source: warehouses.Record, destination: balance.Node) ?Offer {
+        if (!balance.eligiblePair(storage.world_size[0], .fromRecord(source), destination)) return null;
+        const route = geometry.bestWarehousePair(storage.world_size, source.geometry, destination.geometry) catch return null;
+        if (!economicsPossible(if (destination.role == .requesting) .one_third else .majority, route.haul)) return null;
+        return .{ .origin = .{ .warehouse = source.identity }, .destination = destination.identity, .route = route, .proof = .{
+            .source = source.identity,
+            .destination = destination.identity,
+            .generation = storage.balance_topology.generation,
+        } };
+    }
+
+    fn stepRoute(self: *Scheduler, scan: *Scan, a: std.mem.Allocator, now: Time, context: anytype, comptime check: anytype) !ScanStep {
+        if (scan.witness) |*witness| {
+            switch (witness.step()) {
+                .pending => return .pending,
+                .suppressed => scan.route = null,
+                .invalidated => return .invalidated,
+                .done => {},
+            }
+            scan.witness = null;
+            return if (scan.route == null) .done else .pending;
+        }
+        const offer = scan.route orelse return .done;
+        scan.route = null;
+        self.stats.previews += 1;
+        switch (try check(context, offer)) {
+            .ready => |prepared| {
+                var plan = prepared.payment;
+                plan.deinit(a);
+                scan.nearest = offer;
+                scan.valid_until = earlierDeadline(scan.valid_until, nextCrossing(now, offer.route.haul.milliseconds));
+            },
+            .retry => |deadline| scan.retry(deadline),
+            .blocked, .shortage => {},
+        }
+        return .done;
+    }
+
+    /// Spend one step on either the local range query, a relay witness or an
+    /// affordability check. For a challenger we only need to find one better
+    /// destination to know it would choose elsewhere.
+    fn stepScan(self: *Scheduler, scan: *Scan, a: std.mem.Allocator, storage: *const warehouses.State, baskets: *const gatherer.State, now: Time, alternative_to: ?Offer, context: anytype, comptime check: anytype) !ScanStep {
+        if (scan.query.generation != storage.balance_topology.generation) return .invalidated;
+        if (scan.route != null) {
+            const previous = scan.nearest;
+            const result = try self.stepRoute(scan, a, now, context, check);
+            if (result != .done) return result;
+            if (alternative_to != null and scan.nearest != null) return .done;
+            if (previous) |selected| {
+                if (scan.nearest == null or !self.betterDestination(storage, now, scan.nearest.?, selected)) scan.nearest = selected;
+            }
+            return .pending;
+        }
+        switch (scan.query.step()) {
+            .done => return .done,
+            .skipped => {},
+            .invalidated => return .invalidated,
+            .found => |node| {
+                if (node.material != .food_crate or !node.enabled or node.active == 0) return .pending;
+                const origin = originFor(scan.id);
+                const offer: Offer = switch (origin) {
+                    .basket => |id| blk: {
+                        const basket = baskets.get(id) orelse return .pending;
+                        const route = basketRoute(self.world_size, basket.position, node.geometry) orelse return .pending;
+                        break :blk .{ .origin = origin, .destination = node.identity, .route = route };
+                    },
+                    .warehouse => |id| warehouseRoute(storage, storage.get(id) orelse return .invalidated, node) orelse return .pending,
+                };
+                if (alternative_to) |original| {
+                    if (!self.betterDestination(storage, now, offer, original)) return .pending;
+                }
+                scan.route = offer;
+                if (origin == .warehouse) {
+                    const source = storage.get(origin.warehouse).?;
+                    if (source.role == .normal and node.role == .normal)
+                        scan.witness = storage.balance_topology.witnesses(.fromRecord(source), node);
+                }
+            },
+        }
+        return .pending;
     }
 
     fn match(self: *Scheduler, a: std.mem.Allocator, storage: *const warehouses.State, baskets: *const gatherer.State, now: Time, context: anytype, comptime check: anytype, comptime submit: anytype) !void {
         const scan = &self.scan.?;
-        if (scan.query.generation != storage.balance_topology.generation) {
-            const id = scan.id;
-            self.scan = null;
-            return self.enqueue(a, id);
-        }
-        if (scan.witness) |*witness| {
-            switch (witness.step()) {
-                .pending => return,
-                .suppressed => scan.route = null,
-                .invalidated => unreachable,
-                .done => {},
-            }
-            scan.witness = null;
-            return;
-        }
-        if (scan.route) |offer| {
-            scan.route = null;
-            if (self.isPreferredElsewhere(storage, scan.id, offer)) return;
-            self.stats.previews += 1;
-            switch (try check(context, offer)) {
-                .ready => |prepared| {
-                    var plan = prepared.payment;
-                    plan.deinit(a);
-                    if (scan.nearest == null or self.betterDestination(storage, now, offer, scan.nearest.?)) scan.nearest = offer;
-                },
-                .retry => |deadline| scan.retry(deadline),
-                .blocked, .shortage => {},
-            }
-            return;
-        }
-        switch (scan.query.step()) {
+        switch (try self.stepScan(scan, a, storage, baskets, now, null, context, check)) {
+            .pending => {},
+            .invalidated => {
+                const id = scan.id;
+                self.scan = null;
+                try self.enqueue(a, id);
+            },
             .done => {
                 const completed = scan.*;
                 self.scan = null;
-                if (completed.nearest) |offer| {
-                    try self.submitOffer(a, storage, completed.id, offer, now, context, submit);
+                if (completed.nearest) |candidate| {
+                    // Earlier checks may have evaluated a still preferable
+                    // receiver on the other side of its next retry boundary.
+                    var offer = candidate;
+                    offer.preference_until = earlierDeadline(completed.valid_until, completed.retry_at);
+                    try self.verifyOrSubmit(a, storage, offer, now, context, submit);
                 } else if (completed.retry_at) |deadline| {
                     if (Time.order(deadline, now) == .gt) {
                         try self.at(a, completed.id, deadline);
                     } else try self.enqueue(a, completed.id);
                 }
             },
+        }
+    }
+
+    fn verifyOrSubmit(self: *Scheduler, a: std.mem.Allocator, storage: *const warehouses.State, offer: Offer, now: Time, context: anytype, comptime submit: anytype) !void {
+        if (expired(offer.preference_until, now)) return self.retryOrigin(a, offer.origin);
+        if (offer.origin == .basket) return self.submitOffer(a, storage, object(self.world_session, offer.origin), offer, now, context, submit);
+        const destination = storage.get(offer.destination) orelse return;
+        const center = geometry.warehouseCenter(storage.world_size[0], destination.geometry);
+        self.receiver = .{
+            .original = offer,
+            .best = offer,
+            .peers = storage.balance_topology.query(center, candidate_range_squared),
+            .valid_until = earlierDeadline(offer.preference_until, nextCrossing(now, offer.route.haul.milliseconds)),
+        };
+    }
+
+    /// Settle receiver preference before exposing a candidate to the food
+    /// turn and again when that turn is granted. A source that has its own
+    /// better offer doesn't compete for this receiver.
+    fn verify(self: *Scheduler, a: std.mem.Allocator, storage: *const warehouses.State, baskets: *const gatherer.State, now: Time, context: anytype, comptime check: anytype, comptime submit: anytype) !void {
+        const verification = &self.receiver.?;
+        if (verification.invalidated or verification.peers.generation != storage.balance_topology.generation or
+            expired(verification.valid_until, now))
+        {
+            const origin = verification.original.origin;
+            self.receiver = null;
+            return self.retryOrigin(a, origin);
+        }
+        if (verification.challenger) |*challenger| {
+            const scan = &challenger.scan;
+            if (challenger.checking_direct) {
+                switch (try self.stepRoute(scan, a, now, context, check)) {
+                    .pending => return,
+                    .invalidated => unreachable,
+                    .done => {},
+                }
+                verification.expires(scan.retry_at);
+                if (scan.nearest == null) {
+                    verification.challenger = null;
+                    return;
+                }
+                scan.nearest = null;
+                verification.expires(scan.valid_until);
+                challenger.checking_direct = false;
+                return;
+            }
+            switch (try self.stepScan(scan, a, storage, baskets, now, challenger.direct, context, check)) {
+                .pending => return,
+                .invalidated => unreachable,
+                .done => {},
+            }
+            verification.expires(scan.retry_at);
+            if (scan.nearest == null) verification.best = challenger.direct else verification.expires(scan.valid_until);
+            verification.challenger = null;
+            return;
+        }
+        switch (verification.peers.step()) {
             .skipped => {},
             .invalidated => unreachable,
+            .done => {
+                var winner = verification.best;
+                winner.preference_until = verification.valid_until;
+                const id = winner.origin.warehouse;
+                const original = verification.original.origin.warehouse;
+                self.receiver = null;
+                if (!id.eql(original)) if (self.waiting.get(id)) |known| {
+                    if (known.destination.eql(winner.destination)) return;
+                };
+                try self.submitOffer(a, storage, id, winner, now, context, submit);
+            },
             .found => |node| {
-                if (node.material != .food_crate or !node.enabled or node.active == 0) return;
-                const origin = originFor(scan.id);
-                switch (origin) {
-                    .basket => |id| {
-                        const basket = baskets.get(id) orelse return;
-                        const route = basketRoute(self.world_size, basket.position, node.geometry) orelse return;
-                        scan.route = .{ .origin = origin, .destination = node.identity, .route = route };
-                    },
-                    .warehouse => |id| {
-                        const source = storage.get(id) orelse return;
-                        const from: balance.Node = .fromRecord(source);
-                        if (!balance.eligiblePair(self.world_size[0], from, node)) return;
-                        const route = geometry.bestWarehousePair(self.world_size, source.geometry, node.geometry) catch return;
-                        if (!economicsPossible(if (node.role == .requesting) .one_third else .majority, route.haul)) return;
-                        scan.route = .{ .origin = origin, .destination = node.identity, .route = route, .proof = .{
-                            .source = id,
-                            .destination = node.identity,
-                            .generation = storage.balance_topology.generation,
-                        } };
-                        if (from.role == .normal and node.role == .normal) scan.witness = storage.balance_topology.witnesses(from, node);
-                    },
+                const destination = storage.get(verification.best.destination) orelse return;
+                const best = storage.get(verification.best.origin.warehouse) orelse return;
+                const target: balance.Node = .fromRecord(destination);
+                if (node.material != .food_crate or !balance.eligiblePair(storage.world_size[0], node, target) or
+                    !balance.sourceLess(storage.world_size[0], target, node, .fromRecord(best)) or
+                    self.capacity.members.contains(node.identity)) return;
+                const source = storage.get(node.identity) orelse return;
+                if (source.food_stock.project(.at(now)).units == .zero) return;
+                if (source.next_warehouse_dispatch_ms > now.milliseconds) {
+                    verification.expires(.{ .milliseconds = source.next_warehouse_dispatch_ms });
+                    return;
                 }
+                const direct = warehouseRoute(storage, source, target) orelse return;
+                const center = geometry.warehouseCenter(storage.world_size[0], source.geometry);
+                verification.challenger = .{
+                    .direct = direct,
+                    .scan = .{ .id = source.identity, .query = storage.balance_topology.query(center, candidate_range_squared), .route = direct },
+                };
+                if (source.role == .normal and target.role == .normal)
+                    verification.challenger.?.scan.witness = storage.balance_topology.witnesses(node, target);
             },
         }
     }
 
-    fn isPreferredElsewhere(self: *const Scheduler, storage: *const warehouses.State, id: Identity, candidate: Offer) bool {
-        if (self.preferred.get(candidate.destination)) |other| {
-            if (self.waiting.get(other)) |preferred| {
-                return !other.eql(id) and betterSource(storage, preferred, candidate);
-            }
-        }
-        return false;
-    }
-
     fn submitOffer(self: *Scheduler, a: std.mem.Allocator, storage: *const warehouses.State, id: Identity, candidate: Offer, now: Time, context: anytype, comptime submit: anytype) !void {
-        if (self.isPreferredElsewhere(storage, id, candidate)) return;
         const requester = candidate.origin == .warehouse and (storage.get(candidate.destination) orelse return).role == .requesting;
         if (requester) try self.requester_turns.ensureUnusedCapacity(a, 1);
         try self.waiting.ensureUnusedCapacity(a, 1);
-        try self.preferred.ensureUnusedCapacity(a, 1);
         switch (submit(context, candidate)) {
             .accepted => {
                 self.stats.starts += 1;
                 if (requester) self.requester_turns.putAssumeCapacity(id, candidate.destination);
                 try self.enqueue(a, id);
             },
-            .food_pending => {
-                self.waiting.putAssumeCapacity(id, candidate);
-                if (candidate.origin == .warehouse) self.preferred.putAssumeCapacity(candidate.destination, id);
-            },
+            .food_pending => self.waiting.putAssumeCapacity(id, candidate),
             .changed => {
                 try self.enqueue(a, id);
                 if (storage.get(candidate.destination)) |destination| try self.change(a, .{ .warehouse = destination.geometry.origin });
@@ -724,11 +869,20 @@ pub const Scheduler = struct {
         for (0..quota) |_| {
             if (!self.ready(now)) return;
             self.stats.examinations += 1;
+            if (self.receiver != null) {
+                const starts = self.stats.starts;
+                try self.verify(a, storage, baskets, now, context, check, submit);
+                if (self.stats.starts != starts) return;
+                continue;
+            }
             if (self.allowed) |id| {
                 self.allowed = null;
                 if (self.waiting.get(id)) |candidate| {
-                    self.removeWait(id);
-                    return self.submitOffer(a, storage, id, candidate, now, context, submit);
+                    _ = self.waiting.remove(id);
+                    const starts = self.stats.starts;
+                    try self.verifyOrSubmit(a, storage, candidate, now, context, submit);
+                    if (self.stats.starts != starts) return;
+                    continue;
                 }
             }
             if (self.capacity_ready != 0) {
@@ -1060,7 +1214,7 @@ test "food freight prefers a ready provider at a normal receiver" {
     }
     try std.testing.expect(!scheduler.ready(.{}));
     try std.testing.expect(scheduler.waiting.get(provider.identity).?.destination.eql(receiver.identity));
-    try std.testing.expect(scheduler.preferred.get(receiver.identity).?.eql(provider.identity));
+    try std.testing.expect(!scheduler.waiting.contains(normal_source.identity));
     const before = scheduler.stats.examinations;
     try scheduler.run(allocator, &storage, &baskets, .{}, 512, &context, Test.check, Test.submit);
     try std.testing.expectEqual(before, scheduler.stats.examinations);
@@ -1105,4 +1259,156 @@ test "food freight rotates among eligible requesters only after acceptance" {
     try scheduler.run(allocator, &storage, &baskets, .{}, 128, &context, Test.check, Test.submit);
     try std.testing.expect(context.selected.?.eql(second.identity));
     try std.testing.expect(scheduler.requester_turns.get(source.identity).?.eql(first.identity));
+}
+
+test "food freight resolves receiver preference before the first dispatch even at unit quota" {
+    const Test = struct {
+        storage: *const warehouses.State,
+        baskets: *const gatherer.State,
+        offered: ?Identity = null,
+        allowed: ?Identity = null,
+        accepted: ?Identity = null,
+
+        fn check(self: *@This(), offer: Offer) !Evaluation {
+            return evaluate(allocator, self.storage, self.baskets, .{}, offer);
+        }
+
+        fn submit(self: *@This(), offer: Offer) Attempt {
+            const source = offer.origin.warehouse;
+            if (self.allowed) |allowed| if (allowed.eql(source)) {
+                self.accepted = source;
+                return .accepted;
+            };
+            self.offered = source;
+            return .food_pending;
+        }
+    };
+
+    for ([_]warehouses.Role{ .requesting, .normal }) |role| {
+        var storage: warehouses.State = .init(1, test_world);
+        defer storage.deinit(allocator);
+        var baskets: gatherer.State = .{};
+        defer baskets.deinit(allocator);
+        _ = try placeWarehouse(&storage, .{ 60, 20, 40 }, role, if (role == .requesting) 3500 else 1000);
+        const first = try placeWarehouse(&storage, .{ if (role == .requesting) 20 else 50, 20, 40 }, .normal, 3800);
+        const winner = try placeWarehouse(&storage, .{ if (role == .requesting) 55 else 20, 20, 40 }, .providing, 4000);
+        var scheduler: Scheduler = .{ .world_session = storage.world_session, .world_size = storage.world_size };
+        defer scheduler.deinit(allocator);
+        // Only queue the inferior sender at first. Its receiver search must
+        // find the better one without waiting for a second sender scan.
+        try scheduler.enqueue(allocator, first.identity);
+        var context: Test = .{ .storage = &storage, .baskets = &baskets };
+        for (0..256) |_| {
+            try std.testing.expect(scheduler.ready(.{}));
+            const before = scheduler.stats.examinations;
+            try scheduler.run(allocator, &storage, &baskets, .{}, 1, &context, Test.check, Test.submit);
+            try std.testing.expectEqual(1, scheduler.stats.examinations - before);
+            if (context.accepted != null) break;
+            if (context.offered) |sender| {
+                try std.testing.expect(sender.eql(winner.identity));
+                context.offered = null;
+                context.allowed = sender;
+                scheduler.wakeFood(sender);
+            }
+        }
+        try std.testing.expect(context.accepted.?.eql(winner.identity));
+        try std.testing.expectEqual(1, scheduler.stats.starts);
+    }
+}
+
+test "food freight skips a preferred sender already dispatching to a better receiver" {
+    const Test = struct {
+        storage: *const warehouses.State,
+        baskets: *const gatherer.State,
+        accepted: ?Offer = null,
+
+        fn check(self: *@This(), offer: Offer) !Evaluation {
+            return evaluate(allocator, self.storage, self.baskets, .{}, offer);
+        }
+
+        fn submit(self: *@This(), offer: Offer) Attempt {
+            self.accepted = offer;
+            return .accepted;
+        }
+    };
+    var storage: warehouses.State = .init(1, test_world);
+    defer storage.deinit(allocator);
+    var baskets: gatherer.State = .{};
+    defer baskets.deinit(allocator);
+    const first = try placeWarehouse(&storage, .{ 20, 20, 40 }, .normal, 3950);
+    const target = try placeWarehouse(&storage, .{ 35, 20, 40 }, .requesting, 3500);
+    _ = try placeWarehouse(&storage, .{ 50, 20, 40 }, .requesting, 3500);
+    _ = try placeWarehouse(&storage, .{ 45, 20, 40 }, .providing, 3950);
+
+    var scheduler: Scheduler = .{ .world_session = storage.world_session, .world_size = storage.world_size };
+    defer scheduler.deinit(allocator);
+    try scheduler.enqueue(allocator, first.identity);
+    var context: Test = .{ .storage = &storage, .baskets = &baskets };
+    for (0..256) |_| {
+        if (context.accepted != null) break;
+        try scheduler.run(allocator, &storage, &baskets, .{}, 1, &context, Test.check, Test.submit);
+    }
+    const accepted = context.accepted orelse return error.MissingDelivery;
+    try std.testing.expect(accepted.origin.warehouse.eql(first.identity));
+    try std.testing.expect(accepted.destination.eql(target.identity));
+}
+
+test "food freight refreshes sender preference when a better destination becomes ready before the turn" {
+    const Test = struct {
+        storage: *const warehouses.State,
+        baskets: *const gatherer.State,
+        now: Time,
+        allowed: bool = false,
+        chosen: ?Offer = null,
+
+        fn check(self: *@This(), offer: Offer) !Evaluation {
+            return evaluate(allocator, self.storage, self.baskets, self.now, offer);
+        }
+
+        fn submit(self: *@This(), offer: Offer) Attempt {
+            self.chosen = offer;
+            return if (self.allowed) .accepted else .food_pending;
+        }
+    };
+
+    for ([_]bool{ false, true }) |arrival_crossing| {
+        var storage: warehouses.State = .init(1, test_world);
+        defer storage.deinit(allocator);
+        var baskets: gatherer.State = .{};
+        defer baskets.deinit(allocator);
+        const source = try placeWarehouse(&storage, .{ 42, 20, 40 }, if (arrival_crossing) .normal else .providing, if (arrival_crossing) 2300 else 4000);
+        const fallback = try placeWarehouse(&storage, .{ 10, 20, 40 }, .normal, 0);
+        const target = try placeWarehouse(&storage, .{ 64, 20, 40 }, if (arrival_crossing) .normal else .requesting, if (arrival_crossing) 1300 else 3501);
+        const boundary: Time = .{ .milliseconds = if (arrival_crossing) 20_000 else 30_000 };
+        var scheduler: Scheduler = .{ .world_session = storage.world_session, .world_size = storage.world_size };
+        defer scheduler.deinit(allocator);
+        var context: Test = .{
+            .storage = &storage,
+            .baskets = &baskets,
+            .now = .{ .milliseconds = if (arrival_crossing) 19_000 else 29_900 },
+        };
+        try scheduler.enqueue(allocator, source.identity);
+        for (0..256) |_| {
+            if (context.chosen != null) break;
+            try scheduler.run(allocator, &storage, &baskets, context.now, 1, &context, Test.check, Test.submit);
+        }
+        const held = context.chosen orelse return error.MissingOffer;
+        try std.testing.expect(held.destination.eql(fallback.identity));
+        try std.testing.expectEqual(boundary, held.preference_until.?);
+
+        // No inventory edits or notifications. The selected source has the
+        // same food turn after world time crosses the earlier retry instant.
+        context.now = boundary;
+        context.allowed = true;
+        context.chosen = null;
+        scheduler.wakeFood(source.identity);
+        for (0..256) |_| {
+            if (context.chosen != null) break;
+            try scheduler.run(allocator, &storage, &baskets, context.now, 1, &context, Test.check, Test.submit);
+        }
+        const accepted = context.chosen orelse return error.MissingDelivery;
+        try std.testing.expectEqual(1, scheduler.stats.starts);
+        try std.testing.expect(accepted.origin.warehouse.eql(source.identity));
+        try std.testing.expect(accepted.destination.eql(target.identity));
+    }
 }

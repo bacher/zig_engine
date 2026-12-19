@@ -74,18 +74,8 @@ pub fn activeBalancePairCount(state: *const model.State) usize {
     return count;
 }
 
-/// A cut may still own due cargo. Project a retained direction only through
-/// spoilage before the first unmerged arrival at either endpoint.
-fn foodPairTick(at: food.Tick, first_arrival: u64, second_arrival: u64) food.Tick {
-    const before: food.Tick = .at(.{ .milliseconds = @min(first_arrival, second_arrival) -| 1 });
-    return @fromBackingInt(@min(@backingInt(at), @backingInt(before)));
-}
-
 fn capturedPairDirection(state: *const model.State, pair: balance_state.Pair, at: food.Tick) ?balance_state.Direction {
-    if (state.food_count == 0) return state.activeBalanceDirection(pair);
-    const first = if (state.food_arrivals.peek(pair.first.id)) |event| event.at else std.math.maxInt(u64);
-    const second = if (state.food_arrivals.peek(pair.second.id)) |event| event.at else std.math.maxInt(u64);
-    return state.activeBalanceDirectionAt(pair, foodPairTick(at, first, second));
+    return state.activeBalanceDirectionAt(pair, at);
 }
 
 fn encodedSizeFor(warehouse_count: usize, delivery_count: usize, warehouse_size: usize) !usize {
@@ -571,16 +561,21 @@ pub fn decodeStateAt(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32
     try state.rebuildConstructionWork(a);
     try state.validate(a);
     try state.rebuildClaims(a);
+    try state.rebuildHaulWork(a);
     var pairs = try PairReader.init(&reader, header);
     while (try pairs.next()) |pair| {
-        const first = state.records.get(ids[pair.first]).?.identity;
-        const second = state.records.get(ids[pair.second]).?.identity;
-        try state.restoreBalancePair(a, .{ .first = first, .second = second }, pair.direction);
+        const first = state.records.get(ids[pair.first]).?;
+        const second = state.records.get(ids[pair.second]).?;
+        const endpoints: balance_state.Pair = .{ .first = first.identity, .second = second.identity };
+        if (first.material == .food_crate) {
+            const source, const destination = if (pair.direction == .first_to_second) .{ first, second } else .{ second, first };
+            if (!state.activeFoodDirectionAt(source, destination, captured_tick)) continue;
+        }
+        try state.restoreBalancePair(a, endpoints, pair.direction);
     }
     try reader.done();
     try state.balance_state.validate();
     try state.quarry_work.rebuild(a, state.delivery_state.records);
-    try state.rebuildHaulWork(a);
     return state;
 }
 
@@ -590,21 +585,29 @@ const ValidationWarehouse = struct {
     food_incoming: u32 = 0,
     obligations: u32 = 0,
     refund_slots: u32 = 0,
-    first_food_arrival: u64 = std.math.maxInt(u64),
+    arrivals: [warehouse_haul_jobs.FoodArrivals.tick_slots]u32 = @splat(0),
+
+    fn batches(self: *const ValidationWarehouse) ?warehouse_haul_jobs.FoodArrivals.BatchIterator {
+        if (self.food_incoming == 0) return null;
+        return .{ .units = &self.arrivals, .tick = @backingInt(self.record.food_stock.settled_tick) };
+    }
 };
 
-fn validateBalancePair(records: []const ValidationWarehouse, topology: *const balance.Index, world_size: model.Cell, pair: IndexedPair, header: Header, captured_tick: food.Tick) !void {
+fn validateBalancePair(records: []const ValidationWarehouse, topology: *const balance.Index, world_size: model.Cell, pair: IndexedPair, header: Header) !void {
     const first = records[pair.first].record;
     const second = records[pair.second].record;
     const first_node = balance.Node.fromRecord(first);
     const second_node = balance.Node.fromRecord(second);
     if (!balance.eligibleNormalPair(world_size[0], first_node, second_node)) return error.InvalidBalancePair;
-    const source = if (pair.direction == .first_to_second) first else second;
-    const destination = if (pair.direction == .first_to_second) second else first;
-    if (source.material == .food_crate) {
-        const tick = foodPairTick(captured_tick, records[pair.first].first_food_arrival, records[pair.second].first_food_arrival);
-        if (!header.has_food_hauls or !balance.activeFoodDirectionAt(source, destination, tick)) return error.InvalidBalancePair;
-    } else if (balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), .active).retained != .active) return error.InvalidBalancePair;
+    const from = &records[if (pair.direction == .first_to_second) pair.first else pair.second];
+    const to = &records[if (pair.direction == .first_to_second) pair.second else pair.first];
+    if (from.record.material == .food_crate) {
+        // A clock-only WAL transaction can retain the stock image through
+        // several ticks. Its direction must be valid at the saved anchors;
+        // hydration applies subsequent spoilage before restoring a direction.
+        const tick: food.Tick = @fromBackingInt(@max(@backingInt(from.record.food_stock.settled_tick), @backingInt(to.record.food_stock.settled_tick)));
+        if (!header.has_food_hauls or !model.activeFoodDirectionWithArrivals(from.record, to.record, from.batches(), to.batches(), tick)) return error.InvalidBalancePair;
+    } else if (balance.check(balance.Fill.fromRecord(from.record), balance.Fill.fromRecord(to.record), .active).retained != .active) return error.InvalidBalancePair;
     if (!topology.normalNeighbors(first_node, second_node)) return error.InvalidBalancePair;
 }
 const ValidationClaim = struct { chunk: model.claims_module.ChunkCoords, warehouse: u32 };
@@ -708,6 +711,20 @@ pub fn validateCapture(a: std.mem.Allocator, bytes: []const u8, world_size: mode
     return validateImage(a, bytes, world_size, limits, .at(capture.time), capture);
 }
 
+/// The prior transaction already checked this image. If the gatherer snapshot
+/// changes, verify the surviving cross-image references without native scratch.
+pub fn validateRetainedGatherers(bytes: []const u8, world_size: model.Cell, limits: Limits, capture: FoodCapture) !void {
+    var reader: format.Reader = .{ .bytes = bytes };
+    const header = try Header.read(&reader, limits);
+    reader.pos = bytes.len - header.pair_bytes - @as(usize, header.delivery_count) * delivery_size;
+    for (0..header.delivery_count) |_| {
+        if (reader.bytes[reader.pos + 8] == gatherer_food_haul) {
+            const task = try readDelivery(&reader, 0, header, world_size);
+            try capture.validateHaul(task);
+        } else reader.pos += delivery_size;
+    }
+}
+
 fn validateImage(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cell, limits: Limits, captured_tick: food.Tick, capture: ?FoodCapture) !void {
     if (bytes.len == 0) return;
     var reader: format.Reader = .{ .bytes = bytes };
@@ -779,11 +796,13 @@ fn validateImage(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cell
             if (destination.record.material != task.intent.material) return error.InvalidMaterial;
             if (task.work == .food_haul) {
                 try validateFoodDispatchTick(task.work.food_haul.schedule, captured_tick);
-                destination.first_food_arrival = @min(destination.first_food_arrival, task.work.food_haul.schedule.arrival_ms);
                 const source = if (task.intent.source.kind == .warehouse) findWarehouse(records, task.intent.source) orelse return error.MissingWarehouse else null;
                 try model.validateFoodHaulLeg(world_size, if (source) |from| from.record else null, destination.record, task);
                 if (capture) |snapshot| try snapshot.validateHaul(task);
                 if (source) |from| from.obligations = std.math.add(u32, from.obligations, 1) catch return error.InvalidObligations;
+                const tick: food.Tick = .at(.{ .milliseconds = task.work.food_haul.schedule.arrival_ms });
+                const arrival = &destination.arrivals[@backingInt(tick) % destination.arrivals.len];
+                arrival.* = std.math.add(u32, arrival.*, task.remaining_promise) catch return error.InvalidObligations;
             } else if (task.quarrySchedule() == null) {
                 const source = findWarehouse(records, task.intent.source) orelse return error.MissingWarehouse;
                 if (source.record.material != task.intent.material) return error.InvalidMaterial;
@@ -813,7 +832,7 @@ fn validateImage(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cell
         defer topology.deinit(a);
         if (header.pair_count != 0) try topology.rebuildBorrowed(a, world_size[0], records);
         var pairs = try PairReader.init(&reader, header);
-        while (try pairs.next()) |pair| try validateBalancePair(records, &topology, world_size, pair, header, captured_tick);
+        while (try pairs.next()) |pair| try validateBalancePair(records, &topology, world_size, pair, header);
     }
     try reader.done();
     for (records) |*entry| {
@@ -916,11 +935,13 @@ test "food freight image validates the paired basket, tariff and edible promise 
     const records = try gatherer_records.encode(basket, time);
     const capture: FoodCapture = .{ .time = time, .gatherers = &records };
     try validateCapture(a, bytes, state.world_size, .{}, capture);
+    try validateRetainedGatherers(bytes, state.world_size, .{}, capture);
     try std.testing.expectError(error.InvalidGatherer, validateCapture(a, bytes, state.world_size, .{}, .{ .time = time, .gatherers = &.{} }));
     var moved = basket;
     moved.position[0] += 1;
     const moved_records = try gatherer_records.encode(moved, time);
     try std.testing.expectError(error.InvalidGatherer, validateCapture(a, bytes, state.world_size, .{}, .{ .time = time, .gatherers = &moved_records }));
+    try std.testing.expectError(error.InvalidGatherer, validateRetainedGatherers(bytes, state.world_size, .{}, .{ .time = time, .gatherers = &moved_records }));
     try std.testing.expectError(error.InvalidJobSchedule, validateCapture(a, bytes, state.world_size, .{}, .{ .time = .{ .milliseconds = launch.schedule.dispatch_ms - 1 }, .gatherers = &records }));
 
     const bad = try a.dupe(u8, bytes);

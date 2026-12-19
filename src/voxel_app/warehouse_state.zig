@@ -46,7 +46,10 @@ pub fn validateWarehouseHaulSchedule(world_size: Cell, source_geometry: Geometry
 /// basket lifetime's position is also checked by the owner of registrations.
 pub fn validateFoodHaulLeg(world_size: Cell, source: ?Record, destination: Record, delivery: deliveries.Delivery) Error!void {
     const schedule = delivery.work.food_haul.schedule;
-    if (destination.material != .food_crate or destination.food_stock.settled_tick.elapsedSince(.at(.{ .milliseconds = schedule.arrival_ms })) != 0) return error.InvalidDeliveryState;
+    const dispatch_tick: food.Tick = .at(.{ .milliseconds = schedule.dispatch_ms });
+    const arrival_tick: food.Tick = .at(.{ .milliseconds = schedule.arrival_ms });
+    if (destination.material != .food_crate or dispatch_tick.elapsedSince(destination.food_stock.settled_tick) != 0 or
+        destination.food_stock.settled_tick.elapsedSince(arrival_tick) != 0) return error.InvalidDeliveryState;
     if (delivery.intent.source.kind == .warehouse) {
         const from = source orelse return error.MissingWarehouse;
         if (from.material != .food_crate) return error.InvalidMaterial;
@@ -304,6 +307,52 @@ pub const Record = struct {
         return derived.occupied(self.packedStock(), self.active, relative);
     }
 };
+
+const FoodFillProjection = struct {
+    stock: food.WarehouseStock,
+    fill: balance.FoodFill,
+    batches: ?warehouse_haul_jobs.FoodArrivals.BatchIterator,
+
+    fn at(self: *FoodFillProjection, tick: food.Tick) ?balance.FoodFill {
+        if (self.batches) |*batches| while (batches.peek()) |arrival| {
+            if (@backingInt(arrival) > @backingInt(tick)) break;
+            const units = batches.take();
+            if (units == 0) continue;
+            self.stock = self.stock.project(arrival);
+            if (units > self.fill.incoming) return null;
+            self.stock.units = .init(std.math.add(u32, self.stock.units.count(), units) catch return null);
+            self.fill.incoming -= units;
+        };
+        self.stock = self.stock.project(tick);
+        self.fill.stock = self.stock.units.count();
+        return self.fill;
+    }
+};
+
+/// The two endpoints' accepted cargos affect projected fill without changing
+/// authoritative stock or delivery lifetimes. At a boundary, stocked food
+/// spoils before the batch joins it.
+pub fn activeFoodDirectionWithArrivals(
+    source: Record,
+    destination: Record,
+    from_batches: ?warehouse_haul_jobs.FoodArrivals.BatchIterator,
+    to_batches: ?warehouse_haul_jobs.FoodArrivals.BatchIterator,
+    at: food.Tick,
+) bool {
+    if (from_batches == null and to_batches == null) return balance.activeFoodDirectionAt(source, destination, at);
+    var from: FoodFillProjection = .{ .stock = source.food_stock, .fill = .fromRecord(source), .batches = from_batches };
+    var to: FoodFillProjection = .{ .stock = destination.food_stock, .fill = .fromRecord(destination), .batches = to_batches };
+    var tick = @max(@backingInt(source.food_stock.settled_tick), @backingInt(destination.food_stock.settled_tick));
+    while (true) : (tick += 1) {
+        const from_fill = from.at(@fromBackingInt(tick)) orelse return false;
+        const to_fill = to.at(@fromBackingInt(tick)) orelse return false;
+        if (!balance.activeFoodDirection(from_fill, to_fill)) return false;
+        if (tick >= @backingInt(at) or
+            (from_fill.stock == 0 and to_fill.stock == 0 and
+                (from.batches == null or from.batches.?.remaining == 0) and
+                (to.batches == null or to.batches.?.remaining == 0))) return true;
+    }
+}
 
 pub const State = struct {
     records: std.AutoHashMapUnmanaged(u64, Record) = .empty,
@@ -577,13 +626,27 @@ pub const State = struct {
         const destination = if (direction == .first_to_second) second else first;
         if (source.material == .food_crate) {
             const tick = at orelse mostRecentFoodStockTick(source, destination);
-            return if (balance.activeFoodDirectionAt(source, destination, tick)) direction else null;
+            return if (self.activeFoodDirectionAt(source, destination, tick)) direction else null;
         }
         return if (balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), .active).retained == .active) direction else null;
     }
 
     fn mostRecentFoodStockTick(source: Record, destination: Record) food.Tick {
         return @fromBackingInt(@max(@backingInt(source.food_stock.settled_tick), @backingInt(destination.food_stock.settled_tick)));
+    }
+
+    pub fn activeFoodDirectionAt(self: *const State, source: Record, destination: Record, at: food.Tick) bool {
+        if (source.food_incoming == .zero and destination.food_incoming == .zero) return balance.activeFoodDirectionAt(source, destination, at);
+        return activeFoodDirectionWithArrivals(source, destination, self.food_arrivals.batches(source.identity.id), self.food_arrivals.batches(destination.identity.id), at);
+    }
+
+    /// Before replacing an endpoint's old stock anchor, remember any stop
+    /// threshold reached through spoilage at those old balances.
+    pub fn pruneWarehouseFoodBalance(self: *State, identity: Identity, at: food.Tick) void {
+        var pairs = self.balance_state.incident(identity);
+        while (pairs.next()) |pair| if (self.activeBalanceDirectionAt(pair, at) == null) {
+            self.balance_state.clearPair(pair);
+        };
     }
 
     fn refreshBalanceIncident(self: *State, identity: Identity) void {
@@ -624,7 +687,7 @@ pub const State = struct {
         const source = if (direction == .first_to_second) first else second;
         const destination = if (direction == .first_to_second) second else first;
         if (source.material == .food_crate) {
-            if (!balance.activeFoodDirectionAt(source, destination, mostRecentFoodStockTick(source, destination))) return error.InvalidBalanceState;
+            if (!self.activeFoodDirectionAt(source, destination, mostRecentFoodStockTick(source, destination))) return error.InvalidBalanceState;
         } else if (balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), .active).retained != .active) return error.InvalidBalanceState;
         try self.balance_state.prepare(allocator, pair, first.balance_configuration_revision, second.balance_configuration_revision);
         self.balance_state.activateAssumeCapacity(pair, direction);
@@ -838,7 +901,7 @@ pub const State = struct {
             if (task.work != .food_haul) continue;
             const destination = task.intent.destination.id;
             try arrivals.prepare(allocator, destination);
-            arrivals.install(allocator, destination, .{ .id = task.id, .at = task.work.food_haul.schedule.arrival_ms });
+            arrivals.install(allocator, destination, .{ .id = task.id, .at = task.work.food_haul.schedule.arrival_ms }, task.remaining_promise);
         }
         try self.haul_work.rebuild(allocator, self.delivery_state.records);
         self.food_arrivals.deinit(allocator);
@@ -901,13 +964,17 @@ pub const State = struct {
             .work = .{ .food_haul = haul },
         };
         try delivery.validate(try std.math.add(u64, id, 1));
-        try validateFoodHaulLeg(self.world_size, source, destination, delivery);
+        var projected_destination = destination;
+        projected_destination.food_stock = receiver;
+        try validateFoodHaulLeg(self.world_size, source, projected_destination, delivery);
         try self.delivery_state.prepare(allocator);
         try self.haul_work.prepareFood(allocator);
         try self.food_arrivals.prepare(allocator, destination_id.id);
         return delivery;
     }
 
+    /// The executor prunes the old directions before starting the combined
+    /// payment and reservation. Test fresh fill only after both are visible.
     pub fn commitFoodHaulDelivery(self: *State, allocator: std.mem.Allocator, delivery: deliveries.Delivery, now: food.Tick) void {
         const schedule = delivery.work.food_haul.schedule;
         const destination = self.getPtr(delivery.intent.destination).?;
@@ -918,11 +985,11 @@ pub const State = struct {
             source.obligations += 1;
             source.revision += 1;
             source.next_warehouse_dispatch_ms = schedule.dispatch_ms + warehouse_haul_jobs.dispatch_interval_ms;
-            self.refreshBalanceIncident(source.identity);
         }
         self.delivery_state.install(delivery);
         self.haul_work.installFood(delivery.id, schedule);
-        self.food_arrivals.install(allocator, delivery.intent.destination.id, .{ .id = delivery.id, .at = schedule.arrival_ms });
+        self.food_arrivals.install(allocator, delivery.intent.destination.id, .{ .id = delivery.id, .at = schedule.arrival_ms }, delivery.remaining_promise);
+        if (delivery.intent.source.kind == .warehouse) self.refreshBalanceIncident(delivery.intent.source);
         self.refreshBalanceIncident(delivery.intent.destination);
         self.commitChanged();
     }
@@ -952,13 +1019,16 @@ pub const State = struct {
         }
         try self.ensureRevision();
         const arrival_tick: food.Tick = .at(.{ .milliseconds = event.at });
-        try destination.receiveFood(.{ .units = .init(delivery.remaining_promise) }, arrival_tick);
+        var next = destination.*;
+        try next.receiveFood(.{ .units = .init(delivery.remaining_promise) }, arrival_tick);
+        self.pruneWarehouseFoodBalance(destination.identity, arrival_tick);
+        destination.* = next;
         destination.obligations -= 1;
         if (source) |from| {
             from.obligations -= 1;
             from.revision += 1;
         }
-        self.food_arrivals.pop(allocator, destination.identity.id);
+        self.food_arrivals.pop(allocator, destination.identity.id, delivery.remaining_promise);
         self.haul_work.removeFood(event.id);
         self.delivery_state.retire(event.id);
         self.refreshBalanceIncident(destination.identity);
@@ -1370,6 +1440,79 @@ test "food warehouse reservations use projected units and survive Stop and activ
     try std.testing.expectError(error.InvalidObligations, warehouse.receiveFood(load, boundary));
     try warehouse.validate();
     try state.validate(a);
+}
+
+test "food freight prunes a direction that reached its stop gap before editing an endpoint" {
+    const a = std.testing.allocator;
+    var state = State.init(7, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    const source = try state.register(a, try Geometry.fromMinimum(state.world_size, .{ 10, 40, 31 }, .{ 1, 1 }), .food_crate);
+    const destination = try state.register(a, try Geometry.fromMinimum(state.world_size, .{ 20, 40, 31 }, .{ 1, 1 }), .food_crate);
+    const stock = state.getPtr(source.identity).?;
+    try stock.putFood(try .init(.init(1000)), .zero);
+    try stock.putFood(try .init(.init(300)), .zero);
+    try state.getPtr(destination.identity).?.putFood(try .init(.init(1000)), .zero);
+    const pair = balance_pairs.Pair.init(source.identity, destination.identity);
+    try state.restoreBalancePair(a, pair, .first_to_second);
+
+    const tick: food.Tick = .at(.{ .milliseconds = 60_000 });
+    try std.testing.expectEqual(null, state.activeBalanceDirectionAt(pair, tick));
+    state.pruneWarehouseFoodBalance(source.identity, tick);
+    const before = stock.*;
+    try stock.putFood(try .init(.init(50)), tick);
+    state.warehouseChanged(before);
+    try std.testing.expectEqual(null, state.balance_state.direction(pair));
+    try std.testing.expectEqual(1150, stock.food_stock.units.count());
+}
+
+test "food freight follows a queued arrival through the stop threshold before reanchoring its peer" {
+    const a = std.testing.allocator;
+    const wire = @import("persistence/warehouses.zig");
+    for ([_]bool{ false, true }) |late| {
+        var state = State.init(7, .{ 128, 128, 128 });
+        defer state.deinit(a);
+        const source = try state.register(a, try Geometry.fromMinimum(state.world_size, .{ 64, 40, 31 }, .{ 5, 2 }), .food_crate);
+        const destination = try state.register(a, try Geometry.fromMinimum(state.world_size, .{ 84, 40, 31 }, .{ 5, 2 }), .food_crate);
+        const from = state.getPtr(source.identity).?;
+        const to = state.getPtr(destination.identity).?;
+        for (0..6) |_| try from.putFood(try .init(.init(1000)), .zero);
+        try from.putFood(try .init(.init(if (late) 500 else 400)), .zero);
+        for (0..5) |_| try to.putFood(try .init(.init(1000)), .zero);
+        try to.putFood(try .init(.init(if (late) 200 else 250)), .zero);
+        const basket: Identity = .{ .world_session = 7, .kind = .gatherer, .id = 9, .lifetime = 9 };
+        const route = supply_geometry.basketRoute(state.world_size, .{ 45, 40, 31 }, source.geometry).?;
+        const tariff: food.Units = .init(@intCast(route.haul.food));
+        const shipment = try state.prepareFoodHaulDelivery(a, 1, basket, source.identity, .{
+            .schedule = .{ .pickup = route.pickup, .dropoff = route.dropoff, .dispatch_ms = 30_000 - route.haul.milliseconds, .arrival_ms = 30_000, .food_cost = tariff.count() },
+            .intended = try .init(.init(950)),
+            .payment = .{ .cost = tariff, .external = tariff },
+            .threshold = .majority,
+        });
+        state.commitFoodHaulDelivery(a, shipment, .zero);
+        try std.testing.expectEqual(900, from.food_incoming.count());
+        const pair = balance_pairs.Pair.init(source.identity, destination.identity);
+        try state.restoreBalancePair(a, pair, .first_to_second);
+        try std.testing.expectEqual(late, state.activeBalanceDirectionAt(pair, .at(.{ .milliseconds = 30_000 })) != null);
+        const time: food.Time = .{ .milliseconds = if (late) 60_000 else 30_000 };
+        const tick: food.Tick = .at(time);
+
+        const before_boundary = try wire.encodeStateAt(a, &state, .{}, .zero);
+        defer a.free(before_boundary);
+        var restored = try wire.decodeStateAt(a, before_boundary, state.world_size, 8, .{}, tick);
+        defer restored.deinit(a);
+        try std.testing.expectEqual(0, restored.balance_state.count());
+        try std.testing.expectEqual(1, restored.delivery_state.records.count());
+
+        state.pruneWarehouseFoodBalance(destination.identity, tick);
+        const before = to.*;
+        try to.spendFood(.init(100), tick);
+        state.warehouseChanged(before);
+        try std.testing.expectEqual(null, state.balance_state.direction(pair));
+        const event = state.nextFoodArrival(source.identity, time.milliseconds).?;
+        try std.testing.expectEqual(Transition.applied, try state.completeFoodHaulDelivery(a, event, time.milliseconds));
+        try std.testing.expectEqual(null, state.balance_state.direction(pair));
+        try state.validate(a);
+    }
 }
 
 test "food warehouse cannot move stock through the whole-block cargo path" {

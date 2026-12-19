@@ -322,16 +322,30 @@ pub const Plan = struct {
     /// Commit in the same authoritative turn as validation, after all fallible
     /// preparation. A cargo origin's debit already includes its intended load.
     pub fn commit(self: Plan, warehouses: *storage.State, baskets: *gatherers.State) void {
+        self.applyDebits(warehouses, baskets);
+        self.refreshWarehouseBalance(warehouses);
+    }
+
+    /// Freight uses the same debit stage, then installs its promised arrival
+    /// before refreshing pair state against the complete stock transition.
+    pub fn applyDebits(self: Plan, warehouses: *storage.State, baskets: *gatherers.State) void {
+        const tick: food.Tick = .at(self.now);
+        for (self.debits.items) |debit| if (debit.source == .warehouse) {
+            warehouses.pruneWarehouseFoodBalance(debit.source.warehouse, tick);
+        };
         for (self.debits.items) |debit| switch (debit.source) {
             .warehouse => |id| {
-                const record = warehouses.getPtr(id).?;
-                const previous = record.*;
-                record.spendFood(debit.units, .at(self.now)) catch unreachable;
-                warehouses.warehouseChanged(previous);
+                warehouses.getPtr(id).?.spendFood(debit.units, tick) catch unreachable;
             },
             .basket => |id| baskets.commitFoodDebit(id, self.now, debit.units),
         };
         if (self.hasWarehouseDebits()) warehouses.commitChanged();
+    }
+
+    pub fn refreshWarehouseBalance(self: Plan, warehouses: *storage.State) void {
+        for (self.debits.items) |debit| if (debit.source == .warehouse) {
+            warehouses.pruneWarehouseFoodBalance(debit.source.warehouse, .at(self.now));
+        };
     }
 };
 
@@ -443,4 +457,29 @@ test "food freight sets aside cargo and spends local stock before cargo" {
     try plan.validate(&warehouses, &baskets);
     plan.commit(&warehouses, &baskets);
     try std.testing.expectEqual(.zero, record.food_stock.units);
+}
+
+test "food freight payment cannot revive a pair stopped by warehouse spoilage" {
+    const allocator = std.testing.allocator;
+    const size: coverage.Cell = .{ 256, 160, 128 };
+    var warehouses = storage.State.init(1, size);
+    defer warehouses.deinit(allocator);
+    var baskets: gatherers.State = .{};
+    defer baskets.deinit(allocator);
+    const source = try warehouses.register(allocator, try .fromMinimum(size, .{ 20, 40, 64 }, .{ 2, 2 }), .food_crate);
+    const receiver = try warehouses.register(allocator, try .fromMinimum(size, .{ 120, 40, 64 }, .{ 2, 2 }), .food_crate);
+    warehouses.getPtr(source.identity).?.food_stock.units = .init(6400);
+    warehouses.getPtr(receiver.identity).?.food_stock.units = .init(5550);
+    const pair = storage.balance_pairs.Pair.init(source.identity, receiver.identity);
+    try warehouses.restoreBalancePair(allocator, pair, .first_to_second);
+
+    const now: food.Time = .{ .milliseconds = 30_000 };
+    try std.testing.expectEqual(null, warehouses.activeBalanceDirectionAt(pair, .at(now)));
+    var plan = try Plan.prepare(allocator, &warehouses, &baskets, now, .warehouse(size, receiver.geometry), .{ .labor = 400 }, null);
+    defer plan.deinit(allocator);
+    try plan.validate(&warehouses, &baskets);
+    plan.commit(&warehouses, &baskets);
+
+    try std.testing.expectEqual(@as(u32, 4850), warehouses.get(receiver.identity).?.food_stock.units.count());
+    try std.testing.expectEqual(null, warehouses.balance_state.direction(pair));
 }
