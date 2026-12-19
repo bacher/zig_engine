@@ -342,8 +342,12 @@ test "food shipment admission conserves units for full and partial outside payme
     for ([_]u32{ 0, 100, 400, 1000, std.math.maxInt(u32) }) |cost| {
         for ([_]u64{ 0, 1, 9, 19, 20, 50_000 }) |ticks| {
             for ([_]u32{ 0, cost / 2, cost }) |outside| {
-                const shipment = Shipment.project(intended, .{ .cost = .init(cost), .external = .init(outside) }, .{}, .{ .milliseconds = ticks * decay_interval_ms }) catch continue;
-                try expectConservation(intended, shipment);
+                const result = Shipment.project(intended, .{ .cost = .init(cost), .external = .init(outside) }, .{}, .{ .milliseconds = ticks * decay_interval_ms });
+                switch (std.math.order(cost - outside, intended.units.count())) {
+                    .lt => try expectConservation(intended, try result),
+                    .eq => try std.testing.expectError(error.EmptyLoad, result),
+                    .gt => try std.testing.expectError(error.Unaffordable, result),
+                }
             }
         }
     }
