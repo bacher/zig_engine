@@ -22,7 +22,7 @@ pub const Error = error{ InvalidIdentity, InvalidMaterial, InvalidRole, InvalidQ
 /// A warehouse's redistribution policy. Quarry, construction and workbench
 /// freight use stock or demand independently of this role.
 pub const Role = balance.Role;
-const Accounting = struct { incoming: u32 = 0, obligations: u32 = 0, refund_slots: u32 = 0 };
+const Accounting = struct { incoming: u32 = 0, food_incoming: u32 = 0, obligations: u32 = 0, refund_slots: u32 = 0 };
 
 pub fn warehouseDirectionAllowed(source: Role, destination: Role) bool {
     return balance.directionAllowed(source, destination);
@@ -40,6 +40,23 @@ pub fn validateWarehouseHaulSchedule(world_size: Cell, source_geometry: Geometry
     if (!std.meta.eql(pair.pickup, schedule.pickup) or !std.meta.eql(pair.dropoff, schedule.dropoff) or
         next_dispatch_ms < accepted_next or (next_dispatch_ms != accepted_next and
         next_dispatch_ms - accepted_next < warehouse_haul_jobs.dispatch_interval_ms)) return error.InvalidJobSchedule;
+}
+
+/// Verify immutable food-route facts and the destination's decay anchor. The
+/// basket lifetime's position is also checked by the owner of registrations.
+pub fn validateFoodHaulLeg(world_size: Cell, source: ?Record, destination: Record, delivery: deliveries.Delivery) Error!void {
+    const schedule = delivery.work.food_haul.schedule;
+    if (destination.material != .food_crate or destination.food_stock.settled_tick.elapsedSince(.at(.{ .milliseconds = schedule.arrival_ms })) != 0) return error.InvalidDeliveryState;
+    if (delivery.intent.source.kind == .warehouse) {
+        const from = source orelse return error.MissingWarehouse;
+        if (from.material != .food_crate) return error.InvalidMaterial;
+        try validateWarehouseHaulSchedule(world_size, from.geometry, destination.geometry, from.next_warehouse_dispatch_ms, schedule);
+    } else {
+        try schedule.validate(world_size);
+        if (schedule.pickup[2] == 0) return error.InvalidJobSchedule;
+        const pair = supply_geometry.basketRoute(world_size, schedule.pickup, destination.geometry) orelse return error.SourceOutOfRange;
+        if (!std.meta.eql(pair.dropoff, schedule.dropoff)) return error.InvalidJobSchedule;
+    }
 }
 
 /// validate() creates one empty accounting table and reserves it once. Four
@@ -298,6 +315,7 @@ pub const State = struct {
     quarry_work: quarry_jobs.Index = .{},
     construction_work: construction_jobs.Index = .{},
     haul_work: warehouse_haul_jobs.Index = .{},
+    food_arrivals: warehouse_haul_jobs.FoodArrivals = .{},
     balance_state: balance_pairs.Store = .{},
     /// Derived relay search structure; stock and promises never rebuild it.
     balance_topology: balance.Index = .{},
@@ -323,6 +341,7 @@ pub const State = struct {
         self.quarry_work.deinit(allocator);
         self.construction_work.deinit(allocator);
         self.haul_work.deinit(allocator);
+        self.food_arrivals.deinit(allocator);
         self.balance_state.deinit(allocator);
         self.balance_topology.deinit(allocator);
         self.* = .{};
@@ -335,6 +354,7 @@ pub const State = struct {
         result.quarry_work = .{};
         result.construction_work = .{};
         result.haul_work = .{};
+        result.food_arrivals = .{};
         result.balance_state = .{};
         result.balance_topology = .{};
         result.records = try self.records.clone(allocator);
@@ -352,6 +372,7 @@ pub const State = struct {
         errdefer result.construction_work.deinit(allocator);
         try result.rebuildConstructionWork(allocator);
         errdefer result.haul_work.deinit(allocator);
+        errdefer result.food_arrivals.deinit(allocator);
         try result.rebuildHaulWork(allocator);
         errdefer result.balance_state.deinit(allocator);
         var pairs = self.balance_state.iterator();
@@ -371,6 +392,7 @@ pub const State = struct {
             self.construction_work.parked.capacity() * (@sizeOf(u32) + @sizeOf(construction_jobs.Parked) + 1) +
             (self.construction_work.deadlines.capacity() + self.construction_work.waiting.buffer.len) * @sizeOf(construction_jobs.Event) +
             self.haul_work.deadlines.capacity * @sizeOf(warehouse_haul_jobs.Event) + self.haul_work.parked.buffer.len * @sizeOf(warehouse_haul_jobs.Parked) +
+            self.haul_work.food_positions.capacity() * (@sizeOf(u64) + @sizeOf(usize) + 1) + self.food_arrivals.estimatedOwnedBytes() +
             self.layouts.capacity() * (@sizeOf(u64) + @sizeOf(layout.Layout) + 1) + self.claims.estimatedOwnedBytes() +
             self.balance_state.estimatedOwnedBytes() + self.balance_topology.estimatedOwnedBytes();
     }
@@ -537,6 +559,14 @@ pub const State = struct {
     /// Configuration generations also protect callers that edit a Record and
     /// defer the owner notification until the end of their transaction.
     pub fn activeBalanceDirection(self: *const State, pair: balance_pairs.Pair) ?balance_pairs.Direction {
+        return self.balanceDirection(pair, null);
+    }
+
+    pub fn activeBalanceDirectionAt(self: *const State, pair: balance_pairs.Pair, at: food.Tick) ?balance_pairs.Direction {
+        return self.balanceDirection(pair, at);
+    }
+
+    fn balanceDirection(self: *const State, pair: balance_pairs.Pair, at: ?food.Tick) ?balance_pairs.Direction {
         const direction = self.balance_state.direction(pair) orelse return null;
         const first = self.get(pair.first) orelse return null;
         const second = self.get(pair.second) orelse return null;
@@ -545,7 +575,15 @@ pub const State = struct {
         if (!balance.eligibleNormalPair(self.world_size[0], balance.Node.fromRecord(first), balance.Node.fromRecord(second))) return null;
         const source = if (direction == .first_to_second) first else second;
         const destination = if (direction == .first_to_second) second else first;
+        if (source.material == .food_crate) {
+            const tick = at orelse mostRecentFoodStockTick(source, destination);
+            return if (balance.activeFoodDirectionAt(source, destination, tick)) direction else null;
+        }
         return if (balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), .active).retained == .active) direction else null;
+    }
+
+    fn mostRecentFoodStockTick(source: Record, destination: Record) food.Tick {
+        return @fromBackingInt(@max(@backingInt(source.food_stock.settled_tick), @backingInt(destination.food_stock.settled_tick)));
     }
 
     fn refreshBalanceIncident(self: *State, identity: Identity) void {
@@ -572,6 +610,7 @@ pub const State = struct {
         if (source.role != .normal or destination.role != .normal or source.active == 0 or destination.active == 0) return self.balance_state.count();
         const pair = balance_pairs.Pair.init(source_id, destination_id);
         if (self.activeBalanceDirection(pair) != null) return self.balance_state.count();
+        if (source.material == .food_crate) return self.balance_state.count() + 1;
         const decision = balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), .idle);
         return self.balance_state.count() + @intFromBool(decision.may_dispatch and decision.after_dispatch == .active);
     }
@@ -584,7 +623,9 @@ pub const State = struct {
             !self.balance_topology.normalNeighbors(balance.Node.fromRecord(first), balance.Node.fromRecord(second))) return error.InvalidBalanceState;
         const source = if (direction == .first_to_second) first else second;
         const destination = if (direction == .first_to_second) second else first;
-        if (balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), .active).retained != .active) return error.InvalidBalanceState;
+        if (source.material == .food_crate) {
+            if (!balance.activeFoodDirectionAt(source, destination, mostRecentFoodStockTick(source, destination))) return error.InvalidBalanceState;
+        } else if (balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), .active).retained != .active) return error.InvalidBalanceState;
         try self.balance_state.prepare(allocator, pair, first.balance_configuration_revision, second.balance_configuration_revision);
         self.balance_state.activateAssumeCapacity(pair, direction);
     }
@@ -660,6 +701,7 @@ pub const State = struct {
             if (delivery.work == .construction) return error.ConstructionTimingRequired;
             if (delivery.work == .warehouse_haul) return error.WarehouseHaulTimingRequired;
             if (delivery.work == .workbench_haul) return error.WorkbenchHaulTimingRequired;
+            if (delivery.work == .food_haul) return error.WarehouseHaulTimingRequired;
         }
         return self.handoverAccepted(id);
     }
@@ -789,7 +831,139 @@ pub const State = struct {
     }
 
     pub fn rebuildHaulWork(self: *State, allocator: std.mem.Allocator) Error!void {
+        var arrivals: warehouse_haul_jobs.FoodArrivals = .{};
+        errdefer arrivals.deinit(allocator);
+        var tasks = self.delivery_state.records.valueIterator();
+        while (tasks.next()) |task| {
+            if (task.work != .food_haul) continue;
+            const destination = task.intent.destination.id;
+            try arrivals.prepare(allocator, destination);
+            arrivals.install(allocator, destination, .{ .id = task.id, .at = task.work.food_haul.schedule.arrival_ms });
+        }
         try self.haul_work.rebuild(allocator, self.delivery_state.records);
+        self.food_arrivals.deinit(allocator);
+        self.food_arrivals = arrivals;
+    }
+
+    /// Prepare claims, cargo and queue space while the food payment is still a
+    /// preview. The executor validates the basket's live registration/export
+    /// eligibility and commits its payment plan before installing this record.
+    pub fn prepareFoodHaulDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source_id: Identity, destination_id: Identity, haul: deliveries.FoodHaul) Error!deliveries.Delivery {
+        const intent: deliveries.Intent = .{ .source = source_id, .destination = destination_id, .material = .food_crate, .quantity = 1 };
+        if (try self.delivery_state.existing(id, intent)) |_| return error.ConflictingDelivery;
+        if (source_id.eql(destination_id)) return error.SameWarehouse;
+        if (source_id.id == 0 or source_id.world_session != self.world_session) return error.InvalidIdentity;
+        try self.ensureRevision();
+        const destination = self.get(destination_id) orelse return error.MissingWarehouse;
+        if (!destination.enabled) return error.Stopped;
+        if (destination.material != .food_crate) return error.InvalidMaterial;
+        if (destination.obligations == std.math.maxInt(u32)) return error.Busy;
+        try destination.ensureRevision();
+
+        const schedule = haul.schedule;
+        const tick: food.Tick = .at(.{ .milliseconds = schedule.dispatch_ms });
+        if (self.nextFoodArrival(destination_id, schedule.dispatch_ms) != null) return error.InvalidTime;
+        const receiver = try destination.foodAt(tick);
+        const threshold: food.Threshold = if (destination.role == .requesting) .one_third else .majority;
+        if (haul.threshold != threshold) return error.InvalidDeliveryState;
+        const shipment = try haul.projection();
+        const delivered = shipment.delivered.?.units;
+        const receiver_debit = haul.payment.receiver.count();
+        if (receiver_debit > receiver.units.count()) return error.InvalidDeliveryState;
+
+        var source: ?Record = null;
+        var directed = true;
+        if (source_id.kind == .warehouse) {
+            var from = self.get(source_id) orelse return error.MissingWarehouse;
+            if (!from.enabled) return error.Stopped;
+            if (!warehouseDirectionAllowed(from.role, destination.role)) return error.InvalidRole;
+            if (schedule.dispatch_ms < from.next_warehouse_dispatch_ms) return error.DispatchCooldown;
+            if (from.obligations == std.math.maxInt(u32)) return error.Busy;
+            try from.ensureRevision();
+            if (self.nextFoodArrival(source_id, schedule.dispatch_ms) != null) return error.InvalidTime;
+            const state = try from.foodAt(tick);
+            const expected = state.crateAt(0) orelse return error.EmptyStock;
+            if (expected.units != haul.intended.units) return error.InvalidQuantity;
+            from.next_warehouse_dispatch_ms = try std.math.add(u64, schedule.dispatch_ms, warehouse_haul_jobs.dispatch_interval_ms);
+            directed = from.role != .normal or destination.role != .normal;
+            source = from;
+        }
+        if (directed and !destination.foodCapacity().needsRestock(receiver.units, destination.food_incoming)) return error.CapacityExceeded;
+        const remaining = food.Units.init(receiver.units.count() - receiver_debit);
+        const room = destination.foodCapacity().admissionRoom(remaining, destination.food_incoming, .zero);
+        if (delivered.count() > room.count()) return error.CapacityExceeded;
+
+        const delivery: deliveries.Delivery = .{
+            .id = id,
+            .intent = intent,
+            .cargo = @intCast(shipment.departing.units.count()),
+            .remaining_promise = @intCast(delivered.count()),
+            .work = .{ .food_haul = haul },
+        };
+        try delivery.validate(try std.math.add(u64, id, 1));
+        try validateFoodHaulLeg(self.world_size, source, destination, delivery);
+        try self.delivery_state.prepare(allocator);
+        try self.haul_work.prepareFood(allocator);
+        try self.food_arrivals.prepare(allocator, destination_id.id);
+        return delivery;
+    }
+
+    pub fn commitFoodHaulDelivery(self: *State, allocator: std.mem.Allocator, delivery: deliveries.Delivery, now: food.Tick) void {
+        const schedule = delivery.work.food_haul.schedule;
+        const destination = self.getPtr(delivery.intent.destination).?;
+        destination.reserveFood(.{ .units = .init(delivery.remaining_promise) }, now) catch unreachable;
+        destination.obligations += 1;
+        if (delivery.intent.source.kind == .warehouse) {
+            const source = self.getPtr(delivery.intent.source).?;
+            source.obligations += 1;
+            source.revision += 1;
+            source.next_warehouse_dispatch_ms = schedule.dispatch_ms + warehouse_haul_jobs.dispatch_interval_ms;
+            self.refreshBalanceIncident(source.identity);
+        }
+        self.delivery_state.install(delivery);
+        self.haul_work.installFood(delivery.id, schedule);
+        self.food_arrivals.install(allocator, delivery.intent.destination.id, .{ .id = delivery.id, .at = schedule.arrival_ms });
+        self.refreshBalanceIncident(delivery.intent.destination);
+        self.commitChanged();
+    }
+
+    pub fn nextFoodArrival(self: *const State, destination: Identity, now_ms: u64) ?warehouse_haul_jobs.Event {
+        if (destination.kind != .warehouse or destination.world_session != self.world_session) return null;
+        const event = self.food_arrivals.peek(destination.id) orelse return null;
+        return if (event.at <= now_ms and self.get(destination) != null) event else null;
+    }
+
+    pub fn completeFoodHaulDelivery(self: *State, allocator: std.mem.Allocator, event: warehouse_haul_jobs.Event, now_ms: u64) Error!Transition {
+        if (now_ms < event.at) return error.NotDue;
+        if (event.id == 0) return error.InvalidDeliveryId;
+        const delivery = self.delivery_state.records.get(event.id) orelse {
+            if (event.id < self.delivery_state.next_id) return .replayed;
+            return error.MissingDelivery;
+        };
+        if (delivery.work != .food_haul or delivery.work.food_haul.schedule.arrival_ms != event.at) return error.InvalidDeliveryState;
+        const destination = self.getPtr(delivery.intent.destination) orelse return error.MissingWarehouse;
+        const first = self.food_arrivals.peek(destination.identity.id) orelse return error.InvalidDeliveryState;
+        if (first.id != event.id or first.at != event.at) return error.NotDue;
+        if (destination.obligations == 0 or destination.material != .food_crate) return error.InvalidDeliveryState;
+        const source = if (delivery.intent.source.kind == .warehouse) self.getPtr(delivery.intent.source) orelse return error.MissingWarehouse else null;
+        if (source) |from| {
+            if (from.obligations == 0 or from.material != .food_crate) return error.InvalidDeliveryState;
+            try from.ensureRevision();
+        }
+        try self.ensureRevision();
+        const arrival_tick: food.Tick = .at(.{ .milliseconds = event.at });
+        try destination.receiveFood(.{ .units = .init(delivery.remaining_promise) }, arrival_tick);
+        destination.obligations -= 1;
+        if (source) |from| {
+            from.obligations -= 1;
+            from.revision += 1;
+        }
+        self.food_arrivals.pop(allocator, destination.identity.id);
+        self.haul_work.removeFood(event.id);
+        self.delivery_state.retire(event.id);
+        self.refreshBalanceIncident(destination.identity);
+        self.commitChanged();
+        return .applied;
     }
 
     /// The executor retains the event until handover commits, parking a failed
@@ -1027,7 +1201,7 @@ pub const State = struct {
         var jobs = self.delivery_state.records.valueIterator();
         while (jobs.next()) |delivery| if (delivery.work == .construction) {
             construction_count += 1;
-        } else if (delivery.work == .warehouse_haul) {
+        } else if (delivery.warehouseDispatchSchedule() != null) {
             haul_count += 1;
         };
         const targets = try allocator.alloc(construction_jobs.Target, construction_count);
@@ -1041,9 +1215,6 @@ pub const State = struct {
         while (records.next()) |entry| {
             const record = entry.value_ptr.*;
             try record.validate();
-            // Food cargo is introduced with its own ledger. Until then every
-            // live promise belongs to the whole-block ledger checked below.
-            if (record.food_incoming != .zero) return error.InvalidObligations;
             if (record.material == .food_crate) food_count += 1;
             try record.geometry.validate(self.world_size);
             if (entry.key_ptr.* != record.identity.id or record.identity.id >= self.next_id or record.identity.world_session != self.world_session) return error.InvalidIdentity;
@@ -1082,20 +1253,30 @@ pub const State = struct {
             }
             const destination = self.get(delivery.intent.destination) orelse return error.MissingWarehouse;
             if (destination.material != delivery.intent.material) return error.InvalidMaterial;
-            if (delivery.work != .quarry) {
+            if (delivery.work == .food_haul) {
+                const source = if (delivery.intent.source.kind == .warehouse) self.get(delivery.intent.source) orelse return error.MissingWarehouse else null;
+                try validateFoodHaulLeg(self.world_size, source, destination, delivery.*);
+                if (source) |from_record| {
+                    const from = accounting.getPtr(from_record.identity.id).?;
+                    from.obligations = std.math.add(u32, from.obligations, 1) catch return error.InvalidObligations;
+                }
+            } else if (delivery.work != .quarry) {
                 const source = self.get(delivery.intent.source) orelse return error.MissingWarehouse;
                 if (source.material != delivery.intent.material) return error.InvalidMaterial;
                 if (delivery.warehouseHaulSchedule()) |job| {
                     try validateWarehouseHaulSchedule(self.world_size, source.geometry, destination.geometry, source.next_warehouse_dispatch_ms, job);
-                    dispatches[dispatch_count] = .{ .source = source.identity.id, .dispatch_ms = job.dispatch_ms };
-                    dispatch_count += 1;
                 }
                 const from = accounting.getPtr(source.identity.id).?;
                 from.obligations = std.math.add(u32, from.obligations, 1) catch return error.InvalidObligations;
             }
+            if (delivery.warehouseDispatchSchedule()) |schedule| {
+                dispatches[dispatch_count] = .{ .source = delivery.intent.source.id, .dispatch_ms = schedule.dispatch_ms };
+                dispatch_count += 1;
+            }
             const to = accounting.getPtr(destination.identity.id).?;
             to.obligations = std.math.add(u32, to.obligations, 1) catch return error.InvalidObligations;
-            to.incoming = std.math.add(u32, to.incoming, delivery.remaining_promise) catch return error.InvalidObligations;
+            const incoming = if (delivery.work == .food_haul) &to.food_incoming else &to.incoming;
+            incoming.* = std.math.add(u32, incoming.*, delivery.remaining_promise) catch return error.InvalidObligations;
         }
         std.mem.sort(construction_jobs.Target, targets, {}, construction_jobs.Target.less);
         for (targets[0..targets.len -| 1], targets[@min(1, targets.len)..]) |first, second| {
@@ -1105,7 +1286,8 @@ pub const State = struct {
         records = self.records.iterator();
         while (records.next()) |entry| {
             const counts = accounting.get(entry.key_ptr.*).?;
-            if (entry.value_ptr.incoming != counts.incoming or entry.value_ptr.obligations != counts.obligations or entry.value_ptr.refund_slots != counts.refund_slots) return error.InvalidObligations;
+            if (entry.value_ptr.incoming != counts.incoming or entry.value_ptr.food_incoming.count() != counts.food_incoming or
+                entry.value_ptr.obligations != counts.obligations or entry.value_ptr.refund_slots != counts.refund_slots) return error.InvalidObligations;
         }
     }
 };
@@ -1202,7 +1384,7 @@ test "food warehouse cannot move stock through the whole-block cargo path" {
     try std.testing.expectError(error.InvalidMaterial, state.startBalancedWarehouseHaulDelivery(a, 1, first.identity, second.identity, .food_crate, 0));
     try std.testing.expectEqual(1000, state.get(first.identity).?.food_stock.units.count());
     try std.testing.expectEqual(0, state.delivery_state.records.count());
-    try std.testing.expect(!balance.eligiblePair(state.world_size[0], balance.Node.fromRecord(first), balance.Node.fromRecord(second)));
+    try std.testing.expect(balance.eligiblePair(state.world_size[0], balance.Node.fromRecord(first), balance.Node.fromRecord(second)));
 }
 
 test "warehouse aggregate APIs cover all supported footprint A C I states" {

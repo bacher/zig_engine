@@ -302,6 +302,18 @@ pub fn inWarehouseRange(world_size: Cell, source: layout.Geometry, destination: 
 
 pub const WarehousePair = struct { pickup: Cell, dropoff: Cell, haul: Haul };
 
+pub const basket_range = 100;
+
+pub fn basketInRange(world_width: u32, basket: Center, destination: Center) bool {
+    return distanceSquared(world_width, basket, destination) <= 4 * basket_range * basket_range;
+}
+
+pub fn basketRoute(world_size: Cell, basket: Cell, destination: layout.Geometry) ?WarehousePair {
+    if (!basketInRange(world_size[0], cellCenter(basket), warehouseCenter(world_size[0], destination))) return null;
+    const handover = bestEndpoint(world_size, basket, destination) catch return null;
+    return .{ .pickup = basket, .dropoff = handover.cell, .haul = handover.haul };
+}
+
 /// Both base-level side halos participate in the minimum. Equal-time pairs use
 /// canonical (pickup X,Y,Z, dropoff X,Y,Z), including a shared zero-length cell.
 pub fn bestWarehousePair(world_size: Cell, source: layout.Geometry, destination: layout.Geometry) error{InvalidCell}!WarehousePair {

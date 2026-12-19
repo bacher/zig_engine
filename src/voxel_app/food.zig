@@ -20,6 +20,7 @@ pub const units_per_crate = 1000;
 pub const units_lost_per_tick = 50;
 pub const decay_interval_ms = 30 * std.time.ms_per_s;
 pub const max_warehouse_units = layout.max_stock * units_per_crate;
+pub const basket_export_minimum = 500;
 pub const directed_minimum_deficit = 500;
 
 pub const Tick = enum(u64) {

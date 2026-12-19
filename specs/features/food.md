@@ -624,10 +624,26 @@ the current price. Reloading does not replay acceptance or debit food.
 
 ### Phase 6 — Food freight and balancing
 
-- [ ] T10: Add basket exports, shipment projections, admission by destination,
+- [x] T10: Add basket exports, shipment projections, admission by destination,
   retry deadlines, regional observation and exact handover accounting.
-- [ ] T11: Integrate food into warehouse matching, pair state and normal balancing.
+- [x] T11: Integrate food into warehouse matching, pair state and normal balancing.
   Test role changes, stopped endpoints, zero active pallets and existing non-food flows.
+
+Food freight uses the existing warehouse topology and the shared food turn. The
+executor revalidates the selected leg and its entire payment plan before committing
+the debit, cargo, endpoint obligations and edible arrival reservation together.
+The scheduler retains a retry deadline per sender, with local wakes for stock,
+configuration and payment changes. Regional observation uses the accepted cargo
+and dispatch schedule to project transit spoilage at the common boundaries.
+
+The delivery ledger indexes due food by destination. Handover settles the old
+stock through the scheduled arrival tick, merges the promised units and retires
+the job in one transition. Later stock reads use the resulting decay anchor.
+Version 27 saves with food trips or food balance pairs use `ZGWARE11`. Loading
+rebuilds arrival deadlines and basket export obligations from live deliveries.
+`zig build test-world-service -Dtest-filter='food freight'` covers both transit
+crossings, contention with ordinary work, stopped endpoints and reopening a paid
+trip.
 
 ### Phase 7 — Feedback and validation
 

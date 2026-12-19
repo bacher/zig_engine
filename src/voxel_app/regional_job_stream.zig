@@ -4,6 +4,7 @@ const std = @import("std");
 const layout_module = @import("engine");
 const zones = @import("extraction_zone_state.zig");
 const deliveries = @import("warehouse_deliveries.zig");
+const food = @import("food.zig");
 const warehouse_layout = @import("warehouse_layout.zig");
 const supply_geometry = @import("supply_geometry.zig");
 pub const RegionId = @import("consts.zig").ChunkId;
@@ -55,9 +56,10 @@ pub const Record = struct {
     identity: Identity,
     material: deliveries.BlockType,
     quantity: u16,
+    /// Food freight carries departing units. Other records carry blocks.
     cargo: u16,
     status: Status,
-    work: union(enum) { quarry: Quarry, construction: Construction, warehouse_haul: Haul, workbench_haul: Haul },
+    work: union(enum) { quarry: Quarry, construction: Construction, warehouse_haul: Haul, workbench_haul: Haul, food_haul: Haul },
 
     pub fn fromQuarry(delivery: deliveries.Delivery, bounds: zones.Bounds, geometry: warehouse_layout.Geometry) Record {
         const job = delivery.work.quarry;
@@ -120,7 +122,12 @@ pub const Record = struct {
             .quantity = delivery.intent.quantity,
             .cargo = delivery.cargo,
             .status = .accepted,
-            .work = if (delivery.work == .warehouse_haul) .{ .warehouse_haul = haul } else .{ .workbench_haul = haul },
+            .work = switch (delivery.work) {
+                .warehouse_haul => .{ .warehouse_haul = haul },
+                .workbench_haul => .{ .workbench_haul = haul },
+                .food_haul => .{ .food_haul = haul },
+                else => unreachable,
+            },
         };
     }
 
@@ -132,7 +139,7 @@ pub const Record = struct {
         return switch (self.work) {
             .quarry => |job| .{ job.source_cell, job.endpoint },
             .construction => |job| .{ job.pickup, job.target },
-            .warehouse_haul, .workbench_haul => |job| .{ job.pickup, job.dropoff },
+            .warehouse_haul, .workbench_haul, .food_haul => |job| .{ job.pickup, job.dropoff },
         };
     }
 
@@ -151,16 +158,20 @@ pub const Record = struct {
             .cancelled => .cancelled,
             .accepted => switch (self.work) {
                 .construction => |job| if (milliseconds < job.arrival_ms) .traveling else if (milliseconds < job.finish_ms) .mounting else .awaiting_authority,
-                .warehouse_haul, .workbench_haul => |job| if (milliseconds < job.arrival_ms) .traveling else .awaiting_authority,
+                .warehouse_haul, .workbench_haul, .food_haul => |job| if (milliseconds < job.arrival_ms) .traveling else .awaiting_authority,
                 .quarry => unreachable,
             },
         };
     }
 
     pub fn matchesSession(self: Record, session: u64) bool {
-        if (session == 0 or self.identity.world_session != session or self.identity.id == 0 or
-            !self.material.canStoreAsWarehouseBlock() or self.quantity != 1 or
-            self.cargo != (if (self.terminal()) @as(u16, 0) else self.quantity)) return false;
+        if (session == 0 or self.identity.world_session != session or self.identity.id == 0 or self.quantity != 1) return false;
+        if (self.work == .food_haul) {
+            if (self.material != .food_crate) return false;
+            if (self.terminal()) {
+                if (self.cargo != 0) return false;
+            } else if (self.cargo == 0 or self.cargo > food.units_per_crate or self.foodAt(.{ .milliseconds = self.work.food_haul.arrival_ms }) == null) return false;
+        } else if (!self.material.canStoreAsWarehouseBlock() or self.cargo != (if (self.terminal()) @as(u16, 0) else self.quantity)) return false;
         return switch (self.work) {
             .quarry => |job| job.quarry.world_session == session and job.destination.world_session == session and
                 job.quarry.kind == .quarry and job.destination.kind == .warehouse and
@@ -174,18 +185,34 @@ pub const Record = struct {
                     .cancelled => job.resolved_ms != null and job.resolved_ms.? >= job.finish_ms and job.refund != null,
                     else => false,
                 }),
-            .warehouse_haul, .workbench_haul => |job| job.source.world_session == session and job.destination.world_session == session and
+            .warehouse_haul, .workbench_haul, .food_haul => |job| job.source.world_session == session and job.destination.world_session == session and
                 job.source.id != 0 and job.destination.id != 0 and
                 job.source.lifetime != 0 and job.destination.lifetime != 0 and
-                (if (self.work == .warehouse_haul)
-                    job.source.kind == .warehouse and job.destination.kind == .warehouse and job.source.id != job.destination.id
-                else
-                    (job.source.kind == .warehouse and job.destination.kind == .workbench and job.destination.id == job.destination.lifetime) or
-                        (job.source.kind == .workbench and job.source.id == job.source.lifetime and job.destination.kind == .warehouse)) and
+                (switch (self.work) {
+                    .warehouse_haul => job.source.kind == .warehouse and job.destination.kind == .warehouse and job.source.id != job.destination.id,
+                    .workbench_haul => (job.source.kind == .warehouse and job.destination.kind == .workbench and job.destination.id == job.destination.lifetime) or
+                        (job.source.kind == .workbench and job.source.id == job.source.lifetime and job.destination.kind == .warehouse),
+                    .food_haul => job.destination.kind == .warehouse and (switch (job.source.kind) {
+                        .warehouse => job.source.id != job.destination.id,
+                        .gatherer => job.source.lifetime == job.source.id,
+                        else => false,
+                    }),
+                    else => unreachable,
+                }) and
                 job.arrival_ms >= job.dispatch_ms and
                 (std.meta.eql(job.pickup, job.dropoff) == (job.arrival_ms == job.dispatch_ms)) and
                 (self.status == .accepted or self.status == .completed),
         };
+    }
+
+    /// Use scheduled handover as the end of in-flight spoilage, even if the
+    /// authoritative completion has yet to enter the regional stream.
+    pub fn foodAt(self: Record, time: food.Time) ?food.Crate {
+        if (self.work != .food_haul or self.terminal()) return null;
+        const job = self.work.food_haul;
+        const crate = food.Crate.init(.init(self.cargo)) catch return null;
+        const elapsed = food.Tick.at(.{ .milliseconds = @min(time.milliseconds, job.arrival_ms) }).elapsedSince(.at(.{ .milliseconds = job.dispatch_ms }));
+        return crate.decay(elapsed);
     }
 };
 

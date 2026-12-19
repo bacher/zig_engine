@@ -127,7 +127,7 @@ pub const State = struct {
             .construction => .{ .construction, constructors.stockPosition(source_identity, object) },
             .warehouse => .{ .requester, haulers.stockPosition(source_identity, object) },
             .workbench => .{ .workbench, benches.stockPosition(source_identity, object) },
-            .quarry => unreachable,
+            .quarry, .gatherer => unreachable,
         };
         const position = slot orelse return fallback;
         return .{ .group = group, .cursor = @intCast(position + 1) };

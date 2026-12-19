@@ -270,6 +270,20 @@ pub fn build(b: *std.Build) void {
     const run_food_authority_tests = b.addRunArtifact(food_authority_tests);
     b.step("test-food-payment", "Run local food coverage, payment, availability and food turn tests").dependOn(&run_food_authority_tests.step);
 
+    const food_freight_tests = b.addTest(.{
+        .filters = test_filters,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/voxel_app/food_freight.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    food_freight_tests.root_module.linkLibrary(voxel_engine_lib);
+    food_freight_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    food_freight_tests.root_module.addImport("persistence_c", persistence_c.mod);
+    const run_food_freight_tests = b.addRunArtifact(food_freight_tests);
+    b.step("test-food-freight", "Run food freight routes, economic retries and balancing tests").dependOn(&run_food_freight_tests.step);
+
     const gatherer_tests = b.addTest(.{
         .filters = test_filters,
         .root_module = b.createModule(.{
