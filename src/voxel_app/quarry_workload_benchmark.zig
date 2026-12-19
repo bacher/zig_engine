@@ -212,10 +212,11 @@ const Fixture = struct {
         };
         self.* = .{ .a = a, .config = config, .layout = layout, .store = store, .sites = sites, .initial_cells = initial_cells };
         errdefer self.deinit();
+        // This fixture measures quarry execution and capture at prescribed occupancy.
         self.service = if (config.realtime)
-            try Service.createPersistentRealtime(io, a, &self.layout, .{ .flat_seeded = config.seed }, &self.store, .{})
+            try Service.createPersistentRealtimeAutomationTestFixture(io, a, &self.layout, .{ .flat_seeded = config.seed }, &self.store, .{})
         else
-            try Service.createPersistent(io, a, &self.layout, .{ .flat_seeded = config.seed }, &self.store, .{});
+            try Service.createPersistentAutomationTestFixture(io, a, &self.layout, .{ .flat_seeded = config.seed }, &self.store, .{});
         self.service.?.setClockPaused(true);
         try onWorker(self.service.?, self, seed);
     }
@@ -1090,7 +1091,7 @@ fn runCase(config: Config) !Outcome {
     const restore_start = Stamp.now();
     // The ordinary game constructor restores paused, so validation observes the
     // exact durable cut rather than racing a fresh automatic admission.
-    f.service = try Service.createPersistentRealtime(io, a, &f.layout, .{ .flat_seeded = config.seed }, &f.store, .{});
+    f.service = try Service.createPersistentRealtimeAutomationTestFixture(io, a, &f.layout, .{ .flat_seeded = config.seed }, &f.store, .{});
     const restore = restore_start.elapsed();
     const restored = try f.sample();
     if (saved.time_ms != restored.time_ms or saved.sub_ms_ns != restored.sub_ms_ns or saved.starts != restored.starts or saved.live != restored.live or saved.extracting != restored.extracting or saved.stock != restored.stock or saved.incoming != restored.incoming or saved.remaining != restored.remaining or saved.retained != restored.retained) return error.WorkloadRestoreMismatch;
@@ -1257,7 +1258,9 @@ test "quarry workload regression fences the admitted time before declaring a qui
     service.worker_state.time = admitted;
     try std.testing.expect(Bridge.quiescent(&service, admitted));
     var deadlines = [_]@import("quarry_jobs.zig").Event{.{ .id = 1, .at = 1000, .kind = .extraction }};
-    service.worker_state.warehouses.quarry_work.deadlines = .{ .items = &deadlines, .capacity = deadlines.len };
+    const pending = &service.worker_state.warehouses.quarry_work.deadlines;
+    pending.* = .initBuffer(&deadlines);
+    pending.items.len = deadlines.len;
     try std.testing.expect(!Bridge.quiescent(&service, admitted));
     deadlines[0].at = 1001;
     try std.testing.expect(Bridge.quiescent(&service, admitted));

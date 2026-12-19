@@ -118,10 +118,10 @@ test "workbench haul uses the fixed base-level aisle access in all orientations"
     const outbound = try route(world, bench, warehouse, .outbound, 10);
     try std.testing.expectEqual(Cell{ 0, 20, 34 }, inbound.pickup);
     try std.testing.expectEqual(@as(u64, 8010), inbound.arrival_ms);
-    try std.testing.expectEqual(@as(u64, 340), inbound.food_cost);
+    try std.testing.expectEqual(@as(u64, 68), inbound.food_cost);
     try std.testing.expectEqual(Cell{ 127, 21, 34 }, outbound.dropoff);
     try std.testing.expectEqual(@as(u64, 6010), outbound.arrival_ms);
-    try std.testing.expectEqual(@as(u64, 120), outbound.food_cost);
+    try std.testing.expectEqual(@as(u64, 24), outbound.food_cost);
 }
 
 test "workbench haul can exceed 100 metres between endpoints inside the center reach" {
@@ -132,5 +132,5 @@ test "workbench haul can exceed 100 metres between endpoints inside the center r
     try std.testing.expectEqual(Cell{ 22, 230, 18 }, haul.pickup);
     try std.testing.expectEqual(Cell{ 22, 129, 20 }, haul.dropoff);
     try std.testing.expectEqual(@as(u64, 52500), haul.arrival_ms);
-    try std.testing.expectEqual(@as(u64, 1110), haul.food_cost);
+    try std.testing.expectEqual(@as(u64, 222), haul.food_cost);
 }

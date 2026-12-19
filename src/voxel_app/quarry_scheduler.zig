@@ -57,12 +57,14 @@ pub const Attempt = union(enum) {
     arrival_pending,
     /// Another ready supplier accepted the contested unit in this callback.
     arrival_dispatched,
+    no_food,
+    food_pending,
     read,
     retry: anyerror,
     capacity,
     failed: anyerror,
 };
-pub const Wait = enum(u8) { idle, ready, read, retry, capacity, failed };
+pub const Wait = enum(u8) { idle, ready, read, retry, capacity, failed, food };
 pub const OfferQuery = struct { destination: warehouses.Identity, cursor: usize = 0 };
 pub const OfferStep = union(enum) { candidate: jobs.Start, skipped, done };
 const wait_count = @typeInfo(Wait).@"enum".field_names.len;
@@ -100,6 +102,7 @@ const Quarry = struct {
     source_links: [wait_count]Link = @splat(.{}),
     source_wake_links: [wait_count]Link = @splat(.{}),
     force_sources_through: u64 = 0,
+    food_sources_through: u64 = 0,
     failure_head: u32 = nil,
     failure_tail: u32 = nil,
     failure_count: usize = 0,
@@ -157,7 +160,8 @@ const Quarry = struct {
 
     fn forcedSource(self: *const Quarry) ?usize {
         for (self.source_heads, 0..) |head, reason| {
-            if (head != nil and self.sources.items[head].wait_serial <= self.force_sources_through) return reason;
+            const through = if (reason == @backingInt(Wait.food)) @max(self.force_sources_through, self.food_sources_through) else self.force_sources_through;
+            if (head != nil and self.sources.items[head].wait_serial <= through) return reason;
         }
         return null;
     }
@@ -298,6 +302,15 @@ pub const Scheduler = struct {
             self.quarries.items[slot].awake = .full;
             self.quarries.items[slot].force_sources_through = self.wait_serial;
         }
+        self.moveQuarry(slot, .ready);
+    }
+
+    pub fn wakeFood(self: *Scheduler, id: zones.Id) void {
+        if (id == 0 or id > self.quarries.items.len) return;
+        const slot: u32 = @intCast(id - 1);
+        const quarry = &self.quarries.items[slot];
+        if (quarry.queue != .food and quarry.source_heads[@backingInt(Wait.food)] == nil) return;
+        quarry.food_sources_through = self.wait_serial;
         self.moveQuarry(slot, .ready);
     }
 
@@ -678,6 +691,14 @@ pub const Scheduler = struct {
                 quarry.popSource(material);
             },
             .no_destination => quarry.awake.unset(material),
+            .no_food => {
+                quarry.popSource(material);
+                self.waitSource(slot, source_index, .food);
+            },
+            .food_pending => {
+                self.moveQuarry(slot, .food);
+                return;
+            },
             .read => {
                 self.stats.read_blocks +|= 1;
                 quarry.popSource(material);
@@ -725,6 +746,7 @@ pub const Scheduler = struct {
         quarry.source_heads = @splat(nil);
         quarry.source_tails = @splat(nil);
         quarry.force_sources_through = 0;
+        quarry.food_sources_through = 0;
         if (layer == null) {
             quarry.sources.deinit(a);
             quarry.sources = .empty;
@@ -879,6 +901,7 @@ const TestWorld = struct {
     scheduler: Scheduler,
     cache: supply.Cache = .{},
     blocked: ?zones.Id = null,
+    hungry: ?zones.Id = null,
     source_failures: [2]?Fault = @splat(null),
 
     fn init() !TestWorld {
@@ -917,6 +940,7 @@ const TestWorld = struct {
     fn accept(self: *TestWorld, start: jobs.Start) Attempt {
         if (self.blocked == start.quarry) return .read;
         const selected = (self.cache.select(a, &self.zones_state, &self.warehouse_state, start.quarry, start.cell) catch |err| return .{ .retry = err }) orelse return .no_destination;
+        if (self.hungry == start.quarry) return .no_food;
         for (self.source_failures) |fault| if (fault) |failure| {
             if (std.meta.eql(failure.cell, start.cell)) return if (failure.transient) .{ .retry = failure.err } else .{ .failed = failure.err };
         };
@@ -932,7 +956,7 @@ const TestWorld = struct {
             .extraction_due_ms = extraction,
             .arrival_due_ms = extraction + selected.haul.milliseconds,
             .haul_ms = selected.haul.milliseconds,
-            .food_cost = selected.haul.food,
+            .food_cost = jobs.foodCost(selected.haul.food),
         }) catch |err| return if (err == error.OutOfMemory) .{ .retry = err } else .{ .failed = err };
         std.debug.assert(self.zones_state.removeCell(start.cell));
         self.warehouse_state.commitQuarryDelivery(delivery);
@@ -959,6 +983,29 @@ const TestWorld = struct {
         return error.SchedulerDidNotIdle;
     }
 };
+
+test "quarry food shortfall parks the source until its own payment wake" {
+    var world = try TestWorld.init();
+    defer world.deinit();
+    const first = try world.quarry(.{ 400, 400, 20 }, 1, .stone);
+    const second = try world.quarry(.{ 800, 800, 20 }, 1, .stone);
+    const first_destination = try world.warehouse(.{ 410, 400, 20 }, .crushed_stone, 1);
+    _ = try world.warehouse(.{ 810, 800, 20 }, .crushed_stone, 1);
+    world.hungry = first.id;
+    try world.idle(.{});
+    try std.testing.expectEqual(@as(u64, 1), world.scheduler.stats.starts);
+    try std.testing.expectEqual(@as(u16, 0), world.warehouse_state.get(first_destination.identity).?.incoming);
+    try std.testing.expect(world.zones_state.cellAt(first.bounds.min) != null);
+    try std.testing.expect(world.zones_state.cellAt(second.bounds.min) == null);
+
+    world.hungry = null;
+    world.scheduler.wakeFood(second.id);
+    try std.testing.expect(!world.scheduler.ready(&world.zones_state));
+    world.scheduler.wakeFood(first.id);
+    try world.idle(.{});
+    try std.testing.expectEqual(@as(u64, 2), world.scheduler.stats.starts);
+    try std.testing.expectEqual(@as(u16, 1), world.warehouse_state.get(first_destination.identity).?.incoming);
+}
 
 test "quarry ready offers visit one local edge without extracting and apply real attempts through ordinary source waits" {
     var world = try TestWorld.init();

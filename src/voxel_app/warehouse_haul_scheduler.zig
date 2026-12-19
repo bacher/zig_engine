@@ -10,7 +10,7 @@ const jobs = @import("warehouse_haul_jobs.zig");
 const Identity = warehouses.Identity;
 const nil = std.math.maxInt(u32);
 const Queue = struct { head: u32 = nil, tail: u32 = nil, count: usize = 0 };
-const Wait = enum { idle, current, next, retry, capacity, failed };
+const Wait = enum { idle, current, next, retry, capacity, failed, food };
 const Phase = enum { begin, clear, discover, scan };
 
 pub const Budget = struct { examinations: usize = 256, starts: usize = 16 };
@@ -35,7 +35,7 @@ pub const Stats = struct {
     arrival_lookup_examinations: u64 = 0,
     max_turn_arrival_lookup_examinations: usize = 0,
 };
-pub const Attempt = union(enum) { accepted, changed, capacity, paused, stock_pending, stock_dispatched, retry: anyerror, failed: anyerror };
+pub const Attempt = union(enum) { accepted, changed, capacity, paused, stock_pending, stock_dispatched, no_food, food_pending, retry: anyerror, failed: anyerror };
 pub const StockCandidate = struct { start: jobs.Start, proof: balance.NeighborProof };
 pub const StockPreference = struct { preferred: bool, examinations: usize };
 pub const StockPreferenceStep = union(enum) { pending, preferred: StockCandidate, rejected: StockCandidate };
@@ -46,6 +46,11 @@ pub const EarlierWarehouse = struct {
     source: Identity,
 };
 pub const FinishedOfferStep = enum { pending, earlier, ready };
+pub const EarlierPayment = struct {
+    context: *anyopaque,
+    can_pay: *const fn (*anyopaque, Identity, u64) bool,
+    revision: u64 = 0,
+};
 
 /// The executor advances one earlier-warehouse comparison at a time. Stock
 /// events can invalidate its actual search sphere without retaining a history
@@ -55,6 +60,7 @@ const FinishedOfferScan = struct {
     destination: Identity,
     material: warehouses.BlockType,
     duration_ms: u64,
+    food_revision: u64,
     centres: balance.Query,
     next_ready_ms: ?u64 = null,
 };
@@ -343,7 +349,7 @@ pub const Scheduler = struct {
         return source.role == .providing and source.enabled and source.stock > 0 and destination.role == .normal and
             source.next_warehouse_dispatch_ms <= self.checked_ms and node.generation != null and node.generation.? == self.topology_generation and
             node.offer_linked and node.offer == receiver and node.offer_certificate == receiver and !self.rankingDirty(slot) and
-            node.queue != .capacity and node.queue != .retry and node.queue != .failed;
+            node.queue != .capacity and node.queue != .retry and node.queue != .failed and node.queue != .food;
     }
 
     /// Receiver-local evidence of new concrete offers. A query polls this
@@ -572,13 +578,13 @@ pub const Scheduler = struct {
         const source = node.record orelse return false;
         const destination = self.nodes[receiver].record orelse return false;
         return source.identity.eql(source_id) and destination.identity.eql(destination_id) and source.role == .providing and destination.role == .normal and
-            node.offer == receiver and node.queue != .capacity and node.queue != .retry and node.queue != .failed and self.validOffer(storage, slot, now_ms);
+            node.offer == receiver and node.queue != .capacity and node.queue != .retry and node.queue != .failed and node.queue != .food and self.validOffer(storage, slot, now_ms);
     }
 
     /// Bench deliveries compete only for a receiver's last unit. The
     /// approach radius bounds the supplier centers that could have a shorter
     /// haul, including the offset from each center to its side access cell.
-    pub fn stepEarlierFinishedOffer(self: *Scheduler, storage: *const warehouses.State, owner: u64, destination: warehouses.Record, now_ms: u64, before_ms: u64, retained: *?EarlierWarehouse, examinations: *u64) FinishedOfferStep {
+    pub fn stepEarlierFinishedOffer(self: *Scheduler, storage: *const warehouses.State, owner: u64, destination: warehouses.Record, now_ms: u64, before_ms: u64, retained: *?EarlierWarehouse, examinations: *u64, payment: ?EarlierPayment) FinishedOfferStep {
         if (before_ms <= now_ms or self.by_id.count() == 0) {
             self.releaseFinishedOffer(owner);
             return .ready;
@@ -589,16 +595,17 @@ pub const Scheduler = struct {
             if (offer.destination.eql(destination.identity) and offer.material == destination.material) {
                 examinations.* +|= 1;
                 var next_ready_ms: ?u64 = null;
-                if (self.finishedOfferEarlier(storage, destination, offer.source, now_ms, duration_ms, &next_ready_ms)) {
+                if (self.finishedOfferEarlier(storage, destination, offer.source, now_ms, duration_ms, &next_ready_ms, payment)) {
                     retained.* = offer;
                     return .earlier;
                 }
                 return .pending;
             }
         }
+        const food_revision = if (payment) |check| check.revision else 0;
         if (self.finished_offer_scan) |*scan| {
             if (scan.owner != owner) return .pending;
-            if (!scan.destination.eql(destination.identity) or scan.material != destination.material or scan.duration_ms != duration_ms or
+            if (!scan.destination.eql(destination.identity) or scan.material != destination.material or scan.duration_ms != duration_ms or scan.food_revision != food_revision or
                 (scan.next_ready_ms != null and scan.next_ready_ms.? <= now_ms))
             {
                 self.finished_offer_scan = null;
@@ -612,6 +619,7 @@ pub const Scheduler = struct {
                 .destination = destination.identity,
                 .material = destination.material,
                 .duration_ms = duration_ms,
+                .food_revision = food_revision,
                 .centres = storage.balance_topology.queryCenters(center, radius * radius),
             };
         }
@@ -624,7 +632,7 @@ pub const Scheduler = struct {
             },
             .invalidated => self.finished_offer_scan = null,
             .skipped => {},
-            .found => |node| if (self.finishedOfferEarlier(storage, destination, node.identity, now_ms, duration_ms, &pending.next_ready_ms)) {
+            .found => |node| if (self.finishedOfferEarlier(storage, destination, node.identity, now_ms, duration_ms, &pending.next_ready_ms, payment)) {
                 retained.* = .{ .destination = destination.identity, .material = destination.material, .source = node.identity };
                 self.finished_offer_scan = null;
                 return .earlier;
@@ -633,11 +641,11 @@ pub const Scheduler = struct {
         return .pending;
     }
 
-    fn finishedOfferEarlier(self: *const Scheduler, storage: *const warehouses.State, destination: warehouses.Record, identity: Identity, now_ms: u64, duration_ms: u64, next_ready_ms: *?u64) bool {
+    fn finishedOfferEarlier(self: *const Scheduler, storage: *const warehouses.State, destination: warehouses.Record, identity: Identity, now_ms: u64, duration_ms: u64, next_ready_ms: *?u64, payment: ?EarlierPayment) bool {
         const slot = self.by_id.get(identity.id) orelse return false;
         const source = storage.get(identity) orelse return false;
         const row = &self.nodes[slot];
-        if (row.queue == .capacity or row.queue == .retry or row.queue == .failed or
+        if (row.queue == .capacity or row.queue == .retry or row.queue == .failed or row.queue == .food or
             !maySend(storage, source, destination) or self.prefersOfferToRecord(storage, slot, destination, now_ms)) return false;
         const offered = self.validOffer(storage, slot, now_ms) and
             self.nodes[row.offer].record.?.identity.eql(destination.identity);
@@ -645,6 +653,7 @@ pub const Scheduler = struct {
         if (!offered and row.queue != .current and row.queue != .next and row.deadline_index == nil) return false;
         const trip = geometry.bestWarehousePair(storage.world_size, source.geometry, destination.geometry) catch return false;
         if (trip.haul.milliseconds >= duration_ms) return false;
+        if (payment) |check| if (!check.can_pay(check.context, identity, trip.haul.food)) return false;
         if (source.next_warehouse_dispatch_ms > now_ms) {
             next_ready_ms.* = if (next_ready_ms.*) |known| @min(known, source.next_warehouse_dispatch_ms) else source.next_warehouse_dispatch_ms;
             return false;
@@ -703,7 +712,7 @@ pub const Scheduler = struct {
         const source = node.record orelse return .done;
         if (self.ready_requesters[@backingInt(source.material)] == 0) return .done;
         if (!source.identity.eql(query.source) or !source.enabled or source.role == .requesting or source.next_warehouse_dispatch_ms > now_ms or
-            node.queue == .capacity or node.queue == .retry or node.queue == .failed or
+            node.queue == .capacity or node.queue == .retry or node.queue == .failed or node.queue == .food or
             source.revision == std.math.maxInt(u64) or source.obligations == std.math.maxInt(u32)) return .done;
         if (node.generation == null or node.generation.? != storage.balance_topology.generation) {
             // The ordinary scheduler discovers this source's row with its own
@@ -749,6 +758,10 @@ pub const Scheduler = struct {
                 self.removeOffer(slot);
                 self.move(slot, .capacity);
             },
+            .no_food, .food_pending => {
+                self.removeOffer(slot);
+                self.move(slot, .food);
+            },
             .retry => |err| {
                 self.nodes[slot].failure = err;
                 self.removeOffer(slot);
@@ -771,7 +784,7 @@ pub const Scheduler = struct {
         const destination = self.nodes[destination_slot].record orelse return false;
         const node = &self.nodes[slot];
         if (!source.identity.eql(candidate.start.source) or !destination.identity.eql(candidate.start.destination) or destination.role != .requesting or
-            node.queue == .capacity or node.queue == .retry or node.queue == .failed or
+            node.queue == .capacity or node.queue == .retry or node.queue == .failed or node.queue == .food or
             source.next_warehouse_dispatch_ms > now_ms or !directedReceiverReady(destination) or !maySend(storage, source, destination)) return false;
         return true;
     }
@@ -797,7 +810,7 @@ pub const Scheduler = struct {
         const node = &self.nodes[slot];
         const peer = node.record orelse return;
         const storage = verifier.storage;
-        if (peer.identity.eql(source) or node.queue == .capacity or node.queue == .retry or node.queue == .failed or
+        if (peer.identity.eql(source) or node.queue == .capacity or node.queue == .retry or node.queue == .failed or node.queue == .food or
             !balance.sourceLess(storage.world_size[0], balance.Node.fromRecord(target), balance.Node.fromRecord(peer), balance.Node.fromRecord(original))) return;
         if (!maySend(storage, peer, target)) return;
         if (peer.next_warehouse_dispatch_ms > verifier.checked_ms) {
@@ -867,6 +880,12 @@ pub const Scheduler = struct {
     pub fn wakeCapacity(self: *Scheduler) void {
         const tail = self.queue(.capacity).tail;
         if (tail != nil) self.capacity_through = self.nodes[tail].serial;
+    }
+    pub fn wakeFood(self: *Scheduler, identity: Identity) void {
+        const slot = self.by_id.get(identity.id) orelse return;
+        const record = self.nodes[slot].record orelse return;
+        if (!record.identity.eql(identity) or self.nodes[slot].queue != .food) return;
+        self.wake(slot);
     }
     pub fn currentError(self: *const Scheduler) ?anyerror {
         const head = self.queues[@backingInt(Wait.failed)].head;
@@ -1382,7 +1401,7 @@ pub const Scheduler = struct {
         if (destination_slot == nil) return;
         const destination = self.nodes[destination_slot].record orelse return;
         const node = &self.nodes[slot];
-        if (node.queue == .failed or node.queue == .retry or node.queue == .capacity) return;
+        if (node.queue == .failed or node.queue == .retry or node.queue == .capacity or node.queue == .food) return;
         const candidate = node.record orelse return;
         if (candidate.stock == 0 or !balance.eligiblePair(query.world_width, balance.Node.fromRecord(candidate), balance.Node.fromRecord(destination)) or
             !balance.sourceLess(query.world_width, balance.Node.fromRecord(destination), balance.Node.fromRecord(candidate), balance.Node.fromRecord(source))) return;
@@ -1596,7 +1615,7 @@ pub const Scheduler = struct {
         if (candidate.identity.eql(source.identity) or !balance.eligiblePair(storage.world_size[0], candidate, balance.Node.fromRecord(destination))) return false;
         const other = self.by_id.get(candidate.identity.id) orelse return false;
         const node = &self.nodes[other];
-        if (node.queue == .failed or node.queue == .retry or node.queue == .capacity) return false;
+        if (node.queue == .failed or node.queue == .retry or node.queue == .capacity or node.queue == .food) return false;
         const record = node.record orelse return false;
         if (!record.identity.eql(candidate.identity) or record.stock == 0) return false;
         if (!balance.sourceLess(storage.world_size[0], balance.Node.fromRecord(destination), candidate, balance.Node.fromRecord(source))) return false;
@@ -1814,7 +1833,7 @@ pub const Scheduler = struct {
                             .changed => self.wake(slot),
                             .paused, .stock_pending => {
                                 const wait = self.nodes[slot].queue;
-                                if (wait != .capacity and wait != .retry and wait != .failed) {
+                                if (wait != .capacity and wait != .retry and wait != .failed and wait != .food) {
                                     if (!self.nodes[slot].offer_linked) self.installOffer(slot, self.by_id.get(destination.identity.id).?);
                                     self.selecting = true;
                                     self.selection_best = slot;
@@ -1836,6 +1855,7 @@ pub const Scheduler = struct {
                                 self.stats.capacity_blocks +|= 1;
                                 self.move(slot, .capacity);
                             },
+                            .no_food, .food_pending => self.move(slot, .food),
                             .retry => |err| {
                                 self.nodes[slot].failure = err;
                                 self.move(slot, .retry);
@@ -3434,11 +3454,35 @@ test "warehouse earlier freight offer sees a nearby supplier restocked behind it
     var earlier: ?EarlierWarehouse = null;
     var examined: u64 = 0;
     const destination = world.storage.get(target).?;
-    try std.testing.expectEqual(.pending, world.scheduler.stepEarlierFinishedOffer(&world.storage, 1, destination, 0, 15_000, &earlier, &examined));
+    try std.testing.expectEqual(.pending, world.scheduler.stepEarlierFinishedOffer(&world.storage, 1, destination, 0, 15_000, &earlier, &examined, null));
     const scan = world.scheduler.finished_offer_scan.?;
     try std.testing.expect(scan.centres.nodes[scan.centres.cursor - 1].identity.eql(source));
     world.setStock(source, 1);
-    try std.testing.expectEqual(.earlier, world.scheduler.stepEarlierFinishedOffer(&world.storage, 1, destination, 0, 15_000, &earlier, &examined));
+    try std.testing.expectEqual(.earlier, world.scheduler.stepEarlierFinishedOffer(&world.storage, 1, destination, 0, 15_000, &earlier, &examined, null));
     try std.testing.expectEqual(source, earlier.?.source);
     try std.testing.expectEqual(@as(u64, 2), examined);
+
+    const Stock = struct {
+        available: u64 = 0,
+        cost: ?u64 = null,
+
+        fn canPay(raw: *anyopaque, _: Identity, cost: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.cost = cost;
+            return cost <= self.available;
+        }
+    };
+    var stock: Stock = .{};
+    const payment: EarlierPayment = .{ .context = &stock, .can_pay = Stock.canPay };
+    try std.testing.expectEqual(.pending, world.scheduler.stepEarlierFinishedOffer(&world.storage, 1, destination, 0, 15_000, &earlier, &examined, payment));
+    try std.testing.expectEqual(@as(?u64, 36), stock.cost);
+    try std.testing.expectEqual(null, earlier);
+    for (0..world.scheduler.nodes.len + 1) |_| {
+        switch (world.scheduler.stepEarlierFinishedOffer(&world.storage, 1, destination, 0, 15_000, &earlier, &examined, payment)) {
+            .pending => {},
+            .earlier => return error.UnfundedWarehouseOffer,
+            .ready => return,
+        }
+    }
+    return error.TestDidNotReachIdle;
 }

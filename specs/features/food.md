@@ -594,10 +594,33 @@ covers transfer rejection, command replay, save and reopen, and expiry publicati
 
 ### Phase 5 — Local supply and fair payment
 
-- [ ] T8: Add the shared coverage query, payment planner, fair object turns,
+- [x] T8: Add the shared coverage query, payment planner, fair object turns,
   availability notifications and shortage diagnostics. Test overlapping payers.
-- [ ] T9: Integrate atomic payment and new tariffs across every job family,
+- [x] T9: Integrate atomic payment and new tariffs across every job family,
   including manual workbench fallback and saved job validation.
+
+The service indexes food waits by payment shape. A harvest or deposit queues
+only overlapping waits, coalesces repeated notifications and rechecks at most
+128 queued wakes per executor turn. The notification visits references in the
+source's covered chunks. A site or bench can have several payment locations
+and keeps its remaining watches after a successful start. A shortage retains
+the proposed labor and delivery cost and the combined available units for later
+display.
+
+Material arbitration selects its claimant before the food turn. A claimant
+that cannot pay releases its provisional material offer and retains its wait
+age. A feasible offer is retried through its ordinary scheduler when its
+object takes the oldest turn. This uses a separate bounded admission pass and
+revalidates routes and stock before debiting either. Bench production and both
+freight directions share one object turn. The transient queues rebuild on
+reopen. `zig build test-world-service -Dtest-filter='local worker food'` checks
+payer order, manual recovery, shared turns, scarce material selection, and
+paid job replay across save and reopen.
+
+World saves v26 use `ZGWARE10` for warehouse and accepted delivery records.
+Older accepted jobs retain their cargo, claims and deadlines. The loader checks
+their travel annotations against the original tariff before converting them to
+the current price. Reloading does not replay acceptance or debit food.
 
 ### Phase 6 — Food freight and balancing
 

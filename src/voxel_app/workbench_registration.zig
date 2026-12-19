@@ -162,6 +162,7 @@ pub const Entry = struct {
     deadline_index: ?usize = null,
     ready_node: std.DoublyLinkedList.Node = .{},
     ready_since_ns: ?i96 = null,
+    ready_food_wait: bool = false,
     arrival_eligible_since: Time = .{},
     ready_arrival: ?struct { due: Time, food_generation: u64 } = null,
     freight_bucket_index: ?usize = null,

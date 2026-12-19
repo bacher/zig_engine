@@ -122,6 +122,12 @@ pub const Record = struct {
         };
     }
 
+    pub fn foodUnits(self: Record, now: Time) food.Units {
+        var projected = self;
+        projected.settle(now);
+        return projected.units;
+    }
+
     pub fn settle(self: *Record, now: Time) void {
         if (Time.order(now, self.anchor) != .gt) return;
         if (self.cycle_seconds) |seconds| {
@@ -320,6 +326,12 @@ const Entry = struct {
 pub const Changed = struct {
     context: *anyopaque,
     changed: *const fn (*anyopaque, Cell) void,
+    food_changed: ?*const fn (*anyopaque, Cell, bool) void = null,
+
+    fn noteFoodChange(self: Changed, record: *const Record, before: food.Units) void {
+        if (record.units == before) return;
+        if (self.food_changed) |notify| notify(self.context, record.position, record.units.count() > before.count());
+    }
 };
 
 pub const PreparedRegistration = struct {
@@ -503,6 +515,7 @@ pub const State = struct {
         const entry = self.records.getPtr(id) orelse return false;
         const record = &entry.record;
         if (record.enabled == enabled) return true;
+        const before = record.units;
         self.removeDeadline(entry);
         record.settle(now);
         record.enabled = enabled;
@@ -519,8 +532,9 @@ pub const State = struct {
         }
         self.adjustCompetition(&center.area, 1, enabled);
         self.recomputeAffected(now, changed);
-        if (record.cycle_seconds == null) {
-            if (changed) |notify| notify.changed(notify.context, record.position);
+        if (changed) |notify| {
+            if (record.cycle_seconds == null) notify.changed(notify.context, record.position);
+            notify.noteFoodChange(record, before);
         }
         return true;
     }
@@ -534,6 +548,15 @@ pub const State = struct {
         const crate = food.Crate.init(record.units) catch return null;
         record.units = .zero;
         return .{ .crate = crate, .settled_tick = .at(now) };
+    }
+
+    /// Payment has already checked the registration and its settled balance.
+    pub fn commitFoodDebit(self: *State, id: Id, now: Time, units: food.Units) void {
+        const entry = self.records.getPtr(id).?;
+        self.removeDeadline(entry);
+        entry.record.settle(now);
+        entry.record.units = .init(entry.record.units.count() - units.count());
+        self.insertDeadline(entry);
     }
 
     pub fn unregister(self: *State, allocator: std.mem.Allocator, id: Id) bool {
@@ -643,11 +666,15 @@ pub const State = struct {
                 const entry = self.records.getPtr(id).?;
                 const record = &entry.record;
                 if (record.efficiency == rate.efficiency and record.cycle_seconds == rate.cycle_seconds) continue;
+                const before = record.units;
                 self.removeDeadline(entry);
                 record.settle(now);
                 record.applyRate(rate);
                 self.insertDeadline(entry);
-                if (changed) |notify| notify.changed(notify.context, record.position);
+                if (changed) |notify| {
+                    notify.changed(notify.context, record.position);
+                    notify.noteFoodChange(record, before);
+                }
             }
         }
         self.affected.clearRetainingCapacity();
@@ -661,14 +688,22 @@ pub const State = struct {
     /// Settle one due basket, even after several elapsed cycles. Overwriting
     /// stock makes intermediate harvests redundant in the absence of a transfer.
     pub fn settleNext(self: *State, now: Time) ?Id {
+        return if (self.settleNextChanged(now)) |result| result.id else null;
+    }
+
+    pub const Settlement = struct { id: Id, changed: bool, increased: bool };
+
+    pub fn settleNextChanged(self: *State, now: Time) ?Settlement {
         const due = self.nextDeadline() orelse return null;
         if (Time.order(due, now) == .gt) return null;
         const id = self.deadlines.items[0];
         const entry = self.records.getPtr(id).?;
+        const before = entry.record.units.count();
         self.removeDeadline(entry);
         entry.record.settle(now);
         self.insertDeadline(entry);
-        return id;
+        const after = entry.record.units.count();
+        return .{ .id = id, .changed = before != after, .increased = before < after };
     }
 
     fn deadlineLess(self: *const State, a: Id, b: Id) bool {
@@ -1096,4 +1131,43 @@ test "gatherer only snaps when compression can explain a sub-nanosecond gap" {
         try std.testing.expectEqual(.zero, record.project(.{ .sub_ms_ns = 1 }).units);
         try std.testing.expectEqual(food.Units.init(1000), record.project(.{ .sub_ms_ns = 2 }).units);
     }
+}
+
+test "gatherer rate changes report food settled before replacing the harvest deadline" {
+    const Probe = struct {
+        count: usize = 0,
+        position: Cell = undefined,
+        increased: bool = false,
+
+        fn changed(_: *anyopaque, _: Cell) void {}
+
+        fn foodChanged(raw: *anyopaque, position: Cell, increased: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.count += 1;
+            self.position = position;
+            self.increased = increased;
+        }
+    };
+
+    const allocator = std.testing.allocator;
+    const climate: ClimateSource = .{ .world_columns = .{ 4, 4 } };
+    const first: Cell = .{ 20, 20, 20 };
+    const second: Cell = .{ 21, 20, 20 };
+    const harvest: Time = .{ .milliseconds = 60_000 };
+    var baskets: State = .{};
+    defer baskets.deinit(allocator);
+    var probe: Probe = .{};
+    const report: Changed = .{ .context = &probe, .changed = Probe.changed, .food_changed = Probe.foodChanged };
+    const id = baskets.commitRegistration(try baskets.prepareRegistration(allocator, climate, &.{first}), .{}, report);
+    _ = baskets.commitRegistration(try baskets.prepareRegistration(allocator, climate, &.{second}), harvest, report);
+    try std.testing.expectEqual(1, probe.count);
+    try std.testing.expectEqual(first, probe.position);
+    try std.testing.expect(probe.increased);
+
+    try std.testing.expect(baskets.setEnabled(id, false, harvest, report));
+    try std.testing.expectEqual(1, probe.count);
+    try std.testing.expect(baskets.setEnabled(id, true, .{ .milliseconds = 90_000 }, report));
+    try std.testing.expectEqual(2, probe.count);
+    try std.testing.expectEqual(first, probe.position);
+    try std.testing.expect(!probe.increased);
 }

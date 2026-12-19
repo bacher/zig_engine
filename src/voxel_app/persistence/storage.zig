@@ -1766,7 +1766,7 @@ test "construction persistence recovers accepted cargo refund room and deadlines
         .dispatch_ms = 100,
         .arrival_ms = 5600,
         .finish_ms = 8600,
-        .food_cost = 140,
+        .food_cost = 48,
     }));
     const accepted = try warehouse_records.encodeState(a, &state, .{});
     defer a.free(accepted);

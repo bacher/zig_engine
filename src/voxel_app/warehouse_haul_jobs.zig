@@ -135,7 +135,7 @@ test "warehouse haul deadline index rebuilds live arrivals in time and ID order"
     var index: Index = .{};
     defer index.deinit(a);
     for (1..33) |id| {
-        const schedule: Schedule = .{ .pickup = .{ 1, 10, 20 }, .dropoff = .{ 3, 10, 20 }, .dispatch_ms = 1000 * (id % 3), .arrival_ms = 1000 * (id % 3 + 1), .food_cost = 20 };
+        const schedule: Schedule = .{ .pickup = .{ 1, 10, 20 }, .dropoff = .{ 3, 10, 20 }, .dispatch_ms = 1000 * (id % 3), .arrival_ms = 1000 * (id % 3 + 1), .food_cost = 4 };
         try records.prepare(a);
         records.install(.{ .id = id, .intent = .{ .source = source, .destination = destination, .material = .dirt, .quantity = 1 }, .cargo = 1, .remaining_promise = 1, .work = .{ .warehouse_haul = schedule } });
     }

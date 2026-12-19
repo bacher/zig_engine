@@ -3,11 +3,18 @@
 const std = @import("std");
 const outcome = @import("quarry_outcome.zig");
 const zones = @import("extraction_zone_state.zig");
+const geometry = @import("supply_geometry.zig");
 pub const Cell = zones.Cell;
 pub const BlockType = @import("engine").voxel_chunk.BlockType;
 
 pub const Start = struct { id: u64, quarry: zones.Id, cell: Cell };
 pub const Phase = enum(u8) { extracting, hauling };
+pub const mining_food = 30;
+
+pub fn foodCost(delivery_food: u64) u64 {
+    return mining_food + delivery_food;
+}
+
 pub const Schedule = struct {
     source_cell: Cell,
     source_material: BlockType,
@@ -17,18 +24,17 @@ pub const Schedule = struct {
     extraction_due_ms: u64,
     arrival_due_ms: u64,
     haul_ms: u64,
-    /// Fixed directional travel payment under unlimited food. Mining has no tariff.
+    /// Mining and the directional courier trip are paid together at acceptance.
     food_cost: u64,
     phase: Phase = .extracting,
 
     pub fn validate(self: Schedule, world_size: Cell, material: BlockType) !void {
-        for (world_size, self.source_cell, self.endpoint) |limit, source, endpoint| {
-            if (limit == 0 or source >= limit or endpoint >= limit) return error.InvalidJobSchedule;
-        }
+        const travel = geometry.haul(world_size, self.source_cell, self.endpoint) catch return error.InvalidJobSchedule;
         const yielded = outcome.forSource(self.source_material) orelse return error.InvalidJobSchedule;
         if (yielded.material != material or self.actual_start_ms != self.assigned_start_ms or
             self.extraction_due_ms != try std.math.add(u64, self.assigned_start_ms, extractionMilliseconds(self.source_material).?) or
-            self.arrival_due_ms != try std.math.add(u64, self.extraction_due_ms, self.haul_ms)) return error.InvalidJobSchedule;
+            self.arrival_due_ms != try std.math.add(u64, self.extraction_due_ms, self.haul_ms) or
+            self.haul_ms != travel.milliseconds or self.food_cost != foodCost(travel.food)) return error.InvalidJobSchedule;
     }
 };
 

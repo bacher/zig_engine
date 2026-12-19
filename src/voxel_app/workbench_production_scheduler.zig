@@ -52,10 +52,26 @@ pub const Scheduler = struct {
 
     pub fn removeReady(self: *Scheduler, entry: *Entry) void {
         if (entry.ready_since_ns == null) return;
-        self.candidates.getPtr(entry.record.production.recipe.?).entries.remove(&entry.ready_node);
+        if (!entry.ready_food_wait) self.candidates.getPtr(entry.record.production.recipe.?).entries.remove(&entry.ready_node);
         entry.ready_node = .{};
         entry.ready_since_ns = null;
         entry.ready_arrival = null;
+        entry.ready_food_wait = false;
+    }
+
+    pub fn parkFood(self: *Scheduler, entry: *Entry, shortage: bool) void {
+        if (entry.ready_since_ns == null) return;
+        if (shortage) entry.ready_arrival = null;
+        if (entry.ready_food_wait) return;
+        self.candidates.getPtr(entry.record.production.recipe.?).entries.remove(&entry.ready_node);
+        entry.ready_node = .{};
+        entry.ready_food_wait = true;
+    }
+
+    pub fn wakeFood(self: *Scheduler, entry: *Entry) void {
+        if (!entry.ready_food_wait) return;
+        entry.ready_food_wait = false;
+        self.candidates.getPtr(entry.record.production.recipe.?).entries.append(&entry.ready_node);
     }
 
     /// A single delivered ingredient can set the timing of an idle bench. An

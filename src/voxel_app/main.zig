@@ -13002,6 +13002,9 @@ test "workbench Game controls configure produce transfer and unregister through 
             .action = .{ .put = if (right == 1) .toolbox else .planks },
         })).status);
     }
+    try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(editor, .{ .block = .{ 53, 12, 112 }, .action = .{ .put = .limestone } })).status);
+    try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(editor, .{ .block = .{ 53, 12, 113 }, .action = .{ .put = .basket } })).status);
+    try service.advanceTo(.{ .milliseconds = 60_000 });
 
     var fixture: StreamingTest = .{};
     fixture.init();
@@ -14043,6 +14046,8 @@ test "regional quarry ordinary Game designation and warehouse client observe aut
     for ([_]struct { cell: [3]u32, material: voxel_chunk_module.BlockType }{
         .{ .cell = .{ 25, 10, 48 }, .material = .dirt },
         .{ .cell = pallet, .material = .pallet },
+        .{ .cell = .{ 16, 15, 48 }, .material = .dirt },
+        .{ .cell = .{ 16, 15, 49 }, .material = .basket },
     }) |put| try std.testing.expectEqual(world_module.OperationStatus.success, (try StreamingTest.serviceOperation(setup, .{ .block = put.cell, .action = .{ .put = put.material } })).status);
     var fixture: StreamingTest = .{};
     fixture.initWithLayout(&layout);
@@ -14110,6 +14115,7 @@ test "regional quarry ordinary Game designation and warehouse client observe aut
     try std.testing.expectEqual(null, game.extraction_pending);
     try std.testing.expect(game.world.?.quarryRecord(1) != null);
     service.setClockPaused(false);
+    try service.advanceTo(.{ .milliseconds = 60_000 });
     try Wait.phase(game, .extracting);
     var jobs = game.regional_jobs.jobs.valueIterator();
     const initial = jobs.next().?.*;
@@ -14208,6 +14214,8 @@ const RegionalConstructionGameTest = struct {
         for ([_]struct { cell: [3]u32, material: voxel_chunk_module.BlockType }{
             .{ .cell = .{ source_cell[0], source_cell[1], source_cell[2] - 1 }, .material = .dirt },
             .{ .cell = source_cell, .material = .pallet },
+            .{ .cell = .{ 90, 15, 48 }, .material = .dirt },
+            .{ .cell = .{ 90, 15, 49 }, .material = .basket },
         }) |put| try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(client, .{ .block = put.cell, .action = .{ .put = put.material } })).status);
         const source = (try warehouseCommand(client, .{ .register = .{ .aim_cell = source_cell, .material = .planks } })).warehouse.?;
         _ = try warehouseCommand(client, .{ .transfer = .{ .identity = source.identity, .aim_cell = source_cell, .material = .planks, .direction = .put } });
@@ -14325,6 +14333,7 @@ test "regional construction ordinary Game observes automatic endpoints overlap m
         _ = try T.stock(game, seeded.source.identity, 1, 0);
         try std.testing.expectEqual(@as(u32, 0), game.regional_jobs.jobs.count());
         service.setClockPaused(false);
+        try service.advanceTo(.{ .milliseconds = 60_000 });
         initial = try T.job(game, .{ .world_session = service.world_session, .id = 1 }, 1);
         try std.testing.expectEqual(.accepted_change, game.regional_jobs.jobs.get(initial.identity).?.first_seen);
         try std.testing.expectEqual(.accepted, initial.status);
@@ -14470,6 +14479,7 @@ test "regional construction Game distinguishes leaving interest from support can
     try T.ready(game, T.source_coords);
     try T.ready(leaving, T.target_coords);
     service.setClockPaused(false);
+    try service.advanceTo(.{ .milliseconds = 60_000 });
     const accepted = try T.job(game, .{ .world_session = service.world_session, .id = 1 }, 1);
     try std.testing.expectEqualDeep(accepted, try T.job(leaving, accepted.identity, 1));
     try CargoGameTest.expectOnlyAt(game, .planks, CargoGameTest.center(accepted.work.construction.pickup));
