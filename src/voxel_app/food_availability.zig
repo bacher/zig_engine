@@ -22,10 +22,22 @@ pub const Work = struct {
     kind: Kind,
 };
 
-const Watch = struct {
+const LocationKey = struct {
+    work: Work,
     shape: coverage.Shape,
+};
+
+const Location = struct {
+    key: LocationKey,
     chunks: zones.ChunkIterator,
     shortage: ?payment.Shortage,
+    previous: ?*Location = null,
+    next: ?*Location = null,
+};
+
+const Watch = struct {
+    first_location: *Location,
+    last_location: *Location,
     queued: bool = false,
     previous: ?Work = null,
     next: ?Work = null,
@@ -33,7 +45,8 @@ const Watch = struct {
 
 pub const State = struct {
     watchers: std.AutoHashMapUnmanaged(Work, Watch) = .empty,
-    by_chunk: std.AutoHashMapUnmanaged(coverage.Cell, std.ArrayList(Work)) = .empty,
+    locations: std.AutoHashMapUnmanaged(LocationKey, *Location) = .empty,
+    by_chunk: std.AutoHashMapUnmanaged(coverage.Cell, std.ArrayList(*Location)) = .empty,
     first: ?Work = null,
     last: ?Work = null,
 
@@ -41,26 +54,31 @@ pub const State = struct {
         var buckets = self.by_chunk.valueIterator();
         while (buckets.next()) |bucket| bucket.deinit(allocator);
         self.by_chunk.deinit(allocator);
+        var locations = self.locations.valueIterator();
+        while (locations.next()) |location| allocator.destroy(location.*);
+        self.locations.deinit(allocator);
         self.watchers.deinit(allocator);
         self.* = .{};
     }
 
     pub fn estimatedOwnedBytes(self: *const State) usize {
         var bytes = @as(usize, self.watchers.capacity()) * (@sizeOf(Work) + @sizeOf(Watch) + 1) +
-            @as(usize, self.by_chunk.capacity()) * (@sizeOf(coverage.Cell) + @sizeOf(std.ArrayList(Work)) + 1);
+            @as(usize, self.locations.capacity()) * (@sizeOf(LocationKey) + @sizeOf(*Location) + 1) +
+            @as(usize, self.locations.count()) * @sizeOf(Location) +
+            @as(usize, self.by_chunk.capacity()) * (@sizeOf(coverage.Cell) + @sizeOf(std.ArrayList(*Location)) + 1);
         var buckets = self.by_chunk.valueIterator();
-        while (buckets.next()) |bucket| bytes += bucket.capacity * @sizeOf(Work);
+        while (buckets.next()) |bucket| bytes += bucket.capacity * @sizeOf(*Location);
         return bytes;
     }
 
     pub fn set(self: *State, allocator: std.mem.Allocator, world_size: coverage.Cell, work: Work, shape: coverage.Shape, reason: ?payment.Shortage) !void {
-        const existing = self.watchers.getPtr(work);
-        if (existing) |watch| {
-            if (std.meta.eql(watch.shape, shape)) {
-                watch.shortage = reason;
-                return;
-            }
-        } else try self.watchers.ensureUnusedCapacity(allocator, 1);
+        const location_key: LocationKey = .{ .work = work, .shape = shape };
+        if (self.locations.get(location_key)) |location| {
+            location.shortage = reason;
+            return;
+        }
+        try self.locations.ensureUnusedCapacity(allocator, 1);
+        if (!self.watchers.contains(work)) try self.watchers.ensureUnusedCapacity(allocator, 1);
 
         const touched = shape.chunks(world_size);
         var chunks = touched;
@@ -74,33 +92,53 @@ pub const State = struct {
             try bucket.value_ptr.ensureUnusedCapacity(allocator, 1);
         }
 
+        const location = try allocator.create(Location);
+        location.* = .{ .key = location_key, .chunks = touched, .shortage = reason };
+        self.locations.putAssumeCapacityNoClobber(location_key, location);
+        const result = self.watchers.getOrPutAssumeCapacity(work);
+        const watch = result.value_ptr;
+        if (result.found_existing) {
+            watch.last_location.next = location;
+            location.previous = watch.last_location;
+            watch.last_location = location;
+        } else watch.* = .{ .first_location = location, .last_location = location };
+
         chunks = touched;
-        while (chunks.next()) |key| self.by_chunk.getPtr(key).?.appendAssumeCapacity(work);
-        if (existing) |watch| {
-            self.removeReferences(allocator, work, watch.chunks);
-            watch.shape = shape;
-            watch.chunks = touched;
-            watch.shortage = reason;
-        } else self.watchers.putAssumeCapacity(work, .{ .shape = shape, .chunks = touched, .shortage = reason });
+        while (chunks.next()) |key| self.by_chunk.getPtr(key).?.appendAssumeCapacity(location);
     }
 
     pub fn remove(self: *State, allocator: std.mem.Allocator, work: Work) void {
-        const watch = self.watchers.getPtr(work) orelse return;
-        self.unlink(watch);
-        self.removeReferences(allocator, work, watch.chunks);
-        _ = self.watchers.remove(work);
+        while (self.watchers.getPtr(work)) |watch| self.removeLocation(allocator, watch.first_location);
     }
 
-    fn removeReferences(self: *State, allocator: std.mem.Allocator, work: Work, touched: zones.ChunkIterator) void {
-        var chunks = touched;
+    pub fn removeAt(self: *State, allocator: std.mem.Allocator, work: Work, shape: coverage.Shape) void {
+        const location = self.locations.get(.{ .work = work, .shape = shape }) orelse return;
+        self.removeLocation(allocator, location);
+    }
+
+    fn removeLocation(self: *State, allocator: std.mem.Allocator, location: *Location) void {
+        const work = location.key.work;
+        const watch = self.watchers.getPtr(work).?;
+        if (location.previous == null and location.next == null) {
+            self.unlink(watch);
+            _ = self.watchers.remove(work);
+        } else {
+            if (location.previous) |before| {
+                before.next = location.next;
+            } else watch.first_location = location.next.?;
+            if (location.next) |after| {
+                after.previous = location.previous;
+            } else watch.last_location = location.previous.?;
+        }
+        var chunks = location.chunks;
         while (chunks.next()) |key| {
             const bucket = self.by_chunk.getPtr(key).?;
-            const index = for (bucket.items, 0..) |entry, index| {
-                if (std.meta.eql(entry, work)) break index;
-            } else unreachable;
+            const index = std.mem.indexOfScalar(*Location, bucket.items, location).?;
             _ = bucket.swapRemove(index);
             self.removeEmptyChunk(allocator, key);
         }
+        _ = self.locations.remove(location.key);
+        allocator.destroy(location);
     }
 
     fn removeEmptyChunk(self: *State, allocator: std.mem.Allocator, key: coverage.Cell) void {
@@ -115,9 +153,10 @@ pub const State = struct {
         var chunks = source.nearbyChunks(world_size);
         while (chunks.next()) |key| {
             const bucket = self.by_chunk.get(key) orelse continue;
-            for (bucket.items) |work| {
+            for (bucket.items) |location| {
+                const work = location.key.work;
                 const watch = self.watchers.getPtr(work).?;
-                if (watch.queued or !source.covers(world_size[0], watch.shape)) continue;
+                if (watch.queued or !source.covers(world_size[0], location.key.shape)) continue;
                 watch.queued = true;
                 watch.previous = self.last;
                 if (self.last) |last| {
@@ -140,7 +179,12 @@ pub const State = struct {
 
     pub fn shortage(self: *const State, work: Work) ?payment.Shortage {
         const watch = self.watchers.get(work) orelse return null;
-        return watch.shortage;
+        return watch.first_location.shortage;
+    }
+
+    pub fn shortageAt(self: *const State, work: Work, shape: coverage.Shape) ?payment.Shortage {
+        const location = self.locations.get(.{ .work = work, .shape = shape }) orelse return null;
+        return location.shortage;
     }
 
     fn unlink(self: *State, watch: *Watch) void {
@@ -179,6 +223,7 @@ test "local food wakeups use exact coverage and coalesce changes by job lifetime
     try std.testing.expectEqual(quarry, state.pop().?);
     try std.testing.expect(!state.ready());
 
+    state.remove(allocator, quarry);
     try state.set(allocator, size, quarry, .point(.{ 96, 34, 64 }), reason);
     state.changed(size, .point(.{ 6, 34, 64 }));
     try std.testing.expectEqual(null, state.pop());
@@ -186,4 +231,36 @@ test "local food wakeups use exact coverage and coalesce changes by job lifetime
     try std.testing.expect(state.pop() != null);
     try std.testing.expect(state.pop() != null);
     try std.testing.expectEqual(null, state.pop());
+}
+
+test "one food turn retains independent pickup locations across replenishment and success" {
+    const allocator = std.testing.allocator;
+    const size: coverage.Cell = .{ 384, 160, 128 };
+    const site: Work = .{ .object = .{ .world_session = 1, .kind = .construction, .id = 1, .lifetime = 1 }, .kind = .construction };
+    const west: coverage.Shape = .point(.{ 5, 50, 50 });
+    const east: coverage.Shape = .point(.{ 160, 50, 50 });
+    const west_reason: payment.Shortage = .{ .cost = .{ .labor = 20, .delivery = 40 }, .available = 30 };
+    const east_reason: payment.Shortage = .{ .cost = .{ .labor = 20, .delivery = 70 }, .available = 50 };
+
+    var state: State = .{};
+    defer state.deinit(allocator);
+    try state.set(allocator, size, site, west, west_reason);
+    try state.set(allocator, size, site, east, east_reason);
+    try std.testing.expectEqual(west_reason, state.shortage(site));
+    try std.testing.expectEqual(east_reason, state.shortageAt(site, east));
+
+    state.changed(size, west);
+    state.changed(size, east);
+    try std.testing.expectEqual(site, state.pop().?);
+    try std.testing.expect(!state.ready());
+
+    state.removeAt(allocator, site, west);
+    try std.testing.expectEqual(east_reason, state.shortage(site));
+    state.changed(size, west);
+    try std.testing.expect(!state.ready());
+    state.changed(size, east);
+    try std.testing.expectEqual(site, state.pop().?);
+    state.remove(allocator, site);
+    try std.testing.expectEqual(0, state.locations.count());
+    try std.testing.expectEqual(0, state.by_chunk.count());
 }

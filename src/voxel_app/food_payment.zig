@@ -217,8 +217,8 @@ pub const Plan = struct {
         };
     }
 
-    /// Same authoritative turn as validation; all remaining commits are
-    /// infallible. A cargo origin's debit already includes its intended load.
+    /// Commit in the same authoritative turn as validation, after all fallible
+    /// preparation. A cargo origin's debit already includes its intended load.
     pub fn commit(self: Plan, warehouses: *storage.State, baskets: *gatherers.State) void {
         for (self.debits.items) |debit| switch (debit.source) {
             .warehouse => |id| {

@@ -602,8 +602,10 @@ covers transfer rejection, command replay, save and reopen, and expiry publicati
 The service indexes food waits by payment shape. A harvest or deposit queues
 only overlapping waits, coalesces repeated notifications and rechecks at most
 128 queued wakes per executor turn. The notification visits references in the
-source's covered chunks. A shortage retains the proposed labor and delivery
-cost and the combined available units for later display.
+source's covered chunks. A site or bench can have several payment locations
+and keeps its remaining watches after a successful start. A shortage retains
+the proposed labor and delivery cost and the combined available units for later
+display.
 
 Material arbitration selects its claimant before the food turn. A claimant
 that cannot pay releases its provisional material offer and retains its wait

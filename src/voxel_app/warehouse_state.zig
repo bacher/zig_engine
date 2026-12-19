@@ -715,7 +715,7 @@ pub const State = struct {
     }
 
     /// Automatic admission composes current neighbor/fill policy with the same
-    /// one-block timed ledger transition. Preparation never activates a pair.
+    /// one-block timed ledger transition. Preparation only reserves capacity.
     pub fn prepareBalancedWarehouseHaulDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source_id: Identity, destination_id: Identity, material: BlockType, dispatch_ms: u64) Error!deliveries.Delivery {
         return self.prepareBalancedWarehouseHaul(allocator, id, source_id, destination_id, material, dispatch_ms, null);
     }
@@ -753,8 +753,6 @@ pub const State = struct {
         if (decision.after_dispatch == .active) {
             const first = self.get(pair.first).?;
             const second = self.get(pair.second).?;
-            if (self.balance_state.configuration(first.identity) != first.balance_configuration_revision) self.balance_state.clearEndpoint(first.identity, first.balance_configuration_revision);
-            if (self.balance_state.configuration(second.identity) != second.balance_configuration_revision) self.balance_state.clearEndpoint(second.identity, second.balance_configuration_revision);
             try self.balance_state.prepare(allocator, pair, first.balance_configuration_revision, second.balance_configuration_revision);
         }
         return delivery;
@@ -767,6 +765,11 @@ pub const State = struct {
         if (source.role != .normal or destination.role != .normal or source.active == 0) return;
         const pair = balance_pairs.Pair.init(source.identity, destination.identity);
         if (balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), .active).retained == .active) {
+            for ([_]Record{ source, destination }) |record| {
+                if (self.balance_state.configuration(record.identity) != record.balance_configuration_revision) {
+                    self.balance_state.clearEndpoint(record.identity, record.balance_configuration_revision);
+                }
+            }
             self.balance_state.activateAssumeCapacity(pair, if (pair.first.eql(source.identity)) .first_to_second else .second_to_first);
         } else self.balance_state.clearPair(pair);
     }

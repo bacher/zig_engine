@@ -68,6 +68,15 @@ pub const State = struct {
         } else self.park(work);
     }
 
+    /// Remember a blocked route without hiding an earlier feasible route for
+    /// the same work kind. Park the ready offer only after revalidating it.
+    pub fn remember(self: *State, allocator: std.mem.Allocator, work: Work) !void {
+        if (self.entries.getPtr(work.object)) |entry| {
+            if (entry.offers[@backingInt(work.kind)] != 0) return;
+        }
+        try self.offer(allocator, work, false);
+    }
+
     pub fn first(self: *const State) ?Work {
         return if (self.heap.items.len == 0) null else self.get(self.heap.items[0]);
     }
@@ -180,6 +189,7 @@ test "food turns let one object offer several work kinds without taking several 
     try turns.offer(allocator, bench, true);
     try turns.offer(allocator, outbound, true);
     try turns.offer(allocator, later, true);
+    try turns.remember(allocator, bench);
     try std.testing.expectEqual(bench, turns.first().?);
     turns.park(bench);
     try std.testing.expectEqual(outbound, turns.first().?);
