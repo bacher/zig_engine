@@ -73,6 +73,8 @@ const Target = struct {
     failure: ?anyerror = null,
     opportunity_previous: u32 = nil,
     opportunity_next: u32 = nil,
+    food_source_id: u64 = 0,
+    food_source_lifetime: u64 = 0,
 };
 const Site = struct {
     identity: jobs.Identity,
@@ -138,6 +140,7 @@ const Source = struct {
     wake_until: usize = 0,
     wake_again: bool = false,
     graph_next: bool = true,
+    food_through: u64 = 0,
     queue: enum { idle, ready, retry } = .idle,
     previous: u32 = nil,
     next: u32 = nil,
@@ -297,6 +300,7 @@ pub const Scheduler = struct {
             source.wake_cursor = 0;
             source.wake_until = 0;
             source.wake_again = false;
+            source.food_through = 0;
         }
         if (source.available() and (!was_available or before.?.material != record.material or record.stock > before.?.stock)) {
             if (source.wake_cursor < source.wake_until) source.wake_again = true else {
@@ -400,9 +404,17 @@ pub const Scheduler = struct {
         const site = &self.sites.items[slot];
         if (site.identity.id != id or site.complete or site.retired or site.full or site.queue == .capacity or
             storage.construction_work.count(site.identity) >= jobs.slotLimit(site.size)) return .skipped;
-        const ordinal = site.opportunities[materialIndex(record.material)].head;
-        if (ordinal == nil) return .skipped;
-        const ref = (@as(u64, slot) << 32) | ordinal;
+        const material = materialIndex(record.material);
+        const ordinal = site.opportunities[material].head;
+        // A local food wake makes the retained queue head eligible for this
+        // source's rotation before its own site turn moves it to ready.
+        const food_head = site.food[material].head;
+        const ref = if (ordinal != nil)
+            (@as(u64, slot) << 32) | ordinal
+        else if (food_head != none and self.target(food_head).serial <= @max(site.food_through[material], source.food_through))
+            food_head
+        else
+            return .skipped;
         return .{ .candidate = .{ .start = .{ .id = storage.delivery_state.next_id, .source = record.identity, .site = site.identity, .cell_index = self.target(ref).index }, .target_ref = ref } };
     }
 
@@ -416,7 +428,7 @@ pub const Scheduler = struct {
         const site = &self.sites.items[slot];
         if (!site.identity.eql(candidate.start.site) or ordinal >= site.discovered or site.targets[ordinal].index != candidate.start.cell_index) return result;
         self.stats.attempts +|= 1;
-        const applied = self.applyAttempt(a, candidate.target_ref, result);
+        const applied = self.applyAttempt(a, candidate.target_ref, candidate.start.source, result);
         if (result != .capacity) self.refreshSite(slot);
         return applied;
     }
@@ -430,7 +442,11 @@ pub const Scheduler = struct {
             site.complete or site.retired or site.full or site.queue == .capacity or
             storage.construction_work.count(site.identity) >= jobs.slotLimit(site.size)) return false;
         const entry = &site.targets[ordinal];
-        if (entry.wait != .ready and entry.wait != .stock) return false;
+        if (entry.wait != .ready and entry.wait != .stock) {
+            const source_slot = self.by_source.get(candidate.start.source.id) orelse return false;
+            const through = @max(site.food_through[materialIndex(entry.material)], self.sources[source_slot].food_through);
+            if (entry.wait != .food or entry.serial > through) return false;
+        }
         const source = storage.get(candidate.start.source) orelse return false;
         if (!source.enabled or source.stock == 0 or source.material != entry.material or
             !geometry.inSupplyRange(storage.world_size, site.bounds, source.geometry)) return false;
@@ -542,6 +558,7 @@ pub const Scheduler = struct {
         }
         if (was_failed and self.failed.getPtr(entry.dependency).?.queue.head == none) self.reportDependency(entry.dependency, false);
         entry.wait = wait;
+        if (wait != .food) entry.food_source_id = 0;
         entry.previous = none;
         entry.next = none;
         if (self.queueFor(ref)) |queue| {
@@ -570,7 +587,7 @@ pub const Scheduler = struct {
 
     /// The immutable per-chunk target indexes locate a discovered entry without
     /// a site scan. Undiscovered cells already have an initial processing turn.
-    fn reference(self: *Scheduler, instance: runtime.Instance, index: u32, chunk: u32) ?u64 {
+    fn reference(self: *const Scheduler, instance: runtime.Instance, index: u32, chunk: u32) ?u64 {
         const slot = self.by_site.get(instance.id) orelse return null;
         const site = &self.sites.items[slot];
         if (site.complete) return null;
@@ -588,9 +605,56 @@ pub const Scheduler = struct {
 
     pub fn neighborChanged(self: *Scheduler, instance: runtime.Instance, index: u32, chunk: u32) void {
         const ref = self.reference(instance, index, chunk) orelse return;
-        if (self.target(ref).wait != .support) return;
+        const wait = self.target(ref).wait;
+        if (wait != .support and wait != .food) return;
         self.moveTarget(ref, .ready);
         self.refreshSite(@intCast(ref >> 32));
+    }
+
+    pub fn targetWaitingForFood(self: *const Scheduler, instance: runtime.Instance, index: u32, chunk: u32) bool {
+        const ref = self.reference(instance, index, chunk) orelse return false;
+        return self.sites.items[@intCast(ref >> 32)].targets[@as(u32, @truncate(ref))].wait == .food;
+    }
+
+    pub const FoodWaitCursor = struct {
+        material: usize = 0,
+        next: u64 = none,
+        serial: u64 = 0,
+    };
+    pub const FoodWaitCandidate = struct {
+        index: u32,
+        material: Material,
+        source: jobs.Identity,
+    };
+    pub const FoodWaitStep = union(enum) { pending, done, candidate: FoodWaitCandidate };
+
+    /// Find another real shortage when the selected target no longer waits.
+    /// Each step reads at most one entry from a material's existing food queue.
+    pub fn stepFoodWait(self: *const Scheduler, object: jobs.Identity, cursor: *FoodWaitCursor) FoodWaitStep {
+        const slot = self.by_site.get(object.id) orelse return .done;
+        const site = &self.sites.items[slot];
+        if (!site.identity.eql(object) or site.complete or cursor.material >= material_count) return .done;
+        const ref = if (cursor.next != none) current: {
+            const saved = site.targets[@as(u32, @truncate(cursor.next))];
+            if (saved.wait == .food and saved.serial == cursor.serial) break :current cursor.next;
+            break :current site.food[cursor.material].head;
+        } else site.food[cursor.material].head;
+        if (ref == none) {
+            cursor.material += 1;
+            cursor.next = none;
+            return .pending;
+        }
+        const target_entry = site.targets[@as(u32, @truncate(ref))];
+        cursor.next = target_entry.next;
+        if (cursor.next != none) {
+            cursor.serial = site.targets[@as(u32, @truncate(cursor.next))].serial;
+        } else cursor.material += 1;
+        if (target_entry.food_source_id == 0) return .pending;
+        return .{ .candidate = .{
+            .index = target_entry.index,
+            .material = target_entry.material,
+            .source = .{ .world_session = object.world_session, .kind = .warehouse, .id = target_entry.food_source_id, .lifetime = target_entry.food_source_lifetime },
+        } };
     }
 
     pub fn targetChanged(self: *Scheduler, instance: runtime.Instance, index: u32, chunk: u32, fulfilled: bool) void {
@@ -627,6 +691,16 @@ pub const Scheduler = struct {
         if (!site.identity.eql(identity)) return;
         for (0..material_count) |material| site.wakeFoodMaterial(material, self.serial);
         self.refreshSite(slot);
+    }
+
+    pub fn foodStockChanged(self: *Scheduler, source: jobs.Identity) void {
+        if (self.by_source.get(source.id)) |slot| {
+            const entry = &self.sources[slot];
+            if (entry.record != null and entry.record.?.identity.eql(source)) entry.food_through = self.serial;
+        }
+        if (self.stock_verifier) |verifier| {
+            if (verifier.candidate.start.source.eql(source)) self.stock_verifier = null;
+        }
     }
 
     pub fn foodTurnRunnable(self: *const Scheduler, identity: jobs.Identity) bool {
@@ -946,10 +1020,10 @@ pub const Scheduler = struct {
         const result: Attempt = start(context, request);
         site.pending_stock = if (result == .stock_pending) .{ .target_ref = ref, .source = source } else null;
         if (result != .stock_pending and result != .stock_dispatched and result != .stock_reselect) self.stats.attempts +|= 1;
-        return self.applyAttempt(a, ref, result);
+        return self.applyAttempt(a, ref, source, result);
     }
 
-    fn applyAttempt(self: *Scheduler, a: std.mem.Allocator, ref: u64, result: Attempt) Attempt {
+    fn applyAttempt(self: *Scheduler, a: std.mem.Allocator, ref: u64, source: jobs.Identity, result: Attempt) Attempt {
         const slot: u32 = @intCast(ref >> 32);
         const site = &self.sites.items[slot];
         const entry = self.target(ref);
@@ -966,7 +1040,11 @@ pub const Scheduler = struct {
                 site.awake.unset(materialIndex(entry.material));
             },
             .no_slot => site.full = true,
-            .no_food, .food_pending => self.moveTarget(ref, .food),
+            .no_food, .food_pending => {
+                entry.food_source_id = if (result == .no_food) source.id else 0;
+                entry.food_source_lifetime = source.lifetime;
+                self.moveTarget(ref, .food);
+            },
             .capacity => {
                 self.stats.capacity_blocks +|= 1;
                 self.moveSite(slot, .capacity);

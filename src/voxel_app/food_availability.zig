@@ -6,6 +6,9 @@ const coverage = @import("food_coverage.zig");
 const payment = @import("food_payment.zig");
 const zones = @import("extraction_zone.zig");
 const Identity = @import("construction_state.zig").Identity;
+const BlockType = @import("engine").voxel_chunk.BlockType;
+const RecipeId = @import("workbench_production.zig").RecipeId;
+const food_freight = @import("food_freight.zig");
 
 pub const Work = struct {
     pub const Kind = enum {
@@ -22,6 +25,25 @@ pub const Work = struct {
     kind: Kind,
 };
 
+pub const Route = struct { warehouse: Identity, material: BlockType };
+
+/// A location is a wake target. An operation records the particular candidate
+/// that reached payment there, so inspection can confirm it is still pending.
+pub const Operation = union(Work.Kind) {
+    quarry: struct { cell: coverage.Cell, route: Route },
+    construction: struct { cell: coverage.Cell, index: u32, route: Route },
+    warehouse_haul: struct { route: Route, topology: ?u64 },
+    workbench_batch: RecipeId,
+    workbench_inbound: Route,
+    workbench_outbound: Route,
+    food_freight: food_freight.Offer,
+};
+
+pub const Pending = struct {
+    shortage: ?payment.Shortage,
+    operation: Operation,
+};
+
 const LocationKey = struct {
     work: Work,
     shape: coverage.Shape,
@@ -30,7 +52,8 @@ const LocationKey = struct {
 const Location = struct {
     key: LocationKey,
     chunks: zones.ChunkIterator,
-    shortage: ?payment.Shortage,
+    pending: ?Pending,
+    last_change: u64 = 0,
     previous: ?*Location = null,
     next: ?*Location = null,
 };
@@ -49,6 +72,7 @@ pub const State = struct {
     by_chunk: std.AutoHashMapUnmanaged(coverage.Cell, std.ArrayList(*Location)) = .empty,
     first: ?Work = null,
     last: ?Work = null,
+    change_serial: u64 = 0,
 
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
         var buckets = self.by_chunk.valueIterator();
@@ -71,10 +95,10 @@ pub const State = struct {
         return bytes;
     }
 
-    pub fn set(self: *State, allocator: std.mem.Allocator, world_size: coverage.Cell, work: Work, shape: coverage.Shape, reason: ?payment.Shortage) !void {
+    pub fn set(self: *State, allocator: std.mem.Allocator, world_size: coverage.Cell, work: Work, shape: coverage.Shape, pending_work: ?Pending) !void {
         const location_key: LocationKey = .{ .work = work, .shape = shape };
         if (self.locations.get(location_key)) |location| {
-            location.shortage = reason;
+            location.pending = pending_work;
             return;
         }
         try self.locations.ensureUnusedCapacity(allocator, 1);
@@ -93,7 +117,7 @@ pub const State = struct {
         }
 
         const location = try allocator.create(Location);
-        location.* = .{ .key = location_key, .chunks = touched, .shortage = reason };
+        location.* = .{ .key = location_key, .chunks = touched, .pending = pending_work };
         self.locations.putAssumeCapacityNoClobber(location_key, location);
         const result = self.watchers.getOrPutAssumeCapacity(work);
         const watch = result.value_ptr;
@@ -149,14 +173,24 @@ pub const State = struct {
     }
 
     pub fn changed(self: *State, world_size: coverage.Cell, source: coverage.Shape) void {
+        self.changedNotify(world_size, source, {}, ignoreChange);
+    }
+
+    fn ignoreChange(_: void, _: Work, _: Operation) void {}
+
+    pub fn changedNotify(self: *State, world_size: coverage.Cell, source: coverage.Shape, context: anytype, comptime notify: anytype) void {
         if (self.watchers.count() == 0) return;
+        self.change_serial +%= 1;
         var chunks = source.nearbyChunks(world_size);
         while (chunks.next()) |key| {
             const bucket = self.by_chunk.get(key) orelse continue;
             for (bucket.items) |location| {
+                if (location.last_change == self.change_serial or !source.covers(world_size[0], location.key.shape)) continue;
+                location.last_change = self.change_serial;
                 const work = location.key.work;
+                if (location.pending) |job| notify(context, work, job.operation);
                 const watch = self.watchers.getPtr(work).?;
-                if (watch.queued or !source.covers(world_size[0], location.key.shape)) continue;
+                if (watch.queued) continue;
                 watch.queued = true;
                 watch.previous = self.last;
                 if (self.last) |last| {
@@ -179,12 +213,37 @@ pub const State = struct {
 
     pub fn shortage(self: *const State, work: Work) ?payment.Shortage {
         const watch = self.watchers.get(work) orelse return null;
-        return watch.first_location.shortage;
+        return if (watch.first_location.pending) |job| job.shortage else null;
     }
 
     pub fn shortageAt(self: *const State, work: Work, shape: coverage.Shape) ?payment.Shortage {
         const location = self.locations.get(.{ .work = work, .shape = shape }) orelse return null;
-        return location.shortage;
+        return if (location.pending) |job| job.shortage else null;
+    }
+
+    pub const PendingIterator = struct {
+        location: ?*const Location,
+
+        pub fn next(self: *PendingIterator) ?struct { shape: coverage.Shape, job: Pending } {
+            while (self.location) |location| {
+                self.location = location.next;
+                if (location.pending) |job| return .{ .shape = location.key.shape, .job = job };
+            }
+            return null;
+        }
+    };
+
+    pub fn pending(self: *const State, work: Work) PendingIterator {
+        const watch = self.watchers.get(work) orelse return .{ .location = null };
+        return .{ .location = watch.first_location };
+    }
+
+    /// Leave the spatial wake in place for sibling routes. Payment can clear
+    /// the accepted operation's reason even if several routes share this shape.
+    pub fn clearShortageAt(self: *State, work: Work, shape: coverage.Shape, operation: Operation) void {
+        const location = self.locations.get(.{ .work = work, .shape = shape }) orelse return;
+        const blocked = if (location.pending) |*pending_work| pending_work else return;
+        if (std.meta.eql(blocked.operation, operation)) blocked.shortage = null;
     }
 
     fn unlink(self: *State, watch: *Watch) void {
@@ -208,10 +267,12 @@ test "local food wakeups use exact coverage and coalesce changes by job lifetime
     const bench: Work = .{ .object = .{ .world_session = 1, .kind = .workbench, .id = 1, .lifetime = 1 }, .kind = .workbench_batch };
     const freight: Work = .{ .object = bench.object, .kind = .workbench_outbound };
     const reason: payment.Shortage = .{ .cost = .{ .labor = 30, .delivery = 40 }, .available = 55 };
+    const route: Route = .{ .warehouse = .{ .world_session = 1, .kind = .warehouse, .id = 1, .lifetime = 1 }, .material = .crushed_stone };
+    const job: Pending = .{ .shortage = reason, .operation = .{ .quarry = .{ .cell = .{ 2, 31, 64 }, .route = route } } };
 
     var state: State = .{};
     defer state.deinit(allocator);
-    try state.set(allocator, size, quarry, .quarry(.{ .min = .{ 243, 31, 63 }, .size = .{ 20, 4, 2 } }), reason);
+    try state.set(allocator, size, quarry, .quarry(.{ .min = .{ 243, 31, 63 }, .size = .{ 20, 4, 2 } }), job);
     try state.set(allocator, size, bench, .point(.{ 67, 34, 64 }), null);
     try state.set(allocator, size, freight, .point(.{ 65, 34, 64 }), null);
     try std.testing.expectEqual(reason, state.shortage(quarry));
@@ -224,7 +285,7 @@ test "local food wakeups use exact coverage and coalesce changes by job lifetime
     try std.testing.expect(!state.ready());
 
     state.remove(allocator, quarry);
-    try state.set(allocator, size, quarry, .point(.{ 96, 34, 64 }), reason);
+    try state.set(allocator, size, quarry, .point(.{ 96, 34, 64 }), job);
     state.changed(size, .point(.{ 6, 34, 64 }));
     try std.testing.expectEqual(null, state.pop());
     state.changed(size, .point(.{ 67, 34, 64 }));
@@ -241,11 +302,13 @@ test "one food turn retains independent pickup locations across replenishment an
     const east: coverage.Shape = .point(.{ 160, 50, 50 });
     const west_reason: payment.Shortage = .{ .cost = .{ .labor = 20, .delivery = 40 }, .available = 30 };
     const east_reason: payment.Shortage = .{ .cost = .{ .labor = 20, .delivery = 70 }, .available = 50 };
+    const west_route: Route = .{ .warehouse = .{ .world_session = 1, .kind = .warehouse, .id = 1, .lifetime = 1 }, .material = .stone };
+    const east_route: Route = .{ .warehouse = .{ .world_session = 1, .kind = .warehouse, .id = 2, .lifetime = 2 }, .material = .stone };
 
     var state: State = .{};
     defer state.deinit(allocator);
-    try state.set(allocator, size, site, west, west_reason);
-    try state.set(allocator, size, site, east, east_reason);
+    try state.set(allocator, size, site, west, .{ .shortage = west_reason, .operation = .{ .construction = .{ .cell = .{ 60, 50, 50 }, .index = 0, .route = west_route } } });
+    try state.set(allocator, size, site, east, .{ .shortage = east_reason, .operation = .{ .construction = .{ .cell = .{ 61, 50, 50 }, .index = 1, .route = east_route } } });
     try std.testing.expectEqual(west_reason, state.shortage(site));
     try std.testing.expectEqual(east_reason, state.shortageAt(site, east));
 

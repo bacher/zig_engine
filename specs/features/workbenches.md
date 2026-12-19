@@ -52,8 +52,8 @@ in the warehouse-balancing feature were specified for transfers **between wareho
   a member, supplies the last missing floor cell or clears an obstruction, including one
   in the upper front row. R13 covers candidates inside a construction site. A miniature,
   an unconfirmed edit and warehouse cargo cannot complete a pattern.
-  Under the planned [food rules](food.md#food-and-storage), expiry of a placed
-  food crate counts as clearing an obstruction even when nobody observes the area.
+  Expiry of a placed food crate counts as clearing an obstruction even when
+  nobody observes the area. [Food storage rules](food.md#food-and-storage)
   In a readable save from before workbenches, an existing pattern stays ordinary
   terrain when the world opens or its chunks load. A committed edit to its members,
   required floor or clearance triggers a local check of the resulting pattern.
@@ -127,8 +127,8 @@ in the warehouse-balancing feature were specified for transfers **between wareho
   kinds on either side. Durations use the common world clock.
   Player-started batches use the player duration. Automatic batches take three times as long.
   The listed food is the NPC production cost per batch, separate from transport costs.
-  Food is unlimited for workbench production in the first release, so every NPC batch
-  satisfies its food prerequisite.
+  NPC batches debit local food at the middle plank at acceptance. A player batch
+  uses no food. [Food payment rules](food.md#payment-and-scheduling)
 
   | Input | Output | Player | NPC | NPC food |
   | --- | --- | ---: | ---: | ---: |
@@ -137,8 +137,10 @@ in the warehouse-balancing feature were specified for transfers **between wareho
   | 1 clay | 1 cement | 10 s | 30 s | 50 |
   | 3 crushed stone + 1 cement | 4 plain concrete | 60 s | 180 s | 200 |
   | 1 block of planks | 4 pallets | 10 s | 30 s | 50 |
+  | 1 block of planks | 1 basket | 10 s | 30 s | 50 |
 
-  [Hand crafting](hand-crafting.md) makes one pallet from one block of planks in 10 s.
+  By hand, one block of planks makes one pallet in 10 s or one basket in 20 s.
+  [Hand crafting](hand-crafting.md)
 - **R6. Input capacity.** Apply the same limits to a manual deposit and a promised
   delivery. For each ingredient, projected stock counts units present plus all accepted
   inbound cargo. Test the proposed addition against this projection before accepting it.
@@ -205,9 +207,9 @@ in the warehouse-balancing feature were specified for transfers **between wareho
   Both freight directions use the construction haul calculation. Measure displacement
   from pickup to drop-off in blocks, with the shortest wrapped X displacement and
   positive `dz` uphill. The trip takes `(abs(dx) + abs(dy) + 2 * abs(dz)) * 0.5`
-  world seconds and costs `(abs(dx) + abs(dy) + abs(dz) * (dz > 0 ? 5 : 2)) * 10`
-  food. Charge transport per accepted trip and NPC production once per accepted
-  batch. Food is unlimited for both in the first release.
+  world seconds and costs `2 * (abs(dx) + abs(dy)) + 10 * max(dz, 0) + 4 * max(-dz, 0)`
+  food. Pay each trip at its sender, using the warehouse body for inbound freight
+  and the middle plank for outbound freight. Pay NPC production separately.
   [Travel time and food](../../docs/simulation-notes.md#extraction-duration-travel-and-food)
 
   When a workbench competes to fill a warehouse's last missing unit, compare ready
@@ -272,12 +274,10 @@ in the warehouse-balancing feature were specified for transfers **between wareho
 
 ## Clarifications
 
-- **Q1. Food availability in the first release (resolved).** With unlimited food,
-  `Work one batch` is unavailable in ordinary play. Verify the manual start in game
-  once finite food is introduced. AC10 describes the food-shortage scenario.
-  The approved [food extension](food.md) adds one plank → one basket (10 s player,
-  30 s NPC, 50 food). It activates local payment at the middle plank for production
-  and outbound freight, and replaces the R9 travel multiplier with 2.
+- **Q1. Food availability (resolved).** An enabled, idle bench with present inputs
+  offers `Work one batch` when nearby food falls short of the selected NPC recipe
+  cost. The player starts one batch at player speed under R7. The next batch goes
+  through ordinary NPC admission. [Local food payment](food.md#payment-and-scheduling)
 - **Q2. Initial setup, recipe changes and dismantling (resolved).** R5 covers
   registration and first recipe selection. R4 and R11 cover pickup of leftovers,
   changing an existing recipe and dismantling.

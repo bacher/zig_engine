@@ -57,7 +57,7 @@ The subsystem documents describe the current implementation, extracted from exis
 | [Blueprint specification](specs/features/blueprints.md) | Capture/application, isolated and composed validation, five-neighbor assembly, and the 100×100×32 workload; see [implementation validation](docs/blueprints-validation.md). |
 | [Extraction zone specification](specs/features/resource-extraction-zones.md) | Quarry designation, automatic delivery, manual mining, streaming, and persistence. |
 | [Warehouse specification](specs/features/warehouses.md) | Pallet-storage behavior, implementation contracts, acceptance criteria, rendering choices and remaining validation. |
-| [Food specification](specs/features/food.md) | Approved design and implementation plan for gatherers, perishable stock, local NPC payment and food freight. The current game still uses unlimited food. |
+| [Food specification](specs/features/food.md) | Gatherers, perishable stock, local NPC payment and food freight. See the [acceptance evidence](docs/validation/food.md) and [workload measurements](docs/food-workloads.md). |
 | [Construction state ownership](specs/features/construction-state-ownership.md) | Core construction ownership and streaming implemented; spec partially complete pending broader performance validation. Warehouse integration extends the same state/capture boundary. Includes remaining follow-ups and evidence. |
 | [Packed blocks](docs/packed-blocks.md) | Reusable cube/irregular cargo rendering, collision, support and transfer contracts. |
 | [Multiblock structures](docs/multiblock-structures.md) | Shared vocabulary for registration, claims, lifecycle, and visual substitution. |
@@ -97,7 +97,7 @@ In player mode, inventory holds one block. Hold E or the left mouse button to ex
 
 Press F in ordinary player control to craft the carried block. A log offers one block of
 planks in 10 world seconds or one toolbox in 20. One block of planks makes one pallet in
-10 world seconds. Recipes wait for a newly acquired block to be confirmed. Selecting a
+10 world seconds or one basket in 20. Recipes wait for a newly acquired block to be confirmed. Selecting a
 recipe closes the dialog. You can keep walking, looking around and using the input while
 the long bottom bar advances.
 F reopens the active craft with its remaining time and **Cancel**. Cancellation discards
@@ -125,6 +125,14 @@ Toolbox is the sixteenth warehouse material. A toolbox is a solid red case that 
 recovered and stored. It needs an eligible floor directly below and supplies no structural
 support. See the [warehouse spec](specs/features/warehouses.md).
 
+Place a basket on real floor to start a gatherer's hut. Its first harvest takes 60 world
+seconds in temperate terrain without competing baskets. Right-click the basket to see stock,
+efficiency, progress and its local food coverage. Aim at the basket with empty hands and
+use Mouse1/E to take its food as one crate. A food warehouse also shows its exact stock and
+coverage. Food in crates, warehouses and stopped baskets spoils at common 30-second
+world-time boundaries. Stopped baskets and food warehouses still supply nearby work.
+[Food specification](specs/features/food.md)
+
 A workbench forms when two planks and a toolbox, in that order from the working aisle, have
 a clear 5×2×4 envelope and an eligible real floor under the full footprint. Right-click a member,
 display pallet or stored block within four metres to manage the bench. Choose a recipe and
@@ -134,17 +142,19 @@ between items. The debug spectator uses the usual instant remove/place controls 
 with the selected material for deposits.
 
 An enabled bench orders ingredients for one batch at a time from nearby warehouses and starts
-production once it has the ingredients. To try the full cycle, stock a nearby log warehouse,
-register another nearby warehouse with room for planks, and select the planks recipe at the
-bench. Two planks finish after 30 world seconds of production. The bench sends them out one
+production once it has the ingredients and can pay for work. To try the full cycle, stock a nearby
+log warehouse, register another nearby warehouse with room for planks, and select the planks
+recipe at the bench. Place a basket within food coverage of the log warehouse and bench.
+Two planks finish after 30 world seconds of production. The bench sends them out one
 block at a time, with at least one world second between departures. All three warehouse roles
 can supply ingredients or receive products, subject to available stock or demand.
 The pallet recipe makes four pallets from one block of planks in 10 world seconds for the
-player or 30 for an NPC. An NPC batch costs 50 food.
+player or 30 for an NPC. The basket recipe makes one basket in the same time.
+Either NPC batch costs 50 food.
 
 The menu shows buffer contents, recipe quantities and duration, batch progress, and any wait
-for enough output room. **Work one batch** requires player control and an NPC food shortage. NPC
-food is unlimited in ordinary play. **Stop** suspends new orders, batches and departures while
+for enough output room. **Work one batch** lets the player use the stocked bench when
+nearby food falls short of the NPC batch cost. **Stop** suspends new orders, batches and departures while
 accepted trips and batches finish. While stopped, take unused ingredients from the left buffer
 with empty hands. To change an existing recipe, empty the stopped bench's input and wait for
 accepted work to finish. To unregister it, also empty the output. Escape closes the menu.
@@ -156,7 +166,8 @@ Return to player mode with Q and right-click it to register an enabled warehouse
 quarry's yield: crushed stone for natural stone, or dirt for soil. Leave at least one active
 column and stock below its replenishment target of four items per active column. Press G to
 designate an eligible nearby quarry beside the warehouse, keeping its floor outside the
-quarry. Supply range is 100 m after whole-box compensation. The source disappears when
+quarry. Supply range is 100 m after whole-box compensation. Place a basket close enough
+to supply food to the quarry box, and wait for a harvest. The source disappears when
 the job starts. Once extraction finishes, a half-size cube of the yielded material flies
 straight to the warehouse. The cube can pass through terrain and disappears from view
 behind solid blocks. You can watch it from the middle of the route in player or spectator

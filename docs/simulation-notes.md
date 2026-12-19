@@ -35,11 +35,10 @@ completes the first prototype's software feedback scope in ordinary gameplay.
 NPC presentation remains deferred; representative mixed-economy and reference-PC
 acceptance remain under **SIM-02** and **SIM-03**.
 
-Food is always available and never depleted, with no dispenser or coverage prerequisite.
-Transport ignores terrain and uses the agreed direct-displacement time calculation;
-future movement is along axes without diagonals. Terrain-aware pathfinding and finite-food
-mechanics are later work. Production chains and automatic construction are outside this
-first scenario.
+Transport ignores terrain and uses the direct-displacement time calculation.
+The current simulation adds local food payment to this quarry scenario, automatic
+construction, workbench production and freight, and warehouse transfers.
+[Food specification](../specs/features/food.md)
 
 Save and load must work partway through extraction and partway through delivery. Restore
 the task's phase, assigned and actual start times, accepted schedule, cargo, paid status,
@@ -253,7 +252,7 @@ timestamps for client observation:
 
 | Timestamp | Effect |
 | --- | --- |
-| Dispatch | Charge operating costs and start carrying the material from the warehouse pickup cell. Food is unlimited in this version. |
+| Dispatch | Charge 20 food for installation plus the haul tariff at the sending warehouse. Start carrying the material from its pickup cell. |
 | Arrival | The worker reaches the target and starts mounting the block. Travel uses the agreed displacement and directional food formulas from pickup to target. |
 | Installation deadline | Three simulation seconds after arrival for every material. The executor can handle both phases with one deadline event. |
 
@@ -397,13 +396,14 @@ Logical inconsistency also does not permit memory races, torn reads of compound 
 
 ## Consume resources at start
 
-The current simulation treats food as unlimited while enforcing material, cargo and
-reservation accounting. The approved [food specification](../specs/features/food.md)
-introduces local payment without requiring a separate dispenser. At acceptance use
-food warehouses first, then baskets, nearest first within each group regardless of
-Stop or Enable. For food freight, set aside the intended load before counting local
-stock and use it last to cover any shortfall. Stop freezes gathering but allows
-basket exports. Stopped warehouses start no new journeys.
+Local coverage uses the closest points of the source and the operation, up to 60 m
+along each axis with wrapped X. Baskets use their block center, workbenches their
+middle plank center, warehouses their six-level body, and quarries their designated box.
+At acceptance use food warehouses first, then baskets, nearest first within each group
+with stable registration ties. Both enabled and stopped sources can pay. For food
+freight, set aside the intended load before counting local stock and use it last to cover
+any shortfall. Stop freezes gathering and allows basket exports. Stopped warehouses
+finish accepted arrivals and suspend new journeys. [Food specification](../specs/features/food.md)
 
 First apply the warehouse's scarce-material rotation, skipping jobs that cannot
 pay in full. The selected offer joins other feasible jobs in the food queue.
@@ -475,8 +475,7 @@ even when its output is full. It consumes the ingredients and applicable NPC foo
 start. At completion it holds all four concrete until four output slots are free. A
 blocked batch survives save/reopen and prevents the next batch from starting. When food
 is the only missing prerequisite, the player can start one batch at player speed and walk
-away. The next batch follows ordinary automatic rules. Under the prototype's current
-unlimited-food assumption, a shortfall cannot occur in ordinary play.
+away. The next batch follows ordinary automatic rules.
 [Workbench specification](../specs/features/workbenches.md)
 
 Warehouse-bound deliveries still reserve aggregate destination capacity at departure.
@@ -505,10 +504,10 @@ A player may stop a workstation. It stops accepting new work, finishes already a
 
 ## Stopping is separate from dismantling
 
-The [food design](../specs/features/food.md#gathering) makes two exceptions to
-the general Stop rule below. Baskets and food warehouses still supply local work.
+Baskets and food warehouses still supply local work after Stop.
 A stopped basket also permits new exports of its remaining food, so an accepted
 export must finish before unregistering. A stopped warehouse starts no trips.
+[Gathering and food storage](../specs/features/food.md#gathering)
 
 For the first simulation version, Stop is sufficient: there is no player cancellation
 of already accepted operations or deliveries. Stopping future work preserves completion
@@ -839,24 +838,22 @@ travel_seconds = (abs(dx) + abs(dy) + 2 * abs(dz)) * 0.5
 
 A horizontal block takes 0.5 seconds; a vertical block takes 1 second in either direction. Future NPC transport animations move along one axis at a time, with no diagonal motion. The precise axis order remains open. After selecting the warehouse by center distance, choose the existing base-level side-halo candidate with minimum transport time, breaking equal-time ties by canonical (X,Y,Z) lexicographic order. Source and endpoint positions use their unit-cell centers; their displacement is therefore an integer number of blocks. Equal half-world X alternatives choose positive X. Terrain does not introduce detours or block transport in this version.
 
-The current unlimited-food build records this transport cost.
+Every automatic trip uses the directional tariff below.
 
 ```text
-travel_food = (abs(dx) + abs(dy) + abs(dz) * (dz > 0 ? 5 : 2)) * 10
+travel_food = 2 * (abs(dx) + abs(dy)) + 10 * max(dz, 0) + 4 * max(-dz, 0)
 ```
 
-Each horizontal block costs 10 food units, each upward block 50, and each downward block 20. There is no vertical surcharge at equal heights. The formula multiplies the ascent/descent rate by the magnitude of the height difference; it is not a fixed charge per journey. For dx=3, dy=4, and dz=2, travel takes 5.5 seconds and costs 170 food units; with dz=-2 it still takes 5.5 seconds but costs 110 units.
+For dx=3, dy=4, and dz=2, travel takes 5.5 seconds and costs 34 food units.
+With dz=-2, it takes the same time and costs 22 units.
 
 The shared [haul calculation](../src/voxel_app/quarry_supply.zig) returns exact integer
 milliseconds (`500 * (abs(dx) + abs(dy) + 2*abs(dz))`) and integer food units. Endpoint
-selection uses this same calculation. It reads no terrain and performs no food payment.
-
-The [approved finite-food tariff](../specs/features/food.md#payment-and-scheduling)
-keeps travel times and changes the multiplier from 10 to 2 for all freight.
-Horizontal, upward and downward steps cost 2, 10 and 4 respectively. Add 30 for
-extraction or 20 for installation and pay the combined amount at acceptance.
-Food shipments also check the projected arrival against the
-[loss limits](../specs/features/food.md#deliveries) before committing.
+selection uses this calculation. Acceptance adds 30 for extraction or 20 for
+installation and charges the combined amount once. For food shipments it checks the
+edible arrival, projected fill, reservation room and the receiver's share of payment.
+Handover settles food in transit and stored food separately through the scheduled
+arrival boundary before merging. [Food freight rules](../specs/features/food.md#deliveries)
 
 ## Production and outbound delivery are separate jobs
 

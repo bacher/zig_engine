@@ -607,6 +607,38 @@ pub fn build(b: *std.Build) void {
     run_quarry_workload_benchmark.has_side_effects = true; // A benchmark must not replay cached test output.
     b.step("bench-quarry-workload", "Measure automatic quarry service work with explicit optional probe limits (ReleaseFast; see docs/validation/quarry-workload.md)").dependOn(&run_quarry_workload_benchmark.step);
 
+    const food_workload_benchmark = b.addTest(.{
+        .name = "food-workload-benchmark",
+        .filters = &.{"food simulation workload benchmark"},
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/voxel_app/food_workload_benchmark.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    food_workload_benchmark.root_module.linkLibrary(voxel_engine_lib);
+    food_workload_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    food_workload_benchmark.root_module.addImport("persistence_c", persistence_c.mod);
+    food_workload_benchmark.root_module.addImport("zmath", zmath.module("root"));
+    const run_food_workload_benchmark = b.addRunArtifact(food_workload_benchmark);
+    run_food_workload_benchmark.has_side_effects = true;
+    b.step("bench-food-workload", "Measure food scheduling, publication and persistence (ReleaseFast; see docs/food-workloads.md)").dependOn(&run_food_workload_benchmark.step);
+
+    const food_workload_tests = b.addTest(.{
+        .name = "food-workload-tests",
+        .filters = &.{"food workload regression"},
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/voxel_app/food_workload_benchmark.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    food_workload_tests.root_module.linkLibrary(voxel_engine_lib);
+    food_workload_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    food_workload_tests.root_module.addImport("persistence_c", persistence_c.mod);
+    food_workload_tests.root_module.addImport("zmath", zmath.module("root"));
+    b.step("test-food-workload", "Run the headless food authority acceptance scenario").dependOn(&b.addRunArtifact(food_workload_tests).step);
+
     const quarry_workload_tests = b.addTest(.{
         .filters = &.{"quarry workload regression"},
         .root_module = b.createModule(.{

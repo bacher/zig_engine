@@ -846,21 +846,28 @@ pub const State = struct {
         if (dispatch_ms < source.next_warehouse_dispatch_ms) return error.DispatchCooldown;
         if (source.stock == 0) return error.EmptyStock;
         if (!destination.canAdd(1)) return error.CapacityExceeded;
-        if (source.role != .normal or destination.role != .normal) return self.prepareWarehouseHaulDelivery(allocator, id, source_id, destination_id, material, dispatch_ms);
-        if (proof == null and !self.balance_topology.normalNeighbors(balance.Node.fromRecord(source), balance.Node.fromRecord(destination))) return error.BalanceNotReady;
-        const pair = balance_pairs.Pair.init(source_id, destination_id);
-        const desired: balance_pairs.Direction = if (pair.first.eql(source_id)) .first_to_second else .second_to_first;
-        const retained = self.activeBalanceDirection(pair);
-        if (retained != null and retained.? != desired) return error.BalanceNotReady;
-        const decision = balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), if (retained != null) .active else .idle);
-        if (!decision.may_dispatch) return error.BalanceNotReady;
+        const decision = (try self.normalHaulDecision(source, destination, proof != null)) orelse
+            return self.prepareWarehouseHaulDelivery(allocator, id, source_id, destination_id, material, dispatch_ms);
         const delivery = try self.prepareWarehouseHaulDelivery(allocator, id, source_id, destination_id, material, dispatch_ms);
         if (decision.after_dispatch == .active) {
+            const pair = balance_pairs.Pair.init(source_id, destination_id);
             const first = self.get(pair.first).?;
             const second = self.get(pair.second).?;
             try self.balance_state.prepare(allocator, pair, first.balance_configuration_revision, second.balance_configuration_revision);
         }
         return delivery;
+    }
+
+    pub fn normalHaulDecision(self: *const State, source: Record, destination: Record, witnessed: bool) Error!?balance.Decision {
+        if (source.role != .normal or destination.role != .normal) return null;
+        if (!witnessed and !self.balance_topology.normalNeighbors(balance.Node.fromRecord(source), balance.Node.fromRecord(destination))) return error.BalanceNotReady;
+        const pair = balance_pairs.Pair.init(source.identity, destination.identity);
+        const desired: balance_pairs.Direction = if (pair.first.eql(source.identity)) .first_to_second else .second_to_first;
+        const retained = self.activeBalanceDirection(pair);
+        if (retained != null and retained.? != desired) return error.BalanceNotReady;
+        const decision = balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), if (retained != null) .active else .idle);
+        if (!decision.may_dispatch) return error.BalanceNotReady;
+        return decision;
     }
 
     pub fn commitBalancedWarehouseHaulDelivery(self: *State, delivery: deliveries.Delivery) void {

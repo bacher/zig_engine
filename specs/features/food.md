@@ -21,8 +21,8 @@ construction, workbench production and freight, and [warehouse transfers](wareho
 It keeps the common [world clock](../../docs/world-clock.md), cargo ownership, accepted
 work guarantees and [warehouse lifecycle](warehouses.md), with explicit exceptions below.
 The [game vision](../../docs/game-vision.md#food-as-the-cost-of-labor-and-delivery)
-also describes later dispensers and preservation. This document records approved
-design and a seven-phase implementation plan. The current game still uses unlimited food.
+also describes later dispensers and preservation. This document records the food
+rules and their implementation phases. [Acceptance evidence](../../docs/validation/food.md)
 
 ## Requirements
 
@@ -647,11 +647,21 @@ trip.
 
 ### Phase 7 — Feedback and validation
 
-- [ ] T12: Add coverage overlays and English wait details. Verify clipped and
+- [x] T12: Add coverage overlays and English wait details. Verify clipped and
   wrapped bounds, stale views, distant trips and dialog dismissal in game.
-- [ ] T13: Measure the workloads above. Update the simulation, game vision,
+- [x] T13: Measure the workloads above. Update the simulation, game vision,
   warehouse, workbench and persistence documentation with the implemented rules.
-- [ ] T-val: Run acceptance criteria verification for AC1–AC46. Run the relevant
+- [x] T-val: Run acceptance criteria verification for AC1–AC46. Run the relevant
   [build test targets](../../README.md), including persistence, world service,
   schedulers, warehouse clients, packed geometry and regional observation.
   Record results, remaining gaps and actual performance separately from estimates.
+
+Scripted game-client tests exercise Mouse2 management, wrapped and clipped
+coverage, Escape, lost targets, stale wait responses and in-flight fill. The
+acceptance report maps each criterion to its evidence and records the remaining
+interactive live-play checks. [Acceptance evidence](../../docs/validation/food.md)
+
+Controlled executor workloads measure idle boundaries, expiry, dense overlap,
+blocked freight, quarry starts, capture and late handover. The timings apply to
+the measured fixtures. Sustained throughput at the reference-PC task target
+remains open. [Workload measurements](../../docs/food-workloads.md)

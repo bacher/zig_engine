@@ -456,19 +456,21 @@ The certified top-layer path introduced in format 10 remains active; automatic j
 
 The [first simulation prototype](../../docs/simulation-notes.md#first-simulation-prototype)
 extends the existing zones with automatic extraction and warehouse delivery as one task,
-including coherent save/reopen during either phase. It uses unlimited food and
+including coherent save/reopen during either phase. It uses local food and
 terrain-independent transport with the agreed timing formula. NPC rendering and animation
 are deferred, while client access to task identities, source/yield/destination, authoritative
 phase/status, and timing is required in that prototype. Automatic gameplay scheduling, durable jobs and regional task publication through the
 normal client boundary are implemented.
 See [prototype validation](../../docs/validation/regional-quarry-jobs.md).
 
-The approved [food extension](food.md) excludes food crates from quarry designation.
+Placed food crates block quarry designation.
 Registered baskets and their required floors remain protected even after Stop.
 After `Unregister`, a basket yields one empty basket at the toolbox extraction
 rate of 3 s for a player or 9 s for a quarry, plus any haul time.
 Each automatic extraction costs 30 food plus the full haul at acceptance. The quarry box determines
-access to local food, while the extracted cell determines the actual haul.
+access to local food, while the extracted cell determines the actual haul. A quarry
+waiting for food shows mining and delivery costs and its available nearby units.
+[Food specification](food.md)
 
 The isolated [quarry supply selector](../../src/voxel_app/quarry_supply.zig) now reads
 registered zone bounds and current source yields, reuses whole-object warehouse candidates,

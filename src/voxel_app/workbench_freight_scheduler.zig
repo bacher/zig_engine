@@ -121,6 +121,7 @@ pub const RouteStep = union(enum) { pending, inbound: StockCandidate, outbound: 
 const span_per_bucket = workbenches.max_entries + 1;
 const WarehouseWake = struct { identity: Identity, node: std.DoublyLinkedList.Node = .{} };
 const WakeCursor = struct { source: Identity, position: usize = 0, revision: u64 };
+const StockFoodWake = struct { source: Identity, through: u64 };
 
 const Bucket = struct {
     entries: std.ArrayList(*Entry) = .empty,
@@ -188,6 +189,8 @@ pub const Scheduler = struct {
     buckets: std.AutoHashMapUnmanaged(Cell, Bucket) = .empty,
     links_revision: u64 = 0,
     stock_verifier: ?StockVerifier = null,
+    food_wait_serial: u64 = 0,
+    stock_food_wakes: std.AutoHashMapUnmanaged(u64, StockFoodWake) = .empty,
     wake_records: std.AutoHashMapUnmanaged(u64, WarehouseWake) = .empty,
     warehouse_wakes: std.DoublyLinkedList = .{},
     wake_cursor: ?WakeCursor = null,
@@ -212,6 +215,7 @@ pub const Scheduler = struct {
         self.buckets.deinit(allocator);
         self.deadlines.deinit(allocator);
         self.wake_records.deinit(allocator);
+        self.stock_food_wakes.deinit(allocator);
         self.competitions.deinit(allocator);
         self.competition_buckets.deinit(allocator);
         self.plans.deinit(allocator);
@@ -220,6 +224,7 @@ pub const Scheduler = struct {
     pub fn add(self: *Scheduler, allocator: std.mem.Allocator, entry: *Entry) !void {
         if (self.storage) |storage| {
             if (self.wake_records.capacity() == 0) try self.wake_records.ensureTotalCapacity(allocator, @intCast(storage.record_limit));
+            if (self.stock_food_wakes.capacity() == 0) try self.stock_food_wakes.ensureTotalCapacity(allocator, @intCast(storage.record_limit));
         }
         try self.deadlines.ensureTotalCapacity(allocator, self.configured + 1);
         const key = geometry.spatialBucket(entry.record.geometry.middle);
@@ -261,6 +266,10 @@ pub const Scheduler = struct {
     }
 
     fn move(self: *Scheduler, entry: *Entry, queue: Queue) void {
+        if (queue == .food) {
+            self.food_wait_serial +|= 1;
+            entry.freight_food_wait_serial = self.food_wait_serial;
+        }
         if (entry.freight_queue == queue) return;
         if (entry.freight_queue != .idle) self.queues.getPtr(entry.freight_queue).remove(&entry.freight_node);
         entry.freight_node = .{};
@@ -285,6 +294,9 @@ pub const Scheduler = struct {
 
     pub fn warehouseRemoved(self: *Scheduler, identity_: Identity, record: ?warehouses.Record) void {
         self.warehouseAvailabilityChanged(record, null);
+        if (self.stock_food_wakes.get(identity_.id)) |wake| if (wake.source.eql(identity_)) {
+            _ = self.stock_food_wakes.remove(identity_.id);
+        };
         if (self.competitions.fetchRemove(identity_.id)) |removed| {
             const key = removed.value.bucket_key;
             const region = self.competition_buckets.getPtr(key).?;
@@ -508,6 +520,16 @@ pub const Scheduler = struct {
         self.changed(entry, now);
     }
 
+    pub fn foodStockChanged(self: *Scheduler, source: Identity) void {
+        if (self.stock_verifier) |verifier| {
+            if (verifier.candidate.start.source.eql(source)) self.stock_verifier = null;
+        }
+        if (self.first(.food) == null or (self.storage orelse return).get(source) == null) return;
+        // Source-local rotation sees previously parked claimants immediately.
+        // Leave the ordinary bench queue to its bounded, object-level wake.
+        self.stock_food_wakes.putAssumeCapacity(source.id, .{ .source = source, .through = self.food_wait_serial });
+    }
+
     fn warehouseRegion(self: *const Scheduler, source: Identity) ?geometry.BucketRange {
         const storage = self.storage orelse return null;
         const record = storage.get(source) orelse return null;
@@ -571,7 +593,7 @@ pub const Scheduler = struct {
         }
         query.cursor += 1;
         const entry = row[index];
-        if (parked(entry) or entry.record.production.demand(entry.record.phase == .enabled, source.material) == 0 or
+        if (self.stockClaimantParked(entry, source.identity) or entry.record.production.demand(entry.record.phase == .enabled, source.material) == 0 or
             !jobs.inReach(storage.world_size, entry.record.geometry, source.geometry)) return .skipped;
         return .{ .candidate = .{ .start = .{ .source = query.source, .bench = identity(storage, entry), .material = source.material } } };
     }
@@ -589,7 +611,7 @@ pub const Scheduler = struct {
         const chosen = if (self.stock_verifier) |verifier| verifier.candidate else candidate;
         const bench = self.entryFor(storage, chosen.start.bench) orelse return self.rejectStock(chosen);
         const source = storage.get(chosen.start.source) orelse return self.rejectStock(chosen);
-        if (parked(bench) or !source.enabled or source.stock == 0 or source.material != chosen.start.material or
+        if (self.stockClaimantParked(bench, source.identity) or !source.enabled or source.stock == 0 or source.material != chosen.start.material or
             bench.record.production.demand(bench.record.phase == .enabled, chosen.start.material) == 0) return self.rejectStock(chosen);
 
         const bench_geometry = bench.record.geometry;
@@ -891,6 +913,12 @@ pub const Scheduler = struct {
             .capacity, .retry, .food, .failed => true,
             .idle, .ready => false,
         };
+    }
+
+    fn stockClaimantParked(self: *const Scheduler, entry: *const Entry, source: Identity) bool {
+        if (entry.freight_queue != .food) return parked(entry);
+        const wake = self.stock_food_wakes.get(source.id) orelse return true;
+        return !wake.source.eql(source) or entry.freight_food_wait_serial > wake.through;
     }
 
     fn outboundReady(entry: *const Entry, now: Time) bool {

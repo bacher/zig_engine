@@ -11,7 +11,7 @@ const side = 128;
 const pixel_count = side * side;
 const image_bytes = pixel_count * 4;
 const background: [4]u8 = .{ 32, 64, 96, 255 };
-const Case = enum { visible, visible_selected, hidden, hidden_selected, hidden_reference };
+const Case = enum { visible, visible_selected, hidden, hidden_selected, hidden_reference, coverage_hidden, coverage_unselected };
 const cases = std.enums.values(Case);
 const Image = struct { pixels: []const [4]u8, depths: []const f32 };
 
@@ -70,6 +70,11 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse) !void
     const selected_start: u32 = @intCast(instances.items.len);
     try blueprint.appendFrame(&instances, allocator, &camera, .{ 128, 128, 128 }, .{ 2, 2, 1 });
     try std.testing.expectEqual(@as(usize, blueprint.frame_instance_count), instances.items.len - selected_start);
+    var coverage_camera = camera;
+    const wrapped = @import("world_layout.zig").WorldLayout.wrap_x;
+    if (wrapped) coverage_camera.chunk[0] = 0;
+    const seam: i64 = if (wrapped) 512 else 256;
+    const coverage = try blueprint.appendCoverageFrame(&instances, allocator, &coverage_camera, .{ seam - 4, 257, 257 }, .{ seam + 6, 261, 261 });
 
     const extent = wgpu.Extent3D{ .width = side, .height = side, .depth_or_array_layers = 1 };
     const color = device.createTexture(.{ .size = extent, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
@@ -95,12 +100,21 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse) !void
             } },
         });
         defer pass.release();
-        const reference = case == .hidden_reference;
-        renderer.draw(gctx, pass, atlas_binding, &camera, if (reference) instances.items[selected_start..] else instances.items, switch (case) {
-            .visible_selected, .hidden_selected => selected_start,
-            .hidden_reference => 0,
-            else => null,
-        });
+        switch (case) {
+            .coverage_hidden, .coverage_unselected => {
+                const rails = instances.items[coverage.start..];
+                try renderer.drawWithFrame(gctx, pass, atlas_binding, &coverage_camera, rails, if (case == .coverage_hidden) .{ .start = 0, .count = coverage.count } else null, allocator, null);
+            },
+            else => {
+                const normal = instances.items[0..coverage.start];
+                const reference = case == .hidden_reference;
+                renderer.draw(gctx, pass, atlas_binding, &camera, if (reference) normal[selected_start..] else normal, switch (case) {
+                    .visible_selected, .hidden_selected => selected_start,
+                    .hidden_reference => 0,
+                    else => null,
+                });
+            },
+        }
         pass.end();
         const offset = index * 2 * image_bytes;
         encoder.copyTextureToBuffer(.{ .texture = color }, .{ .buffer = readback, .layout = .{ .offset = offset, .bytes_per_row = side * 4, .rows_per_image = side } }, extent);
@@ -160,6 +174,16 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse) !void
     try std.testing.expect(visible_count > 100);
     try std.testing.expect(ghost_count > 20 and ghost_count < pixel_count / 10);
     try std.testing.expect(quarter_blend_count > 5);
+
+    const coverage_hidden = images[@backingInt(Case.coverage_hidden)];
+    const coverage_unselected = images[@backingInt(Case.coverage_unselected)];
+    var coverage_pixels: usize = 0;
+    for (coverage_hidden.pixels, coverage_unselected.pixels, coverage_hidden.depths) |ghost, absent, depth_value| {
+        try std.testing.expectEqual(background, absent);
+        try std.testing.expectEqual(@as(f32, 0.25), depth_value);
+        if (!std.meta.eql(ghost, background)) coverage_pixels += 1;
+    }
+    try std.testing.expect(coverage_pixels > 100 and coverage_pixels < pixel_count / 4);
 }
 
 const BlockType = @import("voxel/voxel_chunk.zig").BlockType;

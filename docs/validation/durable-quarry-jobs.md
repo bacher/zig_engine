@@ -5,7 +5,8 @@ start on the real world-data-service executor, followed by common-clock extracti
 and handover with no observers. [Quarry Stop/Enable](quarry-stop-enable.md) now
 controls admission through the player command path. [Automatic scheduling](automatic-quarry-scheduling.md)
 now calls the same transition in gameplay. [Regional task publication](regional-quarry-jobs.md)
-is implemented; NPC rendering, finite food, and scale tuning remain later stages.
+is implemented. This report describes the original prototype timings and save
+checks. Local food payment was added later. [Food acceptance evidence](food.md)
 
 `WorldDataService.tryStartQuarryJob` is the executor transition. The private
 `QuarryStartRequest` supplies a stable delivery ID, quarry ID, and source cell;
@@ -26,9 +27,10 @@ no intervening failure point. No player inventory participates.
 The accepted delivery owns exactly one yielded item from the removed source.
 Its record retains source quarry/cell/material, yielded cargo, destination identity,
 base-level side endpoint, actual and assigned world starts, extraction and arrival
-deadlines, fixed haul duration and travel food cost. Ordinary starts use the current
-processing millisecond for both starts. Food is unlimited; the recorded cost is the
-agreed directional travel cost, and no mining food tariff is introduced.
+deadlines, fixed haul duration and food cost. Ordinary starts use the current
+processing millisecond for both starts. The prototype recorded a directional
+travel cost. Current starts pay 30 units for mining plus the haul tariff once.
+[Food payment rules](../../specs/features/food.md#payment-and-scheduling)
 
 Physical removal immediately updates the quarry frontier but occupies an extraction
 place until the extraction deadline is processed. That event releases exactly one

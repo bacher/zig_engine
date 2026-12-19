@@ -115,6 +115,12 @@ pub const State = struct {
         const entry = self.sources.get(source_identity.id) orelse return;
         if (entry.source.eql(source_identity)) _ = self.sources.remove(source_identity.id);
     }
+
+    /// Revisit a provisional pass after the source's payment balance increases.
+    pub fn foodChanged(self: *State, source_identity: Identity) void {
+        const entry = self.sources.getPtr(source_identity.id) orelse return;
+        if (entry.source.eql(source_identity)) entry.round = null;
+    }
     pub fn estimatedOwnedBytes(self: *const State) usize {
         return self.sources.capacity() * (@sizeOf(u64) + @sizeOf(Entry) + 1) + 32;
     }
