@@ -23,7 +23,7 @@ work guarantees and [warehouse lifecycle](warehouses.md), with explicit exceptio
 The [game vision](../../docs/game-vision.md#food-as-the-cost-of-labor-and-delivery)
 also describes later dispensers and preservation. This document records approved
 design and a seven-phase implementation plan. The current game still uses unlimited food.
-Review proposals Q5–Q7 and their scenarios AC44–AC46 await confirmation.
+Only the extraction proposal in Q5 and its scenario AC44 await confirmation.
 
 ## Requirements
 
@@ -101,7 +101,8 @@ Review proposals Q5–Q7 and their scenarios AC44–AC46 await confirmation.
 - R10: With `A` active pallets the target is `4000 × A` and admission capacity is
   `6000 × A`, subject to physical capacity and all existing commitments. For directed
   restocking, require a deficit of at least 500 after counting accepted incoming food
-  at its predicted arrival amount. A delivery may exceed target within capacity.
+  at its predicted arrival amount. Check this deficit before deducting any payment
+  for the proposed trip. A delivery may exceed target within capacity.
   Reserve that arrival amount atomically and exchange the reservation for stock
   exactly once at handover. A reduction in active pallets cannot revoke arrivals.
   Incoming food is unavailable to pay for work until it arrives.
@@ -157,13 +158,15 @@ Review proposals Q5–Q7 and their scenarios AC44–AC46 await confirmation.
   A later food shortage cannot interrupt an accepted job. Keep existing
   construction support-loss recovery. Return the material, leave the food spent
   and never charge again at completion.
-- R15: Among objects competing for food consider the longest waiting first. Give
-  each object one successful start per pass across eligible operations. Skip an
+- R15: When several jobs need the same scarce item, use the warehouse's material
+  rotation first. Skip jobs unable to pay in full. Only the selected offer for
+  that item competes for food alongside other feasible work. Consider the longest
+  waiting object first. Allow one successful start per object per pass. Skip an
   unaffordable object without losing its wait age or reserving food. Requeue a
   successful object with more work at the tail. A lone eligible object may start
   more immediately, subject to ordinary concurrency and departure limits.
-  Count a quarry or site once regardless of ready cells. Keep existing scarce
-  material turns independent of food turns. Only successful starts spend a turn.
+  Count a quarry or site once regardless of ready cells. Track the material and
+  food turns separately. Only successful starts spend a turn.
   Q6 describes arbitration when the two queues disagree.
   Food freight takes ordinary turns alongside other work without priority.
   This cannot guarantee a start for a job whose full cost is never available.
@@ -192,9 +195,11 @@ Review proposals Q5–Q7 and their scenarios AC44–AC46 await confirmation.
   | Normal or providing | `D > C + P` | Strictly above 1/2 |
   | Requesting | `2D >= C + P` | At least 1/3 |
 
-  Apply the same tests when paying out of cargo. Do not impose another minimum
-  arrival size. Zero-duration trips cross no boundary. See Q7 when the receiving
-  warehouse is also a local payer.
+  Apply the same tests when paying out of cargo. If the receiver contributes
+  `B` units toward payment under R14, also require `D > B`. Reject a tie or loss
+  without debiting any source or reserving capacity. The receiver's contribution
+  is already part of `E` and counts only once in `C`. Zero-duration trips cross
+  no boundary.
 - R18: For normal neighbors use projected units `F + incoming` divided by target,
   including over-target stock. Preserve the existing start gap above 10 percentage
   points and stop gap at or below 5 points. Simulate source removal, actual debits
@@ -270,20 +275,15 @@ Review proposals Q5–Q7 and their scenarios AC44–AC46 await confirmation.
   one empty basket after 3 s of player extraction or 9 s of NPC extraction before
   hauling. Apply ordinary quarry support, demand and payment checks.
 - Q6: What if a warehouse's scarce-material turn and the food queue disagree?
-  A6 (proposed): First select the next ready contender in the warehouse's
-  [material rotation](warehouse-balancing.md#clarifications), skipping jobs that
-  cannot pay in full. Apply R15 among the resulting offers and other feasible
-  work. A contender waiting for a material turn cannot veto the chosen offer.
-  Selection spends nothing. Revalidate on acceptance and reconsider alternatives
-  on a failed start without advancing either cursor. Only an accepted job advances
-  its applicable turns.
-- Q7: Can a requesting warehouse pay more for an incoming trip than it receives?
-  A7 (proposed): Apply the ordinary R14 order, including an eligible receiver.
-  Let `B` be the part of `E` drawn from that receiver. Require `D > B` as well
-  as R17. Otherwise reject this plan without charging any source. Keep the 500-unit
-  directed deficit test on pre-dispatch stock so a trip cannot create its own demand.
-  Count the receiver's payment once in `C`. This check still permits an overall
-  loss for a requester if the receiver gains food.
+  A6: The [material rotation](warehouse-balancing.md#clarifications) decides who
+  may request payment for the last block. An older food wait at another site cannot
+  veto that offer. Selection reserves nothing. Revalidate on acceptance and
+  reconsider alternatives on a failed start without advancing either cursor.
+- Q7: Can a requesting warehouse receive a shipment that costs more than it delivers?
+  A7: Yes, if it meets the one-third threshold and the receiver itself gains food.
+  Compare the edible arrival with the receiver's own payment. For example, 400
+  delivered for a 600-unit fee can qualify if the receiver pays 399 and another
+  source pays 201. A 400-unit contribution by the receiver leaves it no gain.
 
 ## Acceptance Criteria
 
@@ -417,9 +417,10 @@ Review proposals Q5–Q7 and their scenarios AC44–AC46 await confirmation.
   If only B can pay, B gets it. Neither case can stall on opposing queue choices.
 - AC46: GIVEN a basket shipping 500 units vertically up 60 m to a requesting
   warehouse that would pay all 600 units WHEN the 60 s journey would lose 100
-  in transit THEN R17 permits 400 delivered but Q7 rejects the receiver's net
-  loss of 200. No food moves. With a separate nearer warehouse paying all 600,
-  the same route passes both tests.
+  in transit THEN 400 delivered passes the one-third threshold but fails the
+  receiver gain test. Nothing is charged or reserved. If a nearer warehouse
+  pays 200 and the receiver pays 400, reject the tie. If it pays 201 and the
+  receiver pays 399, accept the trip with a one-unit gain for the receiver.
 
 ## Constraints
 

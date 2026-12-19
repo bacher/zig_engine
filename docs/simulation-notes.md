@@ -405,9 +405,15 @@ Stop or Enable. For food freight, set aside the intended load before counting lo
 stock and use it last to cover any shortfall. Stop freezes gathering but allows
 basket exports. Stopped warehouses start no new journeys.
 
-Give each waiting object one feasible start per pass. Preserve wait age when skipping
-an unaffordable job. Food freight has no special priority. Keep this queue separate
-from the turns for scarce warehouse materials. A failed payment advances neither.
+First apply the warehouse's scarce-material rotation, skipping jobs that cannot
+pay in full. The selected offer joins other feasible jobs in the food queue.
+Give each waiting object one start per pass and preserve wait age when skipping
+an unaffordable job. Food freight has no special priority. A failed start advances
+neither queue.
+
+A nearby receiving warehouse can help pay for its own food shipment. Check demand
+before payment. In addition to the [delivery efficiency tests](../specs/features/food.md#deliveries),
+the edible arrival must exceed the receiver's own contribution.
 
 All inputs and operating resources required for an operation or delivery are consumed in full at its successful start. For production, this includes the recipe ingredients and the full food cost. For delivery, the full food cost and any other required operating consumables are paid at departure. If the necessary resources are unavailable, the work cannot start.
 
