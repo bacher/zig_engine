@@ -9,7 +9,7 @@ const record_version: u8 = 1;
 pub const record_size = 68;
 
 pub fn encode(record: state.Record, capture: food.Time) ![record_size]u8 {
-    if (!record.isValidAt(capture) or record.outstanding_trips != 0 or
+    if (!record.isValidAt(capture) or
         (record.cycle_seconds != null and (!record.enabled or record.cycle_seconds.? != record.basis_seconds)))
         return error.InvalidGatherer;
 

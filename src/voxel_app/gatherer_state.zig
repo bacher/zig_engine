@@ -95,6 +95,7 @@ pub const Record = struct {
     /// Most recent productive duration. A saved active rate must match overlap
     /// at restore, regardless of the basis needed to retain earned progress.
     basis_seconds: u64 = 0,
+    /// Rebuilt from accepted food cargo. The basket protects its lifetime until handover.
     outstanding_trips: u32 = 0,
 
     efficiency: f64 = 0,
@@ -126,6 +127,36 @@ pub const Record = struct {
         var projected = self;
         projected.settle(now);
         return projected.units;
+    }
+
+    pub fn exportLoad(self: Record, now: Time) ?food.Crate {
+        var projected = self;
+        projected.settle(now);
+        if (projected.units.count() < food.basket_export_minimum or
+            (projected.enabled and !projected.matureExport())) return null;
+        return food.Crate.init(projected.units) catch unreachable;
+    }
+
+    /// Harvest notifications handle smaller balances. A basket with enough
+    /// stock can become exportable before its next harvest changes that stock.
+    pub fn nextExport(self: Record, now: Time) ?Time {
+        var projected = self;
+        projected.settle(now);
+        if (!projected.enabled or projected.units.count() < food.basket_export_minimum or projected.matureExport()) return null;
+        const seconds = projected.cycle_seconds orelse return null;
+        const work = 4 * cycleNs(projected.progress_basis) - 5 * projected.progress_work;
+        const elapsed: u128 = @intCast(std.math.divCeil(u192, @as(u192, work) * seconds, 5 * @as(u192, projected.progress_basis)) catch unreachable);
+        return nsToTime(toNs(now) + elapsed);
+    }
+
+    fn matureExport(self: Record) bool {
+        return 5 * self.progress_work >= 4 * cycleNs(self.progress_basis);
+    }
+
+    pub fn nextHarvest(self: Record, now: Time) ?Time {
+        var projected = self;
+        projected.settle(now);
+        return projected.deadline();
     }
 
     pub fn settle(self: *Record, now: Time) void {
@@ -343,6 +374,7 @@ pub const State = struct {
     records: std.AutoHashMapUnmanaged(Id, Entry) = .empty,
     by_cell: std.AutoHashMapUnmanaged(Cell, Id) = .empty,
     by_chunk: std.AutoHashMapUnmanaged(Cell, std.ArrayList(Id)) = .empty,
+    chunk_revision: u64 = 0,
     centers: std.AutoHashMapUnmanaged(Column, CenterEntry) = .empty,
     columns: std.AutoHashMapUnmanaged(Column, ColumnEntry) = .empty,
     affected: std.ArrayList(Column) = .empty,
@@ -509,6 +541,7 @@ pub const State = struct {
         center.registered += 1;
         if (installed.enabled) center.enabled.appendAssumeCapacity(installed.id);
         chunk.appendAssumeCapacity(installed.id);
+        self.chunk_revision +%= 1;
     }
 
     pub fn setEnabled(self: *State, id: Id, enabled: bool, now: Time, changed: ?Changed) bool {
@@ -559,12 +592,21 @@ pub const State = struct {
         self.insertDeadline(entry);
     }
 
+    pub fn beginExport(self: *State, id: Id) void {
+        self.records.getPtr(id).?.record.outstanding_trips += 1;
+    }
+
+    pub fn finishExport(self: *State, id: Id) void {
+        self.records.getPtr(id).?.record.outstanding_trips -= 1;
+    }
+
     pub fn unregister(self: *State, allocator: std.mem.Allocator, id: Id) bool {
         const entry = self.records.getPtr(id) orelse return false;
         if (entry.record.enabled or entry.record.outstanding_trips != 0) return false;
         const chunk_cell = chunkOf(entry.record.position);
         const chunk = self.by_chunk.getPtr(chunk_cell).?;
         _ = chunk.swapRemove(entry.chunk_index);
+        self.chunk_revision +%= 1;
         if (entry.chunk_index < chunk.items.len) self.records.getPtr(chunk.items[entry.chunk_index]).?.chunk_index = entry.chunk_index;
         if (chunk.items.len == 0) {
             chunk.deinit(allocator);

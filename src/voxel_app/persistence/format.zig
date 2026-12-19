@@ -7,9 +7,10 @@ const food_codec = @import("food.zig");
 const gatherers = @import("gatherers.zig");
 const gatherer_state = @import("../gatherer_state.zig");
 pub const WorldTime = @import("../world_clock.zig").Time;
-// Version 26 records accepted job prices under the local food tariffs.
+// Version 27 records food freight cargo and edible arrival reservations.
 // Readable versions 16–18 default absent normal pairs to idle.
-pub const current_write_version: u32 = 26;
+pub const food_freight_version: u32 = 27;
+pub const current_write_version: u32 = food_freight_version;
 pub const minimum_readable_version: u32 = 16;
 pub const Uuid = [16]u8;
 pub const Digest = [32]u8;

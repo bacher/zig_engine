@@ -110,7 +110,7 @@ pub const Store = struct {
         try format.validatePlayersAt(initial.players, initial.player_count, captured_tick);
         if (initial.players.len > limits.max_players_bytes) return error.Capacity;
         try deferred_work.validate(initial.pending_work, desc.dimensions, limits.max_pending_work);
-        try validateWarehouses(a, initial.warehouses, desc.dimensions, limits.warehouses, captured_tick);
+        try validateWarehouses(a, initial.warehouses, desc.dimensions, limits.warehouses, initial.global, format.current_write_version);
         try validateZones(initial.zones, desc.dimensions, limits.zones);
         var blueprints = try blueprint_records.decodeState(a, initial.blueprints, desc.dimensions, limits.blueprints);
         errdefer blueprints.deinit();
@@ -267,7 +267,7 @@ pub const Store = struct {
         self.pending_work = try readAlloc(a, base, work_start + 8, work_len);
         try deferred_work.validate(self.pending_work, desc.dimensions, limits.max_pending_work);
         self.warehouses = try readAlloc(a, base, warehouse_start + 8, warehouse_len);
-        try validateWarehouses(a, self.warehouses, desc.dimensions, limits.warehouses, captured_tick);
+        try validateWarehouses(a, self.warehouses, desc.dimensions, limits.warehouses, self.global, version);
         var anchor = hasher("ZGW-INIT-1\x00");
         anchor.update(&self.world_uuid);
         hashInt(&anchor, u32, version);
@@ -399,6 +399,18 @@ pub const Store = struct {
         return self.beginSnapshotWithZones(sequence, global, players, player_count, changed_count, blueprint_changes, pending_work, warehouses, null);
     }
 
+    fn validateRetainedFoodFreight(self: *const Store, capture: warehouse_records.FoodCapture) !void {
+        if (!warehouse_records.hasFoodFreight(self.warehouses)) return;
+        const previous_time = try format.decodeGlobal(self.global);
+        if (food.Time.order(capture.time, previous_time) == .lt) {
+            try warehouse_records.validateCapture(self.allocator, self.warehouses, try zoneWorldSize(self.dimensions), self.limits.warehouses, capture);
+            return;
+        }
+        const previous = try format.globalSimulation(self.global);
+        if (std.mem.eql(u8, previous.gatherer_records, capture.gatherers)) return;
+        try warehouse_records.validateRetainedGatherers(self.warehouses, try zoneWorldSize(self.dimensions), self.limits.warehouses, capture);
+    }
+
     /// A non-null zone value is an incremental ZGEXDL02 update. Empty bytes do
     /// not clear permanent claims; null retains the preceding zone cut.
     pub fn beginSnapshotWithZones(self: *Store, sequence: u64, global_snapshot: []const u8, players: []const u8, player_count: u64, changed_count: u64, blueprint_changes: []const u8, pending_work: []const u8, warehouses: ?[]const u8, zones: ?[]const u8) !void {
@@ -408,10 +420,15 @@ pub const Store = struct {
         // Clock-only callers retain the last simulation snapshot and its schema.
         const time = try format.decodeGlobal(global_snapshot);
         const retain = global_snapshot.len == format.global_size and self.global.len > format.global_size;
-        try validateGlobalSimulation(try format.globalSimulation(if (retain) self.global else global_snapshot), self.dimensions, time);
+        const simulation = try format.globalSimulation(if (retain) self.global else global_snapshot);
+        try validateGlobalSimulation(simulation, self.dimensions, time);
         try format.validatePlayersAt(players, player_count, .at(time));
         try deferred_work.validate(pending_work, self.dimensions, self.limits.max_pending_work);
-        if (warehouses) |bytes| try validateWarehouses(self.allocator, bytes, self.dimensions, self.limits.warehouses, .at(time));
+        if (warehouses) |replacement| {
+            if (warehouse_records.hasFoodFreight(replacement)) {
+                try warehouse_records.validateCapture(self.allocator, replacement, try zoneWorldSize(self.dimensions), self.limits.warehouses, .{ .time = time, .gatherers = simulation.gatherer_records });
+            } else try warehouse_records.validateAt(self.allocator, replacement, try zoneWorldSize(self.dimensions), self.limits.warehouses, .at(time));
+        } else try self.validateRetainedFoodFreight(.{ .time = time, .gatherers = simulation.gatherer_records });
 
         var prepared = try self.blueprints.prepare(blueprint_changes, self.dimensions, self.limits.blueprints);
         errdefer if (self.transaction == null) prepared.deinit();
@@ -920,7 +937,15 @@ pub const Store = struct {
             const warehouse_bytes = try readAlloc(self.allocator, file, cursor, warehouse_len);
             defer self.allocator.free(warehouse_bytes);
             cursor = try add(cursor, warehouse_len);
-            if (!retains_warehouses) try validateWarehouses(self.allocator, warehouse_bytes, self.dimensions, self.limits.warehouses, captured_tick);
+            if (!retains_warehouses) {
+                try validateWarehouses(self.allocator, warehouse_bytes, self.dimensions, self.limits.warehouses, global, get(u32, &segment.header, 8));
+            } else if (apply and warehouse_records.hasFoodFreight(self.warehouses)) {
+                if (get(u32, &segment.header, 8) < format.food_freight_version) return error.UnsupportedFormat;
+                try self.validateRetainedFoodFreight(.{
+                    .time = try format.decodeGlobal(global),
+                    .gatherers = (try format.globalSimulation(global)).gatherer_records,
+                });
+            }
             if (size - cursor < 8) {
                 segment.tail = true;
                 break;
@@ -1851,6 +1876,47 @@ test "warehouse persistence retains unchanged snapshots and freezes compaction g
     try f.reopen();
     try std.testing.expectEqual(@as(u64, 3), f.store.sequence);
     try std.testing.expectEqual(@as(usize, 0), f.store.warehouses.len);
+}
+
+test "food freight clock-only captures retire expired pair directions on reopen" {
+    const a = std.testing.allocator;
+    const model = @import("../warehouse_state.zig");
+    var f = try Fixture.init();
+    defer f.deinit();
+    var state = model.State.init(17, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    const source = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 10, 40, 31 }, .{ 1, 1 }), .food_crate);
+    const destination = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 20, 40, 31 }, .{ 1, 1 }), .food_crate);
+    try state.getPtr(source.identity).?.putFood(try .init(.init(1000)), .zero);
+    try state.getPtr(source.identity).?.putFood(try .init(.init(300)), .zero);
+    try state.getPtr(destination.identity).?.putFood(try .init(.init(1000)), .zero);
+    const pair = model.balance_pairs.Pair.init(source.identity, destination.identity);
+    try state.restoreBalancePair(a, pair, .first_to_second);
+
+    const bytes = try warehouse_records.encodeState(a, &state, .{});
+    defer a.free(bytes);
+    try std.testing.expect(warehouse_records.hasFoodFreight(bytes));
+    const initial = format.encodeGlobal(.{});
+    try f.store.beginSnapshotWithSimulation(1, &initial, &.{}, 0, 0, &.{}, &.{}, bytes);
+    _ = try f.store.commitSnapshot();
+    for ([_]u64{ 1, 2 }) |ticks| {
+        const time: food.Time = .{ .milliseconds = ticks * food.decay_interval_ms };
+        const global = format.encodeGlobal(time);
+        try f.store.beginSnapshot(ticks + 1, &global, &.{}, 0, 0);
+        _ = try f.store.commitSnapshot();
+        try f.reopen();
+        try std.testing.expectEqualDeep(time, try format.decodeGlobal(f.store.global));
+        try std.testing.expectEqualSlices(u8, bytes, f.store.warehouses);
+        var reopened = try warehouse_records.decodeStateAt(a, f.store.warehouses, state.world_size, 19, .{}, .at(time));
+        defer reopened.deinit(a);
+        try std.testing.expectEqual(@as(usize, @intFromBool(ticks == 1)), reopened.balance_state.count());
+    }
+
+    try f.store.compact();
+    try f.reopen();
+    var compacted = try warehouse_records.decodeStateAt(a, f.store.warehouses, state.world_size, 20, .{}, .at(try format.decodeGlobal(f.store.global)));
+    defer compacted.deinit(a);
+    try std.testing.expectEqual(0, compacted.balance_state.count());
 }
 
 test "warehouse persistence preparation failures preserve the preceding durable cut" {
@@ -3192,9 +3258,14 @@ test "construction transfer completion and grass activation recover atomically a
     };
 }
 
-fn validateWarehouses(a: std.mem.Allocator, bytes: []const u8, dimensions: [3]u32, limits: warehouse_records.Limits, captured_tick: food.Tick) !void {
-    const size: [3]u32 = .{ try std.math.mul(u32, dimensions[0], 32), try std.math.mul(u32, dimensions[1], 32), try std.math.mul(u32, dimensions[2], 32) };
-    try warehouse_records.validateAt(a, bytes, size, limits, captured_tick);
+fn validateWarehouses(a: std.mem.Allocator, bytes: []const u8, dimensions: [3]u32, limits: warehouse_records.Limits, global: []const u8, version: u32) !void {
+    const time = try format.decodeGlobal(global);
+    const size = try zoneWorldSize(dimensions);
+    if (warehouse_records.hasFoodFreight(bytes)) {
+        if (version < format.food_freight_version) return error.UnsupportedFormat;
+        const simulation = try format.globalSimulation(global);
+        try warehouse_records.validateCapture(a, bytes, size, limits, .{ .time = time, .gatherers = simulation.gatherer_records });
+    } else try warehouse_records.validateAt(a, bytes, size, limits, .at(time));
 }
 
 fn validateZones(bytes: []const u8, dimensions: [3]u32, limits: zone_records.Limits) !void {

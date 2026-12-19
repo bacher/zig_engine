@@ -186,6 +186,7 @@ const Game = struct {
     cargo_render_warning: bool = false,
     food_container_renderer: ?cargo_renderer.Renderer = null,
     food_render_instances: std.ArrayList(cargo_renderer.GPU_Instance) = .empty,
+    flying_food_instances: usize = 0,
     food_render_warning: bool = false,
     warehouse_tool: warehouse_tool_module.Tool = .{},
     workbench_tool: workbench_tool_module.Tool = .{},
@@ -2002,6 +2003,8 @@ const Game = struct {
     fn buildCargoRenderInstances(game: *Game) void {
         const list = &game.cargo_render_instances;
         list.clearRetainingCapacity();
+        game.food_render_instances.clearRetainingCapacity();
+        game.flying_food_instances = 0;
         const scene = game.engine.active_scene orelse return;
         if (game.world == null) return;
         if (game.regional_jobs.time_reference) |reference| game.cargo_clock.accept(reference, game.engine.real_time, game.engine.paused);
@@ -2012,6 +2015,17 @@ const Game = struct {
         var jobs = game.regional_jobs.jobs.valueIterator();
         while (jobs.next()) |entry| {
             const center = cargo_presentation.positionAt(entry.record, game.layout().size_in_blocks, time) orelse continue;
+            if (entry.record.work == .food_haul) {
+                const crate = entry.record.foodAt(time) orelse continue;
+                const instance = cargo_renderer.foodContainerInstance(scene.camera, center, .food_crate, food_presentation.fillLevel(crate.units));
+                if (!cargo_renderer.foodContainerVisible(&frustum, instance)) continue;
+                game.food_render_instances.append(game.allocator, instance) catch {
+                    game.cargoRenderLimit();
+                    continue;
+                };
+                game.flying_food_instances += 1;
+                continue;
+            }
             const instance = cargo_renderer.cubeInstance(scene.camera, center, entry.record.material);
             if (!cargo_renderer.visibleInFrustum(&frustum, instance)) continue;
             list.append(game.allocator, instance) catch {
@@ -2030,7 +2044,7 @@ const Game = struct {
 
     fn buildFoodRenderInstances(game: *Game, scene: *Scene, now: food.Tick) !void {
         const list = &game.food_render_instances;
-        list.clearRetainingCapacity();
+        list.shrinkRetainingCapacity(game.flying_food_instances);
         const gatherer_time = game.gathererTime();
         const view = @import("engine").chunk_visibility.View.init(scene.layout, scene.camera.chunk, scene.camera.clip_from_world_chunked);
         const frustum = @import("engine").frustum.Frustum.init(scene.camera.clip_from_world_chunked);
@@ -14539,16 +14553,21 @@ const CargoGameTest = struct {
         return result;
     }
 
-    /// Observe the actual culled draw list with the expected cube eight metres
-    /// ahead of the active camera. Expected positions stay in storage metres;
-    /// the assertion independently removes the camera's storage-chunk origin.
-    fn expectOnlyAt(game: *Game, material: voxel_chunk_module.BlockType, storage: [3]f64) !void {
+    fn aimAt(game: *Game, storage: [3]f64) void {
         const camera = game.engine.active_scene.?.camera;
         var viewpoint: Position = undefined;
         inline for (0..3) |axis| viewpoint[axis] = storage[axis] - @as(f64, @floatFromInt(game.layout().origin_chunk[axis] * consts.CHUNK_SIZE));
         viewpoint[1] -= 8;
         camera.updatePosition(viewpoint);
         camera.updateView(zmath.identity());
+    }
+
+    /// Observe the actual culled draw list with the expected cube eight metres
+    /// ahead of the active camera. Expected positions stay in storage metres;
+    /// the assertion independently removes the camera's storage-chunk origin.
+    fn expectOnlyAt(game: *Game, material: voxel_chunk_module.BlockType, storage: [3]f64) !void {
+        aimAt(game, storage);
+        const camera = game.engine.active_scene.?.camera;
         game.buildCargoRenderInstances();
         try std.testing.expectEqual(@as(usize, 1), game.cargo_render_instances.items.len);
         const instance = game.cargo_render_instances.items[0];
@@ -14792,4 +14811,39 @@ test "cargo render shows both workbench freight materials moving through a middl
         try T.timePackage(game, .{ .time = .{ .milliseconds = if (inbound) 16_000 else 19_000 }, .paused = true, .serial = 2 });
         try T.expectOnlyAt(game, material, .{ if (inbound) 121.5 else 103.5, 10.5, 49.5 });
     }
+}
+
+test "cargo render shows flying food crate fill changing at the spoilage boundary" {
+    const T = CargoGameTest;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    var fixture: StreamingTest = .{};
+    fixture.initWithLayout(&layout);
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const record: T.stream.Record = .{
+        .identity = .{ .world_session = 71, .id = 1 },
+        .material = .food_crate,
+        .quantity = 1,
+        .cargo = 920,
+        .status = .accepted,
+        .work = .{ .food_haul = .{
+            .source = .{ .world_session = 71, .kind = .gatherer, .id = 5, .lifetime = 5 },
+            .destination = .{ .world_session = 71, .kind = .warehouse, .id = 2, .lifetime = 20 },
+            .pickup = .{ 91, 10, 49 },
+            .dropoff = .{ 11, 10, 49 },
+            .dispatch_ms = 18_000,
+            .arrival_ms = 42_000,
+        } },
+    };
+    const before: food.Time = .{ .milliseconds = 29_999 };
+    try T.baseline(&fixture, record, .{ .time = before, .paused = true, .serial = 1 });
+    T.aimAt(game, .{ 115.5, 10.5, 49.5 });
+    game.buildCargoRenderInstances();
+    try std.testing.expectEqual(0, game.cargo_render_instances.items.len);
+    const center = cargo_presentation.positionAt(record, layout.size_in_blocks, before).?;
+    try std.testing.expectEqualSlices(cargo_renderer.GPU_Instance, &.{cargo_renderer.foodContainerInstance(fixture.scene.camera, center, .food_crate, 10)}, game.food_render_instances.items);
+    try T.timePackage(game, .{ .time = .{ .milliseconds = 30_000 }, .paused = true, .serial = 2 });
+    game.buildCargoRenderInstances();
+    try game.buildFoodRenderInstances(&fixture.scene, .at(.{ .milliseconds = 30_000 }));
+    try std.testing.expectEqualSlices(cargo_renderer.GPU_Instance, &.{cargo_renderer.foodContainerInstance(fixture.scene.camera, .{ 115.5, 10.5, 49.5 }, .food_crate, 9)}, game.food_render_instances.items);
 }

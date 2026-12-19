@@ -1,6 +1,7 @@
 //! Pure warehouse redistribution policy and a disposable geometry index. Stock,
 //! promises and retained pair directions belong to the simulation state.
 const std = @import("std");
+const food = @import("food.zig");
 const geometry = @import("supply_geometry.zig");
 const layout = @import("warehouse_layout.zig");
 pub const Identity = @import("construction_state.zig").Identity;
@@ -62,7 +63,7 @@ pub fn identityLess(a: Identity, b: Identity) bool {
 }
 
 pub fn relayCapable(node: Node) bool {
-    return node.material != .food_crate and node.enabled and node.role == .normal and node.active > 0;
+    return node.enabled and node.role == .normal and node.active > 0;
 }
 
 pub fn distanceSquared(world_width: u32, a: Geometry, c: Geometry) u128 {
@@ -77,7 +78,7 @@ pub fn inRange(world_width: u32, a: Geometry, c: Geometry) bool {
 /// requires active room; a source with no active pallets can drain physical stock.
 pub fn eligiblePair(world_width: u32, source: Node, destination: Node) bool {
     return !source.identity.eql(destination.identity) and source.enabled and destination.enabled and
-        source.material != .food_crate and source.material == destination.material and directionAllowed(source.role, destination.role) and
+        source.material == destination.material and directionAllowed(source.role, destination.role) and
         destination.active > 0 and inRange(world_width, source.geometry, destination.geometry);
 }
 
@@ -170,11 +171,11 @@ pub const Decision = struct {
     after_dispatch: Activity,
 };
 
-fn gapNumerator(source: Fill, destination: Fill) i64 {
+fn gapNumerator(source: anytype, destination: @TypeOf(source)) i64 {
     return @as(i64, source.projected()) * destination.target() - @as(i64, destination.projected()) * source.target();
 }
 
-fn abovePoints(gap: i64, source: Fill, destination: Fill, points: u8) bool {
+fn abovePoints(gap: i64, source: anytype, destination: @TypeOf(source), points: u8) bool {
     return 100 * gap > @as(i64, points) * source.target() * destination.target();
 }
 
@@ -195,6 +196,64 @@ pub fn check(source: Fill, destination: Fill, activity: Activity) Decision {
         .retained = retained,
         .after_dispatch = if (may_dispatch) (if (abovePoints(after_gap, source, destination, 5)) .active else .idle) else retained,
     };
+}
+
+pub const FoodFill = struct {
+    stock: u32,
+    incoming: u32,
+    active: u8,
+
+    pub fn fromRecord(record: anytype) FoodFill {
+        return .{ .stock = record.food_stock.units.count(), .incoming = record.food_incoming.count(), .active = record.active };
+    }
+
+    fn projected(self: FoodFill) u32 {
+        return self.stock + self.incoming;
+    }
+
+    fn target(self: FoodFill) u32 {
+        return @as(u32, self.active) * 4 * food.units_per_crate;
+    }
+};
+
+pub fn compareFoodFill(a: FoodFill, b: FoodFill) std.math.Order {
+    std.debug.assert(a.active > 0 and b.active > 0);
+    return std.math.order(gapNumerator(a, b), 0);
+}
+
+pub fn activeFoodDirection(source: FoodFill, destination: FoodFill) bool {
+    return source.active > 0 and destination.active > 0 and
+        abovePoints(gapNumerator(source, destination), source, destination, 5);
+}
+
+/// Follow lazy spoilage to the requested time. Once the direction has reached
+/// its stop threshold, a later gap alone cannot reactivate it.
+pub fn activeFoodDirectionAt(source: anytype, destination: @TypeOf(source), at: food.Tick) bool {
+    var tick: u64 = @max(@backingInt(source.food_stock.settled_tick), @backingInt(destination.food_stock.settled_tick));
+    var from_stock = source.food_stock.project(@fromBackingInt(tick));
+    var to_stock = destination.food_stock.project(@fromBackingInt(tick));
+    var from = FoodFill.fromRecord(source);
+    var to = FoodFill.fromRecord(destination);
+    while (true) {
+        from.stock = from_stock.units.count();
+        to.stock = to_stock.units.count();
+        if (!activeFoodDirection(from, to)) return false;
+        if (tick >= @backingInt(at) or (from.stock == 0 and to.stock == 0)) return true;
+        tick += 1;
+        from_stock = from_stock.project(@fromBackingInt(tick));
+        to_stock = to_stock.project(@fromBackingInt(tick));
+    }
+}
+
+pub fn canBalanceFood(source: FoodFill, destination: FoodFill, activity: Activity) bool {
+    if (destination.active == 0 or source.stock == 0) return false;
+    if (source.active == 0) return true;
+    return abovePoints(gapNumerator(source, destination), source, destination, if (activity == .active) 5 else 10);
+}
+
+pub fn improvesFoodBalance(source: FoodFill, destination: FoodFill, next_source: FoodFill, next_destination: FoodFill) bool {
+    if (source.active == 0) return true;
+    return @abs(gapNumerator(next_source, next_destination)) < @abs(gapNumerator(source, destination));
 }
 
 pub fn destinationPriority(source: Role, destination: Role) ?u8 {

@@ -7,6 +7,7 @@ pub const quarry_jobs = @import("quarry_jobs.zig");
 pub const construction_jobs = @import("construction_jobs.zig");
 pub const warehouse_haul_jobs = @import("warehouse_haul_jobs.zig");
 const workbench_jobs = @import("workbench_jobs.zig");
+const food = @import("food.zig");
 
 /// Combined worldwide accepted cargo/work capacity. Storage and nonpersistent
 /// authority share this default; containers still grow only with actual work.
@@ -25,10 +26,31 @@ pub const Intent = struct {
     }
 };
 
+pub const FoodHaul = struct {
+    schedule: warehouse_haul_jobs.Schedule,
+    intended: food.Crate,
+    payment: food.Payment,
+    threshold: food.Threshold,
+
+    pub fn projection(self: FoodHaul) Error!food.Shipment {
+        if (self.payment.cost.count() != self.schedule.food_cost) return error.InvalidDeliveryState;
+        const shipment = food.Shipment.project(
+            self.intended,
+            self.payment,
+            .{ .milliseconds = self.schedule.dispatch_ms },
+            .{ .milliseconds = self.schedule.arrival_ms },
+        ) catch return error.InvalidDeliveryState;
+        if (!shipment.admits(self.threshold)) return error.InvalidDeliveryState;
+        return shipment;
+    }
+};
+
 pub const Delivery = struct {
     id: u64,
     intent: Intent,
+    /// Whole blocks for ordinary deliveries, departing units for food.
     cargo: u16,
+    /// Whole blocks for ordinary deliveries, edible arrival units for food.
     remaining_promise: u16,
     work: union(enum) {
         transfer,
@@ -36,6 +58,7 @@ pub const Delivery = struct {
         construction: construction_jobs.Schedule,
         warehouse_haul: warehouse_haul_jobs.Schedule,
         workbench_haul: warehouse_haul_jobs.Schedule,
+        food_haul: FoodHaul,
     } = .transfer,
 
     pub fn warehouseHaulSchedule(self: Delivery) ?warehouse_haul_jobs.Schedule {
@@ -43,6 +66,11 @@ pub const Delivery = struct {
             .warehouse_haul => |schedule| schedule,
             else => null,
         };
+    }
+
+    pub fn warehouseDispatchSchedule(self: Delivery) ?warehouse_haul_jobs.Schedule {
+        if (self.work == .food_haul and self.intent.source.kind == .warehouse) return self.work.food_haul.schedule;
+        return self.warehouseHaulSchedule();
     }
 
     pub fn workbenchHaulSchedule(self: Delivery) ?warehouse_haul_jobs.Schedule {
@@ -55,6 +83,7 @@ pub const Delivery = struct {
     pub fn timedHaulSchedule(self: Delivery) ?warehouse_haul_jobs.Schedule {
         return switch (self.work) {
             .warehouse_haul, .workbench_haul => |schedule| schedule,
+            .food_haul => |haul| haul.schedule,
             else => null,
         };
     }
@@ -74,7 +103,9 @@ pub const Delivery = struct {
     }
 
     pub fn validate(self: Delivery, next_id: u64) Error!void {
-        if (self.id == 0 or self.id >= next_id or self.intent.quantity == 0 or !self.intent.material.canStoreAsWarehouseBlock()) return error.InvalidDeliveryState;
+        if (self.id == 0 or self.id >= next_id or self.intent.quantity == 0) return error.InvalidDeliveryState;
+        if (self.work == .food_haul) return self.validateFoodHaul(self.work.food_haul);
+        if (!self.intent.material.canStoreAsWarehouseBlock()) return error.InvalidDeliveryState;
         if (self.work != .transfer and self.intent.quantity != 1) return error.InvalidDeliveryState;
         const source = self.intent.source;
         const destination = self.intent.destination;
@@ -87,8 +118,21 @@ pub const Delivery = struct {
                 const bench = if (direction == .inbound) destination else source;
                 if (bench.lifetime != bench.id) return error.InvalidDeliveryState;
             },
+            .food_haul => unreachable,
         }
         if (self.cargo != self.intent.quantity or self.remaining_promise != (if (self.work == .construction) @as(u16, 0) else self.intent.quantity)) return error.InvalidDeliveryState;
+    }
+
+    fn validateFoodHaul(self: Delivery, haul: FoodHaul) Error!void {
+        const source = self.intent.source;
+        if (self.intent.material != .food_crate or self.intent.quantity != 1 or self.intent.destination.kind != .warehouse) return error.InvalidDeliveryState;
+        switch (source.kind) {
+            .warehouse => {},
+            .gatherer => if (source.lifetime != source.id or haul.intended.units.count() < food.basket_export_minimum) return error.InvalidDeliveryState,
+            else => return error.InvalidDeliveryState,
+        }
+        const shipment = try haul.projection();
+        if (self.cargo != shipment.departing.units.count() or self.remaining_promise != shipment.delivered.?.units.count()) return error.InvalidDeliveryState;
     }
 };
 

@@ -4,6 +4,7 @@ const std = @import("std");
 const format = @import("format.zig");
 const food = @import("../food.zig");
 const food_wire = @import("food.zig");
+const gatherer_records = @import("gatherers.zig");
 const model = @import("../warehouse_state.zig");
 const deliveries = @import("../warehouse_deliveries.zig");
 const quarry_jobs = @import("../quarry_jobs.zig");
@@ -28,7 +29,15 @@ const record_size = 60;
 const payload_size = 74;
 const construction_size = 60;
 const warehouse_haul_size = 48;
+const food_haul_size = warehouse_haul_size + 11;
+const food_haul_magic = "ZGWARE11";
+const warehouse_food_haul: u8 = 6;
+const gatherer_food_haul: u8 = 7;
 const delivery_size = 48 + payload_size;
+
+pub fn hasFoodFreight(bytes: []const u8) bool {
+    return std.mem.startsWith(u8, bytes, food_haul_magic);
+}
 
 pub fn encodedSize(warehouse_count: usize, delivery_count: usize) !usize {
     return encodedSizeWithBalance(warehouse_count, delivery_count, 0);
@@ -102,14 +111,14 @@ fn pairIndex(warehouses: usize, first: usize, second: usize) usize {
     return first * (2 * warehouses - first - 1) / 2 + second - first - 1;
 }
 
-fn encodePairs(a: std.mem.Allocator, bytes: []u8, state: *const model.State, ids: []const u64, encoding: PairEncoding) !void {
+fn encodePairs(a: std.mem.Allocator, bytes: []u8, state: *const model.State, ids: []const u64, encoding: PairEncoding, captured_tick: food.Tick) !void {
     const sparse = try a.alloc(u32, if (encoding.dense) 0 else bytes.len / 4);
     defer a.free(sparse);
     if (encoding.dense) @memset(bytes, 0);
     var pairs = state.balance_state.iterator();
     var count: usize = 0;
     while (pairs.next()) |entry| {
-        const direction = state.activeBalanceDirection(entry.pair) orelse continue;
+        const direction = state.activeBalanceDirectionAt(entry.pair, captured_tick) orelse continue;
         const first = try warehouseOrdinal(ids, entry.pair.first.id);
         const second = try warehouseOrdinal(ids, entry.pair.second.id);
         if (first >= second) return error.InvalidBalancePair;
@@ -138,7 +147,14 @@ pub fn encodeStateAt(a: std.mem.Allocator, state: *const model.State, limits: Li
     // Pair iteration assumes valid endpoint bits and identity slots. Validate
     // those invariants before even counting the effective active directions.
     try state.validate(a);
-    const pair_count = activeBalancePairCount(state);
+    var pair_count: usize = 0;
+    var food_pair = false;
+    var pairs = state.balance_state.iterator();
+    while (pairs.next()) |entry| {
+        if (state.activeBalanceDirectionAt(entry.pair, captured_tick) == null) continue;
+        pair_count += 1;
+        if (state.get(entry.pair.first).?.material == .food_crate) food_pair = true;
+    }
     const encoding = try pairEncoding(state.records.count(), pair_count);
     const size = try encodedSizeWithBalanceAndFood(state.records.count(), state.delivery_state.records.count(), pair_count, state.food_count);
     if (size > limits.max_bytes) return error.Capacity;
@@ -148,7 +164,16 @@ pub fn encodeStateAt(a: std.mem.Allocator, state: *const model.State, limits: Li
     defer a.free(tasks);
     const bytes = try a.alloc(u8, size);
     errdefer a.free(bytes);
-    @memcpy(bytes[0..8], "ZGWARE10");
+    var magic: []const u8 = if (food_pair) food_haul_magic else "ZGWARE10";
+    if (state.food_count != 0 and !food_pair) {
+        var accepted = state.delivery_state.records.valueIterator();
+        while (accepted.next()) |task| {
+            if (task.work != .food_haul) continue;
+            magic = food_haul_magic;
+            break;
+        }
+    }
+    @memcpy(bytes[0..8], magic);
     var pos: usize = 8;
     format.put(u64, bytes, &pos, state.next_id);
     format.put(u64, bytes, &pos, state.revision);
@@ -187,6 +212,7 @@ pub fn encodeStateAt(a: std.mem.Allocator, state: *const model.State, limits: Li
             .construction => 2,
             .warehouse_haul => 3,
             .workbench_haul => if (task.intent.source.kind == .warehouse) 4 else 5,
+            .food_haul => if (task.intent.source.kind == .warehouse) warehouse_food_haul else gatherer_food_haul,
         });
         putIdentity(bytes, &pos, task.intent.source);
         putIdentity(bytes, &pos, task.intent.destination);
@@ -208,17 +234,26 @@ pub fn encodeStateAt(a: std.mem.Allocator, state: *const model.State, limits: Li
             @memset(bytes[pos..][0 .. payload_size - construction_size], 0);
             pos += payload_size - construction_size;
         } else if (task.timedHaulSchedule()) |job| {
+            if (task.work == .food_haul) try validateFoodDispatchTick(job, captured_tick);
             for (job.pickup) |coordinate| format.put(u32, bytes, &pos, coordinate);
             for (job.dropoff) |coordinate| format.put(u32, bytes, &pos, coordinate);
             inline for (.{ "dispatch_ms", "arrival_ms", "food_cost" }) |field| format.put(u64, bytes, &pos, @field(job, field));
-            @memset(bytes[pos..][0 .. payload_size - warehouse_haul_size], 0);
-            pos += payload_size - warehouse_haul_size;
+            const size_used: usize = if (task.work == .food_haul) size: {
+                const haul = task.work.food_haul;
+                format.put(u16, bytes, &pos, @intCast(haul.intended.units.count()));
+                format.put(u32, bytes, &pos, haul.payment.external.count());
+                format.put(u32, bytes, &pos, haul.payment.receiver.count());
+                format.put(u8, bytes, &pos, @backingInt(haul.threshold));
+                break :size food_haul_size;
+            } else warehouse_haul_size;
+            @memset(bytes[pos..][0 .. payload_size - size_used], 0);
+            pos += payload_size - size_used;
         } else {
             @memset(bytes[pos..][0..payload_size], 0);
             pos += payload_size;
         }
     }
-    try encodePairs(a, bytes[pos..], state, warehouses, encoding);
+    try encodePairs(a, bytes[pos..], state, warehouses, encoding, captured_tick);
     pos += encoding.bytes;
     std.debug.assert(pos == bytes.len);
     return bytes;
@@ -244,6 +279,7 @@ const Header = struct {
     has_warehouse_hauls: bool,
     has_workbench_hauls: bool = false,
     local_tariffs: bool = false,
+    has_food_hauls: bool = false,
     food_count: usize = 0,
     next_id: u64,
     revision: u64,
@@ -258,7 +294,8 @@ const Header = struct {
     fn read(reader: *format.Reader, limits: Limits) !Header {
         if (reader.bytes.len > limits.max_bytes) return error.Capacity;
         const magic = try reader.take(8);
-        const local_tariffs = std.mem.eql(u8, magic, "ZGWARE10");
+        const food_hauls = hasFoodFreight(magic);
+        const local_tariffs = food_hauls or std.mem.eql(u8, magic, "ZGWARE10");
         const has_food = local_tariffs or std.mem.eql(u8, magic, "ZGWARE09");
         const has_workbench_hauls = has_food or std.mem.eql(u8, magic, "ZGWARE08");
         const has_pairs = has_workbench_hauls or std.mem.eql(u8, magic, "ZGWARE07");
@@ -268,6 +305,7 @@ const Header = struct {
             .has_warehouse_hauls = warehouse_size == record_size,
             .has_workbench_hauls = has_workbench_hauls,
             .local_tariffs = local_tariffs,
+            .has_food_hauls = food_hauls,
             .next_id = try reader.int(u64),
             .revision = try reader.int(u64),
             .delivery_next_id = try reader.int(u64),
@@ -371,8 +409,7 @@ fn readWarehouse(reader: *format.Reader, session: u64, header: Header, captured_
         if (header.food_count == 0) return error.InvalidWarehouse;
         try record.geometry.bounds.validate();
         const stored = try food_wire.readStorage(reader, captured_tick, record.foodCapacity(), .zero);
-        // Phase 4 has manual storage and no accepted food cargo ledger.
-        if (stored.incoming != .zero) return error.InvalidObligations;
+        if (!header.has_food_hauls and stored.incoming != .zero) return error.InvalidObligations;
         record.food_stock = stored.stock;
         record.food_incoming = stored.incoming;
     }
@@ -395,12 +432,13 @@ fn migrateTravelFood(world_size: model.Cell, pickup: model.Cell, dropoff: model.
 fn readDelivery(reader: *format.Reader, session: u64, header: Header, world_size: model.Cell) !deliveries.Delivery {
     const id = try reader.int(u64);
     const kind = try reader.int(u8);
-    const max_kind: u8 = if (header.has_workbench_hauls) 5 else if (header.has_warehouse_hauls) 3 else 2;
+    const max_kind: u8 = if (header.has_food_hauls) gatherer_food_haul else if (header.has_workbench_hauls) 5 else if (header.has_warehouse_hauls) 3 else 2;
     if (kind > max_kind) return error.InvalidWarehouse;
     var source = try readIdentity(reader, session);
     switch (kind) {
         1 => source.kind = .quarry,
         5 => source.kind = .workbench,
+        gatherer_food_haul => source.kind = .gatherer,
         else => {},
     }
     var destination = try readIdentity(reader, session);
@@ -412,7 +450,8 @@ fn readDelivery(reader: *format.Reader, session: u64, header: Header, world_size
     if ((source.kind == .warehouse and source.id >= header.next_id) or
         (destination.kind == .warehouse and destination.id >= header.next_id) or source.eql(destination)) return error.InvalidWarehouse;
     const material = try readMaterial(reader);
-    if (!material.canStoreAsWarehouseBlock()) return error.InvalidDeliveryState;
+    if ((kind >= warehouse_food_haul and material != .food_crate) or
+        (kind < warehouse_food_haul and !material.canStoreAsWarehouseBlock())) return error.InvalidDeliveryState;
     const quantity = try reader.int(u16);
     var task: deliveries.Delivery = .{ .id = id, .intent = .{ .source = source, .destination = destination, .material = material, .quantity = quantity }, .cargo = try reader.int(u16), .remaining_promise = try reader.int(u16) };
     if (kind == 1) {
@@ -444,11 +483,28 @@ fn readDelivery(reader: *format.Reader, session: u64, header: Header, world_size
         for (&job.pickup) |*coordinate| coordinate.* = try reader.int(u32);
         for (&job.dropoff) |*coordinate| coordinate.* = try reader.int(u32);
         inline for (.{ "dispatch_ms", "arrival_ms", "food_cost" }) |field| @field(job, field) = try reader.int(u64);
-        if (!std.mem.allEqual(u8, try reader.take(payload_size - warehouse_haul_size), 0)) return error.InvalidWarehouse;
         if (!header.local_tariffs) job.food_cost = try migrateTravelFood(world_size, job.pickup, job.dropoff, job.food_cost);
-        task.work = if (kind == 3) .{ .warehouse_haul = job } else .{ .workbench_haul = job };
+        if (kind >= warehouse_food_haul) {
+            const intended = try food.Crate.init(.init(try reader.int(u16)));
+            const cost = std.math.cast(u32, job.food_cost) orelse return error.InvalidJobSchedule;
+            const external: food.Units = .init(try reader.int(u32));
+            const receiver: food.Units = .init(try reader.int(u32));
+            const threshold: food.Threshold = switch (try reader.int(u8)) {
+                0 => .majority,
+                1 => .one_third,
+                else => return error.InvalidDeliveryState,
+            };
+            task.work = .{ .food_haul = .{ .schedule = job, .intended = intended, .payment = .{ .cost = .init(cost), .external = external, .receiver = receiver }, .threshold = threshold } };
+        } else task.work = if (kind == 3) .{ .warehouse_haul = job } else .{ .workbench_haul = job };
+        const used: usize = if (kind >= warehouse_food_haul) food_haul_size else warehouse_haul_size;
+        if (!std.mem.allEqual(u8, try reader.take(payload_size - used), 0)) return error.InvalidWarehouse;
     } else if (!std.mem.allEqual(u8, try reader.take(payload_size), 0)) return error.InvalidWarehouse;
     return task;
+}
+
+fn validateFoodDispatchTick(schedule: warehouse_haul_jobs.Schedule, captured_tick: food.Tick) !void {
+    const dispatch_tick: food.Tick = .at(.{ .milliseconds = schedule.dispatch_ms });
+    if (dispatch_tick.elapsedSince(captured_tick) != 0) return error.InvalidJobSchedule;
 }
 
 /// World sessions are deliberately renewed after restart. Persistent task and
@@ -490,6 +546,7 @@ pub fn decodeStateAt(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32
     previous = 0;
     for (0..header.delivery_count) |_| {
         const task = try readDelivery(&reader, session, header, world_size);
+        if (task.work == .food_haul) try validateFoodDispatchTick(task.work.food_haul.schedule, captured_tick);
         if (task.id <= previous) return error.InvalidWarehouse;
         previous = task.id;
         state.delivery_state.records.putAssumeCapacityNoClobber(task.id, task);
@@ -500,35 +557,53 @@ pub fn decodeStateAt(a: std.mem.Allocator, bytes: []const u8, world_size: [3]u32
     try state.rebuildConstructionWork(a);
     try state.validate(a);
     try state.rebuildClaims(a);
+    try state.rebuildHaulWork(a);
     var pairs = try PairReader.init(&reader, header);
     while (try pairs.next()) |pair| {
-        const first = state.records.get(ids[pair.first]).?.identity;
-        const second = state.records.get(ids[pair.second]).?.identity;
-        try state.restoreBalancePair(a, .{ .first = first, .second = second }, pair.direction);
+        const first = state.records.get(ids[pair.first]).?;
+        const second = state.records.get(ids[pair.second]).?;
+        const endpoints: balance_state.Pair = .{ .first = first.identity, .second = second.identity };
+        if (first.material == .food_crate) {
+            const source, const destination = if (pair.direction == .first_to_second) .{ first, second } else .{ second, first };
+            if (!state.activeFoodDirectionAt(source, destination, captured_tick)) continue;
+        }
+        try state.restoreBalancePair(a, endpoints, pair.direction);
     }
     try reader.done();
     try state.balance_state.validate();
     try state.quarry_work.rebuild(a, state.delivery_state.records);
-    try state.rebuildHaulWork(a);
     return state;
 }
 
 const ValidationWarehouse = struct {
     record: model.Record,
     incoming: u32 = 0,
+    food_incoming: u32 = 0,
     obligations: u32 = 0,
     refund_slots: u32 = 0,
+    arrivals: [warehouse_haul_jobs.FoodArrivals.tick_slots]u32 = @splat(0),
+
+    fn batches(self: *const ValidationWarehouse) ?warehouse_haul_jobs.FoodArrivals.BatchIterator {
+        if (self.food_incoming == 0) return null;
+        return .{ .units = &self.arrivals, .tick = @backingInt(self.record.food_stock.settled_tick) };
+    }
 };
 
-fn validateBalancePair(records: []const ValidationWarehouse, topology: *const balance.Index, world_size: model.Cell, pair: IndexedPair) !void {
+fn validateBalancePair(records: []const ValidationWarehouse, topology: *const balance.Index, world_size: model.Cell, pair: IndexedPair, header: Header) !void {
     const first = records[pair.first].record;
     const second = records[pair.second].record;
     const first_node = balance.Node.fromRecord(first);
     const second_node = balance.Node.fromRecord(second);
     if (!balance.eligibleNormalPair(world_size[0], first_node, second_node)) return error.InvalidBalancePair;
-    const source = if (pair.direction == .first_to_second) first else second;
-    const destination = if (pair.direction == .first_to_second) second else first;
-    if (balance.check(balance.Fill.fromRecord(source), balance.Fill.fromRecord(destination), .active).retained != .active) return error.InvalidBalancePair;
+    const from = &records[if (pair.direction == .first_to_second) pair.first else pair.second];
+    const to = &records[if (pair.direction == .first_to_second) pair.second else pair.first];
+    if (from.record.material == .food_crate) {
+        // A clock-only WAL transaction can retain the stock image through
+        // several ticks. Its direction must be valid at the saved anchors;
+        // hydration applies subsequent spoilage before restoring a direction.
+        const tick: food.Tick = @fromBackingInt(@max(@backingInt(from.record.food_stock.settled_tick), @backingInt(to.record.food_stock.settled_tick)));
+        if (!header.has_food_hauls or !model.activeFoodDirectionWithArrivals(from.record, to.record, from.batches(), to.batches(), tick)) return error.InvalidBalancePair;
+    } else if (balance.check(balance.Fill.fromRecord(from.record), balance.Fill.fromRecord(to.record), .active).retained != .active) return error.InvalidBalancePair;
     if (!topology.normalNeighbors(first_node, second_node)) return error.InvalidBalancePair;
 }
 const ValidationClaim = struct { chunk: model.claims_module.ChunkCoords, warehouse: u32 };
@@ -594,6 +669,59 @@ pub fn validate(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cell,
 }
 
 pub fn validateAt(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cell, limits: Limits, captured_tick: food.Tick) !void {
+    return validateImage(a, bytes, world_size, limits, captured_tick, null);
+}
+
+pub const FoodCapture = struct {
+    time: food.Time,
+    gatherers: []const u8,
+
+    /// The containing global schema has already validated the sorted records.
+    /// Only accepted basket routes need a lookup, with no second index or copy.
+    fn validateHaul(self: FoodCapture, task: deliveries.Delivery) !void {
+        const schedule = task.work.food_haul.schedule;
+        if (schedule.dispatch_ms > self.time.milliseconds) return error.InvalidJobSchedule;
+        if (task.intent.source.kind != .gatherer) return;
+        const source = task.intent.source.id;
+        var lo: usize = 0;
+        var hi = self.gatherers.len / gatherer_records.record_size;
+        while (lo < hi) {
+            const middle = lo + (hi - lo) / 2;
+            const offset = middle * gatherer_records.record_size;
+            var reader: format.Reader = .{ .bytes = self.gatherers[offset..][0..gatherer_records.record_size] };
+            const record = try gatherer_records.read(&reader, self.time);
+            if (record.id < source) {
+                lo = middle + 1;
+            } else if (record.id > source) {
+                hi = middle;
+            } else {
+                if (!std.meta.eql(record.position, schedule.pickup)) return error.InvalidGatherer;
+                return;
+            }
+        }
+        return error.InvalidGatherer;
+    }
+};
+
+pub fn validateCapture(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cell, limits: Limits, capture: FoodCapture) !void {
+    return validateImage(a, bytes, world_size, limits, .at(capture.time), capture);
+}
+
+/// The prior transaction already checked this image. If the gatherer snapshot
+/// changes, verify the surviving cross-image references without native scratch.
+pub fn validateRetainedGatherers(bytes: []const u8, world_size: model.Cell, limits: Limits, capture: FoodCapture) !void {
+    var reader: format.Reader = .{ .bytes = bytes };
+    const header = try Header.read(&reader, limits);
+    reader.pos = bytes.len - header.pair_bytes - @as(usize, header.delivery_count) * delivery_size;
+    for (0..header.delivery_count) |_| {
+        if (reader.bytes[reader.pos + 8] == gatherer_food_haul) {
+            const task = try readDelivery(&reader, 0, header, world_size);
+            try capture.validateHaul(task);
+        } else reader.pos += delivery_size;
+    }
+}
+
+fn validateImage(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cell, limits: Limits, captured_tick: food.Tick, capture: ?FoodCapture) !void {
     if (bytes.len == 0) return;
     var reader: format.Reader = .{ .bytes = bytes };
     const header = try Header.read(&reader, limits);
@@ -621,7 +749,7 @@ pub fn validateAt(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cel
         for (0..header.delivery_count) |index| {
             switch (reader.bytes[reader.pos + index * delivery_size + 8]) {
                 2 => construction_count += 1,
-                3 => haul_count += 1,
+                3, warehouse_food_haul => haul_count += 1,
                 else => {},
             }
         }
@@ -662,18 +790,30 @@ pub fn validateAt(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cel
             if (task.quarrySchedule()) |job| try job.validate(world_size, task.intent.material);
             const destination = findWarehouse(records, task.intent.destination) orelse return error.MissingWarehouse;
             if (destination.record.material != task.intent.material) return error.InvalidMaterial;
-            if (task.quarrySchedule() == null) {
+            if (task.work == .food_haul) {
+                try validateFoodDispatchTick(task.work.food_haul.schedule, captured_tick);
+                const source = if (task.intent.source.kind == .warehouse) findWarehouse(records, task.intent.source) orelse return error.MissingWarehouse else null;
+                try model.validateFoodHaulLeg(world_size, if (source) |from| from.record else null, destination.record, task);
+                if (capture) |snapshot| try snapshot.validateHaul(task);
+                if (source) |from| from.obligations = std.math.add(u32, from.obligations, 1) catch return error.InvalidObligations;
+                const tick: food.Tick = .at(.{ .milliseconds = task.work.food_haul.schedule.arrival_ms });
+                const arrival = &destination.arrivals[@backingInt(tick) % destination.arrivals.len];
+                arrival.* = std.math.add(u32, arrival.*, task.remaining_promise) catch return error.InvalidObligations;
+            } else if (task.quarrySchedule() == null) {
                 const source = findWarehouse(records, task.intent.source) orelse return error.MissingWarehouse;
                 if (source.record.material != task.intent.material) return error.InvalidMaterial;
                 if (task.warehouseHaulSchedule()) |job| {
                     try model.validateWarehouseHaulSchedule(world_size, source.record.geometry, destination.record.geometry, source.record.next_warehouse_dispatch_ms, job);
-                    dispatches[dispatch_index] = .{ .source = source.record.identity.id, .dispatch_ms = job.dispatch_ms };
-                    dispatch_index += 1;
                 }
                 source.obligations = std.math.add(u32, source.obligations, 1) catch return error.InvalidObligations;
             }
+            if (task.warehouseDispatchSchedule()) |schedule| {
+                dispatches[dispatch_index] = .{ .source = task.intent.source.id, .dispatch_ms = schedule.dispatch_ms };
+                dispatch_index += 1;
+            }
             destination.obligations = std.math.add(u32, destination.obligations, 1) catch return error.InvalidObligations;
-            destination.incoming = std.math.add(u32, destination.incoming, task.remaining_promise) catch return error.InvalidObligations;
+            const incoming = if (task.work == .food_haul) &destination.food_incoming else &destination.incoming;
+            incoming.* = std.math.add(u32, incoming.*, task.remaining_promise) catch return error.InvalidObligations;
         }
         std.debug.assert(target_index == targets.len);
         std.debug.assert(dispatch_index == dispatches.len);
@@ -688,11 +828,11 @@ pub fn validateAt(a: std.mem.Allocator, bytes: []const u8, world_size: model.Cel
         defer topology.deinit(a);
         if (header.pair_count != 0) try topology.rebuildBorrowed(a, world_size[0], records);
         var pairs = try PairReader.init(&reader, header);
-        while (try pairs.next()) |pair| try validateBalancePair(records, &topology, world_size, pair);
+        while (try pairs.next()) |pair| try validateBalancePair(records, &topology, world_size, pair, header);
     }
     try reader.done();
     for (records) |*entry| {
-        if (entry.record.incoming != entry.incoming or entry.record.obligations != entry.obligations) return error.InvalidObligations;
+        if (entry.record.incoming != entry.incoming or entry.record.food_incoming.count() != entry.food_incoming or entry.record.obligations != entry.obligations) return error.InvalidObligations;
         entry.record.refund_slots = std.math.cast(u16, entry.refund_slots) orelse return error.InvalidObligations;
         try entry.record.validate();
     }
@@ -752,6 +892,109 @@ test "food warehouse image preserves a stopped balance and clock anchor alongsid
     @memcpy(legacy[0..8], "ZGWARE08");
     @memcpy(legacy[storage_at..], bytes[storage_at + food_wire.storage_size ..]);
     try std.testing.expectError(error.InvalidWarehouse, validateAt(a, legacy, state.world_size, .{}, tick_two));
+}
+
+test "food freight image validates the paired basket, tariff and edible promise and rebuilds deadlines" {
+    const a = std.testing.allocator;
+    const gatherers = @import("../gatherer_state.zig");
+    var state = model.State.init(7, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    const warehouse = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 64, 40, 31 }, .{ 1, 1 }), .food_crate);
+    const destination = state.getPtr(warehouse.identity).?;
+    try destination.putFood(try .init(.init(1000)), .zero);
+    try destination.putFood(try .init(.init(1)), .zero);
+
+    const basket: gatherers.Record = .{ .id = 19, .position = .{ 45, 40, 31 }, .enabled = false, .outstanding_trips = 1 };
+    const source: model.Identity = .{ .world_session = state.world_session, .kind = .gatherer, .id = basket.id, .lifetime = basket.id };
+    const route = supply_geometry.basketRoute(state.world_size, basket.position, warehouse.geometry).?;
+    const arrival_ms = 30_000;
+    const launch: deliveries.FoodHaul = .{
+        .schedule = .{ .pickup = route.pickup, .dropoff = route.dropoff, .dispatch_ms = arrival_ms - route.haul.milliseconds, .arrival_ms = arrival_ms, .food_cost = route.haul.food },
+        .payment = .{ .cost = .init(@intCast(route.haul.food)) },
+        .intended = try .init(.init(1000)),
+        .threshold = .majority,
+    };
+    const delivery = try state.prepareFoodHaulDelivery(a, 1, source, warehouse.identity, launch);
+    state.commitFoodHaulDelivery(a, delivery, .zero);
+    try std.testing.expectEqual(914, delivery.remaining_promise);
+    try std.testing.expectEqual(964, delivery.cargo);
+    try std.testing.expectEqual(914, destination.food_incoming.count());
+    try std.testing.expect(try destination.setEnabled(false));
+    try std.testing.expect(try destination.setActive(0));
+    try std.testing.expect(!destination.canManage());
+
+    const time: food.Time = .{ .milliseconds = 60_000 };
+    const tick: food.Tick = .at(time);
+    const bytes = try encodeStateAt(a, &state, .{}, tick);
+    defer a.free(bytes);
+    try std.testing.expect(hasFoodFreight(bytes));
+    const records = try gatherer_records.encode(basket, time);
+    const capture: FoodCapture = .{ .time = time, .gatherers = &records };
+    try validateCapture(a, bytes, state.world_size, .{}, capture);
+    try validateRetainedGatherers(bytes, state.world_size, .{}, capture);
+    try std.testing.expectError(error.InvalidGatherer, validateCapture(a, bytes, state.world_size, .{}, .{ .time = time, .gatherers = &.{} }));
+    var moved = basket;
+    moved.position[0] += 1;
+    const moved_records = try gatherer_records.encode(moved, time);
+    try std.testing.expectError(error.InvalidGatherer, validateCapture(a, bytes, state.world_size, .{}, .{ .time = time, .gatherers = &moved_records }));
+    try std.testing.expectError(error.InvalidGatherer, validateRetainedGatherers(bytes, state.world_size, .{}, .{ .time = time, .gatherers = &moved_records }));
+    try std.testing.expectError(error.InvalidJobSchedule, validateCapture(a, bytes, state.world_size, .{}, .{ .time = .{ .milliseconds = launch.schedule.dispatch_ms - 1 }, .gatherers = &records }));
+
+    const bad = try a.dupe(u8, bytes);
+    defer a.free(bad);
+    const delivery_pos = header_size + record_size + food_wire.storage_size;
+    bad[delivery_pos + 46] ^= 1; // Promised units no longer match the cargo projection.
+    try std.testing.expectError(error.InvalidDeliveryState, validateCapture(a, bad, state.world_size, .{}, capture));
+    @memcpy(bad, bytes);
+    var pos: usize = delivery_pos + 44;
+    format.put(u16, bad, &pos, delivery.cargo - 1);
+    format.put(u16, bad, &pos, delivery.remaining_promise - 1);
+    pos = delivery_pos + 48 + 40;
+    format.put(u64, bad, &pos, launch.schedule.food_cost + 1); // Conserved units, wrong geometry tariff.
+    try std.testing.expectError(error.InvalidJobSchedule, validateCapture(a, bad, state.world_size, .{}, capture));
+    @memcpy(bad, bytes);
+    @memcpy(bad[0..8], "ZGWARE10");
+    try std.testing.expectError(error.InvalidObligations, validateCapture(a, bad, state.world_size, .{}, capture));
+
+    var restored = try decodeStateAt(a, bytes, state.world_size, 8, .{}, tick);
+    defer restored.deinit(a);
+    const id = restored.records.get(warehouse.identity.id).?.identity;
+    const event = restored.nextFoodArrival(id, time.milliseconds).?;
+    try std.testing.expectEqual(@as(?warehouse_haul_jobs.Event, event), restored.haul_work.peek());
+    try std.testing.expectEqual(model.Transition.applied, try restored.completeFoodHaulDelivery(a, event, time.milliseconds));
+    try std.testing.expectEqual(model.Transition.replayed, try restored.completeFoodHaulDelivery(a, event, time.milliseconds));
+    const result = restored.getPtr(id).?;
+    try std.testing.expectEqual(1864, result.food_stock.units.count());
+    try std.testing.expectEqual(food.Units.zero, result.food_incoming);
+    try std.testing.expectEqual(0, result.obligations);
+    try std.testing.expectEqual(null, restored.haul_work.peek());
+    try std.testing.expect(try result.settleFood(tick));
+    try std.testing.expectEqual(1764, result.food_stock.units.count());
+    try restored.validate(a);
+}
+
+test "food freight capture persists active balance until projected spoilage closes the gap" {
+    const a = std.testing.allocator;
+    var state = model.State.init(7, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    const source = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 10, 40, 31 }, .{ 1, 1 }), .food_crate);
+    const destination = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 20, 40, 31 }, .{ 1, 1 }), .food_crate);
+    try state.getPtr(source.identity).?.putFood(try .init(.init(400)), .zero);
+    try state.getPtr(destination.identity).?.putFood(try .init(.init(100)), .zero);
+    const pair = balance_state.Pair.init(source.identity, destination.identity);
+    try state.restoreBalancePair(a, pair, .first_to_second);
+    for ([_]u64{ 3, 4 }) |ticks| {
+        const time: food.Time = .{ .milliseconds = ticks * food.decay_interval_ms };
+        const boundary: food.Tick = .at(time);
+        const bytes = try encodeStateAt(a, &state, .{}, boundary);
+        defer a.free(bytes);
+        const active = ticks == 3;
+        try std.testing.expectEqual(active, hasFoodFreight(bytes));
+        try validateCapture(a, bytes, state.world_size, .{}, .{ .time = time, .gatherers = &.{} });
+        var restored = try decodeStateAt(a, bytes, state.world_size, 8, .{}, boundary);
+        defer restored.deinit(a);
+        try std.testing.expectEqual(@as(usize, @intFromBool(active)), activeBalancePairCount(&restored));
+    }
 }
 
 test "warehouse codec restores one cargo promise cut under a fresh session" {

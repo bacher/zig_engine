@@ -1315,6 +1315,44 @@ test "regional warehouse haul middle-only joins resyncs and arbitrary endpoint i
     try std.testing.expect(cache.departureAt(0).record.matchesSession(7));
 }
 
+test "regional food freight stays visible from the middle and projects fill through scheduled arrival" {
+    const a = std.testing.allocator;
+    const world = try @import("engine").WorldLayout.init(.{ .size_in_chunks = .{ 8, 8, 4 } });
+    var index: stream.Index = .{};
+    defer index.deinit(a);
+    var cache: Cache = .{};
+    defer cache.deinit(a);
+    _ = cache.acceptSession(7);
+    const middle = world.encodeChunkCoords(.{ 2, 1, 1 });
+    try index.watch(a, middle);
+    try cache.subscribe(a, middle, 1);
+    try applyCurrent(&cache, &index, middle);
+
+    var accepted = warehouseHaulTestRecord(1);
+    var schedule = accepted.work.warehouse_haul;
+    schedule.source.kind = .gatherer;
+    schedule.source.lifetime = schedule.source.id;
+    accepted.work = .{ .food_haul = schedule };
+    accepted.material = .food_crate;
+    accepted.cargo = 900;
+    var endpoints: [2]stream.RegionId = undefined;
+    try std.testing.expect(std.mem.indexOfScalar(stream.RegionId, stream.endpointRegions(&world, accepted, &endpoints), middle) == null);
+    try index.upsertFlight(a, &world, accepted);
+    try applyCurrent(&cache, &index, middle);
+    const cargo = cache.jobs.get(accepted.identity).?.record;
+    try std.testing.expectEqualDeep(accepted, cargo);
+    try std.testing.expectEqual(900, cargo.foodAt(.{ .milliseconds = 29_999 }).?.units.count());
+    try std.testing.expectEqual(850, cargo.foodAt(.{ .milliseconds = 30_000 }).?.units.count());
+    try std.testing.expectEqual(750, cargo.foodAt(.{ .milliseconds = schedule.arrival_ms }).?.units.count());
+    try std.testing.expectEqual(750, cargo.foodAt(.{ .milliseconds = schedule.arrival_ms + 900_000 }).?.units.count());
+
+    try index.complete(a, accepted.identity.id);
+    try applyCurrent(&cache, &index, middle);
+    try std.testing.expectEqual(0, cache.jobs.count());
+    try std.testing.expectEqual(.completed, cache.departureAt(0).reason);
+    try std.testing.expectEqual(null, cache.departureAt(0).record.foodAt(.{ .milliseconds = schedule.arrival_ms }));
+}
+
 test "regional construction accepted schedules derive travel mounting and pending authority on common clock" {
     const a = std.testing.allocator;
     var index: stream.Index = .{};
@@ -1544,7 +1582,7 @@ test "cargo transit regional flight references deduplicate both job kinds and re
                 job.pickup = .{ 0, 8, 40 };
                 job.target = .{ 112, 72, 64 };
             },
-            .warehouse_haul, .workbench_haul => unreachable,
+            .warehouse_haul, .workbench_haul, .food_haul => unreachable,
         }
         var keys: std.ArrayList(stream.RegionId) = .empty;
         defer keys.deinit(a);

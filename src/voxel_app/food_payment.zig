@@ -68,6 +68,7 @@ const Sources = struct {
     coords: coverage.Cell = undefined,
     references: []const storage.claims_module.Reference = &.{},
     basket_ids: []const gatherers.Id = &.{},
+    arrival_pending: bool = false,
 
     fn init(warehouses: *const storage.State, baskets: *const gatherers.State, now: food.Time, location: coverage.Shape) Sources {
         var result: Sources = .{ .warehouses = warehouses, .baskets = baskets, .now = now, .location = location };
@@ -91,6 +92,9 @@ const Sources = struct {
                 if (record.material != .food_crate) continue;
                 const distance = self.location.distance(size[0], .warehouse(size, record.geometry));
                 if (distance > 2 * coverage.radius) continue;
+                // Even an empty receiver can change the payment plan when its
+                // due cargo enters storage. Check before filtering empty stock.
+                if (record.food_incoming != .zero and self.warehouses.nextFoodArrival(record.identity, self.now.milliseconds) != null) self.arrival_pending = true;
                 const stock = record.food_stock.project(.at(self.now)).units;
                 if (stock != .zero) return .{ .source = .{ .warehouse = record.identity }, .expected = stock, .distance = distance };
             }
@@ -109,6 +113,105 @@ const Sources = struct {
         }
     }
 };
+
+/// An ordered local snapshot for evaluating departures at future spoilage
+/// boundaries. Physical additions and configuration edits invalidate it via
+/// the ordinary local notifications. No later speculative debit is committed.
+pub const Forecast = struct {
+    payers: std.ArrayList(Payer) = .empty,
+    tick: food.Tick,
+    first_unexpired: usize = 0,
+
+    const Payer = struct {
+        debit: Debit,
+        tick: food.Tick,
+        decay: enum { warehouse, crate, protected },
+
+        fn project(self: *Payer, tick: food.Tick) void {
+            const elapsed = tick.elapsedSince(self.tick);
+            if (elapsed == 0) return;
+            const before = self.debit.expected;
+            self.debit.expected = switch (self.decay) {
+                .warehouse => (food.WarehouseStock{ .units = before, .settled_tick = self.tick }).project(tick).units,
+                .crate => .init(@intCast(before.count() -| (elapsed *| food.units_lost_per_tick))),
+                .protected => before,
+            };
+            self.tick = tick;
+        }
+    };
+
+    pub const Transfer = struct {
+        payment: food.Payment,
+        origin_debit: food.Units,
+    };
+
+    pub fn init(a: std.mem.Allocator, warehouses: *const storage.State, baskets: *const gatherers.State, now: food.Time, shape: coverage.Shape) !Forecast {
+        var result: Forecast = .{ .tick = .at(now) };
+        errdefer result.deinit(a);
+        var sources = Sources.init(warehouses, baskets, now, shape);
+        while (sources.next()) |debit| try result.payers.append(a, .{
+            .debit = debit,
+            .tick = result.tick,
+            .decay = switch (debit.source) {
+                .warehouse => .warehouse,
+                .basket => |id| if (baskets.get(id).?.enabled) .protected else .crate,
+            },
+        });
+        if (sources.arrival_pending) return error.FoodArrivalPending;
+        std.mem.sortUnstable(Payer, result.payers.items, {}, struct {
+            fn less(_: void, left: Payer, right: Payer) bool {
+                return debitLessThan({}, left.debit, right.debit);
+            }
+        }.less);
+        return result;
+    }
+
+    pub fn deinit(self: *Forecast, a: std.mem.Allocator) void {
+        self.payers.deinit(a);
+    }
+
+    pub fn project(self: *Forecast, tick: food.Tick) void {
+        std.debug.assert(@backingInt(tick) >= @backingInt(self.tick));
+        self.tick = tick;
+    }
+
+    pub fn transfer(self: *Forecast, load: Load, cost: food.Units) ?Transfer {
+        var remaining: u64 = cost.count();
+        var origin_debit = load.crate.units;
+        var receiver: food.Units = .zero;
+        const first = self.first_unexpired;
+        for (self.payers.items[first..], first..) |*payer, index| {
+            // A dense neighborhood often funds a fee from just its first few
+            // sources. Settle the sources actually consulted at this phase.
+            payer.project(self.tick);
+            if (payer.debit.expected == .zero) {
+                if (index == self.first_unexpired) self.first_unexpired += 1;
+                continue;
+            }
+            var debit = payer.debit;
+            const origin = load.origin.eql(debit.source);
+            if (origin) debit.units = load.crate.units;
+            const from_stock = fund(&debit, &remaining);
+            if (origin) origin_debit = debit.units;
+            if (load.receiver) |id| if ((Source{ .warehouse = id }).eql(debit.source)) {
+                receiver = .init(from_stock);
+            };
+            if (remaining == 0) break;
+        }
+        if (remaining >= load.crate.units.count()) return null;
+        return .{
+            .payment = .{ .cost = cost, .external = .init(cost.count() - @as(u32, @intCast(remaining))), .receiver = receiver },
+            .origin_debit = origin_debit,
+        };
+    }
+};
+
+fn fund(debit: *Debit, remaining: *u64) u32 {
+    const from_stock: u32 = @intCast(@min(remaining.*, debit.expected.count() -| debit.units.count()));
+    remaining.* -= from_stock;
+    debit.units = .init(debit.units.count() + from_stock);
+    return from_stock;
+}
 
 pub const Plan = struct {
     now: food.Time,
@@ -140,6 +243,7 @@ pub const Plan = struct {
             result.available += debit.expected.count() - debit.units.count();
             try result.debits.append(allocator, debit);
         }
+        if (sources.arrival_pending) return error.FoodArrivalPending;
         if (load != null and !found_origin) return error.InvalidLoad;
 
         if (!result.affordable()) {
@@ -153,9 +257,7 @@ pub const Plan = struct {
         var retained: usize = 0;
         for (result.debits.items) |candidate| {
             var debit = candidate;
-            const from_stock: u32 = @intCast(@min(remaining, candidate.expected.count() - candidate.units.count()));
-            remaining -= from_stock;
-            debit.units = .init(candidate.units.count() + from_stock);
+            const from_stock = fund(&debit, &remaining);
             if (load) |cargo| if (cargo.receiver) |receiver| {
                 if ((Source{ .warehouse = receiver }).eql(candidate.source)) result.receiver = .init(from_stock);
             };
@@ -220,16 +322,30 @@ pub const Plan = struct {
     /// Commit in the same authoritative turn as validation, after all fallible
     /// preparation. A cargo origin's debit already includes its intended load.
     pub fn commit(self: Plan, warehouses: *storage.State, baskets: *gatherers.State) void {
+        self.applyDebits(warehouses, baskets);
+        self.refreshWarehouseBalance(warehouses);
+    }
+
+    /// Freight uses the same debit stage, then installs its promised arrival
+    /// before refreshing pair state against the complete stock transition.
+    pub fn applyDebits(self: Plan, warehouses: *storage.State, baskets: *gatherers.State) void {
+        const tick: food.Tick = .at(self.now);
+        for (self.debits.items) |debit| if (debit.source == .warehouse) {
+            warehouses.pruneWarehouseFoodBalance(debit.source.warehouse, tick);
+        };
         for (self.debits.items) |debit| switch (debit.source) {
             .warehouse => |id| {
-                const record = warehouses.getPtr(id).?;
-                const previous = record.*;
-                record.spendFood(debit.units, .at(self.now)) catch unreachable;
-                warehouses.warehouseChanged(previous);
+                warehouses.getPtr(id).?.spendFood(debit.units, tick) catch unreachable;
             },
             .basket => |id| baskets.commitFoodDebit(id, self.now, debit.units),
         };
         if (self.hasWarehouseDebits()) warehouses.commitChanged();
+    }
+
+    pub fn refreshWarehouseBalance(self: Plan, warehouses: *storage.State) void {
+        for (self.debits.items) |debit| if (debit.source == .warehouse) {
+            warehouses.pruneWarehouseFoodBalance(debit.source.warehouse, .at(self.now));
+        };
     }
 };
 
@@ -341,4 +457,29 @@ test "food freight sets aside cargo and spends local stock before cargo" {
     try plan.validate(&warehouses, &baskets);
     plan.commit(&warehouses, &baskets);
     try std.testing.expectEqual(.zero, record.food_stock.units);
+}
+
+test "food freight payment cannot revive a pair stopped by warehouse spoilage" {
+    const allocator = std.testing.allocator;
+    const size: coverage.Cell = .{ 256, 160, 128 };
+    var warehouses = storage.State.init(1, size);
+    defer warehouses.deinit(allocator);
+    var baskets: gatherers.State = .{};
+    defer baskets.deinit(allocator);
+    const source = try warehouses.register(allocator, try .fromMinimum(size, .{ 20, 40, 64 }, .{ 2, 2 }), .food_crate);
+    const receiver = try warehouses.register(allocator, try .fromMinimum(size, .{ 120, 40, 64 }, .{ 2, 2 }), .food_crate);
+    warehouses.getPtr(source.identity).?.food_stock.units = .init(6400);
+    warehouses.getPtr(receiver.identity).?.food_stock.units = .init(5550);
+    const pair = storage.balance_pairs.Pair.init(source.identity, receiver.identity);
+    try warehouses.restoreBalancePair(allocator, pair, .first_to_second);
+
+    const now: food.Time = .{ .milliseconds = 30_000 };
+    try std.testing.expectEqual(null, warehouses.activeBalanceDirectionAt(pair, .at(now)));
+    var plan = try Plan.prepare(allocator, &warehouses, &baskets, now, .warehouse(size, receiver.geometry), .{ .labor = 400 }, null);
+    defer plan.deinit(allocator);
+    try plan.validate(&warehouses, &baskets);
+    plan.commit(&warehouses, &baskets);
+
+    try std.testing.expectEqual(@as(u32, 4850), warehouses.get(receiver.identity).?.food_stock.units.count());
+    try std.testing.expectEqual(null, warehouses.balance_state.direction(pair));
 }
