@@ -14,7 +14,7 @@ pub const transfer_seconds: f64 = 0.1;
 pub const Tool = struct {
     dialog: ?commands.Target = null,
     recipe_choice: production.RecipeId = .planks,
-    pending_dialog: ?struct { request_id: u64, active: bool = true } = null,
+    pending_dialog: ?struct { request_id: u64, close_on_success: bool, active: bool = true } = null,
     pending_player: ?u64 = null,
     error_message: ?[]const u8 = null,
     hold: ?Hold = null,

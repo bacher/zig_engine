@@ -119,7 +119,8 @@ in the warehouse-balancing feature were specified for transfers **between wareho
   that log and cancels its hand craft through the existing inventory rule.
 - **R5. Recipes.** A newly registered bench is enabled, has empty input and output
   buffers, and has no selected recipe or ingredient demand. The player selects the
-  first recipe in the Mouse2 menu. An enabled bench immediately requests ingredients
+  first recipe in the Mouse2 menu. The menu closes after `Apply recipe` succeeds.
+  An enabled bench immediately requests ingredients
   for one batch under R6. The bench retains its recipe until the player changes it.
   Each cycle makes one **batch**.
   Quantities count material units, including repeated units of one material. Total

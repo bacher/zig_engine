@@ -136,7 +136,8 @@ world-time boundaries. Stopped baskets and food warehouses still supply nearby w
 A workbench forms when two planks and a toolbox, in that order from the working aisle, have
 a clear 5×2×4 envelope and an eligible real floor under the full footprint. Right-click a member,
 display pallet or stored block within four metres to manage the bench. Choose a recipe and
-apply it. Aim at the left buffer to deposit a matching carried ingredient. With empty hands,
+click **Apply recipe**. The dialog closes when the recipe is applied.
+Aim at the left buffer to deposit a matching carried ingredient. With empty hands,
 aim at an item in the right buffer to take it. Hold Mouse1 or E for about 100 ms and release
 between items. The debug spectator uses the usual instant remove/place controls on buffers
 with the selected material for deposits.

@@ -1764,7 +1764,7 @@ const Game = struct {
             tool.error_message = workbench_tool_module.message(.busy);
             return;
         };
-        tool.pending_dialog = .{ .request_id = request_id };
+        tool.pending_dialog = .{ .request_id = request_id, .close_on_success = action == .select_recipe };
         tool.error_message = null;
         game.food_wait_views = @splat(null);
     }
@@ -1837,9 +1837,13 @@ const Game = struct {
             tool.acknowledgePlayer(result, game.player_id, &game.block_interaction);
             if (tool.pending_dialog) |pending| if (pending.request_id == result.request_id) {
                 tool.pending_dialog = null;
-                if (pending.active) if (result.rejection) |reason| {
-                    tool.error_message = workbench_tool_module.message(reason);
-                };
+                if (pending.active) {
+                    if (result.rejection) |reason| {
+                        tool.error_message = workbench_tool_module.message(reason);
+                    } else if (result.status == .success and pending.close_on_success) {
+                        game.closeWorkbench();
+                    }
+                }
             };
             var changed = false;
             if (result.workbench) |snapshot| changed = cache.acceptResult(snapshot);
@@ -13471,10 +13475,18 @@ test "workbench Game controls configure produce transfer and unregister through 
     HandCraftUITest.frame(game);
     HandCraftUITest.frame(game);
     try std.testing.expect(HandCraftUITest.window("Workbench") != null);
-    game.submitWorkbenchManagement(.{ .select_recipe = .{ .target = target, .recipe = .planks } });
+    const apply_recipe: workbench_commands.Action = .{ .select_recipe = .{ .target = target, .recipe = .planks } };
+    fixture.camera.updatePosition(fixture.camera.position - Position{ 0, 8, 0 });
+    game.submitWorkbenchManagement(apply_recipe);
+    try T.waitForCommand(game);
+    try std.testing.expectEqualDeep(target, game.workbench_tool.dialog.?);
+    try std.testing.expectEqualStrings(workbench_tool_module.message(.out_of_reach), game.workbench_tool.error_message.?);
+    T.aim(&fixture, input);
+    game.submitWorkbenchManagement(apply_recipe);
+    try std.testing.expect(game.workbench_tool.pending_dialog != null and fixture.engine.gameplay_input_blocked);
     try T.waitForCommand(game);
     try std.testing.expectEqual(.planks, game.world.?.workbenches.record(target.identity).?.production.recipe.?);
-    try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
+    try std.testing.expectEqual(null, game.workbench_tool.dialog);
     try std.testing.expect(!fixture.engine.gameplay_input_blocked);
 
     T.aim(&fixture, output);
