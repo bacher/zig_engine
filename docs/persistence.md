@@ -361,7 +361,7 @@ press begins; item replacement clears an obsolete hold while preserving its pres
 latch. Delayed operation and warehouse replies cannot overwrite a newer inventory revision.
 
 One log makes one block of planks in 10 world seconds or one toolbox in 20.
-One block of planks makes one pallet in 10 world seconds.
+One block of planks makes one pallet or one toolbox in 10 world seconds, or one basket in 20.
 The schedule uses the full common clock, including its nanosecond remainder. Due crafting
 wins before a use or cancellation evaluated at the same timestamp. One indexed heap entry
 per active craft supplies event-driven completion; cancel/spend removes it immediately.

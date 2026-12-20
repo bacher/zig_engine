@@ -92,7 +92,8 @@ pub fn previewTransfer(layout: *const WorldLayout, snapshot: stream.Snapshot, ai
 pub fn recipeLabel(recipe: production.RecipeId) [:0]const u8 {
     return switch (recipe) {
         .planks => "Planks",
-        .toolbox => "Toolbox",
+        .toolbox => "Toolbox (from log)",
+        .toolbox_from_planks => "Toolbox (from planks)",
         .cement => "Cement",
         .plain_concrete => "Plain concrete",
         .pallets => "Pallets",

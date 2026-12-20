@@ -36167,13 +36167,13 @@ test "workbench freight single-input arrivals bound late starts and lose credit 
         const state = &service.worker_state.warehouses;
         const geometry: workbench.Geometry = .{ .middle = .{ 31, 30, 113 }, .front = .north };
         const bench = try WorkbenchTest.assemble(service, geometry);
-        const source = try T.warehouse(service, .{ 48, 30, 113 }, .tree_trunk, .normal, 2);
-        try service.trySelectWorkbenchRecipe(bench, .planks);
+        const source = try T.warehouse(service, .{ 48, 30, 113 }, .planks, .normal, 2);
+        try service.trySelectWorkbenchRecipe(bench, .toolbox_from_planks);
         const production = &(try service.activeWorkbench(bench)).record.production;
         const route = try workbench_jobs.route(state.world_size, geometry, state.get(source).?.geometry, .inbound, 0);
         service.setWorkbenchFood(.{ .limited = route.food_cost + 50 });
-        _ = try service.tryStartWorkbenchInbound(bench, source, .tree_trunk);
-        try std.testing.expectEqual(@as(u8, 0), production.demand(true, .tree_trunk));
+        _ = try service.tryStartWorkbenchInbound(bench, source, .planks);
+        try std.testing.expectEqual(@as(u8, 0), production.demand(true, .planks));
         service.worker_state.time = .{ .milliseconds = route.arrival_ms + 8_000, .sub_ms_ns = 500 };
         service.processWarehouseHaulDeadlines();
         if (food_shortfall) {
@@ -36188,21 +36188,27 @@ test "workbench freight single-input arrivals bound late starts and lose credit 
             .milliseconds = batch.accepted.milliseconds - @as(u64, if (food_shortfall) 0 else 5_000),
             .sub_ms_ns = batch.accepted.sub_ms_ns,
         }, batch.started);
+        try std.testing.expectEqual(.npc, batch.worker);
+        try std.testing.expectEqual(world_clock.Time{
+            .milliseconds = batch.started.milliseconds + 15_000,
+            .sub_ms_ns = batch.started.sub_ms_ns,
+        }, batch.deadline);
         try std.testing.expectEqual(@as(u64, 0), service.worker_state.workbench_food.limited);
         if (!food_shortfall) {
             service.setWorkbenchFood(.{ .limited = route.food_cost + 50 });
-            _ = try service.tryStartWorkbenchInbound(bench, source, .tree_trunk);
-            for (0..3) |_| try service.tryDepositWorkbenchInput(bench, .tree_trunk);
-            try std.testing.expectError(error.WorkbenchInputRejected, service.tryDepositWorkbenchInput(bench, .tree_trunk));
+            _ = try service.tryStartWorkbenchInbound(bench, source, .planks);
+            for (0..3) |_| try service.tryDepositWorkbenchInput(bench, .planks);
+            try std.testing.expectError(error.WorkbenchInputRejected, service.tryDepositWorkbenchInput(bench, .planks));
             service.worker_state.time = .{ .milliseconds = T.lastDelivery(state).work.workbench_haul.arrival_ms };
             service.processWarehouseHaulDeadlines();
             try std.testing.expectEqual(@as(u8, 4), production.input.len);
             service.worker_state.time = batch.deadline;
             service.processWorkbenchDeadlines();
+            try std.testing.expectEqualSlices(rules.BlockType, &.{.toolbox}, production.output.items());
             service.processAutomaticScheduling();
             try std.testing.expectEqual(batch.deadline, production.batch.?.started);
             try std.testing.expectEqual(@as(u8, 3), production.input.len);
-            try std.testing.expectEqual(@as(u8, 0), production.demand(true, .tree_trunk));
+            try std.testing.expectEqual(@as(u8, 0), production.demand(true, .planks));
         }
     }
 }

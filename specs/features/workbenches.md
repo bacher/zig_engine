@@ -138,8 +138,9 @@ in the warehouse-balancing feature were specified for transfers **between wareho
   | 3 crushed stone + 1 cement | 4 plain concrete | 60 s | 180 s | 200 |
   | 1 block of planks | 4 pallets | 10 s | 30 s | 50 |
   | 1 block of planks | 1 basket | 10 s | 30 s | 50 |
+  | 1 block of planks | 1 toolbox | 5 s | 15 s | 50 |
 
-  By hand, one block of planks makes one pallet in 10 s or one basket in 20 s.
+  By hand, one block of planks makes one pallet or one toolbox in 10 s, or one basket in 20 s.
   [Hand crafting](hand-crafting.md)
 - **R6. Input capacity.** Apply the same limits to a manual deposit and a promised
   delivery. For each ingredient, projected stock counts units present plus all accepted

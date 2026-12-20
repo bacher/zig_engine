@@ -1360,6 +1360,7 @@ const Game = struct {
                 game.warehouse_tool.pending_role_change = null;
                 game.warehouse_tool.pending_dialog_closed = false;
                 if (result.status == .success and dialog_active) {
+                    const reopen_management = game.warehouse_tool.dialog.? == .management and !preserve_drafts;
                     if (!preserve_drafts) game.closeWarehouseDialog();
                     if (result.retired) |identity| if (cache.objects.getPtr(identity)) |entry| {
                         entry.retired = true;
@@ -1370,16 +1371,14 @@ const Game = struct {
                         logical_changed = true;
                     };
                     if (result.warehouse) |record| {
-                        _ = cache.ensure(game.allocator, .{ .identity = record.identity, .geometry = record.geometry }) catch continue;
                         logical_changed = cache.acceptResultRecord(record, result.resolved_sequence) or logical_changed;
-                        const current = cache.record(record.identity) orelse continue;
-                        if (!preserve_drafts) {
+                        if (reopen_management) if (cache.record(record.identity)) |current| {
                             game.warehouse_tool.dialog = .{ .management = record.identity };
                             game.warehouse_tool.selected_material = current.material;
                             game.warehouse_tool.active_columns = current.active;
                             cache.pin(record.identity, .dialog, true);
                             game.updateBlueprintInputBlock();
-                        }
+                        };
                     }
                 }
             }
@@ -4708,7 +4707,7 @@ fn handleUIKeyPress(game: *Game, key_params: KeyParams) bool {
         },
     }
     switch (key_params.key) {
-        .f => {
+        .tab => {
             if (game.overlay != .none or game.blueprint_tool.mode != .none or game.control_mode != .player or key_params.mods.control or key_params.mods.alt or key_params.mods.super) return false;
             game.openHandCraft();
             return true;
@@ -6154,7 +6153,7 @@ const hand_craft_title = "Hand crafting";
 fn handRecipeName(recipe: hand_crafting.Recipe) [:0]const u8 {
     return switch (recipe) {
         .planks => "Planks",
-        .toolbox => "Toolbox",
+        .toolbox, .toolbox_from_planks => "Toolbox",
         .pallet => "Pallet",
         .basket => "Basket",
     };
@@ -6275,7 +6274,7 @@ const HandCraftUITest = struct {
     }
 
     fn open(game: *Game) !void {
-        try std.testing.expect(handleUIKeyPress(game, .{ .key = .f, .mods = .{} }));
+        try std.testing.expect(handleUIKeyPress(game, .{ .key = .tab, .mods = .{} }));
         try std.testing.expect(game.hand_craft_open and game.engine.gameplay_input_blocked and !game.engine.paused);
         frame(game);
         frame(game);
@@ -6660,10 +6659,10 @@ test "food wait UI displays the authority's freight shortage for a stopped baske
     try HandCraftUITest.expectDrawnText("Gatherer's hut", .{ 1, 1, 1, 1 }, "Gatherer's hut\nFood   500/1000\nEfficiency   0.00%\nExpected yield   0.0 per world minute\nHarvest progress\n0%\nStopped\nWaiting for food\nRequired total   600 units\nAvailable nearby   500 units\nDelivery   600 units\nEnable\nUnregister\nTake food\nClose", 16);
 }
 
-test "hand crafting real F and ImGui clicks select recipes cancel escape and show progress" {
+test "hand crafting Tab and ImGui clicks select recipes cancel escape and show progress" {
     HandCraftUITest.initGUI();
     defer zgui.deinit();
-    const plank_recipe_text = "Hand crafting\nOne plank makes one item:\nPallet — 10 s\nBasket — 20 s";
+    const plank_recipe_text = "Hand crafting\nOne plank makes one item:\nPallet — 10 s\nBasket — 20 s\nToolbox — 10 s";
     for (std.enums.values(hand_crafting.Recipe)) |recipe| {
         const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, .flat);
         defer service.destroy();
@@ -6677,13 +6676,18 @@ test "hand crafting real F and ImGui clicks select recipes cancel escape and sho
         try HandCraftUITest.acquire(game, recipe.input());
         try HandCraftUITest.open(game);
         const log_recipe = recipe.input() == .tree_trunk;
-        const recipe_index: usize = if (recipe == .toolbox or recipe == .basket) 1 else 0;
+        const recipe_count: usize = if (log_recipe) 2 else 3;
+        const recipe_index: usize = switch (recipe) {
+            .planks, .pallet => 0,
+            .toolbox, .basket => 1,
+            .toolbox_from_planks => 2,
+        };
         const recipe_text = if (log_recipe)
             "Hand crafting\nOne log makes one block:\nPlanks — 10 s\nToolbox — 20 s"
         else
             plank_recipe_text;
         try HandCraftUITest.expectDrawnText(hand_craft_title, .{ 1, 1, 1, 1 }, recipe_text, 16);
-        try HandCraftUITest.click(game, recipe_index, 2);
+        try HandCraftUITest.click(game, recipe_index, recipe_count);
         try std.testing.expect(!game.hand_craft_open and !fixture.engine.gameplay_input_blocked);
         try std.testing.expectEqual(null, game.block_interaction.holding);
         try std.testing.expectEqual(0, game.world.?.pending_operations.items.len);
@@ -6737,7 +6741,7 @@ test "hand crafting real F and ImGui clicks select recipes cancel escape and sho
         try std.testing.expect(cancel_bounds.max[0] - cancel_bounds.min[0] >= 376);
         try HandCraftUITest.settle(game, false);
         try std.testing.expectEqual(recipe.input(), game.heldMaterial().?);
-        try HandCraftUITest.click(game, recipe_index, 2);
+        try HandCraftUITest.click(game, recipe_index, recipe_count);
         try HandCraftUITest.settle(game, true);
         const second = game.hand_craft_state.?.craft.?;
         try std.testing.expect(second.generation > first.generation);
@@ -6767,7 +6771,7 @@ test "hand crafting real F and ImGui clicks select recipes cancel escape and sho
             const planks_revision = game.block_interaction.inventory_revision;
             try std.testing.expectEqual(second.input_revision + 1, planks_revision);
             try HandCraftUITest.expectDrawnText(hand_craft_title, .{ 1, 1, 1, 1 }, plank_recipe_text, 16);
-            try HandCraftUITest.click(game, 0, 2);
+            try HandCraftUITest.click(game, 0, 3);
             try std.testing.expect(!game.hand_craft_open);
             try HandCraftUITest.settle(game, true);
             const pallet_craft = game.hand_craft_state.?.craft.?;
@@ -7052,7 +7056,7 @@ test "hand crafting English empty error and no recipes render through the game f
     fixture.init();
     defer fixture.deinit();
     const game = &fixture.game;
-    try std.testing.expect(handleUIKeyPress(game, .{ .key = .f, .mods = .{} }));
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .tab, .mods = .{} }));
     try std.testing.expect(!game.hand_craft_open and !fixture.engine.gameplay_input_blocked);
     try std.testing.expectEqualStrings(hand_craft_empty_message, game.block_action_error.message(0).?);
     HandCraftUITest.frame(game);
@@ -7066,39 +7070,41 @@ test "hand crafting English empty error and no recipes render through the game f
     }
 }
 
-test "hand crafting F respects all foreground and spectator gates and stale replies cannot reopen" {
+test "hand crafting Tab respects all foreground and spectator gates and stale replies cannot reopen" {
     var fixture: StreamingTest = .{};
     fixture.init();
     defer fixture.deinit();
     const game = &fixture.game;
     game.block_interaction.inventory = .tree_trunk;
     game.control_mode = .spectator;
-    try std.testing.expect(!handleUIKeyPress(game, .{ .key = .f, .mods = .{} }));
+    try std.testing.expect(!handleUIKeyPress(game, .{ .key = .tab, .mods = .{} }));
     try std.testing.expect(!game.hand_craft_open);
     game.control_mode = .player;
     game.blueprint_tool.mode = .capture;
     game.blueprint_tool.selection.stage = .naming;
-    try std.testing.expect(handleUIKeyPress(game, .{ .key = .f, .mods = .{} }));
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .tab, .mods = .{} }));
     try std.testing.expect(!game.hand_craft_open);
     game.blueprint_tool.selection.stage = .anchor;
-    try std.testing.expect(!handleUIKeyPress(game, .{ .key = .f, .mods = .{} }));
+    try std.testing.expect(!handleUIKeyPress(game, .{ .key = .tab, .mods = .{} }));
     game.blueprint_tool.mode = .none;
     game.overlay = .world_map;
-    try std.testing.expect(!handleUIKeyPress(game, .{ .key = .f, .mods = .{} }));
+    try std.testing.expect(!handleUIKeyPress(game, .{ .key = .tab, .mods = .{} }));
     game.overlay = .none;
     game.warehouse_tool.dialog = .{ .management = .{ .id = 1, .world_session = 1, .lifetime = 1, .kind = .warehouse } };
-    try std.testing.expect(handleUIKeyPress(game, .{ .key = .f, .mods = .{} }));
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .tab, .mods = .{} }));
     try std.testing.expect(!game.hand_craft_open);
     game.warehouse_tool.dialog = null;
     game.extraction_draft.enter();
-    try std.testing.expect(handleUIKeyPress(game, .{ .key = .f, .mods = .{} }));
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .tab, .mods = .{} }));
     try std.testing.expect(!game.hand_craft_open);
     game.extraction_draft.leave();
     game.quarry_management_open = true;
-    try std.testing.expect(handleUIKeyPress(game, .{ .key = .f, .mods = .{} }));
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .tab, .mods = .{} }));
     try std.testing.expect(!game.hand_craft_open);
     game.quarry_management_open = false;
-    try std.testing.expect(handleUIKeyPress(game, .{ .key = .f, .mods = .{} }));
+    try std.testing.expect(!handleUIKeyPress(game, .{ .key = .f, .mods = .{} }));
+    try std.testing.expect(!game.hand_craft_open);
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .tab, .mods = .{} }));
     try std.testing.expect(game.hand_craft_open);
     game.setOverlay(.menu);
     game.acceptHandCraftResult(.{ .request_id = 1, .status = .success });
@@ -9985,7 +9991,7 @@ test "early release and same-frame repress restart work without editing terrain 
     }
 }
 
-test "player inventory preserves mining conversions and blocks Tab X and material shortcuts" {
+test "player inventory preserves mining conversions and ignores spectator editing shortcuts" {
     for ([_]voxel_chunk_module.BlockType{ .stone, .grass, .dirt, .sand }) |material| {
         var fixture: StreamingTest = .{};
         fixture.init();
@@ -9993,7 +9999,6 @@ test "player inventory preserves mining conversions and blocks Tab X and materia
         try fixture.preparePlayerToolTest();
         const game = &fixture.game;
         fixture.changeToolMaterial(material);
-        handleKeyPress(game, .{ .key = .tab, .mods = .{} });
         handleKeyPress(game, .{ .key = .three, .mods = .{} });
         handleKeyPress(game, .{ .key = .x, .mods = .{} });
         handleKeyPress(game, .{ .key = .e, .mods = .{ .control = true } });
@@ -10006,7 +10011,6 @@ test "player inventory preserves mining conversions and blocks Tab X and materia
         fixture.engine.frame_delta = game.block_interaction.holding.?.duration();
         game.updateBlockTool();
         try std.testing.expectEqual(material.minedType(), game.heldMaterial().?);
-        handleKeyPress(game, .{ .key = .tab, .mods = .{} });
         handleKeyPress(game, .{ .key = .eight, .mods = .{} });
         try std.testing.expectEqual(.putting, game.blockMode());
         try std.testing.expectEqual(material.minedType(), game.heldMaterial().?);
@@ -10516,7 +10520,7 @@ test "blueprint foreground routing owns capture reset, text, map, and held input
     try std.testing.expect(handleUIKeyPress(game, .{ .key = .enter, .mods = .{} }));
     try std.testing.expectEqual(blueprint_capture.Stage.naming, game.blueprint_tool.selection.stage);
     try std.testing.expect(fixture.engine.gameplay_input_blocked and !fixture.engine.paused);
-    inline for (.{ zglfw.Key.m, .z, .f, .q, .b, .enter, .kp_enter, .r, .e, .space }) |key| {
+    inline for (.{ zglfw.Key.m, .z, .tab, .q, .b, .enter, .kp_enter, .r, .e, .space }) |key| {
         try std.testing.expect(handleUIKeyPress(game, .{ .key = key, .mods = .{} }));
         try std.testing.expectEqual(blueprint_capture.Stage.naming, game.blueprint_tool.selection.stage);
         try std.testing.expectEqual(.capture, game.blueprint_tool.mode);
@@ -10537,7 +10541,7 @@ test "blueprint foreground routing owns capture reset, text, map, and held input
     try std.testing.expectEqual(.none, game.blueprint_tool.mode);
     try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
     try std.testing.expectEqual(.none, game.overlay);
-    try std.testing.expect(handleUIKeyPress(game, .{ .key = .f, .mods = .{} }));
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .tab, .mods = .{} }));
     try std.testing.expect(!game.hand_craft_open);
     try std.testing.expectEqualStrings(hand_craft_empty_message, game.block_action_error.message(0).?);
     try std.testing.expect(!handleUIKeyPress(game, .{ .key = .enter, .mods = .{} }));
@@ -10561,7 +10565,7 @@ test "blueprint foreground routing owns capture reset, text, map, and held input
     game.updateBlueprintInputBlock();
     try std.testing.expect(!handleUIKeyPress(game, .{ .key = .b, .mods = .{ .control = true } }));
     try std.testing.expectEqual(.preview, game.blueprint_tool.mode);
-    try std.testing.expect(!handleUIKeyPress(game, .{ .key = .f, .mods = .{} }));
+    try std.testing.expect(!handleUIKeyPress(game, .{ .key = .tab, .mods = .{} }));
     try std.testing.expectEqual(.preview, game.blueprint_tool.mode);
     try std.testing.expect(handleUIKeyPress(game, .{ .key = .b, .mods = .{} }));
     try std.testing.expectEqual(.none, game.blueprint_tool.mode);
@@ -13091,7 +13095,7 @@ test "warehouse creation preview allows shared unknown halos but rejects body co
     try std.testing.expect(!game.warehousePreviewValid(candidate));
 }
 
-test "warehouse creation defaults each candidate to Normal and submits the chosen material and role" {
+test "warehouse creation submits the chosen material and role and closes after registration" {
     const a = std.testing.allocator;
     var fixture: StreamingTest = .{};
     fixture.init();
@@ -13139,6 +13143,7 @@ test "warehouse creation defaults each candidate to Normal and submits the chose
     try std.testing.expectEqual(voxel_chunk_module.BlockType.plain_concrete, request.payload.action.register.material);
     try std.testing.expectEqual(.providing, request.payload.action.register.role);
     try std.testing.expectEqual(request.request_id, game.warehouse_tool.pending_dialog.?);
+    try std.testing.expect(fixture.engine.gameplay_input_blocked);
     game.confirmWarehouseCreation();
     try std.testing.expectEqual(@as(usize, 1), service.requests.items.items.len);
     const created: @import("warehouse_state.zig").Record = .{
@@ -13150,11 +13155,16 @@ test "warehouse creation defaults each candidate to Normal and submits the chose
         .revision = 1,
     };
     try std.testing.expect(world.warehouses.acceptSession(91));
+    const chunk_id = game.layout().encodeChunkCoords(.{ 1, 1, 1 });
+    _ = try world.warehouses.installChunk(a, chunk_id, 1, 1, &.{.{ .identity = created.identity, .geometry = created.geometry }});
     try client.warehouse_results.items.append(a, .{ .request_id = request.request_id, .resolved_sequence = 1, .status = .success, .warehouse = created });
     game.receiveWarehouseResults();
     try std.testing.expect(game.warehouse_tool.pending_dialog == null);
-    try std.testing.expectEqual(created.identity, game.warehouse_tool.dialog.?.management);
+    try std.testing.expect(game.warehouse_tool.dialog == null);
+    try std.testing.expect(!fixture.engine.gameplay_input_blocked);
     try std.testing.expectEqualDeep(created, world.warehouses.record(created.identity).?);
+    game.openWarehouseInView();
+    try std.testing.expectEqual(created.identity, game.warehouse_tool.dialog.?.management);
 }
 
 test "warehouse quarry support confirmation submits only with current known floors" {
@@ -14515,7 +14525,7 @@ test "regional quarry ordinary Game designation and warehouse client observe aut
         try std.Io.sleep(io, .fromMilliseconds(1), .awake);
     }
     try std.testing.expectEqual(null, game.warehouse_tool.pending_dialog);
-    game.closeWarehouseDialog();
+    try std.testing.expectEqual(null, game.warehouse_tool.dialog);
     // The same draft transitions and submit action as G's confirmation button.
     const draft = &game.extraction_draft;
     draft.enter();
