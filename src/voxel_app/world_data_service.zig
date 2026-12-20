@@ -6010,6 +6010,7 @@ pub const WorldDataService = struct {
             self.notifyWarehouseChanged(record);
             self.warehouseDiscoveryChanged(record.geometry);
             result.warehouse = record;
+            result.registration_discovery_revision = self.warehouse_discovery_revision;
             return result;
         }
         const identity = payload.action.target().?;
@@ -25092,11 +25093,13 @@ test "warehouse role commands atomically register edit stopped obligations and r
     const invalid_registration = try T.send(&fixture, payload);
     try std.testing.expectEqual(.rejected, invalid_registration.status);
     try std.testing.expectEqual(warehouse_commands.Rejection.invalid_role, invalid_registration.rejection.?);
+    try std.testing.expectEqual(null, invalid_registration.registration_discovery_revision);
     try std.testing.expectEqual(@as(u64, 1), state.next_id);
     try std.testing.expectEqual(@as(u64, 0), state.revision);
     payload.action.register.role = .providing;
     const registered = try T.send(&fixture, payload);
     try std.testing.expectEqual(.success, registered.status);
+    try std.testing.expectEqual(fixture.service.warehouse_discovery_revision, registered.registration_discovery_revision.?);
     try std.testing.expectEqual(warehouse_state.Role.providing, registered.warehouse.?.role);
     try std.testing.expectEqual(rules.BlockType.clay, registered.warehouse.?.material);
     const identity = registered.warehouse.?.identity;
@@ -25109,6 +25112,7 @@ test "warehouse role commands atomically register edit stopped obligations and r
     const revision = state.revision;
     payload.action = .{ .set_role = .{ .identity = identity, .role = .requesting } };
     const changed = try T.send(&fixture, payload);
+    try std.testing.expectEqual(null, changed.registration_discovery_revision);
     var expected = before;
     expected.role = .requesting;
     expected.revision += 1;
@@ -36159,7 +36163,11 @@ test "workbench freight concrete cargo reserves the full order and pays each acc
 
 test "workbench freight single-input arrivals bound late starts and lose credit across a food shortfall" {
     const T = WorkbenchFreightTest;
-    for ([_]bool{ false, true }) |food_shortfall| {
+    const cases = [_]struct { recipe: workbench_production.RecipeId, material: rules.BlockType, products: []const rules.BlockType, duration_ms: u64 }{
+        .{ .recipe = .planks, .material = .tree_trunk, .products = &.{ .planks, .planks }, .duration_ms = 30_000 },
+        .{ .recipe = .toolbox_from_planks, .material = .planks, .products = &.{.toolbox}, .duration_ms = 15_000 },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |food_shortfall| {
         var fixture: WarehouseAuthorityFixture = undefined;
         try fixture.init();
         defer fixture.deinit();
@@ -36167,13 +36175,13 @@ test "workbench freight single-input arrivals bound late starts and lose credit 
         const state = &service.worker_state.warehouses;
         const geometry: workbench.Geometry = .{ .middle = .{ 31, 30, 113 }, .front = .north };
         const bench = try WorkbenchTest.assemble(service, geometry);
-        const source = try T.warehouse(service, .{ 48, 30, 113 }, .tree_trunk, .normal, 2);
-        try service.trySelectWorkbenchRecipe(bench, .planks);
+        const source = try T.warehouse(service, .{ 48, 30, 113 }, case.material, .normal, 2);
+        try service.trySelectWorkbenchRecipe(bench, case.recipe);
         const production = &(try service.activeWorkbench(bench)).record.production;
         const route = try workbench_jobs.route(state.world_size, geometry, state.get(source).?.geometry, .inbound, 0);
         service.setWorkbenchFood(.{ .limited = route.food_cost + 50 });
-        _ = try service.tryStartWorkbenchInbound(bench, source, .tree_trunk);
-        try std.testing.expectEqual(@as(u8, 0), production.demand(true, .tree_trunk));
+        _ = try service.tryStartWorkbenchInbound(bench, source, case.material);
+        try std.testing.expectEqual(@as(u8, 0), production.demand(true, case.material));
         service.worker_state.time = .{ .milliseconds = route.arrival_ms + 8_000, .sub_ms_ns = 500 };
         service.processWarehouseHaulDeadlines();
         if (food_shortfall) {
@@ -36188,23 +36196,30 @@ test "workbench freight single-input arrivals bound late starts and lose credit 
             .milliseconds = batch.accepted.milliseconds - @as(u64, if (food_shortfall) 0 else 5_000),
             .sub_ms_ns = batch.accepted.sub_ms_ns,
         }, batch.started);
+        try std.testing.expectEqual(.npc, batch.worker);
+        try std.testing.expectEqual(world_clock.Time{
+            .milliseconds = batch.started.milliseconds + case.duration_ms,
+            .sub_ms_ns = batch.started.sub_ms_ns,
+        }, batch.deadline);
+        try std.testing.expectEqualSlices(rules.BlockType, case.products, batch.products.items());
         try std.testing.expectEqual(@as(u64, 0), service.worker_state.workbench_food.limited);
         if (!food_shortfall) {
             service.setWorkbenchFood(.{ .limited = route.food_cost + 50 });
-            _ = try service.tryStartWorkbenchInbound(bench, source, .tree_trunk);
-            for (0..3) |_| try service.tryDepositWorkbenchInput(bench, .tree_trunk);
-            try std.testing.expectError(error.WorkbenchInputRejected, service.tryDepositWorkbenchInput(bench, .tree_trunk));
+            _ = try service.tryStartWorkbenchInbound(bench, source, case.material);
+            for (0..3) |_| try service.tryDepositWorkbenchInput(bench, case.material);
+            try std.testing.expectError(error.WorkbenchInputRejected, service.tryDepositWorkbenchInput(bench, case.material));
             service.worker_state.time = .{ .milliseconds = T.lastDelivery(state).work.workbench_haul.arrival_ms };
             service.processWarehouseHaulDeadlines();
             try std.testing.expectEqual(@as(u8, 4), production.input.len);
             service.worker_state.time = batch.deadline;
             service.processWorkbenchDeadlines();
+            try std.testing.expectEqualSlices(rules.BlockType, case.products, production.output.items());
             service.processAutomaticScheduling();
             try std.testing.expectEqual(batch.deadline, production.batch.?.started);
             try std.testing.expectEqual(@as(u8, 3), production.input.len);
-            try std.testing.expectEqual(@as(u8, 0), production.demand(true, .tree_trunk));
+            try std.testing.expectEqual(@as(u8, 0), production.demand(true, case.material));
         }
-    }
+    };
 }
 
 test "workbench freight keeps SIM-05 timing across saves on either side of handover" {

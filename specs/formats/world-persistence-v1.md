@@ -405,7 +405,8 @@ deferred patterns. The count and payload tags determine exact record lengths.
 | Accepted at, assigned start, deadline | Three timestamps, each u64 milliseconds and u32 sub-millisecond nanoseconds |
 | Accepted products | Four material bytes |
 
-Recipe IDs from zero are planks, toolbox, cement, plain concrete, pallets and basket. Buffers
+Recipe IDs from zero are planks, toolbox from a log, cement, plain concrete, pallets,
+basket and toolbox from planks. Buffers
 store one byte per material unit in buffer order, followed by zeros for unused
 slots. Repeated units and mixed output retain their order. Readers check the
 record limit, exact payload consumption, valid recipe and materials, projected
@@ -475,7 +476,7 @@ and 102-byte total record. Its fields are:
 | Carried material, 0 for empty | u8 |
 | Inventory revision | u64 |
 | Latest accepted craft generation | u64 |
-| Recipe: 0 none, 1 planks, 2 toolbox, 3 pallet, 4 basket | u8 |
+| Recipe | u8, 0 none, 1 planks, 2 toolbox from a log, 3 pallet, 4 basket, 5 toolbox from planks |
 | Craft input revision | u64 |
 | Craft accepted start milliseconds and nanosecond remainder | u64, u32 |
 | Craft deadline milliseconds and nanosecond remainder | u64, u32 |

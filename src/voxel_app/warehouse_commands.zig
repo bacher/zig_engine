@@ -70,6 +70,8 @@ pub const Result = struct {
     status: enum { success, rejected },
     rejection: ?Rejection = null,
     warehouse: ?state.Record = null,
+    /// First chunk discovery cut containing a successful registration.
+    registration_discovery_revision: ?u64 = null,
     retired: ?Identity = null,
     player_inventory: ?@import("hand_crafting.zig").Inventory = null,
 };

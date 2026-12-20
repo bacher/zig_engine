@@ -93,20 +93,19 @@ In the voxel app, M toggles the [world map](docs/world-map.md). The inset map sh
 
 Debug builds let you teleport the active player or spectator by clicking the map with Mouse1. A successful teleport closes the map. Player destinations use the current safe standing surface; spectator destinations are four metres above the generated land or water. Release builds keep the map view-only.
 
-In player mode, inventory holds one block. Hold E or the left mouse button to extract a block with empty hands, or for one second to place the carried block. Extraction takes 0.5–6 seconds depending on the source material: sand takes one second, soil and crushed stone 1.5 seconds, and natural stone six seconds. The [material timing table](specs/features/resource-extraction-zones.md#material-yields-and-extraction-duration) lists the initial values. Bare and grassy soil provide the same support. Soil needs at least six supports in the layer of 3×3 cells below it, including the center. Any gaps must share one outer edge. Exposed ordinary soil grows grass after 30 minutes. Construction soil stays bare until the whole site has materialized. Releasing early, changing target, or moving out of reach cancels work. Each action requires a fresh press, and the next action waits for the world service's acknowledgment. Leaves can be cleared without receiving an item. Metal ore, limestone, clay, and coal each yield one item of their own type, can be stored in warehouses, and can be placed with their original structural rules. Their material, mining yield, and geological support behavior remain the same before mining and after placement. Deeprock cannot be changed. Mining preserves material conversions: stone yields crushed stone, earth yields dirt, and adaptive roads yield their placeable item. Inventory and terrain update optimistically together and reconcile together on rejection. Tab, X, and material-selection shortcuts have no player action.
+In player mode, inventory holds one block. Hold E or the left mouse button to extract a block with empty hands, or for one second to place the carried block. Extraction takes 0.5–6 seconds depending on the source material: sand takes one second, soil and crushed stone 1.5 seconds, and natural stone six seconds. The [material timing table](specs/features/resource-extraction-zones.md#material-yields-and-extraction-duration) lists the initial values. Bare and grassy soil provide the same support. Soil needs at least six supports in the layer of 3×3 cells below it, including the center. Any gaps must share one outer edge. Exposed ordinary soil grows grass after 30 minutes. Construction soil stays bare until the whole site has materialized. Releasing early, changing target, or moving out of reach cancels work. Each action requires a fresh press, and the next action waits for the world service's acknowledgment. Leaves can be cleared without receiving an item. Metal ore, limestone, clay, and coal each yield one item of their own type, can be stored in warehouses, and can be placed with their original structural rules. Their material, mining yield, and geological support behavior remain the same before mining and after placement. Deeprock cannot be changed. Mining preserves material conversions: stone yields crushed stone, earth yields dirt, and adaptive roads yield their placeable item. Inventory and terrain update optimistically together and reconcile together on rejection.
 
-Press F in ordinary player control to craft the carried block. A log offers one block of
-planks in 10 world seconds or one toolbox in 20. One block of planks makes one pallet in
-10 world seconds or one basket in 20. Recipes wait for a newly acquired block to be confirmed. Selecting a
-recipe closes the dialog. You can keep walking, looking around and using the input while
-the long bottom bar advances.
-F reopens the active craft with its remaining time and **Cancel**. Cancellation discards
+Press Tab in ordinary player control to craft the carried block. A log offers one block of
+planks in 10 world seconds or one toolbox in 20. One block of planks makes one pallet or
+one toolbox in 10 world seconds, or one basket in 20. Recipes wait for a newly acquired
+block to be confirmed. Selecting a recipe closes the dialog. You can keep walking, looking
+around and using the input while the long bottom bar advances.
+Tab reopens the active craft with its remaining time and **Cancel**. Cancellation discards
 progress and returns to the recipes; Escape only dismisses the dialog. Spending the input
 cancels its craft, and a completed craft replaces it once. The map allows crafting to
 continue; the single-player menu pauses it. Saves retain remaining world time, with no
 progress while closed. Empty hands show `You need a block in your hands to craft.`;
 other carried materials show `No recipes for this block.`
-Blueprint tools, text entry, other dialogs and spectator control retain their F behavior.
 See [hand crafting](specs/features/hand-crafting.md).
 
 In debug spectator mode, Tab switches between removing (the initial mode) and putting. Left click performs the active mode's action instantly; X also removes in removing mode, and E also places in putting mode. Keys 1-9 select soil, crushed stone, trunk, planks, rebar, reinforced concrete, solid country road, adaptive country road, and pallets. Press 0 for cement or minus for plain concrete. Supported straight runs of 4–12 adaptive road cells form walkable slopes between solid endpoints one level apart; see [country roads](docs/country-roads.md). Reach is four metres from the camera to the edited cube's nearest vertex. Removal measures the first block under the crosshair; placement measures the empty cube adjacent to its hit face, even if that face is beyond four metres. Highlighting and actual actions share the reach check. Removing mode shows green focus edges and skips placement previews. Putting mode shows an opaque cyan outline for allowed placement or red for rejection, matching the green focus outline's width and opacity, with translucent orange outlines around problematic blocks or missing support cells; it hides green focus edges. Hidden hints remain faintly visible through terrain. Rejected placement shows small orange error text at the bottom centre on a translucent rounded background. Actual edit failures show medium red text at the top centre without a background for four seconds; both messages can appear together. Observer presses edit once, and the observer block mode persists across Q excursions. Switching control mode cancels an unfinished player hold; the player inventory is preserved. Placement overlapping the player is rejected, including during spectating. There is no material selection UI yet. See [block placement rules](docs/block-placement.md), [scenes and input](docs/scenes.md), and [voxel tools](docs/voxel-world.md#tools-and-automatic-quarry-work).
@@ -115,10 +114,11 @@ Press G in player mode to designate an extraction zone. Click a surface block an
 
 Warehouses use a rectangular 1–5 by 1–5 pallet base on an eligible floor, with a clear one-block
 border and five empty cells above the pallet layer. Right-click a pallet within four metres
-to select the stored material and register the warehouse. Right-click a registered base or its
-goods to manage capacity, stop/enable automatic work, or change material/unregister when stopped,
-empty and free of obligations. Each fresh player Mouse1/E press transfers one item after about
-100 ms; observer transfers are instant and require the selected material to match when adding.
+to select the stored material and register the warehouse. The dialog closes when registration
+succeeds. Right-click a registered base or its goods to manage capacity, stop/enable automatic
+work, or change material/unregister when stopped, empty and free of obligations. Each fresh
+player Mouse1/E press transfers one item after about 100 ms. Observer transfers are instant
+and require the selected material to match when adding.
 Capacity changes repack stock and may displace an overlapping player. Craft pallets from
 planks by hand or at a workbench, or select them in debug spectator mode with 9.
 Toolbox is the sixteenth warehouse material. A toolbox is a solid red case that can be
@@ -136,7 +136,8 @@ world-time boundaries. Stopped baskets and food warehouses still supply nearby w
 A workbench forms when two planks and a toolbox, in that order from the working aisle, have
 a clear 5×2×4 envelope and an eligible real floor under the full footprint. Right-click a member,
 display pallet or stored block within four metres to manage the bench. Choose a recipe and
-apply it. Aim at the left buffer to deposit a matching carried ingredient. With empty hands,
+click **Apply recipe**. The dialog closes when the recipe is applied.
+Aim at the left buffer to deposit a matching carried ingredient. With empty hands,
 aim at an item in the right buffer to take it. Hold Mouse1 or E for about 100 ms and release
 between items. The debug spectator uses the usual instant remove/place controls on buffers
 with the selected material for deposits.
@@ -150,7 +151,9 @@ block at a time, with at least one world second between departures. All three wa
 can supply ingredients or receive products, subject to available stock or demand.
 The pallet recipe makes four pallets from one block of planks in 10 world seconds for the
 player or 30 for an NPC. The basket recipe makes one basket in the same time.
-Either NPC batch costs 50 food.
+One log makes one toolbox in 10 world seconds for the player or 30 for an NPC. One block of
+planks makes one toolbox in 5 world seconds for the player or 15 for an NPC. Each of these
+NPC batches costs 50 food.
 
 The menu shows buffer contents, recipe quantities and duration, batch progress, and any wait
 for enough output room. **Work one batch** lets the player use the stocked bench when

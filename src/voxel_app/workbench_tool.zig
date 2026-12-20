@@ -14,7 +14,7 @@ pub const transfer_seconds: f64 = 0.1;
 pub const Tool = struct {
     dialog: ?commands.Target = null,
     recipe_choice: production.RecipeId = .planks,
-    pending_dialog: ?struct { request_id: u64, active: bool = true } = null,
+    pending_dialog: ?struct { request_id: u64, close_on_success: bool, active: bool = true } = null,
     pending_player: ?u64 = null,
     error_message: ?[]const u8 = null,
     hold: ?Hold = null,
@@ -92,7 +92,8 @@ pub fn previewTransfer(layout: *const WorldLayout, snapshot: stream.Snapshot, ai
 pub fn recipeLabel(recipe: production.RecipeId) [:0]const u8 {
     return switch (recipe) {
         .planks => "Planks",
-        .toolbox => "Toolbox",
+        .toolbox => "Toolbox (from log)",
+        .toolbox_from_planks => "Toolbox (from planks)",
         .cement => "Cement",
         .plain_concrete => "Plain concrete",
         .pallets => "Pallets",

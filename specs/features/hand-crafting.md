@@ -9,8 +9,7 @@ status: implemented
 ## Intent
 
 Let a player turn a carried log into planks or a toolbox, or turn planks into a pallet,
-while walking around the world. Each recipe uses the single carried slot and can be
-started anywhere.
+a basket or a toolbox. Each recipe uses the single carried slot and can be started anywhere.
 
 ## Context
 
@@ -36,11 +35,12 @@ pause independently of rendering. [Player interaction](../../src/voxel_app/playe
   | Log (`tree_trunk`) | Toolbox | 20 s |
   | Planks (`planks`) | Pallet | 10 s |
   | Planks (`planks`) | Basket | 20 s |
+  | Planks (`planks`) | Toolbox | 10 s |
 
-  Committed placement on real floor registers a gatherer's hut.
+  Placing a basket on real floor registers a gatherer's hut.
   [Gathering rules](food.md#gathering)
 
-- R2. A fresh `F` press in ordinary player control opens the crafting dialog for the carried
+- R2. A fresh `Tab` press in ordinary player control opens the crafting dialog for the carried
   material. With empty hands, show the action error `You need a block in your hands to craft.`
   and keep the game view active. With an item, show the available outputs and the duration
   of each recipe. For an item with zero recipes, keep the dialog open and display
@@ -49,7 +49,7 @@ pause independently of rendering. [Player interaction](../../src/voxel_app/playe
   looking around and opening or closing a non-pausing interface allow the craft to continue.
   Show a long progress bar at the bottom of the game view while crafting. Keep the existing
   hold indicator available when the player also attempts placement.
-- R4. Pressing `F` during a craft opens its active view with the output, time remaining and
+- R4. Pressing `Tab` during a craft opens its active view with the output, time remaining and
   a `Cancel` button. Cancel keeps the input, discards elapsed progress and immediately
   shows the recipes for the item now in hand in the same dialog. Escape dismisses either
   view and preserves the craft. If it finishes with the dialog open, refresh the view
@@ -73,7 +73,8 @@ pause independently of rendering. [Player interaction](../../src/voxel_app/playe
 ## Clarifications
 
 - Q1. Which clock sets the pace? Use world time for all recipes. Seven world seconds
-  into crafting a toolbox, the player has thirteen left, including after a save and reopen.
+  into crafting a toolbox from a log, the player has thirteen left, including after a save
+  and reopen.
 - Q2. How should simultaneous use be resolved? Resolve a due craft before
   processing an inventory use or cancellation at the same
   world timestamp. Before the deadline, an accepted use or cancellation wins. A delayed
@@ -89,11 +90,12 @@ pause independently of rendering. [Player interaction](../../src/voxel_app/playe
 
 ## Acceptance Criteria
 
-- AC1. GIVEN empty hands WHEN the player presses `F` THEN the specified error appears
+- AC1. GIVEN empty hands WHEN the player presses `Tab` THEN the specified error appears
   and the crafting dialog stays closed. [R2]
 - AC2. GIVEN a log WHEN the player opens crafting THEN the two rows offer one block
   of planks in 10 s and one toolbox in 20 s. GIVEN carried planks, the dialog offers one
-  pallet in 10 s. GIVEN a toolbox or pallet, the dialog displays the no-recipes message. [R1, R2]
+  pallet or one toolbox in 10 s, or one basket in 20 s. GIVEN a toolbox or pallet, the dialog
+  displays the no-recipes message. [R1, R2]
 - AC3. GIVEN any recipe WHEN the player selects it and walks away THEN the dialog
   closes, the bottom bar advances, the hand retains the input until the deadline and
   then holds one chosen output. The bar disappears. [R1, R3, R5]
@@ -123,7 +125,7 @@ pause independently of rendering. [Player interaction](../../src/voxel_app/playe
 - AC11. GIVEN the warehouse material chooser WHEN the player selects toolboxes, configures
   a warehouse, deposits a toolbox, saves, reopens and takes it back THEN one unit makes
   the round trip as a toolbox. [R7]
-- AC12. GIVEN blueprint name entry or spectator control WHEN the user presses `F` THEN
+- AC12. GIVEN blueprint name entry or spectator control WHEN the user presses `Tab` THEN
   the foreground retains its existing behavior and the player's inventory is untouched. [R2, Q4]
 
 ## Constraints
@@ -169,10 +171,10 @@ See [authority and observation APIs](../../docs/persistence.md#hand-crafting-aut
 
 ### T3 and acceptance validation
 
-Implemented 2026-12-15 in [the Game client](../../src/voxel_app/main.zig). F uses ordinary
-player input; recipe selection releases the cursor dialog, while Escape dismisses it
-without changing authority. An admitted Cancel immediately shows disabled recipes until
-its result arrives. Delayed terrain/warehouse acquisitions keep recipes disabled until
+In [the Game client](../../src/voxel_app/main.zig), Tab opens the dialog in ordinary
+player control. Selecting a recipe or pressing Escape closes the dialog. An admitted
+Cancel immediately shows disabled recipes until its result arrives. Delayed
+terrain/warehouse acquisitions keep recipes disabled until
 the observed material and revision agree with the settled carried slot. Admission and
 rejection errors remain visible inside the dialog and clear on retry or reopening.
 
@@ -185,12 +187,12 @@ late results update values without reopening dismissed or replaced UI.
 
 | Acceptance | Verification |
 | --- | --- |
-| AC1–AC5 | `hand crafting real F and ImGui clicks select recipes cancel escape and show progress` runs all recipes through F and actual ImGui button clicks, walks, checks retained input, remaining time, immediate cancellation view, restart at zero, pause and completion with the dialog open. It clicks the pallet recipe from the same dialog after crafting planks and verifies that the new craft uses the updated inventory revision. `hand crafting English empty error and no recipes render through the game font` checks empty hands, toolboxes and pallets. |
+| AC1–AC5 | `hand crafting Tab and ImGui clicks select recipes cancel escape and show progress` runs all recipes through Tab and actual ImGui button clicks, walks, checks retained input, remaining time, immediate cancellation view, restart at zero, pause and completion with the dialog open. It clicks the pallet recipe from the same dialog after crafting planks and verifies that the new craft uses the updated inventory revision. `hand crafting English empty error and no recipes render through the game font` checks empty hands, toolboxes and pallets. |
 | AC6 | Service tests `hand craft successful terrain construction and warehouse uses cancel atomically and old uses cannot spend another log` and `hand craft equal timestamp use ordering and rejected uses preserve original deadline`; the Game scenario also releases a placement hold early. |
 | AC7 | `hand crafting completion clears an obsolete real E placement hold until a fresh press`, plus the service's equal-timestamp ordering regression. |
 | AC8 | Service regression `hand craft cancellation discards progress fences newer craft and reopens with thirteen world seconds remaining` covers pause/save/reopen, while the published-clock regressions cover fractional input, slowdown and paused reads. |
 | AC9–AC11 | Existing `toolbox public placement recovery warehouse transfer and save reopen retain exactly one item`, `toolbox authority ordinary and blueprint support reject the fixture and accept real lateral planks`, and toolbox terrain-collision tests. |
-| AC12 | `hand crafting F respects all foreground and spectator gates and stale replies cannot reopen`, plus the existing blueprint foreground-routing regression. |
+| AC12 | `hand crafting Tab respects all foreground and spectator gates and stale replies cannot reopen`, plus the existing blueprint foreground-routing regression. |
 
 Additional Game regressions drop a result notification and recover through the retained
 command, show Busy/session errors and a rejected deadline-racing Cancel in the modal,
