@@ -59,13 +59,13 @@ pub const Recipe = struct {
 };
 
 pub const RecipeId = enum(u8) {
-    planks,
-    toolbox,
-    cement,
-    plain_concrete,
-    pallets,
-    basket,
-    toolbox_from_planks,
+    planks = 0,
+    toolbox = 1,
+    cement = 2,
+    plain_concrete = 3,
+    pallets = 4,
+    basket = 5,
+    toolbox_from_planks = 6,
 
     pub fn recipe(self: RecipeId) Recipe {
         return switch (self) {

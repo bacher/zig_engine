@@ -572,11 +572,13 @@ simulation tick and construction metadata. See [persistence](persistence.md).
 In observer mode, keys 1–9 select soil, crushed stone, trunk, planks, rebar, reinforced
 concrete, solid country road, adaptive country road and pallets. Press 0 for cement or
 minus for plain concrete.
-Tab toggles removing (the initial mode) and putting, independently of player/spectator
-control. Left click performs the active mode's action. In putting mode E places against
-the hit face of the first occupied block; in removing mode X mines that block. The opposite
-mode's keyboard shortcut is ignored. Reach is four metres to the edited cube's nearest vertex,
-and each press edits once.
+In spectator control, Tab toggles removing (the initial mode) and putting. The spectator
+keeps its edit mode across control changes. In player control, Tab opens hand crafting
+for the carried block.
+
+In spectator control, left click performs the active mode's action. E places against the
+hit face of the first occupied block in putting mode only. X mines that block in removing
+mode only. Reach is four metres to the edited cube's nearest vertex, and each press edits once.
 Unknown chunks and empty air produce no edit. Player-overlap checks and structural validation
 still apply to actual edits. Green edges show focus only in removing mode; putting mode
 shows colored translucent outlines for placement and

@@ -323,6 +323,19 @@ fn blockedTestRecord() workbench.Record {
     };
 }
 
+test "workbench recipe IDs preserve their persisted bytes" {
+    const recipes = [_]production.RecipeId{ .planks, .toolbox, .cement, .plain_concrete, .pallets, .basket, .toolbox_from_planks };
+    const stored_ids = [_]u8{ 0, 1, 2, 3, 4, 5, 6 };
+    for (recipes, stored_ids) |recipe, id| {
+        var encoded: [production_size]u8 = undefined;
+        var pos: usize = 0;
+        putProduction(&encoded, &pos, .{ .recipe = recipe });
+        try std.testing.expectEqual(id, encoded[0]);
+        var fixed: format.Reader = .{ .bytes = &.{id} };
+        try std.testing.expectEqual(recipe, try readRecipe(&fixed));
+    }
+}
+
 test "workbench production codec preserves running basket and stopped batches with mixed buffers" {
     const a = std.testing.allocator;
     const dimensions = [3]u32{ 4, 4, 4 };

@@ -1349,6 +1349,9 @@ const Game = struct {
             var logical_changed = matched;
             _ = game.warehouse_tool.acknowledgePlayer(result, game.player_id, &game.block_interaction);
             if (game.warehouse_tool.pending_dialog == result.request_id) {
+                if (result.registration_discovery_revision) |revision| if (result.warehouse) |record| {
+                    cache.awaitRegistration(game.allocator, game.layout(), record, revision) catch @panic("Could not retain confirmed warehouse registration");
+                };
                 const dialog_active = game.warehouse_tool.dialog != null and !game.warehouse_tool.pending_dialog_closed;
                 const preserve_drafts = if (game.warehouse_tool.pending_role_change) |identity| preserve: {
                     if (!dialog_active or result.retired != null) break :preserve false;
@@ -13100,6 +13103,10 @@ test "warehouse creation preview allows shared unknown halos but rejects body co
 }
 
 test "warehouse creation submits the chosen material and role and closes after registration" {
+    for ([_]bool{ true, false }) |discovery_first| try testWarehouseCreation(discovery_first);
+}
+
+fn testWarehouseCreation(discovery_first: bool) !void {
     const a = std.testing.allocator;
     var fixture: StreamingTest = .{};
     fixture.init();
@@ -13107,7 +13114,12 @@ test "warehouse creation submits the chosen material and role and closes after r
     const game = &fixture.game;
     const world = &game.world.?;
     const pallet: [3]u32 = .{ 40, 40, 40 };
-    try world.insertChunk(.{ 1, 1, 1 }, WorldChunk.initEmpty());
+    const coords: ChunkCoords = .{ 1, 1, 1 };
+    try fixture.subscribe(coords, 1, .blocks);
+    try world.insertChunk(coords, WorldChunk.initEmpty());
+    try std.testing.expect(world.warehouses.acceptSession(91));
+    const chunk_id = game.layout().encodeChunkCoords(coords);
+    _ = try world.warehouses.installChunk(a, chunk_id, 1, 0, &.{});
     world.setBlockUnchecked(.{ 40, 40, 39 }, .stone);
     world.setBlockUnchecked(pallet, .pallet);
     world.pending_operations.clearRetainingCapacity();
@@ -13158,17 +13170,55 @@ test "warehouse creation submits the chosen material and role and closes after r
         .active = 1,
         .revision = 1,
     };
-    try std.testing.expect(world.warehouses.acceptSession(91));
-    const chunk_id = game.layout().encodeChunkCoords(.{ 1, 1, 1 });
-    _ = try world.warehouses.installChunk(a, chunk_id, 1, 1, &.{.{ .identity = created.identity, .geometry = created.geometry }});
-    try client.warehouse_results.items.append(a, .{ .request_id = request.request_id, .resolved_sequence = 1, .status = .success, .warehouse = created });
+    var discovery: world_data_service.ResponsePackage = .{ .world_session = 91 };
+    defer discovery.deinit(a);
+    try discovery.responses.append(a, .{
+        .coords = coords,
+        .subscription_id = 1,
+        .warehouse_revision = 1,
+        .warehouse_refs = try a.dupe(warehouse_stream.Reference, &.{.{ .identity = created.identity, .geometry = created.geometry }}),
+        .composition = .{ .revision = 1, .sites = &.{} },
+        .data = .acknowledgement,
+    });
+    if (discovery_first) try std.testing.expect(game.applyPackage(&discovery));
+    try client.warehouse_results.items.append(a, .{
+        .request_id = request.request_id,
+        .resolved_sequence = 1,
+        .status = .success,
+        .warehouse = created,
+        .registration_discovery_revision = 1,
+    });
     game.receiveWarehouseResults();
     try std.testing.expect(game.warehouse_tool.pending_dialog == null);
     try std.testing.expect(game.warehouse_tool.dialog == null);
     try std.testing.expect(!fixture.engine.gameplay_input_blocked);
+    if (discovery_first) {
+        try std.testing.expectEqualDeep(created, world.warehouses.record(created.identity).?);
+    } else {
+        try std.testing.expectEqual(.unknown, std.meta.activeTag(world.warehouseOccupancy(pallet)));
+        handleMouseButtonPress(game, .{ .button = .right, .mods = .{} });
+        try std.testing.expectEqual(null, game.warehouse_tool.dialog);
+        try std.testing.expect(game.applyPackage(&discovery));
+    }
+    game.flushWarehouseSubscriptions();
+    try std.testing.expectEqual(@as(usize, 2), service.requests.items.items.len);
+    const subscription = service.requests.items.items[1].warehouse_subscribe;
+    try std.testing.expectEqual(created.identity, subscription.identity);
+    try std.testing.expectEqual(.unknown, std.meta.activeTag(world.warehouseOccupancy(pallet)));
+    var snapshot: world_data_service.ResponsePackage = .{ .world_session = 91 };
+    defer snapshot.deinit(a);
+    try snapshot.warehouse_updates.append(a, .{ .snapshot = .{
+        .identity = created.identity,
+        .record = created,
+        .subscription_id = subscription.token,
+        .resolved_sequence = 1,
+    } });
+    try std.testing.expect(game.applyPackage(&snapshot));
     try std.testing.expectEqualDeep(created, world.warehouses.record(created.identity).?);
-    game.openWarehouseInView();
-    try std.testing.expectEqual(created.identity, game.warehouse_tool.dialog.?.management);
+    handleMouseButtonPress(game, .{ .button = .right, .mods = .{} });
+    const dialog = game.warehouse_tool.dialog orelse return error.WarehouseManagementDidNotOpen;
+    try std.testing.expectEqual(.management, std.meta.activeTag(dialog));
+    try std.testing.expectEqual(created.identity, dialog.management);
 }
 
 test "warehouse quarry support confirmation submits only with current known floors" {

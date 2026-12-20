@@ -1,9 +1,11 @@
 //! Client-owned complete warehouse replicas. Discovery/functional retention and
 //! logical prediction are independent of terrain surfaces and GPU residency.
 const std = @import("std");
+const WorldLayout = @import("engine").WorldLayout;
 const stream = @import("warehouse_stream.zig");
 const state = @import("warehouse_state.zig");
 const layout = @import("warehouse_layout.zig");
+const claims = @import("warehouse_claims.zig");
 const command = @import("construction_state.zig");
 const food = @import("food.zig");
 const food_presentation = @import("food_presentation.zig");
@@ -30,7 +32,18 @@ pub const Entry = struct {
         return self.references != 0 or self.dependencies.count() != 0;
     }
 };
-const Chunk = struct { subscription_id: u64, revision: u64, references: []const stream.Reference };
+const PendingRegistration = struct { geometry: layout.Geometry, discovery_revision: u64 };
+const Chunk = struct {
+    subscription_id: u64,
+    revision: u64,
+    references: []const stream.Reference,
+    pending_registrations: std.ArrayList(PendingRegistration) = .empty,
+
+    fn deinit(self: *Chunk, allocator: std.mem.Allocator) void {
+        allocator.free(self.references);
+        self.pending_registrations.deinit(allocator);
+    }
+};
 const FoodTransfer = struct {
     item: food.CrateState,
     material_revision: u64,
@@ -64,7 +77,7 @@ pub const Cache = struct {
 
     pub fn deinit(self: *Cache, allocator: std.mem.Allocator) void {
         var chunks = self.chunks.valueIterator();
-        while (chunks.next()) |chunk| allocator.free(chunk.references);
+        while (chunks.next()) |chunk| chunk.deinit(allocator);
         self.chunks.deinit(allocator);
         self.objects.deinit(allocator);
         self.pending.deinit(allocator);
@@ -165,6 +178,26 @@ pub const Cache = struct {
         return result.value_ptr;
     }
 
+    /// A registration result can precede chunk discovery. Guard its footprint
+    /// in resident chunks until their authoritative discovery cut catches up.
+    pub fn awaitRegistration(self: *Cache, allocator: std.mem.Allocator, world: *const WorldLayout, registered: state.Record, discovery_revision: u64) !void {
+        if (!self.matches(registered.identity)) return;
+        const touched = try claims.chunks(self.world_size, registered.geometry);
+        var chunks: [claims.max_chunks_per_warehouse]*Chunk = undefined;
+        var count: usize = 0;
+        for (touched.coords[0..touched.count]) |coords| {
+            const id = world.encodeChunkCoords(.{ @intCast(coords[0]), @intCast(coords[1]), @intCast(coords[2]) });
+            const chunk = self.chunks.getPtr(id) orelse continue;
+            if (chunk.revision >= discovery_revision) continue;
+            try chunk.pending_registrations.ensureUnusedCapacity(allocator, 1);
+            chunks[count] = chunk;
+            count += 1;
+        }
+        for (chunks[0..count]) |chunk| {
+            chunk.pending_registrations.appendAssumeCapacity(.{ .geometry = registered.geometry, .discovery_revision = discovery_revision });
+        }
+    }
+
     /// Full chunk discovery replaces one coherent generation. Object records are
     /// not embedded here, and stock revisions never rewrite these references.
     pub fn installChunk(self: *Cache, allocator: std.mem.Allocator, id: ChunkId, subscription_id: u64, revision: u64, references: []const stream.Reference) !bool {
@@ -205,22 +238,36 @@ pub const Cache = struct {
             self.queueControl(reference.identity);
             self.queueVisual(reference.identity);
         }
-        self.chunks.putAssumeCapacity(id, .{ .subscription_id = subscription_id, .revision = revision, .references = copy });
-        if (old) |value| allocator.free(value.references);
+        var updated: Chunk = .{ .subscription_id = subscription_id, .revision = revision, .references = copy };
+        if (old) |value| {
+            allocator.free(value.references);
+            var registrations = value.pending_registrations;
+            var index = registrations.items.len;
+            while (index != 0) {
+                index -= 1;
+                if (registrations.items[index].discovery_revision <= revision) _ = registrations.swapRemove(index);
+            }
+            if (registrations.items.len == 0) {
+                registrations.deinit(allocator);
+            } else {
+                updated.pending_registrations = registrations;
+            }
+        }
+        self.chunks.putAssumeCapacity(id, updated);
         self.reference_count = self.reference_count - old_count + references.len;
         self.revision +%= 1;
         return true;
     }
 
     pub fn removeChunk(self: *Cache, allocator: std.mem.Allocator, id: ChunkId) void {
-        const removed = self.chunks.fetchRemove(id) orelse return;
+        var removed = self.chunks.fetchRemove(id) orelse return;
         for (removed.value.references) |reference| if (self.objects.getPtr(reference.identity)) |entry| {
             entry.references -= 1;
             self.queueControl(reference.identity);
             self.queueVisual(reference.identity);
         };
         self.reference_count -= removed.value.references.len;
-        allocator.free(removed.value.references);
+        removed.value.deinit(allocator);
         self.revision +%= 1;
     }
 
@@ -425,7 +472,12 @@ pub const Cache = struct {
     }
 
     pub fn occupancy(self: *const Cache, id: ChunkId, world_width: u32, cell: layout.Cell) Occupancy {
-        for (self.chunkReferences(id)) |reference| {
+        const chunk = self.chunks.get(id) orelse return .unowned;
+        for (chunk.pending_registrations.items) |pending| {
+            const relative = pending.geometry.relativeCell(world_width, cell) orelse continue;
+            if (pending.geometry.containsBody(relative)) return .unknown;
+        }
+        for (chunk.references) |reference| {
             const relative = reference.geometry.relativeCell(world_width, cell) orelse continue;
             if (!reference.geometry.containsBody(relative)) continue;
             const entry = self.objects.get(reference.identity) orelse return .unknown;
@@ -656,6 +708,35 @@ test "warehouse discovery guards body unknown while halo stays traversable and c
     try std.testing.expect(cache.objects.get(identity).?.needed());
     cache.pin(identity, .dialog, false);
     try std.testing.expect(!cache.objects.get(identity).?.needed());
+}
+
+test "warehouse confirmed footprint waits for each resident chunk's discovery cut" {
+    const a = std.testing.allocator;
+    const world = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    var cache: Cache = .{ .world_size = world.size_in_blocks };
+    defer cache.deinit(a);
+    try std.testing.expect(cache.acceptSession(91));
+    const left: layout.Cell = .{ 31, 12, 12 };
+    const right: layout.Cell = .{ 32, 12, 12 };
+    const left_chunk = world.encodeChunkCoords(.{ 0, 0, 0 });
+    const right_chunk = world.encodeChunkCoords(.{ 1, 0, 0 });
+    var record = testRecord();
+    record.geometry = try layout.Geometry.fromMinimum(world.size_in_blocks, left, .{ 2, 1 });
+    _ = try cache.installChunk(a, left_chunk, 1, 4, &.{});
+    _ = try cache.installChunk(a, right_chunk, 2, 4, &.{});
+    try cache.awaitRegistration(a, &world, record, 5);
+    _ = try cache.installChunk(a, left_chunk, 1, 4, &.{});
+    try std.testing.expect(cache.occupancy(left_chunk, world.size_in_blocks[0], left) == .unknown);
+    try std.testing.expect(cache.occupancy(right_chunk, world.size_in_blocks[0], right) == .unknown);
+    try std.testing.expect(cache.occupancy(left_chunk, world.size_in_blocks[0], .{ 30, 12, 12 }) == .unowned);
+
+    // A newer cut can also prove the warehouse was removed before discovery.
+    _ = try cache.installChunk(a, left_chunk, 1, 6, &.{});
+    try std.testing.expect(cache.occupancy(left_chunk, world.size_in_blocks[0], left) == .unowned);
+    try std.testing.expect(cache.occupancy(right_chunk, world.size_in_blocks[0], right) == .unknown);
+    cache.removeChunk(a, right_chunk);
+    _ = try cache.installChunk(a, right_chunk, 3, 6, &.{});
+    try std.testing.expect(cache.occupancy(right_chunk, world.size_in_blocks[0], right) == .unowned);
 }
 
 test "warehouse deduplicated references retain one identity across chunk handoff" {
