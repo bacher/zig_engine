@@ -91,10 +91,34 @@ const PayerScan = struct {
     again: bool = false,
 };
 
-const SpatialEpoch = struct { cell: Cell, revision: u64, watches: usize = 0 };
-// Most matching components occupy a handful of spatial buckets. A bounded
-// watch set lets these retain their proof across traffic elsewhere in the
-// world. A large connected workshop can still use the executor revision.
+const SpatialGrid = packed struct(u8) {
+    axes: u3 = 0,
+    level: u5 = 0,
+
+    fn shift(self: SpatialGrid, axis: usize) u5 {
+        return if ((self.axes & (@as(u3, 1) << @as(u2, @intCast(axis)))) != 0) self.level else 0;
+    }
+
+    fn covering(self: SpatialGrid, cell: Cell) SpatialRegion {
+        var result: Cell = undefined;
+        for (&result, cell, 0..) |*coordinate, value, axis| coordinate.* = value >> self.shift(axis);
+        return .{ .cell = result, .grid = self };
+    }
+};
+const SpatialRegion = struct {
+    cell: Cell,
+    grid: SpatialGrid,
+
+    fn promoted(self: SpatialRegion, grid: SpatialGrid) SpatialRegion {
+        var result: Cell = undefined;
+        for (&result, self.cell, 0..) |*coordinate, value, axis| coordinate.* = value >> (grid.shift(axis) - self.grid.shift(axis));
+        return .{ .cell = result, .grid = grid };
+    }
+};
+const SpatialEpoch = struct { region: SpatialRegion, revision: u64, watches: usize = 0 };
+// A connected chain can cross many buckets. Cover it with coarser local
+// regions once a fine-grained watch set would exceed a fixed per-step cost.
+// Exact membership and payment revisions still validate the retained proof.
 const spatial_watch_limit = 24;
 
 const Forward = struct { query: discovery.Query, best: ?Offer = null };
@@ -122,8 +146,9 @@ const Scope = struct {
     started_at: Time,
     next_departure: ?Time = null,
     selected: ?struct { index: usize, age: u64 } = null,
+    release_position: usize = 0,
     spatial: std.ArrayList(*SpatialEpoch) = .empty,
-    broad: bool = false,
+    spatial_grid: SpatialGrid = .{},
     food_wait: ?Identity = null,
     requeue: bool = true,
 
@@ -149,7 +174,10 @@ pub const Scheduler = struct {
     fixture_revision: u64 = 0,
     fixture_epoch: u64 = 0,
     revision: u64 = 0,
-    spatial: std.AutoHashMapUnmanaged(Cell, *SpatialEpoch) = .empty,
+    spatial: std.AutoHashMapUnmanaged(SpatialRegion, *SpatialEpoch) = .empty,
+    spatial_families: std.StaticBitSet(8) = .empty,
+    spatial_levels: [8]std.StaticBitSet(32) = @splat(.empty),
+    epochs_at_level: [8][32]usize = @splat(@splat(0)),
 
     seeds: std.Deque(Role) = .empty,
     pending: std.AutoHashMapUnmanaged(Role, void) = .empty,
@@ -313,22 +341,35 @@ pub const Scheduler = struct {
         if (!bench.input.contains(material)) return true;
         const query = self.index.?.query(.output, bench.info, &.{material});
         if (!self.index.?.hasCandidates(&query)) return true;
-        return self.fallback(a, .{ .identity = identity, .side = .input }, now);
+        return self.fallback(a, .{ .identity = identity, .side = .input }, material, now);
     }
 
     pub fn outputFallback(self: *Scheduler, a: Allocator, identity: Identity, now: Time) !bool {
         const bench = self.benches.getPtr(identity) orelse return true;
         if (bench.output.len == 0 or Time.order(bench.available_at, now) == .gt) return true;
-        return self.fallback(a, .{ .identity = identity, .side = .output }, now);
+        return self.fallback(a, .{ .identity = identity, .side = .output }, .none, now);
     }
 
     fn departed(scope: *const Scope, now: Time) bool {
         return if (scope.next_departure) |due| Time.order(due, now) != .gt else false;
     }
 
-    fn fallback(self: *Scheduler, a: Allocator, role: Role, now: Time) !bool {
+    fn unassigned(scope: *const Scope, role: Role, material: BlockType) bool {
+        return switch (role.side) {
+            .input => scope.round.requestDecision(.{ .object = role.identity, .target = .{ .input = material } }) == .fallback,
+            .output => scope.round.producerDecision(role.identity) == .fallback,
+        };
+    }
+
+    fn fallback(self: *Scheduler, a: Allocator, role: Role, material: BlockType, now: Time) !bool {
         if (self.owner.get(role)) |scope| {
-            if (scope.phase == .dormant and scope.checked == self.stamp(scope) and !departed(scope, now)) return true;
+            if (scope.checked == self.stamp(scope) and !departed(scope, now)) {
+                switch (scope.phase) {
+                    .dormant, .publish => return true,
+                    .dispatch => if (unassigned(scope, role, material)) return true,
+                    else => {},
+                }
+            }
             if (scope.phase != .retire) {
                 if (scope.phase == .dormant) self.schedule(scope);
                 return false;
@@ -423,20 +464,19 @@ pub const Scheduler = struct {
         }
         const scan = &self.payer_scan.?;
         if (scan.bucket == scan.range.len()) {
-            if (scan.again) {
-                self.payer_scan = null;
-            } else {
-                _ = self.payer_wakes.popFront();
-                _ = self.payer_pending.remove(scan.shape);
-                self.payer_scan = null;
-            }
+            self.finishPayerScan(scan.again);
             return true;
         }
         const row = self.payer_rows.getPtr(scan.range.at(scan.bucket));
         if (row) |current| {
             if (scan.links != current.links) {
+                if (scan.producer != 0) {
+                    // Swap-removal can move a producer behind this cursor.
+                    // Revisit the region after other pending payers.
+                    self.finishPayerScan(true);
+                    return true;
+                }
                 scan.links = current.links;
-                scan.producer = 0;
             }
             if (scan.producer < current.producers.count()) {
                 const id = current.producers.keys()[scan.producer];
@@ -453,6 +493,12 @@ pub const Scheduler = struct {
         scan.producer = 0;
         scan.links = 0;
         return true;
+    }
+
+    fn finishPayerScan(self: *Scheduler, again: bool) void {
+        const shape = self.payer_wakes.popFront().?;
+        if (again) self.payer_wakes.pushBackAssumeCapacity(shape) else _ = self.payer_pending.remove(shape);
+        self.payer_scan = null;
     }
 
     fn stepDeadline(self: *Scheduler, a: Allocator, now: Time) !bool {
@@ -565,44 +611,124 @@ pub const Scheduler = struct {
 
     fn changedCell(self: *Scheduler, key: Cell) void {
         self.revision += 1;
-        if (self.spatial.get(key)) |epoch| epoch.revision = self.revision;
+        var families = self.spatial_families.iterator(.{});
+        while (families.next()) |family| {
+            var levels = self.spatial_levels[family].iterator(.{});
+            while (levels.next()) |level| {
+                const grid: SpatialGrid = .{ .axes = @intCast(family), .level = @intCast(level) };
+                if (self.spatial.get(grid.covering(key))) |epoch| epoch.revision = self.revision;
+            }
+        }
     }
 
     fn stamp(self: *const Scheduler, scope: *const Scope) u64 {
-        if (scope.broad) return self.revision;
         var revision = self.fixture_epoch;
         for (scope.spatial.items) |epoch| revision = @max(revision, epoch.revision);
         return revision;
     }
 
     fn watch(self: *Scheduler, a: Allocator, scope: *Scope, key: Cell) !void {
-        if (scope.broad) return;
-        const existing = self.spatial.get(key);
-        if (existing) |epoch| if (std.mem.indexOfScalar(*SpatialEpoch, scope.spatial.items, epoch) != null) return;
-        if (scope.spatial.items.len == spatial_watch_limit) {
-            scope.broad = true;
-            return;
+        while (true) {
+            const region = scope.spatial_grid.covering(key);
+            if (self.spatial.get(region)) |epoch| {
+                if (std.mem.indexOfScalar(*SpatialEpoch, scope.spatial.items, epoch) != null) return;
+            }
+            if (scope.spatial.items.len < spatial_watch_limit) {
+                try scope.spatial.ensureUnusedCapacity(a, 1);
+                scope.spatial.appendAssumeCapacity(try self.retainEpoch(a, region));
+                return;
+            }
+            try self.coarsenWatches(a, scope, key);
         }
-        try scope.spatial.ensureUnusedCapacity(a, 1);
-        const epoch = existing orelse new: {
+    }
+
+    fn retainEpoch(self: *Scheduler, a: Allocator, region: SpatialRegion) !*SpatialEpoch {
+        const epoch = self.spatial.get(region) orelse new: {
             try self.spatial.ensureUnusedCapacity(a, 1);
             const value = try a.create(SpatialEpoch);
-            value.* = .{ .cell = key, .revision = self.revision };
-            self.spatial.putAssumeCapacityNoClobber(key, value);
+            value.* = .{ .region = region, .revision = self.revision };
+            self.spatial.putAssumeCapacityNoClobber(region, value);
+            self.epochs_at_level[region.grid.axes][region.grid.level] += 1;
+            self.spatial_levels[region.grid.axes].set(region.grid.level);
+            self.spatial_families.set(region.grid.axes);
             break :new value;
         };
         epoch.watches += 1;
-        scope.spatial.appendAssumeCapacity(epoch);
+        return epoch;
+    }
+
+    fn promotedCount(scope: *const Scope, incoming: Cell, grid: SpatialGrid) usize {
+        var cells: [spatial_watch_limit + 1]Cell = undefined;
+        cells[0] = grid.covering(incoming).cell;
+        var len: usize = 1;
+        for (scope.spatial.items) |epoch| {
+            const cell = epoch.region.promoted(grid).cell;
+            for (cells[0..len]) |seen| {
+                if (std.meta.eql(seen, cell)) break;
+            } else {
+                cells[len] = cell;
+                len += 1;
+            }
+        }
+        return len;
+    }
+
+    fn choosePromotion(scope: *const Scope, incoming: Cell) SpatialGrid {
+        var level: u5 = scope.spatial_grid.level;
+        while (true) {
+            level += 1;
+            var best: ?SpatialGrid = null;
+            var smallest: u128 = std.math.maxInt(u128);
+            for (1..8) |value| {
+                const axes: u3 = @intCast(value);
+                if (axes & scope.spatial_grid.axes != scope.spatial_grid.axes) continue;
+                const grid: SpatialGrid = .{ .axes = axes, .level = level };
+                const count = promotedCount(scope, incoming, grid);
+                if (count > spatial_watch_limit) continue;
+                const shift: u7 = @as(u7, @popCount(axes)) * level;
+                const covered = @as(u128, count) << shift;
+                if (covered < smallest) {
+                    smallest = covered;
+                    best = grid;
+                }
+            }
+            if (best) |grid| return grid;
+        }
+    }
+
+    fn coarsenWatches(self: *Scheduler, a: Allocator, scope: *Scope, incoming: Cell) !void {
+        const grid = choosePromotion(scope, incoming);
+        var promoted: [spatial_watch_limit]*SpatialEpoch = undefined;
+        var len: usize = 0;
+        errdefer for (promoted[0..len]) |epoch| self.releaseEpoch(a, epoch);
+        for (scope.spatial.items) |epoch| {
+            const parent = epoch.region.promoted(grid);
+            if (self.spatial.get(parent)) |existing| {
+                if (std.mem.indexOfScalar(*SpatialEpoch, promoted[0..len], existing) != null) continue;
+            }
+            promoted[len] = try self.retainEpoch(a, parent);
+            len += 1;
+        }
+        for (scope.spatial.items) |epoch| self.releaseEpoch(a, epoch);
+        @memcpy(scope.spatial.items[0..len], promoted[0..len]);
+        scope.spatial.items.len = len;
+        scope.spatial_grid = grid;
+    }
+
+    fn releaseEpoch(self: *Scheduler, a: Allocator, epoch: *SpatialEpoch) void {
+        epoch.watches -= 1;
+        if (epoch.watches != 0) return;
+        const region = epoch.region;
+        _ = self.spatial.remove(region);
+        self.epochs_at_level[region.grid.axes][region.grid.level] -= 1;
+        const levels = &self.spatial_levels[region.grid.axes];
+        if (self.epochs_at_level[region.grid.axes][region.grid.level] == 0) levels.unset(region.grid.level);
+        if (levels.count() == 0) self.spatial_families.unset(region.grid.axes);
+        a.destroy(epoch);
     }
 
     fn releaseWatches(self: *Scheduler, a: Allocator, scope: *Scope) void {
-        for (scope.spatial.items) |epoch| {
-            epoch.watches -= 1;
-            if (epoch.watches == 0) {
-                _ = self.spatial.remove(epoch.cell);
-                a.destroy(epoch);
-            }
-        }
+        for (scope.spatial.items) |epoch| self.releaseEpoch(a, epoch);
     }
 
     fn collect(self: *Scheduler, a: Allocator, scope: *Scope) !void {
@@ -785,6 +911,19 @@ pub const Scheduler = struct {
             .validate => self.verify(scope, now),
             .dispatch => {
                 if (scope.checked != self.stamp(scope) or departed(scope, now)) return self.validate(scope, .dispatch);
+                if (scope.release_position < scope.members.items.len) {
+                    const role = scope.members.items[scope.release_position].role;
+                    scope.release_position += 1;
+                    switch (role.side) {
+                        .input => if (self.benches.getPtr(role.identity)) |bench| {
+                            for (bench.input.slice()) |material| {
+                                if (unassigned(scope, role, material)) Adapter.wakeFallback(context, role.identity, role.side, material);
+                            }
+                        },
+                        .output => if (unassigned(scope, role, .none)) Adapter.wakeFallback(context, role.identity, role.side, .none),
+                    }
+                    return;
+                }
                 if (scope.position < scope.round.producerCount()) {
                     const candidate = scope.round.offerAt(scope.position);
                     if (candidate) |offer| {
@@ -821,6 +960,7 @@ pub const Scheduler = struct {
                         _ = scope.round.rejected(offer);
                         scope.position = 0;
                         scope.selected = null;
+                        scope.release_position = 0;
                         scope.phase = .match;
                     },
                     .capacity => self.move(scope, .capacity),
@@ -943,16 +1083,18 @@ const SchedulerTest = struct {
     const allocator = std.testing.allocator;
     const count = 24;
     const distant_id = 2 * count + 1;
+    const capacity = 100;
 
-    entries: [distant_id + 1]workbenches.Entry = undefined,
+    entries: [capacity]workbenches.Entry = undefined,
     scheduler: Scheduler = .{},
     dense_funded: bool = false,
     now: Time = .{},
     distant_starts: usize = 0,
     dense_starts: usize = 0,
     older_consumer: u64 = 0,
+    delayed_consumer: u64 = 0,
     first_dense_consumer: ?u64 = null,
-    shortages: [distant_id + 1]bool = @splat(false),
+    shortages: [capacity]bool = @splat(false),
 
     fn identity(id: u64) Identity {
         return .{ .world_session = 1, .kind = .workbench, .id = id, .lifetime = id };
@@ -982,6 +1124,7 @@ const SchedulerTest = struct {
     }
 
     pub fn dispatch(self: *SchedulerTest, offer: Offer) freight.Attempt {
+        if (offer.request.object.id == self.delayed_consumer) return .food_pending;
         const source = &self.entries[offer.source.id - 1];
         const consumer = &self.entries[offer.request.object.id - 1];
         const route = discovery.benchOffer(world, .{ .identity = offer.source, .geometry = source.record.geometry }, .{
@@ -1018,6 +1161,75 @@ const SchedulerTest = struct {
         try std.testing.expectEqual(before + 1, self.scheduler.stats.examinations);
     }
 };
+
+test "direct workbench scheduler moves a dirty payer behind independent wakes" {
+    const T = SchedulerTest;
+    var workshop: T = .{};
+    defer workshop.scheduler.deinit(T.allocator);
+    try workshop.place(1, .{ 45, 40, 20 }, true);
+    try workshop.place(2, .{ 810, 40, 20 }, true);
+    const frequent: coverage.Shape = .point(.{ 46, 40, 20 });
+    const distant: coverage.Shape = .point(.{ 810, 41, 20 });
+    try workshop.scheduler.payerChanged(T.allocator, frequent);
+    try workshop.scheduler.payerChanged(T.allocator, distant);
+    for (0..64) |_| {
+        try workshop.scheduler.payerChanged(T.allocator, frequent);
+        try std.testing.expect(try workshop.scheduler.stepPayer(T.allocator));
+        if (!workshop.scheduler.payer_pending.contains(distant)) break;
+    }
+    try std.testing.expect(!workshop.scheduler.payer_pending.contains(distant));
+    try std.testing.expect(workshop.scheduler.payer_pending.contains(frequent));
+    try std.testing.expectEqual(1, workshop.scheduler.payer_wakes.len);
+}
+
+test "direct workbench scheduler verifies a long connected workshop under distant churn" {
+    const T = SchedulerTest;
+    const chain_length = 86;
+    const unrelated = chain_length + 1;
+    var workshop: T = .{ .dense_funded = true };
+    defer workshop.scheduler.deinit(T.allocator);
+    for (0..chain_length) |i| {
+        try workshop.place(i + 1, .{ @intCast(24 + 40 * i), 40, 20 }, i % 2 == 0);
+    }
+    try workshop.place(unrelated, .{ 400, 240, 20 }, true);
+
+    var promoted = false;
+    for (0..30_000) |i| {
+        const distant = &workshop.entries[unrelated - 1];
+        distant.record.phase = if (i % 2 == 0) .stopped else .enabled;
+        try workshop.scheduler.changed(T.allocator, T.world, T.identity(unrelated), distant, workshop.now);
+        try workshop.step();
+        if (!promoted) {
+            var scopes = workshop.scheduler.scopes.keyIterator();
+            while (scopes.next()) |scope| if (scope.*.spatial_grid.level > 0) {
+                try std.testing.expectEqual(1, scope.*.spatial_grid.axes);
+                promoted = true;
+                break;
+            };
+        }
+        if (workshop.scheduler.stats.starts != 0) break;
+    }
+    try std.testing.expect(promoted);
+    try std.testing.expectEqual(1, workshop.scheduler.stats.starts);
+}
+
+test "direct workbench scheduler opens only unmatched warehouse fallbacks during a food turn" {
+    const T = SchedulerTest;
+    var workshop: T = .{ .dense_funded = true, .delayed_consumer = 2 };
+    defer workshop.scheduler.deinit(T.allocator);
+    try workshop.place(1, .{ 40, 40, 20 }, true);
+    try workshop.place(2, .{ 48, 40, 20 }, false);
+    try workshop.place(3, .{ 70, 40, 20 }, false);
+    for (0..256) |_| {
+        if (workshop.scheduler.foodTurnRunnable(T.identity(2))) break;
+        try workshop.step();
+    }
+    try std.testing.expect(workshop.scheduler.foodTurnRunnable(T.identity(2)));
+    try std.testing.expect(try workshop.scheduler.inputFallback(T.allocator, T.identity(3), .planks, workshop.now));
+    try std.testing.expect(!try workshop.scheduler.inputFallback(T.allocator, T.identity(2), .planks, workshop.now));
+    try std.testing.expect(!try workshop.scheduler.outputFallback(T.allocator, T.identity(1), workshop.now));
+    try std.testing.expectEqual(0, workshop.dense_starts);
+}
 
 test "direct workbench scheduler bounds a dense payment wake and advances a distant comparison" {
     const T = SchedulerTest;

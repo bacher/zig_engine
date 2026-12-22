@@ -4869,7 +4869,7 @@ pub const WorldDataService = struct {
     fn directWorkbenchInputFallback(raw: *anyopaque, bench: warehouse_state.Identity, material: rules.BlockType) bool {
         const self: *WorldDataService = @ptrCast(@alignCast(raw));
         return self.direct_workbench.inputFallback(self.worker_state.liveAllocator(self.allocator), bench, material, self.worker_state.time) catch |err| {
-            if (self.workbenchFreightEntry(bench)) |entry| self.queueDirectWorkbenchRetry(entry) else |_| {};
+            if (self.workbenchFreightEntry(bench)) |entry| self.queueDirectWorkbenchRetry(entry) else |_| {}
             self.deferDirectWorkbenchRetry(err);
             return false;
         };
@@ -4878,7 +4878,7 @@ pub const WorldDataService = struct {
     fn directWorkbenchOutputFallback(raw: *anyopaque, bench: warehouse_state.Identity) bool {
         const self: *WorldDataService = @ptrCast(@alignCast(raw));
         return self.direct_workbench.outputFallback(self.worker_state.liveAllocator(self.allocator), bench, self.worker_state.time) catch |err| {
-            if (self.workbenchFreightEntry(bench)) |entry| self.queueDirectWorkbenchRetry(entry) else |_| {};
+            if (self.workbenchFreightEntry(bench)) |entry| self.queueDirectWorkbenchRetry(entry) else |_| {}
             self.deferDirectWorkbenchRetry(err);
             return false;
         };
