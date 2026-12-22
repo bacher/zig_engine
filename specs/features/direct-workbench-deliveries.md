@@ -1,7 +1,7 @@
 ---
 service: zig_engine
 created: 2026-12-11
-status: approved
+status: implemented
 ---
 
 # Deliver workbench products directly to nearby workbenches and construction sites
@@ -14,14 +14,12 @@ each other. Warehouses supply missing ingredients and collect surplus output.
 
 ## Context
 
-[Workbench logistics](workbenches.md#requirements) currently connect both buffers
-to warehouses. [Construction](../../docs/simulation-notes.md#automatic-delivery-and-installation-at-a-construction-site)
-claims a particular supported blueprint cell and reserves refund space at the
-supplying warehouse. This proposal adds two routes from workbench output. It
-extends workbench R9–R12 and adds one exception to workbench R4 for returning
-cancelled building cargo. It uses [material rotation](warehouse-balancing.md#clarifications)
-and [local food payment](food.md#payment-and-scheduling). Existing warehouse
-routes keep their reach, roles, allocation rules and refund guarantees.
+[Workbench logistics](workbenches.md#requirements) use the same buffers for
+direct and warehouse freight. [Construction](../../docs/simulation-notes.md#automatic-delivery-and-installation-at-a-construction-site)
+claims a particular supported blueprint cell. Warehouse builders reserve a
+refund place at dispatch. Bench builders use a free output slot at cancellation.
+The routes use [material rotation](warehouse-balancing.md#clarifications) and
+[local food payment](food.md#payment-and-scheduling).
 
 ## Requirements
 
@@ -449,7 +447,7 @@ Run `zig build test-world-service -Dtest-filter='direct workbench'` for the
 log-to-pallet chain, mixed reservations, competing suppliers, short-budget
 fallback, shared departure deadlines, stopped arrivals and save recovery.
 `zig build test-warehouse test-quarry-observation` covers the saved cargo and
-middle-of-route observation. The workload matrix remains in T8.
+middle-of-route observation.
 
 ### Phase 3 — Construction and mixed recipients
 
@@ -481,10 +479,27 @@ test-regional-observation` covers the component paths.
 
 ### Phase 4 — Feedback and validation
 
-- [ ] T7: Show both base ranges in the English workbench dialog and check
+- [x] T7: Show both base ranges in the English workbench dialog and check
   shortage details, dismissal and stale replies for both new routes.
-- [ ] T8: Run and document the workload matrix. Update the workbench,
+- [x] T8: Run and document the workload matrix. Update the workbench,
   construction, food and persistence references to match the shipped rules.
-- [ ] T-val: Verify AC1–AC39, including small-budget and idle regressions.
+- [x] T-val: Verify AC1–AC39, including small-budget and idle regressions.
   Run relevant application, world-service, scheduler, persistence, regional
   observation and GPU tests. Record results, skipped coverage and limitations.
+
+The workbench menu shows both base ranges. Food wait details refresh for
+direct bench inputs and site deliveries, and delayed replies from a dismissed
+dialog are ignored. The scripted app checks cover Mouse2, Escape, and the
+workbench glyphs at 100% and 200% DPI. [Acceptance evidence](../../docs/validation/direct-workbench-deliveries.md)
+
+`zig build bench-direct-workload -Doptimize=ReleaseFast` runs the headless
+20 + 20, 100 + 100 and 500 + 500 bench workloads, including warehouse-only
+baselines and runs with observation attached or detached. All 18 controlled
+layouts drained their runnable work. The standalone six-second 500-pair
+competing sample still had runnable work. A separate 30-second run of that
+fixture had no runnable work at its final cut.
+[Workload measurements](../../docs/validation/direct-delivery-workloads.md)
+
+The acceptance record maps all 39 criteria to automated checks and records
+the combined Debug, application build and headless GPU results.
+[Validation results](../../docs/validation/direct-workbench-deliveries.md#test-runs)

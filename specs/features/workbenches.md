@@ -23,11 +23,13 @@ The longer-term kiln and aggregate chain remains in the game vision.
 [Cement and concrete production](../../docs/game-vision.md#cement-and-concrete-production)
 
 Simulation already separates production from outbound delivery. A consumer publishes input
-demand, and a producer offers finished stock. All three warehouse roles can serve either
-link. The 5,000 m range, relay selection, balancing thresholds and one-second dispatch rule
-in the warehouse-balancing feature were specified for transfers **between warehouses**.
+demand, and a producer offers finished stock. Workbenches can deliver to other workbenches,
+construction sites and warehouses. All three warehouse roles can supply ingredients and
+receive finished products. The 5,000 m range, relay selection, balancing thresholds and
+dispatch rule in the warehouse-balancing feature apply to transfers between warehouses.
 [Supply and demand](../../docs/simulation-notes.md#event-driven-demand-and-supply-matching) ·
-[Warehouse roles](warehouse-balancing.md) · [Multiblock structures](../../docs/multiblock-structures.md)
+[Warehouse roles](warehouse-balancing.md) · [Direct deliveries](direct-workbench-deliveries.md) ·
+[Multiblock structures](../../docs/multiblock-structures.md)
 
 ## Requirements
 
@@ -99,17 +101,19 @@ in the warehouse-balancing feature were specified for transfers **between wareho
   blueprint support. Mouse2 opens management. Use English for all player-facing text.
   [Packed blocks](../../docs/packed-blocks.md)
 
-  In the first release, render each accepted delivery with the existing flying cube
-  for the carried material. Ingredients fly from the warehouse pickup cell to the
-  input pallet's handover cell. Products fly from the output pallet's handover cell
-  to the warehouse drop-off cell. Follow the shortest wrapped straight segment through
-  terrain using the accepted trip schedule. A client observing only the middle of
-  the route can discover the shipment and show it at its current position.
-  [Regional cargo presentation](../../docs/validation/warehouse-balancing.md#middle-only-publication-and-cpu-render-preparation)
+  Render each accepted delivery with the existing flying cube for the carried material.
+  Ingredients fly from the sender's pickup cell to the input pallet's handover cell.
+  Products fly from the output pallet's handover cell to another bench's input handover,
+  a construction target or a warehouse drop-off. Follow the shortest wrapped straight
+  segment through terrain using the accepted trip schedule. A client observing only
+  the middle of the route can discover the shipment and show it at its current position.
+  Show `Direct delivery: 50 m` and `Warehouse delivery: 100 m` in the workbench dialog.
+  [Direct delivery presentation](direct-workbench-deliveries.md#requirements)
 - **R4. Transfers.** A player can quickly put one matching carried block into the input
   and take one available product from the output into empty hands, following the warehouse
-  interaction (Mouse1/E, about 100 ms, a fresh press per unit). Only production supplies
-  output stock. While enabled, only production can remove input stock. While stopped,
+  interaction (Mouse1/E, about 100 ms, a fresh press per unit). Production and eligible
+  returns from cancelled direct construction deliveries supply output stock. While
+  enabled, only production can remove input stock. While stopped,
   a player with empty hands can use the same pickup interaction to take one ingredient
   already in the input buffer, even during an accepted trip or batch or with a full output
   buffer. At pickup, check that the bench is still stopped and the unit is still present.
@@ -162,6 +166,7 @@ in the warehouse-balancing feature were specified for transfers **between wareho
   This leaves room for every missing ingredient regardless of arrival order.
   An enabled bench requests the ingredients for one next batch. For each ingredient,
   the amount still to order is `max(0, required - present - accepted_inbound)`.
+  Promises from workbenches and warehouses count toward the same order.
   Recalculate as soon as a batch consumes its inputs, even while that batch is running.
   Manual deposits may use the remaining capacity within the limits above and count
   toward the next batch.
@@ -186,8 +191,9 @@ in the warehouse-balancing feature were specified for transfers **between wareho
   a courier. Publish the batch exactly once, then release the bench for another start.
   No warehouse destination is required to release a batch into its own buffer.
 - **R9. Logistics and Stop.** While enabled, the input requests ingredients from eligible
-  warehouses, and available output offers deliveries to warehouses. Each inbound trip
-  carries one block from the warehouse pickup cell to the bench's input handover cell.
+  workbenches and warehouses. Available output can serve nearby workbenches and construction
+  sites or ship to a warehouse. Each inbound trip carries one block from the sender's
+  pickup cell to the bench's input handover cell.
   Each accepted trip covers one unit of the corresponding ingredient demand. At dispatch, debit
   the source and reserve destination capacity, including the ingredient's allowance on
   an inbound trip. Stop blocks new automated inbound trips, new NPC batches and new
@@ -200,18 +206,27 @@ in the warehouse-balancing feature were specified for transfers **between wareho
   advance on a successful dispatch and retain the turn position when stock runs out.
   [Scarce-source turns](warehouse-balancing.md#clarifications)
 
+  Ready direct deliveries take priority over warehouse fallback on both sides of a bench.
+  Each producer rotates among eligible receiving benches and sites, one block per object
+  per successful turn, across all finished materials. When several producers offer the
+  same ingredient after their turns, choose the earliest arrival and use stable producer
+  identity to break ties. Compare direct and warehouse suppliers for the same construction
+  cell while following the site's existing order among cells.
+  [Direct delivery matching](direct-workbench-deliveries.md#choosing-a-shipment)
+
   Each automatic dispatch from a bench's output carries one block. All materials
   and destinations share that bench's minimum interval of one world second between
   successful departures. The first eligible load can leave immediately. Each accepted
   departure starts the interval, even while earlier cargo is still in flight. Idle time
   earns no extra departures. Manual pickup follows R4 independently.
 
-  Both freight directions use the construction haul calculation. Measure displacement
+  All freight routes use the construction haul calculation. Measure displacement
   from pickup to drop-off in blocks, with the shortest wrapped X displacement and
   positive `dz` uphill. The trip takes `(abs(dx) + abs(dy) + 2 * abs(dz)) * 0.5`
   world seconds and costs `2 * (abs(dx) + abs(dy)) + 10 * max(dz, 0) + 4 * max(-dz, 0)`
-  food. Pay each trip at its sender, using the warehouse body for inbound freight
-  and the middle plank for outbound freight. Pay NPC production separately.
+  food. Pay each trip at its sender, using the warehouse body or the sending bench's
+  middle plank. A direct construction delivery adds 20 food and three seconds of
+  mounting after arrival. Pay NPC production separately.
   [Travel time and food](../../docs/simulation-notes.md#extraction-duration-travel-and-food)
 
   When a workbench competes to fill a warehouse's last missing unit, compare ready
@@ -222,16 +237,17 @@ in the warehouse-balancing feature were specified for transfers **between wareho
   quarry/provider comparison includes extraction and uses its existing 30-second
   threshold. [Warehouse allocation](warehouse-balancing.md#clarifications)
 - **R10. Recovery.** Save registration identity and orientation, selected recipe and operating
-  state, both buffers, the earliest next outbound departure, accepted freight and
-  reservations, and any paid batch including
+  state, both buffers, the earliest next outbound departure, paid freight with its endpoint
+  lifetimes and reservations, and any paid batch including
   its timing, worker kind and products. Restore them at one coherent world time, including
   the case of a stopped, output-blocked bench with no player nearby. The first qualifying
   withdrawal after reopen releases the saved batch once. Closing the world earns no time.
 - **R11. Changing a recipe and unregistering.** Replacing an existing recipe or
   unregistering requires a stopped bench
   with empty input, no accepted inbound or outbound trips, and no batch running or
-  waiting for output space. Changing the recipe preserves the materials and counts in
-  output. They remain available for player pickup and, once enabled, warehouse delivery.
+  waiting for output space. This includes outstanding direct inputs and construction
+  cargo sent from the bench. Changing the recipe preserves the materials and counts in
+  output. They remain available for player pickup and, once enabled, automatic delivery.
   Unregistering also requires empty output.
 - **R12. Warehouse reach and selection.** For both inbound ingredients and outbound
   products, measure the Euclidean distance between the warehouse center and the center
@@ -245,6 +261,11 @@ in the warehouse-balancing feature were specified for transfers **between wareho
   These cells are fixed regardless of stock height. Calculate travel time from the
   actual pickup cell to the actual drop-off cell.
   [Supply reach and actual haul distance](../../docs/simulation-notes.md#supply-reach-and-actual-haul-distance)
+
+  Direct bench-to-bench reach is 50 m between middle plank centers, with shortest
+  wrapped X displacement. Direct construction uses the bench's middle plank and
+  the original rotated blueprint box with half its diagonal as a reach allowance.
+  [Direct delivery geometry](direct-workbench-deliveries.md#reach-and-travel)
 - **R13. Assembly from a blueprint.** A blueprint can capture, rotate and build both
   planks and the toolbox. It copies the real members and excludes display pallets,
   buffer contents, recipes and active work. Fulfil the toolbox target with one toolbox

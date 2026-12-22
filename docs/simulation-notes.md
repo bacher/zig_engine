@@ -227,9 +227,10 @@ unsafe concurrent memory access.
 
 ### Automatic delivery and installation at a construction site
 
-Applying a blueprint starts the site's search for building materials. When a matching
-warehouse receives stock, including a delivery from a quarry, a pending site can use
-it. Both dispatch and installation run on the common clock with no players nearby.
+Applying a blueprint starts the site's search for building materials. It can receive
+finished products directly from an enabled workbench or draw stock from an enabled
+warehouse, including stock delivered by quarries. Both dispatch and installation run
+on the common clock with no players nearby.
 
 An applied blueprint requests one matching block for each ready target. A target is
 ready when it is pending, has no accepted builder, and passes the ordinary physical
@@ -238,12 +239,20 @@ including one in a neighboring site. A warehouse gaining stock can satisfy an
 outstanding request. Process these changes in bounded batches, including in regions
 with no players.
 
-Use the [whole-site supply range and actual work cell](#supply-reach-and-actual-haul-distance)
-to choose the nearest enabled warehouse with the material in stock. At dispatch,
-withdraw one item, claim that particular blueprint cell, and reserve one physical place
-at the source for a possible refund. The cargo belongs to the job until installation
-or refund. A player who gets there first can fill an unclaimed cell. Once dispatch
-succeeds, a competing placement in that cell leaves the player's item in hand.
+The construction scheduler chooses among ready cells in its existing order. For
+the selected cell, prefer a direct workbench shipment that can start now, then
+use the existing nearest eligible warehouse selection. With one builder slot
+left, a cell ready for warehouse supply can go first when the site selects it
+ahead of a workbench-supplied cell. With room for both, the site can start both
+jobs. Both supplier kinds use the [whole-site range and actual work cell](#supply-reach-and-actual-haul-distance).
+
+At dispatch, withdraw one item and claim the specific cell and a builder slot.
+A warehouse sender also reserves a physical place for a possible refund.
+A workbench sender claims its one-second departure interval and holds an
+outbound obligation. The job owns the cargo until installation or cancellation.
+A player can fill an unclaimed cell. Once dispatch succeeds, a competing
+placement in that cell leaves the player's item in hand.
+[Direct workbench allocation](../specs/features/direct-workbench-deliveries.md#choosing-a-shipment)
 
 One site can have `max(1, round(width * length / 5))` active jobs. Width and length
 are the horizontal dimensions of the site. Each job occupies its place from dispatch
@@ -252,7 +261,7 @@ timestamps for client observation:
 
 | Timestamp | Effect |
 | --- | --- |
-| Dispatch | Charge 20 food for installation plus the haul tariff at the sending warehouse. Start carrying the material from its pickup cell. |
+| Dispatch | Charge 20 food for installation plus the haul tariff at the sending warehouse or the workbench's middle plank. Start carrying the material from its pickup cell. |
 | Arrival | The worker reaches the target and starts mounting the block. Travel uses the agreed displacement and directional food formulas from pickup to target. |
 | Installation deadline | Three simulation seconds after arrival for every material. The executor can handle both phases with one deadline event. |
 
@@ -266,15 +275,18 @@ success on the client. The authority publishes installation or cancellation afte
 the outcome. [Regional construction task data](validation/regional-quarry-jobs.md#construction-deliveries)
 
 At the deadline, check support with the same up-to-five physical neighbors as a
-manual fill. Any eligible support suffices. On success install the cargo and release
-the claim, site place, source obligation and refund reservation together. If support
-has been lost, cancel the job, release those reservations and immediately credit one
-item to the original warehouse, even after Stop, capacity reduction or replenishment
-to target. Food stays spent. If that warehouse registration is gone, discard the item
-with the task. A warehouse rebuilt at the same coordinates has a different identity.
-Ordinary warehouse management requires outstanding deliveries to finish before removal.
-Unavailable world data or a temporarily busy service defers the decision. Save/reopen
-preserves accepted work, the claim, cargo, refund capacity and deadlines in one cut.
+manual fill. Any eligible support suffices, even if the original sender is gone.
+On success, install the cargo and release the cell claim, builder slot, source
+obligation and any warehouse refund reservation together. If support is confirmed
+lost, cancel the job and release its claims. A warehouse refund uses the reserved
+place at the original warehouse even after Stop, active capacity reduction or
+replenishment to target. A workbench return uses a free output slot at the original
+workbench when cancellation commits, including at a stopped bench. Discard the
+unit if the original registration is gone or if the workbench's output is full.
+Food stays spent. Unavailable world data, a
+temporarily busy service or save pressure defers the decision. Save/reopen
+preserves accepted work, claims, cargo, any warehouse refund place and deadlines
+in one cut. [Direct construction recovery](../specs/features/direct-workbench-deliveries.md#ownership-and-recovery)
 
 ## Simulation state and startup
 
@@ -479,8 +491,10 @@ away. The next batch follows ordinary automatic rules.
 [Workbench specification](../specs/features/workbenches.md)
 
 Warehouse-bound deliveries still reserve aggregate destination capacity at departure.
-Production and hauling have separate conditions for acceptance.
-[Warehouse Q3](../specs/features/warehouses.md#q3--destination-capacity-and-overflow-wh-01)
+Direct deliveries reserve an ingredient at the receiving bench or claim a site
+target and builder slot. Production and hauling have separate conditions for acceptance.
+[Warehouse Q3](../specs/features/warehouses.md#q3--destination-capacity-and-overflow-wh-01) ·
+[Direct delivery rules](../specs/features/direct-workbench-deliveries.md#requirements)
 
 Warehouse [Q15](../specs/features/warehouses.md#q15--courier-loading-and-unloading-points-wh-02)
 defines pickup/drop-off candidates along every side of the base-level clearance halo,
@@ -566,6 +580,8 @@ whose unsuccessful handling loses the opportunity to start work.
 | Warehouse to production | The production facility requests its required input materials |
 | Production to warehouse | A finished result creates an offer for outbound delivery |
 | Warehouse to construction | The construction site requests required materials |
+| Workbench to workbench | A workbench requests the missing ingredients for one batch and nearby benches offer finished stock |
+| Workbench to construction | A ready cell requests one block and nearby benches offer matching finished stock |
 | Warehouse to warehouse | Stock, demand, role restrictions, and balancing rules determine eligible pairs |
 
 An extraction offer is not yet an extracted item or accepted task. Production and its
@@ -631,7 +647,14 @@ the relevant buffer. Travel time uses the warehouse handover cell and the base-l
 aisle cell directly in front of the corresponding workbench pallet.
 [Workbench specification](../specs/features/workbenches.md)
 
-Spatial eligibility is the same for every cell of that quarry or construction site. Do not
+For direct workbench deliveries, use the middle plank center of the sender and a
+50 m base range. For two benches, use the 3D Euclidean distance between middle
+plank centers. For a construction site, subtract half the diagonal of the original
+rotated blueprint box from the center distance. Apply the same wrapped X geometry
+and use the actual handover or target cells to calculate travel.
+[Direct delivery geometry](../specs/features/direct-workbench-deliveries.md#reach-and-travel)
+
+Spatial eligibility is the same for every cell of a quarry or construction site. Do not
 shrink or move the reference box as extraction or construction proceeds, and do not repeat
 this range test from each work cell. Demand, material, stock, capacity, lifecycle, and other
 start prerequisites still apply independently.
@@ -857,7 +880,10 @@ arrival boundary before merging. [Food freight rules](../specs/features/food.md#
 
 ## Production and outbound delivery are separate jobs
 
-Moving a block produced at a workstation to storage is a separate task from producing it. Once the block has been produced, a storage destination is sought. A courier starts transporting it when the required resources are available, consuming the full food cost and any other operating consumables at departure. The produced block itself becomes the delivery's cargo.
+Delivering a finished block from a workbench is a separate task from producing it.
+Once products enter the output buffer, a courier can take one block to another
+workbench, a construction site or a warehouse that needs it. At departure, debit
+the food and take the block into the job's custody.
 
 In the first version, calculate travel duration when the delivery starts and do not recheck or replan its route afterward. Its accepted food cost and travel duration are not recalculated in response to world changes along the route. This is a deliberate performance simplification. The fixed duration is measured in simulation time; coordinated slowdown under overload changes how quickly that time advances in real time.
 

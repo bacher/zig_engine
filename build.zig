@@ -638,6 +638,27 @@ pub fn build(b: *std.Build) void {
     run_food_workload_benchmark.has_side_effects = true;
     b.step("bench-food-workload", "Measure food scheduling, publication and persistence (ReleaseFast; see docs/food-workloads.md)").dependOn(&run_food_workload_benchmark.step);
 
+    const direct_workload_options = b.addOptions();
+    direct_workload_options.addOption(usize, "count", b.option(usize, "direct-workload-size", "Run one direct-delivery size (0 runs the full matrix)") orelse 0);
+    direct_workload_options.addOption(u32, "live_competing_ms", b.option(u32, "direct-workload-live-competing-ms", "Run only the 500-pair live competing scenario for this duration") orelse 0);
+    const direct_workload_benchmark = b.addTest(.{
+        .name = "direct-delivery-workload-benchmark",
+        .filters = &.{"direct delivery service workload benchmark"},
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/voxel_app/direct_delivery_workload_benchmark.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    direct_workload_benchmark.root_module.addOptions("direct_workload_options", direct_workload_options);
+    direct_workload_benchmark.root_module.linkLibrary(voxel_engine_lib);
+    direct_workload_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    direct_workload_benchmark.root_module.addImport("persistence_c", persistence_c.mod);
+    direct_workload_benchmark.root_module.addImport("zmath", zmath.module("root"));
+    const run_direct_workload_benchmark = b.addRunArtifact(direct_workload_benchmark);
+    run_direct_workload_benchmark.stdio = .inherit; // Stream measurements as each case finishes.
+    b.step("bench-direct-workload", "Measure direct workbench delivery workloads (ReleaseFast; see docs/validation/direct-delivery-workloads.md)").dependOn(&run_direct_workload_benchmark.step);
+
     const food_workload_tests = b.addTest(.{
         .name = "food-workload-tests",
         .filters = &.{"food workload regression"},

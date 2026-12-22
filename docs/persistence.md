@@ -80,7 +80,12 @@ uses `ZGWARE10` for the new tariff. Older accepted jobs keep their cargo, deadli
 and obligations. The reader verifies the old route cost before updating its
 annotation and does not debit food on restore. Format 27 uses `ZGWARE11` for food
 freight and active food warehouse pairs, preserving the post-payment load,
-scheduled handover and edible promise. [Food save records](../specs/formats/world-persistence-v1.md#global-and-player-records)
+scheduled handover and edible promise. Format 28 adds direct bench-to-bench
+freight in `ZGWARE12`. Format 29 adds workbench-sourced construction in `ZGWARE13`.
+Both carry their paid schedules, sender lifetimes and destination claims or promises
+in the same 122-byte delivery records. Global schema 6 and the minimum readable
+format 16 still apply. [Food save records](../specs/formats/world-persistence-v1.md#global-and-player-records) ·
+[Delivery save records](../specs/formats/world-persistence-v1.md#warehouse-registrations-and-accepted-cargo)
 
 Version 19 uses `ZGWARE07` to retain active Normal-pair directions after cargo
 arrives. A reopened pair whose fill gap remains above five and at most ten percentage
@@ -272,9 +277,12 @@ envelope and real support. Support reads compose simulation-owned construction t
 terrain, including partially materialized sites. Conflicting targets, missing members or
 support, obstructions, and inconsistent cargo or promises fail before the service starts.
 Recovery matches accepted freight to both endpoint registrations and their reservations.
-It checks departures against the saved world clock and confirms outbound pacing against
-the saved workbench deadline. It rebuilds live arrival deadlines and regional cargo from
-the accepted schedules. Stopped benches retain their pending arrivals and paid batches.
+For a direct builder, it restores the claimed cell and site slot and binds the source
+obligation to the original workbench lifetime if present. A cancelled workbench builder
+uses output space available when the cancellation commits. Recovery checks outbound
+pacing across all three workbench routes against the saved departure deadline.
+It rebuilds live deadlines and regional cargo
+from the paid schedules. Stopped benches retain their pending arrivals and paid batches.
 Runtime claims, client subscriptions, visual pallet sources, command responses and GPU
 caches are derived.
 An accepted delivery retains cargo and its reserved capacity across restart; repeated handover
