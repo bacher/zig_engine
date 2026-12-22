@@ -74,9 +74,57 @@ fn benchAtX(id: u64, x: u32) Bench {
 fn finishRound(round: *Round, workshop: *const Workshop, budget: usize) !void {
     for (0..budget) |_| {
         if (round.complete()) return;
+        if (round.invalidated()) return error.RoundInvalidated;
         round.step(workshop);
     }
     return error.RoundDidNotFinish;
+}
+
+test "direct allocation rebuilds completed producer turns after a nearby input opens" {
+    const allocator = std.testing.allocator;
+    var index = discovery.Index.init(.{ 256, 256, 256 });
+    defer index.deinit(allocator);
+    const workshop: Workshop = .{
+        .index = &index,
+        .producers = .{ benchAtX(1, 20), benchAtX(2, 250) },
+        .consumers = .{ benchAtX(3, 40), benchAtX(4, 14) },
+    };
+    var old = try Round.init(allocator, 2);
+    defer old.deinit(allocator);
+    for (workshop.producers) |producer| {
+        try index.set(allocator, .output, .planks, producer);
+        try old.addProducer(producer.identity);
+    }
+    try index.set(allocator, .input, .planks, workshop.consumers[0]);
+    old.seal();
+    const primary: Request = .{ .object = workshop.consumers[0].identity, .target = .{ .input = .planks } };
+    const opened: Request = .{ .object = workshop.consumers[1].identity, .target = .{ .input = .planks } };
+
+    for (0..7) |_| old.step(&workshop);
+    try std.testing.expectEqual(@as(?u32, 0), old.held.get(primary));
+    try std.testing.expect(!old.complete());
+    try index.set(allocator, .input, .planks, workshop.consumers[1]);
+    old.step(&workshop);
+    try std.testing.expect(old.invalidated());
+    try std.testing.expectEqual(.invalidated, old.requestDecision(primary));
+    try std.testing.expectEqual(.invalidated, old.requestDecision(opened));
+    try std.testing.expectEqual(.invalidated, old.producerDecision(workshop.producers[0].identity));
+
+    var rebuilt = try Round.init(allocator, 2);
+    defer rebuilt.deinit(allocator);
+    for (workshop.producers) |producer| try rebuilt.addProducer(producer.identity);
+    rebuilt.seal();
+    try finishRound(&rebuilt, &workshop, 64);
+    try std.testing.expectEqual(workshop.producers[0].identity, rebuilt.requestDecision(opened).direct.source);
+    const winner = rebuilt.requestDecision(primary).direct;
+    try std.testing.expectEqual(workshop.producers[1].identity, winner.source);
+
+    // A published eligibility event can invalidate a finished round even
+    // when there is no proposal cursor left to report the change.
+    index.remove(allocator, .input, .planks, workshop.consumers[0]);
+    rebuilt.invalidate();
+    try std.testing.expect(!rebuilt.accepted(winner));
+    try std.testing.expectEqual(.invalidated, rebuilt.requestDecision(primary));
 }
 
 test "direct allocation resolves bounded spatial searches and reopens a failed winner" {

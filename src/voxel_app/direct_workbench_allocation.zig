@@ -37,7 +37,7 @@ pub fn identityLess(a: Identity, b: Identity) bool {
 }
 
 pub const SearchStep = union(enum) { pending, offer: Offer, exhausted, invalidated };
-pub const Decision = union(enum) { pending, direct: Offer, committed, fallback };
+pub const Decision = union(enum) { pending, direct: Offer, committed, fallback, invalidated };
 
 /// Discovery supplies two bounded cursors via the adapter passed to `step`:
 ///   propose(source, *?Forward, ?Offer) SearchStep
@@ -47,6 +47,12 @@ pub const Decision = union(enum) { pending, direct: Offer, committed, fallback }
 /// `reconsider` streams eligible offers to one reopened request. The adapter's
 /// `precedes(a, b)` compares two offers in the same producer's turn order.
 /// Each call spends at most one examination. Null progress starts a new search.
+/// An invalidated cursor retires the whole round, including completed searches.
+/// The caller must invalidate affected rounds when a relevant eligibility
+/// change can bypass a live cursor, for example by changing the contenders or
+/// adding a material to a producer whose search already began.
+/// Rebuild from current local discovery and the authoritative claims, stock
+/// and demand, which already account for any accepted shipments.
 pub fn Round(comptime Forward: type, comptime Reverse: type) type {
     return struct {
         const Self = @This();
@@ -73,7 +79,7 @@ pub fn Round(comptime Forward: type, comptime Reverse: type) type {
         first: ?u32 = null,
         last: ?u32 = null,
         repair: ?Repair = null,
-        sealed: bool = false,
+        phase: enum { collecting, sealed, invalidated } = .collecting,
 
         pub fn init(allocator: std.mem.Allocator, producer_limit: u32) !Self {
             var self: Self = .{ .limit = producer_limit };
@@ -93,7 +99,7 @@ pub fn Round(comptime Forward: type, comptime Reverse: type) type {
         /// Enroll producers incrementally from local discovery. Any producer
         /// whose offer could affect the comparison must be enrolled before seal.
         pub fn addProducer(self: *Self, source: Identity) !void {
-            if (self.sealed) return error.RoundSealed;
+            if (self.phase != .collecting) return error.RoundSealed;
             if (source.kind != .workbench) return error.InvalidSource;
             if (self.by_source.contains(source)) return;
             if (self.producers.items.len == self.limit) return error.ProducerLimit;
@@ -104,37 +110,45 @@ pub fn Round(comptime Forward: type, comptime Reverse: type) type {
         }
 
         pub fn seal(self: *Self) void {
-            self.sealed = true;
+            if (self.phase == .collecting) self.phase = .sealed;
+        }
+
+        /// Retire stale provisional decisions in constant time. Committed
+        /// departures and covered requests remain visible until disposal.
+        pub fn invalidate(self: *Self) void {
+            self.phase = .invalidated;
+        }
+
+        pub fn invalidated(self: *const Self) bool {
+            return self.phase == .invalidated;
         }
 
         pub fn complete(self: *const Self) bool {
-            return self.sealed and self.first == null and self.repair == null;
+            return self.phase == .sealed and self.first == null and self.repair == null;
         }
 
         pub fn requestDecision(self: *const Self, request: Request) Decision {
-            const index = self.held.get(request);
-            if (index) |i| return self.decision(i);
-            return if (self.complete()) .fallback else .pending;
+            return self.decision(self.held.get(request));
         }
 
         pub fn producerDecision(self: *const Self, producer: Identity) Decision {
-            const index = self.by_source.get(producer);
-            if (index) |i| return self.decision(i);
-            return if (self.complete()) .fallback else .pending;
+            return self.decision(self.by_source.get(producer));
         }
 
-        fn decision(self: *const Self, index: u32) Decision {
-            const producer = &self.producers.items[index];
-            if (producer.committed) return .committed;
+        fn decision(self: *const Self, index: ?u32) Decision {
+            const producer = if (index) |i| &self.producers.items[i] else null;
+            if (producer) |record| if (record.committed) return .committed;
+            if (self.invalidated()) return .invalidated;
             if (!self.complete()) return .pending;
-            return if (producer.holding) .{ .direct = producer.last_proposal.? } else .fallback;
+            if (producer) |record| if (record.holding) return .{ .direct = record.last_proposal.? };
+            return .fallback;
         }
 
         /// Process one comparison examination. Producers take turns even when
         /// one spatial scan needs many slices. A losing proposal advances only
         /// the temporary rank cursor. At most one proposal per producer is held.
         pub fn step(self: *Self, adapter: anytype) void {
-            if (!self.sealed) return;
+            if (self.phase != .sealed) return;
             if (self.repair != null) {
                 self.stepRepair(adapter);
                 return;
@@ -143,11 +157,7 @@ pub fn Round(comptime Forward: type, comptime Reverse: type) type {
             const producer = &self.producers.items[index];
             switch (adapter.propose(producer.source, &producer.progress, producer.last_proposal)) {
                 .pending => self.enqueue(index),
-                .invalidated => {
-                    producer.progress = null;
-                    producer.last_proposal = null;
-                    self.enqueue(index);
-                },
+                .invalidated => self.invalidate(),
                 .exhausted => producer.progress = null,
                 .offer => |candidate| {
                     std.debug.assert(candidate.source.eql(producer.source));
@@ -184,7 +194,8 @@ pub fn Round(comptime Forward: type, comptime Reverse: type) type {
         /// Discovery must read the current blocking condition when it searches
         /// again (e.g. remaining food at the source, or the requested cell's
         /// support). The last rejected route for each producer is also skipped
-        /// for this round. A new round observes subsequent eligibility changes.
+        /// for this round. Use `invalidate` for changes that can also affect
+        /// completed searches outside the failed route's vacancy repair.
         pub fn rejected(self: *Self, offer: Offer) bool {
             const index = self.currentWinner(offer) orelse return false;
             const producer = &self.producers.items[index];
@@ -203,10 +214,7 @@ pub fn Round(comptime Forward: type, comptime Reverse: type) type {
             const repair = &self.repair.?;
             switch (adapter.reconsider(repair.request, &repair.progress)) {
                 .pending => {},
-                .invalidated => {
-                    repair.progress = null;
-                    repair.best = null;
-                },
+                .invalidated => self.invalidate(),
                 .offer => |candidate| {
                     std.debug.assert(candidate.request.eql(repair.request));
                     const index = self.by_source.get(candidate.source) orelse return;
@@ -307,6 +315,7 @@ const TestAdapter = struct {
 
     offers: []const Offer,
     unfunded: ?Identity = null,
+    reverse_invalidated: bool = false,
     proposals: usize = 0,
     reconsiderations: usize = 0,
 
@@ -331,6 +340,7 @@ const TestAdapter = struct {
 
     fn reconsider(self: *TestAdapter, request: Request, progress: *?usize) SearchStep {
         self.reconsiderations += 1;
+        if (self.reverse_invalidated) return .invalidated;
         if (progress.* == null) progress.* = 0;
         if (progress.*.? == self.offers.len) return .exhausted;
         const candidate = self.offers[progress.*.?];
@@ -342,6 +352,7 @@ const TestAdapter = struct {
     fn drain(self: *TestAdapter, round: *Allocation) !void {
         for (0..256) |_| {
             if (round.complete()) return;
+            if (round.invalidated()) return error.RoundInvalidated;
             const examined = self.proposals + self.reconsiderations;
             round.step(self);
             try std.testing.expectEqual(examined + 1, self.proposals + self.reconsiderations);
@@ -418,6 +429,29 @@ test "direct allocation skips a rejected route in the same comparison and tries 
     try discovery.drain(&round);
     try std.testing.expectEqual(.fallback, round.requestDecision(input(101)));
     try std.testing.expectEqual(offers[1], round.requestDecision(input(102)).direct);
+}
+
+test "direct allocation keeps committed decisions when repair invalidates the round" {
+    const offers = [_]Offer{ testOffer(1, 101, 10), testOffer(2, 102, 20) };
+    var round = try TestAdapter.Allocation.init(std.testing.allocator, 2);
+    defer round.deinit(std.testing.allocator);
+    for (offers) |candidate| try round.addProducer(candidate.source);
+    round.seal();
+    var discovery: TestAdapter = .{ .offers = &offers };
+    try discovery.drain(&round);
+    try std.testing.expect(round.accepted(offers[0]));
+    try std.testing.expect(round.rejected(offers[1]));
+
+    discovery.reverse_invalidated = true;
+    round.step(&discovery);
+    try std.testing.expect(round.invalidated());
+    try std.testing.expectEqual(.committed, round.requestDecision(input(101)));
+    try std.testing.expectEqual(.committed, round.producerDecision(bench(1)));
+    try std.testing.expectEqual(.invalidated, round.requestDecision(input(102)));
+    try std.testing.expectEqual(.invalidated, round.producerDecision(bench(2)));
+    try std.testing.expect(!round.accepted(offers[1]));
+    round.step(&discovery);
+    try std.testing.expectEqual(@as(usize, 1), discovery.reconsiderations);
 }
 
 test "direct allocation distinguishes target cells, lifetimes and stable source ties" {
