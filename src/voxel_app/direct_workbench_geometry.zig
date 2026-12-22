@@ -2,6 +2,7 @@
 const std = @import("std");
 const building = @import("construction_jobs.zig");
 const geometry = @import("supply_geometry.zig");
+const HaulSchedule = @import("warehouse_haul_jobs.zig").Schedule;
 const freight = @import("workbench_jobs.zig");
 const workbenches = @import("workbench_registration.zig");
 const Cell = geometry.Cell;
@@ -41,6 +42,17 @@ pub fn benchRoute(world_size: Cell, source: workbenches.Geometry, destination: w
     if (!inBenchRange(world_size[0], source.middle, destination.middle)) return error.SourceOutOfRange;
     const dropoff = freight.handoverCell(world_size, destination, .inbound) orelse return error.InvalidJobSchedule;
     return fromOutput(world_size, source, dropoff);
+}
+
+pub fn benchSchedule(world_size: Cell, source: workbenches.Geometry, destination: workbenches.Geometry, dispatch_ms: u64) (Error || error{Overflow})!HaulSchedule {
+    const route = try benchRoute(world_size, source, destination);
+    return .{
+        .pickup = route.pickup,
+        .dropoff = route.dropoff,
+        .dispatch_ms = dispatch_ms,
+        .arrival_ms = try route.arrivalMs(dispatch_ms),
+        .food_cost = route.haul.food,
+    };
 }
 
 pub const SiteRoute = struct {

@@ -18,6 +18,7 @@ pub const Work = struct {
         workbench_batch,
         workbench_inbound,
         workbench_outbound,
+        workbench_direct,
         food_freight,
     };
 
@@ -36,6 +37,7 @@ pub const Operation = union(Work.Kind) {
     workbench_batch: RecipeId,
     workbench_inbound: Route,
     workbench_outbound: Route,
+    workbench_direct: void,
     food_freight: food_freight.Offer,
 };
 

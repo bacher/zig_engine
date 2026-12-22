@@ -8,6 +8,8 @@ pub const quarry_jobs = @import("quarry_jobs.zig");
 pub const construction_jobs = @import("construction_jobs.zig");
 pub const warehouse_haul_jobs = @import("warehouse_haul_jobs.zig");
 pub const workbench_jobs = @import("workbench_jobs.zig");
+const direct_workbench_geometry = @import("direct_workbench_geometry.zig");
+const workbench_production = @import("workbench_production.zig");
 const WorkbenchGeometry = @import("workbench_registration.zig").Geometry;
 pub const balance = @import("warehouse_balance.zig");
 pub const balance_pairs = @import("warehouse_balance_state.zig");
@@ -763,7 +765,7 @@ pub const State = struct {
             if (delivery.work == .quarry) return error.QuarryTimingRequired;
             if (delivery.work == .construction) return error.ConstructionTimingRequired;
             if (delivery.work == .warehouse_haul) return error.WarehouseHaulTimingRequired;
-            if (delivery.work == .workbench_haul) return error.WorkbenchHaulTimingRequired;
+            if (delivery.work == .workbench_haul or delivery.work == .direct_workbench_haul) return error.WorkbenchHaulTimingRequired;
             if (delivery.work == .food_haul) return error.WarehouseHaulTimingRequired;
         }
         return self.handoverAccepted(id);
@@ -1096,24 +1098,60 @@ pub const State = struct {
         self.commitChanged();
     }
 
+    /// The service prepares both benches and payment before installing the
+    /// common cargo and its deadline. Direct cargo has no warehouse owner.
+    pub fn prepareDirectWorkbenchHaulDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source_id: Identity, destination_id: Identity, material: BlockType, source: WorkbenchGeometry, destination: WorkbenchGeometry, dispatch_ms: u64) Error!deliveries.Delivery {
+        const intent: deliveries.Intent = .{ .source = source_id, .destination = destination_id, .material = material, .quantity = 1 };
+        if (try self.delivery_state.existing(id, intent)) |_| return error.ConflictingDelivery;
+        if (source_id.world_session != self.world_session or !deliveries.directWorkbenchEndpoints(source_id, destination_id)) return error.InvalidIdentity;
+        if (!workbench_production.isProduct(material)) return error.InvalidMaterial;
+        const schedule = try direct_workbench_geometry.benchSchedule(self.world_size, source, destination, dispatch_ms);
+        try self.ensureRevision();
+        try self.delivery_state.prepare(allocator);
+        try self.haul_work.prepare(allocator);
+        return .{ .id = id, .intent = intent, .cargo = 1, .remaining_promise = 1, .work = .{ .direct_workbench_haul = schedule } };
+    }
+
+    pub fn commitDirectWorkbenchHaulDelivery(self: *State, delivery: deliveries.Delivery) void {
+        self.delivery_state.install(delivery);
+        self.haul_work.install(delivery.id, delivery.work.direct_workbench_haul);
+        self.commitChanged();
+    }
+
+    pub fn prepareDirectWorkbenchHaulHandover(self: *State, event: warehouse_haul_jobs.Event, now_ms: u64) Error!?deliveries.Delivery {
+        const delivery = (try self.dueWorkbenchHaul(event, now_ms)) orelse return null;
+        if (delivery.work != .direct_workbench_haul) return error.InvalidDeliveryState;
+        return delivery;
+    }
+
+    pub fn commitDirectWorkbenchHaulHandover(self: *State, delivery: deliveries.Delivery) void {
+        self.delivery_state.retire(delivery.id);
+        self.commitChanged();
+    }
+
     /// A null result means this delivery has already retired. The caller
     /// retains the deadline until both legs have committed.
     pub fn prepareWorkbenchHaulHandover(self: *State, event: warehouse_haul_jobs.Event, now_ms: u64) Error!?deliveries.Delivery {
+        const delivery = (try self.dueWorkbenchHaul(event, now_ms)) orelse return null;
+        const direction = delivery.intent.workbenchDirection() orelse return error.InvalidDeliveryState;
+        const warehouse = self.get(if (direction == .inbound) delivery.intent.source else delivery.intent.destination) orelse return error.MissingWarehouse;
+        if (warehouse.obligations == 0 or warehouse.material != delivery.intent.material) return error.InvalidDeliveryState;
+        if (direction == .outbound and (warehouse.incoming == 0 or warehouse.stock >= warehouse.physicalCapacity())) return error.InvalidDeliveryState;
+        try warehouse.ensureRevision();
+        return delivery;
+    }
+
+    fn dueWorkbenchHaul(self: *const State, event: warehouse_haul_jobs.Event, now_ms: u64) Error!?deliveries.Delivery {
         if (now_ms < event.at) return error.NotDue;
         if (event.id == 0) return error.InvalidDeliveryId;
         const delivery = self.delivery_state.records.get(event.id) orelse {
             if (event.id < self.delivery_state.next_id) return null;
             return error.MissingDelivery;
         };
-        const schedule = delivery.workbenchHaulSchedule() orelse return error.InvalidDeliveryState;
+        const schedule = delivery.workbenchHaulSchedule() orelse delivery.directWorkbenchHaulSchedule() orelse return error.InvalidDeliveryState;
         if (schedule.arrival_ms != event.at) return error.InvalidDeliveryState;
         try delivery.validate(self.delivery_state.next_id);
-        const direction = delivery.intent.workbenchDirection().?;
-        const warehouse = self.get(if (direction == .inbound) delivery.intent.source else delivery.intent.destination) orelse return error.MissingWarehouse;
-        if (warehouse.obligations == 0 or warehouse.material != delivery.intent.material) return error.InvalidDeliveryState;
-        if (direction == .outbound and (warehouse.incoming == 0 or warehouse.stock >= warehouse.physicalCapacity())) return error.InvalidDeliveryState;
         try self.ensureRevision();
-        try warehouse.ensureRevision();
         return delivery;
     }
 
@@ -1316,6 +1354,10 @@ pub const State = struct {
                     from.obligations = std.math.add(u32, from.obligations, 1) catch return error.InvalidObligations;
                     from.refund_slots = std.math.add(u32, from.refund_slots, 1) catch return error.InvalidObligations;
                 }
+                continue;
+            }
+            if (delivery.directWorkbenchHaulSchedule()) |schedule| {
+                try schedule.validate(self.world_size);
                 continue;
             }
             if (delivery.workbenchHaulSchedule()) |schedule| {

@@ -426,11 +426,30 @@ helpers used by existing warehouse routes.
 
 ### Phase 2 — Direct bench inputs
 
-- [ ] T3: Add the bench-to-bench ledger route, save migration, obligation
+- [x] T3: Add the bench-to-bench ledger route, save migration, obligation
   validation, regional presentation and recovery tests.
-- [ ] T4: Enable atomic input reservations, local food payment, shared departure
+- [x] T4: Enable atomic input reservations, local food payment, shared departure
   limits, two-sided warehouse fallback and wakeups. Verify AC1–AC3, AC6,
   AC8–AC10, AC12–AC15, AC19, AC28 and AC32 before enabling construction delivery.
+
+An accepted shipment owns one product and its receiving reservation. The
+departure uses the existing producer cooldown and holds both registrations
+until handover. Reopen restores the paid schedule, both endpoint lifetimes and
+the exact cooldown. Regional observation publishes the stored route and ends
+it when the ledger retires the cargo.
+
+The authority compares direct shipments and rechecks stock, demand and local
+food before committing. Warehouse freight waits for the applicable direct
+comparison, including when a producer becomes ready at the exact cooldown
+deadline. The receiving bench holds the food turn and can show a representative
+shortage at the sending bench. Food changes wake local producers through
+bounded work instead of retaining watches for each route.
+
+Run `zig build test-world-service -Dtest-filter='direct workbench'` for the
+log-to-pallet chain, mixed reservations, competing suppliers, short-budget
+fallback, shared departure deadlines, stopped arrivals and save recovery.
+`zig build test-warehouse test-quarry-observation` covers the saved cargo and
+middle-of-route observation. The workload matrix remains in T8.
 
 ### Phase 3 — Construction and mixed recipients
 

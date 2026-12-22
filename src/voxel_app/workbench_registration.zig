@@ -170,6 +170,8 @@ pub const Entry = struct {
     freight_food_wait_serial: u64 = 0,
     freight_node: std.DoublyLinkedList.Node = .{},
     freight_deadline_index: ?usize = null,
+    direct_retry_node: std.DoublyLinkedList.Node = .{},
+    direct_retry_queued: bool = false,
 };
 
 fn chunkOf(layout: *const WorldLayout, cell: Cell) u32 {
@@ -295,6 +297,7 @@ pub const State = struct {
 
     fn remove(self: *State, allocator: std.mem.Allocator, entry: *Entry) void {
         std.debug.assert(entry.deadline_index == null and entry.ready_since_ns == null);
+        std.debug.assert(!entry.direct_retry_queued);
         for (entry.refs[0..entry.ref_count]) |*ref| {
             const list = self.chunks.getPtr(ref.chunk).?;
             list.remove(&ref.node);

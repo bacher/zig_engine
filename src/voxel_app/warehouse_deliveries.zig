@@ -7,6 +7,7 @@ pub const quarry_jobs = @import("quarry_jobs.zig");
 pub const construction_jobs = @import("construction_jobs.zig");
 pub const warehouse_haul_jobs = @import("warehouse_haul_jobs.zig");
 const workbench_jobs = @import("workbench_jobs.zig");
+const workbench_production = @import("workbench_production.zig");
 const food = @import("food.zig");
 
 /// Combined worldwide accepted cargo/work capacity. Storage and nonpersistent
@@ -25,6 +26,13 @@ pub const Intent = struct {
         return null;
     }
 };
+
+pub fn directWorkbenchEndpoints(source: Identity, destination: Identity) bool {
+    return source.kind == .workbench and destination.kind == .workbench and
+        source.world_session == destination.world_session and
+        source.id != 0 and destination.id != 0 and source.id != destination.id and
+        source.lifetime == source.id and destination.lifetime == destination.id;
+}
 
 pub const FoodHaul = struct {
     schedule: warehouse_haul_jobs.Schedule,
@@ -59,6 +67,7 @@ pub const Delivery = struct {
         warehouse_haul: warehouse_haul_jobs.Schedule,
         workbench_haul: warehouse_haul_jobs.Schedule,
         food_haul: FoodHaul,
+        direct_workbench_haul: warehouse_haul_jobs.Schedule,
     } = .transfer,
 
     pub fn warehouseHaulSchedule(self: Delivery) ?warehouse_haul_jobs.Schedule {
@@ -80,9 +89,16 @@ pub const Delivery = struct {
         };
     }
 
+    pub fn directWorkbenchHaulSchedule(self: Delivery) ?warehouse_haul_jobs.Schedule {
+        return switch (self.work) {
+            .direct_workbench_haul => |schedule| schedule,
+            else => null,
+        };
+    }
+
     pub fn timedHaulSchedule(self: Delivery) ?warehouse_haul_jobs.Schedule {
         return switch (self.work) {
-            .warehouse_haul, .workbench_haul => |schedule| schedule,
+            .warehouse_haul, .workbench_haul, .direct_workbench_haul => |schedule| schedule,
             .food_haul => |haul| haul.schedule,
             else => null,
         };
@@ -118,6 +134,8 @@ pub const Delivery = struct {
                 const bench = if (direction == .inbound) destination else source;
                 if (bench.lifetime != bench.id) return error.InvalidDeliveryState;
             },
+            .direct_workbench_haul => if (!directWorkbenchEndpoints(source, destination) or
+                !workbench_production.isProduct(self.intent.material)) return error.InvalidDeliveryState,
             .food_haul => unreachable,
         }
         if (self.cargo != self.intent.quantity or self.remaining_promise != (if (self.work == .construction) @as(u16, 0) else self.intent.quantity)) return error.InvalidDeliveryState;

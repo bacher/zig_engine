@@ -152,6 +152,19 @@ pub const Index = struct {
         return true;
     }
 
+    pub fn hasCandidates(self: *const Index, search: *const Query) bool {
+        for (0..search.material_count) |material| {
+            for (0..search.area.len()) |bucket| {
+                const row = self.buckets.getPtr(search.key(material, bucket)) orelse continue;
+                if (row.benches.count() > 1) return true;
+                const identity = row.benches.keys()[0];
+                if (!identity.eql(search.origin.identity) and identity.world_session == search.origin.identity.world_session and
+                    direct.inBenchRange(self.world[0], search.origin.geometry.middle, row.benches.values()[0].middle)) return true;
+            }
+        }
+        return false;
+    }
+
     /// Examine at most one member or advance past one bucket. Callers charge
     /// every step to their service budget and retain the cursor on exhaustion.
     pub fn step(self: *const Index, search: *Query) Lookup {

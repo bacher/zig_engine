@@ -109,6 +109,23 @@ pub fn Round(comptime Forward: type, comptime Reverse: type) type {
             self.enqueue(index);
         }
 
+        pub fn addLiveProducer(self: *Self, allocator: std.mem.Allocator, source: Identity) !void {
+            if (self.by_source.contains(source)) return;
+            try self.producers.ensureUnusedCapacity(allocator, 1);
+            try self.by_source.ensureUnusedCapacity(allocator, 1);
+            try self.held.ensureUnusedCapacity(allocator, @intCast(self.producers.items.len + 1));
+            try self.addProducer(source);
+        }
+
+        pub fn producerCount(self: *const Self) usize {
+            return self.producers.items.len;
+        }
+
+        pub fn offerAt(self: *const Self, index: usize) ?Offer {
+            const producer = &self.producers.items[index];
+            return if (producer.holding and !producer.committed) producer.last_proposal else null;
+        }
+
         pub fn seal(self: *Self) void {
             if (self.phase == .collecting) self.phase = .sealed;
         }

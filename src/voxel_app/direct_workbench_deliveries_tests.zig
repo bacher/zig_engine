@@ -13,6 +13,7 @@ test {
     _ = geometry;
     _ = discovery;
     _ = allocation;
+    _ = @import("direct_workbench_scheduler.zig");
 }
 
 const Workshop = struct {

@@ -90,6 +90,11 @@ pub const State = struct {
         return self.entries.contains(object);
     }
 
+    pub fn waitingAge(self: *const State, object: Identity) u64 {
+        const entry = self.entries.get(object) orelse return std.math.maxInt(u64);
+        return entry.age;
+    }
+
     pub fn park(self: *State, work: Work) void {
         const entry = self.entries.getPtr(work.object) orelse return;
         entry.ready.remove(work.kind);
