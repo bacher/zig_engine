@@ -179,60 +179,67 @@ pub fn distanceSquared(world_width: u32, from: Center, to: Center) u128 {
     return dx * dx + dy * dy + dz * dz;
 }
 
-pub const Range = struct {
-    world_width: u32,
-    center: Center,
-    /// Squared original full diagonal = squared twice-radius.
-    radius_squared: u128,
-    /// Rounded outward, in half-metres; only for conservative chunk discovery.
-    search_radius: i64,
+pub const Range = BoxRange(100);
 
-    pub fn init(world_width: u32, bounds: zones.Bounds) Range {
-        var center: Center = undefined;
-        var radius_squared: u128 = 0;
-        for (bounds.min, bounds.size, 0..) |minimum, length, axis| {
-            center[axis] = 2 * @as(i64, minimum) + length;
-            radius_squared += @as(u128, length) * length;
-        }
-        return centered(world_width, center, radius_squared);
-    }
+/// Center reach plus the radius of a sphere around the original box.
+pub fn BoxRange(comptime reach_metres: u16) type {
+    const reach = 2 * @as(i64, reach_metres);
+    return struct {
+        const Self = @This();
 
-    pub fn centered(world_width: u32, center: Center, radius_squared: u128) Range {
-        const root = std.math.sqrt(radius_squared);
-        const ceil_root = root + @intFromBool(@as(u128, root) * root != radius_squared);
-        const canonical: Center = .{ @mod(center[0], 2 * @as(i64, world_width)), center[1], center[2] };
-        return .{ .world_width = world_width, .center = canonical, .radius_squared = radius_squared, .search_radius = @as(i64, @intCast(ceil_root)) + 200 };
-    }
+        world_width: u32,
+        center: Center,
+        /// Squared original full diagonal = squared twice-radius.
+        radius_squared: u128,
+        /// Rounded outward in half-metres for conservative chunk discovery.
+        search_radius: i64,
 
-    pub fn contains(self: Range, center: Center) bool {
-        // sqrt(D) <= sqrt(R) + 200, exactly, without a floating-point boundary.
-        const d = distanceSquared(self.world_width, self.center, center);
-        const excess = d -| (self.radius_squared + 200 * 200);
-        // R is below 2^66; an overflowing left side is certainly too distant.
-        const left = std.math.mul(u128, excess, excess) catch return false;
-        return left <= 400 * 400 * self.radius_squared;
-    }
-
-    pub fn chunks(self: Range, world_size: Cell) @import("extraction_zone.zig").ChunkIterator {
-        // Query the existing envelope index around the center sphere. A center
-        // lies in its warehouse's body, so its canonical center chunk owns the
-        // one reference we retain, even if its envelope spans eight chunks.
-        var minimum: Cell = undefined;
-        var size: Cell = undefined;
-        for (world_size, 0..) |limit, axis| {
-            const low = @divFloor(self.center[axis] - self.search_radius, 2);
-            const high = @divFloor(self.center[axis] + self.search_radius, 2);
-            if (axis == 0) {
-                size[0] = @intCast(@min(high - low + 1, limit));
-                minimum[0] = if (size[0] == limit) 0 else @intCast(@mod(low, limit));
-            } else {
-                minimum[axis] = @intCast(@max(low, 0));
-                size[axis] = @intCast(@min(high, @as(i64, limit) - 1) - minimum[axis] + 1);
+        pub fn init(world_width: u32, bounds: zones.Bounds) Self {
+            var center: Center = undefined;
+            var radius_squared: u128 = 0;
+            for (bounds.min, bounds.size, 0..) |minimum, length, axis| {
+                center[axis] = 2 * @as(i64, minimum) + length;
+                radius_squared += @as(u128, length) * length;
             }
+            return centered(world_width, center, radius_squared);
         }
-        return (zones.Bounds{ .min = minimum, .size = size }).chunks(world_size);
-    }
-};
+
+        pub fn centered(world_width: u32, center: Center, radius_squared: u128) Self {
+            const root = std.math.sqrt(radius_squared);
+            const ceil_root = root + @intFromBool(@as(u128, root) * root != radius_squared);
+            const canonical: Center = .{ @mod(center[0], 2 * @as(i64, world_width)), center[1], center[2] };
+            return .{ .world_width = world_width, .center = canonical, .radius_squared = radius_squared, .search_radius = @as(i64, @intCast(ceil_root)) + reach };
+        }
+
+        pub fn contains(self: Self, center: Center) bool {
+            // sqrt(D) <= sqrt(R) + reach, exactly in half-metres.
+            const d = distanceSquared(self.world_width, self.center, center);
+            const excess = d -| (self.radius_squared + reach * reach);
+            // R is below 2^66, so an overflowing left side is too distant.
+            const left = std.math.mul(u128, excess, excess) catch return false;
+            return left <= 4 * reach * reach * self.radius_squared;
+        }
+
+        pub fn chunks(self: Self, world_size: Cell) @import("extraction_zone.zig").ChunkIterator {
+            // A warehouse center lies inside its body, so its center chunk
+            // owns the retained reference even if the envelope spans chunks.
+            var minimum: Cell = undefined;
+            var size: Cell = undefined;
+            for (world_size, 0..) |limit, axis| {
+                const low = @divFloor(self.center[axis] - self.search_radius, 2);
+                const high = @divFloor(self.center[axis] + self.search_radius, 2);
+                if (axis == 0) {
+                    size[0] = @intCast(@min(high - low + 1, limit));
+                    minimum[0] = if (size[0] == limit) 0 else @intCast(@mod(low, limit));
+                } else {
+                    minimum[axis] = @intCast(@max(low, 0));
+                    size[axis] = @intCast(@min(high, @as(i64, limit) - 1) - minimum[axis] + 1);
+                }
+            }
+            return (zones.Bounds{ .min = minimum, .size = size }).chunks(world_size);
+        }
+    };
+}
 
 /// Exact original-box membership shared by admission and recovery. Current
 /// demand, lifecycle and competing warehouses do not change this geometry.
