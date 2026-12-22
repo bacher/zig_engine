@@ -14,7 +14,7 @@ pub const Identity = struct { world_session: u64, id: u64 };
 /// timed hauls stay accepted until authority commits their final handover.
 pub const Status = enum(u8) { extracting, hauling, accepted, completed, cancelled };
 pub const Phase = enum { extracting, hauling, traveling, mounting, awaiting_authority, completed, cancelled };
-pub const CancellationRefund = enum(u8) { returned_to_source, source_missing };
+pub const CancellationRefund = enum(u8) { returned_to_source, source_missing, discarded };
 pub const Quarry = struct {
     quarry: ObjectIdentity,
     quarry_bounds: zones.Bounds,
@@ -29,7 +29,7 @@ pub const Quarry = struct {
     arrival_due_ms: u64,
 };
 pub const Construction = struct {
-    warehouse: ObjectIdentity,
+    source: ObjectIdentity,
     site: ObjectIdentity,
     target_index: u32,
     pickup: zones.Cell,
@@ -94,7 +94,7 @@ pub const Record = struct {
             .cargo = delivery.cargo,
             .status = .accepted,
             .work = .{ .construction = .{
-                .warehouse = delivery.intent.source,
+                .source = delivery.intent.source,
                 .site = delivery.intent.destination,
                 .target_index = job.cell_index,
                 .pickup = job.pickup,
@@ -177,13 +177,17 @@ pub const Record = struct {
             .quarry => |job| job.quarry.world_session == session and job.destination.world_session == session and
                 job.quarry.kind == .quarry and job.destination.kind == .warehouse and
                 (self.status == .extracting or self.status == .hauling or self.status == .completed),
-            .construction => |job| job.warehouse.world_session == session and job.site.world_session == session and
-                job.warehouse.kind == .warehouse and job.site.kind == .construction and
+            .construction => |job| job.source.world_session == session and deliveries.constructionEndpoints(job.source, job.site) and
+                (job.source.kind != .workbench or @import("workbench_production.zig").isProduct(self.material)) and
                 job.arrival_ms >= job.dispatch_ms and job.finish_ms >= job.arrival_ms and
                 (switch (self.status) {
                     .accepted => job.resolved_ms == null and job.refund == null,
                     .completed => job.resolved_ms != null and job.resolved_ms.? >= job.finish_ms and job.refund == null,
-                    .cancelled => job.resolved_ms != null and job.resolved_ms.? >= job.finish_ms and job.refund != null,
+                    .cancelled => job.resolved_ms != null and job.resolved_ms.? >= job.finish_ms and (switch (job.refund orelse return false) {
+                        .returned_to_source => true,
+                        .source_missing => job.source.kind == .warehouse,
+                        .discarded => job.source.kind == .workbench,
+                    }),
                     else => false,
                 }),
             .warehouse_haul, .workbench_haul, .food_haul, .direct_workbench_haul => |job| job.source.world_session == session and job.destination.world_session == session and
@@ -535,7 +539,7 @@ pub const Index = struct {
 
     pub const ConstructionResult = struct {
         resolved_ms: u64,
-        /// null means installed; otherwise the committed cancellation refund.
+        /// null means installed; otherwise how the cancelled cargo was settled.
         cancellation: ?CancellationRefund = null,
     };
 

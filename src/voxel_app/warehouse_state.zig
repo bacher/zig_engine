@@ -1172,31 +1172,48 @@ pub const State = struct {
     /// Source stock, refund room, exclusive target and site occupancy are one
     /// acceptance. The service has already confirmed live support/site geometry.
     pub fn prepareConstructionDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source_id: Identity, site: Identity, material: BlockType, schedule: construction_jobs.Schedule) Error!deliveries.Delivery {
-        if (site.kind != .construction or site.id == 0 or site.lifetime == 0 or site.world_session != self.world_session) return error.InvalidIdentity;
-        const intent: deliveries.Intent = .{ .source = source_id, .destination = site, .material = material, .quantity = 1 };
+        if (source_id.kind != .warehouse) return error.MissingWarehouse;
+        return self.prepareConstructionCargo(allocator, id, source_id, site, material, schedule);
+    }
+
+    /// The service prepares the producer's debit and shared departure alongside
+    /// this claim. Bench cargo holds no space for a potential return.
+    pub fn prepareDirectWorkbenchConstructionDelivery(self: *State, allocator: std.mem.Allocator, id: u64, source_id: Identity, site: Identity, material: BlockType, schedule: construction_jobs.Schedule) Error!deliveries.Delivery {
+        if (source_id.kind != .workbench) return error.InvalidIdentity;
+        return self.prepareConstructionCargo(allocator, id, source_id, site, material, schedule);
+    }
+
+    fn prepareConstructionCargo(self: *State, allocator: std.mem.Allocator, id: u64, source: Identity, site: Identity, material: BlockType, schedule: construction_jobs.Schedule) Error!deliveries.Delivery {
+        if (site.world_session != self.world_session or !deliveries.constructionEndpoints(source, site)) return error.InvalidIdentity;
+        const intent: deliveries.Intent = .{ .source = source, .destination = site, .material = material, .quantity = 1 };
         if (try self.delivery_state.existing(id, intent)) |_| return error.ConflictingDelivery;
         try schedule.validate(self.world_size);
         try self.ensureRevision();
-        const source = self.get(source_id) orelse return error.MissingWarehouse;
-        if (!source.enabled) return error.Stopped;
-        if (source.material != material or !material.canStoreAsWarehouseBlock()) return error.InvalidMaterial;
-        if (source.stock == 0) return error.EmptyStock;
-        if (source.obligations == std.math.maxInt(u32) or self.construction_work.count(site) == std.math.maxInt(u32)) return error.Busy;
-        try source.ensureRevision();
+        if (source.kind == .warehouse) {
+            const warehouse = self.get(source) orelse return error.MissingWarehouse;
+            if (!warehouse.enabled) return error.Stopped;
+            if (warehouse.material != material or !material.canStoreAsWarehouseBlock()) return error.InvalidMaterial;
+            if (warehouse.stock == 0) return error.EmptyStock;
+            if (warehouse.obligations == std.math.maxInt(u32)) return error.Busy;
+            try warehouse.ensureRevision();
+        } else if (!workbench_production.isProduct(material)) return error.InvalidMaterial;
+        if (self.construction_work.count(site) == std.math.maxInt(u32)) return error.Busy;
         try self.delivery_state.prepare(allocator);
         try self.construction_work.prepare(allocator, site, schedule.cell_index);
         return .{ .id = id, .intent = intent, .cargo = 1, .remaining_promise = 0, .work = .{ .construction = schedule } };
     }
 
     pub fn commitConstructionDelivery(self: *State, allocator: std.mem.Allocator, delivery: deliveries.Delivery) void {
-        const source = self.getPtr(delivery.intent.source).?;
-        source.stock -= 1;
-        source.refund_slots += 1;
-        source.obligations += 1;
-        source.revision += 1;
+        if (delivery.intent.source.kind == .warehouse) {
+            const source = self.getPtr(delivery.intent.source).?;
+            source.stock -= 1;
+            source.refund_slots += 1;
+            source.obligations += 1;
+            source.revision += 1;
+        }
         self.delivery_state.install(delivery);
         self.construction_work.install(allocator, delivery.id, delivery.intent.destination, delivery.work.construction);
-        self.refreshBalanceIncident(delivery.intent.source);
+        if (delivery.intent.source.kind == .warehouse) self.refreshBalanceIncident(delivery.intent.source);
         self.commitChanged();
     }
 
@@ -1206,10 +1223,10 @@ pub const State = struct {
         const delivery = self.delivery_state.records.get(id) orelse return error.MissingDelivery;
         if (delivery.work != .construction or delivery.cargo != 1 or delivery.remaining_promise != 0) return error.InvalidDeliveryState;
         try self.ensureRevision();
-        if (self.get(delivery.intent.source)) |source| {
+        if (delivery.intent.source.kind == .warehouse) if (self.get(delivery.intent.source)) |source| {
             if (source.refund_slots == 0 or source.obligations == 0 or source.material != delivery.intent.material) return error.InvalidDeliveryState;
             try source.ensureRevision();
-        }
+        };
         return delivery;
     }
 
@@ -1217,15 +1234,15 @@ pub const State = struct {
     /// A needed refund loses its original registration rather than crediting a
     /// successor. Valid task-owned cargo may still install after source removal.
     pub fn commitConstructionFinish(self: *State, delivery: deliveries.Delivery, refund: bool) void {
-        if (self.getPtr(delivery.intent.source)) |source| {
+        if (delivery.intent.source.kind == .warehouse) if (self.getPtr(delivery.intent.source)) |source| {
             source.refund_slots -= 1;
             source.obligations -= 1;
             if (refund) source.stock += 1;
             source.revision += 1;
-        }
+        };
         self.construction_work.finish(delivery.intent.destination, delivery.work.construction.cell_index);
         self.delivery_state.retire(delivery.id);
-        self.refreshBalanceIncident(delivery.intent.source);
+        if (delivery.intent.source.kind == .warehouse) self.refreshBalanceIncident(delivery.intent.source);
         self.commitChanged();
     }
 
@@ -1235,7 +1252,7 @@ pub const State = struct {
         while (records.next()) |record| record.refund_slots = 0;
         var jobs = self.delivery_state.records.valueIterator();
         while (jobs.next()) |job| {
-            if (job.work != .construction) continue;
+            if (job.work != .construction or job.intent.source.kind != .warehouse) continue;
             if (self.getPtr(job.intent.source)) |source| source.refund_slots = std.math.add(u16, source.refund_slots, 1) catch return error.InvalidObligations;
         }
     }
@@ -1345,9 +1362,10 @@ pub const State = struct {
             if (delivery.intent.source.eql(delivery.intent.destination)) return error.InvalidDeliveryState;
             if (delivery.constructionSchedule()) |job| {
                 try job.validate(self.world_size);
-                if (delivery.intent.source.id >= self.next_id) return error.InvalidIdentity;
                 targets[target_count] = .{ .site = delivery.intent.destination, .cell_index = job.cell_index };
                 target_count += 1;
+                if (delivery.intent.source.kind == .workbench) continue;
+                if (delivery.intent.source.id >= self.next_id) return error.InvalidIdentity;
                 if (self.get(delivery.intent.source)) |source| {
                     if (source.material != delivery.intent.material) return error.InvalidMaterial;
                     const from = accounting.getPtr(source.identity.id).?;

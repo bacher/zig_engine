@@ -23,11 +23,15 @@ pub fn warehouseCenter(world_width: u32, geometry: layout.Geometry) Center {
     };
 }
 
-const bucket_width = 128;
+pub const bucket_shift = 7;
 
 pub fn spatialBucket(cell: Cell) Cell {
+    return spatialBucketAtShift(cell, bucket_shift);
+}
+
+pub fn spatialBucketAtShift(cell: Cell, shift: u5) Cell {
     var result: Cell = undefined;
-    for (cell, &result) |coordinate, *id| id.* = coordinate / bucket_width;
+    for (cell, &result) |coordinate, *id| id.* = coordinate >> shift;
     return result;
 }
 
@@ -37,8 +41,13 @@ pub const BucketRange = struct {
     x_limit: u32,
 
     pub fn init(world: Cell, center: Center, radius: i64) BucketRange {
+        return initAtShift(world, center, radius, bucket_shift);
+    }
+
+    pub fn initAtShift(world: Cell, center: Center, radius: i64, shift: u5) BucketRange {
+        const bucket_width = @as(i64, 1) << shift;
         var result: BucketRange = undefined;
-        result.x_limit = (world[0] - 1) / bucket_width + 1;
+        result.x_limit = ((world[0] - 1) >> shift) + 1;
         for (center, world, 0..) |coordinate, limit, axis| {
             const low = @divFloor(coordinate - radius, 2);
             const high = @divFloor(coordinate + radius, 2);

@@ -346,8 +346,11 @@ const Game = struct {
             else => "Production",
         }, shortage.cost.labor });
         if (shortage.cost.delivery != 0 or wait.kind == .quarry or wait.kind == .construction) zgui.text("Delivery   {d} units", .{shortage.cost.delivery});
-        if (wait.kind == .construction or wait.kind == .workbench_inbound) zgui.textUnformatted("Payment location   Source warehouse");
-        if (wait.kind == .workbench_direct) zgui.textUnformatted("Payment location   Source workbench");
+        if (wait.from_workbench or wait.kind == .workbench_direct) {
+            zgui.textUnformatted("Payment location   Source workbench");
+        } else if (wait.kind == .construction or wait.kind == .workbench_inbound) {
+            zgui.textUnformatted("Payment location   Source warehouse");
+        }
     }
 
     fn openHandCraft(game: *Game) void {
@@ -6595,7 +6598,18 @@ test "food wait UI ignores an earlier inspection and draws current construction 
     fixture.engine.real_time = 0.5;
     HandCraftUITest.frame(game);
     const refresh = service.requests.items.items[2].inspect_food_wait;
-    try client.food_wait_responses.items.append(allocator, .{ .request_id = refresh.request_id, .object = refresh.object, .wait = null });
+    var direct_wait = wait;
+    direct_wait.from_workbench = true;
+    try client.food_wait_responses.items.append(allocator, .{ .request_id = refresh.request_id, .object = refresh.object, .wait = direct_wait });
+    game.receiveFoodWaitResponses();
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    try HandCraftUITest.expectDrawnText("Construction site", .{ 1, 1, 1, 1 }, "Construction site\n2 blocks remaining\nWaiting for food\nRequired total   70 units\nAvailable nearby   55 units\nInstallation   20 units\nDelivery   50 units\nPayment location   Source workbench\nClose", 16);
+
+    fixture.engine.real_time = 1;
+    HandCraftUITest.frame(game);
+    const paid = service.requests.items.items[3].inspect_food_wait;
+    try client.food_wait_responses.items.append(allocator, .{ .request_id = paid.request_id, .object = paid.object, .wait = null });
     game.receiveFoodWaitResponses();
     HandCraftUITest.frame(game);
     HandCraftUITest.frame(game);
@@ -6607,7 +6621,7 @@ test "food wait UI ignores an earlier inspection and draws current construction 
     game.openQuarryManagement();
     HandCraftUITest.frame(game);
     HandCraftUITest.frame(game);
-    const quarry = service.requests.items.items[3].inspect_food_wait;
+    const quarry = service.requests.items.items[4].inspect_food_wait;
     try std.testing.expectEqual(.quarry, quarry.object.kind);
     try client.food_wait_responses.items.append(allocator, .{
         .request_id = quarry.request_id,
@@ -14834,7 +14848,7 @@ test "regional construction ordinary Game observes automatic endpoints overlap m
         try std.testing.expectEqual(@as(u16, 1), initial.quantity);
         try std.testing.expectEqual(@as(u16, 1), initial.cargo);
         const work = initial.work.construction;
-        try std.testing.expectEqual(seeded.source.identity, work.warehouse);
+        try std.testing.expectEqual(seeded.source.identity, work.source);
         try std.testing.expectEqual(warehouse_commands.Identity{ .world_session = service.world_session, .kind = .construction, .id = seeded.site, .lifetime = seeded.site }, work.site);
         try std.testing.expectEqual(@as(u32, 1), work.target_index);
         try std.testing.expectEqual([3]u32{ 91, 10, 49 }, work.pickup);
@@ -14843,7 +14857,7 @@ test "regional construction ordinary Game observes automatic endpoints overlap m
         try std.testing.expectEqual(@as(?u64, null), work.resolved_ms);
         try std.testing.expectEqual(@as(u64, 1), service.constructionSchedulingStats().starts);
         try CargoGameTest.expectOnlyAt(game, .planks, CargoGameTest.center(work.pickup));
-        const carrying = try T.stock(game, work.warehouse, 0, 1);
+        const carrying = try T.stock(game, work.source, 0, 1);
         try std.testing.expectEqual(@as(u32, 1), carrying.obligations);
         // Each endpoint independently discovers the same accepted delivery.
         // Loading both keeps one shared job, with two regional references.
@@ -14923,7 +14937,7 @@ test "regional construction ordinary Game observes automatic endpoints overlap m
     try std.testing.expectEqual(initial.work.construction.arrival_ms, restored.work.construction.arrival_ms);
     try std.testing.expectEqual(initial.work.construction.finish_ms, restored.work.construction.finish_ms);
     try std.testing.expectEqual(initial.work.construction.site.lifetime, restored.work.construction.site.lifetime);
-    try std.testing.expectEqual(initial.work.construction.warehouse.lifetime, restored.work.construction.warehouse.lifetime);
+    try std.testing.expectEqual(initial.work.construction.source.lifetime, restored.work.construction.source.lifetime);
     try std.testing.expectEqual(.mounting, restored.phaseAt(game.regional_jobs.time_reference.?.time.milliseconds));
     try CargoGameTest.expectOnlyAt(game, .planks, CargoGameTest.center(restored.work.construction.target));
     try T.physical(game, .none, restored.work.construction.site.id, false);
@@ -14943,7 +14957,7 @@ test "regional construction ordinary Game observes automatic endpoints overlap m
     try std.testing.expectEqual(@as(usize, 0), game.cargo_render_instances.items.len);
     try T.physical(game, .planks, restored.work.construction.site.id, true);
     game.requestChunkMode(T.source_coords, .blocks);
-    const finished = try T.stock(game, restored.work.construction.warehouse, 0, 0);
+    const finished = try T.stock(game, restored.work.construction.source, 0, 0);
     try std.testing.expectEqual(@as(u32, 0), finished.obligations);
 }
 
@@ -15068,7 +15082,7 @@ const CargoGameTest = struct {
             .cargo = 1,
             .status = .accepted,
             .work = .{ .construction = .{
-                .warehouse = .{ .world_session = 71, .kind = .warehouse, .id = 2, .lifetime = 2 },
+                .source = .{ .world_session = 71, .kind = .warehouse, .id = 2, .lifetime = 2 },
                 .site = .{ .world_session = 71, .kind = .construction, .id = 3, .lifetime = 3 },
                 .target_index = 1,
                 .pickup = .{ 91, 10, 49 },

@@ -34,6 +34,12 @@ pub fn directWorkbenchEndpoints(source: Identity, destination: Identity) bool {
         source.lifetime == source.id and destination.lifetime == destination.id;
 }
 
+pub fn constructionEndpoints(source: Identity, site: Identity) bool {
+    return site.kind == .construction and site.id != 0 and site.lifetime != 0 and
+        source.world_session == site.world_session and source.id != 0 and source.lifetime != 0 and
+        (source.kind == .warehouse or (source.kind == .workbench and source.lifetime == source.id));
+}
+
 pub const FoodHaul = struct {
     schedule: warehouse_haul_jobs.Schedule,
     intended: food.Crate,
@@ -128,7 +134,8 @@ pub const Delivery = struct {
         switch (self.work) {
             .transfer, .warehouse_haul => if (source.kind != .warehouse or destination.kind != .warehouse) return error.InvalidDeliveryState,
             .quarry => if (source.kind != .quarry or destination.kind != .warehouse or source.lifetime != source.id) return error.InvalidDeliveryState,
-            .construction => if (source.kind != .warehouse or destination.kind != .construction) return error.InvalidDeliveryState,
+            .construction => if (!constructionEndpoints(source, destination) or
+                (source.kind == .workbench and !workbench_production.isProduct(self.intent.material))) return error.InvalidDeliveryState,
             .workbench_haul => {
                 const direction = self.intent.workbenchDirection() orelse return error.InvalidDeliveryState;
                 const bench = if (direction == .inbound) destination else source;
