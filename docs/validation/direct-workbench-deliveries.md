@@ -48,7 +48,9 @@ available for other suppliers while verified routes await a food turn.
 
 - `direct workbench food shortage is local and parks until a relevant input or payer changes` checks that both the sender and receiver see the actual haul cost and nearby supply, then clears both waits on a manual ingredient deposit, sender Stop or replenishment. [Authority](../../src/voxel_app/world_data_service.zig)
 - `direct workbench food inspection reports both producers waiting for one input` checks distinct producer costs alongside the receiver's representative wait. After replenishment one producer can fund the trip while the other still has a shortfall. Acceptance clears the remaining wait. [Authority](../../src/voxel_app/world_data_service.zig)
-- `direct workbench food inspection skips a filled recipient and a missing product` checks that the sender skips a filled recipient and clears its wait when output empties. `direct construction food inspection retains both producers for different cells of one site` checks that losing and restoring support for one target clears and restores the corresponding producer's wait while the other producer's wait stays visible. [Authority](../../src/voxel_app/world_data_service.zig)
+- `direct workbench food inspection skips a filled recipient and a missing product` checks that the sender skips a filled recipient and clears its wait when output empties. [Authority](../../src/voxel_app/world_data_service.zig)
+- `direct construction food inspection retains both producers for different cells of one site` checks that support loss and recovery clear and restore each affected producer's wait. When the cell representing the site's displayed shortage loses support, the site switches to the remaining producer's shortage. [Authority](../../src/voxel_app/world_data_service.zig)
+- `direct construction pays the full 110 food at the sender before claiming the cell` also gives two plank producers different costs and food balances for the same cell. Stopping the producer shown by the site switches the site to the other shortage. After enabling the first producer again, manually taking its plank while leaving a basket in output triggers the same switch. Restocking that plank restores the original shortage, and funding the shipment clears the alternate wait after the claim. [Authority](../../src/voxel_app/world_data_service.zig)
 - `direct workbench harvest at the next clock cut reopens the faster supplier before fallback` uses newly available basket food before its wake is published and lets the faster trip win. [Authority](../../src/voxel_app/world_data_service.zig)
 - `direct workbench food wait dialog shows base ranges and ignores dismissed replies` and `food wait UI ignores an earlier inspection and draws current construction and quarry costs` check refresh, dismissal and stale replies. [App](../../src/voxel_app/main.zig)
 
@@ -65,7 +67,8 @@ zig build test test-direct-workbench test-app test-world-service test-persistenc
 | Run | Result |
 | --- | --- |
 | `zig build test-world-service -Dtest-filter='direct '` | 61 passed in Debug, including imported tests. |
-| Combined Debug command above | 11,733 passed and 35 skipped across targets, including imports shared by several targets. The app target passed 1,734 with six skips. The world-service target passed 1,468 with six skips. |
+| `zig build test-app test-world-service -Dtest-filter='direct construction'` | 41 passed, including the latest site food-wait assertions. |
+| Combined Debug command above | 119/119 build steps succeeded. 11,752 tests passed and 35 skipped across targets, including imports shared by several targets. The app target passed 1,739 with six skips. The world-service target passed 1,473 with six skips. |
 | `zig build` | 50 build and install steps succeeded. |
 | `zig build test-gpu` | 73 passed in the headless Dawn suite, covering both compiled wrapping modes. |
 | `zig build bench-direct-workload -Doptimize=ReleaseFast` | 10 passed, including the workload matrix. All 18 controlled replenishment cuts drained. One follow-up reached the wall-clock limit. |
