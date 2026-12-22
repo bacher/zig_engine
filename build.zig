@@ -641,6 +641,7 @@ pub fn build(b: *std.Build) void {
     const direct_workload_options = b.addOptions();
     direct_workload_options.addOption(usize, "count", b.option(usize, "direct-workload-size", "Run one direct-delivery size (0 runs the full matrix)") orelse 0);
     direct_workload_options.addOption(u32, "live_competing_ms", b.option(u32, "direct-workload-live-competing-ms", "Run only the 500-pair live competing scenario for this duration") orelse 0);
+    direct_workload_options.addOption(u32, "observed_followup_ms", b.option(u32, "direct-workload-observed-followup-ms", "Run only the observed 500-pair competing cut with this follow-up wall-clock limit") orelse 0);
     const direct_workload_benchmark = b.addTest(.{
         .name = "direct-delivery-workload-benchmark",
         .filters = &.{"direct delivery service workload benchmark"},

@@ -68,6 +68,7 @@ const Target = struct {
     index: u32,
     material: Material,
     wait: Wait = .idle,
+    direct_support_confirmed: bool = false,
     previous: u64 = none,
     next: u64 = none,
     serial: u64 = 0,
@@ -720,10 +721,23 @@ pub const Scheduler = struct {
 
     pub fn neighborChanged(self: *Scheduler, instance: runtime.Instance, index: u32, chunk: u32) void {
         const ref = self.reference(instance, index, chunk) orelse return;
-        const wait = self.target(ref).wait;
-        if (wait != .support and wait != .food) return;
+        const entry = self.target(ref);
+        const parked_direct = entry.wait == .stock and entry.direct_support_confirmed;
+        entry.direct_support_confirmed = false;
+        if (entry.wait != .support and entry.wait != .food and !parked_direct) return;
         self.moveTarget(ref, .ready);
         self.refreshSite(@intCast(ref >> 32));
+    }
+
+    /// A direct comparison may park a supported target while later cells
+    /// get their turns. The proof stays with that cell until its support changes.
+    pub fn targetHasDirectSupport(self: *const Scheduler, instance: runtime.Instance, index: u32, chunk: u32) bool {
+        const ref = self.reference(instance, index, chunk) orelse return false;
+        const entry = &self.sites.items[@intCast(ref >> 32)].targets[@as(u32, @truncate(ref))];
+        return entry.direct_support_confirmed and switch (entry.wait) {
+            .ready, .stock, .food => true,
+            else => false,
+        };
     }
 
     pub fn targetWaitingForFood(self: *const Scheduler, instance: runtime.Instance, index: u32, chunk: u32) bool {
@@ -731,29 +745,45 @@ pub const Scheduler = struct {
         return self.sites.items[@intCast(ref >> 32)].targets[@as(u32, @truncate(ref))].wait == .food;
     }
 
+    pub const DirectFoodPayers = std.EnumMap(Material, u64);
     pub const FoodWaitCursor = struct {
         material: usize = 0,
         next: u64 = none,
         serial: u64 = 0,
+        stock: bool = false,
     };
     pub const FoodWaitCandidate = struct {
         index: u32,
         material: Material,
-        source: jobs.Identity,
+        warehouse: ?jobs.Identity,
+        workbench: ?jobs.Identity,
     };
     pub const FoodWaitStep = union(enum) { pending, done, candidate: FoodWaitCandidate };
 
     /// Find another real shortage when the selected target no longer waits.
-    /// Each step reads at most one entry from a material's existing food queue.
-    pub fn stepFoodWait(self: *const Scheduler, object: jobs.Identity, cursor: *FoodWaitCursor) FoodWaitStep {
+    /// Each step reads at most one entry from a material's existing wait queues.
+    pub fn stepFoodWait(self: *const Scheduler, object: jobs.Identity, cursor: *FoodWaitCursor, payers: ?*const DirectFoodPayers) FoodWaitStep {
         const slot = self.by_site.get(object.id) orelse return .done;
         const site = &self.sites.items[slot];
-        if (!site.identity.eql(object) or site.complete or cursor.material >= material_count) return .done;
+        if (!site.identity.eql(object) or site.complete) return .done;
+        if (cursor.material >= material_count) {
+            if (cursor.stock or payers == null) return .done;
+            cursor.stock = true;
+            cursor.material = 0;
+        }
+        const payer = if (payers) |known| known.get(materials[cursor.material]) else null;
+        if (cursor.stock and payer == null) {
+            cursor.material += 1;
+            cursor.next = none;
+            return .pending;
+        }
+        const wait: Wait = if (cursor.stock) .stock else .food;
+        const head = if (cursor.stock) site.stock[cursor.material].head else site.food[cursor.material].head;
         const ref = if (cursor.next != none) current: {
             const saved = site.targets[@as(u32, @truncate(cursor.next))];
-            if (saved.wait == .food and saved.serial == cursor.serial) break :current cursor.next;
-            break :current site.food[cursor.material].head;
-        } else site.food[cursor.material].head;
+            if (saved.wait == wait and saved.serial == cursor.serial) break :current cursor.next;
+            break :current head;
+        } else head;
         if (ref == none) {
             cursor.material += 1;
             cursor.next = none;
@@ -764,17 +794,28 @@ pub const Scheduler = struct {
         if (cursor.next != none) {
             cursor.serial = site.targets[@as(u32, @truncate(cursor.next))].serial;
         } else cursor.material += 1;
-        if (target_entry.food_source_id == 0) return .pending;
+        const warehouse: ?jobs.Identity = if (wait == .food and target_entry.food_source_id != 0)
+            .{ .world_session = object.world_session, .kind = .warehouse, .id = target_entry.food_source_id, .lifetime = target_entry.food_source_lifetime }
+        else
+            null;
+        const workbench: ?jobs.Identity = if (target_entry.direct_support_confirmed and payer != null)
+            .{ .world_session = object.world_session, .kind = .workbench, .id = payer.?, .lifetime = payer.? }
+        else
+            null;
+        if (warehouse == null and workbench == null) return .pending;
         return .{ .candidate = .{
             .index = target_entry.index,
             .material = target_entry.material,
-            .source = .{ .world_session = object.world_session, .kind = .warehouse, .id = target_entry.food_source_id, .lifetime = target_entry.food_source_lifetime },
+            .warehouse = warehouse,
+            .workbench = workbench,
         } };
     }
 
     pub fn targetChanged(self: *Scheduler, instance: runtime.Instance, index: u32, chunk: u32, fulfilled: bool) void {
         const ref = self.reference(instance, index, chunk) orelse return;
-        if (!fulfilled and (self.target(ref).wait == .failed or self.target(ref).wait == .terminal)) return;
+        const entry = self.target(ref);
+        entry.direct_support_confirmed = false;
+        if (!fulfilled and (entry.wait == .failed or entry.wait == .terminal)) return;
         self.moveTarget(ref, if (fulfilled) .done else .ready);
         self.refreshSite(@intCast(ref >> 32));
     }
@@ -1117,6 +1158,8 @@ pub const Scheduler = struct {
         if (Direct != void and Direct.hasProducers(context, candidate)) {
             site.direct_ref = ref;
             const result = Direct.consider(context, candidate);
+            // The adapter checks physical support before direct matching.
+            entry.direct_support_confirmed = result == .direct_pending or result == .no_source;
             switch (result) {
                 .direct_pending => {
                     site.direct_wait = true;

@@ -6,6 +6,7 @@ Run the headless world-data service with Zig 0.17.1.
 zig build bench-direct-workload -Doptimize=ReleaseFast -j3
 zig build bench-direct-workload -Doptimize=ReleaseFast -Ddirect-workload-size=100 -j3
 zig build bench-direct-workload -Doptimize=ReleaseFast -Ddirect-workload-live-competing-ms=30000 -j3
+zig build bench-direct-workload -Doptimize=ReleaseFast -Ddirect-workload-observed-followup-ms=30000 -j3
 ```
 
 The default runs 20, 100 and 500 producers paired with the same number of
@@ -14,8 +15,9 @@ existing save or game assets are required. Measurements below use an Apple
 M4 Max with 12 performance cores, 4 efficiency cores and 64 GB of RAM,
 running macOS 26.7.3.
 
-The last command runs only the 500-pair competing live fixture. It samples
-cumulative results at six-second wall intervals and at the requested endpoint.
+The third command runs the 500-pair competing live fixture and samples it at
+six-second wall intervals. The fourth runs the observed 500-pair controlled
+competing fixture with a 30 s wall-clock limit for its follow-up.
 
 ## Fixtures and measurements
 
@@ -26,9 +28,11 @@ cumulative results at six-second wall intervals and at the requested endpoint.
   makers that still lack crushed stone. Producers lack their upstream inputs.
 - Initially the dense workshop lacks food. Ten 100 ms clock cuts after it
   settles measure idle discovery. Four separate food sources then replenish at
-  the same cut, and every eighth receiver starts requesting. The next 40 world
-  seconds exercise actual arrival, cooldown and production deadlines through the
-  ordinary executor.
+  the same cut, and every eighth receiver starts requesting. The controlled
+  clock reaches that cut inside the same worker callback as the supply and
+  demand changes. The workload checks the earliest dispatch timestamp against
+  the cut. The next 40 world seconds exercise arrival, cooldown and production
+  deadlines through the ordinary executor.
 - The competing run adds four normal material warehouses with eight units each.
   The warehouse-only baseline has exactly these warehouses and local benches,
   with the direct scheduler disabled by a test-only switch. Transfers can need
@@ -48,8 +52,9 @@ cumulative results at six-second wall intervals and at the requested endpoint.
 
 `replenish` measures from the synchronized mutation until all work runnable at
 the clock cut drains. Each sample reconciles accepted trips against completed
-trips and live cargo. Each phase has a 12 s wall-clock cutoff. The follow-up
-can finish with cargo whose paid arrival deadline is still in the future.
+trips and live cargo. Each phase uses a 12 s wall-clock cutoff by default.
+The follow-up can finish with cargo whose paid arrival deadline is still in
+the future.
 `quiet=false` at a controlled cut indicates unfinished runnable work.
 
 Counters distinguish candidate visits from all bounded scheduler steps.
@@ -58,9 +63,9 @@ offer searches, including repeated visits to the same pair. Warehouse counters
 include the separate freight scheduler's steps, the stock and balance scheduler's
 candidate visits, payment previews and warehouse wake references. Direct payer
 references count producers visited during food notifications. Watch locations
-count retained food wait locations. Shortfalls, payer rows and watched spatial
-epochs are reported separately. The admission and deadline budgets use their
-shipping values.
+count retained food wait locations. Recipient and producer shortfalls, payer
+rows and watched spatial epochs are reported separately. The admission and
+deadline budgets use their shipping values.
 
 The turn latency measures the worker after it acquires pending requests through
 deadlines, scheduling and publication. It excludes wait-for-work sleep and the
@@ -76,9 +81,12 @@ case measures the independent clock driver for six real seconds.
 ## Initial comparison
 
 Each number is one ReleaseFast run before the dense-matching optimization and
-the workbench-freight stall fix. Replenishment accepts jobs and drains the
-runnable opportunity queues at the cut. The paid distant trips are counted
-separately from the dispatches below. Warehouse columns show inbound and outbound legs relative to the bench.
+the workbench-freight stall fix. The original controlled driver submitted the
+12 s clock cut just after the release callback, so an eligible trip could begin
+at the preceding 1 s cut. These results describe the earlier driver. The final
+controlled cuts below use the single worker callback. The paid distant trips
+are counted separately from the dispatches below. Warehouse columns show
+inbound and outbound legs relative to the bench.
 
 | Pairs | Mode | Detached starts direct / warehouse in / warehouse out | Detached wall ms | Observed wall ms | Observed publication |
 | ---: | --- | ---: | ---: | ---: | ---: |
@@ -140,6 +148,8 @@ work even when the stored wake count is zero.
 
 ## Scheduler changes measured
 
+The intermediate controlled runs in this section used the earlier driver.
+
 The workbench-freight fix keeps the shared supplier verifier available while
 verified routes await their food turn. Both 20-pair warehouse-only runs drained
 their immediate backlog with 20 inbound and 20 outbound starts. The observed
@@ -174,38 +184,53 @@ Publication counts workbench and regional payloads sent to the observer.
 
 | Pairs | Mode | Detached direct / in / out | Observed direct / in / out | Detached wall / CPU ms | Observed wall / CPU ms | Observed publication |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 20 | Direct | 19 / 0 / 0 | 19 / 0 / 0 | 1.32 / 1.16 | 2.64 / 1.46 | 150 kB |
-| 20 | Competing | 19 / 1 / 1 | 19 / 1 / 1 | 2.67 / 1.65 | 2.69 / 1.98 | 162 kB |
-| 20 | Warehouse-only | 0 / 20 / 20 | 0 / 20 / 20 | 2.60 / 1.63 | 2.67 / 2.19 | 295 kB |
-| 100 | Direct | 96 / 0 / 0 | 96 / 0 / 0 | 18.81 / 18.92 | 26.17 / 25.84 | 3.49 MB |
-| 100 | Competing | 96 / 4 / 4 | 96 / 4 / 4 | 28.19 / 27.19 | 36.66 / 36.29 | 3.77 MB |
-| 100 | Warehouse-only | 0 / 32 / 100 | 0 / 32 / 100 | 31.59 / 31.06 | 41.27 / 41.31 | 4.80 MB |
-| 500 | Direct | 483 / 0 / 0 | 483 / 0 / 0 | 2,847 / 2,859 | 2,979 / 2,997 | 86.54 MB |
-| 500 | Competing | 483 / 15 / 17 | 483 / 15 / 17 | 3,349 / 3,348 | 3,546 / 3,564 | 92.46 MB |
-| 500 | Warehouse-only | 0 / 32 / 367 | 0 / 32 / 367 | 726 / 729 | 923 / 925 | 71.61 MB |
+| 20 | Direct | 19 / 0 / 0 | 19 / 0 / 0 | 1.32 / 1.02 | 1.35 / 1.35 | 144 kB |
+| 20 | Competing | 19 / 1 / 1 | 19 / 1 / 1 | 2.61 / 1.41 | 2.76 / 1.92 | 161 kB |
+| 20 | Warehouse-only | 0 / 20 / 20 | 0 / 20 / 20 | 2.62 / 1.51 | 2.79 / 2.71 | 294 kB |
+| 100 | Direct | 96 / 0 / 0 | 96 / 0 / 0 | 17.95 / 17.54 | 24.90 / 25.06 | 3.48 MB |
+| 100 | Competing | 96 / 4 / 4 | 96 / 4 / 4 | 29.07 / 28.57 | 38.45 / 37.96 | 3.77 MB |
+| 100 | Warehouse-only | 0 / 32 / 100 | 0 / 32 / 100 | 32.01 / 31.37 | 41.60 / 41.57 | 4.80 MB |
+| 500 | Direct | 483 / 0 / 0 | 483 / 0 / 0 | 2,763 / 2,770 | 2,972 / 2,988 | 86.54 MB |
+| 500 | Competing | 483 / 15 / 17 | 483 / 15 / 17 | 3,734 / 3,754 | 4,193 / 4,193 | 92.46 MB |
+| 500 | Warehouse-only | 0 / 32 / 367 | 0 / 32 / 367 | 724 / 727 | 984 / 987 | 71.61 MB |
 
 At 500 pairs, the detached direct and competing bursts used 24.74 million
-and 27.90 million direct scheduler steps. They examined 4.20 million and 4.65
+and 32.19 million direct scheduler steps. They examined 4.20 million and 5.08
 million candidates and made 64,522 and 64,838 payment previews. They visited
-238,001 and 255,001 payer references across repeated dispatches, with 67 and
-416 peak queued wakes and four payer rows each. Their retained and peak
-allocation were 20.87 / 23.81 MB and 21.97 / 26.89 MB, versus 18.33 /
+238,001 and 254,501 payer references across repeated dispatches, with 68 and
+426 peak queued wakes and four payer rows each. Their retained and peak
+allocation were 21.18 / 24.08 MB and 22.29 / 27.27 MB, versus 18.33 /
 18.38 MB in the warehouse-only burst. All three detached bursts had a p95
-service turn below 64 μs. The maxima were 1.15 ms, 1.46 ms and 0.14 ms for
-direct, competing and warehouse-only.
+service turn below 64 μs. The maxima were 0.36 ms, 1.46 ms and 0.27 ms for
+direct, competing and warehouse-only. The blocked direct and competing cuts
+held 437 recipient and 500 producer shortfall representatives at this size.
+No discovery steps ran during the idle cuts.
 
 | 500-pair follow-up | Detached wall s | Observed wall s | Completed trips detached / observed | Live cargo detached / observed | Observed publication |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Direct | 5.77 | 6.29 | 1,149 / 1,149 | 8 / 8 | 239.66 MB |
-| Competing | 10.77 | 11.76 | 1,371 / 1,371 | 148 / 148 | 296.78 MB |
-| Warehouse-only | 3.59 | 4.00 | 295 / 295 | 480 / 480 | 71.72 MB |
+| Direct | 5.69 | 6.38 | 1,149 / 1,149 | 8 / 8 | 239.66 MB |
+| Competing | 11.08 | ≥12.00 | 1,362 / 925 | 157 / 279 | 236.95 MB |
+| Warehouse-only | 3.56 | 3.78 | 295 / 295 | 480 / 480 | 71.73 MB |
 
-All 18 controlled layouts drained every measured cut. Across the direct and
-competing layouts, paid distant cargo completed at its scheduled cut and the
-new distant trip started before the first local dispatch. The detached
-500-pair matching used 23,299 scheduler steps to reach the new distant start
-without competing warehouses and 37,207 with them. No observer was required for
-either trip to progress.
+All 18 controlled layouts drained their replenishment cuts and admitted their
+earliest new dispatch at the target world time. The warehouse-only cuts began
+at 1 s. Across direct and competing layouts, the paid distant cargo completed
+at the 12 s cut, and the new distant trip started at 12 s before the first
+local dispatch. The detached 500-pair matching used 23,260 scheduler steps to
+reach the new distant start without competing warehouses and 37,083 with them.
+Both trips progressed with and without the observer.
+
+The observed 500-pair competing follow-up hit the 12 s wall-clock cutoff
+after advancing 32 world seconds. The completed trips, live cargo and
+publication figures in its row describe that partial cut. The other 17
+follow-ups completed all 40 world seconds.
+
+An independent observed repeat with the 30 s follow-up limit completed all
+40 world seconds in 11.87 s wall time and 11.86 s process CPU. It completed
+1,362 trips, with 157 paid deliveries still in flight and runnable work
+drained. The follow-up published 296.75 MB. Only the benchmark's wall-clock
+cutoff differed in this repeat. The two samples put this case close to the
+default 12 s limit.
 
 ## Final live-clock samples
 
@@ -215,28 +240,26 @@ whole service.
 
 | 500-pair mode | Direct / in / out | Completed | Live | Process CPU s | Measured clock | Runnable at endpoint |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| Direct | 500 / 0 / 0 | 469 | 33 | 4.72 | 1.000× | Yes |
-| Competing | 167 / 0 / 184 | 167 | 187 | 5.73 | 1.000× | Yes |
-| Warehouse-only | 0 / 32 / 400 | 0 | 432 | 0.86 | 1.000× | No |
+| Direct | 500 / 0 / 0 | 470 | 32 | 4.76 | 1.000× | Yes |
+| Competing | 483 / 15 / 201 | 167 | 536 | 5.88 | 1.000× | No |
+| Warehouse-only | 0 / 32 / 400 | 0 | 432 | 0.75 | 1.000× | No |
 
-The competing live run used 44.23 million direct steps and 7.11 million
-candidate visits, with all 167 direct shipments carrying cement. Its next
-plank matches were still pending while warehouse outflow used the shared food
-and departure budgets. The same workshop drained the controlled cut in 3.35 s
-with simulation time held during admission. Clock
-speed measurements alone cannot establish timely admission. The live clock
-reported no slowdown in any mode despite runnable direct backlog.
+The competing live run used 50.63 million direct steps and 8.44 million
+candidate visits. Its 483 direct trips included 167 cement and 316 plank
+dispatches. An earlier six-second sample had 167 direct cement starts and no
+direct plank starts at the endpoint. In the current samples all three clocks
+reported no reductions, while the direct-only run still had runnable work. Clock
+speed measurements alone cannot establish timely admission.
 
-Timing and publication counts are single runs on the listed machine. The largest
-observed follow-up sent 296.78 MB of payload in 11.76 s across its subscribed
-neighborhood, with repeated workbench snapshots accounting for most of the
-volume. CPU, publication volume and the timing of the live competing bursts limit
-what the controlled results establish. The 100,000-active-job target, sustained
-worldwide load, persistence and rendering cost remain outside this workload.
+Timing and publication counts are single runs on the listed machine. Repeated
+workbench snapshots account for most of the observed payload. CPU, publication
+volume and the timing of the live competing bursts limit what the controlled
+results establish. The 100,000-active-job target, sustained worldwide load,
+persistence and rendering cost remain outside this workload.
 
 ### Longer competing run
 
-An independent 30-second live run used the same fixture. The table reports
+An earlier independent 30-second live run used the same fixture. The table reports
 cumulative trips. Warehouse outbound columns split the same route by material.
 
 | Wall s | World s | Direct cement | Direct planks | Warehouse inbound | Warehouse outbound cement | Warehouse outbound planks | Completed | Live | CPU s | Runnable |
@@ -256,6 +279,6 @@ maximum processed arrival lateness was 53 ms. At 30 seconds, 350 deliveries
 still had future deadlines, and the active scheduler had drained its runnable
 work.
 
-The two six-second cuts show substantial variation in the timing of the first
-direct plank allocations. The longer run demonstrates progress through this
-finite burst. Sustained competing demand remains unmeasured.
+The six-second cuts across runs show substantial variation in the timing of the
+first direct plank allocations. The longer run demonstrates progress through
+this finite burst. Sustained competing demand remains unmeasured.

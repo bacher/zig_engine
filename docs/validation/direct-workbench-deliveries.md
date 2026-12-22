@@ -28,7 +28,7 @@ observer's view of accepted cargo.
 | AC27 | `direct workbench food wait dialog shows base ranges and ignores dismissed replies` scripts Mouse2 and Escape, checks both English labels and existing controls in the rendered glyphs at 100% and 200% DPI, and checks zero blueprint overlay instances. [App](../../src/voxel_app/main.zig) |
 | AC28 | `direct workbench freight holds warehouse fallback until a local comparison settles` runs warehouse discovery first in one-examination passes. `direct workbench freight guards both warehouse legs at the exact departure deadline` repeats this at 1,000 ms with both inbound warehouse supply and outbound storage eligible. Neither warehouse leg takes the direct shipment. [Authority](../../src/voxel_app/world_data_service.zig) |
 | AC29 | `direct workbench food shortage is local and parks until a relevant input or payer changes` advances the parked route past 1,000 ms without making discovery runnable. The dense scheduler fixture advances to 90 s while unfunded and stays idle. The workload's idle interval checks that the examination counters do not increase. [Authority](../../src/voxel_app/world_data_service.zig) · [Scheduler](../../src/voxel_app/direct_workbench_scheduler.zig) · [Workloads](direct-delivery-workloads.md) |
-| AC30 | `direct workbench food shortage is local and parks until a relevant input or payer changes` checks actual nearby food and cost, then clears the shortage on manual input, Stop or enough food. App tests cover shortage refresh, dismissal and stale replies for bench inputs and builders. [Authority](../../src/voxel_app/world_data_service.zig) · [App](../../src/voxel_app/main.zig) |
+| AC30 | The sender and recipient show the cost of a pending route at the actual payment location. Tests cover refresh on food, material, lifecycle and support changes. [Food wait tests](#food-wait-tests) |
 | AC31 | `direct workbench scheduler bounds a dense payment wake and advances a distant comparison` keeps changing a local input while a distant route starts in one-step scheduling. The workload tracks both a previously paid distant handover and a newly enabled distant departure during local replenishment. [Scheduler](../../src/voxel_app/direct_workbench_scheduler.zig) · [Workloads](direct-delivery-workloads.md) |
 | AC32 | `direct workbench freight reopens a failed funded comparison before warehouse fallback` spends the faster bench's separate food supply on an older batch after the comparison begins. With one examination per pass the slower direct offer still wins. The faster bench retains its stock, cooldown and rotation and the warehouse keeps its block. [Authority](../../src/voxel_app/world_data_service.zig) |
 | AC36 | The dense payment-wake fixture holds many mutually reachable producers and consumers, coalesces simultaneous payer updates, and resumes across bounded steps. It visits each local producer once. The authority shortage fixture checks that it retains no route location in the general food-watch index. The workload reports payer references, retained watch rows and queued work under simultaneous replenishment. [Scheduler](../../src/voxel_app/direct_workbench_scheduler.zig) · [Authority](../../src/voxel_app/world_data_service.zig) · [Workloads](direct-delivery-workloads.md) |
@@ -43,6 +43,14 @@ unmatched warehouse withdrawal. They also check that another food debit or a
 local Stop reopens affected choices. The warehouse freight verifier remains
 available for other suppliers while verified routes await a food turn.
 [Scheduler](../../src/voxel_app/direct_workbench_scheduler.zig) · [Authority](../../src/voxel_app/world_data_service.zig)
+
+## Food wait tests
+
+- `direct workbench food shortage is local and parks until a relevant input or payer changes` checks that both the sender and receiver see the actual haul cost and nearby supply, then clears both waits on a manual ingredient deposit, sender Stop or replenishment. [Authority](../../src/voxel_app/world_data_service.zig)
+- `direct workbench food inspection reports both producers waiting for one input` checks distinct producer costs alongside the receiver's representative wait. After replenishment one producer can fund the trip while the other still has a shortfall. Acceptance clears the remaining wait. [Authority](../../src/voxel_app/world_data_service.zig)
+- `direct workbench food inspection skips a filled recipient and a missing product` checks that the sender skips a filled recipient and clears its wait when output empties. `direct construction food inspection retains both producers for different cells of one site` checks that losing and restoring support for one target clears and restores the corresponding producer's wait while the other producer's wait stays visible. [Authority](../../src/voxel_app/world_data_service.zig)
+- `direct workbench harvest at the next clock cut reopens the faster supplier before fallback` uses newly available basket food before its wake is published and lets the faster trip win. [Authority](../../src/voxel_app/world_data_service.zig)
+- `direct workbench food wait dialog shows base ranges and ignores dismissed replies` and `food wait UI ignores an earlier inspection and draws current construction and quarry costs` check refresh, dismissal and stale replies. [App](../../src/voxel_app/main.zig)
 
 ## Test runs
 
@@ -60,7 +68,7 @@ zig build test test-direct-workbench test-app test-world-service test-persistenc
 | Combined Debug command above | 11,733 passed and 35 skipped across targets, including imports shared by several targets. The app target passed 1,734 with six skips. The world-service target passed 1,468 with six skips. |
 | `zig build` | 50 build and install steps succeeded. |
 | `zig build test-gpu` | 73 passed in the headless Dawn suite, covering both compiled wrapping modes. |
-| `zig build bench-direct-workload -Doptimize=ReleaseFast` | 10 passed, including the workload matrix. All 18 controlled layouts drained every measured cut. |
+| `zig build bench-direct-workload -Doptimize=ReleaseFast` | 10 passed, including the workload matrix. All 18 controlled replenishment cuts drained. One follow-up reached the wall-clock limit. |
 
 The Debug test totals include build-conditional skips, including tests gated on
 ReleaseFast or benchmark options and checks for specific build configurations.
@@ -71,12 +79,16 @@ competition. The construction and save/reopen evidence comes from the
 authority tests. [Workload measurements](direct-delivery-workloads.md)
 
 At 500 pairs with competing warehouses, the detached replenishment cut
-drained in 3.35 s with 483 direct starts. The standalone six-second live sample
-still had runnable work and all 167 direct shipments carried cement. An
-independent run of the same fixture admitted 316 direct planks by its first
-six-second sample. By 30 seconds it recorded 799 direct starts, including 632
-planks, and no runnable work remained at that cut. Start timing varied between
-runs. The largest observed follow-up published 296.78 MB from workbench
-snapshots and regional jobs over 40 world seconds. Each result comes from a
-single run on an Apple M4 Max. [Workload measurements](direct-delivery-workloads.md) ·
+drained in 3.73 s with 483 direct starts. The observed 40-world-second
+follow-up hit the 12 s wall-clock limit at 32 world seconds. An independent
+repeat with a longer limit completed all 40 world seconds in 11.87 s and
+published 296.75 MB from workbench snapshots and regional jobs.
+[Final controlled cuts](direct-delivery-workloads.md#final-controlled-cuts)
+
+The final six-second live sample admitted 316 direct plank trips and drained
+its runnable work. An earlier six-second sample still had runnable work and
+all 167 direct shipments carried cement. In an earlier independent 30-second
+run, the fixture recorded 799 direct starts, including 632 plank trips, and
+drained its runnable work. Each timing comes from a single run on an Apple M4
+Max. [Live-clock samples](direct-delivery-workloads.md#final-live-clock-samples) ·
 [Longer competing run](direct-delivery-workloads.md#longer-competing-run)

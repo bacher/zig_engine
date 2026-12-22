@@ -19,7 +19,7 @@ const Cell = geometry.Cell;
 const Side = discovery.Side;
 const SiteCandidate = discovery.SiteCandidate;
 
-pub const Shortfall = struct { offer: Offer, food_cost: u64, available: u64 };
+pub const Shortfall = struct { offer: Offer, food_cost: u64, available: u64, next_increase: ?Time = null };
 pub const Stats = struct { starts: u64 = 0, examinations: u64 = 0, candidates: u64 = 0, previews: u64 = 0, payer_references: u64 = 0 };
 
 const Materials = struct {
@@ -63,6 +63,7 @@ const PaymentPreview = struct {
     fixture_revision: u64 = 0,
     affordable: u64 = 0,
     exact: bool = false,
+    next_increase: ?Time = null,
 };
 
 // Only one retained record per live workbench. Rotation survives closed
@@ -150,7 +151,7 @@ const MatchCandidate = union(enum) {
 const SearchStep = union(enum) { candidate: MatchCandidate, pending, invalidated, done };
 const Forward = struct { query: BenchSearch, best: ?Offer = null };
 const Allocation = allocation.Round(Forward, ReverseSearch);
-const RetainedMatch = struct { food_tick: FoodTick, check_payment: bool };
+const RetainedMatch = struct { check_payment: bool };
 const CommitObservation = struct {
     source: Identity,
     consumer: Identity,
@@ -171,6 +172,7 @@ const Scope = struct {
     members: std.ArrayList(Member) = .empty,
     round: Allocation = .{ .limit = workbenches.max_entries },
     shortfalls: std.AutoHashMapUnmanaged(Identity, Shortfall) = .empty,
+    source_shortfalls: std.AutoArrayHashMapUnmanaged(Identity, Shortfall) = .empty,
     phase: enum { collect, match, validate, dispatch, publish, dormant, retire } = .collect,
     resume_phase: enum { match, dispatch, publish, dormant } = .match,
     position: usize = 0,
@@ -180,8 +182,11 @@ const Scope = struct {
     fixture_revision: u64 = 0,
     started_at: Time,
     next_departure: ?Time = null,
+    payment_tick: ?FoodTick = null,
+    payment_valid_until: ?Time = null,
     selected: ?struct { index: usize, age: u64 } = null,
     release_position: usize = 0,
+    source_shortfall_position: usize = 0,
     spatial: std.ArrayList(*SpatialEpoch) = .empty,
     spatial_grid: SpatialGrid = .{},
     food_wait: ?Identity = null,
@@ -190,10 +195,21 @@ const Scope = struct {
     retained: ?RetainedMatch = null,
     blocked_fallbacks: std.AutoArrayHashMapUnmanaged(Role, void) = .empty,
 
+    fn expiresAfterPayment(self: *Scope, due: Time) void {
+        if (self.payment_valid_until == null or Time.order(due, self.payment_valid_until.?) == .lt) self.payment_valid_until = due;
+    }
+
+    fn paymentCurrent(self: *const Scope, now: Time) bool {
+        if (self.payment_tick) |tick| if (tick != FoodTick.at(now)) return false;
+        if (self.payment_valid_until) |due| if (Time.order(now, due) != .lt) return false;
+        return true;
+    }
+
     fn deinit(self: *Scope, a: Allocator) void {
         self.members.deinit(a);
         self.round.deinit(a);
         self.shortfalls.deinit(a);
+        self.source_shortfalls.deinit(a);
         self.spatial.deinit(a);
         self.blocked_fallbacks.deinit(a);
         a.destroy(self);
@@ -543,9 +559,7 @@ pub const Scheduler = struct {
     }
 
     fn matchCurrent(self: *const Scheduler, scope: *const Scope, now: Time) bool {
-        if (scope.checked != self.stamp(scope) or departed(scope, now)) return false;
-        if (scope.retained) |retained| return retained.food_tick == FoodTick.at(now);
-        return true;
+        return scope.checked == self.stamp(scope) and !departed(scope, now) and scope.paymentCurrent(now);
     }
 
     fn checkingPayments(scope: *const Scope) bool {
@@ -568,7 +582,8 @@ pub const Scheduler = struct {
 
     fn fallback(self: *Scheduler, a: Allocator, role: Role, material: BlockType, now: Time) !bool {
         if (self.owner.get(role)) |scope| {
-            if (self.matchCurrent(scope, now)) {
+            const current_match = self.matchCurrent(scope, now);
+            if (current_match) {
                 switch (scope.phase) {
                     .dormant, .publish => return true,
                     .dispatch => if (self.unassigned(scope, role, material)) {
@@ -580,7 +595,7 @@ pub const Scheduler = struct {
                 }
             }
             if (scope.phase != .retire) {
-                if (scope.phase == .dormant or (scope.retained != null and !self.matchCurrent(scope, now))) self.schedule(scope);
+                if (scope.phase == .dormant or !scope.paymentCurrent(now) or (scope.retained != null and !current_match)) self.schedule(scope);
                 return false;
             }
         }
@@ -1117,6 +1132,7 @@ pub const Scheduler = struct {
 
             fn eligible(self: *@This(), route: discovery.RouteOffer) bool {
                 if (route.food_cost == 0) return true;
+                if (self.scope.payment_tick == null) self.scope.payment_tick = FoodTick.at(self.now);
                 const source = self.scheduler.benches.getPtr(route.offer.source) orelse return false;
                 const payer_revision = self.scheduler.payerRevision(.{ .identity = route.offer.source, .side = .output });
                 const payment = &source.payment;
@@ -1133,20 +1149,30 @@ pub const Scheduler = struct {
                     if (Adapter.preview(self.context, route.offer, route.food_cost)) |shortage| {
                         payment.affordable = shortage.available;
                         payment.exact = true;
+                        payment.next_increase = shortage.next_increase;
                     } else {
                         payment.affordable = route.food_cost;
                         return true;
                     }
                 }
+                if (payment.next_increase) |due| self.scope.expiresAfterPayment(due);
                 const shortage: Shortfall = .{ .offer = route.offer, .food_cost = route.food_cost, .available = payment.affordable };
-                const consumer = route.offer.request.object;
-                if (self.scope.shortfalls.get(consumer)) |known| {
-                    if (known.food_cost -| known.available <= shortage.food_cost -| shortage.available) return false;
-                }
-                self.scope.shortfalls.put(self.allocator, consumer, shortage) catch |err| {
+                self.recordShortfall(shortage) catch |err| {
                     self.err = err;
                 };
                 return false;
+            }
+
+            fn recordShortfall(self: *@This(), shortage: Shortfall) !void {
+                const input = try self.scope.shortfalls.getOrPut(self.allocator, shortage.offer.request.object);
+                if (!input.found_existing or shortage.food_cost -| shortage.available < input.value_ptr.food_cost -| input.value_ptr.available) {
+                    input.value_ptr.* = shortage;
+                }
+                // Candidates for one producer pay at the same place. A fee
+                // large enough to remain unfunded is independent of the
+                // cheaper route the recipient may report.
+                const output = try self.scope.source_shortfalls.getOrPut(self.allocator, shortage.offer.source);
+                if (!output.found_existing or shortage.food_cost > output.value_ptr.food_cost) output.value_ptr.* = shortage;
             }
 
             fn retainedAffordable(self: *@This(), offer: Offer) bool {
@@ -1234,7 +1260,7 @@ pub const Scheduler = struct {
         // have the same preferences. A debit may remove affordable routes, so
         // confirm every surviving winner before starting any of them. Any
         // other local change rebuilds from the authority's current state.
-        self.renewRetainedProof(scope, source, now, payment_changed);
+        self.renewRetainedProof(scope, source, payment_changed);
         return true;
     }
 
@@ -1242,12 +1268,12 @@ pub const Scheduler = struct {
         return source.output.len == 0 or Time.order(now, source.available_at) == .lt;
     }
 
-    fn renewRetainedProof(self: *Scheduler, scope: *Scope, source: *const Bench, now: Time, payment_changed: bool) void {
+    fn renewRetainedProof(self: *Scheduler, scope: *Scope, source: *const Bench, payment_changed: bool) void {
         self.clearWait(scope);
         const due = source.available_at;
         if (source.output.len != 0 and
             (scope.next_departure == null or Time.order(due, scope.next_departure.?) == .lt)) scope.next_departure = due;
-        scope.retained = .{ .food_tick = FoodTick.at(now), .check_payment = payment_changed };
+        scope.retained = .{ .check_payment = payment_changed };
         scope.checked = self.stamp(scope);
         scope.position = 0;
         scope.selected = null;
@@ -1277,11 +1303,12 @@ pub const Scheduler = struct {
         if (scope.phase != .dispatch or !commit.endpoints_only or supply_increased) return;
         const source = self.benches.getPtr(commit.source) orelse return;
         if (!departedSource(source, now) or !std.mem.eql(BlockType, source.input.slice(), warehouse.input.slice())) return;
-        self.renewRetainedProof(scope, source, now, self.payment_epoch != warehouse.previous_pay);
+        self.renewRetainedProof(scope, source, self.payment_epoch != warehouse.previous_pay);
         self.schedule(scope);
     }
 
     fn stepScope(self: *Scheduler, a: Allocator, scope: *Scope, now: Time, context: anytype, comptime Adapter: type) !void {
+        if (!scope.paymentCurrent(now)) return self.retire(scope, true);
         switch (scope.phase) {
             .collect => try self.collect(a, scope),
             .match => {
@@ -1298,13 +1325,24 @@ pub const Scheduler = struct {
                     return self.validate(scope, .dispatch);
                 }
                 const checking = checkingPayments(scope);
+                // A construction fallback can retire this comparison before
+                // publication. Report the producers before waking fallbacks.
+                if (!checking and scope.source_shortfall_position < scope.source_shortfalls.count()) {
+                    const i = scope.source_shortfall_position;
+                    const source = scope.source_shortfalls.keys()[i];
+                    if (self.unassigned(scope, .{ .identity = source, .side = .output }, .none)) {
+                        try Adapter.noteShortfall(context, source, .output, scope.source_shortfalls.values()[i]);
+                    }
+                    scope.source_shortfall_position += 1;
+                    return;
+                }
                 if (!checking and scope.release_position < scope.members.items.len) {
                     const role = scope.members.items[scope.release_position].role;
                     scope.release_position += 1;
                     switch (role.side) {
                         .input => if (self.selectedSite(role.identity)) |site| {
                             if (self.unassigned(scope, role, site.material)) {
-                                try Adapter.noteShortfall(context, role.identity, scope.shortfalls.get(role.identity));
+                                try Adapter.noteShortfall(context, role.identity, .input, scope.shortfalls.get(role.identity));
                                 Adapter.wakeFallback(context, role.identity, role.side, site.material);
                             }
                         } else if (self.benches.getPtr(role.identity)) |bench| {
@@ -1360,7 +1398,7 @@ pub const Scheduler = struct {
                         if (self.benches.getPtr(offer.source)) |source| source.rotation.accept(offer);
                         if (!endpoints_only or supply_revision != Adapter.paymentSupplyRevision(context) or
                             !self.retainCommit(scope, offer, now, self.payment_epoch != previous_pay)) self.retire(scope, true);
-                        try Adapter.noteShortfall(context, offer.request.object, null);
+                        try Adapter.noteShortfall(context, offer.request.object, .input, null);
                     },
                     .food_pending => {
                         try self.waiting.put(a, offer.request.object, scope);
@@ -1375,6 +1413,7 @@ pub const Scheduler = struct {
                         scope.position = 0;
                         scope.selected = null;
                         scope.release_position = 0;
+                        scope.source_shortfall_position = 0;
                         scope.phase = .match;
                     },
                     .capacity => self.move(scope, .capacity),
@@ -1392,11 +1431,18 @@ pub const Scheduler = struct {
                     scope.round = .{ .limit = workbenches.max_entries };
                     scope.shortfalls.deinit(a);
                     scope.shortfalls = .empty;
+                    scope.source_shortfalls.deinit(a);
+                    scope.source_shortfalls = .empty;
                     return;
                 }
                 const role = scope.members.items[scope.position].role;
-                if (role.side == .input and (role.identity.kind != .construction or self.selectedSite(role.identity) != null)) {
-                    try Adapter.noteShortfall(context, role.identity, scope.shortfalls.get(role.identity));
+                switch (role.side) {
+                    .input => if (role.identity.kind != .construction or self.selectedSite(role.identity) != null) {
+                        try Adapter.noteShortfall(context, role.identity, .input, scope.shortfalls.get(role.identity));
+                    },
+                    .output => if (!scope.source_shortfalls.contains(role.identity)) {
+                        try Adapter.noteShortfall(context, role.identity, .output, null);
+                    },
                 }
                 scope.position += 1;
                 // The warehouse wakes are issued after the verdict is visible.
@@ -1511,6 +1557,7 @@ const SchedulerTest = struct {
     older_consumer: u64 = 0,
     delayed_consumer: u64 = 0,
     depleted_after_first: ?u64 = null,
+    harvest: ?struct { source: u64, at: Time } = null,
     first_dense_consumer: ?u64 = null,
     shortages: [capacity]bool = @splat(false),
     site_selection_pending: bool = false,
@@ -1536,6 +1583,11 @@ const SchedulerTest = struct {
     }
 
     pub fn preview(self: *SchedulerTest, offer: Offer, cost: u64) ?Shortfall {
+        if (self.harvest) |harvest| {
+            if (cost != 0 and offer.source.id == harvest.source and Time.order(self.now, harvest.at) == .lt) {
+                return .{ .offer = offer, .food_cost = cost, .available = 0, .next_increase = harvest.at };
+            }
+        }
         if (cost != 0 and self.dense_starts != 0 and self.depleted_after_first == offer.source.id) {
             return .{ .offer = offer, .food_cost = cost, .available = 0 };
         }
@@ -1588,8 +1640,8 @@ const SchedulerTest = struct {
         return .accepted;
     }
 
-    pub fn noteShortfall(self: *SchedulerTest, consumer: Identity, missing: ?Shortfall) !void {
-        self.shortages[consumer.id - 1] = missing != null;
+    pub fn noteShortfall(self: *SchedulerTest, object: Identity, side: Side, missing: ?Shortfall) !void {
+        if (side == .input) self.shortages[object.id - 1] = missing != null;
     }
 
     pub fn wakeFallback(_: *SchedulerTest, _: Identity, _: Side, _: BlockType) void {}
@@ -1633,6 +1685,37 @@ test "direct workbench scheduler commits the rest of a matching across clock cut
     }
     try std.testing.expectEqual(count, workshop.dense_starts);
     try std.testing.expectEqual(before, workshop.scheduler.stats.candidates);
+}
+
+test "direct workbench scheduler expires a retained winning match at a local harvest" {
+    const T = SchedulerTest;
+    const harvest: Time = .{ .milliseconds = 5 };
+    var workshop: T = .{ .dense_funded = true, .older_consumer = 4, .harvest = .{ .source = 2, .at = harvest } };
+    defer workshop.scheduler.deinit(T.allocator);
+    try workshop.place(1, .{ 20, 40, 20 }, true);
+    try workshop.place(2, .{ 38, 40, 20 }, true);
+    try workshop.place(3, .{ 16, 82, 20 }, true);
+    try workshop.place(4, .{ 14, 87, 20 }, false);
+    try workshop.place(5, .{ 40, 40, 20 }, false);
+    try workshop.place(6, .{ 70, 40, 20 }, false);
+    for (0..1_000) |_| {
+        if (workshop.dense_starts != 0) break;
+        try workshop.step();
+    }
+    try std.testing.expectEqual(@as(?u64, 4), workshop.first_dense_consumer);
+    const scope = workshop.scheduler.owner.get(.{ .identity = T.identity(5), .side = .input }).?;
+    try std.testing.expect(scope.retained != null);
+    try std.testing.expectEqualDeep(harvest, scope.payment_valid_until.?);
+    try std.testing.expect(try workshop.scheduler.inputFallback(T.allocator, T.identity(6), .planks, workshop.now));
+    workshop.now = harvest;
+    try std.testing.expect(!try workshop.scheduler.inputFallback(T.allocator, T.identity(6), .planks, workshop.now));
+    for (0..2_000) |_| {
+        if (workshop.dense_starts == 3) break;
+        try workshop.step();
+    }
+    try std.testing.expectEqual(3, workshop.dense_starts);
+    const faster = workshop.scheduler.benches.getPtr(T.identity(2)).?;
+    try std.testing.expect(faster.rotation.last.?.eql(T.identity(5)));
 }
 
 test "direct workbench scheduler retains winners through an unmatched warehouse withdrawal" {

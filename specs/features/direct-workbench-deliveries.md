@@ -98,8 +98,12 @@ The routes use [material rotation](warehouse-balancing.md#clarifications) and
   plank using food R12–R15. Count the receiving bench or site as the waiting
   object for a direct input or building request under food Q3. Apply material
   rotation before food turns. Keep production fees separate. A shortage on
-  one route leaves affordable alternatives eligible. Show the actual pending
-  cost and nearby supply under food R22 when food is the limiting condition.
+  one route leaves affordable alternatives eligible. When food is the limiting
+  condition, the sending bench and the recipient can each show the cost of a
+  pending route and the available food at its sender under food R22. Retain one
+  representative shortage per object for inspection. Each sender's inspection
+  can show its own costs when several benches offer the same input or serve
+  different targets of a site.
 - R12: At acceptance atomically debit one product and food, claim the source
   departure, record obligations and cargo, and reserve either the ingredient
   or the site cell and job slot. Use the same site claims and concurrency
@@ -343,7 +347,7 @@ The routes use [material rotation](warehouse-balancing.md#clarifications) and
    saving the position even inside a dense bucket. Budget the notification
    traversal itself as well as processing queued work. Rediscover consumers
    locally on resume. Preserve the consumer's food turn and a representative
-   real shortage for inspection without registering a separate
+   shortage for each producer and consumer without registering a separate
    `food_availability.zig` location for every consumer and producer pair.
 
 ### Affected Components
@@ -487,17 +491,19 @@ test-regional-observation` covers the component paths.
   Run relevant application, world-service, scheduler, persistence, regional
   observation and GPU tests. Record results, skipped coverage and limitations.
 
-The workbench menu shows both base ranges. Food wait details refresh for
-direct bench inputs and site deliveries, and delayed replies from a dismissed
-dialog are ignored. The scripted app checks cover Mouse2, Escape, and the
-workbench glyphs at 100% and 200% DPI. [Acceptance evidence](../../docs/validation/direct-workbench-deliveries.md)
+The workbench menu shows both base ranges. Sending benches and receiving
+benches or sites can inspect the food cost of an eligible route and available
+food at the source. Delayed replies from a dismissed dialog are ignored. The
+scripted app checks cover Mouse2, Escape, and the workbench glyphs at 100% and
+200% DPI. [Acceptance evidence](../../docs/validation/direct-workbench-deliveries.md)
 
 `zig build bench-direct-workload -Doptimize=ReleaseFast` runs the headless
 20 + 20, 100 + 100 and 500 + 500 bench workloads, including warehouse-only
 baselines and runs with observation attached or detached. All 18 controlled
-layouts drained their runnable work. The standalone six-second 500-pair
-competing sample still had runnable work. A separate 30-second run of that
-fixture had no runnable work at its final cut.
+replenishment cuts drained runnable work. One observed 500-pair competing
+follow-up reached the 12 s wall-clock limit after 32 world seconds. A repeat
+with a longer limit completed all 40 world seconds in 11.87 s. Live samples
+showed variation in when the first direct plank deliveries left.
 [Workload measurements](../../docs/validation/direct-delivery-workloads.md)
 
 The acceptance record maps all 39 criteria to automated checks and records

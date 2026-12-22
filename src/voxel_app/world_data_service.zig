@@ -116,68 +116,19 @@ pub const FoodWaitResponse = struct {
     wait: ?FoodWait,
 };
 
-/// Retain each consumer's pending operation and index it by payment location.
+/// One representative for each recipient and one for each payer.
 const DirectWorkbenchShortfalls = struct {
     const Identity = warehouse_state.Identity;
-    const Shortfall = direct_workbench_scheduler.Shortfall;
-    const Entry = struct {
-        reason: Shortfall,
-        source_node: std.DoublyLinkedList.Node = .{},
-    };
+    const Map = std.AutoHashMapUnmanaged(Identity, direct_workbench_scheduler.Shortfall);
 
-    consumers: std.AutoHashMapUnmanaged(Identity, *Entry) = .empty,
-    sources: std.AutoHashMapUnmanaged(Identity, std.DoublyLinkedList) = .empty,
-
-    fn get(self: *const DirectWorkbenchShortfalls, consumer: Identity) ?Shortfall {
-        return (self.consumers.get(consumer) orelse return null).reason;
-    }
-
-    fn put(self: *DirectWorkbenchShortfalls, allocator: std.mem.Allocator, consumer: Identity, reason: Shortfall) !void {
-        std.debug.assert(consumer.eql(reason.offer.request.object));
-        if (self.consumers.get(consumer)) |entry| {
-            if (entry.reason.offer.source.eql(reason.offer.source)) {
-                entry.reason = reason;
-            } else {
-                try self.sources.ensureUnusedCapacity(allocator, 1);
-                self.unlink(entry);
-                entry.reason = reason;
-                self.link(entry);
-            }
-            return;
-        }
-        try self.consumers.ensureUnusedCapacity(allocator, 1);
-        try self.sources.ensureUnusedCapacity(allocator, 1);
-        const entry = try allocator.create(Entry);
-        entry.* = .{ .reason = reason };
-        self.consumers.putAssumeCapacityNoClobber(consumer, entry);
-        self.link(entry);
-    }
-
-    fn link(self: *DirectWorkbenchShortfalls, entry: *Entry) void {
-        const slot = self.sources.getOrPutAssumeCapacity(entry.reason.offer.source);
-        if (!slot.found_existing) slot.value_ptr.* = .{};
-        slot.value_ptr.append(&entry.source_node);
-    }
-
-    fn unlink(self: *DirectWorkbenchShortfalls, entry: *Entry) void {
-        const source = entry.reason.offer.source;
-        const list = self.sources.getPtr(source).?;
-        list.remove(&entry.source_node);
-        entry.source_node = .{};
-        if (list.first == null) _ = self.sources.remove(source);
-    }
-
-    fn remove(self: *DirectWorkbenchShortfalls, allocator: std.mem.Allocator, consumer: Identity) void {
-        const removed = self.consumers.fetchRemove(consumer) orelse return;
-        self.unlink(removed.value);
-        allocator.destroy(removed.value);
-    }
+    consumers: Map = .empty,
+    producers: Map = .empty,
+    construction_payers: std.AutoHashMapUnmanaged(Identity, construction_scheduler.Scheduler.DirectFoodPayers) = .empty,
 
     fn deinit(self: *DirectWorkbenchShortfalls, allocator: std.mem.Allocator) void {
-        var entries = self.consumers.valueIterator();
-        while (entries.next()) |entry| allocator.destroy(entry.*);
         self.consumers.deinit(allocator);
-        self.sources.deinit(allocator);
+        self.producers.deinit(allocator);
+        self.construction_payers.deinit(allocator);
         self.* = .{};
     }
 };
@@ -189,7 +140,10 @@ const FoodWaitInspection = struct {
     } = null,
     site: ?warehouse_state.Identity = null,
     construction: construction_scheduler.Scheduler.FoodWaitCursor = .{},
-    direct_output_next: ?warehouse_state.Identity = null,
+    construction_producers: ?struct {
+        query: direct_workbench_discovery.SiteProducers,
+        selected: ?warehouse_state.Identity = null,
+    } = null,
 
     /// Continue a single retained route check across inspection requests.
     fn confirmNeighbors(self: *FoodWaitInspection, topology: *const warehouse_state.balance.Index, source: warehouse_state.Record, destination: warehouse_state.Record, known_generation: ?u64) bool {
@@ -3653,7 +3607,7 @@ pub const WorldDataService = struct {
 
     fn forgetFoodWork(self: *WorldDataService, work: FoodWork) void {
         const live = self.worker_state.liveAllocator(self.allocator);
-        if (work.kind == .workbench_direct) self.direct_workbench_shortfalls.remove(live, work.object);
+        if (work.kind == .workbench_direct) _ = self.direct_workbench_shortfalls.consumers.remove(work.object);
         self.food_availability.remove(live, work);
         self.food_turns.removeWork(work);
         if (self.food_admitted) |admitted| if (std.meta.eql(admitted, work)) {
@@ -3668,6 +3622,8 @@ pub const WorldDataService = struct {
     }
 
     fn forgetFoodObject(self: *WorldDataService, object: warehouse_state.Identity) void {
+        if (object.kind == .workbench) _ = self.direct_workbench_shortfalls.producers.remove(object);
+        if (object.kind == .construction) _ = self.direct_workbench_shortfalls.construction_payers.remove(object);
         for (std.enums.values(FoodWork.Kind)) |kind| self.forgetFoodWork(.{ .object = object, .kind = kind });
     }
 
@@ -3683,11 +3639,12 @@ pub const WorldDataService = struct {
             .gatherer => &.{.food_freight},
         };
         const state = &self.worker_state;
+        const direct = &self.direct_workbench_shortfalls;
         for (kinds) |kind| {
             if (kind == .workbench_direct) {
                 if (self.inspectionDeliveryRoom()) {
-                    if (self.inspectDirectWorkbenchFoodWait(object)) |wait| return wait;
-                    if (self.inspectDirectWorkbenchOutputWait(object, inspection)) |wait| return wait;
+                    if (self.inspectDirectWorkbenchFoodWait(direct.consumers.get(object))) |wait| return wait;
+                    if (self.inspectDirectWorkbenchFoodWait(direct.producers.get(object))) |wait| return wait;
                 }
                 continue;
             }
@@ -3716,52 +3673,22 @@ pub const WorldDataService = struct {
             }
         }
         if (object.kind == .construction and self.inspectionDeliveryRoom()) {
-            if (self.inspectDirectWorkbenchFoodWait(object)) |wait| return wait;
-            if (self.inspectConstructionFoodWait(object, inspection)) |shortage| return .{ .kind = .construction, .shortage = shortage };
+            if (self.inspectDirectWorkbenchFoodWait(direct.consumers.get(object))) |wait| return wait;
+            return self.inspectConstructionFoodWait(object, inspection);
         }
         return null;
     }
 
-    fn inspectDirectWorkbenchFoodWait(self: *const WorldDataService, object: warehouse_state.Identity) ?FoodWait {
-        const waiting = self.direct_workbench_shortfalls.get(object) orelse return null;
+    fn inspectDirectWorkbenchFoodWait(self: *const WorldDataService, shortage: ?direct_workbench_scheduler.Shortfall) ?FoodWait {
+        const waiting = shortage orelse return null;
         const source = self.directWorkbenchFoodSource(waiting.offer.source) orelse return null;
         if (!self.directWorkbenchDemand(source, waiting.offer)) return null;
-        return self.inspectDirectWorkbenchPayment(source, waiting);
-    }
-
-    fn inspectDirectWorkbenchOutputWait(self: *const WorldDataService, object: warehouse_state.Identity, inspection: *FoodWaitInspection) ?FoodWait {
-        const waiters = self.direct_workbench_shortfalls.sources.get(object) orelse return null;
-        const source = self.directWorkbenchFoodSource(object) orelse return null;
-        var node = waiters.first;
-        if (inspection.direct_output_next) |consumer| {
-            if (self.direct_workbench_shortfalls.consumers.get(consumer)) |entry| {
-                if (entry.reason.offer.source.eql(object)) node = &entry.source_node;
-            }
-        }
-        // All candidates pay at this producer. The largest eligible fee in
-        // this slice is sufficient for one inspection of its current supply.
-        var candidate: ?direct_workbench_scheduler.Shortfall = null;
-        const start = node;
-        for (0..128) |_| {
-            const current = node orelse break;
-            node = current.next;
-            const entry: *const DirectWorkbenchShortfalls.Entry = @fieldParentPtr("source_node", current);
-            const reason = entry.reason;
-            if (candidate != null and candidate.?.food_cost >= reason.food_cost) continue;
-            if (self.directWorkbenchDemand(source, reason.offer)) candidate = reason;
-        }
-        if (candidate) |reason| if (self.inspectDirectWorkbenchPayment(source, reason)) |wait| {
-            inspection.direct_output_next = directWorkbenchWaitConsumer(start);
-            return wait;
+        const cost = directWorkbenchFoodCost(waiting.offer, waiting.food_cost);
+        return .{
+            .kind = if (waiting.offer.request.target == .site_cell) .construction else .workbench_direct,
+            .shortage = self.inspectDirectWorkbenchPayment(source, cost) orelse return null,
+            .from_workbench = true,
         };
-        inspection.direct_output_next = directWorkbenchWaitConsumer(node);
-        return null;
-    }
-
-    fn directWorkbenchWaitConsumer(node: ?*std.DoublyLinkedList.Node) ?warehouse_state.Identity {
-        const current = node orelse return null;
-        const entry: *const DirectWorkbenchShortfalls.Entry = @fieldParentPtr("source_node", current);
-        return entry.reason.offer.request.object;
     }
 
     fn directWorkbenchFoodSource(self: *const WorldDataService, object: warehouse_state.Identity) ?*const workbench.Entry {
@@ -3783,23 +3710,21 @@ pub const WorldDataService = struct {
             },
             .site_cell => |index| {
                 const target = self.constructionAdmissionTarget(offer.request.object, index) catch return false;
-                return target.material == offer.material;
+                if (target.material != offer.material) return false;
+                const instance = self.worker_state.blueprints.instances.get(offer.request.object.id) orelse return false;
+                const coords, _ = world_module.splitBlockCoords(target.cell);
+                return self.construction_opportunities.targetHasDirectSupport(instance, index, self.layout.encodeChunkCoords(coords));
             },
         }
     }
 
-    fn inspectDirectWorkbenchPayment(self: *const WorldDataService, source: *const workbench.Entry, waiting: direct_workbench_scheduler.Shortfall) ?FoodWait {
-        const cost = directWorkbenchFoodCost(waiting.offer, waiting.food_cost);
+    fn inspectDirectWorkbenchPayment(self: *const WorldDataService, source: *const workbench.Entry, cost: food_payment.Cost) ?food_payment.Shortage {
         const state = &self.worker_state;
-        const shortage: food_payment.Shortage = if (state.test_food_fixture) fixture: {
+        if (state.test_food_fixture) {
             if (state.workbench_food.canPay(cost.total())) return null;
-            break :fixture .{ .cost = cost, .available = state.workbench_food.limited };
-        } else food_payment.currentShortage(&state.warehouses, &state.gatherers, state.time, .point(source.record.geometry.middle), cost, null) orelse return null;
-        return .{
-            .kind = if (waiting.offer.request.target == .site_cell) .construction else .workbench_direct,
-            .shortage = shortage,
-            .from_workbench = true,
-        };
+            return .{ .cost = cost, .available = state.workbench_food.limited };
+        }
+        return food_payment.currentShortage(&state.warehouses, &state.gatherers, state.time, .point(source.record.geometry.middle), cost, null);
     }
 
     fn directWorkbenchFoodCost(offer: direct_workbench_allocation.Offer, total: u64) food_payment.Cost {
@@ -3807,7 +3732,7 @@ pub const WorldDataService = struct {
         return .{ .labor = mounting, .delivery = total - mounting };
     }
 
-    fn inspectConstructionFoodWait(self: *const WorldDataService, object: warehouse_state.Identity, inspection: *FoodWaitInspection) ?food_payment.Shortage {
+    fn inspectConstructionFoodWait(self: *const WorldDataService, object: warehouse_state.Identity, inspection: *FoodWaitInspection) ?FoodWait {
         const state = &self.worker_state;
         const instance = state.blueprints.instances.get(object.id) orelse return null;
         if (!instance.active or instance.phase != .building or instance.lifetime != object.lifetime) return null;
@@ -3816,33 +3741,98 @@ pub const WorldDataService = struct {
         if (inspection.site == null or !inspection.site.?.eql(object)) {
             inspection.site = object;
             inspection.construction = .{};
+            inspection.construction_producers = null;
         }
+        const payers = self.direct_workbench_shortfalls.construction_payers.getPtr(object);
         for (0..128) |_| {
             const before = inspection.construction;
-            const job = switch (self.construction_opportunities.stepFoodWait(object, &inspection.construction)) {
+            const job = switch (self.construction_opportunities.stepFoodWait(object, &inspection.construction, payers)) {
                 .pending => continue,
                 .done => {
                     inspection.construction = .{};
+                    inspection.construction_producers = null;
                     return null;
                 },
                 .candidate => |candidate| candidate,
             };
-            const source = state.warehouses.get(job.source) orelse continue;
-            if (!source.enabled or source.material != job.material or source.stock == 0) continue;
             const cell = blueprint_runtime.worldCell(self.layout, instance.origin, definition.size, instance.rotation, blueprint.cellAtIndex(definition.size, job.index)) orelse continue;
             const target = state.blueprints.targetAt(cell) orelse continue;
             if (target.instance_id != instance.id or target.cell_index != job.index or target.material != job.material or
                 state.warehouses.construction_work.claimed(object, job.index)) continue;
-            const pickup = supply_geometry.bestPickup(state.warehouses.world_size, cell, source.geometry) catch continue;
-            const shape: food_coverage.Shape = .warehouse(state.warehouses.world_size, source.geometry);
-            const cost: food_payment.Cost = .{ .labor = construction_jobs.installation_food, .delivery = pickup.haul.food };
-            if (food_payment.currentShortage(&state.warehouses, &state.gatherers, state.time, shape, cost, null)) |reason| {
-                // Recheck the displayed target from its current queue position.
-                inspection.construction = before;
-                return reason;
+            const world_size = state.warehouses.world_size;
+            if (job.warehouse) |identity| warehouse: {
+                const source = state.warehouses.get(identity) orelse break :warehouse;
+                if (!source.enabled or source.material != job.material or source.stock == 0) break :warehouse;
+                const pickup = supply_geometry.bestPickup(world_size, cell, source.geometry) catch break :warehouse;
+                const shape: food_coverage.Shape = .warehouse(world_size, source.geometry);
+                const cost: food_payment.Cost = .{ .labor = construction_jobs.installation_food, .delivery = pickup.haul.food };
+                if (food_payment.currentShortage(&state.warehouses, &state.gatherers, state.time, shape, cost, null)) |reason| {
+                    // Recheck the displayed target from its current queue position.
+                    inspection.construction = before;
+                    return .{ .kind = .construction, .shortage = reason };
+                }
+            }
+            if (job.workbench) |identity| {
+                const candidate: construction_scheduler.DirectCandidate = .{
+                    .site = object,
+                    .cell_index = job.index,
+                    .cell = cell,
+                    .bounds = .{ .min = instance.origin, .size = blueprint.rotatedSize(definition.size, instance.rotation) },
+                    .material = job.material,
+                };
+                switch (self.stepConstructionPayerInspection(inspection, candidate, identity)) {
+                    .pending => inspection.construction = before,
+                    .done => {},
+                    .shortage => |reason| {
+                        inspection.construction = before;
+                        return .{ .kind = .construction, .shortage = reason, .from_workbench = true };
+                    },
+                }
             }
         }
         return null;
+    }
+
+    const ConstructionPayerInspection = union(enum) { pending, done, shortage: food_payment.Shortage };
+
+    fn stepConstructionPayerInspection(self: *const WorldDataService, inspection: *FoodWaitInspection, candidate: construction_scheduler.DirectCandidate, remembered: warehouse_state.Identity) ConstructionPayerInspection {
+        if (self.inspectConstructionPayer(candidate, remembered)) |result| {
+            inspection.construction_producers = null;
+            return result;
+        }
+        const index = if (self.direct_workbench.index) |*index| index else return .done;
+        if (inspection.construction_producers == null or !std.meta.eql(inspection.construction_producers.?.query.site, candidate)) {
+            inspection.construction_producers = .{ .query = .init(index, candidate) };
+        }
+        const search = &inspection.construction_producers.?;
+        if (search.selected) |identity| {
+            if (self.inspectConstructionPayer(candidate, identity)) |result| return result;
+            search.selected = null;
+        }
+        // A cached payer can stop or run out of this material while the cell
+        // stays parked. Reuse the supplier index without waking the scheduler.
+        switch (search.query.step(index)) {
+            .pending => {},
+            .invalidated => search.query = .init(index, candidate),
+            .done => {
+                inspection.construction_producers = null;
+                return .done;
+            },
+            .candidate => |producer| if (self.inspectConstructionPayer(candidate, producer.bench.identity)) |result| {
+                search.selected = producer.bench.identity;
+                return result;
+            },
+        }
+        return .pending;
+    }
+
+    fn inspectConstructionPayer(self: *const WorldDataService, candidate: construction_scheduler.DirectCandidate, identity: warehouse_state.Identity) ?ConstructionPayerInspection {
+        const source = self.directWorkbenchFoodSource(identity) orelse return null;
+        if (source.record.production.output.count(candidate.material) == 0) return null;
+        const world = self.worker_state.warehouses.world_size;
+        const route = direct_workbench_geometry.siteRoute(world, source.record.geometry, .init(world[0], candidate.bounds), candidate.cell) catch return null;
+        const cost: food_payment.Cost = .{ .labor = construction_jobs.installation_food, .delivery = route.travel.haul.food };
+        return if (self.inspectDirectWorkbenchPayment(source, cost)) |reason| .{ .shortage = reason } else .done;
     }
 
     fn inspectionDeliveryRoom(self: *const WorldDataService) bool {
@@ -3998,14 +3988,18 @@ pub const WorldDataService = struct {
         self.food_freight_schedule.basketChanged(self.worker_state.liveAllocator(self.allocator), id, position) catch |err| self.invalidateFoodFreightIndex(err);
     }
 
-    fn foodSourceChanged(self: *WorldDataService, source: food_coverage.Shape, replenished: bool) void {
-        if (self.worker_state.test_food_fixture) return;
-        if (self.quarry_scheduling == .automatic) {
+    fn directWorkbenchPayerChanged(self: *WorldDataService, source: food_coverage.Shape) void {
+        if (self.quarry_scheduling == .automatic and !self.worker_state.test_food_fixture) {
             self.direct_workbench.payerChanged(self.worker_state.liveAllocator(self.allocator), source) catch |err| {
                 self.direct_workbench.fixtureFoodChanged();
                 self.deferDirectWorkbenchRetry(err);
             };
         }
+    }
+
+    fn foodSourceChanged(self: *WorldDataService, source: food_coverage.Shape, replenished: bool) void {
+        if (self.worker_state.test_food_fixture) return;
+        self.directWorkbenchPayerChanged(source);
         if (self.foodFreightEnabled() and !self.food_freight_index_invalid) {
             self.food_freight_schedule.payerChanged(self.worker_state.liveAllocator(self.allocator), source) catch |err| self.invalidateFoodFreightIndex(err);
         }
@@ -4989,7 +4983,10 @@ pub const WorldDataService = struct {
         self.lifecycle.unsaved_work = true;
         self.refreshWorkbenchStart(entry);
         const identity = self.workbenchFoodIdentity(entry.record.id);
-        if (next.output.len == 0) self.forgetFoodWork(.{ .object = identity, .kind = .workbench_outbound });
+        if (next.output.len == 0) {
+            self.forgetFoodWork(.{ .object = identity, .kind = .workbench_outbound });
+            _ = self.direct_workbench_shortfalls.producers.remove(identity);
+        }
         const wants_input = if (next.recipe) |recipe| wants: {
             for (recipe.recipe().inputs) |input| if (next.demand(entry.record.phase == .enabled, input.material) != 0) break :wants true;
             break :wants false;
@@ -5283,8 +5280,16 @@ pub const WorldDataService = struct {
         self.foodSourceChanged(.point(position), increased);
     }
 
+    fn gathererConfigurationChanged(raw: *anyopaque, position: [3]u32) void {
+        gathererChanged(raw, position);
+        const self: *WorldDataService = @ptrCast(@alignCast(raw));
+        // A changed harvest rate can move an unpaid comparison's next
+        // funding boundary even when the basket's current units agree.
+        self.directWorkbenchPayerChanged(.point(position));
+    }
+
     fn gathererNotification(self: *WorldDataService) gatherer.Changed {
-        return .{ .context = self, .changed = gathererChanged, .food_changed = gathererFoodChanged };
+        return .{ .context = self, .changed = gathererConfigurationChanged, .food_changed = gathererFoodChanged };
     }
 
     fn gathererDeadlinesReady(self: *const WorldDataService) bool {
@@ -7629,8 +7634,8 @@ pub const WorldDataService = struct {
                 if (state.workbench_food.canPay(food_cost)) return null;
                 return .{ .offer = offer, .food_cost = food_cost, .available = state.workbench_food.limited };
             }
-            const reason = food_payment.currentShortage(&state.warehouses, &state.gatherers, state.time, location, directWorkbenchFoodCost(offer, food_cost), null) orelse return null;
-            return .{ .offer = offer, .food_cost = food_cost, .available = reason.available };
+            const reason = food_payment.shortageUntilNextHarvest(&state.warehouses, &state.gatherers, state.time, location, directWorkbenchFoodCost(offer, food_cost)) orelse return null;
+            return .{ .offer = offer, .food_cost = food_cost, .available = reason.shortage.available, .next_increase = reason.next_increase };
         }
 
         pub fn dispatch(self: *WorldDataService, offer: direct_workbench_allocation.Offer) workbench_freight_scheduler.Attempt {
@@ -7643,12 +7648,29 @@ pub const WorldDataService = struct {
             return .accepted;
         }
 
-        pub fn noteShortfall(self: *WorldDataService, consumer: warehouse_state.Identity, shortage: ?direct_workbench_scheduler.Shortfall) !void {
+        pub fn noteShortfall(self: *WorldDataService, object: warehouse_state.Identity, side: direct_workbench_discovery.Side, shortage: ?direct_workbench_scheduler.Shortfall) !void {
             const live = self.worker_state.liveAllocator(self.allocator);
+            const shortfalls = if (side == .input) &self.direct_workbench_shortfalls.consumers else &self.direct_workbench_shortfalls.producers;
             if (shortage) |reason| {
-                try self.direct_workbench_shortfalls.put(live, consumer, reason);
-                if (!self.worker_state.test_food_fixture) try self.food_turns.remember(live, .{ .object = consumer, .kind = .workbench_direct });
-            } else self.direct_workbench_shortfalls.remove(live, consumer);
+                try shortfalls.put(live, object, reason);
+                if (side == .input and object.kind == .construction) {
+                    const payers = try self.direct_workbench_shortfalls.construction_payers.getOrPut(live, object);
+                    if (!payers.found_existing) payers.value_ptr.* = .{};
+                    payers.value_ptr.put(reason.offer.material, reason.offer.source.id);
+                }
+                if (side == .input and !self.worker_state.test_food_fixture) try self.food_turns.remember(live, .{ .object = object, .kind = .workbench_direct });
+            } else {
+                if (side == .output) {
+                    // The site can park this cell and compare another while
+                    // this producer's own shipment still waits for food.
+                    if (shortfalls.get(object)) |prior| if (prior.offer.request.target == .site_cell) {
+                        if (self.directWorkbenchFoodSource(object)) |source| {
+                            if (self.directWorkbenchDemand(source, prior.offer)) return;
+                        }
+                    };
+                }
+                _ = shortfalls.remove(object);
+            }
         }
 
         pub fn wakeFallback(self: *WorldDataService, object: warehouse_state.Identity, side: direct_workbench_discovery.Side, material: rules.BlockType) void {
@@ -8353,6 +8375,7 @@ pub const WorldDataService = struct {
 
         pub fn remove(self: *WorldDataService, site: warehouse_state.Identity) void {
             self.direct_workbench.removeConstruction(self.worker_state.liveAllocator(self.allocator), site);
+            _ = self.direct_workbench_shortfalls.construction_payers.remove(site);
             self.forgetFoodWork(.{ .object = site, .kind = .workbench_direct });
         }
     };
@@ -10241,9 +10264,10 @@ pub const WorldDataService = struct {
     }
 
     fn clearDirectConstructionShortfall(self: *WorldDataService, site: warehouse_state.Identity, index: u32) void {
-        const waiting = self.direct_workbench_shortfalls.get(site) orelse return;
+        const shortfalls = &self.direct_workbench_shortfalls.consumers;
+        const waiting = shortfalls.get(site) orelse return;
         if (waiting.offer.request.target == .site_cell and waiting.offer.request.target.site_cell == index) {
-            self.direct_workbench_shortfalls.remove(self.worker_state.liveAllocator(self.allocator), site);
+            _ = shortfalls.remove(site);
         }
     }
 
@@ -27593,6 +27617,7 @@ pub const DirectDeliveryWorkloadBenchmark = if (@import("builtin").is_test) stru
         warehouse_rebalance: u64 = 0,
         completed: u64 = 0,
         freight_previews: u64 = 0,
+        earliest_dispatch_ms: ?u64 = null,
         max_arrival_late_ms: u64 = 0,
         turn_histogram: [32]u64 = @splat(0),
         turns: u64 = 0,
@@ -27600,6 +27625,9 @@ pub const DirectDeliveryWorkloadBenchmark = if (@import("builtin").is_test) stru
         max_queued_wakes: usize = 0,
 
         fn accepted(self: *Metrics, service: *const WorldDataService, delivery: @import("warehouse_deliveries.zig").Delivery) void {
+            if (delivery.timedHaulSchedule()) |schedule| {
+                self.earliest_dispatch_ms = @min(self.earliest_dispatch_ms orelse schedule.dispatch_ms, schedule.dispatch_ms);
+            }
             switch (delivery.work) {
                 .direct_workbench_haul => |schedule| {
                     if (std.mem.indexOfScalar(u64, &self.distant_receivers, delivery.intent.destination.id)) |index| {
@@ -27648,6 +27676,7 @@ pub const DirectDeliveryWorkloadBenchmark = if (@import("builtin").is_test) stru
             self.turns = 0;
             self.max_turn_ns = 0;
             self.max_queued_wakes = 0;
+            self.earliest_dispatch_ms = null;
             self.max_arrival_late_ms = 0;
         }
     };
@@ -27663,6 +27692,18 @@ pub const DirectDeliveryWorkloadBenchmark = if (@import("builtin").is_test) stru
     pub fn queuedWakes(service: *const WorldDataService) usize {
         const direct = &service.direct_workbench;
         return direct.pending.count() + direct.payer_pending.count() + direct.site_pending.count();
+    }
+
+    pub fn advanceForRelease(service: *WorldDataService, at: world_clock.Time) !void {
+        try service.advanceTo(at);
+        service.admitPendingClock();
+        try std.testing.expectEqual(at, service.worker_state.time);
+        const metrics = service.test_direct_workload.?;
+        if (!metrics.warehouse_only) {
+            try std.testing.expectEqual(0, metrics.distant_finishes[0]);
+            const next = service.worker_state.warehouses.haul_work.peek() orelse return error.MissingPaidDistantTrip;
+            try std.testing.expectEqual(at.milliseconds, next.at);
+        }
     }
 
     pub fn bench(service: *WorldDataService, id: u64, middle: [3]u32, recipe: workbench_production.RecipeId, output: rules.BlockType, output_count: u8) !void {
@@ -39301,7 +39342,9 @@ test "direct construction pays the full 110 food at the sender before claiming t
     const site = try DirectConstructionAuthorityTest.site(&f, origin, &.{.planks});
     state.test_food_fixture = false;
     const source = try T.bench(service, .{ 22, 29, 130 }, .planks, false);
+    const alternate = try T.bench(service, .{ 84, 30, 130 }, .planks, false);
     try DirectWorkbenchAuthorityTest.stockOutput(service, source, .planks, 1);
+    try DirectWorkbenchAuthorityTest.stockOutput(service, alternate, .planks, 1);
     const payer = try T.foodWarehouse(&f, .{ 19, 26, 130 });
     try T.deposit(service, payer, 109);
     try T.runToIdle(service);
@@ -39317,12 +39360,37 @@ test "direct construction pays the full 110 food at the sender before claiming t
     try std.testing.expectEqual(109, T.stock(service, payer));
     const shortage = f.inspectFoodWait(site) orelse return error.MissingDirectConstructionShortage;
     const producer = service.workbenchFoodIdentity(source.id);
+    const alternate_producer = service.workbenchFoodIdentity(alternate.id);
     try std.testing.expectEqual(shortage, f.inspectFoodWait(producer).?);
+    const alternate_wait = f.inspectFoodWait(alternate_producer) orelse return error.MissingAlternateConstructionShortage;
+    try std.testing.expectEqual(.construction, alternate_wait.kind);
+    try std.testing.expectEqual(0, alternate_wait.shortage.available);
+    try std.testing.expect(alternate_wait.shortage.cost.delivery > shortage.shortage.cost.delivery);
     try std.testing.expectEqual(.construction, shortage.kind);
     try std.testing.expect(shortage.from_workbench);
     try std.testing.expectEqual(90, shortage.shortage.cost.delivery);
     try std.testing.expectEqual(20, shortage.shortage.cost.labor);
     try std.testing.expectEqual(109, shortage.shortage.available);
+
+    try service.trySetWorkbenchEnabled(source, false);
+    try T.runToIdle(service);
+    try std.testing.expectEqual(alternate_wait, f.inspectFoodWait(site) orelse return error.MissingShortageAfterProducerStopped);
+    try service.trySetWorkbenchEnabled(source, true);
+    try T.runToIdle(service);
+    try std.testing.expectEqual(shortage, f.inspectFoodWait(site).?);
+
+    const entry = try service.activeWorkbench(source);
+    var mixed = entry.record.production;
+    mixed.output.materials[1] = .basket;
+    mixed.output.len = 2;
+    service.commitWorkbenchProduction(entry, mixed);
+    try std.testing.expectEqual(.planks, try service.tryTakeWorkbenchOutput(source, 0));
+    try std.testing.expectEqualSlices(rules.BlockType, &.{.basket}, entry.record.production.output.items());
+    try T.runToIdle(service);
+    try std.testing.expectEqual(alternate_wait, f.inspectFoodWait(site) orelse return error.MissingShortageAfterOutputTaken);
+    try DirectWorkbenchAuthorityTest.stockOutput(service, source, .planks, 1);
+    try T.runToIdle(service);
+    try std.testing.expectEqual(shortage, f.inspectFoodWait(site).?);
 
     try T.deposit(service, payer, 1);
     try std.testing.expectEqual(110, T.stock(service, payer));
@@ -39338,6 +39406,7 @@ test "direct construction pays the full 110 food at the sender before claiming t
     try std.testing.expectEqual(1000, production.next_outbound.milliseconds);
     try std.testing.expectEqual(site, service.direct_workbench.benches.get(source_object).?.rotation.last.?);
     try std.testing.expectEqual(null, f.inspectFoodWait(site));
+    try std.testing.expectEqual(null, f.inspectFoodWait(alternate_producer));
 
     const warehouse = try WorkbenchFreightTest.warehouse(service, .{ 42, 35, 135 }, .planks, .normal, 1);
     try std.testing.expectError(error.TargetClaimed, service.tryStartConstructionJob(.{ .id = 2, .source = warehouse, .site = site, .cell_index = 0 }));
@@ -39351,6 +39420,62 @@ test "direct construction pays the full 110 food at the sender before claiming t
     try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.planks)), service.players.get(1).?.inventory);
     try std.testing.expectEqual(.constraint_violation, f.client.pending.responses.items[0].operation.?.status);
     try std.testing.expectEqual(.none, state.blueprints.physicalAt(origin).material);
+}
+
+test "direct construction food inspection retains both producers for different cells of one site" {
+    const T = LocalWorkerFoodTest;
+    const D = DirectWorkbenchAuthorityTest;
+    const origin: [3]u32 = .{ 40, 30, 135 };
+    var f: WarehouseAuthorityFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state;
+    state.persistence_service = service;
+    state.test_food_fixture = false;
+    service.construction_opportunities = try .init(service.allocator, 8);
+    defer service.construction_opportunities.deinit(service.allocator);
+    const site = try DirectConstructionAuthorityTest.site(&f, origin, &.{ .basket, .planks });
+    // The bench can still deliver baskets after selecting a log-consuming recipe.
+    const baskets = try T.bench(service, .{ 22, 29, 130 }, .toolbox, false);
+    const planks = try T.bench(service, .{ 78, 45, 131 }, .planks, false);
+    try D.stockOutput(service, baskets, .basket, 1);
+    try D.stockOutput(service, planks, .planks, 1);
+    try T.runToIdle(service);
+    try std.testing.expectEqual(0, state.warehouses.delivery_state.records.count());
+    try std.testing.expectEqual(1, service.direct_workbench_shortfalls.consumers.get(site).?.offer.request.target.site_cell);
+
+    const basket_source = service.workbenchFoodIdentity(baskets.id);
+    const plank_source = service.workbenchFoodIdentity(planks.id);
+    const basket_wait = f.inspectFoodWait(basket_source) orelse return error.MissingBasketConstructionShortage;
+    const plank_wait = f.inspectFoodWait(plank_source) orelse return error.MissingPlankConstructionShortage;
+    try std.testing.expectEqual(.construction, basket_wait.kind);
+    try std.testing.expectEqual(.construction, plank_wait.kind);
+    try std.testing.expectEqual(0, basket_wait.shortage.available);
+    try std.testing.expectEqual(0, plank_wait.shortage.available);
+
+    const support: [3]u32 = .{ origin[0], origin[1], origin[2] - 1 };
+    try WorkbenchTest.raw(state, support, .remove);
+    service.wakeConstructionNeighbors(support);
+    try std.testing.expectEqual(null, f.inspectFoodWait(basket_source));
+    try std.testing.expectEqual(plank_wait, f.inspectFoodWait(plank_source).?);
+    try T.runToIdle(service);
+    try std.testing.expectEqual(null, f.inspectFoodWait(basket_source));
+    try std.testing.expectEqual(plank_wait, f.inspectFoodWait(plank_source).?);
+
+    try seedQuarrySupportCell(service, support, .stone, false);
+    service.wakeConstructionNeighbors(support);
+    try T.runToIdle(service);
+    try std.testing.expectEqual(basket_wait, f.inspectFoodWait(basket_source).?);
+    try std.testing.expectEqual(plank_wait, f.inspectFoodWait(plank_source).?);
+
+    const displayed = service.direct_workbench_shortfalls.consumers.get(site).?.offer.request.target.site_cell;
+    const displayed_support: [3]u32 = .{ origin[0] + displayed, origin[1], origin[2] - 1 };
+    const remaining_wait = if (displayed == 0) plank_wait else basket_wait;
+    try WorkbenchTest.raw(state, displayed_support, .remove);
+    service.wakeConstructionNeighbors(displayed_support);
+    try T.runToIdle(service);
+    try std.testing.expectEqual(remaining_wait, f.inspectFoodWait(site) orelse return error.MissingRemainingConstructionShortage);
 }
 
 test "direct construction wakes a cell that waited for warehouse haul food" {
@@ -39989,6 +40114,67 @@ test "direct workbench freight reopens a failed funded comparison before warehou
     try std.testing.expectEqual(1, state.warehouses.get(warehouse).?.stock);
 }
 
+test "direct workbench harvest at the next clock cut reopens the faster supplier before fallback" {
+    const T = LocalWorkerFoodTest;
+    const D = DirectWorkbenchAuthorityTest;
+    var fixture: WarehouseAuthorityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const state = &service.worker_state;
+    state.test_food_fixture = false;
+    state.time = .{ .milliseconds = 7 };
+    const slower = try T.bench(service, .{ 32, 50, 113 }, .planks, false);
+    const faster = try T.bench(service, .{ 80, 50, 113 }, .planks, false);
+    const receiver = try T.bench(service, .{ 73, 50, 113 }, .pallets, false);
+    const other = try T.bench(service, .{ 95, 50, 113 }, .pallets, false);
+    const basket = try T.basket(service, .{ 134, 48, 113 }, 0, false);
+    const harvest = state.gatherers.nextDeadline() orelse return error.ExpectedHarvest;
+    state.time = .{ .milliseconds = harvest.milliseconds - 1, .sub_ms_ns = harvest.sub_ms_ns };
+    try std.testing.expectEqual(food_items.Tick.at(harvest), food_items.Tick.at(state.time));
+    const contributor = try T.foodWarehouse(&fixture, .{ 10, 58, 113 });
+    try T.deposit(service, contributor, 500);
+    try D.stockOutput(service, slower, .planks, 1);
+    try D.stockOutput(service, faster, .planks, 1);
+    const fast = try D.offer(service, faster, receiver, .planks);
+    const slow = try D.offer(service, slower, receiver, .planks);
+    try std.testing.expect(fast.travel_ms < slow.travel_ms);
+
+    const one: quarry_scheduler.Budget = .{ .examinations = 1, .starts = 1 };
+    const receiver_object = service.workbenchFoodIdentity(receiver.id);
+    const other_object = service.workbenchFoodIdentity(other.id);
+    service.collecting_food_offers = true;
+    defer service.collecting_food_offers = false;
+    for (0..512) |_| {
+        if (service.food_turns.get(receiver_object) != null) break;
+        service.processDirectWorkbenchScheduling(one);
+    }
+    try std.testing.expectEqual(.workbench_direct, service.food_turns.get(receiver_object).?.kind);
+    const scope = service.direct_workbench.owner.get(.{ .identity = receiver_object, .side = .input }).?;
+    try std.testing.expectEqualDeep(harvest, scope.payment_valid_until.?);
+    try std.testing.expectEqual(slow, scope.round.requestDecision(slow.request).direct);
+    try std.testing.expect(WorldDataService.directWorkbenchInputFallback(service, other_object, .planks));
+
+    state.time = harvest;
+    // The next scheduler examination can admit this clock cut before a
+    // separately budgeted harvest settlement publishes any payer change.
+    try std.testing.expectEqual(0, state.gatherers.get(basket).?.units.count());
+    try std.testing.expectEqual(food_items.units_per_crate, state.gatherers.get(basket).?.foodUnits(harvest).count());
+    try std.testing.expect(!WorldDataService.directWorkbenchInputFallback(service, other_object, .planks));
+    service.finishFoodSchedulingPass(null);
+    for (0..1024) |_| {
+        if (state.warehouses.delivery_state.records.count() != 0) break;
+        const previous = service.food_admitted;
+        service.processDirectWorkbenchScheduling(one);
+        service.finishFoodSchedulingPass(previous);
+    }
+    const delivery = state.warehouses.delivery_state.records.get(1) orelse return error.MissingDelivery;
+    try std.testing.expect(delivery.work == .direct_workbench_haul);
+    try std.testing.expectEqual(faster.id, delivery.intent.source.id);
+    try std.testing.expectEqual(receiver.id, delivery.intent.destination.id);
+    try std.testing.expectEqual(500, T.stock(service, contributor));
+}
+
 test "direct workbench food shortage is local and parks until a relevant input or payer changes" {
     const T = LocalWorkerFoodTest;
     const D = DirectWorkbenchAuthorityTest;
@@ -40057,9 +40243,55 @@ test "direct workbench food inspection skips a filled recipient and a missing pr
     try std.testing.expect(far_wait.shortage.cost.total() > near_wait.shortage.cost.total());
     try std.testing.expectEqual(far_wait, fixture.inspectFoodWait(producer).?);
     try service.tryDepositWorkbenchInput(far, .planks);
+    try std.testing.expectEqual(null, fixture.inspectFoodWait(producer));
+    try T.runToIdle(service);
     try std.testing.expectEqual(near_wait, fixture.inspectFoodWait(producer).?);
     try std.testing.expectEqual(.planks, try service.tryTakeWorkbenchOutput(source, 0));
     try std.testing.expectEqual(null, fixture.inspectFoodWait(producer));
+}
+
+test "direct workbench food inspection reports both producers waiting for one input" {
+    const T = LocalWorkerFoodTest;
+    const D = DirectWorkbenchAuthorityTest;
+    var fixture: WarehouseAuthorityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    service.worker_state.test_food_fixture = false;
+    const near = try T.bench(service, .{ 24, 40, 113 }, .planks, false);
+    const far = try T.bench(service, .{ 84, 40, 113 }, .planks, false);
+    const receiver = try T.bench(service, .{ 42, 40, 113 }, .pallets, false);
+    const payer = try T.foodWarehouse(&fixture, .{ 5, 40, 113 });
+    try D.stockOutput(service, near, .planks, 1);
+    try D.stockOutput(service, far, .planks, 1);
+    try T.runToIdle(service);
+
+    const first = service.workbenchFoodIdentity(near.id);
+    const second = service.workbenchFoodIdentity(far.id);
+    const input = service.workbenchFoodIdentity(receiver.id);
+    const waiting_near = fixture.inspectFoodWait(first) orelse return error.MissingNearProducerShortage;
+    const waiting_far = fixture.inspectFoodWait(second) orelse return error.MissingFarProducerShortage;
+    try std.testing.expectEqual(waiting_near, fixture.inspectFoodWait(input).?);
+    try std.testing.expect(waiting_near.shortage.cost.total() < waiting_far.shortage.cost.total());
+    try std.testing.expectEqual(0, waiting_near.shortage.available);
+    try std.testing.expectEqual(0, waiting_far.shortage.available);
+    try std.testing.expectEqual(1, service.direct_workbench_shortfalls.consumers.count());
+    try std.testing.expectEqual(2, service.direct_workbench_shortfalls.producers.count());
+
+    try service.tryDepositWorkbenchInput(receiver, .planks);
+    try std.testing.expectEqual(null, fixture.inspectFoodWait(first));
+    try std.testing.expectEqual(null, fixture.inspectFoodWait(second));
+    try service.trySetWorkbenchEnabled(receiver, false);
+    try std.testing.expectEqual(.planks, try service.tryTakeWorkbenchInput(receiver, 0));
+    try service.trySetWorkbenchEnabled(receiver, true);
+    try T.runToIdle(service);
+
+    try T.deposit(service, payer, @intCast(waiting_near.shortage.cost.total()));
+    try std.testing.expectEqual(null, fixture.inspectFoodWait(first));
+    try std.testing.expectEqual(waiting_far, fixture.inspectFoodWait(second).?);
+    try T.runToIdle(service);
+    try std.testing.expectEqual(null, fixture.inspectFoodWait(second));
+    try std.testing.expectEqual(1, (try service.activeWorkbench(receiver)).record.production.inbound.len);
 }
 
 test "local worker food pays a real batch from warehouse then near and stopped baskets" {

@@ -90,6 +90,7 @@ const Cut = struct {
     watch_locations: usize = 0,
     payer_rows: usize = 0,
     shortfalls: usize = 0,
+    producer_shortfalls: usize = 0,
     spatial_epochs: usize = 0,
     queued: usize = 0,
     steps: u64 = 0,
@@ -112,6 +113,7 @@ const Cut = struct {
             .watch_locations = service.food_availability.locations.count(),
             .payer_rows = scheduler.payer_rows.count(),
             .shortfalls = service.direct_workbench_shortfalls.consumers.count(),
+            .producer_shortfalls = service.direct_workbench_shortfalls.producers.count(),
             .spatial_epochs = scheduler.spatial.count(),
             .queued = Fixture.queuedWakes(service),
             .steps = scheduler.stats.examinations,
@@ -201,6 +203,17 @@ const Workload = struct {
     }
 };
 
+const ControlledRelease = struct {
+    workload: *Workload,
+    at: Time,
+
+    fn run(service: *Service, release: ControlledRelease) !void {
+        // Keep the due distant handover and the dense wake in the next worker turn.
+        try Fixture.advanceForRelease(service, release.at);
+        try Workload.release(service, release.workload);
+    }
+};
+
 fn percentile95(before: Cut, after: Cut) u64 {
     const target = (after.m.turns - before.m.turns) * 95;
     var seen: u64 = 0;
@@ -220,7 +233,7 @@ fn report(phase: []const u8, started: Stamp, prior: Cut, cut: Cut, memory: *Budg
             " delivery_direct={d} direct_cement={d} warehouse_in={d} warehouse_out={d} warehouse_out_cement={d} rebalance={d} completed={d} live={d}" ++
             " steps={d} candidates={d} previews={d} payer_refs={d}" ++
             " warehouse_steps={d} freight_steps={d} warehouse_candidates={d} warehouse_previews={d} warehouse_wake_refs={d}" ++
-            " watches={d} payer_rows={d} shortfalls={d} spatial_epochs={d} queued={d} peak_queued={d}" ++
+            " watches={d} payer_rows={d} shortfalls={d} producer_shortfalls={d} spatial_epochs={d} queued={d} peak_queued={d}" ++
             " retained_bytes={d} peak_bytes={d} turns={d}\n",
         .{
             phase,
@@ -248,6 +261,7 @@ fn report(phase: []const u8, started: Stamp, prior: Cut, cut: Cut, memory: *Budg
             cut.watch_locations,
             cut.payer_rows,
             cut.shortfalls,
+            cut.producer_shortfalls,
             cut.spatial_epochs,
             cut.queued,
             cut.m.max_queued_wakes,
@@ -273,7 +287,7 @@ fn newWindow(cut: Cut) Cut {
     return result;
 }
 
-fn drive(layout: *const engine.WorldLayout, count: usize, scenario: Scenario, observed: bool) !void {
+fn drive(layout: *const engine.WorldLayout, count: usize, scenario: Scenario, observed: bool, followup_limit: i96) !void {
     var memory = Budget.init(std.heap.smp_allocator, std.math.maxInt(usize));
     defer if (memory.stats().used != 0) @panic("workload leaked service memory");
     var workload: Workload = .{
@@ -322,18 +336,21 @@ fn drive(layout: *const engine.WorldLayout, count: usize, scenario: Scenario, ob
     try std.testing.expectEqual(blocked.freight_examinations, idle.freight_examinations);
 
     const replenish_start = Stamp.now();
-    try onWorker(service, &workload, Workload.release);
-    // Release the paid sentinel handover into the same executor as the dense wake.
     const target = if (scenario == .warehouse_only) idle.time_ms else blocked.m.first_distant_arrival;
-    try service.advanceTo(.{ .milliseconds = target });
+    const release: ControlledRelease = .{ .workload = &workload, .at = .{ .milliseconds = target } };
+    try onWorker(service, release, ControlledRelease.run);
     const burst = try settle(service, target, observer, replenish_start.wall + phase_limit);
     report("replenish", replenish_start, newWindow(idle), burst, &memory, observer);
+    std.debug.print("release_ms={d} earliest_dispatch_ms={?d}\n", .{ target, burst.m.earliest_dispatch_ms });
+    if (burst.m.earliest_dispatch_ms) |earliest| try std.testing.expectEqual(target, earliest);
     if (scenario != .warehouse_only) {
         std.debug.print("distant paid_completed={d} new_starts={d} new_start_ms={d} dense_direct_before_new={d} steps_to_new={d}\n", .{
             burst.m.distant_finishes[0], burst.m.distant_starts[1], burst.m.distant_start_at[1], burst.m.distant_dense_starts[1], burst.m.distant_step[1] -| idle.steps,
         });
         try std.testing.expectEqual(1, burst.m.distant_finishes[0]);
         try std.testing.expectEqual(1, burst.m.distant_starts[1]);
+        try std.testing.expectEqual(target, burst.m.distant_start_at[1]);
+        try std.testing.expectEqual(0, burst.m.max_arrival_late_ms);
     }
     if (!burst.quiet) return;
     if (scenario == .direct) {
@@ -351,7 +368,7 @@ fn drive(layout: *const engine.WorldLayout, count: usize, scenario: Scenario, ob
     for (1..41) |second| {
         const next = target + second * 1000;
         try service.advanceTo(.{ .milliseconds = next });
-        drained = try settle(service, next, observer, drain_start.wall + phase_limit);
+        drained = try settle(service, next, observer, drain_start.wall + followup_limit);
         if (!drained.quiet) break;
     }
     report("followup", drain_start, newWindow(burst), drained, &memory, observer);
@@ -396,12 +413,16 @@ test "direct delivery service workload benchmark" {
     if (@import("builtin").mode != .fast) return error.ReleaseFastRequired;
     const layout = try engine.WorldLayout.init(.{ .size_in_chunks = .{ 32, 16, 8 } });
     if (options.live_competing_ms != 0) return realtime(&layout, 500, .competing, options.live_competing_ms);
+    if (options.observed_followup_ms != 0) {
+        const followup_limit = @as(i96, options.observed_followup_ms) * std.time.ns_per_ms;
+        return drive(&layout, 500, .competing, true, followup_limit);
+    }
     const sizes = [_]usize{ 20, 100, 500 };
     if (options.count != 0 and std.mem.indexOfScalar(usize, &sizes, options.count) == null) return error.InvalidWorkloadSize;
     for (sizes) |count| {
         if (options.count != 0 and options.count != count) continue;
         for ([_]bool{ false, true }) |observed| {
-            for ([_]Scenario{ .direct, .competing, .warehouse_only }) |scenario| try drive(&layout, count, scenario, observed);
+            for ([_]Scenario{ .direct, .competing, .warehouse_only }) |scenario| try drive(&layout, count, scenario, observed, phase_limit);
         }
     }
     if (options.count == 0 or options.count == 500) {

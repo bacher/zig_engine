@@ -129,6 +129,15 @@ pub const Record = struct {
         return projected.units;
     }
 
+    pub fn foodUntilNextIncrease(self: Record, now: Time) struct { units: food.Units, next_increase: ?Time } {
+        var projected = self;
+        projected.settle(now);
+        return .{
+            .units = projected.units,
+            .next_increase = if (projected.units.count() < food.units_per_crate) projected.deadline() else null,
+        };
+    }
+
     pub fn exportLoad(self: Record, now: Time) ?food.Crate {
         var projected = self;
         projected.settle(now);
