@@ -58,6 +58,7 @@ The subsystem documents describe the current implementation, extracted from exis
 | [Extraction zone specification](specs/features/resource-extraction-zones.md) | Quarry designation, automatic delivery, manual mining, streaming, and persistence. |
 | [Warehouse specification](specs/features/warehouses.md) | Pallet-storage behavior, implementation contracts, acceptance criteria, rendering choices and remaining validation. |
 | [Food specification](specs/features/food.md) | Gatherers, perishable stock, local NPC payment and food freight. See the [acceptance evidence](docs/validation/food.md) and [workload measurements](docs/food-workloads.md). |
+| [Direct workbench deliveries](specs/features/direct-workbench-deliveries.md) | Planned routes from workbench output to nearby workbenches and construction sites, with warehouse fallback. |
 | [Construction state ownership](specs/features/construction-state-ownership.md) | Core construction ownership and streaming implemented; spec partially complete pending broader performance validation. Warehouse integration extends the same state/capture boundary. Includes remaining follow-ups and evidence. |
 | [Packed blocks](docs/packed-blocks.md) | Reusable cube/irregular cargo rendering, collision, support and transfer contracts. |
 | [Multiblock structures](docs/multiblock-structures.md) | Shared vocabulary for registration, claims, lifecycle, and visual substitution. |
