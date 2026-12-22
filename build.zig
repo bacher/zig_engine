@@ -378,6 +378,20 @@ pub fn build(b: *std.Build) void {
     const run_construction_scheduler_tests = b.addRunArtifact(construction_scheduler_tests);
     b.step("test-construction-scheduler", "Run event-driven construction matching, wake and fairness tests").dependOn(&run_construction_scheduler_tests.step);
 
+    const direct_workbench_tests = b.addTest(.{
+        .filters = test_filters,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/voxel_app/direct_workbench_deliveries_tests.zig"),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    direct_workbench_tests.root_module.linkLibrary(voxel_engine_lib);
+    direct_workbench_tests.root_module.addImport("engine", voxel_engine_lib.root_module);
+    direct_workbench_tests.root_module.addImport("persistence_c", persistence_c.mod);
+    const run_direct_workbench_tests = b.addRunArtifact(direct_workbench_tests);
+    b.step("test-direct-workbench", "Run direct workbench geometry, discovery, rotation and allocation tests").dependOn(&run_direct_workbench_tests.step);
+
     const warehouse_client_tests = b.addTest(.{
         .filters = test_filters,
         .root_module = b.createModule(.{
@@ -813,6 +827,7 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_quarry_scheduler_tests.step);
     test_step.dependOn(&run_warehouse_haul_scheduler_tests.step);
     test_step.dependOn(&run_construction_scheduler_tests.step);
+    test_step.dependOn(&run_direct_workbench_tests.step);
     test_step.dependOn(&run_warehouse_client_tests.step);
     test_step.dependOn(&run_regional_job_client_tests.step);
     test_step.dependOn(&run_packed_geometry_tests.step);

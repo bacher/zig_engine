@@ -402,10 +402,27 @@ existing workbench dialog and controls. No new player command is needed.
 
 ### Phase 1 — Route contracts and local discovery
 
-- [ ] T1: Add direct geometry, timing and tariff helpers with boundary,
+- [x] T1: Add direct geometry, timing and tariff helpers with boundary,
   orientation, wrapping and coincident-handover tests.
-- [ ] T2: Add material-specific spatial discovery, resumable comparisons and
+- [x] T2: Add material-specific spatial discovery, resumable comparisons and
   producer rotation tests. Keep live dispatch on existing routes in this phase.
+
+The route helpers use exact wrapped reach from middle planks and the original
+rotated site bounds. Both routes reuse the workbench aisle handover and the
+existing haul tariff. The construction schedule includes the mounting fee and
+sets completion three seconds after arrival.
+
+Bench discovery indexes ready output and open input by material. Each step
+visits at most one bucket or member, and unrelated revisions preserve the
+cursor. Producer rotation uses consumer identity across materials and cells.
+Provisional allocation keeps one offer per producer, releases losing offers
+and reopens a request through a local search after a failed winner.
+Readiness changes, food payment and dispatch rechecks connect to the authority
+in Phase 2. Live construction candidates join in T5.
+
+Run `zig build test-direct-workbench` for the route, discovery, rotation and
+allocation tests. `zig build test-quarry-supply` covers the shared range and haul
+helpers used by existing warehouse routes.
 
 ### Phase 2 — Direct bench inputs
 
