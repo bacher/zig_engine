@@ -1,7 +1,7 @@
 ---
 service: zig_engine
 created: 2026-12-11
-status: draft
+status: approved
 ---
 
 # Deliver workbench products directly to nearby workbenches and construction sites
@@ -60,6 +60,9 @@ routes keep their reach, roles, allocation rules and refund guarantees.
   across **all** output materials before any warehouse destination, including
   stock left by a previous recipe. A consumer prefers an available direct
   allocation over a warehouse even when the warehouse could deliver sooner.
+  For construction, compare suppliers only for the same target cell. The
+  existing construction scheduler selects among different ready cells
+  regardless of supplier type, including when only one builder slot remains.
   Keep the existing warehouse choice within the fallback tier. Stock can
   remain in output when no destination qualifies. Sustained direct demand
   can consume the entire output.
@@ -153,9 +156,11 @@ routes keep their reach, roles, allocation rules and refund guarantees.
   A provisional offer does not debit food or hold a claim across a failed start.
 - Q6: A site has one builder slot left. A bench can supply a plank to one
   cell and a warehouse can supply stone to another. Which job gets the slot?
-  A6: UNRESOLVED. Decide whether direct priority covers the site's shared
-  builder slots or only competing offers for the same target. With two slots
-  and sufficient resources, both jobs can start. Existing claims always stand.
+  A6: Follow the site's existing order. If the stone cell is next, the
+  warehouse gets the slot even when the plank is ready. If both suppliers
+  offer a plank for the same selected cell, the eligible direct offer wins.
+  With two slots and sufficient resources, both distinct cells can start.
+  Existing claims always stand.
 
 ## Acceptance Criteria
 
@@ -228,7 +233,7 @@ routes keep their reach, roles, allocation rules and refund guarantees.
   during travel THEN it can render that shipment and later retire it once.
 - AC27: GIVEN a workbench dialog WHEN opened THEN both base distances appear
   in English with no new delivery overlay or manual routing control.
-- AC28: GIVEN the same eligible contenders WHEN discovery is split over
+- AC28: GIVEN eligible contenders for the same request WHEN discovery is split over
   several service turns THEN a warehouse cannot win solely because its
   search completed first.
 - AC29: GIVEN a blocked workshop with no relevant changes WHEN world time
@@ -257,6 +262,16 @@ routes keep their reach, roles, allocation rules and refund guarantees.
 - AC36: GIVEN many unfunded senders and consumers within mutual reach WHEN
   all sources replenish together THEN the scheduler resumes across bounded
   passes without retaining one food watch per possible route.
+- AC37: GIVEN one free builder slot and both a workbench and a warehouse
+  ready to supply the same plank cell WHEN the site selects that cell THEN
+  the workbench gets the delivery in either order of supplier discovery.
+- AC38: GIVEN one free slot and two ready cells supplied respectively by a
+  warehouse and a workbench WHEN either route is discovered first THEN the
+  next cell in the existing construction order gets the slot. Exercise both
+  stone-first and plank-first orders from Q6.
+- AC39: GIVEN the two distinct cells from AC38, two free slots and sufficient
+  resources WHEN both routes are ready THEN both jobs can start without
+  waiting for either installation to finish.
 
 ## Constraints
 
@@ -291,7 +306,10 @@ routes keep their reach, roles, allocation rules and refund guarantees.
 
 1. Reuse the existing handover geometry and construction checks. Give a direct
    offer one source lifetime, output material, recipient lifetime and specific
-   need. A site need includes the target index. Compare actual travel times
+   need. For construction, preserve the site's target selection order and
+   key supplier comparisons by site lifetime and target index. A proposal
+   for another cell cannot reserve a shared slot or delay warehouse fallback
+   for the selected cell. Compare actual travel times within each request
    after the common eligibility check.
 2. Extend spatial buckets with material-specific ready output and open input
    demand. Link ready construction demand through the existing site queues
@@ -401,6 +419,7 @@ existing workbench dialog and controls. No new player command is needed.
 
 - [ ] T5: Add site candidates to the same producer rotation, apply the site
   radius and claim real cells and slots alongside warehouse builders.
+  Verify cell selection and supplier priority under AC37–AC39.
 - [ ] T6: Implement paid direct installation, support-loss return or discard,
   durable recovery and regional outcomes. Exercise AC4–AC5, AC7, AC11,
   AC16–AC18, AC20–AC26 and AC33–AC35 with both source kinds as applicable.
@@ -411,6 +430,6 @@ existing workbench dialog and controls. No new player command is needed.
   shortage details, dismissal and stale replies for both new routes.
 - [ ] T8: Run and document the workload matrix. Update the workbench,
   construction, food and persistence references to match the shipped rules.
-- [ ] T-val: Verify AC1–AC36, including small-budget and idle regressions.
+- [ ] T-val: Verify AC1–AC39, including small-budget and idle regressions.
   Run relevant application, world-service, scheduler, persistence, regional
   observation and GPU tests. Record results, skipped coverage and limitations.
