@@ -108,6 +108,7 @@ pub const StandingSpaceResponse = struct {
 pub const FoodWait = struct {
     kind: FoodWork.Kind,
     shortage: food_payment.Shortage,
+    from_workbench: bool = false,
 };
 pub const FoodWaitResponse = struct {
     request_id: u64,
@@ -1836,6 +1837,7 @@ pub const WorldDataService = struct {
                 try self.warehouse_food_deadlines.insert(allocator, .{ .id = record.identity.id, .deadline = deadline });
             };
             try self.restoreWorkbenches(saved);
+            try self.validateRestoredConstructionJobs(&self.worker_state.warehouses);
             try self.restoreGatherers(saved);
             try self.restoreFoodHauls();
             try self.validateRestoredWorkbenchHauls();
@@ -3611,7 +3613,7 @@ pub const WorldDataService = struct {
         for (kinds) |kind| {
             if (kind == .workbench_direct) {
                 if (self.inspectionDeliveryRoom()) {
-                    if (self.inspectDirectWorkbenchFoodWait(object)) |shortage| return .{ .kind = kind, .shortage = shortage };
+                    if (self.inspectDirectWorkbenchFoodWait(object)) |shortage| return .{ .kind = kind, .shortage = shortage, .from_workbench = true };
                 }
                 continue;
             }
@@ -3640,6 +3642,7 @@ pub const WorldDataService = struct {
             }
         }
         if (object.kind == .construction and self.inspectionDeliveryRoom()) {
+            if (self.inspectDirectWorkbenchFoodWait(object)) |shortage| return .{ .kind = .construction, .shortage = shortage, .from_workbench = true };
             if (self.inspectConstructionFoodWait(object, inspection)) |shortage| return .{ .kind = .construction, .shortage = shortage };
         }
         return null;
@@ -3648,21 +3651,34 @@ pub const WorldDataService = struct {
     fn inspectDirectWorkbenchFoodWait(self: *const WorldDataService, object: warehouse_state.Identity) ?food_payment.Shortage {
         const waiting = self.direct_workbench_shortfalls.get(object) orelse return null;
         const source = self.workbenchFreightEntry(waiting.offer.source) catch return null;
-        const receiver = self.workbenchFreightEntry(object) catch return null;
         const source_production = &source.record.production;
         const now = self.worker_state.time;
-        if (source.record.phase != .enabled or receiver.record.phase != .enabled or
+        if (source.record.phase != .enabled or
             world_clock.Time.order(now, source_production.next_outbound) == .lt or
             source_production.outbound_count == std.math.maxInt(u32) or
-            source_production.output.count(waiting.offer.material) == 0 or
-            receiver.record.production.demand(true, waiting.offer.material) == 0) return null;
-        const cost: food_payment.Cost = .{ .delivery = waiting.food_cost };
+            source_production.output.count(waiting.offer.material) == 0) return null;
+        switch (waiting.offer.request.target) {
+            .input => {
+                const receiver = self.workbenchFreightEntry(object) catch return null;
+                if (receiver.record.production.demand(receiver.record.phase == .enabled, waiting.offer.material) == 0) return null;
+            },
+            .site_cell => |index| {
+                const target = self.constructionAdmissionTarget(object, index) catch return null;
+                if (target.material != waiting.offer.material) return null;
+            },
+        }
+        const cost = directWorkbenchFoodCost(waiting.offer, waiting.food_cost);
         const state = &self.worker_state;
         if (state.test_food_fixture) {
             if (state.workbench_food.canPay(cost.total())) return null;
             return .{ .cost = cost, .available = state.workbench_food.limited };
         }
         return food_payment.currentShortage(&state.warehouses, &state.gatherers, now, .point(source.record.geometry.middle), cost, null);
+    }
+
+    fn directWorkbenchFoodCost(offer: direct_workbench_allocation.Offer, total: u64) food_payment.Cost {
+        const mounting: u64 = if (offer.request.target == .site_cell) construction_jobs.installation_food else 0;
+        return .{ .labor = mounting, .delivery = total - mounting };
     }
 
     fn inspectConstructionFoodWait(self: *const WorldDataService, object: warehouse_state.Identity, inspection: *FoodWaitInspection) ?food_payment.Shortage {
@@ -6794,27 +6810,12 @@ pub const WorldDataService = struct {
         if (start.id < deliveries.next_id) return error.RetiredDelivery;
         if (start.id != deliveries.next_id) return error.InvalidDeliveryId;
         if (self.blueprint_task != null or self.source_holds.count() != 0) return error.CapturePending;
-        if (start.site.kind != .construction or start.site.world_session != self.world_session) return error.InvalidIdentity;
-        const instance = state.blueprints.instances.get(start.site.id) orelse return error.MissingConstruction;
-        if (instance.lifetime != start.site.lifetime or !instance.active or instance.phase != .building) return error.InvalidConstructionTarget;
-        const definition = (state.blueprints.definitions.get(instance.definition_id) orelse return error.MissingData).definition;
-        if (start.cell_index >= definition.cells.len or definition.cells[start.cell_index] == .none) return error.InvalidConstructionTarget;
-        const cell = blueprint_runtime.worldCell(self.layout, instance.origin, definition.size, instance.rotation, blueprint.cellAtIndex(definition.size, start.cell_index)) orelse return error.InvalidConstructionTarget;
-        const target = state.blueprints.targetAt(cell) orelse return error.InvalidConstructionTarget;
-        if (target.instance_id != start.site.id or target.cell_index != start.cell_index) return error.InvalidConstructionTarget;
-        if (storage_state.construction_work.claimed(start.site, start.cell_index)) return error.TargetClaimed;
-        if (storage_state.construction_work.count(start.site) >= construction_jobs.slotLimit(definition.size)) return error.NoConstructionPlace;
+        const target = try self.constructionAdmissionTarget(start.site, start.cell_index);
+        const cell = target.cell;
         const source = storage_state.get(start.source) orelse return error.MissingWarehouse;
-        const bounds: extraction_zone.Bounds = .{ .min = instance.origin, .size = blueprint.rotatedSize(definition.size, instance.rotation) };
-        if (!supply_geometry.inSupplyRange(self.layout.size_in_blocks, bounds, source.geometry)) return error.SourceOutOfRange;
+        if (!supply_geometry.inSupplyRange(self.layout.size_in_blocks, target.bounds, source.geometry)) return error.SourceOutOfRange;
         const pickup = try supply_geometry.bestPickup(self.layout.size_in_blocks, cell, source.geometry);
-        const operation: BlockOperation = .{ .block = cell, .action = .{ .put = target.material }, .blueprint = .{ .instance_id = instance.id, .cell_index = start.cell_index } };
-        const checked = try state.checkBlueprintFulfillment(self.allocator, operation);
-        if (checked.status != .success) return switch (checked.status) {
-            .missing_data => error.DependencyPending,
-            .constraint_violation => error.UnsupportedTarget,
-            else => error.InvalidConstructionTarget,
-        };
+        try self.checkConstructionSupport(start.site, start.cell_index, target);
         if (self.store) |saved| if (deliveries.records.count() >= saved.limits.warehouses.max_deliveries or
             try warehouse_wire.encodedSizeWithBalanceAndFood(storage_state.records.count(), deliveries.records.count() + 1, storage_state.balance_state.count(), storage_state.food_count) > saved.limits.warehouses.max_bytes) return error.Busy;
         const dispatch = state.time.milliseconds;
@@ -6842,6 +6843,45 @@ pub const WorldDataService = struct {
         self.notifyWarehouseChanged(storage_state.get(start.source).?);
         self.lifecycle.unsaved_work = true;
         return .applied;
+    }
+
+    const ConstructionAdmissionTarget = struct {
+        cell: [3]u32,
+        material: rules.BlockType,
+        bounds: extraction_zone.Bounds,
+    };
+
+    fn constructionAdmissionTarget(self: *const WorldDataService, site: warehouse_state.Identity, index: u32) !ConstructionAdmissionTarget {
+        const state = &self.worker_state;
+        if (site.kind != .construction or site.world_session != self.world_session) return error.InvalidIdentity;
+        const instance = state.blueprints.instances.get(site.id) orelse return error.MissingConstruction;
+        if (instance.lifetime != site.lifetime or !instance.active or instance.phase != .building) return error.InvalidConstructionTarget;
+        const definition = (state.blueprints.definitions.get(instance.definition_id) orelse return error.MissingData).definition;
+        if (index >= definition.cells.len or definition.cells[index] == .none) return error.InvalidConstructionTarget;
+        const cell = blueprint_runtime.worldCell(self.layout, instance.origin, definition.size, instance.rotation, blueprint.cellAtIndex(definition.size, index)) orelse return error.InvalidConstructionTarget;
+        const target = state.blueprints.targetAt(cell) orelse return error.InvalidConstructionTarget;
+        if (target.instance_id != site.id or target.cell_index != index) return error.InvalidConstructionTarget;
+        if (state.warehouses.construction_work.claimed(site, index)) return error.TargetClaimed;
+        if (state.warehouses.construction_work.count(site) >= construction_jobs.slotLimit(definition.size)) return error.NoConstructionPlace;
+        return .{
+            .cell = cell,
+            .material = target.material,
+            .bounds = .{ .min = instance.origin, .size = blueprint.rotatedSize(definition.size, instance.rotation) },
+        };
+    }
+
+    fn checkConstructionSupport(self: *WorldDataService, site: warehouse_state.Identity, index: u32, target: ConstructionAdmissionTarget) !void {
+        const operation: BlockOperation = .{
+            .block = target.cell,
+            .action = .{ .put = target.material },
+            .blueprint = .{ .instance_id = site.id, .cell_index = index },
+        };
+        const checked = try self.worker_state.checkBlueprintFulfillment(self.allocator, operation);
+        if (checked.status != .success) return switch (checked.status) {
+            .missing_data => error.DependencyPending,
+            .constraint_violation => error.UnsupportedTarget,
+            else => error.InvalidConstructionTarget,
+        };
     }
 
     fn constructionJobDeadlinesReady(self: *const WorldDataService) bool {
@@ -6989,6 +7029,43 @@ pub const WorldDataService = struct {
         self.commitWorkerPayment(work, &payment, null);
         self.commitWorkbenchProduction(source, source_next);
         self.commitWorkbenchProduction(receiver, receiver_next);
+        self.observeDelivery(delivery);
+    }
+
+    fn tryStartDirectWorkbenchConstruction(self: *WorldDataService, offer: direct_workbench_allocation.Offer) !void {
+        self.read_discovered = false;
+        self.terminal_read_failure = false;
+        self.blocked_dependency_error = null;
+        self.blocked_dependency_id = null;
+        if (self.is_shutting_down.load(.acquire)) return error.ServiceStopped;
+        if (self.blueprint_task != null or self.source_holds.count() != 0) return error.CapturePending;
+        if (!self.inspectionDeliveryRoom()) return error.Busy;
+
+        const site = offer.request.object;
+        const index = switch (offer.request.target) {
+            .site_cell => |value| value,
+            .input => return error.InvalidConstructionTarget,
+        };
+        const target = try self.constructionAdmissionTarget(site, index);
+        if (target.material != offer.material) return error.InvalidConstructionTarget;
+        const source = try self.workbenchFreightEntry(offer.source);
+        const state = &self.worker_state;
+        const storage_state = &state.warehouses;
+        const world_size = storage_state.world_size;
+        const now = state.time;
+        var source_next = source.record.production;
+        const slot = std.mem.indexOfScalar(rules.BlockType, source_next.output.items(), offer.material) orelse return error.WorkbenchBufferUnavailable;
+        _ = source_next.departOutput(source.record.phase == .enabled, slot, now) orelse return error.WorkbenchBufferUnavailable;
+        const route = try direct_workbench_geometry.siteRoute(world_size, source.record.geometry, .init(world_size[0], target.bounds), target.cell);
+        try self.checkConstructionSupport(site, index, target);
+        const delivery = try storage_state.prepareDirectWorkbenchConstructionDelivery(self.allocator, storage_state.delivery_state.next_id, offer.source, site, offer.material, try route.schedule(index, now.milliseconds));
+        const work: FoodWork = .{ .object = site, .kind = .workbench_direct };
+        var payment = try self.prepareWorkerPayment(work, .point(source.record.geometry.middle), .{ .labor = construction_jobs.installation_food, .delivery = route.travel.haul.food }, .workbench_direct, 1);
+        defer payment.deinit(self.allocator);
+
+        storage_state.commitConstructionDelivery(self.allocator, delivery);
+        self.commitWorkerPayment(work, &payment, null);
+        self.commitWorkbenchProduction(source, source_next);
         self.observeDelivery(delivery);
     }
 
@@ -7194,6 +7271,11 @@ pub const WorldDataService = struct {
         if (event.at != job.finish_ms) return error.InvalidJobSchedule;
         if (state.time.milliseconds < event.at) return error.NotDue;
         if (self.blueprint_task != null or self.source_holds.count() != 0) return error.CapturePending;
+        const bench_source = delivery.intent.source.kind == .workbench;
+        const original_bench = if (bench_source) self.workbenchFreightEntry(delivery.intent.source) catch null else null;
+        if (original_bench) |source| {
+            if (source.record.production.outbound_count == 0 or !workbench_production.isProduct(delivery.intent.material)) return error.InvalidWorkbenchJob;
+        }
         var installed = false;
         const instance = state.blueprints.instances.get(delivery.intent.destination.id);
         const target = state.blueprints.targetAt(job.target_cell);
@@ -7215,14 +7297,28 @@ pub const WorldDataService = struct {
         }
         // Fulfillment, cargo retirement, refund room and both claims commit on
         // one executor turn. No failure point remains after physical progress.
-        const cancellation: ?regional_job_stream.CancellationRefund = if (installed) null else if (storage_state.get(delivery.intent.source) != null) .returned_to_source else .source_missing;
         storage_state.commitConstructionFinish(delivery, !installed);
+        const returned = if (original_bench) |source| result: {
+            var next = source.record.production;
+            const returned = next.finishConstructionOutbound(delivery.intent.material, !installed).?;
+            self.commitWorkbenchProduction(source, next);
+            break :result returned;
+        } else false;
+        const updated_warehouse = storage_state.get(delivery.intent.source);
+        const cancellation: ?regional_job_stream.CancellationRefund = if (installed)
+            null
+        else if (returned or updated_warehouse != null)
+            .returned_to_source
+        else if (bench_source)
+            .discarded
+        else
+            .source_missing;
         self.worker_state.regional_observation.resolveConstruction(self.allocator, event.id, .{
             .resolved_ms = state.time.milliseconds,
             .cancellation = cancellation,
         }) catch {};
         if (installed) self.recordBlueprintFulfillment(operation);
-        if (storage_state.get(delivery.intent.source)) |updated| {
+        if (updated_warehouse) |updated| {
             self.notifyWarehouseChanged(updated);
         }
         if (state.blueprints.instances.get(delivery.intent.destination.id)) |site| {
@@ -7397,11 +7493,12 @@ pub const WorldDataService = struct {
                 if (state.workbench_food.canPay(food_cost)) return null;
                 return .{ .offer = offer, .food_cost = food_cost, .available = state.workbench_food.limited };
             }
-            const reason = food_payment.currentShortage(&state.warehouses, &state.gatherers, state.time, location, .{ .delivery = food_cost }, null) orelse return null;
+            const reason = food_payment.currentShortage(&state.warehouses, &state.gatherers, state.time, location, directWorkbenchFoodCost(offer, food_cost), null) orelse return null;
             return .{ .offer = offer, .food_cost = food_cost, .available = reason.available };
         }
 
         pub fn dispatch(self: *WorldDataService, offer: direct_workbench_allocation.Offer) workbench_freight_scheduler.Attempt {
+            if (offer.request.target == .site_cell) return self.dispatchDirectConstruction(offer);
             self.tryStartDirectWorkbenchHaul(offer) catch |err| {
                 const result = if (err == error.InvalidWorkbenchJob) .changed else workbenchFreightError(err);
                 if (result == .failed) self.noteDeferredWorkFailure(result.failed);
@@ -7418,11 +7515,58 @@ pub const WorldDataService = struct {
             } else _ = self.direct_workbench_shortfalls.remove(consumer);
         }
 
-        pub fn wakeFallback(self: *WorldDataService, bench: warehouse_state.Identity, side: direct_workbench_discovery.Side, material: rules.BlockType) void {
-            const entry = self.workbenchFreightEntry(bench) catch return;
+        pub fn wakeFallback(self: *WorldDataService, object: warehouse_state.Identity, side: direct_workbench_discovery.Side, material: rules.BlockType) void {
+            if (object.kind == .construction) {
+                self.construction_opportunities.wakeDirect(object);
+                return;
+            }
+            const entry = self.workbenchFreightEntry(object) catch return;
             self.workbench_freight.directChanged(entry, self.worker_state.time, side, material);
         }
+
+        pub fn wakeConstructionMaterial(self: *WorldDataService, site: warehouse_state.Identity, material: rules.BlockType) bool {
+            return self.construction_opportunities.wakeDirectMaterial(site, material);
+        }
+
+        pub fn constructionWakePending(self: *WorldDataService, site: warehouse_state.Identity, material: rules.BlockType) bool {
+            return self.construction_opportunities.directMaterialSelectionPending(site, material);
+        }
     };
+
+    fn dispatchDirectConstruction(self: *WorldDataService, offer: direct_workbench_allocation.Offer) workbench_freight_scheduler.Attempt {
+        const previous_deferred = self.processing_deferred_work;
+        self.processing_deferred_work = true;
+        defer self.processing_deferred_work = previous_deferred;
+        const previous_admission = self.processing_construction_admission;
+        self.processing_construction_admission = true;
+        defer self.processing_construction_admission = previous_admission;
+        defer self.read_discovered = false;
+        const site = offer.request.object;
+        const index = offer.request.target.site_cell;
+        if (!self.construction_opportunities.selectedDirectTarget(site, index)) return .changed;
+        const result: construction_scheduler.Attempt = result: {
+            self.tryStartDirectWorkbenchConstruction(offer) catch |err| return switch (err) {
+                error.InvalidWorkbenchJob, error.WorkbenchBufferUnavailable, error.SourceOutOfRange => .changed,
+                error.InsufficientFood => .no_food,
+                error.FoodTurnPending => .food_pending,
+                error.Busy => .capacity,
+                error.CapturePending, error.ServiceStopped => .changed,
+                else => switch (self.constructionStartError(err)) {
+                    .retry => |failure| .{ .retry = failure },
+                    else => |attempt| break :result attempt,
+                },
+            };
+            break :result .accepted;
+        };
+        const applied = self.construction_opportunities.applyDirectAttempt(self.allocator, site, index, offer.source, result);
+        DirectConstructionAdapter.clear(self, site);
+        self.refreshDeferredWorkError();
+        return switch (applied) {
+            .accepted => .accepted,
+            .retry => |failure| .{ .retry = failure },
+            else => .changed,
+        };
+    }
 
     fn processDirectWorkbenchScheduling(self: *WorldDataService, budget: quarry_scheduler.Budget) void {
         defer self.publishClockFeedback();
@@ -8029,7 +8173,7 @@ pub const WorldDataService = struct {
         if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| {
             budget.starts = @min(budget.starts, capacity.starts_left);
         };
-        const retry = self.construction_opportunities.run(self.allocator, &self.worker_state.blueprints, &self.worker_state.warehouses, budget, self, tryAutomaticConstructionJob);
+        const retry = self.construction_opportunities.runWithDirect(self.allocator, &self.worker_state.blueprints, &self.worker_state.warehouses, budget, self, tryAutomaticConstructionJob, DirectConstructionAdapter);
         if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
             capacity.starts_left -= @intCast(self.automaticStarts() - starts_before);
         };
@@ -8039,6 +8183,43 @@ pub const WorldDataService = struct {
         }
         self.refreshDeferredWorkError();
     }
+
+    const DirectConstructionAdapter = struct {
+        pub fn hasProducers(self: *const WorldDataService, candidate: construction_scheduler.DirectCandidate) bool {
+            return self.direct_workbench.hasConstructionProducer(self.worker_state.warehouses.world_size, candidate);
+        }
+
+        pub fn consider(self: *WorldDataService, candidate: construction_scheduler.DirectCandidate) construction_scheduler.Attempt {
+            const world = self.worker_state.warehouses.world_size;
+            if (self.starts_paused.load(.acquire)) return .paused;
+            const target = self.constructionAdmissionTarget(candidate.site, candidate.cell_index) catch |err| return self.constructionStartError(err);
+            const previous_admission = self.processing_construction_admission;
+            self.processing_construction_admission = true;
+            defer self.processing_construction_admission = previous_admission;
+            self.read_discovered = false;
+            self.terminal_read_failure = false;
+            self.blocked_dependency_error = null;
+            self.blocked_dependency_id = null;
+            defer self.read_discovered = false;
+            self.checkConstructionSupport(candidate.site, candidate.cell_index, target) catch |err| return self.constructionStartError(err);
+            const fallback = self.direct_workbench.constructionFallback(self.worker_state.liveAllocator(self.allocator), world, candidate, self.worker_state.time) catch |err| return .{ .retry = err };
+            return if (fallback) .no_source else .direct_pending;
+        }
+
+        pub fn watch(self: *WorldDataService, candidate: construction_scheduler.DirectCandidate) !void {
+            const state = &self.worker_state;
+            try self.direct_workbench.noteConstructionDemand(state.liveAllocator(self.allocator), state.warehouses.world_size, candidate);
+        }
+
+        pub fn clear(self: *WorldDataService, site: warehouse_state.Identity) void {
+            self.direct_workbench.clearConstruction(self.worker_state.liveAllocator(self.allocator), site);
+        }
+
+        pub fn remove(self: *WorldDataService, site: warehouse_state.Identity) void {
+            self.direct_workbench.removeConstruction(self.worker_state.liveAllocator(self.allocator), site);
+            self.forgetFoodWork(.{ .object = site, .kind = .workbench_direct });
+        }
+    };
 
     fn tryAutomaticConstructionJob(self: *WorldDataService, start: construction_jobs.Start) construction_scheduler.Attempt {
         if (@import("builtin").is_test) if (self.test_before_automatic_start) |hook| hook.call(hook.context);
@@ -8068,6 +8249,22 @@ pub const WorldDataService = struct {
     }
 
     fn admitAutomaticConstructionJob(self: *WorldDataService, start: construction_jobs.Start) construction_scheduler.Attempt {
+        if (!self.construction_opportunities.allowsStockTarget(start.site, start.cell_index)) return .stock_reselect;
+        const state = &self.worker_state;
+        const world = state.warehouses.world_size;
+        if (self.construction_opportunities.readyDirectCandidate(&state.blueprints, start.site)) |candidate| {
+            if (candidate.cell_index != start.cell_index and self.direct_workbench.hasConstructionProducer(world, candidate)) return .stock_reselect;
+        }
+        const demand = self.construction_opportunities.stockDirectCandidate(&state.blueprints, start.site, start.cell_index);
+        if (demand) |candidate| {
+            if (self.direct_workbench.hasConstructionProducer(world, candidate)) {
+                if (!self.construction_opportunities.hasDirectFallback(start.site, start.cell_index)) {
+                    _ = self.construction_opportunities.wakeDirectMaterial(start.site, candidate.material);
+                    return .stock_reselect;
+                }
+                if (!(self.direct_workbench.constructionFallback(state.liveAllocator(self.allocator), world, candidate, state.time) catch |err| return .{ .retry = err })) return .stock_reselect;
+            }
+        }
         const previous_deferred = self.processing_deferred_work;
         self.processing_deferred_work = true;
         defer self.processing_deferred_work = previous_deferred;
@@ -8076,7 +8273,18 @@ pub const WorldDataService = struct {
         defer self.processing_construction_admission = previous_admission;
         defer self.read_discovered = false;
         defer self.operation_deferred = false;
-        _ = self.tryStartConstructionJob(start) catch |err| return switch (err) {
+        _ = self.tryStartConstructionJob(start) catch |err| {
+            const result = self.constructionStartError(err);
+            if (result == .no_food or result == .food_pending) {
+                if (demand) |candidate| DirectConstructionAdapter.watch(self, candidate) catch |failure| return .{ .retry = failure };
+            }
+            return result;
+        };
+        return .accepted;
+    }
+
+    fn constructionStartError(self: *const WorldDataService, err: anyerror) construction_scheduler.Attempt {
+        return switch (err) {
             error.UnsupportedTarget => .unsupported,
             error.InvalidConstructionTarget, error.MissingConstruction, error.InvalidIdentity => .changed,
             error.TargetClaimed => .claimed,
@@ -8092,7 +8300,6 @@ pub const WorldDataService = struct {
                 .read,
             else => if (err == error.OutOfMemory or isRetryableReadFailure(err)) .{ .retry = err } else .{ .terminal = err },
         };
-        return .accepted;
     }
 
     fn directStockStarts(self: *const WorldDataService) u64 {
@@ -9155,7 +9362,6 @@ pub const WorldDataService = struct {
             }
         }
         try self.validateRestoredQuarryJobs(&state);
-        try self.validateRestoredConstructionJobs(&state);
         try self.validateRestoredWarehouseHaulJobs(&state);
         self.worker_state.warehouses.deinit(self.allocator);
         self.worker_state.warehouses = state;
@@ -9276,8 +9482,16 @@ pub const WorldDataService = struct {
             const cell = blueprint_runtime.worldCell(self.layout, instance.origin, definition.size, instance.rotation, blueprint.cellAtIndex(definition.size, job.cell_index)) orelse return error.InvalidConstructionJob;
             const target = sites.targetAt(cell) orelse return error.InvalidConstructionJob;
             if (!std.meta.eql(cell, job.target_cell) or target.instance_id != instance.id or target.cell_index != job.cell_index) return error.InvalidConstructionJob;
-            if (state.get(delivery.intent.source)) |source| {
-                const bounds: extraction_zone.Bounds = .{ .min = instance.origin, .size = blueprint.rotatedSize(definition.size, instance.rotation) };
+            const bounds: extraction_zone.Bounds = .{ .min = instance.origin, .size = blueprint.rotatedSize(definition.size, instance.rotation) };
+            if (delivery.intent.source.kind == .workbench) {
+                if (delivery.intent.source.id > self.worker_state.workbenches.max_id) return error.InvalidConstructionJob;
+                // An issued but no longer present registration can still have
+                // paid cargo in flight. Only a live original can have a refund.
+                const source = self.workbenchFreightEntry(delivery.intent.source) catch continue;
+                const range = direct_workbench_geometry.SiteRange.init(state.world_size[0], bounds);
+                const route = direct_workbench_geometry.siteRoute(state.world_size, source.record.geometry, range, cell) catch return error.InvalidConstructionJob;
+                if (!std.meta.eql(try route.schedule(job.cell_index, job.dispatch_ms), job)) return error.InvalidConstructionJob;
+            } else if (state.get(delivery.intent.source)) |source| {
                 if (!supply_geometry.inSupplyRange(state.world_size, bounds, source.geometry)) return error.InvalidConstructionJob;
                 const pickup = try supply_geometry.bestPickup(state.world_size, cell, source.geometry);
                 if (!std.meta.eql(pickup.cell, job.pickup)) return error.InvalidConstructionJob;
@@ -9324,22 +9538,28 @@ pub const WorldDataService = struct {
         defer dispatches.deinit(a);
         var deliveries = state.delivery_state.records.valueIterator();
         while (deliveries.next()) |delivery| {
-            const schedule = delivery.workbenchHaulSchedule() orelse delivery.directWorkbenchHaulSchedule() orelse continue;
-            if (schedule.dispatch_ms > now) return error.InvalidWorkbenchJob;
+            const workbench_construction = delivery.work == .construction and delivery.intent.source.kind == .workbench;
+            const haul = delivery.workbenchHaulSchedule() orelse delivery.directWorkbenchHaulSchedule();
+            const dispatch_ms = if (workbench_construction) delivery.work.construction.dispatch_ms else (haul orelse continue).dispatch_ms;
+            if (dispatch_ms > now) return error.InvalidWorkbenchJob;
             var source: ?*const workbench.Entry = null;
             var destination: ?*const workbench.Entry = null;
-            if (delivery.work == .direct_workbench_haul) {
+            if (workbench_construction) {
+                // Construction validation checked the source's issued ID and
+                // route. Its cooldown participates alongside all bench freight.
+                source = self.workbenchFreightEntry(delivery.intent.source) catch null;
+            } else if (delivery.work == .direct_workbench_haul) {
                 delivery.validate(state.delivery_state.next_id) catch return error.InvalidWorkbenchJob;
                 source = try self.workbenchFreightEntry(delivery.intent.source);
                 destination = try self.workbenchFreightEntry(delivery.intent.destination);
-                const expected = direct_workbench_geometry.benchSchedule(state.world_size, source.?.record.geometry, destination.?.record.geometry, schedule.dispatch_ms) catch return error.InvalidWorkbenchJob;
-                if (!std.meta.eql(expected, schedule)) return error.InvalidWorkbenchJob;
+                const expected = direct_workbench_geometry.benchSchedule(state.world_size, source.?.record.geometry, destination.?.record.geometry, dispatch_ms) catch return error.InvalidWorkbenchJob;
+                if (!std.meta.eql(expected, haul.?)) return error.InvalidWorkbenchJob;
             } else {
                 const direction = delivery.intent.workbenchDirection() orelse return error.InvalidWorkbenchJob;
                 const inbound = direction == .inbound;
                 const entry = try self.workbenchFreightEntry(if (inbound) delivery.intent.destination else delivery.intent.source);
                 const warehouse = state.get(if (inbound) delivery.intent.source else delivery.intent.destination) orelse return error.InvalidWorkbenchJob;
-                workbench_jobs.validateSchedule(state.world_size, entry.record.geometry, warehouse.geometry, direction, schedule) catch return error.InvalidWorkbenchJob;
+                workbench_jobs.validateSchedule(state.world_size, entry.record.geometry, warehouse.geometry, direction, haul.?) catch return error.InvalidWorkbenchJob;
                 if (inbound) destination = entry else source = entry;
             }
             if (destination) |entry| {
@@ -9357,12 +9577,12 @@ pub const WorldDataService = struct {
                 const found = try accounting.getOrPut(a, entry.record.id);
                 if (!found.found_existing) found.value_ptr.* = .{};
                 if (!workbench_production.isProduct(delivery.intent.material)) return error.InvalidWorkbenchJob;
-                const accepted_next = std.math.add(u64, schedule.dispatch_ms, workbench_production.outbound_interval_ms) catch return error.InvalidWorkbenchJob;
+                const accepted_next = std.math.add(u64, dispatch_ms, workbench_production.outbound_interval_ms) catch return error.InvalidWorkbenchJob;
                 const saved_next = entry.record.production.next_outbound.milliseconds;
                 if (saved_next < accepted_next or (saved_next != accepted_next and saved_next - accepted_next < workbench_production.outbound_interval_ms)) return error.InvalidWorkbenchJob;
                 found.value_ptr.outbound += 1;
-                try dispatches.append(a, .{ .source = entry.record.id, .dispatch_ms = schedule.dispatch_ms });
             }
+            if (delivery.intent.source.kind == .workbench) try dispatches.append(a, .{ .source = delivery.intent.source.id, .dispatch_ms = dispatch_ms });
         }
         warehouse_haul_jobs.validateDispatches(dispatches.items) catch return error.InvalidWorkbenchJob;
         var benches = self.worker_state.workbenches.records.valueIterator();
@@ -9874,6 +10094,13 @@ pub const WorldDataService = struct {
         self.wakeConstructionNeighbors(operation.block);
     }
 
+    fn clearDirectConstructionShortfall(self: *WorldDataService, site: warehouse_state.Identity, index: u32) void {
+        const waiting = self.direct_workbench_shortfalls.get(site) orelse return;
+        if (waiting.offer.request.target == .site_cell and waiting.offer.request.target.site_cell == index) {
+            _ = self.direct_workbench_shortfalls.remove(site);
+        }
+    }
+
     fn wakeConstructionNeighbors(self: *WorldDataService, block: [3]u32) void {
         const center: rules.Cell = .{ block[0], block[1], block[2] };
         const offsets = [_]rules.Cell{ .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ -1, 0, 0 }, .{ 1, 0, 0 }, .{ 0, -1, 0 }, .{ 0, 1, 0 } };
@@ -9882,6 +10109,12 @@ pub const WorldDataService = struct {
             const target = self.worker_state.blueprints.targetAt(cell) orelse continue;
             const instance = self.worker_state.blueprints.instances.get(target.instance_id) orelse continue;
             const coords, _ = world_module.splitBlockCoords(cell);
+            const site = self.constructionIdentity(instance);
+            self.clearDirectConstructionShortfall(site, target.cell_index);
+            if (self.construction_opportunities.selectedDirectTarget(site, target.cell_index)) {
+                DirectConstructionAdapter.clear(self, site);
+                self.construction_opportunities.wakeDirect(site);
+            }
             self.construction_opportunities.neighborChanged(instance, target.cell_index, self.layout.encodeChunkCoords(coords));
         }
     }
@@ -11143,6 +11376,7 @@ pub const WorldDataService = struct {
         };
         if (self.direct_workbench_retry_deadline) |retry| if (at >= retry) {
             self.direct_workbench_retry_deadline = null;
+            self.retryReadFailures();
             self.direct_workbench.retryFailures();
             self.async_progress = true;
         };
@@ -23127,7 +23361,7 @@ test "regional publication service counts clean interests and resumed cursor ski
     const T = RegionalPublicationBenchmark;
     const warehouse: warehouse_state.Identity = .{ .world_session = 73, .kind = .warehouse, .id = 1, .lifetime = 1 };
     const site: warehouse_state.Identity = .{ .world_session = 73, .kind = .construction, .id = 1, .lifetime = 1 };
-    const template: regional_job_stream.Record = .{ .identity = .{ .world_session = 73, .id = 1 }, .material = .planks, .quantity = 1, .cargo = 1, .status = .accepted, .work = .{ .construction = .{ .warehouse = warehouse, .site = site, .target_index = 0, .pickup = .{ 25, 10, 49 }, .target = .{ 10, 10, 49 }, .dispatch_ms = 0, .arrival_ms = 7500, .finish_ms = 10500 } } };
+    const template: regional_job_stream.Record = .{ .identity = .{ .world_session = 73, .id = 1 }, .material = .planks, .quantity = 1, .cargo = 1, .status = .accepted, .work = .{ .construction = .{ .source = warehouse, .site = site, .target_index = 0, .pickup = .{ 25, 10, 49 }, .target = .{ 10, 10, 49 }, .dispatch_ms = 0, .arrival_ms = 7500, .finish_ms = 10500 } } };
     var fixture: T.Fixture = undefined;
     try T.init(&fixture, std.testing.allocator, 64, regional_job_stream.page_size * 32, template);
     defer T.deinit(&fixture);
@@ -23157,7 +23391,7 @@ test "regional publication unfinished interests match full scan packet order cur
     const T = RegionalPublicationBenchmark;
     const a = std.testing.allocator;
     const jobs = regional_job_stream.page_size * 3 + 1;
-    const template: regional_job_stream.Record = .{ .identity = .{ .world_session = 73, .id = 1 }, .material = .planks, .quantity = 1, .cargo = 1, .status = .accepted, .work = .{ .construction = .{ .warehouse = .{ .world_session = 73, .kind = .warehouse, .id = 1, .lifetime = 1 }, .site = .{ .world_session = 73, .kind = .construction, .id = 1, .lifetime = 1 }, .target_index = 0, .pickup = .{ 25, 10, 49 }, .target = .{ 10, 10, 49 }, .dispatch_ms = 0, .arrival_ms = 7500, .finish_ms = 10500 } } };
+    const template: regional_job_stream.Record = .{ .identity = .{ .world_session = 73, .id = 1 }, .material = .planks, .quantity = 1, .cargo = 1, .status = .accepted, .work = .{ .construction = .{ .source = .{ .world_session = 73, .kind = .warehouse, .id = 1, .lifetime = 1 }, .site = .{ .world_session = 73, .kind = .construction, .id = 1, .lifetime = 1 }, .target_index = 0, .pickup = .{ 25, 10, 49 }, .target = .{ 10, 10, 49 }, .dispatch_ms = 0, .arrival_ms = 7500, .finish_ms = 10500 } } };
     const Helpers = struct {
         fn dirty(f: *T.Fixture) bool {
             var subscriptions = f.base.client.subscriptions.iterator();
@@ -30844,7 +31078,7 @@ test "regional construction rebuild retains missing source lifetime and reports 
         try observer.publishDirect(&f.client);
         const restored = observer.cache.jobs.get(record.identity).?.record;
         try std.testing.expectEqualDeep(record, restored);
-        try std.testing.expectEqual(request.source, restored.work.construction.warehouse);
+        try std.testing.expectEqual(request.source, restored.work.construction.source);
         if (support_lost) {
             const coords, const local = world_module.splitBlockCoords(.{ T.cell[0], T.cell[1], T.cell[2] - 1 });
             _ = try state.modified_chunks.getPtr(test_layout.encodeChunkCoords(coords)).?.tryApply(a, local, .remove);
@@ -36396,6 +36630,213 @@ const WorkbenchFreightTest = struct {
     }
 };
 
+const DirectConstructionPersistenceTest = struct {
+    const builder_id = 1;
+    const inbound_id = 2;
+    const source_geometry: workbench.Geometry = .{ .middle = .{ 36, 45, 49 }, .front = .north };
+    const receiver_geometry: workbench.Geometry = .{ .middle = .{ 60, 45, 49 }, .front = .north };
+    const target: [3]u32 = .{ 22, 26, 64 };
+    const foundation: [3]u32 = .{ target[0], target[1], target[2] - 1 };
+    const full_output: workbench_production.Buffer = .{ .materials = @splat(.pallet), .len = 4 };
+
+    site_id: u64,
+    cancel: bool,
+    stage: enum { assemble, build, haul, block, refilled, restored, finished } = .assemble,
+    source_id: u64 = 0,
+    receiver_id: u64 = 0,
+    payer_id: u64 = 0,
+    construction: construction_jobs.Schedule = undefined,
+    inbound: warehouse_haul_jobs.Schedule = undefined,
+    refill_due: world_clock.Time = undefined,
+    paid_balance: food_items.WarehouseStock = .{},
+    result: anyerror!void = {},
+
+    fn execute(self: *@This(), service: *WorldDataService) !void {
+        const state = &service.worker_state;
+        const warehouses = &state.warehouses;
+        if (self.stage == .assemble) {
+            const sender = try WorkbenchTest.assemble(service, source_geometry);
+            const receiver = try WorkbenchTest.assemble(service, receiver_geometry);
+            self.source_id = sender.id;
+            self.receiver_id = receiver.id;
+            try service.trySelectWorkbenchRecipe(sender, if (self.cancel) .pallets else .planks);
+            try service.trySelectWorkbenchRecipe(receiver, .pallets);
+            const source = try service.activeWorkbench(sender);
+            var production = source.record.production;
+            production.output = .{ .materials = .{ .planks, .planks, .none, .none }, .len = 2 };
+            service.commitWorkbenchProduction(source, production);
+            const payer = try WorkbenchFreightTest.warehouse(service, .{ 36, 54, 49 }, .food_crate, .normal, 0);
+            self.payer_id = payer.id;
+            const record = warehouses.getPtr(payer).?;
+            try record.putFood(try .init(.init(900)), .at(state.time));
+            try service.warehouse_food_deadlines.reserve(service.allocator, payer.id);
+            service.setWarehouseFoodExpiry(payer.id, record.food_stock.expiry());
+            service.foodWarehouseChanged(record.*, true);
+            return;
+        }
+        const site_instance = state.blueprints.instances.get(self.site_id).?;
+        const site = service.constructionIdentity(site_instance);
+        const source = try service.workbenchFreightEntry(service.workbenchFoodIdentity(self.source_id));
+        const receiver = try service.workbenchFreightEntry(service.workbenchFoodIdentity(self.receiver_id));
+        const payer = warehouses.records.get(self.payer_id).?;
+        const balance = payer.food_stock.project(.at(state.time)).units.count();
+        switch (self.stage) {
+            .assemble => unreachable,
+            .build => {
+                if (self.cancel) {
+                    // The missing support test needs a saved base dependency.
+                    service.store_mutex.lockUncancelable(service.io);
+                    defer service.store_mutex.unlock(service.io);
+                    try service.store.?.compact();
+                    const catalog = try service.store.?.snapshotCatalog();
+                    if (service.catalog) |*old| old.deinit();
+                    service.catalog = catalog;
+                }
+                const range = direct_workbench_geometry.SiteRange.init(warehouses.world_size[0], .{ .min = target, .size = .{ 2, 1, 1 } });
+                const route = try direct_workbench_geometry.siteRoute(warehouses.world_size, source_geometry, range, target);
+                self.construction = try route.schedule(0, state.time.milliseconds);
+                try service.tryStartDirectWorkbenchConstruction(.{
+                    .source = service.workbenchFoodIdentity(self.source_id),
+                    .request = .{ .object = site, .target = .{ .site_cell = 0 } },
+                    .material = .planks,
+                    .travel_ms = route.travel.haul.milliseconds,
+                });
+                try std.testing.expectEqualDeep(self.construction, warehouses.delivery_state.records.get(builder_id).?.work.construction);
+                try std.testing.expectEqual(balance - @as(u32, @intCast(self.construction.food_cost)), warehouses.get(payer.identity).?.food_stock.units.count());
+                try std.testing.expectEqual(1, source.record.production.outbound_count);
+            },
+            .haul => {
+                const sender: workbench.Identity = .{ .world_session = service.world_session, .id = self.source_id };
+                self.inbound = try direct_workbench_geometry.benchSchedule(warehouses.world_size, source_geometry, receiver_geometry, state.time.milliseconds);
+                try service.tryStartDirectWorkbenchHaul(.{
+                    .source = service.workbenchFoodIdentity(self.source_id),
+                    .request = .{ .object = service.workbenchFoodIdentity(self.receiver_id), .target = .{ .input = .planks } },
+                    .material = .planks,
+                    .travel_ms = self.inbound.arrival_ms - self.inbound.dispatch_ms,
+                });
+                const after_departure = warehouses.get(payer.identity).?.food_stock.units.count();
+                try std.testing.expectEqual(balance - @as(u32, @intCast(self.inbound.food_cost)), after_departure);
+                if (self.cancel) {
+                    try service.tryDepositWorkbenchInput(sender, .planks);
+                    try service.startWorkbenchBatch(source, .npc, null);
+                    self.refill_due = source.record.production.deadline().?;
+                    const cost = workbench_production.RecipeId.pallets.recipe().npc_food;
+                    try std.testing.expectEqual(after_departure - @as(u32, @intCast(cost)), warehouses.get(payer.identity).?.food_stock.units.count());
+                }
+                self.paid_balance = warehouses.get(payer.identity).?.food_stock;
+                try service.trySetWorkbenchEnabled(sender, false);
+                try service.trySetWorkbenchEnabled(.{ .world_session = service.world_session, .id = self.receiver_id }, false);
+                if (self.cancel) service.test_runnable_capacity = .{ .until_ns = std.math.maxInt(i96), .starts_per_heartbeat = 0, .events_per_heartbeat = 0, .starts_left = 0, .events_left = 0 };
+            },
+            .block => {
+                try WorkbenchTest.raw(state, foundation, .remove);
+                const key = service.layout.encodeChunkCoords(world_module.splitBlockCoords(foundation)[0]);
+                try std.testing.expect(service.catalog.?.revision(key) != null);
+                try service.read_failed.put(service.allocator, key, error.ChecksumMismatch);
+                const chunk = state.modified_chunks.fetchRemove(key).?.value;
+                defer state.modified_chunks.putAssumeCapacityNoClobber(key, chunk);
+                state.generated_chunks.remove(service.allocator, key);
+                service.test_runnable_capacity = null;
+                service.processConstructionJobDeadlines();
+                try std.testing.expectEqual(1, warehouses.construction_work.parked_count);
+                try std.testing.expect(warehouses.construction_work.claimed(site, 0));
+                try std.testing.expectEqualDeep(self.construction, warehouses.delivery_state.records.get(builder_id).?.work.construction);
+                try std.testing.expectEqual(0, source.record.production.output.len);
+            },
+            .refilled => {
+                service.processWorkbenchDeadlines();
+                try std.testing.expectEqual(null, source.record.production.batch);
+                try std.testing.expectEqualDeep(full_output, source.record.production.output);
+                try std.testing.expectEqual(1, warehouses.construction_work.parked_count);
+                try std.testing.expect(warehouses.construction_work.claimed(site, 0));
+                try std.testing.expectEqualDeep(self.construction, warehouses.delivery_state.records.get(builder_id).?.work.construction);
+                try std.testing.expectEqual(self.paid_balance.project(.at(state.time)).units.count(), balance);
+            },
+            .restored => {
+                try std.testing.expectEqualDeep(self.construction, warehouses.delivery_state.records.get(builder_id).?.work.construction);
+                try std.testing.expectEqualDeep(self.inbound, warehouses.delivery_state.records.get(inbound_id).?.work.direct_workbench_haul);
+                try std.testing.expectEqual(.mounting, state.regional_observation.jobs.get(builder_id).?.record.phaseAt(state.time.milliseconds));
+                try std.testing.expectEqual(.traveling, state.regional_observation.jobs.get(inbound_id).?.record.phaseAt(state.time.milliseconds));
+                try std.testing.expect(warehouses.construction_work.claimed(site, 0));
+                try std.testing.expectEqual(2, source.record.production.outbound_count);
+                try std.testing.expectEqual(self.inbound.dispatch_ms + 1000, source.record.production.next_outbound.milliseconds);
+                try std.testing.expectEqualSlices(rules.BlockType, &.{.planks}, receiver.record.production.inbound.items());
+                try std.testing.expectEqual(self.paid_balance.project(.at(state.time)).units.count(), balance);
+            },
+            .finished => {
+                if (warehouses.delivery_state.records.count() != 0) return error.SettlementPending;
+                try std.testing.expectEqual(2, warehouses.delivery_state.retired_count);
+                try std.testing.expectEqual(.replayed, try service.tryFinishConstructionJob(.{ .id = builder_id, .at = self.construction.finish_ms }));
+                try std.testing.expectEqual(.replayed, try service.finishDirectWorkbenchHaul(.{ .id = inbound_id, .at = self.inbound.arrival_ms }));
+                try std.testing.expectEqual(0, warehouses.construction_work.count(site));
+                try std.testing.expect(!warehouses.construction_work.claimed(site, 0));
+                try std.testing.expectEqual(!self.cancel, site_instance.isFulfilled(0));
+                try std.testing.expectEqual(0, source.record.production.outbound_count);
+                try std.testing.expectEqualDeep(if (self.cancel) full_output else workbench_production.Buffer{}, source.record.production.output);
+                try std.testing.expectEqualSlices(rules.BlockType, &.{.planks}, receiver.record.production.input.items());
+                try std.testing.expectEqual(0, receiver.record.production.inbound.len);
+                try std.testing.expectEqual(self.paid_balance.project(.at(state.time)).units.count(), balance);
+            },
+        }
+    }
+
+    fn run(service: *WorldDataService, raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.result = self.execute(service);
+    }
+
+    fn perform(self: *@This(), service: *WorldDataService, stage: @FieldType(@This(), "stage")) !void {
+        self.stage = stage;
+        var call: QuarryWorkloadBenchmark.Call = .{ .context = self, .run = run };
+        QuarryWorkloadBenchmark.invoke(service, &call);
+        try self.result;
+    }
+};
+
+test "direct workbench construction and input cargo reopen with original deadlines and discard an overdue full-buffer return" {
+    const T = DirectConstructionPersistenceTest;
+    const A = AutomaticConstructionTest;
+    for ([_]bool{ false, true }) |cancel| {
+        const f = try PersistenceFixture.initWithFoodMode(.{}, false, &.{}, .{}, false);
+        defer f.deinit();
+        const client = try f.service.createClient();
+        for (0..rules.Platform.depth) |depth| {
+            try A.foundation(client, .{ T.target[0], T.target[1], T.target[2] - @as(u32, @intCast(depth)) }, .{ 2, 1 });
+        }
+        const site = try A.apply(client, try A.definition(client, .{ 2, 1, 1 }, &.{ .planks, .rebar }), T.target);
+        var recovery: T = .{ .site_id = site, .cancel = cancel };
+        try recovery.perform(f.service, .assemble);
+        try QuarryJobAuthorityTest.save(f);
+        try f.service.advanceTo(.{ .milliseconds = 1_000 });
+        try recovery.perform(f.service, .build);
+        try f.service.advanceTo(.{ .milliseconds = recovery.construction.arrival_ms - 1000 });
+        try recovery.perform(f.service, .haul);
+        try f.service.advanceTo(.{ .milliseconds = if (cancel) recovery.construction.finish_ms else recovery.construction.arrival_ms });
+        if (cancel) {
+            try recovery.perform(f.service, .block);
+            try f.service.advanceTo(recovery.refill_due);
+            try recovery.perform(f.service, .refilled);
+        }
+        try QuarryJobAuthorityTest.save(f);
+        try std.testing.expect(warehouse_wire.hasWorkbenchConstruction(f.store.warehouses));
+        try f.reopen();
+        if (!cancel) try recovery.perform(f.service, .restored);
+        try f.service.advanceTo(.{ .milliseconds = @max(recovery.inbound.arrival_ms, recovery.construction.finish_ms) });
+        const deadline = persistence.now(f.service.io) + 10 * std.time.ns_per_s;
+        while (true) {
+            recovery.perform(f.service, .finished) catch |err| {
+                if (err != error.SettlementPending or persistence.now(f.service.io) >= deadline) return err;
+                try Io.sleep(f.service.io, .fromMilliseconds(1), .awake);
+                continue;
+            };
+            break;
+        }
+        try QuarryJobAuthorityTest.save(f);
+        try f.reopen();
+        try recovery.perform(f.service, .finished);
+    }
+}
+
 test "direct workbench freight restores stopped endpoints exact cooldown and paid cargo" {
     const f = try PersistenceFixture.initWithFoodMode(.{}, false, &.{}, .{}, false);
     defer f.deinit();
@@ -38392,6 +38833,361 @@ const DirectWorkbenchAuthorityTest = struct {
         };
     }
 };
+
+const DirectConstructionAuthorityTest = struct {
+    fn site(fixture: *WarehouseAuthorityFixture, origin: [3]u32, cells: []const rules.BlockType) !warehouse_state.Identity {
+        const service = &fixture.service;
+        const state = &service.worker_state;
+        const size: [3]u32 = .{ @intCast(cells.len), 1, 1 };
+        try installFulfillmentTestSite(state, service.allocator, origin, size, cells);
+        for (cells, 0..) |material, index| {
+            if (material == .none) continue;
+            try seedQuarrySupportCell(service, .{ origin[0] + @as(u32, @intCast(index)), origin[1], origin[2] - 1 }, .stone, false);
+        }
+        return LocalWorkerFoodTest.addSite(service);
+    }
+
+    fn offer(service: *WorldDataService, source: workbench.Identity, destination: warehouse_state.Identity, index: u32) !direct_workbench_allocation.Offer {
+        const target = try service.constructionAdmissionTarget(destination, index);
+        const geometry = (try service.activeWorkbench(source)).record.geometry;
+        const world_size = service.layout.size_in_blocks;
+        const route = try direct_workbench_geometry.siteRoute(world_size, geometry, .init(world_size[0], target.bounds), target.cell);
+        return .{
+            .source = service.workbenchFoodIdentity(source.id),
+            .request = .{ .object = destination, .target = .{ .site_cell = index } },
+            .material = target.material,
+            .travel_ms = route.travel.haul.milliseconds,
+        };
+    }
+};
+
+test "direct construction keeps site order across suppliers and prefers a bench for the same cell" {
+    const a = std.testing.allocator;
+    const T = LocalWorkerFoodTest;
+    const D = DirectWorkbenchAuthorityTest;
+    for ([_]enum { same_cell, stone_first, plank_first, two_slots }{ .same_cell, .stone_first, .plank_first, .two_slots }) |scenario| {
+        for ([_]bool{ false, true }) |bench_first| {
+            var f: WarehouseAuthorityFixture = undefined;
+            try f.init();
+            defer f.deinit();
+            const service = &f.service;
+            const state = &service.worker_state.warehouses;
+            service.construction_opportunities = try .init(a, 8);
+            defer service.construction_opportunities.deinit(a);
+            const cells: []const rules.BlockType = switch (scenario) {
+                .same_cell => &.{.planks},
+                .stone_first => &.{ .crushed_stone, .planks },
+                .plank_first => &.{ .planks, .crushed_stone },
+                .two_slots => &.{ .crushed_stone, .planks, .none, .none, .none, .none, .none, .none },
+            };
+            const material: rules.BlockType = if (scenario == .same_cell) .planks else .crushed_stone;
+            const site = try DirectConstructionAuthorityTest.site(&f, .{ 40, 30, 135 }, cells);
+            const sender = try T.bench(service, .{ 22, 29, 130 }, .planks, false);
+            const source = try WorkbenchFreightTest.warehouse(service, .{ 41, 33, 135 }, material, .providing, 1);
+            if (bench_first) {
+                try D.stockOutput(service, sender, .planks, 1);
+                service.processDirectWorkbenchScheduling(.{ .examinations = 1, .starts = 1 });
+                service.notifyWarehouseChanged(state.get(source).?);
+            } else {
+                service.notifyWarehouseChanged(state.get(source).?);
+                service.processConstructionScheduling(.{ .examinations = 1, .starts = 1 });
+                try D.stockOutput(service, sender, .planks, 1);
+            }
+            for (0..2048) |_| {
+                if (bench_first) service.processDirectWorkbenchScheduling(.{ .examinations = 1, .starts = 1 });
+                service.processConstructionScheduling(.{ .examinations = 1, .starts = 1 });
+                if (!bench_first) service.processDirectWorkbenchScheduling(.{ .examinations = 1, .starts = 1 });
+                if (!service.constructionSchedulingReady() and !service.directWorkbenchSchedulingReady()) break;
+            } else return error.DirectConstructionDidNotIdle;
+
+            const first = state.delivery_state.records.get(1) orelse return error.MissingDelivery;
+            try std.testing.expect(first.intent.destination.eql(site));
+            try std.testing.expectEqual(0, first.work.construction.cell_index);
+            const warehouse_first = scenario == .stone_first or scenario == .two_slots;
+            try std.testing.expectEqual(if (warehouse_first) source else service.workbenchFoodIdentity(sender.id), first.intent.source);
+            const expected_count: u32 = if (scenario == .two_slots) 2 else 1;
+            try std.testing.expectEqual(expected_count, state.delivery_state.records.count());
+            try std.testing.expectEqual(expected_count, state.construction_work.count(site));
+            if (scenario == .two_slots) {
+                const second = state.delivery_state.records.get(2) orelse return error.MissingDelivery;
+                try std.testing.expect(second.intent.source.eql(service.workbenchFoodIdentity(sender.id)));
+                try std.testing.expectEqual(1, second.work.construction.cell_index);
+                try std.testing.expectEqual(first.work.construction.dispatch_ms, second.work.construction.dispatch_ms);
+            }
+        }
+    }
+}
+
+test "direct construction pays the full 110 food at the sender before claiming the cell" {
+    const T = LocalWorkerFoodTest;
+    const origin: [3]u32 = .{ 40, 30, 135 };
+    var f: WarehouseAuthorityFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state;
+    state.persistence_service = service;
+    service.construction_opportunities = try .init(service.allocator, 8);
+    defer service.construction_opportunities.deinit(service.allocator);
+    const site = try DirectConstructionAuthorityTest.site(&f, origin, &.{.planks});
+    state.test_food_fixture = false;
+    const source = try T.bench(service, .{ 22, 29, 130 }, .planks, false);
+    try DirectWorkbenchAuthorityTest.stockOutput(service, source, .planks, 1);
+    const payer = try T.foodWarehouse(&f, .{ 19, 26, 130 });
+    try T.deposit(service, payer, 109);
+    try T.runToIdle(service);
+    const production = &(try service.activeWorkbench(source)).record.production;
+    try std.testing.expectEqual(1, production.output.len);
+    try std.testing.expectEqualDeep(world_clock.Time{}, production.next_outbound);
+    try std.testing.expectEqual(0, production.outbound_count);
+    try std.testing.expectEqual(0, state.warehouses.construction_work.count(site));
+    try std.testing.expectEqual(109, T.stock(service, payer));
+    const shortage = f.inspectFoodWait(site) orelse return error.MissingDirectConstructionShortage;
+    try std.testing.expectEqual(.construction, shortage.kind);
+    try std.testing.expect(shortage.from_workbench);
+    try std.testing.expectEqual(90, shortage.shortage.cost.delivery);
+    try std.testing.expectEqual(20, shortage.shortage.cost.labor);
+    try std.testing.expectEqual(109, shortage.shortage.available);
+
+    try T.deposit(service, payer, 1);
+    try std.testing.expectEqual(110, T.stock(service, payer));
+    try T.runToIdle(service);
+    const delivery = state.warehouses.delivery_state.records.get(1) orelse return error.MissingDelivery;
+    const schedule = delivery.work.construction;
+    try std.testing.expectEqual(110, schedule.food_cost);
+    try std.testing.expectEqual(18_000, schedule.finish_ms - schedule.dispatch_ms);
+    try std.testing.expectEqual(0, T.stock(service, payer));
+    try std.testing.expectEqual(1, production.outbound_count);
+    try std.testing.expectEqual(0, production.output.len);
+    try std.testing.expectEqual(1000, production.next_outbound.milliseconds);
+    try std.testing.expectEqual(null, f.inspectFoodWait(site));
+
+    const warehouse = try WorkbenchFreightTest.warehouse(service, .{ 42, 35, 135 }, .planks, .normal, 1);
+    try std.testing.expectError(error.TargetClaimed, service.tryStartConstructionJob(.{ .id = 2, .source = warehouse, .site = site, .cell_index = 0 }));
+    service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.planks);
+    service.processBlueprintFulfillment(.{ .client = &f.client, .request_id = 1, .operation = .{
+        .block = origin,
+        .action = .{ .put = .planks },
+        .player = .{ .id = 1, .expected_sequence = 0 },
+        .blueprint = .{ .instance_id = site.id, .cell_index = 0 },
+    } });
+    try std.testing.expectEqual(@as(?u8, @backingInt(rules.BlockType.planks)), service.players.get(1).?.inventory);
+    try std.testing.expectEqual(.constraint_violation, f.client.pending.responses.items[0].operation.?.status);
+    try std.testing.expectEqual(.none, state.blueprints.physicalAt(origin).material);
+}
+
+test "direct construction wakes a cell that waited for warehouse haul food" {
+    const T = LocalWorkerFoodTest;
+    var f: WarehouseAuthorityFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state;
+    service.construction_opportunities = try .init(service.allocator, 8);
+    defer service.construction_opportunities.deinit(service.allocator);
+    const site = try DirectConstructionAuthorityTest.site(&f, .{ 40, 30, 135 }, &.{.planks});
+    const warehouse = try WorkbenchFreightTest.warehouse(service, .{ 80, 30, 135 }, .planks, .providing, 1);
+    service.notifyWarehouseChanged(state.warehouses.get(warehouse).?);
+    service.setWorkbenchFood(.{ .limited = 50 });
+    try T.runToIdle(service);
+    try std.testing.expect(service.construction_opportunities.stats.attempts != 0);
+    try std.testing.expectEqual(0, state.warehouses.delivery_state.records.count());
+
+    const sender = try T.bench(service, .{ 36, 29, 135 }, .planks, false);
+    try DirectWorkbenchAuthorityTest.stockOutput(service, sender, .planks, 1);
+    try T.runToIdle(service);
+    const delivery = state.warehouses.delivery_state.records.get(1) orelse return error.MissingDelivery;
+    try std.testing.expect(delivery.intent.source.eql(service.workbenchFoodIdentity(sender.id)));
+    try std.testing.expect(delivery.intent.destination.eql(site));
+    try std.testing.expectEqual(1, state.warehouses.get(warehouse).?.stock);
+    try std.testing.expectEqual(50 - delivery.work.construction.food_cost, state.workbench_food.limited);
+}
+
+test "direct construction resolves support loss once using the original bench and live output room" {
+    const T = LocalWorkerFoodTest;
+    const D = DirectWorkbenchAuthorityTest;
+    const C = DirectConstructionAuthorityTest;
+    const origin: [3]u32 = .{ 40, 30, 135 };
+    const support: [3]u32 = .{ origin[0], origin[1], origin[2] - 1 };
+    for ([_]enum { room, full, replaced, replaced_with_support }{ .room, .full, .replaced, .replaced_with_support }) |scenario| {
+        var f: WarehouseAuthorityFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const service = &f.service;
+        const state = &service.worker_state;
+        service.construction_opportunities = try .init(service.allocator, 8);
+        defer service.construction_opportunities.deinit(service.allocator);
+        const site = try C.site(&f, origin, &.{.planks});
+        const source = try T.bench(service, .{ 22, 29, 130 }, .planks, false);
+        try D.stockOutput(service, source, .planks, 1);
+        service.setWorkbenchFood(.{ .limited = 110 });
+        try service.tryStartDirectWorkbenchConstruction(try C.offer(service, source, site, 0));
+        const job = state.warehouses.delivery_state.records.get(1).?.work.construction;
+        try service.trySetWorkbenchEnabled(source, false);
+        try std.testing.expectError(error.WorkbenchBusy, service.tryUnregisterWorkbench(source));
+        const entry = try service.activeWorkbench(source);
+        if (scenario == .full) try D.stockOutput(service, source, .planks, 4);
+        const replaced = scenario == .replaced or scenario == .replaced_with_support;
+        if (replaced) {
+            // Force a successor for the registration independently of the
+            // normal unregister gate and keep a sentinel unit of its stock.
+            entry.record.id += 1;
+            entry.record.production.outbound_count = 0;
+            entry.record.production.output = .{ .materials = .{ .basket, .none, .none, .none }, .len = 1 };
+        }
+        const installed = scenario == .replaced_with_support;
+        if (!installed) try WorkbenchTest.raw(state, support, .remove);
+        state.time = .{ .milliseconds = job.finish_ms };
+        service.processConstructionJobDeadlines();
+        try std.testing.expectEqual(.replayed, try service.tryFinishConstructionJob(.{ .id = 1, .at = job.finish_ms }));
+        try std.testing.expectEqual(1, state.warehouses.delivery_state.retired_count);
+        try std.testing.expectEqual(0, state.warehouses.construction_work.count(site));
+        try std.testing.expectEqual(0, state.workbench_food.limited);
+        try std.testing.expectEqual(0, entry.record.production.outbound_count);
+        try std.testing.expectEqual(if (installed) rules.BlockType.planks else .none, state.blueprints.physicalAt(origin).material);
+        const expected: []const rules.BlockType = switch (scenario) {
+            .room => &.{.planks},
+            .full => &.{ .planks, .planks, .planks, .planks },
+            .replaced, .replaced_with_support => &.{.basket},
+        };
+        try std.testing.expectEqualSlices(rules.BlockType, expected, entry.record.production.output.items());
+        if (scenario == .room or scenario == .full) {
+            try service.trySetWorkbenchEnabled(source, true);
+            service.setWorkbenchFood(.unlimited);
+            try T.runToIdle(service);
+            try std.testing.expectEqual(2, state.warehouses.delivery_state.next_id);
+            try seedQuarrySupportCell(service, support, .stone, false);
+            service.wakeConstructionNeighbors(support);
+            try T.runToIdle(service);
+            try std.testing.expect(state.warehouses.construction_work.claimed(site, 0));
+        }
+    }
+}
+
+test "direct construction and bench inputs share the producer turn across materials and empty output" {
+    const T = LocalWorkerFoodTest;
+    for ([_]bool{ false, true }) |runs_empty| {
+        var f: WarehouseAuthorityFixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const service = &f.service;
+        const state = &service.worker_state;
+        service.construction_opportunities = try .init(service.allocator, 8);
+        defer service.construction_opportunities.deinit(service.allocator);
+        const site = try DirectConstructionAuthorityTest.site(&f, .{ 34, 31, 130 }, &.{ .basket, .planks, .none, .none, .none, .none, .none, .none });
+        const sender = try T.bench(service, .{ 24, 30, 130 }, .planks, false);
+        const receiver = try T.bench(service, .{ 47, 30, 130 }, .pallets, false);
+        const warehouse = try WorkbenchFreightTest.warehouse(service, .{ 27, 36, 130 }, .planks, .requesting, 0);
+        service.notifyWarehouseChanged(state.warehouses.get(warehouse).?);
+        const entry = try service.activeWorkbench(sender);
+        var next = entry.record.production;
+        next.output = if (runs_empty)
+            .{ .materials = .{ .basket, .none, .none, .none }, .len = 1 }
+        else
+            .{ .materials = .{ .planks, .basket, .none, .none }, .len = 2 };
+        service.commitWorkbenchProduction(entry, next);
+
+        try T.runToIdle(service);
+        const first = state.warehouses.delivery_state.records.get(1) orelse return error.MissingDelivery;
+        try std.testing.expect(first.intent.destination.eql(site));
+        try std.testing.expectEqual(.basket, first.intent.material);
+        try std.testing.expectEqual(@intFromBool(!runs_empty), entry.record.production.output.len);
+        if (runs_empty) {
+            try service.tryDepositWorkbenchInput(sender, .tree_trunk);
+            try T.runToIdle(service);
+            state.time = entry.record.production.batch.?.deadline;
+            service.processConstructionJobDeadlines();
+            service.processWorkbenchDeadlines();
+        } else state.time = .{ .milliseconds = 1000 };
+
+        try T.runToIdle(service);
+        const second = state.warehouses.delivery_state.records.get(2) orelse return error.MissingDelivery;
+        try std.testing.expect(second.intent.destination.eql(service.workbenchFoodIdentity(receiver.id)));
+        try std.testing.expectEqual(.planks, second.intent.material);
+        try std.testing.expectEqual(0, state.warehouses.get(warehouse).?.incoming);
+    }
+}
+
+test "direct construction stock wake tries a later affordable cell and then idles" {
+    const T = LocalWorkerFoodTest;
+    for ([_]u32{ 59, 60 }) |food| {
+        var fixture: WarehouseAuthorityFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const service = &fixture.service;
+        const state = &service.worker_state;
+        state.test_food_fixture = false;
+        service.construction_opportunities = try .init(service.allocator, 8);
+        defer service.construction_opportunities.deinit(service.allocator);
+        const site = try DirectConstructionAuthorityTest.site(&fixture, .{ 47, 31, 130 }, &.{ .planks, .planks });
+        const sender = try T.bench(service, .{ 70, 30, 130 }, .planks, false);
+        const payer = try T.foodWarehouse(&fixture, .{ 73, 26, 130 });
+        try T.deposit(service, payer, food);
+        try T.runToIdle(service);
+        const site_slot = service.construction_opportunities.by_site.get(site.id).?;
+        const waiting = &service.construction_opportunities.sites.items[site_slot];
+        try std.testing.expectEqual(2, waiting.discovered);
+        for (waiting.targets) |target| try std.testing.expect(target.wait == .stock);
+
+        try DirectWorkbenchAuthorityTest.stockOutput(service, sender, .planks, 1);
+        try T.runToIdle(service);
+        if (food == 60) {
+            const delivery = state.warehouses.delivery_state.records.get(1) orelse return error.MissingAffordableDelivery;
+            try std.testing.expectEqual(1, delivery.work.construction.cell_index);
+            try std.testing.expectEqual(60, delivery.work.construction.food_cost);
+            try std.testing.expectEqual(0, T.stock(service, payer));
+            try std.testing.expectEqual(1, state.warehouses.construction_work.count(site));
+        } else {
+            try std.testing.expectEqual(0, state.warehouses.delivery_state.records.count());
+            try std.testing.expectEqual(0, state.warehouses.construction_work.count(site));
+            try std.testing.expectEqual(59, T.stock(service, payer));
+            try std.testing.expectEqual(.stock, waiting.targets[1].wait);
+        }
+        try std.testing.expectEqual(.stock, waiting.targets[0].wait);
+        try std.testing.expect(!service.constructionSchedulingReady());
+        try std.testing.expect(!service.directWorkbenchSchedulingReady());
+    }
+}
+
+test "direct construction takes one turn per site while a bench keeps requesting" {
+    const T = LocalWorkerFoodTest;
+    var f: WarehouseAuthorityFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state;
+    service.construction_opportunities = try .init(service.allocator, 8);
+    defer service.construction_opportunities.deinit(service.allocator);
+    const site = try DirectConstructionAuthorityTest.site(&f, .{ 45, 31, 130 }, &@as([8]rules.BlockType, @splat(.planks)));
+    const sender = try T.bench(service, .{ 35, 30, 130 }, .planks, false);
+    const receiver = try WorkbenchTest.assemble(service, .{ .middle = .{ 35, 32, 130 }, .front = .south });
+    try service.trySelectWorkbenchRecipe(receiver, .pallets);
+    try DirectWorkbenchAuthorityTest.stockOutput(service, sender, .planks, 4);
+    const source = try service.activeWorkbench(sender);
+    const consumer = try service.activeWorkbench(receiver);
+    var first_site_cell: ?u32 = null;
+
+    for (0..4) |turn| {
+        try T.runToIdle(service);
+        const delivery = state.warehouses.delivery_state.records.get(turn + 1) orelse return error.MissingDelivery;
+        if (turn % 2 == 0) {
+            try std.testing.expect(delivery.intent.destination.eql(service.workbenchFoodIdentity(receiver.id)));
+            service.processWarehouseHaulDeadlines();
+            try T.runToIdle(service);
+            try std.testing.expectEqual(1, consumer.record.production.demand(true, .planks));
+        } else {
+            try std.testing.expect(delivery.intent.destination.eql(site));
+            const cell = delivery.work.construction.cell_index;
+            if (first_site_cell) |first| try std.testing.expect(first != cell);
+            first_site_cell = cell;
+        }
+        state.time = source.record.production.next_outbound;
+        if (turn == 1) {
+            state.time = consumer.record.production.batch.?.deadline;
+            service.processWorkbenchDeadlines();
+        }
+    }
+}
 
 test "direct workbench freight turns a real log batch into four pallets without a material warehouse" {
     const T = LocalWorkerFoodTest;

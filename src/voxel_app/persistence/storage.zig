@@ -940,8 +940,7 @@ pub const Store = struct {
             if (!retains_warehouses) {
                 try validateWarehouses(self.allocator, warehouse_bytes, self.dimensions, self.limits.warehouses, global, get(u32, &segment.header, 8));
             } else if (apply and warehouse_records.hasFoodFreight(self.warehouses)) {
-                if (warehouse_records.hasDirectWorkbenchFreight(self.warehouses) and get(u32, &segment.header, 8) < format.direct_workbench_freight_version) return error.UnsupportedFormat;
-                if (get(u32, &segment.header, 8) < format.food_freight_version) return error.UnsupportedFormat;
+                try validateWarehouseVersion(self.warehouses, get(u32, &segment.header, 8));
                 try self.validateRetainedFoodFreight(.{
                     .time = try format.decodeGlobal(global),
                     .gatherers = (try format.globalSimulation(global)).gatherer_records,
@@ -1657,7 +1656,7 @@ test "warehouse balance direction survives torn WAL uncertain commit and compact
     try std.testing.expectEqual(@as(u32, 1), restored.delivery_state.records.count());
 }
 
-test "direct workbench freight requires version twenty-eight while earlier warehouse freight stays readable" {
+test "direct workbench cargo requires the cut version that introduced each route" {
     const a = std.testing.allocator;
     const model = @import("../warehouse_state.zig");
     const Geometry = @import("../workbench_registration.zig").Geometry;
@@ -1678,6 +1677,18 @@ test "direct workbench freight requires version twenty-eight while earlier wareh
     defer a.free(current);
     try std.testing.expectError(error.UnsupportedFormat, validateWarehouses(a, current, .{ 4, 4, 4 }, .{}, &global, format.food_freight_version));
     try validateWarehouses(a, current, .{ 4, 4, 4 }, .{}, &global, format.direct_workbench_freight_version);
+
+    const direct = @import("../direct_workbench_geometry.zig");
+    const site: model.Identity = .{ .world_session = 1, .kind = .construction, .id = 1, .lifetime = 1 };
+    const target: model.Cell = .{ 30, 20, 40 };
+    const range = direct.SiteRange.init(state.world_size[0], .{ .min = target, .size = .{ 1, 1, 1 } });
+    const route = try direct.siteRoute(state.world_size, source, range, target);
+    state.commitConstructionDelivery(a, try state.prepareDirectWorkbenchConstructionDelivery(a, 3, producer, site, .planks, try route.schedule(0, 2000)));
+    const builder = try warehouse_records.encodeState(a, &state, .{});
+    defer a.free(builder);
+    const later = format.encodeGlobal(.{ .milliseconds = 2000 });
+    try std.testing.expectError(error.UnsupportedFormat, validateWarehouses(a, builder, .{ 4, 4, 4 }, .{}, &later, format.direct_workbench_freight_version));
+    try validateWarehouses(a, builder, .{ 4, 4, 4 }, .{}, &later, format.workbench_construction_version);
 }
 
 test "warehouse legacy versions sixteen through twenty-one survive retained images newer WAL and role rewrite" {
@@ -3285,12 +3296,17 @@ test "construction transfer completion and grass activation recover atomically a
 fn validateWarehouses(a: std.mem.Allocator, bytes: []const u8, dimensions: [3]u32, limits: warehouse_records.Limits, global: []const u8, version: u32) !void {
     const time = try format.decodeGlobal(global);
     const size = try zoneWorldSize(dimensions);
-    if (warehouse_records.hasDirectWorkbenchFreight(bytes) and version < format.direct_workbench_freight_version) return error.UnsupportedFormat;
+    try validateWarehouseVersion(bytes, version);
     if (warehouse_records.hasFoodFreight(bytes)) {
-        if (version < format.food_freight_version) return error.UnsupportedFormat;
         const simulation = try format.globalSimulation(global);
         try warehouse_records.validateCapture(a, bytes, size, limits, .{ .time = time, .gatherers = simulation.gatherer_records });
     } else try warehouse_records.validateAt(a, bytes, size, limits, .at(time));
+}
+
+fn validateWarehouseVersion(bytes: []const u8, version: u32) !void {
+    if ((version < format.workbench_construction_version and warehouse_records.hasWorkbenchConstruction(bytes)) or
+        (version < format.direct_workbench_freight_version and warehouse_records.hasDirectWorkbenchFreight(bytes)) or
+        (version < format.food_freight_version and warehouse_records.hasFoodFreight(bytes))) return error.UnsupportedFormat;
 }
 
 fn validateZones(bytes: []const u8, dimensions: [3]u32, limits: zone_records.Limits) !void {

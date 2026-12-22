@@ -1,4 +1,4 @@
-//! Bounded matching of ready workbench departures and open ingredient orders.
+//! Bounded matching of ready workbench departures with inputs and building sites.
 //! Stock, payment, cargo and deadlines on accepted jobs belong to the service.
 const std = @import("std");
 const allocation = @import("direct_workbench_allocation.zig");
@@ -16,6 +16,7 @@ const BlockType = allocation.BlockType;
 const Offer = allocation.Offer;
 const Cell = geometry.Cell;
 const Side = discovery.Side;
+const SiteCandidate = discovery.SiteCandidate;
 
 pub const Shortfall = struct { offer: Offer, food_cost: u64, available: u64 };
 pub const Stats = struct { starts: u64 = 0, examinations: u64 = 0, previews: u64 = 0, payer_references: u64 = 0 };
@@ -50,8 +51,8 @@ const Role = struct {
     identity: Identity,
     side: Side,
 
-    fn opposite(self: Role, candidate: discovery.Candidate) Role {
-        return .{ .identity = candidate.bench.identity, .side = if (self.side == .input) .output else .input };
+    fn opposite(self: Role, identity: Identity) Role {
+        return .{ .identity = identity, .side = if (self.side == .input) .output else .input };
     }
 };
 
@@ -75,6 +76,13 @@ const Bench = struct {
     in_payer_index: bool = false,
     dirty: bool = false,
 };
+
+const Site = struct {
+    selected: ?SiteCandidate = null,
+    waiting: std.ArrayList(SiteCandidate) = .empty,
+};
+
+const SiteWake = struct { source: Identity, scan: ?discovery.Sites.Scan = null, waiting: ?SiteCandidate = null };
 
 const PayerRow = struct {
     producers: std.AutoArrayHashMapUnmanaged(Identity, void) = .empty,
@@ -121,11 +129,30 @@ const SpatialEpoch = struct { region: SpatialRegion, revision: u64, watches: usi
 // Exact membership and payment revisions still validate the retained proof.
 const spatial_watch_limit = 24;
 
-const Forward = struct { query: discovery.Query, best: ?Offer = null };
-const Allocation = allocation.Round(Forward, discovery.Query);
+const BenchSearch = struct {
+    nearby: discovery.Query,
+    nearby_done: bool = false,
+    sites: ?discovery.Sites.Scan = null,
+};
+const ReverseSearch = union(enum) { bench: BenchSearch, site: discovery.SiteProducers };
+const MatchCandidate = union(enum) {
+    bench: discovery.Candidate,
+    site: SiteCandidate,
+
+    fn identity(self: MatchCandidate) Identity {
+        return switch (self) {
+            .bench => |candidate| candidate.bench.identity,
+            .site => |candidate| candidate.site,
+        };
+    }
+};
+const SearchStep = union(enum) { candidate: MatchCandidate, pending, invalidated, done };
+const Forward = struct { query: BenchSearch, best: ?Offer = null };
+const Allocation = allocation.Round(Forward, ReverseSearch);
 const Member = struct {
     role: Role,
-    query: ?discovery.Query = null,
+    query: ?ReverseSearch = null,
+    watched: usize = 0,
     payer_revision: u64 = 0,
     available_at: Time = .{},
 };
@@ -165,6 +192,12 @@ pub const Scheduler = struct {
     index: ?discovery.Index = null,
     world_session: u64 = 0,
     benches: std.AutoArrayHashMapUnmanaged(Identity, Bench) = .empty,
+    sites: std.AutoHashMapUnmanaged(Identity, Site) = .empty,
+    site_demand: discovery.Sites = .{},
+    site_watches: discovery.Sites = .{},
+    site_wakes: std.Deque(SiteWake) = .empty,
+    site_pending: std.AutoHashMapUnmanaged(Identity, void) = .empty,
+    broad_site_epoch: u64 = 0,
     deadlines: DeadlineQueue = .{},
     payer_rows: std.AutoHashMapUnmanaged(Cell, PayerRow) = .empty,
     payer_wakes: std.Deque(coverage.Shape) = .empty,
@@ -197,6 +230,13 @@ pub const Scheduler = struct {
     pub fn deinit(self: *Scheduler, a: Allocator) void {
         if (self.index) |*index| index.deinit(a);
         self.benches.deinit(a);
+        var sites = self.sites.valueIterator();
+        while (sites.next()) |site| site.waiting.deinit(a);
+        self.sites.deinit(a);
+        self.site_demand.deinit(a);
+        self.site_watches.deinit(a);
+        self.site_wakes.deinit(a);
+        self.site_pending.deinit(a);
         self.deadlines.deinit(a);
         var rows = self.payer_rows.valueIterator();
         while (rows.next()) |row| row.producers.deinit(a);
@@ -217,11 +257,7 @@ pub const Scheduler = struct {
     }
 
     pub fn changed(self: *Scheduler, a: Allocator, world: Cell, identity: Identity, entry: *const workbenches.Entry, now: Time) !void {
-        if (self.index == null) {
-            self.index = discovery.Index.init(world);
-            self.world_session = identity.world_session;
-        }
-        std.debug.assert(std.meta.eql(self.index.?.world, world));
+        self.ensureIndex(world, identity.world_session);
         const state = &entry.record.production;
         const result = try self.benches.getOrPut(a, identity);
         const bench = result.value_ptr;
@@ -249,9 +285,95 @@ pub const Scheduler = struct {
         }
         if (bench.dirty) {
             try self.notify(a, .{ .identity = identity, .side = .input });
+            try self.queueSiteWake(a, bench);
             try self.notify(a, .{ .identity = identity, .side = .output });
             bench.dirty = false;
         }
+    }
+
+    fn ensureIndex(self: *Scheduler, world: Cell, world_session: u64) void {
+        if (self.index == null) {
+            self.index = discovery.Index.init(world);
+            self.world_session = world_session;
+        }
+        std.debug.assert(std.meta.eql(self.index.?.world, world));
+    }
+
+    pub fn hasConstructionProducer(self: *const Scheduler, world: Cell, candidate: SiteCandidate) bool {
+        const index = if (self.index) |*value| value else return false;
+        std.debug.assert(std.meta.eql(index.world, world));
+        return discovery.SiteProducers.hasCandidates(index, candidate);
+    }
+
+    fn getSite(self: *Scheduler, a: Allocator, identity: Identity) !*Site {
+        const entry = try self.sites.getOrPut(a, identity);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        return entry.value_ptr;
+    }
+
+    pub fn constructionFallback(self: *Scheduler, a: Allocator, world: Cell, candidate: SiteCandidate, now: Time) !bool {
+        if (!self.hasConstructionProducer(world, candidate)) return true;
+        const site = try self.getSite(a, candidate.site);
+        if (site.selected == null or !std.meta.eql(site.selected.?, candidate)) {
+            self.clearConstruction(a, candidate.site);
+            try self.site_demand.set(a, world, candidate);
+            site.selected = candidate;
+            self.changedSite(candidate);
+            if (self.owner.get(.{ .identity = candidate.site, .side = .input })) |scope| self.retire(scope, true);
+        }
+        return self.fallback(a, .{ .identity = candidate.site, .side = .input }, candidate.material, now);
+    }
+
+    pub fn noteConstructionDemand(self: *Scheduler, a: Allocator, world: Cell, candidate: SiteCandidate) !void {
+        self.ensureIndex(world, candidate.site.world_session);
+        const site = try self.getSite(a, candidate.site);
+        for (site.waiting.items) |prior| if (prior.material == candidate.material) return;
+        try site.waiting.ensureUnusedCapacity(a, 1);
+        try self.site_watches.set(a, world, candidate);
+        site.waiting.appendAssumeCapacity(candidate);
+    }
+
+    pub fn clearConstruction(self: *Scheduler, a: Allocator, identity: Identity) void {
+        const site = self.sites.getPtr(identity) orelse return;
+        const selected = site.selected orelse return;
+        site.selected = null;
+        self.site_demand.remove(a, self.index.?.world, selected);
+        self.changedSite(selected);
+        if (self.owner.get(.{ .identity = identity, .side = .input })) |scope| self.retire(scope, true);
+    }
+
+    pub fn removeConstruction(self: *Scheduler, a: Allocator, identity: Identity) void {
+        self.clearConstruction(a, identity);
+        const item = self.sites.fetchRemove(identity) orelse return;
+        var site = item.value;
+        for (site.waiting.items) |candidate| self.site_watches.remove(a, self.index.?.world, candidate);
+        site.waiting.deinit(a);
+    }
+
+    fn removeSiteWatch(self: *Scheduler, a: Allocator, identity: Identity, material: BlockType) void {
+        const site = self.sites.getPtr(identity) orelse return;
+        for (site.waiting.items, 0..) |candidate, index| {
+            if (candidate.material != material) continue;
+            self.site_watches.remove(a, self.index.?.world, site.waiting.swapRemove(index));
+            return;
+        }
+    }
+
+    fn changedSite(self: *Scheduler, candidate: SiteCandidate) void {
+        if (candidate.nearbyBuckets(self.index.?.world)) |range| {
+            for (0..range.len()) |i| self.changedCell(range.at(i));
+        } else {
+            self.revision += 1;
+            self.broad_site_epoch = self.revision;
+        }
+    }
+
+    fn queueSiteWake(self: *Scheduler, a: Allocator, bench: *const Bench) !void {
+        if (!self.site_watches.hasCandidates(bench.info, bench.output.slice())) return;
+        if (self.site_pending.contains(bench.info.identity)) return;
+        try self.site_pending.ensureUnusedCapacity(a, 1);
+        try self.site_wakes.pushBack(a, .{ .source = bench.info.identity });
+        self.site_pending.putAssumeCapacityNoClobber(bench.info.identity, {});
     }
 
     fn syncSide(self: *Scheduler, a: Allocator, bench: *Bench, side: Side, desired: Materials) !void {
@@ -320,7 +442,7 @@ pub const Scheduler = struct {
             }
         }
         const query = self.makeQuery(role) orelse return;
-        if (self.index.?.hasCandidates(&query)) try self.putSeed(a, role);
+        if (self.hasCandidates(&query)) try self.putSeed(a, role);
     }
 
     fn roleMaterials(bench: *const Bench, side: Side) []const BlockType {
@@ -330,10 +452,56 @@ pub const Scheduler = struct {
         };
     }
 
-    fn makeQuery(self: *const Scheduler, role: Role) ?discovery.Query {
+    fn benchQuery(self: *const Scheduler, bench: *const Bench, side: Side, materials: []const BlockType) BenchSearch {
+        return .{
+            .nearby = self.index.?.query(if (side == .input) .output else .input, bench.info, materials),
+            .sites = if (side == .output) self.site_demand.query(bench.info, materials) else null,
+        };
+    }
+
+    fn selectedSite(self: *const Scheduler, identity: Identity) ?SiteCandidate {
+        return if (self.sites.getPtr(identity)) |site| site.selected else null;
+    }
+
+    fn makeQuery(self: *const Scheduler, role: Role) ?ReverseSearch {
+        if (role.identity.kind == .construction) {
+            const site = self.selectedSite(role.identity) orelse return null;
+            return .{ .site = .init(&self.index.?, site) };
+        }
         const bench = self.benches.getPtr(role.identity) orelse return null;
-        const side: Side = if (role.side == .input) .output else .input;
-        return self.index.?.query(side, bench.info, roleMaterials(bench, role.side));
+        return .{ .bench = self.benchQuery(bench, role.side, roleMaterials(bench, role.side)) };
+    }
+
+    fn hasCandidates(self: *const Scheduler, query: *const ReverseSearch) bool {
+        return switch (query.*) {
+            .bench => |*bench| self.index.?.hasCandidates(&bench.nearby) or
+                (bench.sites != null and self.site_demand.hasCandidates(bench.nearby.origin, bench.nearby.materials[0..bench.nearby.material_count])),
+            .site => |site| discovery.SiteProducers.hasCandidates(&self.index.?, site.site),
+        };
+    }
+
+    fn nextBench(self: *const Scheduler, query: *BenchSearch) SearchStep {
+        if (!query.nearby_done) {
+            const next = nextCandidate(self.index.?.step(&query.nearby));
+            if (next != .done) return next;
+            query.nearby_done = true;
+        }
+        const sites = if (query.sites) |*scan| scan else return .done;
+        return switch (self.site_demand.step(self.index.?.world, sites)) {
+            .pending => .pending,
+            .done => .done,
+            .invalidated => .invalidated,
+            .candidate => |candidate| .{ .candidate = .{ .site = candidate } },
+        };
+    }
+
+    fn nextCandidate(step_result: discovery.Lookup) SearchStep {
+        return switch (step_result) {
+            .candidate => |candidate| .{ .candidate = .{ .bench = candidate } },
+            .pending => .pending,
+            .done => .done,
+            .invalidated => .invalidated,
+        };
     }
 
     pub fn inputFallback(self: *Scheduler, a: Allocator, identity: Identity, material: BlockType, now: Time) !bool {
@@ -347,6 +515,7 @@ pub const Scheduler = struct {
     pub fn outputFallback(self: *Scheduler, a: Allocator, identity: Identity, now: Time) !bool {
         const bench = self.benches.getPtr(identity) orelse return true;
         if (bench.output.len == 0 or Time.order(bench.available_at, now) == .gt) return true;
+        if (self.site_pending.contains(identity)) return false;
         return self.fallback(a, .{ .identity = identity, .side = .output }, .none, now);
     }
 
@@ -354,9 +523,15 @@ pub const Scheduler = struct {
         return if (scope.next_departure) |due| Time.order(due, now) != .gt else false;
     }
 
-    fn unassigned(scope: *const Scope, role: Role, material: BlockType) bool {
+    fn unassigned(self: *const Scheduler, scope: *const Scope, role: Role, material: BlockType) bool {
         return switch (role.side) {
-            .input => scope.round.requestDecision(.{ .object = role.identity, .target = .{ .input = material } }) == .fallback,
+            .input => request: {
+                const request = if (role.identity.kind == .construction)
+                    (self.selectedSite(role.identity) orelse return true).request()
+                else
+                    allocation.Request{ .object = role.identity, .target = .{ .input = material } };
+                break :request scope.round.requestDecision(request) == .fallback;
+            },
             .output => scope.round.producerDecision(role.identity) == .fallback,
         };
     }
@@ -366,7 +541,7 @@ pub const Scheduler = struct {
             if (scope.checked == self.stamp(scope) and !departed(scope, now)) {
                 switch (scope.phase) {
                     .dormant, .publish => return true,
-                    .dispatch => if (unassigned(scope, role, material)) return true,
+                    .dispatch => if (self.unassigned(scope, role, material)) return true,
                     else => {},
                 }
             }
@@ -376,7 +551,7 @@ pub const Scheduler = struct {
             }
         }
         const query = self.makeQuery(role) orelse return true;
-        if (!self.index.?.hasCandidates(&query)) return true;
+        if (!self.hasCandidates(&query)) return true;
         try self.putSeed(a, role);
         return false;
     }
@@ -386,7 +561,7 @@ pub const Scheduler = struct {
     }
 
     pub fn ready(self: *const Scheduler, now: Time) bool {
-        return self.active.first != null or self.seeds.len != 0 or self.payer_wakes.len != 0 or self.fixture_scan != null or
+        return self.active.first != null or self.seeds.len != 0 or self.payer_wakes.len != 0 or self.site_wakes.len != 0 or self.fixture_scan != null or
             (self.capacity_ready and self.capacity.first != null) or (self.retry_ready and self.retries.first != null) or
             (if (self.allowed) |allowed| self.waiting.contains(allowed) else false) or
             (if (self.nextDeadline()) |due| Time.order(now, due) != .lt else false);
@@ -454,7 +629,9 @@ pub const Scheduler = struct {
                 self.fixture_scan = null;
                 return true;
             }
-            try self.notify(a, .{ .identity = self.benches.keys()[cursor], .side = .output });
+            const bench = &self.benches.values()[cursor];
+            try self.queueSiteWake(a, bench);
+            try self.notify(a, .{ .identity = bench.info.identity, .side = .output });
             self.fixture_scan = cursor + 1;
             return true;
         }
@@ -483,6 +660,7 @@ pub const Scheduler = struct {
                 const bench = self.benches.getPtr(id).?;
                 self.stats.payer_references +|= 1;
                 if (scan.shape.covers(self.index.?.world[0], .point(bench.info.geometry.middle))) {
+                    try self.queueSiteWake(a, bench);
                     try self.notify(a, .{ .identity = id, .side = .output });
                 }
                 scan.producer += 1;
@@ -512,8 +690,48 @@ pub const Scheduler = struct {
         };
         for (bench.output.slice()) |material| self.index.?.touch(.output, material, bench.info);
         self.changedCell(geometry.spatialBucket(bench.info.geometry.middle));
+        try self.queueSiteWake(a, bench);
         try self.notify(a, .{ .identity = identity, .side = .output });
         self.deadlines.remove(event.id);
+        return true;
+    }
+
+    fn stepSiteWake(self: *Scheduler, a: Allocator, now: Time, context: anytype, comptime Adapter: type) !bool {
+        if (!@hasDecl(Adapter, "wakeConstructionMaterial") or self.site_wakes.len == 0) return false;
+        var wake = self.site_wakes.popFront().?;
+        const bench = self.benches.getPtr(wake.source);
+        if (bench == null or bench.?.output.len == 0 or Time.order(bench.?.available_at, now) == .gt) {
+            _ = self.site_pending.remove(wake.source);
+            return true;
+        }
+        if (@hasDecl(Adapter, "constructionWakePending")) if (wake.waiting) |candidate| {
+            if (!Adapter.constructionWakePending(context, candidate.site, candidate.material)) wake.waiting = null;
+            self.site_wakes.pushBackAssumeCapacity(wake);
+            return true;
+        };
+        const output = bench.?.output.slice();
+        if (wake.scan == null or !std.mem.eql(BlockType, wake.scan.?.materials[0..wake.scan.?.count], output)) {
+            wake.scan = self.site_watches.query(bench.?.info, output);
+        }
+        switch (self.site_watches.step(self.index.?.world, &wake.scan.?)) {
+            .pending => {},
+            .invalidated => wake.scan = null,
+            .candidate => |candidate| {
+                if (!Adapter.wakeConstructionMaterial(context, candidate.site, candidate.material)) {
+                    self.removeSiteWatch(a, candidate.site, candidate.material);
+                    wake.scan = null;
+                } else if (@hasDecl(Adapter, "constructionWakePending")) {
+                    if (Adapter.constructionWakePending(context, candidate.site, candidate.material)) wake.waiting = candidate;
+                }
+            },
+            .done => {
+                _ = self.site_pending.remove(wake.source);
+                try self.notify(a, .{ .identity = wake.source, .side = .output });
+                Adapter.wakeFallback(context, wake.source, .output, .none);
+                return true;
+            },
+        }
+        self.site_wakes.pushBackAssumeCapacity(wake);
         return true;
     }
 
@@ -575,6 +793,11 @@ pub const Scheduler = struct {
     fn startSeed(self: *Scheduler, a: Allocator, now: Time) !bool {
         if (self.seeds.len == 0) return false;
         const role = self.seeds.buffer[self.seeds.head];
+        if (role.identity.kind == .construction and self.selectedSite(role.identity) == null) {
+            _ = self.pending.remove(role);
+            _ = self.seeds.popFront();
+            return true;
+        }
         if (self.owner.get(role)) |scope| {
             if (scope.phase == .dormant and scope.checked != self.stamp(scope)) self.schedule(scope);
             if (scope.phase != .retire) {
@@ -622,7 +845,7 @@ pub const Scheduler = struct {
     }
 
     fn stamp(self: *const Scheduler, scope: *const Scope) u64 {
-        var revision = self.fixture_epoch;
+        var revision = @max(self.fixture_epoch, self.broad_site_epoch);
         for (scope.spatial.items) |epoch| revision = @max(revision, epoch.revision);
         return revision;
     }
@@ -697,7 +920,10 @@ pub const Scheduler = struct {
     }
 
     fn coarsenWatches(self: *Scheduler, a: Allocator, scope: *Scope, incoming: Cell) !void {
-        const grid = choosePromotion(scope, incoming);
+        try self.promoteWatches(a, scope, choosePromotion(scope, incoming));
+    }
+
+    fn promoteWatches(self: *Scheduler, a: Allocator, scope: *Scope, grid: SpatialGrid) !void {
         var promoted: [spatial_watch_limit]*SpatialEpoch = undefined;
         var len: usize = 0;
         errdefer for (promoted[0..len]) |epoch| self.releaseEpoch(a, epoch);
@@ -741,7 +967,15 @@ pub const Scheduler = struct {
         const member = &scope.members.items[scope.position];
         if (member.query == null) {
             if (self.makeQuery(member.role)) |query| {
-                for (0..query.area.len()) |ordinal| try self.watch(a, scope, query.area.at(ordinal));
+                switch (query) {
+                    .bench => |bench| for (0..bench.nearby.area.len()) |ordinal| try self.watch(a, scope, bench.nearby.area.at(ordinal)),
+                    .site => |site| {
+                        const level = site.root_shift - geometry.bucket_shift;
+                        if (level != 0 and (scope.spatial_grid.level < level or scope.spatial_grid.axes != 7)) {
+                            try self.promoteWatches(a, scope, .{ .level = @max(level, scope.spatial_grid.level), .axes = 7 });
+                        }
+                    },
+                }
                 member.query = query;
             }
             member.payer_revision = self.payerRevision(member.role);
@@ -756,9 +990,20 @@ pub const Scheduler = struct {
             scope.position += 1;
             return;
         };
-        switch (self.index.?.step(query)) {
+        if (query.* == .site and member.watched < query.site.area.len()) {
+            var cell = query.site.area.at(member.watched);
+            for (&cell) |*coordinate| coordinate.* <<= query.site.root_shift - geometry.bucket_shift;
+            try self.watch(a, scope, cell);
+            member.watched += 1;
+            return;
+        }
+        const result = switch (query.*) {
+            .bench => |*bench| self.nextBench(bench),
+            .site => |*site| nextCandidate(site.step(&self.index.?)),
+        };
+        switch (result) {
             .pending => {},
-            .candidate => |candidate| self.own(a, scope, member.role.opposite(candidate)) catch |err| {
+            .candidate => |candidate| self.own(a, scope, member.role.opposite(candidate.identity())) catch |err| {
                 // The index cursor already visited this edge. A partial
                 // enrollment cannot become a warehouse fallback verdict.
                 self.retire(scope, true);
@@ -788,8 +1033,17 @@ pub const Scheduler = struct {
             };
             if (member.query) |*query| {
                 const current = actual.?;
-                if (!std.mem.eql(BlockType, query.materials[0..query.material_count], current.materials[0..current.material_count]) or
-                    !self.index.?.current(query)) return self.retire(scope, true);
+                if (std.meta.activeTag(query.*) != std.meta.activeTag(current)) return self.retire(scope, true);
+                switch (query.*) {
+                    .bench => |*bench| {
+                        const old = &bench.nearby;
+                        const new = &current.bench.nearby;
+                        if (!std.mem.eql(BlockType, old.materials[0..old.material_count], new.materials[0..new.material_count]) or
+                            !self.index.?.current(old)) return self.retire(scope, true);
+                        if (bench.sites) |*sites| if (!self.site_demand.current(sites)) return self.retire(scope, true);
+                    },
+                    .site => |*site| if (!std.meta.eql(site.site, current.site.site) or !site.current(&self.index.?)) return self.retire(scope, true),
+                }
             }
             scope.position += 1;
             return;
@@ -823,7 +1077,7 @@ pub const Scheduler = struct {
                 return self.scheduler.benches.getPtr(first.source).?.rotation.precedes(first, second);
             }
 
-            fn eligible(self: *@This(), route: discovery.BenchOffer) bool {
+            fn eligible(self: *@This(), route: discovery.RouteOffer) bool {
                 if (route.food_cost == 0) return true;
                 const source = self.scheduler.benches.getPtr(route.offer.source) orelse return false;
                 const payer_revision = self.scheduler.payerRevision(.{ .identity = route.offer.source, .side = .output });
@@ -861,14 +1115,18 @@ pub const Scheduler = struct {
                 const index = &self.scheduler.index.?;
                 const bench = self.scheduler.benches.getPtr(source) orelse return .invalidated;
                 if (bench.output.len == 0 or Time.order(bench.available_at, self.now) == .gt) return .exhausted;
-                if (progress.* == null) progress.* = .{ .query = index.query(.input, bench.info, bench.output.slice()) };
+                if (self.scheduler.site_pending.contains(source)) return .pending;
+                if (progress.* == null) progress.* = .{ .query = self.scheduler.benchQuery(bench, .output, bench.output.slice()) };
                 const scan = &progress.*.?;
-                switch (index.step(&scan.query)) {
+                switch (self.scheduler.nextBench(&scan.query)) {
                     .invalidated => return .invalidated,
                     .done => return if (scan.best) |best| .{ .offer = best } else .exhausted,
                     .pending => {},
                     .candidate => |candidate| {
-                        const route = discovery.benchOffer(index.world, bench.info, candidate.bench, candidate.material) catch return .pending;
+                        const route = switch (candidate) {
+                            .bench => |input| discovery.benchOffer(index.world, bench.info, input.bench, input.material),
+                            .site => |site| discovery.siteOffer(index.world, bench.info, site),
+                        } catch return .pending;
                         if (after) |previous| if (!self.precedes(previous, route.offer)) return .pending;
                         if (scan.best) |best| if (!self.precedes(route.offer, best)) return .pending;
                         if (self.eligible(route)) scan.best = route.offer;
@@ -877,20 +1135,37 @@ pub const Scheduler = struct {
                 return .pending;
             }
 
-            pub fn reconsider(self: *@This(), request: allocation.Request, progress: *?discovery.Query) allocation.SearchStep {
+            pub fn reconsider(self: *@This(), request: allocation.Request, progress: *?ReverseSearch) allocation.SearchStep {
                 const index = &self.scheduler.index.?;
-                const bench = self.scheduler.benches.getPtr(request.object) orelse return .exhausted;
-                const material = request.target.input;
-                if (!bench.input.contains(material)) return .exhausted;
-                if (progress.* == null) progress.* = index.query(.output, bench.info, &.{material});
-                switch (index.step(&progress.*.?)) {
+                if (progress.* == null) progress.* = switch (request.target) {
+                    .input => |material| bench: {
+                        const bench = self.scheduler.benches.getPtr(request.object) orelse return .exhausted;
+                        if (!bench.input.contains(material)) return .exhausted;
+                        break :bench .{ .bench = self.scheduler.benchQuery(bench, .input, &.{material}) };
+                    },
+                    .site_cell => site: {
+                        const site = self.scheduler.selectedSite(request.object) orelse return .invalidated;
+                        if (!site.request().eql(request)) return .invalidated;
+                        break :site .{ .site = .init(index, site) };
+                    },
+                };
+                const query = &progress.*.?;
+                const step_result = switch (query.*) {
+                    .bench => |*scan| self.scheduler.nextBench(scan),
+                    .site => |*scan| nextCandidate(scan.step(index)),
+                };
+                switch (step_result) {
                     .invalidated => return .invalidated,
                     .done => return .exhausted,
                     .pending => return .pending,
-                    .candidate => |candidate| {
+                    .candidate => |match| {
+                        const candidate = match.bench;
                         const source = self.scheduler.benches.getPtr(candidate.bench.identity) orelse return .pending;
                         if (Time.order(source.available_at, self.now) == .gt) return .pending;
-                        const route = discovery.benchOffer(index.world, candidate.bench, bench.info, material) catch return .pending;
+                        const route = switch (query.*) {
+                            .bench => |bench| discovery.benchOffer(index.world, candidate.bench, bench.nearby.origin, candidate.material),
+                            .site => |site| discovery.siteOffer(index.world, candidate.bench, site.site),
+                        } catch return .pending;
                         return if (self.eligible(route)) .{ .offer = route.offer } else .pending;
                     },
                 }
@@ -915,12 +1190,17 @@ pub const Scheduler = struct {
                     const role = scope.members.items[scope.release_position].role;
                     scope.release_position += 1;
                     switch (role.side) {
-                        .input => if (self.benches.getPtr(role.identity)) |bench| {
+                        .input => if (self.selectedSite(role.identity)) |site| {
+                            if (self.unassigned(scope, role, site.material)) {
+                                try Adapter.noteShortfall(context, role.identity, scope.shortfalls.get(role.identity));
+                                Adapter.wakeFallback(context, role.identity, role.side, site.material);
+                            }
+                        } else if (self.benches.getPtr(role.identity)) |bench| {
                             for (bench.input.slice()) |material| {
-                                if (unassigned(scope, role, material)) Adapter.wakeFallback(context, role.identity, role.side, material);
+                                if (self.unassigned(scope, role, material)) Adapter.wakeFallback(context, role.identity, role.side, material);
                             }
                         },
-                        .output => if (unassigned(scope, role, .none)) Adapter.wakeFallback(context, role.identity, role.side, .none),
+                        .output => if (self.unassigned(scope, role, .none)) Adapter.wakeFallback(context, role.identity, role.side, .none),
                     }
                     return;
                 }
@@ -939,9 +1219,11 @@ pub const Scheduler = struct {
                     return;
                 };
                 const offer = scope.round.offerAt(selected.index).?;
+                if (self.site_pending.contains(offer.source)) return;
                 if (scope.food_wait != null and (self.allowed == null or !self.allowed.?.eql(offer.request.object))) return;
                 self.clearWait(scope);
                 const attempt: freight.Attempt = Adapter.dispatch(context, offer);
+                if (scope.phase == .retire and attempt != .accepted) return;
                 switch (attempt) {
                     .accepted => {
                         self.stats.starts +|= 1;
@@ -981,7 +1263,9 @@ pub const Scheduler = struct {
                     return;
                 }
                 const role = scope.members.items[scope.position].role;
-                if (role.side == .input) try Adapter.noteShortfall(context, role.identity, scope.shortfalls.get(role.identity));
+                if (role.side == .input and (role.identity.kind != .construction or self.selectedSite(role.identity) != null)) {
+                    try Adapter.noteShortfall(context, role.identity, scope.shortfalls.get(role.identity));
+                }
                 scope.position += 1;
                 // The warehouse wakes are issued after the verdict is visible.
             },
@@ -1036,13 +1320,13 @@ pub const Scheduler = struct {
     /// independent comparisons. Dense components cannot monopolize the pass.
     pub fn step(self: *Scheduler, a: Allocator, now: Time, context: anytype, comptime Adapter: type) !void {
         self.stats.examinations +|= 1;
-        for (0..4) |_| {
+        for (0..5) |_| {
             const lane = self.lane;
-            self.lane = (lane + 1) % 4;
+            self.lane = (lane + 1) % 5;
             switch (lane) {
                 0 => {
                     if (self.active.first) |node| {
-                        const scope: *Scope = @fieldParentPtr("queue_node", node);
+                        const scope: *Scope = @alignCast(@fieldParentPtr("queue_node", node));
                         self.move(scope, .none);
                         return self.continueScope(a, scope, now, context, Adapter);
                     }
@@ -1056,7 +1340,7 @@ pub const Scheduler = struct {
                     };
                     if (self.capacity_ready) {
                         if (self.capacity.first) |node| {
-                            const scope: *Scope = @fieldParentPtr("queue_node", node);
+                            const scope: *Scope = @alignCast(@fieldParentPtr("queue_node", node));
                             self.schedule(scope);
                             return;
                         }
@@ -1064,7 +1348,7 @@ pub const Scheduler = struct {
                     }
                     if (self.retry_ready) {
                         if (self.retries.first) |node| {
-                            const scope: *Scope = @fieldParentPtr("queue_node", node);
+                            const scope: *Scope = @alignCast(@fieldParentPtr("queue_node", node));
                             self.schedule(scope);
                             return;
                         }
@@ -1072,6 +1356,7 @@ pub const Scheduler = struct {
                     }
                     if (try self.stepDeadline(a, now)) return;
                 },
+                4 => if (try self.stepSiteWake(a, now, context, Adapter)) return,
                 else => unreachable,
             }
         }
@@ -1095,6 +1380,9 @@ const SchedulerTest = struct {
     delayed_consumer: u64 = 0,
     first_dense_consumer: ?u64 = null,
     shortages: [capacity]bool = @splat(false),
+    site_selection_pending: bool = false,
+    site_wake_seen: bool = false,
+    site_starts: usize = 0,
 
     fn identity(id: u64) Identity {
         return .{ .world_session = 1, .kind = .workbench, .id = id, .lifetime = id };
@@ -1126,6 +1414,13 @@ const SchedulerTest = struct {
     pub fn dispatch(self: *SchedulerTest, offer: Offer) freight.Attempt {
         if (offer.request.object.id == self.delayed_consumer) return .food_pending;
         const source = &self.entries[offer.source.id - 1];
+        if (offer.request.target == .site_cell) {
+            if (source.record.production.departOutput(source.record.phase == .enabled, 0, self.now) != offer.material) return .changed;
+            self.scheduler.changed(allocator, world, offer.source, source, self.now) catch unreachable;
+            self.scheduler.clearConstruction(allocator, offer.request.object);
+            self.site_starts += 1;
+            return .accepted;
+        }
         const consumer = &self.entries[offer.request.object.id - 1];
         const route = discovery.benchOffer(world, .{ .identity = offer.source, .geometry = source.record.geometry }, .{
             .identity = offer.request.object,
@@ -1155,12 +1450,52 @@ const SchedulerTest = struct {
 
     pub fn wakeFallback(_: *SchedulerTest, _: Identity, _: Side, _: BlockType) void {}
 
+    pub fn wakeConstructionMaterial(self: *SchedulerTest, _: Identity, _: BlockType) bool {
+        self.site_wake_seen = true;
+        return true;
+    }
+
+    pub fn constructionWakePending(self: *const SchedulerTest, _: Identity, _: BlockType) bool {
+        return self.site_selection_pending;
+    }
+
     fn step(self: *SchedulerTest) !void {
         const before = self.scheduler.stats.examinations;
         try self.scheduler.step(allocator, self.now, self, SchedulerTest);
         try std.testing.expectEqual(before + 1, self.scheduler.stats.examinations);
     }
 };
+
+test "direct workbench wake retains a departure until a parked site's next ready cell is selected" {
+    const T = SchedulerTest;
+    var workshop: T = .{ .dense_funded = true, .site_selection_pending = true };
+    defer workshop.scheduler.deinit(T.allocator);
+    const site: Identity = .{ .world_session = 1, .kind = .construction, .id = 90, .lifetime = 90 };
+    const candidate: SiteCandidate = .{
+        .site = site,
+        .cell_index = 0,
+        .cell = .{ 50, 51, 20 },
+        .bounds = .{ .min = .{ 50, 51, 20 }, .size = .{ 1, 1, 1 } },
+        .material = .planks,
+    };
+    try workshop.scheduler.noteConstructionDemand(T.allocator, T.world, candidate);
+    try workshop.place(1, .{ 49, 50, 20 }, true);
+    try workshop.place(2, .{ 70, 50, 20 }, false);
+
+    for (0..200) |_| try workshop.step();
+    try std.testing.expect(workshop.site_wake_seen);
+    try std.testing.expectEqual(0, workshop.scheduler.stats.starts);
+    try std.testing.expect(!try workshop.scheduler.outputFallback(T.allocator, T.identity(1), workshop.now));
+
+    try std.testing.expect(!try workshop.scheduler.constructionFallback(T.allocator, T.world, candidate, workshop.now));
+    workshop.site_selection_pending = false;
+    for (0..512) |_| {
+        if (!workshop.scheduler.ready(workshop.now)) break;
+        try workshop.step();
+    } else return error.SearchDidNotFinish;
+    try std.testing.expectEqual(1, workshop.site_starts);
+    try std.testing.expectEqual(0, workshop.dense_starts);
+}
 
 test "direct workbench scheduler moves a dirty payer behind independent wakes" {
     const T = SchedulerTest;

@@ -256,7 +256,7 @@ pub const State = struct {
     pub fn activeEntry(self: *const State, world_session: u64, identity: Identity) ?*Entry {
         if (identity.world_session != world_session) return null;
         const entry = self.records.get(identity.id) orelse return null;
-        return if (entry.record.registered()) entry else null;
+        return if (entry.record.id == identity.id and entry.record.registered()) entry else null;
     }
 
     pub fn restoreEntry(self: *State, allocator: std.mem.Allocator, layout: *const WorldLayout, record: Record) !void {

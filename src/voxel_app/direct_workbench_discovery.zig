@@ -12,6 +12,7 @@ const BlockType = allocation.BlockType;
 const Offer = allocation.Offer;
 const Cell = spatial.Cell;
 const Allocator = std.mem.Allocator;
+const Bounds = @import("extraction_zone.zig").Bounds;
 
 pub const Side = enum { output, input };
 pub const Bench = struct { identity: Identity, geometry: workbenches.Geometry };
@@ -47,6 +48,7 @@ pub const Query = struct {
 pub const Index = struct {
     world: Cell,
     buckets: std.AutoHashMapUnmanaged(BucketKey, Bucket) = .empty,
+    output_regions: std.AutoHashMapUnmanaged(RegionKey, OutputRegion) = .empty,
     revision: u64 = 0,
 
     pub fn init(world: Cell) Index {
@@ -58,6 +60,7 @@ pub const Index = struct {
         var buckets = self.buckets.valueIterator();
         while (buckets.next()) |bucket| bucket.benches.deinit(allocator);
         self.buckets.deinit(allocator);
+        self.output_regions.deinit(allocator);
         self.* = init(self.world);
     }
 
@@ -75,13 +78,15 @@ pub const Index = struct {
             bucket.benches.deinit(allocator);
             _ = self.buckets.remove(key);
         };
-        const member = try bucket.benches.getOrPut(allocator, bench.identity);
-        if (member.found_existing) {
-            std.debug.assert(std.meta.eql(member.value_ptr.*, bench.geometry));
+        if (bucket.benches.get(bench.identity)) |existing| {
+            std.debug.assert(std.meta.eql(existing, bench.geometry));
             return;
         }
-        member.value_ptr.* = bench.geometry;
+        try bucket.benches.ensureUnusedCapacity(allocator, 1);
+        if (side == .output) try self.output_regions.ensureUnusedCapacity(allocator, tier_count);
+        bucket.benches.putAssumeCapacityNoClobber(bench.identity, bench.geometry);
         self.changed(bucket);
+        if (side == .output) self.changeOutputRegions(material, bench.geometry.middle, .add);
     }
 
     pub fn remove(self: *Index, allocator: Allocator, side: Side, material: BlockType, bench: Bench) void {
@@ -89,6 +94,7 @@ pub const Index = struct {
         const bucket = self.buckets.getPtr(key) orelse return;
         if (!bucket.benches.swapRemove(bench.identity)) return;
         self.changed(bucket);
+        if (side == .output) self.changeOutputRegions(material, bench.geometry.middle, .remove);
         if (bucket.benches.count() == 0) {
             bucket.benches.deinit(allocator);
             _ = self.buckets.remove(key);
@@ -99,7 +105,36 @@ pub const Index = struct {
     /// when eligibility changes without changing membership.
     pub fn touch(self: *Index, side: Side, material: BlockType, bench: Bench) void {
         const bucket = self.buckets.getPtr(benchKey(side, material, bench)) orelse return;
-        if (bucket.benches.contains(bench.identity)) self.changed(bucket);
+        if (bucket.benches.contains(bench.identity)) {
+            self.changed(bucket);
+            if (side == .output) self.changeOutputRegions(material, bench.geometry.middle, .touch);
+        }
+    }
+
+    fn changeOutputRegions(self: *Index, material: BlockType, middle: Cell, change: enum { add, remove, touch }) void {
+        const last_tier = worldTier(self.world);
+        for (spatial.bucket_shift..@as(usize, last_tier) + 1) |tier| {
+            const shift: u5 = @intCast(tier);
+            const key: RegionKey = .{ .cell = spatial.spatialBucketAtShift(middle, shift), .shift = shift, .material = material };
+            const row = switch (change) {
+                .add => row: {
+                    const entry = self.output_regions.getOrPutAssumeCapacity(key);
+                    if (!entry.found_existing) entry.value_ptr.* = .{};
+                    entry.value_ptr.count += 1;
+                    break :row entry.value_ptr;
+                },
+                .remove, .touch => self.output_regions.getPtr(key).?,
+            };
+            row.revision = self.revision;
+            if (change == .remove) {
+                row.count -= 1;
+                if (row.count == 0) _ = self.output_regions.remove(key);
+            }
+        }
+    }
+
+    fn outputRevision(self: *const Index, key: RegionKey) u64 {
+        return if (self.output_regions.getPtr(key)) |row| row.revision else 0;
     }
 
     fn changed(self: *Index, bucket: *Bucket) void {
@@ -192,6 +227,304 @@ pub const Index = struct {
     }
 };
 
+const tier_count = 32 - spatial.bucket_shift;
+const RegionKey = struct { cell: Cell, shift: u5, material: BlockType };
+const OutputRegion = struct { count: usize = 0, revision: u64 = 0 };
+
+fn worldTier(world: Cell) u5 {
+    const extent = @max(world[0], world[1], world[2]);
+    return @max(spatial.bucket_shift, std.math.log2_int(u32, extent));
+}
+
+pub const SiteCandidate = struct {
+    site: Identity,
+    cell_index: u32,
+    cell: Cell,
+    bounds: Bounds,
+    material: BlockType,
+
+    pub fn request(self: SiteCandidate) allocation.Request {
+        return .{ .object = self.site, .target = .{ .site_cell = self.cell_index } };
+    }
+
+    fn range(self: SiteCandidate, world: Cell) direct.SiteRange {
+        return .init(world[0], self.bounds);
+    }
+
+    pub fn nearbyBuckets(self: SiteCandidate, world: Cell) ?spatial.BucketRange {
+        const reach = self.range(world);
+        if (siteTier(world, reach) != spatial.bucket_shift) return null;
+        return .init(world, reach.center, reach.search_radius);
+    }
+};
+
+fn siteTier(world: Cell, range: direct.SiteRange) u5 {
+    const radius = @as(u64, @intCast(@divTrunc(range.search_radius + 1, 2)));
+    const width = std.math.ceilPowerOfTwo(u64, radius) catch unreachable;
+    return @intCast(@min(worldTier(world), @max(spatial.bucket_shift, std.math.log2_int(u64, width))));
+}
+
+pub fn siteOffer(world: Cell, source: Bench, candidate: SiteCandidate) direct.Error!RouteOffer {
+    const route = try direct.siteRoute(world, source.geometry, candidate.range(world), candidate.cell);
+    return .{
+        .offer = .{ .source = source.identity, .request = candidate.request(), .material = candidate.material, .travel_ms = route.travel.haul.milliseconds },
+        .food_cost = route.foodCost(),
+    };
+}
+
+const SiteRow = struct {
+    members: std.AutoArrayHashMapUnmanaged(Identity, SiteCandidate) = .empty,
+    revision: u64 = 0,
+};
+
+/// Index whole-site envelopes at a scale matching their radius. This bounds
+/// registration to a few coarse buckets, including across the wrapped seam.
+pub const Sites = struct {
+    rows: std.AutoHashMapUnmanaged(RegionKey, SiteRow) = .empty,
+    counts: [tier_count]usize = @splat(0),
+    tiers: std.StaticBitSet(tier_count) = .empty,
+    revision: u64 = 0,
+
+    pub fn deinit(self: *Sites, a: Allocator) void {
+        var rows = self.rows.valueIterator();
+        while (rows.next()) |row| row.members.deinit(a);
+        self.rows.deinit(a);
+        self.* = .{};
+    }
+
+    pub fn set(self: *Sites, a: Allocator, world: Cell, candidate: SiteCandidate) !void {
+        const range = candidate.range(world);
+        const shift = siteTier(world, range);
+        const boxes = spatial.BucketRange.initAtShift(world, range.center, range.search_radius, shift);
+        var i: usize = 0;
+        errdefer while (i != 0) {
+            i -= 1;
+            self.removeRegion(a, candidate.site, .{ .cell = boxes.at(i), .shift = shift, .material = candidate.material });
+        };
+        while (i < boxes.len()) : (i += 1) {
+            const key: RegionKey = .{ .cell = boxes.at(i), .shift = shift, .material = candidate.material };
+            const entry = try self.rows.getOrPut(a, key);
+            const row = entry.value_ptr;
+            if (!entry.found_existing) row.* = .{};
+            errdefer if (!entry.found_existing) {
+                row.members.deinit(a);
+                _ = self.rows.remove(key);
+            };
+            try row.members.putNoClobber(a, candidate.site, candidate);
+            self.revision += 1;
+            row.revision = self.revision;
+            self.counts[shift - spatial.bucket_shift] += 1;
+            self.tiers.set(shift - spatial.bucket_shift);
+        }
+    }
+
+    pub fn remove(self: *Sites, a: Allocator, world: Cell, candidate: SiteCandidate) void {
+        const range = candidate.range(world);
+        const shift = siteTier(world, range);
+        const boxes = spatial.BucketRange.initAtShift(world, range.center, range.search_radius, shift);
+        for (0..boxes.len()) |i| self.removeRegion(a, candidate.site, .{
+            .cell = boxes.at(i),
+            .shift = shift,
+            .material = candidate.material,
+        });
+    }
+
+    fn removeRegion(self: *Sites, a: Allocator, identity: Identity, key: RegionKey) void {
+        const row = self.rows.getPtr(key) orelse return;
+        if (!row.members.swapRemove(identity)) return;
+        self.revision += 1;
+        row.revision = self.revision;
+        const tier = key.shift - spatial.bucket_shift;
+        self.counts[tier] -= 1;
+        if (self.counts[tier] == 0) self.tiers.unset(tier);
+        if (row.members.count() == 0) {
+            row.members.deinit(a);
+            _ = self.rows.remove(key);
+        }
+    }
+
+    pub const Scan = struct {
+        origin: Bench,
+        materials: [production.buffer_capacity]BlockType = undefined,
+        count: usize,
+        material: usize = 0,
+        tier: usize = 0,
+        member: usize = 0,
+        revision: u64,
+        present: [production.buffer_capacity]std.StaticBitSet(tier_count) = @splat(.empty),
+
+        fn key(self: *const Scan, tier: usize, material: usize) RegionKey {
+            const shift: u5 = @intCast(tier + spatial.bucket_shift);
+            return .{
+                .cell = spatial.spatialBucketAtShift(self.origin.geometry.middle, shift),
+                .shift = shift,
+                .material = self.materials[material],
+            };
+        }
+    };
+
+    pub const Step = union(enum) { pending, done, invalidated, candidate: SiteCandidate };
+
+    fn revisionAt(self: *const Sites, key: RegionKey) u64 {
+        return if (self.rows.getPtr(key)) |row| row.revision else 0;
+    }
+
+    pub fn query(self: *const Sites, source: Bench, materials: []const BlockType) Scan {
+        var result: Scan = .{ .origin = source, .count = materials.len, .revision = self.revision };
+        @memcpy(result.materials[0..materials.len], materials);
+        var tiers = self.tiers.iterator(.{});
+        while (tiers.next()) |tier| for (0..result.count) |material| {
+            if (self.rows.contains(result.key(tier, material))) result.present[material].set(tier);
+        };
+        return result;
+    }
+
+    pub fn current(self: *const Sites, search: *Scan) bool {
+        if (search.revision == self.revision) return true;
+        for (0..tier_count) |tier| for (0..search.count) |material| {
+            const revision = self.revisionAt(search.key(tier, material));
+            if (revision > search.revision or (revision == 0 and search.present[material].isSet(tier))) return false;
+        };
+        search.revision = self.revision;
+        return true;
+    }
+
+    pub fn hasCandidates(self: *const Sites, source: Bench, materials: []const BlockType) bool {
+        var tiers = self.tiers.iterator(.{});
+        while (tiers.next()) |tier| {
+            const shift: u5 = @intCast(tier + spatial.bucket_shift);
+            const cell = spatial.spatialBucketAtShift(source.geometry.middle, shift);
+            for (materials) |material| if (self.rows.contains(.{ .cell = cell, .shift = shift, .material = material })) return true;
+        }
+        return false;
+    }
+
+    pub fn step(self: *const Sites, world: Cell, search: *Scan) Step {
+        if (!self.current(search)) return .invalidated;
+        if (search.material == search.count or self.tiers.count() == 0) return .done;
+        if (search.tier == tier_count) {
+            search.material += 1;
+            search.tier = 0;
+            return .pending;
+        }
+        if (!self.tiers.isSet(search.tier)) {
+            const Mask = @TypeOf(self.tiers.mask);
+            const remaining = self.tiers.mask & (@as(Mask, std.math.maxInt(Mask)) << @as(u5, @intCast(search.tier)));
+            search.tier = if (remaining == 0) tier_count else @ctz(remaining);
+            return .pending;
+        }
+        if (self.rows.getPtr(search.key(search.tier, search.material))) |row| if (search.member < row.members.count()) {
+            const candidate = row.members.values()[search.member];
+            search.member += 1;
+            if (search.origin.identity.world_session != candidate.site.world_session or
+                !candidate.range(world).contains(spatial.cellCenter(search.origin.geometry.middle))) return .pending;
+            return .{ .candidate = candidate };
+        };
+        search.member = 0;
+        search.tier += 1;
+        return .pending;
+    }
+};
+
+/// Search occupied output regions from coarse to fine. Empty space costs one
+/// root or child check even when an elongated blueprint spans many buckets.
+pub const SiteProducers = struct {
+    site: SiteCandidate,
+    reach: direct.SiteRange,
+    area: spatial.BucketRange,
+    root_shift: u5,
+    root: usize = 0,
+    path: [tier_count]Frame = undefined,
+    depth: usize = 0,
+    present: std.StaticBitSet(4 * 4 * 4) = .empty,
+    revision: u64,
+
+    const Frame = struct { region: RegionKey, cursor: usize = 0 };
+
+    pub fn hasCandidates(index: *const Index, site: SiteCandidate) bool {
+        const range = site.range(index.world);
+        const shift = siteTier(index.world, range);
+        const area = spatial.BucketRange.initAtShift(index.world, range.center, range.search_radius, shift);
+        for (0..area.len()) |i| {
+            if (index.output_regions.contains(.{ .cell = area.at(i), .shift = shift, .material = site.material })) return true;
+        }
+        return false;
+    }
+
+    pub fn init(index: *const Index, site: SiteCandidate) SiteProducers {
+        const range = site.range(index.world);
+        const shift = siteTier(index.world, range);
+        var result: SiteProducers = .{
+            .site = site,
+            .reach = range,
+            .root_shift = shift,
+            .area = .initAtShift(index.world, range.center, range.search_radius, shift),
+            .revision = index.revision,
+        };
+        std.debug.assert(result.area.len() <= result.present.capacity());
+        for (0..result.area.len()) |i| if (index.output_regions.contains(result.keyAt(i))) {
+            result.present.set(i);
+        };
+        return result;
+    }
+
+    fn keyAt(self: *const SiteProducers, i: usize) RegionKey {
+        return .{ .cell = self.area.at(i), .shift = self.root_shift, .material = self.site.material };
+    }
+
+    pub fn current(self: *SiteProducers, index: *const Index) bool {
+        if (self.revision == index.revision) return true;
+        for (0..self.area.len()) |i| {
+            const revision = index.outputRevision(self.keyAt(i));
+            if (revision > self.revision or (revision == 0 and self.present.isSet(i))) return false;
+        }
+        self.revision = index.revision;
+        return true;
+    }
+
+    pub fn step(self: *SiteProducers, index: *const Index) Lookup {
+        if (!self.current(index)) return .invalidated;
+        if (self.depth == 0) {
+            if (self.root == self.area.len()) return .done;
+            self.push(index, self.keyAt(self.root));
+            self.root += 1;
+            return .pending;
+        }
+        const frame = &self.path[self.depth - 1];
+        const region = frame.region;
+        if (region.shift == spatial.bucket_shift) {
+            const row = index.buckets.getPtr(.{ .side = .output, .cell = region.cell, .material = region.material }).?;
+            if (frame.cursor < row.benches.count()) {
+                const i = frame.cursor;
+                frame.cursor += 1;
+                const bench: Bench = .{ .identity = row.benches.keys()[i], .geometry = row.benches.values()[i] };
+                if (bench.identity.world_session != self.site.site.world_session or !self.reach.contains(spatial.cellCenter(bench.geometry.middle))) return .pending;
+                return .{ .candidate = .{ .bench = bench, .material = self.site.material } };
+            }
+        } else if (frame.cursor < 8) {
+            const octant = frame.cursor;
+            frame.cursor += 1;
+            var child = region;
+            child.shift -= 1;
+            for (&child.cell, 0..) |*axis, i| axis.* = axis.* * 2 + @as(u32, @intFromBool(octant & (@as(usize, 1) << @intCast(i)) != 0));
+            self.push(index, child);
+            return .pending;
+        }
+        self.depth -= 1;
+        return .pending;
+    }
+
+    fn push(self: *SiteProducers, index: *const Index, region: RegionKey) void {
+        if (!index.output_regions.contains(region)) return;
+        if (self.depth != 0) {
+            const area = spatial.BucketRange.initAtShift(index.world, self.reach.center, self.reach.search_radius, region.shift);
+            if (area.position(region.cell) == null) return;
+        }
+        self.path[self.depth] = .{ .region = region };
+        self.depth += 1;
+    }
+};
+
 /// One stable circular order per producer. After the first successful turn,
 /// start strictly after the last consumer and wrap by typed identity. With the
 /// same object key across materials and cells, a busy object takes one turn.
@@ -224,10 +557,10 @@ pub const Rotation = struct {
 
 pub const TurnStep = union(enum) { pending, complete: ?Offer, invalidated };
 
-pub const BenchOffer = struct { offer: Offer, food_cost: u64 };
+pub const RouteOffer = struct { offer: Offer, food_cost: u64 };
 
 /// Build the same proposal whether discovery starts at the sender or receiver.
-pub fn benchOffer(world: Cell, source: Bench, consumer: Bench, material: BlockType) direct.Error!BenchOffer {
+pub fn benchOffer(world: Cell, source: Bench, consumer: Bench, material: BlockType) direct.Error!RouteOffer {
     const route = try direct.benchRoute(world, source.geometry, consumer.geometry);
     return .{
         .offer = .{
@@ -277,6 +610,61 @@ fn testBench(id: u64, middle: Cell) Bench {
         .identity = .{ .world_session = 1, .kind = .workbench, .id = id, .lifetime = id },
         .geometry = .{ .middle = middle, .front = .north },
     };
+}
+
+test "direct discovery visits occupied output regions in whole-site reach across the seam" {
+    const a = std.testing.allocator;
+    const world: Cell = .{ 1_048_576, 1_048_576, 1024 };
+    var index = Index.init(world);
+    defer index.deinit(a);
+    var sites: Sites = .{};
+    defer sites.deinit(a);
+    const demand: SiteCandidate = .{
+        .site = .{ .world_session = 1, .kind = .construction, .id = 1, .lifetime = 1 },
+        .cell_index = 2048,
+        .cell = .{ 1548, 1020, 20 },
+        .bounds = .{ .min = .{ world[0] - 500, 1020, 20 }, .size = .{ 2049, 1, 1 } },
+        .material = .planks,
+    };
+    const producer = testBench(2, .{ world[0] - 535, 1020, 20 });
+    const outside = testBench(3, .{ world[0] - 560, 1020, 20 });
+    try index.set(a, .output, .planks, producer);
+    try index.set(a, .output, .planks, outside);
+    try sites.set(a, world, demand);
+
+    var forward = sites.query(producer, &.{.planks});
+    var found: usize = 0;
+    for (0..16) |_| switch (sites.step(world, &forward)) {
+        .pending => {},
+        .candidate => |candidate| {
+            try std.testing.expectEqual(demand, candidate);
+            found += 1;
+        },
+        .done => break,
+        .invalidated => return error.UnexpectedInvalidation,
+    } else return error.SearchDidNotFinish;
+    try std.testing.expectEqual(1, found);
+
+    var reverse = SiteProducers.init(&index, demand);
+    try std.testing.expectEqual(.pending, reverse.step(&index));
+    try index.set(a, .output, .planks, testBench(4, .{ 500_000, 500_000, 20 }));
+    found = 0;
+    for (0..180) |_| switch (reverse.step(&index)) {
+        .pending => {},
+        .candidate => |candidate| {
+            try std.testing.expectEqual(producer.identity, candidate.bench.identity);
+            found += 1;
+        },
+        .done => break,
+        .invalidated => return error.UnexpectedInvalidation,
+    } else return error.SearchDidNotFinish;
+    try std.testing.expectEqual(1, found);
+    try std.testing.expect((try siteOffer(world, producer, demand)).offer.travel_ms > 1_000_000);
+
+    index.touch(.output, .planks, producer);
+    try std.testing.expectEqual(.invalidated, reverse.step(&index));
+    sites.remove(a, world, demand);
+    try std.testing.expectEqual(.invalidated, sites.step(world, &forward));
 }
 
 test "direct discovery filters by side, material, identity and exact wrapped reach" {

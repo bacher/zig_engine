@@ -8,6 +8,7 @@ const warehouses = @import("warehouse_state.zig");
 const geometry = @import("supply_geometry.zig");
 const jobs = @import("construction_jobs.zig");
 const supply = @import("quarry_supply.zig");
+pub const DirectCandidate = @import("direct_workbench_discovery.zig").SiteCandidate;
 const Material = warehouses.BlockType;
 const materials = std.meta.tags(Material);
 const material_count = materials.len;
@@ -48,6 +49,7 @@ pub const Attempt = union(enum) {
     no_slot,
     capacity,
     paused,
+    direct_pending,
     stock_pending,
     stock_dispatched,
     stock_reselect,
@@ -92,6 +94,10 @@ const Site = struct {
     // One material head represents a site, regardless of its number of cells.
     opportunities: [material_count]OpportunityQueue = @splat(.{}),
     pending_stock: ?struct { target_ref: u64, source: jobs.Identity } = null,
+    direct_ref: u64 = none,
+    direct_wait: bool = false,
+    direct_stock_through: [material_count]u64 = @splat(0),
+    direct_stock_awake: Materials = .empty,
     awake: Materials = .empty,
     material_cursor: usize = 0,
     discover_next: bool = true,
@@ -115,8 +121,15 @@ const Site = struct {
 
     fn runnable(self: *const Site) bool {
         if (self.retired) return false;
-        return (self.complete and self.targets.len != 0) or (!self.complete and !self.full and
-            (self.discovered < self.targets.len or self.ready.head != none or self.awake.count() != 0 or self.food_awake.count() != 0));
+        return (self.complete and self.targets.len != 0) or (!self.complete and !self.full and !self.direct_wait and
+            (self.discovered < self.targets.len or self.ready.head != none or self.awake.count() != 0 or
+                self.direct_stock_awake.count() != 0 or self.food_awake.count() != 0));
+    }
+
+    fn refreshDirectStock(self: *Site, material: usize) void {
+        const head = self.stock[material].head;
+        self.direct_stock_awake.setValue(material, head != none and
+            self.targets[@as(u32, @truncate(head))].serial <= self.direct_stock_through[material]);
     }
 
     fn foodReady(self: *const Site, material: usize) bool {
@@ -388,6 +401,103 @@ pub const Scheduler = struct {
         return self.active_stock_candidate_fresh and self.stockCandidate(start) != null;
     }
 
+    pub fn allowsStockTarget(self: *const Scheduler, identity: jobs.Identity, index: u32) bool {
+        const slot = self.by_site.get(identity.id) orelse return true;
+        const site = &self.sites.items[slot];
+        if (!site.identity.eql(identity) or site.direct_ref == none) return true;
+        return !site.direct_wait and site.targets[@as(u32, @truncate(site.direct_ref))].index == index;
+    }
+
+    pub fn hasDirectFallback(self: *const Scheduler, identity: jobs.Identity, index: u32) bool {
+        const slot = self.by_site.get(identity.id) orelse return false;
+        const site = &self.sites.items[slot];
+        return site.identity.eql(identity) and site.direct_ref != none and !site.direct_wait and
+            site.targets[@as(u32, @truncate(site.direct_ref))].index == index;
+    }
+
+    pub fn selectedDirectTarget(self: *const Scheduler, identity: jobs.Identity, index: u32) bool {
+        const slot = self.by_site.get(identity.id) orelse return false;
+        const site = &self.sites.items[slot];
+        const ref = site.direct_ref;
+        if (!site.identity.eql(identity) or site.complete or ref == none or site.ready.head != ref) return false;
+        const entry = site.targets[@as(u32, @truncate(ref))];
+        return entry.index == index and entry.wait == .ready;
+    }
+
+    pub fn stockDirectCandidate(self: *const Scheduler, state: *const runtime.State, identity: jobs.Identity, index: u32) ?DirectCandidate {
+        const slot = self.by_site.get(identity.id) orelse return null;
+        const site = &self.sites.items[slot];
+        if (!site.identity.eql(identity) or site.complete or site.retired or site.full) return null;
+        const instance = state.instances.get(identity.id) orelse return null;
+        const definition = state.definitions.get(instance.definition_id) orelse return null;
+        if (index >= definition.definition.cells.len) return null;
+        const material = definition.definition.cells[index];
+        if (material == .none) return null;
+        const cell = runtime.worldCell(state.layout.?, site.bounds.min, site.size, site.rotation, blueprint.cellAtIndex(site.size, index)) orelse return null;
+        return .{ .site = identity, .cell_index = index, .cell = cell, .bounds = site.bounds, .material = material };
+    }
+
+    pub fn readyDirectCandidate(self: *const Scheduler, state: *const runtime.State, identity: jobs.Identity) ?DirectCandidate {
+        const slot = self.by_site.get(identity.id) orelse return null;
+        const site = &self.sites.items[slot];
+        if (!site.identity.eql(identity) or site.ready.head == none) return null;
+        const entry = site.targets[@as(u32, @truncate(site.ready.head))];
+        return self.stockDirectCandidate(state, identity, entry.index);
+    }
+
+    pub fn wakeDirect(self: *Scheduler, identity: jobs.Identity) void {
+        const slot = self.by_site.get(identity.id) orelse return;
+        const site = &self.sites.items[slot];
+        if (!site.identity.eql(identity) or !site.direct_wait) return;
+        site.direct_wait = false;
+        self.refreshSite(slot);
+    }
+
+    pub fn wakeDirectMaterial(self: *Scheduler, identity: jobs.Identity, material: Material) bool {
+        const slot = self.by_site.get(identity.id) orelse return false;
+        const site = &self.sites.items[slot];
+        if (!site.identity.eql(identity) or site.complete or site.retired) return false;
+        const index = materialIndex(material);
+        if (site.stock[index].head == none and site.food[index].head == none) return false;
+        // Each target in this stock queue can be tried once for this wake.
+        // A per-cell food or route failure returns behind the original waiters.
+        site.direct_stock_through[index] = self.serial;
+        site.refreshDirectStock(index);
+        site.wakeFoodMaterial(index, self.serial);
+        self.refreshSite(slot);
+        return true;
+    }
+
+    /// A producer's wake can intersect the interval between releasing a
+    /// stock wait and selecting the ready head. Give that selection its turn
+    /// before issuing a verdict for the producer. An already selected cell
+    /// participates in matching, and an earlier ready cell keeps its place.
+    pub fn directMaterialSelectionPending(self: *const Scheduler, identity: jobs.Identity, material: Material) bool {
+        const slot = self.by_site.get(identity.id) orelse return false;
+        const site = &self.sites.items[slot];
+        if (!site.identity.eql(identity) or site.complete or site.retired or site.full or site.queue == .capacity or site.direct_ref != none) return false;
+        if (site.ready.head != none) return site.targets[@as(u32, @truncate(site.ready.head))].material == material;
+        const index = materialIndex(material);
+        return site.awake.isSet(index) or site.direct_stock_awake.isSet(index) or site.food_awake.isSet(index);
+    }
+
+    pub fn applyDirectAttempt(self: *Scheduler, a: std.mem.Allocator, identity: jobs.Identity, index: u32, source: jobs.Identity, result: Attempt) Attempt {
+        const slot = self.by_site.get(identity.id) orelse return .changed;
+        const site = &self.sites.items[slot];
+        const ref = site.direct_ref;
+        if (!site.identity.eql(identity) or ref == none or self.target(ref).index != index or self.target(ref).wait != .ready) return .changed;
+        switch (result) {
+            .no_food, .no_source, .food_pending, .capacity, .paused, .retry => return result,
+            .accepted => self.moveTarget(ref, .claimed),
+            else => {},
+        }
+        site.direct_wait = false;
+        site.direct_ref = none;
+        const applied = if (result == .accepted) result else self.applyAttempt(a, ref, source, result);
+        self.refreshSite(slot);
+        return applied;
+    }
+
     /// Each step examines at most one retained overlap and one target head.
     /// Physical support/read checks remain the ordinary admission's job; their
     /// result parks that target through applyStockAttempt before trying another.
@@ -415,7 +525,9 @@ pub const Scheduler = struct {
             food_head
         else
             return .skipped;
-        return .{ .candidate = .{ .start = .{ .id = storage.delivery_state.next_id, .source = record.identity, .site = site.identity, .cell_index = self.target(ref).index }, .target_ref = ref } };
+        const index = self.target(ref).index;
+        if (!self.allowsStockTarget(site.identity, index)) return .skipped;
+        return .{ .candidate = .{ .start = .{ .id = storage.delivery_state.next_id, .source = record.identity, .site = site.identity, .cell_index = index }, .target_ref = ref } };
     }
 
     /// Arbitration can admit a different known object while an ordinary
@@ -543,6 +655,7 @@ pub const Scheduler = struct {
         const site = &self.sites.items[@intCast(ref >> 32)];
         const ordinal: u32 = @truncate(ref);
         const material = materialIndex(entry.material);
+        if (site.direct_ref == ref and wait != .ready) site.direct_wait = false;
         const opportunity = &site.opportunities[material];
         if (entry.wait == .ready or entry.wait == .stock) {
             if (entry.opportunity_previous != nil) site.targets[entry.opportunity_previous].opportunity_next = entry.opportunity_next else opportunity.head = entry.opportunity_next;
@@ -552,6 +665,7 @@ pub const Scheduler = struct {
         entry.opportunity_next = nil;
         const was_failed = entry.wait == .failed;
         const was_food = entry.wait == .food;
+        const was_stock = entry.wait == .stock;
         if (self.queueFor(ref)) |queue| {
             if (entry.previous != none) self.target(entry.previous).next = entry.next else queue.head = entry.next;
             if (entry.next != none) self.target(entry.next).previous = entry.previous else queue.tail = entry.previous;
@@ -578,11 +692,12 @@ pub const Scheduler = struct {
             };
         }
         self.refreshPermanentError();
-        if (wait == .read or wait == .retry or wait == .failed or wait == .food) {
+        if (wait == .read or wait == .retry or wait == .failed or wait == .food or wait == .stock) {
             self.serial +|= 1;
             entry.serial = self.serial;
         }
         if (was_food or wait == .food) site.food_awake.setValue(material, site.foodReady(material));
+        if (was_stock or wait == .stock) site.refreshDirectStock(material);
     }
 
     /// The immutable per-chunk target indexes locate a discovered entry without
@@ -758,6 +873,10 @@ pub const Scheduler = struct {
     }
 
     pub fn run(self: *Scheduler, a: std.mem.Allocator, state: *const runtime.State, storage: *const warehouses.State, budget: Budget, context: anytype, comptime start: anytype) bool {
+        return self.runWithDirect(a, state, storage, budget, context, start, void);
+    }
+
+    pub fn runWithDirect(self: *Scheduler, a: std.mem.Allocator, state: *const runtime.State, storage: *const warehouses.State, budget: Budget, context: anytype, comptime start: anytype, comptime Direct: type) bool {
         var examinations: usize = 0;
         var selector_examinations: usize = 0;
         var starts: usize = 0;
@@ -827,7 +946,7 @@ pub const Scheduler = struct {
                 3 => if (self.ready_sites.head != nil and starts < budget.starts) {
                     const slot = self.ready_sites.head;
                     self.moveSite(slot, .idle);
-                    const result = self.stepSite(a, state, storage, slot, &selector_examinations, context, start);
+                    const result = self.stepSite(a, state, storage, slot, &selector_examinations, context, start, Direct);
                     if (result) |attempt| {
                         if (attempt == .accepted or attempt == .stock_dispatched) starts += 1;
                         if (attempt == .retry) retry = true;
@@ -923,13 +1042,14 @@ pub const Scheduler = struct {
         self.refreshSite(slot);
     }
 
-    fn stepSite(self: *Scheduler, a: std.mem.Allocator, state: *const runtime.State, storage: *const warehouses.State, slot: u32, selector_examinations: *usize, context: anytype, comptime start: anytype) ?Attempt {
+    fn stepSite(self: *Scheduler, a: std.mem.Allocator, state: *const runtime.State, storage: *const warehouses.State, slot: u32, selector_examinations: *usize, context: anytype, comptime start: anytype, comptime Direct: type) ?Attempt {
         const site = &self.sites.items[slot];
         if (!site.complete) {
             const instance = state.instances.get(site.identity.id);
             if (instance == null or instance.?.phase != .building) site.complete = true;
         }
         if (site.complete) {
+            if (Direct != void) Direct.remove(context, site.identity);
             self.linkGraphSite(slot, false);
             if (site.cleanup < site.discovered) {
                 self.moveTarget((@as(u64, slot) << 32) | site.cleanup, .done);
@@ -951,18 +1071,24 @@ pub const Scheduler = struct {
             return null;
         }
         if (storage.construction_work.count(site.identity) >= jobs.slotLimit(site.size)) {
+            if (Direct != void and site.direct_ref != none) Direct.clear(context, site.identity);
+            site.direct_ref = none;
             site.full = true;
             return .no_slot;
+        }
+        if (site.direct_ref != none and (site.ready.head != site.direct_ref or self.target(site.direct_ref).wait != .ready)) {
+            if (Direct != void) Direct.clear(context, site.identity);
+            site.direct_ref = none;
         }
         if (site.food_awake.findFirstSet()) |material| {
             self.moveTarget(site.food[material].head, .ready);
             return null;
         }
-        if (site.ready.head == none and site.awake.count() != 0) {
+        if (site.ready.head == none and (site.awake.count() != 0 or site.direct_stock_awake.count() != 0)) {
             for (0..material_count) |_| {
                 const material = site.material_cursor;
                 site.material_cursor = (material + 1) % material_count;
-                if (!site.awake.isSet(material)) continue;
+                if (!site.awake.isSet(material) and !site.direct_stock_awake.isSet(material)) continue;
                 const ref = site.stock[material].head;
                 if (ref != none) self.moveTarget(ref, .ready);
                 if (site.stock[material].head == none) site.awake.unset(material);
@@ -987,6 +1113,33 @@ pub const Scheduler = struct {
         const ref = site.ready.head;
         const entry = self.target(ref);
         const cell = runtime.worldCell(state.layout.?, site.bounds.min, site.size, site.rotation, blueprint.cellAtIndex(site.size, entry.index)).?;
+        const candidate: DirectCandidate = .{ .site = site.identity, .cell_index = entry.index, .cell = cell, .bounds = site.bounds, .material = entry.material };
+        if (Direct != void and Direct.hasProducers(context, candidate)) {
+            site.direct_ref = ref;
+            const result = Direct.consider(context, candidate);
+            switch (result) {
+                .direct_pending => {
+                    site.direct_wait = true;
+                    return result;
+                },
+                .no_source => {},
+                else => {
+                    Direct.clear(context, site.identity);
+                    site.direct_ref = none;
+                    return self.applyAttempt(a, ref, site.identity, result);
+                },
+            }
+        } else if (Direct != void) {
+            if (site.direct_ref != none) {
+                Direct.clear(context, site.identity);
+                site.direct_ref = none;
+            }
+            // Reach is shared by the entire site. Empty producer discovery
+            // cannot improve at another cell with this same material.
+            const material = materialIndex(entry.material);
+            site.direct_stock_through[material] = 0;
+            site.direct_stock_awake.unset(material);
+        }
         const pending_source: ?jobs.Identity = if (site.pending_stock) |pending| cached: {
             if (pending.target_ref != ref) break :cached null;
             const record = storage.get(pending.source) orelse break :cached null;
@@ -1006,6 +1159,15 @@ pub const Scheduler = struct {
         };
         const source = best orelse {
             site.pending_stock = null;
+            if (Direct != void) {
+                Direct.clear(context, site.identity);
+                site.direct_ref = none;
+                Direct.watch(context, candidate) catch |err| {
+                    entry.failure = err;
+                    self.moveTarget(ref, .retry);
+                    return .{ .retry = err };
+                };
+            }
             self.moveTarget(ref, .stock);
             site.awake.unset(materialIndex(entry.material));
             return .no_source;
@@ -1018,6 +1180,15 @@ pub const Scheduler = struct {
             self.active_stock_candidate_fresh = false;
         }
         const result: Attempt = start(context, request);
+        if (Direct != void and result != .stock_pending and result != .stock_dispatched and result != .stock_reselect) {
+            Direct.clear(context, site.identity);
+            site.direct_ref = none;
+            if (result == .no_source) Direct.watch(context, candidate) catch |err| {
+                entry.failure = err;
+                self.moveTarget(ref, .retry);
+                return .{ .retry = err };
+            };
+        }
         site.pending_stock = if (result == .stock_pending) .{ .target_ref = ref, .source = source } else null;
         if (result != .stock_pending and result != .stock_dispatched and result != .stock_reselect) self.stats.attempts +|= 1;
         return self.applyAttempt(a, ref, source, result);
@@ -1049,7 +1220,7 @@ pub const Scheduler = struct {
                 self.stats.capacity_blocks +|= 1;
                 self.moveSite(slot, .capacity);
             },
-            .paused, .stock_pending, .stock_dispatched, .stock_reselect => {},
+            .paused, .direct_pending, .stock_pending, .stock_dispatched, .stock_reselect => {},
             .read => {
                 self.stats.read_blocks +|= 1;
                 self.moveTarget(ref, .read);

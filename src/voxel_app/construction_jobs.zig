@@ -1,4 +1,4 @@
-//! Paid one-block warehouse-to-construction work. Only the accepted delivery
+//! Paid one-block construction deliveries. Only the accepted delivery
 //! owns cargo; claims, site counts and the finish heap are disposable indexes.
 const std = @import("std");
 const geometry = @import("supply_geometry.zig");

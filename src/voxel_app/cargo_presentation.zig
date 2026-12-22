@@ -184,7 +184,7 @@ fn constructionForTest() stream.Record {
         .cargo = 1,
         .status = .accepted,
         .work = .{ .construction = .{
-            .warehouse = .{ .world_session = 1, .kind = .warehouse, .id = 2, .lifetime = 2 },
+            .source = .{ .world_session = 1, .kind = .warehouse, .id = 2, .lifetime = 2 },
             .site = .{ .world_session = 1, .kind = .construction, .id = 3, .lifetime = 3 },
             .target_index = 0,
             .pickup = .{ 64, 10, 20 },
@@ -270,7 +270,7 @@ fn warehouseHaulForTest() stream.Record {
         .cargo = 1,
         .status = .accepted,
         .work = .{ .warehouse_haul = .{
-            .source = construction.work.construction.warehouse,
+            .source = construction.work.construction.source,
             .destination = .{ .world_session = 1, .kind = .warehouse, .id = 3, .lifetime = 3 },
             .pickup = .{ 127, 10, 20 },
             .dropoff = .{ 1, 14, 24 },

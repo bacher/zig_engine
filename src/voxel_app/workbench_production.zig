@@ -378,6 +378,15 @@ pub const State = struct {
         self.outbound_count -= 1;
         return true;
     }
+
+    /// Call on the original registration when construction makes its definitive
+    /// decision. A cancelled block may use whatever output space exists now.
+    pub fn finishConstructionOutbound(self: *State, material: BlockType, refund: bool) ?bool {
+        if (!isProduct(material) or !self.arriveOutbound()) return null;
+        if (!refund or self.output.len == buffer_capacity) return false;
+        self.output.append(material, 1);
+        return true;
+    }
 };
 
 test "workbench ingredient quotas preserve a full recipe in every arrival order" {

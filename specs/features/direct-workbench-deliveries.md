@@ -453,12 +453,31 @@ middle-of-route observation. The workload matrix remains in T8.
 
 ### Phase 3 — Construction and mixed recipients
 
-- [ ] T5: Add site candidates to the same producer rotation, apply the site
+- [x] T5: Add site candidates to the same producer rotation, apply the site
   radius and claim real cells and slots alongside warehouse builders.
   Verify cell selection and supplier priority under AC37–AC39.
-- [ ] T6: Implement paid direct installation, support-loss return or discard,
+- [x] T6: Implement paid direct installation, support-loss return or discard,
   durable recovery and regional outcomes. Exercise AC4–AC5, AC7, AC11,
   AC16–AC18, AC20–AC26 and AC33–AC35 with both source kinds as applicable.
+
+The construction scheduler selects the next ready cell and retains that
+selection while direct matching runs. A site participates once in the
+producer's rotation, alongside bench input requests. Parked demand is
+indexed by site and material using the original rotated bounds. Output,
+departure, food and support changes wake affected work.
+
+Bench builders claim the same target and slots as warehouse builders and
+pay travel and mounting food at dispatch. Reopen restores the paid schedule,
+claim and producer obligation. The completion check can defer for missing
+support data. A cancellation returns one product to the original bench
+when there is room, or retires the unit as discarded. The regional job
+records the actual source and terminal outcome.
+
+`zig build test-world-service -Dtest-filter='direct construction'` covers
+site order in one-examination passes, shared producer rotation, food payment,
+player and warehouse contention, cancellation, and save recovery.
+`zig build test-direct-workbench test-construction-scheduler test-warehouse
+test-regional-observation` covers the component paths.
 
 ### Phase 4 — Feedback and validation
 

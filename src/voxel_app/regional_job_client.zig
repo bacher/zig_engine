@@ -1443,7 +1443,7 @@ test "regional construction accepted schedules derive travel mounting and pendin
         try std.testing.expectEqual(case.phase, observed.record.phaseAt(cache.time_reference.?.time.milliseconds));
         try std.testing.expectEqual(@as(usize, 2), observed.references);
         try std.testing.expectEqual(@as(u32, 9), observed.record.work.construction.target_index);
-        try std.testing.expectEqual(@as(u64, 31), observed.record.work.construction.warehouse.lifetime);
+        try std.testing.expectEqual(@as(u64, 31), observed.record.work.construction.source.lifetime);
         try std.testing.expectEqual(@as(u64, 42), observed.record.work.construction.site.lifetime);
         try std.testing.expectEqual(cut, index.cut);
         try std.testing.expectEqual(@as(usize, 0), cache.departure_count);
@@ -1502,6 +1502,49 @@ test "regional construction completion and cancellation deduplicate across eithe
         try std.testing.expectEqual(.left_interest, cache.departureAt(1).reason);
         try std.testing.expectEqual(quarry.identity, cache.departureAt(1).identity);
     };
+}
+
+test "regional direct workbench construction shows mounting and explicit outcomes away from both endpoints" {
+    const a = std.testing.allocator;
+    const world = try @import("engine").WorldLayout.init(.{ .size_in_chunks = .{ 8, 8, 4 } });
+    const middle = world.encodeChunkCoords(.{ 3, 0, 1 });
+    var record = constructionTestRecord(1);
+    const job = &record.work.construction;
+    job.source = .{ .world_session = 7, .kind = .workbench, .id = 3, .lifetime = 3 };
+    job.pickup = .{ 95, 10, 49 };
+    job.target = .{ 139, 10, 49 };
+    job.arrival_ms = 23_000;
+    job.finish_ms = 26_000;
+    var endpoints: [2]stream.RegionId = undefined;
+    try std.testing.expect(std.mem.indexOfScalar(stream.RegionId, stream.endpointRegions(&world, record, &endpoints), middle) == null);
+    for ([_]?stream.CancellationRefund{ null, .returned_to_source, .discarded }) |outcome| {
+        var index: stream.Index = .{};
+        defer index.deinit(a);
+        try index.upsertFlight(a, &world, record);
+        var cache: Cache = .{};
+        defer cache.deinit(a);
+        _ = cache.acceptSession(7);
+        cache.acceptTime(.{ .time = .{ .milliseconds = 12_000 }, .paused = false, .serial = 1 });
+        try index.watch(a, middle);
+        try cache.subscribe(a, middle, 1);
+        try applyCurrent(&cache, &index, middle);
+        const observed = cache.jobs.get(record.identity).?;
+        try std.testing.expectEqual(.baseline, observed.first_seen);
+        try std.testing.expectEqualDeep(record, observed.record);
+        try std.testing.expectEqual(.traveling, observed.record.phaseAt(12_000));
+        try std.testing.expectEqual(.mounting, observed.record.phaseAt(25_000));
+        try std.testing.expectEqual(.awaiting_authority, observed.record.phaseAt(26_000));
+        const result: stream.Index.ConstructionResult = .{ .resolved_ms = 27_000, .cancellation = outcome };
+        try index.resolveConstruction(a, record.identity.id, result);
+        try index.resolveConstruction(a, record.identity.id, result);
+        try applyCurrent(&cache, &index, middle);
+        try std.testing.expectEqual(0, cache.jobs.count());
+        try std.testing.expectEqual(1, cache.departure_count);
+        const terminal = cache.departureAt(0);
+        try std.testing.expectEqual(if (outcome == null) @FieldType(Departure, "reason").completed else .cancelled, terminal.reason);
+        try std.testing.expectEqual(outcome, terminal.record.work.construction.refund);
+        try std.testing.expectEqual(0, terminal.record.cargo);
+    }
 }
 
 test "regional construction dropped cancellation repairs as resync and retired acceptance never reopens" {
