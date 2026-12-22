@@ -188,7 +188,8 @@ pub fn distanceSquared(world_width: u32, from: Center, to: Center) u128 {
     return dx * dx + dy * dy + dz * dz;
 }
 
-pub const Range = BoxRange(100);
+pub const warehouse_reach_metres = 100;
+pub const Range = BoxRange(warehouse_reach_metres);
 
 /// Center reach plus the radius of a sphere around the original box.
 pub fn BoxRange(comptime reach_metres: u16) type {

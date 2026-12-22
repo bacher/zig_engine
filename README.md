@@ -21,6 +21,10 @@ zig build test-world-service # Run world authority, construction and command pro
 zig build test-construction-client test-construction-geometry # Run construction streaming and surface extraction tests
 zig build test-warehouse test-warehouse-client test-packed-geometry # Run warehouse state, client and geometry tests
 zig build test-world-service -Dtest-filter='automatic workbench freight' # Run automatic production and warehouse delivery scenarios
+zig build test-direct-workbench # Check direct route geometry, discovery and allocation
+zig build test-world-service -Dtest-filter='direct workbench' # Exercise direct inputs and save recovery
+zig build test-world-service -Dtest-filter='direct construction' # Exercise direct builders and site order
+zig build bench-direct-workload -Doptimize=ReleaseFast # Measure direct delivery, warehouse competition and idle scheduling
 zig build test-quarry-supply # Run whole-quarry supply geometry and live destination selection tests
 zig build test-quarry-scheduler # Run bounded opportunity matching and fairness tests
 zig build test-construction-scheduler # Check warehouse matching and construction work scheduling
@@ -58,7 +62,7 @@ The subsystem documents describe the current implementation, extracted from exis
 | [Extraction zone specification](specs/features/resource-extraction-zones.md) | Quarry designation, automatic delivery, manual mining, streaming, and persistence. |
 | [Warehouse specification](specs/features/warehouses.md) | Pallet-storage behavior, implementation contracts, acceptance criteria, rendering choices and remaining validation. |
 | [Food specification](specs/features/food.md) | Gatherers, perishable stock, local NPC payment and food freight. See the [acceptance evidence](docs/validation/food.md) and [workload measurements](docs/food-workloads.md). |
-| [Direct workbench deliveries](specs/features/direct-workbench-deliveries.md) | Planned routes from workbench output to nearby workbenches and construction sites, with warehouse fallback. |
+| [Direct workbench deliveries](specs/features/direct-workbench-deliveries.md) | Workbench output deliveries to nearby benches and construction sites, with warehouse fallback. [Acceptance evidence](docs/validation/direct-workbench-deliveries.md) · [Workload measurements](docs/validation/direct-delivery-workloads.md) |
 | [Construction state ownership](specs/features/construction-state-ownership.md) | Core construction ownership and streaming implemented; spec partially complete pending broader performance validation. Warehouse integration extends the same state/capture boundary. Includes remaining follow-ups and evidence. |
 | [Packed blocks](docs/packed-blocks.md) | Reusable cube/irregular cargo rendering, collision, support and transfer contracts. |
 | [Multiblock structures](docs/multiblock-structures.md) | Shared vocabulary for registration, claims, lifecycle, and visual substitution. |
@@ -143,26 +147,31 @@ aim at an item in the right buffer to take it. Hold Mouse1 or E for about 100 ms
 between items. The debug spectator uses the usual instant remove/place controls on buffers
 with the selected material for deposits.
 
-An enabled bench orders ingredients for one batch at a time from nearby warehouses and starts
-production once it has the ingredients and can pay for work. To try the full cycle, stock a nearby
-log warehouse, register another nearby warehouse with room for planks, and select the planks
-recipe at the bench. Place a basket within food coverage of the log warehouse and bench.
-Two planks finish after 30 world seconds of production. The bench sends them out one
-block at a time, with at least one world second between departures. All three warehouse roles
-can supply ingredients or receive products, subject to available stock or demand.
+An enabled bench orders ingredients for one batch at a time and starts production
+once the ingredients arrive and it can pay for work. Select the planks recipe at one
+bench and the pallet recipe at another within 50 m between middle planks. Put a log
+in the plank bench's input or stock a nearby log warehouse. Place a basket within
+food coverage of both benches and the log warehouse if you use one. After 30 world
+seconds of production the first bench releases two planks and can send one directly
+to the pallet bench. Workbenches also supply ready construction cells. They prefer
+ready direct shipments and can use warehouse fallback for ingredients and surplus.
+All three warehouse roles can supply or receive workbench cargo when stock and
+demand allow. Each bench sends one block at a time with at least one world second
+between departures across all destinations.
 The pallet recipe makes four pallets from one block of planks in 10 world seconds for the
 player or 30 for an NPC. The basket recipe makes one basket in the same time.
 One log makes one toolbox in 10 world seconds for the player or 30 for an NPC. One block of
 planks makes one toolbox in 5 world seconds for the player or 15 for an NPC. Each of these
 NPC batches costs 50 food.
 
-The menu shows buffer contents, recipe quantities and duration, batch progress, and any wait
-for enough output room. **Work one batch** lets the player use the stocked bench when
+The menu shows the two base ranges, `Direct delivery: 50 m` and `Warehouse delivery: 100 m`,
+along with buffer contents, recipe quantities, duration, batch progress and output waits.
+**Work one batch** lets the player use the stocked bench when
 nearby food falls short of the NPC batch cost. **Stop** suspends new orders, batches and departures while
 accepted trips and batches finish. While stopped, take unused ingredients from the left buffer
 with empty hands. To change an existing recipe, empty the stopped bench's input and wait for
 accepted work to finish. To unregister it, also empty the output. Escape closes the menu.
-[Workbench specification](specs/features/workbenches.md)
+[Workbench specification](specs/features/workbenches.md) · [Direct delivery rules](specs/features/direct-workbench-deliveries.md)
 
 To try automatic delivery, press Q for the debug spectator, select pallets with 9, switch to
 putting with Tab, and place a pallet on an eligible floor with the clearance described above.
@@ -180,11 +189,12 @@ Stop/Enable, and Escape pauses both the simulation and the flight.
 [Automatic scheduling](docs/validation/automatic-quarry-scheduling.md) ·
 [Regional task data](docs/validation/regional-quarry-jobs.md)
 
-To try automatic construction, put a block of planks in an enabled warehouse that stores
-planks. With empty hands, press Z and select a box around a separate plank on a supported
-floor. After validation, press Enter, name the blueprint and confirm. Press B, select
-the blueprint, point at a clear supported spot near the warehouse and press Mouse1 or E
-to apply it. The warehouse releases one block when the builder claims the target.
+To try automatic construction, stock planks in an enabled workbench's output or in an
+enabled warehouse that stores planks. With empty hands, press Z and select a box around
+a separate plank on a supported floor. After validation, press Enter, name the blueprint
+and confirm. Press B, select the blueprint, point at a clear supported spot near the supplier
+and press Mouse1 or E to apply it. The supplier releases one block when the builder claims
+the target.
 Watch the plank cube fly to that cell and stay there through three simulation seconds
 of mounting. Successful installation puts a full block in the world. If the target
 loses its support and installation is cancelled, the cube disappears. Leaving the

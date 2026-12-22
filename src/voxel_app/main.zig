@@ -1928,6 +1928,8 @@ const Game = struct {
             game.drawWorkbenchRun(snapshot, wait);
             if (wait) |details| drawFoodWait(details);
             zgui.separator();
+            zgui.text("Direct delivery: {d} m", .{@import("direct_workbench_geometry.zig").reach_metres});
+            zgui.text("Warehouse delivery: {d} m", .{@import("supply_geometry.zig").warehouse_reach_metres});
             drawWorkbenchBuffer("Input on the left", &production.input);
             if (production.inbound.len != 0) zgui.text("{d} incoming", .{production.inbound.len});
             drawWorkbenchBuffer("Output on the right", &production.output);
@@ -6223,9 +6225,10 @@ const HandCraftUITest = struct {
     fn expectDrawnText(name: []const u8, color: [4]f32, expected: []const u8, font_size: f32) !void {
         const list = window(name) orelse return error.TextWindowNotDrawn;
         const packed_color = zgui.colorConvertFloat4ToU32(color);
+        const white_pixel = zgui.getFontTexUvWhitePixel();
         var actual: std.ArrayList([2]f32) = .empty;
         defer actual.deinit(std.testing.allocator);
-        for (list.getVertexBuffer()) |vertex| if (vertex.color == packed_color) {
+        for (list.getVertexBuffer()) |vertex| if (vertex.color == packed_color and !std.meta.eql(vertex.uv, white_pixel)) {
             try actual.append(std.testing.allocator, vertex.uv);
         };
         const glyphs = (try std.unicode.utf8CountCodepoints(expected)) - std.mem.count(u8, expected, " ") - std.mem.count(u8, expected, "\n");
@@ -6585,7 +6588,9 @@ test "food wait UI ignores an earlier inspection and draws current construction 
     const second = service.requests.items.items[1].inspect_food_wait;
     try std.testing.expect(first.request_id != second.request_id);
     const wait: world_data_service.FoodWait = .{ .kind = .construction, .shortage = .{ .cost = .{ .labor = 20, .delivery = 50 }, .available = 55 } };
-    try client.food_wait_responses.items.append(allocator, .{ .request_id = first.request_id, .object = first.object, .wait = wait });
+    var direct_wait = wait;
+    direct_wait.from_workbench = true;
+    try client.food_wait_responses.items.append(allocator, .{ .request_id = first.request_id, .object = first.object, .wait = direct_wait });
     game.receiveFoodWaitResponses();
     try std.testing.expectEqual(null, game.foodWait(first.object, true));
 
@@ -6598,8 +6603,6 @@ test "food wait UI ignores an earlier inspection and draws current construction 
     fixture.engine.real_time = 0.5;
     HandCraftUITest.frame(game);
     const refresh = service.requests.items.items[2].inspect_food_wait;
-    var direct_wait = wait;
-    direct_wait.from_workbench = true;
     try client.food_wait_responses.items.append(allocator, .{ .request_id = refresh.request_id, .object = refresh.object, .wait = direct_wait });
     game.receiveFoodWaitResponses();
     HandCraftUITest.frame(game);
@@ -6631,6 +6634,108 @@ test "food wait UI ignores an earlier inspection and draws current construction 
     game.receiveFoodWaitResponses();
     HandCraftUITest.frame(game);
     try HandCraftUITest.expectDrawnText("Nearby quarries", .{ 1, 1, 1, 1 }, "Nearby quarries\nDiscovered quarries within 30 m of their bounds.\nStop prevents new work. Accepted work finishes.\nClaims stay reserved; manual mining remains available.\nClose (Esc / Shift+G)\nQuarry #7: Enabled\nAt 40, 40, 40; size 1 x 1 x 1\nWaiting for food\nRequired total   70 units\nAvailable nearby   55 units\nMining   30 units\nDelivery   40 units\nStop automatic work", 16);
+}
+
+test "direct workbench food wait dialog shows base ranges and ignores dismissed replies" {
+    const allocator = std.testing.allocator;
+    HandCraftUITest.initGUI();
+    defer zgui.deinit();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const world = &game.world.?;
+    var service: WorldDataService = .{ .world_session = 91, .layout = &test_layout, .io = std.testing.io, .allocator = allocator, .worker = undefined, .worker_state = undefined };
+    defer service.requests.items.deinit(allocator);
+    var client: world_data_service.Client = .{ .service = &service, .client_session = 12 };
+    defer client.food_wait_responses.items.deinit(allocator);
+    game.world_client = &client;
+    game.control_mode = .spectator;
+
+    const geometry: @import("workbench_registration.zig").Geometry = .{ .middle = .{ 45, 10, 113 }, .front = .south };
+    const identity: workbench_stream.Identity = .{ .world_session = service.world_session, .id = 1 };
+    const coords, _ = world_module.splitBlockCoords(geometry.middle);
+    try world.insertChunk(coords, WorldChunk.initEmpty());
+    world.setBlockUnchecked(geometry.middle, .planks);
+    _ = world.workbenches.acceptSession(identity.world_session);
+    _ = try world.workbenches.installChunk(allocator, game.layout(), game.layout().encodeChunkCoords(coords), 1, 1, &.{.{
+        .identity = identity,
+        .revision = 1,
+        .npc_food_available = false,
+        .record = .{
+            .id = identity.id,
+            .geometry = geometry,
+            .phase = .enabled,
+            .production = .{ .recipe = .planks, .output = .{ .len = 1, .materials = .{ .planks, .none, .none, .none } } },
+        },
+    }});
+    fixture.camera.updatePosition(RegionalConstructionGameTest.view(game.layout(), geometry.middle) - Position{ 0, 2, 0.35 });
+    fixture.camera.updateView(zmath.identity());
+    const mouse2: MouseButtonParams = .{ .button = .right, .mods = .{} };
+    handleMouseButtonPress(game, mouse2);
+    try std.testing.expectEqual(identity, game.workbench_tool.dialog.?.identity);
+    try std.testing.expect(game.engine.gameplay_input_blocked);
+    game.buildBlueprintRenderInstances();
+    try std.testing.expectEqual(0, game.blueprint_render_instances.items.len);
+    HandCraftUITest.frame(game);
+    const first = service.requests.items.items[0].inspect_food_wait;
+
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
+    try std.testing.expect(!game.engine.gameplay_input_blocked);
+    HandCraftUITest.frame(game);
+    try std.testing.expectEqual(null, HandCraftUITest.window("Workbench"));
+    handleMouseButtonPress(game, mouse2);
+    HandCraftUITest.frame(game);
+    const current = service.requests.items.items[1].inspect_food_wait;
+    try std.testing.expect(first.object.eql(current.object));
+    try std.testing.expect(first.request_id != current.request_id);
+    const wait: world_data_service.FoodWait = .{
+        .kind = .workbench_direct,
+        .shortage = .{ .cost = .{ .delivery = 32 }, .available = 5 },
+        .from_workbench = true,
+    };
+    try client.food_wait_responses.items.append(allocator, .{ .request_id = first.request_id, .object = first.object, .wait = wait });
+    game.receiveFoodWaitResponses();
+    HandCraftUITest.frame(game);
+    const heading = "Workbench\nAutomatic work enabled\nCurrent recipe   Planks\nWaiting for ingredients\n";
+    const contents =
+        \\Direct delivery: 50 m
+        \\Warehouse delivery: 100 m
+        \\Input on the left (0/4)
+        \\Empty
+        \\Output on the right (1/4)
+        \\1 x Planks
+        \\Planks Recipe
+        \\Use 1 x Log
+        \\Make 2 x Planks
+        \\NPC 30 s and 50 food • Player 10 s
+        \\Stop automatic work
+        \\Switch to player control to work a batch.
+        \\To unregister, stop the workbench, empty both buffers and let accepted work finish.
+        \\Close
+    ;
+    try HandCraftUITest.expectDrawnText("Workbench", .{ 1, 1, 1, 1 }, heading ++ contents, 16);
+
+    try client.food_wait_responses.items.append(allocator, .{ .request_id = current.request_id, .object = current.object, .wait = wait });
+    game.receiveFoodWaitResponses();
+    var dpi = zgui_utils.DpiScaling.init();
+    for ([_]f32{ 1, 2 }) |scale| {
+        dpi.update(.{ scale, scale });
+        zgui.io.setDisplaySize(1280 * scale, 720 * scale);
+        HandCraftUITest.frame(game);
+        HandCraftUITest.frame(game);
+        try HandCraftUITest.expectDrawnText("Workbench", .{ 1, 1, 1, 1 }, heading ++
+            "Waiting for food\nRequired total   32 units\nAvailable nearby   5 units\nDelivery   32 units\nPayment location   Source workbench\n" ++ contents, 16);
+    }
+
+    fixture.engine.real_time = 0.5;
+    HandCraftUITest.frame(game);
+    const refreshed = service.requests.items.items[2].inspect_food_wait;
+    try client.food_wait_responses.items.append(allocator, .{ .request_id = refreshed.request_id, .object = refreshed.object, .wait = null });
+    game.receiveFoodWaitResponses();
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    try HandCraftUITest.expectDrawnText("Workbench", .{ 1, 1, 1, 1 }, heading ++ contents, 16);
 }
 
 test "food wait UI displays the authority's freight shortage for a stopped basket" {

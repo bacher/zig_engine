@@ -232,7 +232,10 @@ storage/persistence ownership or require an all-or-nothing gameplay transaction 
 
 Best-effort resource accounting is a separate axis under
 [warehouse Q20](warehouses.md#q20--measured-exceptions-to-resource-accounting).
-No loss/duplication exception is selected.
+The [direct workbench cancellation rule](direct-workbench-deliveries.md#ownership-and-recovery)
+records one deliberate discard when confirmed support loss cancels a builder and its
+original workbench is gone or has a full output buffer. The claim, slot and cargo
+retire together. Warehouse builders hold a physical refund place upon acceptance.
 
 ### Q3 — Static target membership in chunk data
 

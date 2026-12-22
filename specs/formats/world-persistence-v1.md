@@ -3,7 +3,7 @@
 This is the normative format reference for the
 [world-persistence feature spec](../features/world-persistence.md). It contains the existing
 binary layouts, encoding rules, compatibility policy, checksums, and metadata bounds
-for current format 27. Formats 16–26 remain readable. Formats 1–15 are rejected as
+for current format 29. Formats 16–28 remain readable. Formats 1–15 are rejected as
 incompatible development worlds.
 Version 16 adds timed warehouse-to-construction deliveries in the warehouse image.
 Version 15 replaces the contiguous completed-delivery frontier with a sparse active
@@ -71,7 +71,7 @@ range, with actual decoding support for every accepted version. These are distin
 snapshot sequences, world ticks, and generator versions. The minimum is an engine support
 policy; a second per-file version field is not required for this initial design.
 
-The current writer uses version 27 and the minimum reader uses version 16. Development formats 1–15
+The current writer uses version 29 and the minimum reader uses version 16. Development formats 1–15
 are rejected before their gameplay records are interpreted. A version bump alone does
 not implement compatibility: incompatible changes must also raise the minimum unless
 the engine supplies every required older decoding path. Pre-release development saves
@@ -247,7 +247,9 @@ Version 23 adds basket material 27, food crate material 28, inventory schema 3 a
 chunk metadata section 4. Version 24 adds global schema 6 for gatherer registrations.
 Version 25 adds sparse food warehouse balances in `ZGWARE09`. Version 26 uses
 `ZGWARE10` for current local food tariffs. Version 27 uses `ZGWARE11` for food
-shipments and active food balancing pairs.
+shipments and active food balancing pairs. Version 28 adds direct workbench
+inputs in `ZGWARE12`. Version 29 adds workbench-sourced construction in
+`ZGWARE13`. The record widths and global schema are shared with format 27.
 The reader also accepts `ZGWARE04`, assigning Normal to every registration, and
 `ZGWARE05`; both restore zero cooldown. Unchanged older warehouse images
 may be retained in newer base/WAL files. The initial sequence-zero digest includes
@@ -626,15 +628,15 @@ empty initial state. A current nonempty image starts with this exact 53-byte hea
 
 | Field, in order | Encoding |
 | --- | --- |
-| Magic `ZGWARE10`, or `ZGWARE11` with food hauls or food pair directions (`ZGWARE04`–`ZGWARE09` also readable) | 8 bytes |
+| Magic `ZGWARE13` with workbench builders, otherwise `ZGWARE12` with direct workbench input cargo, `ZGWARE11` with food hauls or food pair directions, or `ZGWARE10` (`ZGWARE04`–`ZGWARE09` also readable) | 8 bytes |
 | Next warehouse ID | u64 |
 | Warehouse domain generation | u64 |
 | Next delivery ID | u64 |
 | Cumulative retired-delivery count | u64 |
 | Warehouse record count | u32 |
 | Active delivery record count | u32 |
-| Pair encoding (`ZGWARE07`–`ZGWARE11`), sparse = 0, dense = 1 | u8 |
-| Active normal-pair count (`ZGWARE07`–`ZGWARE11`) | u32 |
+| Pair encoding (`ZGWARE07`–`ZGWARE13`), sparse = 0, dense = 1 | u8 |
+| Active normal-pair count (`ZGWARE07`–`ZGWARE13`) | u32 |
 
 Warehouse records follow in strictly increasing ID order. The fixed part has
 60 bytes, 52 bytes in `ZGWARE05`, or 51 bytes in `ZGWARE04`:
@@ -650,8 +652,8 @@ Warehouse records follow in strictly increasing ID order. The fixed part has
 | Enabled | u8 boolean, 0 or 1 |
 | Accepted task obligation count | u32 |
 | Record revision | u64 |
-| Role (`ZGWARE05`–`ZGWARE11`), Normal = 0, Requesting = 1, Providing = 2 | u8 |
-| Earliest next warehouse dispatch in simulation milliseconds (`ZGWARE06`–`ZGWARE11`) | u64 |
+| Role (`ZGWARE05`–`ZGWARE13`), Normal = 0, Requesting = 1, Providing = 2 | u8 |
+| Earliest next warehouse dispatch in simulation milliseconds (`ZGWARE06`–`ZGWARE13`) | u64 |
 
 Unknown role values are rejected. A `ZGWARE04` record has the Normal role. Role
 edits preserve material, enabled state, stock, incoming promises, refund places and
@@ -660,7 +662,7 @@ Cooldown is zero or at least 1,000 ms; a smaller nonzero value cannot follow a
 valid departure. Both older warehouse encodings restore zero dispatch cooldown. An accepted legacy
 kind-0 transfer remains an unscheduled transfer; restore does not start its timer.
 
-In `ZGWARE09`–`ZGWARE11`, a food warehouse (material 28) appends 18 bytes and
+In `ZGWARE09`–`ZGWARE13`, a food warehouse (material 28) appends 18 bytes and
 sets both u16 stock and promise fields to zero. The extension stores codec
 version 1 (u16), food stock (u32), last settled 30-second food tick (u64) and
 edible incoming units (u32). Stock plus promises must fit physical capacity.
@@ -670,7 +672,7 @@ Active delivery records follow in strictly increasing ID order, each exactly 122
 | Field, in order | Encoding |
 | --- | --- |
 | Delivery ID | u64 |
-| Delivery kind (unscheduled warehouse transfer = 0, quarry to warehouse = 1, warehouse to construction = 2, timed warehouse haul = 3, warehouse to workbench = 4, workbench to warehouse = 5, warehouse food haul = 6, gatherer food haul = 7) | u8 |
+| Delivery kind (unscheduled warehouse transfer = 0, quarry to warehouse = 1, warehouse to construction = 2, timed warehouse haul = 3, warehouse to workbench = 4, workbench to warehouse = 5, warehouse food haul = 6, gatherer food haul = 7, workbench to workbench = 8, workbench to construction = 9) | u8 |
 | Source ID and lifetime | [2]u64 |
 | Destination ID and lifetime | [2]u64 |
 | Cargo material | u8 |
@@ -684,8 +686,8 @@ phase (`u8`: extracting = 0, hauling = 1). Quarry quantity is exactly one. The
 source ID/lifetime identify its permanent quarry; no source warehouse is required.
 Current ordinary starts have equal assigned and actual timestamps. Durations must
 match the source material, and arrival equals extraction deadline plus haul duration.
-The cost is the paid haul tariff plus 30 for extraction in `ZGWARE10` and
-`ZGWARE11`. Earlier images store the old travel annotation. Verify it against
+The cost is the paid haul tariff plus 30 for extraction in `ZGWARE10`–`ZGWARE13`.
+Earlier images store the old travel annotation. Verify it against
 the historical tariff before deriving the current cost on restore. Preserve
 the accepted job and do not replay its payment.
 
@@ -695,18 +697,21 @@ A construction schedule stores the following fields in order:
 | --- | --- |
 | 0–11 | Blueprint target X, Y, Z (three u32) |
 | 12–15 | Definition cell index (u32) |
-| 16–27 | Warehouse pickup X, Y, Z (three u32) |
+| 16–27 | Source pickup X, Y, Z (three u32) |
 | 28–59 | Dispatch, arrival and installation deadline in milliseconds, then food cost (four u64) |
 | 60–73 | Fourteen zero bytes |
 
-The cost in `ZGWARE10` and `ZGWARE11` includes 20 for installation and the haul
+The cost in `ZGWARE10`–`ZGWARE13` includes 20 for installation and the haul
 tariff. Older travel annotations are verified and converted on restore. The installation
-deadline is 3,000 simulation milliseconds after arrival. Restoring the job claims the pending
-target, occupies one site place until completion, and holds one physical place for a
-possible refund at the original warehouse. A missing source registration owns no
-refund place. Installation may still succeed using the job's cargo.
+deadline is 3,000 simulation milliseconds after arrival. Both construction kinds restore
+the cell claim and one occupied builder slot. A warehouse builder holds one physical
+refund place at the original warehouse if present. A workbench builder in `ZGWARE13`
+uses its source's base-level output handover cell and holds an outbound obligation when
+the original workbench exists. Its cancellation can return cargo using a free output slot
+at the definitive decision. Either construction kind can install supported cargo after
+the original source disappears. [Construction recovery rules](../features/direct-workbench-deliveries.md#ownership-and-recovery)
 
-A timed warehouse haul (`ZGWARE06`–`ZGWARE11`) stores pickup X/Y/Z and dropoff X/Y/Z
+A timed warehouse haul (`ZGWARE06`–`ZGWARE13`) stores pickup X/Y/Z and dropoff X/Y/Z
 (six `u32`, bytes 0–23), dispatch time, arrival time and fixed travel food cost
 (three `u64`, bytes 24–47), then 26 zero bytes. Quantity is exactly one. Both
 endpoints must identify existing warehouses with the cargo material. Coordinates,
@@ -720,7 +725,7 @@ do not invalidate already accepted work. Restore rebuilds one arrival deadline
 per live haul, preserving its original dispatch, arrival and paid food. Handover
 retires the task and leaves the source cooldown durable even when no task remains.
 
-Workbench freight uses the same 74-byte schedule layout in `ZGWARE08`–`ZGWARE11`. Each trip
+Workbench freight uses the same 74-byte schedule layout in `ZGWARE08`–`ZGWARE13`. Each trip
 owns one unit of cargo and one destination promise. Kind 4 reserves an ingredient
 at the workbench and owns a source warehouse obligation. Kind 5 owns a workbench
 outbound obligation and reserves one place at the destination warehouse. The workbench
@@ -728,11 +733,15 @@ endpoint uses the registration ID for both its ID and lifetime. Recovery checks 
 accepted times, cost, and canonical handover cells against both saved registrations,
 including the workbench center range. Live outbound dispatches from the same workbench
 must be at least 1,000 ms apart, consistent with its saved next-departure time.
+Kind 8 (`ZGWARE12`–`ZGWARE13`) binds both workbench registrations and combines a
+source outbound obligation with a receiving ingredient promise. Restore validates
+its two aisle handover cells, wrapped middle-plank reach, time and tariff. All
+outbound trips use one shared sender cooldown, including construction in kind 9.
 Stopped endpoints retain accepted cargo and promises. Each restored trip retains
 its original arrival deadline and consumes the matching promise once on handover.
 
 Food haul kinds 6 and 7 use the first 48 bytes of the timed schedule in
-`ZGWARE11`. The following 11 bytes hold intended units (u16), external payment
+`ZGWARE11`–`ZGWARE13`. The following 11 bytes hold intended units (u16), external payment
 (u32), receiver payment included in that external payment (u32) and the
 acceptance threshold (u8, majority = 0, one-third = 1). The remaining 15 bytes
 are zero. The accepted quantity is one crate. The owned cargo and remaining promise
@@ -767,7 +776,7 @@ history before a later save. A pair cannot attach to another registration lifeti
 All image pairs are validated before recovery allocates durable pair rows.
 
 Nonempty image length is exactly `53 + 60*N + 18*food_warehouse_count + 122*delivery_count + pair_bytes`
-for `ZGWARE09`–`ZGWARE11`, with no food warehouse rows in `ZGWARE07` and `ZGWARE08`.
+for `ZGWARE09`–`ZGWARE13`, with no food warehouse rows in `ZGWARE07` and `ZGWARE08`.
 It is `48 + 60*N + 122*delivery_count` for `ZGWARE06`,
 `48 + 52*N + 122*delivery_count` for `ZGWARE05`, or
 `48 + 51*N + 122*delivery_count` for `ZGWARE04`.

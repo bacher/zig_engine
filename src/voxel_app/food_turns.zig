@@ -86,6 +86,11 @@ pub const State = struct {
         return entry.oldestFeasible(object);
     }
 
+    pub fn hasReadyWork(self: *const State, work: Work) bool {
+        const entry = self.entries.getPtr(work.object) orelse return false;
+        return entry.ready.contains(work.kind);
+    }
+
     pub fn isOffered(self: *const State, object: Identity) bool {
         return self.entries.contains(object);
     }

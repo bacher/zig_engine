@@ -33,6 +33,14 @@ are lifecycle markers, not executable deadlines. R47/R77/R78 and their criteria 
 this current contract. See [persistence](../../docs/persistence.md) for implemented behavior
 and [acceptance evidence](../../docs/persistence-acceptance.md) for remaining validation.
 
+**Direct delivery saves.** Formats 28 and 29 add paid cargo from workbench output
+to bench inputs and construction sites, respectively. The common capture includes
+the sender's stock and cooldown, the receiving ingredient promise or claimed
+cell and builder slot, and the accepted schedule. Reopen rebuilds deadlines from
+the cargo and matches outstanding obligations to the saved endpoint lifetimes.
+[Direct delivery recovery](direct-workbench-deliveries.md#ownership-and-recovery) ·
+[Cargo formats](../formats/world-persistence-v1.md#warehouse-registrations-and-accepted-cargo)
+
 **Original planning baseline (2026-10-15, historical):** The world-data service had one worker
 ordering commands from multiple clients. A command could modify several chunks through road formation/reversion, neighbor revelation, or soil
 transformations. Due transformations run after a request batch. Modified chunks remain in

@@ -1,7 +1,7 @@
 ---
 service: zig_engine
 created: 2026-12-11
-status: approved
+status: implemented
 ---
 
 # Deliver workbench products directly to nearby workbenches and construction sites
@@ -14,14 +14,12 @@ each other. Warehouses supply missing ingredients and collect surplus output.
 
 ## Context
 
-[Workbench logistics](workbenches.md#requirements) currently connect both buffers
-to warehouses. [Construction](../../docs/simulation-notes.md#automatic-delivery-and-installation-at-a-construction-site)
-claims a particular supported blueprint cell and reserves refund space at the
-supplying warehouse. This proposal adds two routes from workbench output. It
-extends workbench R9–R12 and adds one exception to workbench R4 for returning
-cancelled building cargo. It uses [material rotation](warehouse-balancing.md#clarifications)
-and [local food payment](food.md#payment-and-scheduling). Existing warehouse
-routes keep their reach, roles, allocation rules and refund guarantees.
+[Workbench logistics](workbenches.md#requirements) use the same buffers for
+direct and warehouse freight. [Construction](../../docs/simulation-notes.md#automatic-delivery-and-installation-at-a-construction-site)
+claims a particular supported blueprint cell. Warehouse builders reserve a
+refund place at dispatch. Bench builders use a free output slot at cancellation.
+The routes use [material rotation](warehouse-balancing.md#clarifications) and
+[local food payment](food.md#payment-and-scheduling).
 
 ## Requirements
 
@@ -100,8 +98,12 @@ routes keep their reach, roles, allocation rules and refund guarantees.
   plank using food R12–R15. Count the receiving bench or site as the waiting
   object for a direct input or building request under food Q3. Apply material
   rotation before food turns. Keep production fees separate. A shortage on
-  one route leaves affordable alternatives eligible. Show the actual pending
-  cost and nearby supply under food R22 when food is the limiting condition.
+  one route leaves affordable alternatives eligible. When food is the limiting
+  condition, the sending bench and the recipient can each show the cost of a
+  pending route and the available food at its sender under food R22. Retain one
+  representative shortage per object for inspection. Each sender's inspection
+  can show its own costs when several benches offer the same input or serve
+  different targets of a site.
 - R12: At acceptance atomically debit one product and food, claim the source
   departure, record obligations and cargo, and reserve either the ingredient
   or the site cell and job slot. Use the same site claims and concurrency
@@ -345,7 +347,7 @@ routes keep their reach, roles, allocation rules and refund guarantees.
    saving the position even inside a dense bucket. Budget the notification
    traversal itself as well as processing queued work. Rediscover consumers
    locally on resume. Preserve the consumer's food turn and a representative
-   real shortage for inspection without registering a separate
+   shortage for each producer and consumer without registering a separate
    `food_availability.zig` location for every consumer and producer pair.
 
 ### Affected Components
@@ -449,7 +451,7 @@ Run `zig build test-world-service -Dtest-filter='direct workbench'` for the
 log-to-pallet chain, mixed reservations, competing suppliers, short-budget
 fallback, shared departure deadlines, stopped arrivals and save recovery.
 `zig build test-warehouse test-quarry-observation` covers the saved cargo and
-middle-of-route observation. The workload matrix remains in T8.
+middle-of-route observation.
 
 ### Phase 3 — Construction and mixed recipients
 
@@ -481,10 +483,29 @@ test-regional-observation` covers the component paths.
 
 ### Phase 4 — Feedback and validation
 
-- [ ] T7: Show both base ranges in the English workbench dialog and check
+- [x] T7: Show both base ranges in the English workbench dialog and check
   shortage details, dismissal and stale replies for both new routes.
-- [ ] T8: Run and document the workload matrix. Update the workbench,
+- [x] T8: Run and document the workload matrix. Update the workbench,
   construction, food and persistence references to match the shipped rules.
-- [ ] T-val: Verify AC1–AC39, including small-budget and idle regressions.
+- [x] T-val: Verify AC1–AC39, including small-budget and idle regressions.
   Run relevant application, world-service, scheduler, persistence, regional
   observation and GPU tests. Record results, skipped coverage and limitations.
+
+The workbench menu shows both base ranges. Sending benches and receiving
+benches or sites can inspect the food cost of an eligible route and available
+food at the source. Delayed replies from a dismissed dialog are ignored. The
+scripted app checks cover Mouse2, Escape, and the workbench glyphs at 100% and
+200% DPI. [Acceptance evidence](../../docs/validation/direct-workbench-deliveries.md)
+
+`zig build bench-direct-workload -Doptimize=ReleaseFast` runs the headless
+20 + 20, 100 + 100 and 500 + 500 bench workloads, including warehouse-only
+baselines and runs with observation attached or detached. All 18 controlled
+replenishment cuts drained runnable work. One observed 500-pair competing
+follow-up reached the 12 s wall-clock limit after 32 world seconds. A repeat
+with a longer limit completed all 40 world seconds in 11.87 s. Live samples
+showed variation in when the first direct plank deliveries left.
+[Workload measurements](../../docs/validation/direct-delivery-workloads.md)
+
+The acceptance record maps all 39 criteria to automated checks and records
+the combined Debug, application build and headless GPU results.
+[Validation results](../../docs/validation/direct-workbench-deliveries.md#test-runs)

@@ -33,6 +33,8 @@ pub const Shortage = struct {
     available: u64,
 };
 
+pub const TimedShortage = struct { shortage: Shortage, next_increase: ?food.Time };
+
 pub const Load = struct {
     origin: Source,
     crate: food.Crate,
@@ -52,7 +54,7 @@ pub fn canPay(warehouses: *const storage.State, baskets: *const gatherers.State,
     if (!now.isValid()) return false;
     var sources = Sources.init(warehouses, baskets, now, location);
     var remaining = cost;
-    while (sources.next()) |source| {
+    while (sources.next(false)) |source| {
         remaining -|= source.expected.count();
         if (remaining == 0) return true;
     }
@@ -61,11 +63,22 @@ pub fn canPay(warehouses: *const storage.State, baskets: *const gatherers.State,
 
 /// Inspect an already selected job without allocating or staging any debits.
 pub fn currentShortage(warehouses: *const storage.State, baskets: *const gatherers.State, now: food.Time, location: coverage.Shape, cost: Cost, load: ?Load) ?Shortage {
+    const result = inspectShortage(false, warehouses, baskets, now, location, cost, load) orelse return null;
+    return result.shortage;
+}
+
+/// A shortage can cease to be true before a covering basket's harvest is
+/// settled by the executor. Discover that boundary during the balance scan.
+pub fn shortageUntilNextHarvest(warehouses: *const storage.State, baskets: *const gatherers.State, now: food.Time, location: coverage.Shape, cost: Cost) ?TimedShortage {
+    return inspectShortage(true, warehouses, baskets, now, location, cost, null);
+}
+
+fn inspectShortage(comptime track_harvest: bool, warehouses: *const storage.State, baskets: *const gatherers.State, now: food.Time, location: coverage.Shape, cost: Cost, load: ?Load) ?TimedShortage {
     var sources = Sources.init(warehouses, baskets, now, location);
     const from_cargo = if (load) |cargo| cargo.crate.units.count() - 1 else 0;
     var found_origin = load == null;
     var available: u64 = 0;
-    while (sources.next()) |source| {
+    while (sources.next(track_harvest)) |source| {
         var units = source.expected.count();
         if (load) |cargo| if (source.source.eql(cargo.origin)) {
             units -= cargo.crate.units.count();
@@ -75,7 +88,7 @@ pub fn currentShortage(warehouses: *const storage.State, baskets: *const gathere
         if (available + from_cargo >= cost.total()) return null;
     }
     if (!found_origin or sources.arrival_pending or available + from_cargo >= cost.total()) return null;
-    return .{ .cost = cost, .available = available };
+    return .{ .shortage = .{ .cost = cost, .available = available }, .next_increase = sources.next_increase };
 }
 
 const Sources = struct {
@@ -88,6 +101,7 @@ const Sources = struct {
     references: []const storage.claims_module.Reference = &.{},
     basket_ids: []const gatherers.Id = &.{},
     arrival_pending: bool = false,
+    next_increase: ?food.Time = null,
 
     fn init(warehouses: *const storage.State, baskets: *const gatherers.State, now: food.Time, location: coverage.Shape) Sources {
         var result: Sources = .{ .warehouses = warehouses, .baskets = baskets, .now = now, .location = location };
@@ -100,7 +114,7 @@ const Sources = struct {
         return result;
     }
 
-    fn next(self: *Sources) ?Debit {
+    fn next(self: *Sources, comptime track_harvest: bool) ?Debit {
         const size = self.warehouses.world_size;
         while (true) {
             while (self.references.len != 0) {
@@ -123,7 +137,13 @@ const Sources = struct {
                 const record = self.baskets.get(id) orelse continue;
                 const distance = self.location.distance(size[0], .point(record.position));
                 if (distance > 2 * coverage.radius) continue;
-                const stock = record.foodUnits(self.now);
+                const stock = if (track_harvest) projection: {
+                    const observed = record.foodUntilNextIncrease(self.now);
+                    if (observed.next_increase) |due| {
+                        if (self.next_increase == null or food.Time.order(due, self.next_increase.?) == .lt) self.next_increase = due;
+                    }
+                    break :projection observed.units;
+                } else record.foodUnits(self.now);
                 if (stock != .zero) return .{ .source = .{ .basket = id }, .expected = stock, .distance = distance };
             }
             self.coords = if (self.chunks) |*chunks| chunks.next() orelse return null else return null;
@@ -168,7 +188,7 @@ pub const Forecast = struct {
         var result: Forecast = .{ .tick = .at(now) };
         errdefer result.deinit(a);
         var sources = Sources.init(warehouses, baskets, now, shape);
-        while (sources.next()) |debit| try result.payers.append(a, .{
+        while (sources.next(false)) |debit| try result.payers.append(a, .{
             .debit = debit,
             .tick = result.tick,
             .decay = switch (debit.source) {
@@ -252,7 +272,7 @@ pub const Plan = struct {
 
         var sources = Sources.init(warehouses, baskets, now, location);
         var found_origin = false;
-        while (sources.next()) |candidate| {
+        while (sources.next(false)) |candidate| {
             var debit = candidate;
             if (load) |cargo| if (cargo.origin.eql(debit.source)) {
                 if (cargo.crate.units.count() > debit.expected.count()) return error.InvalidLoad;

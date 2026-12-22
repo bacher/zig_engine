@@ -135,7 +135,7 @@ rules and their implementation phases. [Acceptance evidence](../../docs/validati
   | Accepted job | Food | Payment location |
   | --- | ---: | --- |
   | Quarry extraction with delivery, any material | 30 + C | Quarry |
-  | Construction delivery with installation | C + 20 | Source warehouse |
+  | Construction delivery with installation | C + 20 | Source warehouse or sending bench's middle plank |
   | Workbench NPC batch | Recipe cost, 50 or 200 | Workbench |
   | Any other automatic freight | C | Sending object |
   | Player labor or manual transfer | 0 | None |
@@ -155,10 +155,11 @@ rules and their implementation phases. [Acceptance evidence](../../docs/validati
   eligibility and all effects before committing. Debit ingredients, food and stock,
   claim job slots and create the job, cargo and reservations in one acceptance.
   Failure leaves no partial debit or commitment.
-  A later food shortage cannot interrupt an accepted job. Keep existing
-  construction support-loss recovery. Return the material, leave the food spent
-  and never charge again at completion.
-- R15: When several jobs need the same scarce item, use the warehouse's material
+  A later food shortage cannot interrupt an accepted job. Food stays spent when
+  confirmed support loss cancels a builder. The cargo uses the reserved warehouse
+  refund place or the sending bench's available output space according to the
+  [construction recovery rules](direct-workbench-deliveries.md#ownership-and-recovery).
+- R15: When several jobs need the same scarce item, use the sender's material
   rotation first. Skip jobs unable to pay in full. Only the selected offer for
   that item competes for food alongside other feasible work. Consider the longest
   waiting object first. Allow one successful start per object per pass. Skip an
@@ -243,9 +244,10 @@ rules and their implementation phases. [Acceptance evidence](../../docs/validati
 - R22: Explain a food shortfall in the affected object's UI. Show `Waiting for food`,
   the required total and `Available nearby` at the payment location. Break out
   `Mining` or `Installation` and `Delivery` when applicable. Use a real pending
-  operation when costs differ. A paused object, missing material, full output or
-  inefficient route alone must not appear as a food shortage. Update when the
-  limiting condition changes.
+  operation when costs differ. For direct inputs and building cargo, report the
+  actual haul and any mounting fee at the sending workbench. A paused object,
+  missing material, full output or inefficient route alone must not appear as a
+  food shortage. Update when the limiting condition changes.
 - R23: Restore a coherent world time, basket lifetimes, progress and status,
   all food quantities and decay anchors, accepted loads, obligations, reservations,
   payment status and schedules. Rebuild derived indexes and pending wakeups without
@@ -265,8 +267,8 @@ rules and their implementation phases. [Acceptance evidence](../../docs/validati
   A3: No. Use the same fair turns for food and other work in v1. Production
   and freight from one object share a turn. For incoming construction and
   workbench supply, count the requesting site or bench as the waiting object
-  even though its warehouse pays. Count a dispatch to another warehouse against
-  the sender. Keep the oldest feasible candidate per object.
+  and pay where the warehouse or workbench sends the block. Count a dispatch
+  to another warehouse against the sender. Keep the oldest feasible candidate per object.
 - Q4: Does the warehouse box extend the 100 m basket link?
   A4: No. The box determines local payment coverage. Freight eligibility uses
   centers, while actual endpoints determine travel time, cost and spoilage.
@@ -274,8 +276,9 @@ rules and their implementation phases. [Acceptance evidence](../../docs/validati
   A5: Yes. Use the [toolbox extraction timing](resource-extraction-zones.md#material-yields-and-extraction-duration)
   and the usual quarry support, demand and payment checks. Stop alone leaves
   the basket protected.
-- Q6: What if a warehouse's scarce-material turn and the food queue disagree?
-  A6: The [material rotation](warehouse-balancing.md#clarifications) decides who
+- Q6: What if a sender's scarce-material turn and the food queue disagree?
+  A6: [Warehouse rotation](warehouse-balancing.md#clarifications) or
+  [workbench rotation](direct-workbench-deliveries.md#choosing-a-shipment) decides who
   may request payment for the last block. An older food wait at another site cannot
   veto that offer. Selection reserves nothing. Revalidate on acceptance and
   reconsider alternatives on a failed start without advancing either cursor.
