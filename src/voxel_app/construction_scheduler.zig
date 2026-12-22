@@ -96,6 +96,8 @@ const Site = struct {
     pending_stock: ?struct { target_ref: u64, source: jobs.Identity } = null,
     direct_ref: u64 = none,
     direct_wait: bool = false,
+    direct_stock_through: [material_count]u64 = @splat(0),
+    direct_stock_awake: Materials = .empty,
     awake: Materials = .empty,
     material_cursor: usize = 0,
     discover_next: bool = true,
@@ -120,7 +122,14 @@ const Site = struct {
     fn runnable(self: *const Site) bool {
         if (self.retired) return false;
         return (self.complete and self.targets.len != 0) or (!self.complete and !self.full and !self.direct_wait and
-            (self.discovered < self.targets.len or self.ready.head != none or self.awake.count() != 0 or self.food_awake.count() != 0));
+            (self.discovered < self.targets.len or self.ready.head != none or self.awake.count() != 0 or
+                self.direct_stock_awake.count() != 0 or self.food_awake.count() != 0));
+    }
+
+    fn refreshDirectStock(self: *Site, material: usize) void {
+        const head = self.stock[material].head;
+        self.direct_stock_awake.setValue(material, head != none and
+            self.targets[@as(u32, @truncate(head))].serial <= self.direct_stock_through[material]);
     }
 
     fn foodReady(self: *const Site, material: usize) bool {
@@ -450,7 +459,12 @@ pub const Scheduler = struct {
         if (!site.identity.eql(identity) or site.complete or site.retired) return false;
         const index = materialIndex(material);
         if (site.stock[index].head == none and site.food[index].head == none) return false;
-        self.wakeMaterial(slot, material);
+        // Each target in this stock queue can be tried once for this wake.
+        // A per-cell food or route failure returns behind the original waiters.
+        site.direct_stock_through[index] = self.serial;
+        site.refreshDirectStock(index);
+        site.wakeFoodMaterial(index, self.serial);
+        self.refreshSite(slot);
         return true;
     }
 
@@ -464,7 +478,7 @@ pub const Scheduler = struct {
         if (!site.identity.eql(identity) or site.complete or site.retired or site.full or site.queue == .capacity or site.direct_ref != none) return false;
         if (site.ready.head != none) return site.targets[@as(u32, @truncate(site.ready.head))].material == material;
         const index = materialIndex(material);
-        return site.awake.isSet(index) or site.food_awake.isSet(index);
+        return site.awake.isSet(index) or site.direct_stock_awake.isSet(index) or site.food_awake.isSet(index);
     }
 
     pub fn applyDirectAttempt(self: *Scheduler, a: std.mem.Allocator, identity: jobs.Identity, index: u32, source: jobs.Identity, result: Attempt) Attempt {
@@ -651,6 +665,7 @@ pub const Scheduler = struct {
         entry.opportunity_next = nil;
         const was_failed = entry.wait == .failed;
         const was_food = entry.wait == .food;
+        const was_stock = entry.wait == .stock;
         if (self.queueFor(ref)) |queue| {
             if (entry.previous != none) self.target(entry.previous).next = entry.next else queue.head = entry.next;
             if (entry.next != none) self.target(entry.next).previous = entry.previous else queue.tail = entry.previous;
@@ -677,11 +692,12 @@ pub const Scheduler = struct {
             };
         }
         self.refreshPermanentError();
-        if (wait == .read or wait == .retry or wait == .failed or wait == .food) {
+        if (wait == .read or wait == .retry or wait == .failed or wait == .food or wait == .stock) {
             self.serial +|= 1;
             entry.serial = self.serial;
         }
         if (was_food or wait == .food) site.food_awake.setValue(material, site.foodReady(material));
+        if (was_stock or wait == .stock) site.refreshDirectStock(material);
     }
 
     /// The immutable per-chunk target indexes locate a discovered entry without
@@ -1068,11 +1084,11 @@ pub const Scheduler = struct {
             self.moveTarget(site.food[material].head, .ready);
             return null;
         }
-        if (site.ready.head == none and site.awake.count() != 0) {
+        if (site.ready.head == none and (site.awake.count() != 0 or site.direct_stock_awake.count() != 0)) {
             for (0..material_count) |_| {
                 const material = site.material_cursor;
                 site.material_cursor = (material + 1) % material_count;
-                if (!site.awake.isSet(material)) continue;
+                if (!site.awake.isSet(material) and !site.direct_stock_awake.isSet(material)) continue;
                 const ref = site.stock[material].head;
                 if (ref != none) self.moveTarget(ref, .ready);
                 if (site.stock[material].head == none) site.awake.unset(material);
@@ -1098,7 +1114,7 @@ pub const Scheduler = struct {
         const entry = self.target(ref);
         const cell = runtime.worldCell(state.layout.?, site.bounds.min, site.size, site.rotation, blueprint.cellAtIndex(site.size, entry.index)).?;
         const candidate: DirectCandidate = .{ .site = site.identity, .cell_index = entry.index, .cell = cell, .bounds = site.bounds, .material = entry.material };
-        if (Direct != void) {
+        if (Direct != void and Direct.hasProducers(context, candidate)) {
             site.direct_ref = ref;
             const result = Direct.consider(context, candidate);
             switch (result) {
@@ -1113,6 +1129,16 @@ pub const Scheduler = struct {
                     return self.applyAttempt(a, ref, site.identity, result);
                 },
             }
+        } else if (Direct != void) {
+            if (site.direct_ref != none) {
+                Direct.clear(context, site.identity);
+                site.direct_ref = none;
+            }
+            // Reach is shared by the entire site. Empty producer discovery
+            // cannot improve at another cell with this same material.
+            const material = materialIndex(entry.material);
+            site.direct_stock_through[material] = 0;
+            site.direct_stock_awake.unset(material);
         }
         const pending_source: ?jobs.Identity = if (site.pending_stock) |pending| cached: {
             if (pending.target_ref != ref) break :cached null;

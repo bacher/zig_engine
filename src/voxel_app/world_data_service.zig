@@ -8185,9 +8185,12 @@ pub const WorldDataService = struct {
     }
 
     const DirectConstructionAdapter = struct {
+        pub fn hasProducers(self: *const WorldDataService, candidate: construction_scheduler.DirectCandidate) bool {
+            return self.direct_workbench.hasConstructionProducer(self.worker_state.warehouses.world_size, candidate);
+        }
+
         pub fn consider(self: *WorldDataService, candidate: construction_scheduler.DirectCandidate) construction_scheduler.Attempt {
             const world = self.worker_state.warehouses.world_size;
-            if (!self.direct_workbench.hasConstructionProducer(world, candidate)) return .no_source;
             if (self.starts_paused.load(.acquire)) return .paused;
             const target = self.constructionAdmissionTarget(candidate.site, candidate.cell_index) catch |err| return self.constructionStartError(err);
             const previous_admission = self.processing_construction_admission;
@@ -39102,6 +39105,47 @@ test "direct construction and bench inputs share the producer turn across materi
         try std.testing.expect(second.intent.destination.eql(service.workbenchFoodIdentity(receiver.id)));
         try std.testing.expectEqual(.planks, second.intent.material);
         try std.testing.expectEqual(0, state.warehouses.get(warehouse).?.incoming);
+    }
+}
+
+test "direct construction stock wake tries a later affordable cell and then idles" {
+    const T = LocalWorkerFoodTest;
+    for ([_]u32{ 59, 60 }) |food| {
+        var fixture: WarehouseAuthorityFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const service = &fixture.service;
+        const state = &service.worker_state;
+        state.test_food_fixture = false;
+        service.construction_opportunities = try .init(service.allocator, 8);
+        defer service.construction_opportunities.deinit(service.allocator);
+        const site = try DirectConstructionAuthorityTest.site(&fixture, .{ 47, 31, 130 }, &.{ .planks, .planks });
+        const sender = try T.bench(service, .{ 70, 30, 130 }, .planks, false);
+        const payer = try T.foodWarehouse(&fixture, .{ 73, 26, 130 });
+        try T.deposit(service, payer, food);
+        try T.runToIdle(service);
+        const site_slot = service.construction_opportunities.by_site.get(site.id).?;
+        const waiting = &service.construction_opportunities.sites.items[site_slot];
+        try std.testing.expectEqual(2, waiting.discovered);
+        for (waiting.targets) |target| try std.testing.expect(target.wait == .stock);
+
+        try DirectWorkbenchAuthorityTest.stockOutput(service, sender, .planks, 1);
+        try T.runToIdle(service);
+        if (food == 60) {
+            const delivery = state.warehouses.delivery_state.records.get(1) orelse return error.MissingAffordableDelivery;
+            try std.testing.expectEqual(1, delivery.work.construction.cell_index);
+            try std.testing.expectEqual(60, delivery.work.construction.food_cost);
+            try std.testing.expectEqual(0, T.stock(service, payer));
+            try std.testing.expectEqual(1, state.warehouses.construction_work.count(site));
+        } else {
+            try std.testing.expectEqual(0, state.warehouses.delivery_state.records.count());
+            try std.testing.expectEqual(0, state.warehouses.construction_work.count(site));
+            try std.testing.expectEqual(59, T.stock(service, payer));
+            try std.testing.expectEqual(.stock, waiting.targets[1].wait);
+        }
+        try std.testing.expectEqual(.stock, waiting.targets[0].wait);
+        try std.testing.expect(!service.constructionSchedulingReady());
+        try std.testing.expect(!service.directWorkbenchSchedulingReady());
     }
 }
 
