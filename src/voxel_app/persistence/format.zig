@@ -7,10 +7,11 @@ const food_codec = @import("food.zig");
 const gatherers = @import("gatherers.zig");
 const gatherer_state = @import("../gatherer_state.zig");
 pub const WorldTime = @import("../world_clock.zig").Time;
-// Version 27 records food freight cargo and edible arrival reservations.
+// Version 28 records direct workbench cargo with both endpoint lifetimes.
 // Readable versions 16–18 default absent normal pairs to idle.
 pub const food_freight_version: u32 = 27;
-pub const current_write_version: u32 = food_freight_version;
+pub const direct_workbench_freight_version: u32 = 28;
+pub const current_write_version: u32 = direct_workbench_freight_version;
 pub const minimum_readable_version: u32 = 16;
 pub const Uuid = [16]u8;
 pub const Digest = [32]u8;

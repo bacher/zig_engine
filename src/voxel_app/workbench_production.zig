@@ -234,7 +234,9 @@ pub const State = struct {
     recipe: ?RecipeId = null,
     input: Buffer = .{},
     output: Buffer = .{},
+    /// Ingredient promises from all accepted suppliers.
     inbound: Buffer = .{},
+    /// All outgoing cargo shares the same source obligation and cooldown.
     outbound_count: u32 = 0,
     next_outbound: Time = .{},
     batch: ?Batch = null,

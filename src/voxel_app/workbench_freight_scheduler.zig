@@ -19,8 +19,13 @@ pub const StockQuery = struct { source: Identity, cursor: usize = 0 };
 pub const StockStep = union(enum) { candidate: StockCandidate, skipped, done };
 pub const StockPreference = union(enum) { preferred: StockCandidate, rejected: StockCandidate, pending };
 pub const Outbound = struct { entry: *Entry, destination: Identity, index: usize, arrival_ms: u64 };
-pub const CompetitionStep = union(enum) { pending, earlier: Outbound, ready };
+pub const CompetitionStep = union(enum) { pending, direct_pending, earlier: Outbound, ready };
 pub const Attempt = union(enum) { accepted, changed, capacity, retry: anyerror, no_food, food_pending, failed: anyerror };
+pub const Gate = struct {
+    context: *anyopaque,
+    input: *const fn (*anyopaque, Identity, BlockType) bool,
+    output: *const fn (*anyopaque, Identity) bool,
+};
 pub const Payment = union(enum) {
     unlimited,
     limited: u64,
@@ -76,6 +81,7 @@ const RouteSearch = struct {
     chosen: ?NearbyWarehouse = null,
     after: ?NearbyWarehouse = null,
     food_shortfall: bool = false,
+    direct_blocked: bool = false,
 
     fn more(self: *const RouteSearch) bool {
         return self.position < self.materials.len and self.materials[self.position] != .none;
@@ -98,7 +104,7 @@ pub const Plan = struct {
 
     pub fn direction(self: *Plan) ?jobs.Direction {
         const inbound = self.inbound.more();
-        const outbound = self.outbound.more();
+        const outbound = self.outbound.more() and !self.outbound.direct_blocked;
         if (inbound and outbound) {
             const first = self.next;
             self.next = if (first == .inbound) .outbound else .inbound;
@@ -107,6 +113,10 @@ pub const Plan = struct {
         if (inbound) return .inbound;
         if (outbound) return .outbound;
         return null;
+    }
+
+    pub fn waitsForDirect(self: *const Plan) bool {
+        return self.inbound.direct_blocked or self.outbound.direct_blocked;
     }
 
     pub fn waitsForFood(self: *const Plan) bool {
@@ -184,6 +194,7 @@ fn nearbyBuckets(world: Cell, center: geometry.Center) geometry.BucketRange {
 }
 
 pub const Scheduler = struct {
+    gate: ?Gate = null,
     storage: ?*const warehouses.State = null,
     benches: ?*const workbenches.State = null,
     buckets: std.AutoHashMapUnmanaged(Cell, Bucket) = .empty,
@@ -360,6 +371,19 @@ pub const Scheduler = struct {
         const row = self.buckets.getPtr(geometry.spatialBucket(entry.record.geometry.middle)) orelse return;
         self.availability_revision +%= 1;
         for (materials) |material| markRevisions(&row.output_revisions, null, material, self.availability_revision);
+    }
+
+    pub fn directChanged(self: *Scheduler, entry: *Entry, now: Time, side: @import("direct_workbench_discovery.zig").Side, _: BlockType) void {
+        if (side == .output) self.benchAvailabilityChanged(entry, entry.record.production.output.items());
+        const plan = self.plans.getPtr(entry.record.id) orelse return;
+        const search = if (side == .input) &plan.inbound else &plan.outbound;
+        if (!search.direct_blocked) return;
+        if (side == .input) {
+            // Restore only the exhausted input scan. The outbound scan can
+            // retain its warehouse choice across this ingredient verdict.
+            search.* = .{ .materials = search.materials, .revision = search.revision };
+        } else search.direct_blocked = false;
+        if (entry.freight_queue == .idle or entry.freight_queue == .ready) self.changed(entry, now);
     }
 
     pub fn outputChanged(self: *Scheduler, entry: *Entry, next: *const production.State) void {
@@ -595,7 +619,9 @@ pub const Scheduler = struct {
         const entry = row[index];
         if (self.stockClaimantParked(entry, source.identity) or entry.record.production.demand(entry.record.phase == .enabled, source.material) == 0 or
             !jobs.inReach(storage.world_size, entry.record.geometry, source.geometry)) return .skipped;
-        return .{ .candidate = .{ .start = .{ .source = query.source, .bench = identity(storage, entry), .material = source.material } } };
+        const bench = identity(storage, entry);
+        if (!self.allowsInput(bench, source.material)) return .skipped;
+        return .{ .candidate = .{ .start = .{ .source = query.source, .bench = bench, .material = source.material } } };
     }
 
     pub fn entryFor(self: *const Scheduler, storage: *const warehouses.State, bench: Identity) ?*Entry {
@@ -607,12 +633,23 @@ pub const Scheduler = struct {
         return .{ .world_session = storage.world_session, .kind = .workbench, .id = entry.record.id, .lifetime = entry.record.id };
     }
 
+    fn allowsInput(self: *const Scheduler, bench: Identity, material: BlockType) bool {
+        const gate = self.gate orelse return true;
+        return gate.input(gate.context, bench, material);
+    }
+
+    fn allowsOutput(self: *const Scheduler, bench: Identity) bool {
+        const gate = self.gate orelse return true;
+        return gate.output(gate.context, bench);
+    }
+
     pub fn stepStockSourcePreferred(self: *Scheduler, storage: *const warehouses.State, _: u64, candidate: StockCandidate, food: Payment) StockPreference {
         const chosen = if (self.stock_verifier) |verifier| verifier.candidate else candidate;
         const bench = self.entryFor(storage, chosen.start.bench) orelse return self.rejectStock(chosen);
         const source = storage.get(chosen.start.source) orelse return self.rejectStock(chosen);
         if (self.stockClaimantParked(bench, source.identity) or !source.enabled or source.stock == 0 or source.material != chosen.start.material or
-            bench.record.production.demand(bench.record.phase == .enabled, chosen.start.material) == 0) return self.rejectStock(chosen);
+            bench.record.production.demand(bench.record.phase == .enabled, chosen.start.material) == 0 or
+            !self.allowsInput(chosen.start.bench, chosen.start.material)) return self.rejectStock(chosen);
 
         const bench_geometry = bench.record.geometry;
         if (self.stock_verifier == null) {
@@ -675,6 +712,7 @@ pub const Scheduler = struct {
         if (refreshSearch(&plan.outbound, outputMaterials(entry, now), &row.receiver_revisions, food_increased)) {
             plan.earlier_warehouse = null;
         }
+        if (plan.outbound.more()) plan.outbound.direct_blocked = !self.allowsOutput(identity(self.storage.?, entry));
         plan.food = food;
         return plan;
     }
@@ -725,6 +763,14 @@ pub const Scheduler = struct {
         const search = if (direction == .inbound) &plan.inbound else &plan.outbound;
         std.debug.assert(search.more());
         const material = search.materials[search.position];
+        if (direction == .inbound and !self.allowsInput(identity(storage, entry), material)) {
+            search.direct_blocked = true;
+            search.position += 1;
+            search.lookup = null;
+            search.chosen = null;
+            search.after = null;
+            return .pending;
+        }
         if (search.chosen) |candidate| chosen: {
             const record = storage.get(candidate.identity) orelse break :chosen;
             if (warehouseMaterial(record, direction) != material) break :chosen;
@@ -847,6 +893,7 @@ pub const Scheduler = struct {
             return .pending;
         }
         const index = std.mem.indexOfScalar(BlockType, entry.record.production.output.items(), target.material) orelse return .ready;
+        if (!self.allowsOutput(best.bench)) return .direct_pending;
         return .{ .earlier = .{ .entry = entry, .destination = target.identity, .index = index, .arrival_ms = now.milliseconds + best.duration_ms } };
     }
 
@@ -1222,6 +1269,7 @@ test "workbench freight contest progresses through nearby unrelated material cha
         const examined = scheduler.stats.examinations;
         switch (try scheduler.earlierOutboundStep(allocator, &storage, storage.get(receiver.identity).?, .{}, .unlimited, 100_000)) {
             .pending => try std.testing.expectEqual(examined + 1, scheduler.stats.examinations),
+            .direct_pending => unreachable,
             .ready => return error.TestExpectedEarlierWorkbench,
             .earlier => |offer| {
                 winner = offer;
@@ -1241,6 +1289,7 @@ test "workbench freight contest progresses through nearby unrelated material cha
     for (0..64) |_| {
         switch (try scheduler.earlierOutboundStep(allocator, &storage, storage.get(receiver.identity).?, .{}, .unlimited, 100_000)) {
             .pending => {},
+            .direct_pending => unreachable,
             .earlier => return error.TestAcceptedStaleWorkbenchOffer,
             .ready => return,
         }

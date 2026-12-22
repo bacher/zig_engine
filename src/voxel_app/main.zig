@@ -347,6 +347,7 @@ const Game = struct {
         }, shortage.cost.labor });
         if (shortage.cost.delivery != 0 or wait.kind == .quarry or wait.kind == .construction) zgui.text("Delivery   {d} units", .{shortage.cost.delivery});
         if (wait.kind == .construction or wait.kind == .workbench_inbound) zgui.textUnformatted("Payment location   Source warehouse");
+        if (wait.kind == .workbench_direct) zgui.textUnformatted("Payment location   Source workbench");
     }
 
     fn openHandCraft(game: *Game) void {
@@ -15288,6 +15289,34 @@ test "cargo render shows both workbench freight materials moving through a middl
         try T.timePackage(game, .{ .time = .{ .milliseconds = if (inbound) 16_000 else 19_000 }, .paused = true, .serial = 2 });
         try T.expectOnlyAt(game, material, .{ if (inbound) 121.5 else 103.5, 10.5, 49.5 });
     }
+}
+
+test "cargo render shows direct workbench cargo across the wrapped world seam" {
+    const T = CargoGameTest;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    var fixture: StreamingTest = .{};
+    fixture.initWithLayout(&layout);
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const record: T.stream.Record = .{
+        .identity = .{ .world_session = 71, .id = 1 },
+        .material = .planks,
+        .quantity = 1,
+        .cargo = 1,
+        .status = .accepted,
+        .work = .{ .direct_workbench_haul = .{
+            .source = .{ .world_session = 71, .kind = .workbench, .id = 2, .lifetime = 2 },
+            .destination = .{ .world_session = 71, .kind = .workbench, .id = 3, .lifetime = 3 },
+            .pickup = .{ 94, 10, 49 },
+            .dropoff = .{ 10, 10, 49 },
+            .dispatch_ms = 1000,
+            .arrival_ms = 23000,
+        } },
+    };
+    try T.baseline(&fixture, record, .{ .time = .{ .milliseconds = 12000 }, .paused = true, .serial = 1 });
+    try T.expectOnlyAt(game, .planks, .{ 116.5, 10.5, 49.5 });
+    try T.timePackage(game, .{ .time = .{ .milliseconds = 18500 }, .paused = true, .serial = 2 });
+    try T.expectOnlyAt(game, .planks, .{ 1.5, 10.5, 49.5 });
 }
 
 test "cargo render shows a distant food trip changing fill at the spoilage boundary" {

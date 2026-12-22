@@ -59,7 +59,7 @@ pub const Record = struct {
     /// Food freight carries departing units. Other records carry blocks.
     cargo: u16,
     status: Status,
-    work: union(enum) { quarry: Quarry, construction: Construction, warehouse_haul: Haul, workbench_haul: Haul, food_haul: Haul },
+    work: union(enum) { quarry: Quarry, construction: Construction, warehouse_haul: Haul, workbench_haul: Haul, food_haul: Haul, direct_workbench_haul: Haul },
 
     pub fn fromQuarry(delivery: deliveries.Delivery, bounds: zones.Bounds, geometry: warehouse_layout.Geometry) Record {
         const job = delivery.work.quarry;
@@ -126,6 +126,7 @@ pub const Record = struct {
                 .warehouse_haul => .{ .warehouse_haul = haul },
                 .workbench_haul => .{ .workbench_haul = haul },
                 .food_haul => .{ .food_haul = haul },
+                .direct_workbench_haul => .{ .direct_workbench_haul = haul },
                 else => unreachable,
             },
         };
@@ -139,7 +140,7 @@ pub const Record = struct {
         return switch (self.work) {
             .quarry => |job| .{ job.source_cell, job.endpoint },
             .construction => |job| .{ job.pickup, job.target },
-            .warehouse_haul, .workbench_haul, .food_haul => |job| .{ job.pickup, job.dropoff },
+            .warehouse_haul, .workbench_haul, .food_haul, .direct_workbench_haul => |job| .{ job.pickup, job.dropoff },
         };
     }
 
@@ -158,7 +159,7 @@ pub const Record = struct {
             .cancelled => .cancelled,
             .accepted => switch (self.work) {
                 .construction => |job| if (milliseconds < job.arrival_ms) .traveling else if (milliseconds < job.finish_ms) .mounting else .awaiting_authority,
-                .warehouse_haul, .workbench_haul, .food_haul => |job| if (milliseconds < job.arrival_ms) .traveling else .awaiting_authority,
+                .warehouse_haul, .workbench_haul, .food_haul, .direct_workbench_haul => |job| if (milliseconds < job.arrival_ms) .traveling else .awaiting_authority,
                 .quarry => unreachable,
             },
         };
@@ -185,13 +186,15 @@ pub const Record = struct {
                     .cancelled => job.resolved_ms != null and job.resolved_ms.? >= job.finish_ms and job.refund != null,
                     else => false,
                 }),
-            .warehouse_haul, .workbench_haul, .food_haul => |job| job.source.world_session == session and job.destination.world_session == session and
+            .warehouse_haul, .workbench_haul, .food_haul, .direct_workbench_haul => |job| job.source.world_session == session and job.destination.world_session == session and
                 job.source.id != 0 and job.destination.id != 0 and
                 job.source.lifetime != 0 and job.destination.lifetime != 0 and
                 (switch (self.work) {
                     .warehouse_haul => job.source.kind == .warehouse and job.destination.kind == .warehouse and job.source.id != job.destination.id,
                     .workbench_haul => (job.source.kind == .warehouse and job.destination.kind == .workbench and job.destination.id == job.destination.lifetime) or
                         (job.source.kind == .workbench and job.source.id == job.source.lifetime and job.destination.kind == .warehouse),
+                    .direct_workbench_haul => deliveries.directWorkbenchEndpoints(job.source, job.destination) and
+                        @import("workbench_production.zig").isProduct(self.material),
                     .food_haul => job.destination.kind == .warehouse and (switch (job.source.kind) {
                         .warehouse => job.source.id != job.destination.id,
                         .gatherer => job.source.lifetime == job.source.id,

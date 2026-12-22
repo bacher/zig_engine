@@ -1315,6 +1315,60 @@ test "regional warehouse haul middle-only joins resyncs and arbitrary endpoint i
     try std.testing.expect(cache.departureAt(0).record.matchesSession(7));
 }
 
+test "regional direct workbench cargo appears to a middle-only observer and retires once" {
+    const a = std.testing.allocator;
+    const world = try @import("engine").WorldLayout.init(.{ .size_in_chunks = .{ 8, 8, 4 } });
+    const source: stream.ObjectIdentity = .{ .world_session = 7, .kind = .workbench, .id = 3, .lifetime = 3 };
+    const destination: stream.ObjectIdentity = .{ .world_session = 7, .kind = .workbench, .id = 4, .lifetime = 4 };
+    const record: stream.Record = .fromTimedHaul(.{
+        .id = 1,
+        .intent = .{ .source = source, .destination = destination, .material = .planks, .quantity = 1 },
+        .cargo = 1,
+        .remaining_promise = 1,
+        .work = .{ .direct_workbench_haul = .{
+            .pickup = .{ 95, 10, 49 },
+            .dropoff = .{ 139, 10, 49 },
+            .dispatch_ms = 1000,
+            .arrival_ms = 23000,
+            .food_cost = 88,
+        } },
+    });
+    try std.testing.expect(record.matchesSession(7));
+    var invalid = record;
+    invalid.work.direct_workbench_haul.destination = source;
+    try std.testing.expect(!invalid.matchesSession(7));
+    invalid = record;
+    invalid.work.direct_workbench_haul.source.lifetime += 1;
+    try std.testing.expect(!invalid.matchesSession(7));
+
+    const middle = world.encodeChunkCoords(.{ 3, 0, 1 });
+    var keys: [2]stream.RegionId = undefined;
+    try std.testing.expect(std.mem.indexOfScalar(stream.RegionId, stream.endpointRegions(&world, record, &keys), middle) == null);
+    var index: stream.Index = .{};
+    defer index.deinit(a);
+    try index.upsertFlight(a, &world, record);
+    var cache: Cache = .{};
+    defer cache.deinit(a);
+    _ = cache.acceptSession(7);
+    cache.acceptTime(.{ .time = .{ .milliseconds = 12000 }, .paused = false, .serial = 1 });
+    try index.watch(a, middle);
+    try cache.subscribe(a, middle, 1);
+    try applyCurrent(&cache, &index, middle);
+    try std.testing.expectEqualDeep(record, cache.jobs.get(record.identity).?.record);
+    try std.testing.expectEqual(.baseline, cache.jobs.get(record.identity).?.first_seen);
+    try std.testing.expectEqual(.traveling, record.phaseAt(12000));
+    cache.acceptTime(.{ .time = .{ .milliseconds = 24000 }, .paused = false, .serial = 2 });
+    try std.testing.expectEqual(.awaiting_authority, cache.jobs.get(record.identity).?.record.phaseAt(24000));
+    try std.testing.expectEqual(0, cache.departure_count);
+    try index.complete(a, record.identity.id);
+    try index.complete(a, record.identity.id);
+    try applyCurrent(&cache, &index, middle);
+    try std.testing.expectEqual(0, cache.jobs.count());
+    try std.testing.expectEqual(1, cache.departure_count);
+    try std.testing.expectEqual(.completed, cache.departureAt(0).reason);
+    try std.testing.expectEqual(0, cache.departureAt(0).record.cargo);
+}
+
 test "regional food freight stays visible from the middle and projects fill through scheduled arrival" {
     const a = std.testing.allocator;
     const world = try @import("engine").WorldLayout.init(.{ .size_in_chunks = .{ 8, 8, 4 } });
@@ -1582,7 +1636,7 @@ test "cargo transit regional flight references deduplicate both job kinds and re
                 job.pickup = .{ 0, 8, 40 };
                 job.target = .{ 112, 72, 64 };
             },
-            .warehouse_haul, .workbench_haul, .food_haul => unreachable,
+            .warehouse_haul, .workbench_haul, .food_haul, .direct_workbench_haul => unreachable,
         }
         var keys: std.ArrayList(stream.RegionId) = .empty;
         defer keys.deinit(a);

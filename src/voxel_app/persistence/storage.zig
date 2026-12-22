@@ -940,6 +940,7 @@ pub const Store = struct {
             if (!retains_warehouses) {
                 try validateWarehouses(self.allocator, warehouse_bytes, self.dimensions, self.limits.warehouses, global, get(u32, &segment.header, 8));
             } else if (apply and warehouse_records.hasFoodFreight(self.warehouses)) {
+                if (warehouse_records.hasDirectWorkbenchFreight(self.warehouses) and get(u32, &segment.header, 8) < format.direct_workbench_freight_version) return error.UnsupportedFormat;
                 if (get(u32, &segment.header, 8) < format.food_freight_version) return error.UnsupportedFormat;
                 try self.validateRetainedFoodFreight(.{
                     .time = try format.decodeGlobal(global),
@@ -1654,6 +1655,29 @@ test "warehouse balance direction survives torn WAL uncertain commit and compact
     // direction retained after arrival resumes its previous source instead.
     _ = try restored.startBalancedWarehouseHaulDelivery(a, 2, source, destination, .dirt, event.at + 1000);
     try std.testing.expectEqual(@as(u32, 1), restored.delivery_state.records.count());
+}
+
+test "direct workbench freight requires version twenty-eight while earlier warehouse freight stays readable" {
+    const a = std.testing.allocator;
+    const model = @import("../warehouse_state.zig");
+    const Geometry = @import("../workbench_registration.zig").Geometry;
+    var state = model.State.init(1, .{ 128, 128, 128 });
+    defer state.deinit(a);
+    const warehouse = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 45, 20, 40 }, .{ 1, 1 }), .planks);
+    const producer: model.Identity = .{ .world_session = 1, .kind = .workbench, .id = 1, .lifetime = 1 };
+    const consumer: model.Identity = .{ .world_session = 1, .kind = .workbench, .id = 2, .lifetime = 2 };
+    const source: Geometry = .{ .middle = .{ 10, 20, 40 }, .front = .north };
+    const destination: Geometry = .{ .middle = .{ 20, 20, 40 }, .front = .north };
+    state.commitWorkbenchHaulDelivery(try state.prepareWorkbenchHaulDelivery(a, 1, producer, warehouse.identity, .planks, source, 0));
+    const global = format.encodeGlobal(.{ .milliseconds = 1000 });
+    const legacy = try warehouse_records.encodeState(a, &state, .{});
+    defer a.free(legacy);
+    try validateWarehouses(a, legacy, .{ 4, 4, 4 }, .{}, &global, format.food_freight_version);
+    state.commitDirectWorkbenchHaulDelivery(try state.prepareDirectWorkbenchHaulDelivery(a, 2, producer, consumer, .planks, source, destination, 1000));
+    const current = try warehouse_records.encodeState(a, &state, .{});
+    defer a.free(current);
+    try std.testing.expectError(error.UnsupportedFormat, validateWarehouses(a, current, .{ 4, 4, 4 }, .{}, &global, format.food_freight_version));
+    try validateWarehouses(a, current, .{ 4, 4, 4 }, .{}, &global, format.direct_workbench_freight_version);
 }
 
 test "warehouse legacy versions sixteen through twenty-one survive retained images newer WAL and role rewrite" {
@@ -3261,6 +3285,7 @@ test "construction transfer completion and grass activation recover atomically a
 fn validateWarehouses(a: std.mem.Allocator, bytes: []const u8, dimensions: [3]u32, limits: warehouse_records.Limits, global: []const u8, version: u32) !void {
     const time = try format.decodeGlobal(global);
     const size = try zoneWorldSize(dimensions);
+    if (warehouse_records.hasDirectWorkbenchFreight(bytes) and version < format.direct_workbench_freight_version) return error.UnsupportedFormat;
     if (warehouse_records.hasFoodFreight(bytes)) {
         if (version < format.food_freight_version) return error.UnsupportedFormat;
         const simulation = try format.globalSimulation(global);
