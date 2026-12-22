@@ -18,7 +18,8 @@ each other. Warehouses supply missing ingredients and collect surplus output.
 to warehouses. [Construction](../../docs/simulation-notes.md#automatic-delivery-and-installation-at-a-construction-site)
 claims a particular supported blueprint cell and reserves refund space at the
 supplying warehouse. This proposal adds two routes from workbench output. It
-extends workbench R9–R12, [material rotation](warehouse-balancing.md#clarifications)
+extends workbench R9–R12 and adds one exception to workbench R4 for returning
+cancelled building cargo. It uses [material rotation](warehouse-balancing.md#clarifications)
 and [local food payment](food.md#payment-and-scheduling). Existing warehouse
 routes keep their reach, roles, allocation rules and refund guarantees.
 
@@ -68,13 +69,17 @@ routes keep their reach, roles, allocation rules and refund guarantees.
   skip infeasible requests and retain position through empty stock. A lone
   consumer may take successive turns. Use the shortest actual travel time for
   an initial choice among simultaneous equals, then stable object identity.
+  As with warehouse turns, the rotation cursor may restart on reopen.
 - R8: Among offers available to the same request after producer turns, prefer
   the earliest direct arrival. Break equal arrivals by stable producer
   identity. Release losing offers for other eligible consumers. A single unit,
   departure opportunity, input need or site slot cannot win twice. Only the
   winning demand is covered. Other ready requests may use other benches or
   warehouses immediately, without waiting for the winner to arrive. Never
-  revoke an accepted shipment when a better route appears.
+  revoke an accepted shipment when a better route appears. If the provisional
+  winner cannot commit, reopen the unmet request to all still-eligible
+  direct suppliers before allowing warehouse fallback. Preserve any other
+  shipment that has already committed.
 - R9: A bench sends at most one block per world second across all materials
   and all three destination kinds combined. Allow the first departure
   immediately. No saved-up departures. Independent producers may dispatch
@@ -111,6 +116,8 @@ routes keep their reach, roles, allocation rules and refund guarantees.
   bench's output if a slot is free, even after Stop. Reserve no return slot.
   Discard that one block if output is full or the original registration is
   gone. Never credit a replacement, create a return trip or refund food.
+  Loss of the original sender alone cannot cancel installation of supported
+  cargo. A return uses the output space available at the definitive decision.
   The pending cell can request again after support recovers. Keep guaranteed
   warehouse refunds unchanged. Missing data, temporary service failures and
   save pressure defer the decision and preserve the cargo.
@@ -144,6 +151,11 @@ routes keep their reach, roles, allocation rules and refund guarantees.
   A5: Apply the existing food turn to eligible offers. Recheck the losing
   operation against the remaining balance and release obsolete alternatives.
   A provisional offer does not debit food or hold a claim across a failed start.
+- Q6: A site has one builder slot left. A bench can supply a plank to one
+  cell and a warehouse can supply stone to another. Which job gets the slot?
+  A6: UNRESOLVED. Decide whether direct priority covers the site's shared
+  builder slots or only competing offers for the same target. With two slots
+  and sufficient resources, both jobs can start. Existing claims always stand.
 
 ## Acceptance Criteria
 
@@ -202,8 +214,9 @@ routes keep their reach, roles, allocation rules and refund guarantees.
 - AC21: GIVEN lost support and output refilled to four during travel WHEN
   cancellation commits THEN one cargo unit is discarded and the site can
   request again once support returns.
-- AC22: GIVEN a replacement bench at the original coordinates WHEN a refund
-  needs the missing original registration THEN no product enters the replacement.
+- AC22: GIVEN a test that forcibly replaces the source registration after
+  dispatch despite R13 WHEN support is lost THEN discard the product once
+  without crediting the replacement.
 - AC23: GIVEN unavailable support data at the deadline WHEN processing retries
   THEN the cargo and claim survive until a definitive result.
 - AC24: GIVEN a warehouse-sourced builder that loses support WHEN cancelled
@@ -227,6 +240,23 @@ routes keep their reach, roles, allocation rules and refund guarantees.
 - AC31: GIVEN a dense workshop and a distant independent route WHEN local
   demand changes in bulk THEN the distant route and already accepted jobs
   continue to progress within the shared scheduling budget.
+- AC32: GIVEN a faster and a slower bench with separate food supplies offering
+  the same plank, plus a warehouse WHEN an older job spends the faster bench's
+  food before dispatch THEN the slower funded offer beats the warehouse even
+  with one examination per pass. The failed choice spends no turn or stock.
+- AC33: GIVEN a producer serving a site needing baskets and planks and a
+  pallet maker needing planks WHEN the site takes a basket first and both
+  consumers qualify for the next plank THEN the maker gets that plank.
+  Exercise both leftover plank stock and a new batch after output ran empty.
+- AC34: GIVEN the forced registration replacement in AC22 WHEN support remains
+  valid THEN the paid cargo installs once without touching the replacement.
+- AC35: GIVEN a builder waiting for missing support data at its deadline WHEN
+  the source output refills to four, the world reopens and retries confirm
+  lost support THEN discard one block exactly once, return none and release
+  the site slot and claim without a second food debit.
+- AC36: GIVEN many unfunded senders and consumers within mutual reach WHEN
+  all sources replenish together THEN the scheduler resumes across bounded
+  passes without retaining one food watch per possible route.
 
 ## Constraints
 
@@ -271,9 +301,10 @@ routes keep their reach, roles, allocation rules and refund guarantees.
 3. Let producers propose one feasible next departure in rotation order.
    Resolve competing proposals per open need by arrival time. Advance losing
    searches to other needs without spending a turn. A proposal is provisional
-   until the authority checks the winning route and commits it. Keep a cursor
-   over rejected alternatives for the current matching pass so a contested
-   input cannot cause two producers to retry one another indefinitely.
+   until the authority checks the winning route and commits it. Skip rejected
+   alternatives only while that comparison remains valid. If its winner
+   fails, invalidate the result for that need, exclude the failed route until
+   its blocking condition changes and reconsider other eligible producers.
 4. Gate warehouse pickup and delivery decisions on direct allocation for the
    contested need or producer. Retain a bounded comparison when a pass runs
    out of budget. Once the direct winner uses its departure, allow warehouse
@@ -291,6 +322,13 @@ routes keep their reach, roles, allocation rules and refund guarantees.
    Charge candidate inspections and resumed comparisons to the existing
    shared examination budget (currently 256 per service pass across schedulers).
    Compare cheap eligibility and geometry before expensive payment checks.
+   Index local food changes by producer and share a pending recheck per
+   producer and output material. Walk changed spatial buckets incrementally,
+   saving the position even inside a dense bucket. Budget the notification
+   traversal itself as well as processing queued work. Rediscover consumers
+   locally on resume. Preserve the consumer's food turn and a representative
+   real shortage for inspection without registering a separate
+   `food_availability.zig` location for every consumer and producer pair.
 
 ### Affected Components
 
@@ -332,7 +370,8 @@ existing workbench dialog and controls. No new player command is needed.
   competition with warehouses. Include an idle control and a distant active
   route. Repeat with observers detached.
 - **Hidden backlog.** Report actual accepted deliveries, candidate inspections,
-  payment previews, wakes, retained and peak memory, publication volume,
+  payment previews, notification references visited, retained watch locations,
+  queued wakes, retained and peak memory, publication volume,
   service-turn latency, time to drain and simulation speed. Separate setup,
   idle time and active bursts. Compare with the warehouse-only baseline on
   the same machine. Report regressions before increasing budget or reducing reach.
@@ -356,15 +395,15 @@ existing workbench dialog and controls. No new player command is needed.
   validation, regional presentation and recovery tests.
 - [ ] T4: Enable atomic input reservations, local food payment, shared departure
   limits, two-sided warehouse fallback and wakeups. Verify AC1–AC3, AC6,
-  AC8–AC15, AC19 and AC28 before enabling construction delivery.
+  AC8–AC10, AC12–AC15, AC19, AC28 and AC32 before enabling construction delivery.
 
 ### Phase 3 — Construction and mixed recipients
 
 - [ ] T5: Add site candidates to the same producer rotation, apply the site
   radius and claim real cells and slots alongside warehouse builders.
 - [ ] T6: Implement paid direct installation, support-loss return or discard,
-  durable recovery and regional outcomes. Exercise AC4–AC5, AC7, AC16–AC18
-  and AC20–AC26 with both source kinds.
+  durable recovery and regional outcomes. Exercise AC4–AC5, AC7, AC11,
+  AC16–AC18, AC20–AC26 and AC33–AC35 with both source kinds as applicable.
 
 ### Phase 4 — Feedback and validation
 
@@ -372,6 +411,6 @@ existing workbench dialog and controls. No new player command is needed.
   shortage details, dismissal and stale replies for both new routes.
 - [ ] T8: Run and document the workload matrix. Update the workbench,
   construction, food and persistence references to match the shipped rules.
-- [ ] T-val: Verify AC1–AC31, including small-budget and idle regressions.
+- [ ] T-val: Verify AC1–AC36, including small-budget and idle regressions.
   Run relevant application, world-service, scheduler, persistence, regional
   observation and GPU tests. Record results, skipped coverage and limitations.
