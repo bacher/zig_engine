@@ -12,7 +12,7 @@ pub const ShadowMapTexture = struct {
         .format = .depth32_float,
         .depth_write_enabled = true,
         .depth_compare = .less,
-        .depth_bias_slope_scale = 1,
+        .depth_bias_slope_scale = @import("../shadow_debug.zig").default_slope_scale,
         .depth_bias_clamp = @import("../light.zig").shadow_depth_bias_clamp,
     };
 

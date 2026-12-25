@@ -23,6 +23,8 @@ const ssao_pipeline_module = @import("./pipelines/ssao_pipeline.zig");
 const shadow_map_voxel_pipeline_module = @import("./pipelines/shadow_map_voxel_pipeline.zig");
 
 const shadow_map_terrain_pipeline_module = @import("./pipelines/shadow_map_terrain_pipeline.zig");
+const custom_geometry = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/custom_geometry.wgsl");
+pub const custom_shadow_shader = custom_geometry ++ @embedFile("shaders/shadow_map/custom_vs.wgsl");
 
 pub const Pipelines = struct {
     // -- basic pipelines --
@@ -157,12 +159,11 @@ pub const WorldPipelines = struct {
         defer allocator.free(shadow_map_voxel_source);
         var shadow_map_voxel = shadow_map_voxel_pipeline_module.createShadowMapVoxelPipeline(gctx, bind_group_layouts, shadow_map_voxel_source);
         errdefer shadow_map_voxel.deinit(gctx);
-        const custom_geometry = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/custom_geometry.wgsl");
         const custom_source = try layout.shaderSource(allocator, custom_geometry ++ @embedFile("shaders/voxel/custom_vs.wgsl"));
         defer allocator.free(custom_source);
         var custom_blocks = voxel_pipeline_module.createVoxelPipeline(gctx, bind_group_layouts, custom_source);
         errdefer custom_blocks.deinit(gctx);
-        const custom_shadow_source = try layout.shaderSource(allocator, custom_geometry ++ @embedFile("shaders/shadow_map/custom_vs.wgsl"));
+        const custom_shadow_source = try layout.shaderSource(allocator, custom_shadow_shader);
         defer allocator.free(custom_shadow_source);
         var shadow_map_custom_blocks = shadow_map_voxel_pipeline_module.createShadowMapVoxelPipeline(gctx, bind_group_layouts, custom_shadow_source);
         errdefer shadow_map_custom_blocks.deinit(gctx);

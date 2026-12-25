@@ -3,6 +3,7 @@ const zgui = @import("zgui");
 const zglfw = @import("zglfw");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
+const shadow_debug = @import("shadow_debug.zig");
 
 const Engine = @import("./engine.zig").Engine;
 
@@ -106,13 +107,13 @@ pub fn beginFrame(window: *zglfw.Window) void {
     // zgui.showDemoWindow(null);
 }
 
-pub fn drawDebugWindow(engine: *const Engine) void {
+pub fn drawDebugWindow(engine: *Engine) void {
     _ = zgui.begin("Debug", .{
         .flags = .{
             .always_auto_resize = true,
             .no_saved_settings = true,
             .no_collapse = true,
-            .no_mouse_inputs = true,
+            .no_mouse_inputs = if (shadow_debug.enabled) !engine.gameplay_input_blocked else true,
             .no_focus_on_appearing = true,
             .no_nav_focus = true,
             .no_move = true,
@@ -152,7 +153,53 @@ pub fn drawDebugWindow(engine: *const Engine) void {
     zgui.text("instances written: {d}", .{engine.frame_stats.instances_written_count});
     zgui.endGroup();
 
+    if (comptime shadow_debug.enabled) {
+        if (zgui.collapsingHeader("Shadow bias", .{})) drawShadowDebug(engine.active_scene.?);
+    }
     zgui.end();
+}
+
+fn drawShadowDebug(scene: *@import("scene.zig").Scene) void {
+    const light = if (scene.directional_light) |*light| light else return;
+    const controls = &light.shadow_debug;
+    const pending = &controls.pending;
+    _ = zgui.sliderFloat("Receiver bias (texels)", .{ .v = &pending.receiver_texels, .min = 0, .max = 2 });
+    _ = zgui.sliderFloat("Slope scale", .{ .v = &pending.slope_scale, .min = 0, .max = 4 });
+    _ = zgui.sliderFloat("Maximum slope bias (texels)", .{ .v = &pending.max_slope_texels, .min = 1, .max = 8 });
+    _ = zgui.checkbox("Disable both biases", .{ .v = &pending.disabled });
+    if (zgui.button("Apply shadow bias", .{})) scene.applyShadowDebug() catch {};
+    zgui.sameLine(.{});
+    if (zgui.button("Reset shadow defaults", .{})) {
+        pending.* = .{};
+        scene.applyShadowDebug() catch {};
+        controls.visualization = .normal;
+    }
+    if (controls.apply_failed) zgui.text("Could not apply shadow bias", .{});
+    var view: i32 = @backingInt(controls.visualization);
+    if (zgui.combo("Shadow view", .{ .current_item = &view, .items_separated_by_zeros = "Lit geometry\x00Cascades\x00Shadow factor\x00" })) {
+        controls.visualization = @fromBackingInt(@intCast(view));
+    }
+
+    const direction = @import("zmath").normalize3(light.params.direction);
+    var azimuth = std.math.atan2(direction[1], direction[0]) * (180.0 / std.math.pi);
+    var elevation = std.math.asin(std.math.clamp(-direction[2], -1, 1)) * (180.0 / std.math.pi);
+    const azimuth_changed = zgui.sliderFloat("Light azimuth", .{ .v = &azimuth, .min = -180, .max = 180, .cfmt = "%.1f deg" });
+    const elevation_changed = zgui.sliderFloat("Light elevation", .{ .v = &elevation, .min = 5, .max = 90, .cfmt = "%.1f deg" });
+    if (azimuth_changed or elevation_changed) {
+        const yaw = azimuth * (std.math.pi / 180.0);
+        const pitch = elevation * (std.math.pi / 180.0);
+        light.params.direction = .{ @cos(yaw) * @cos(pitch), @sin(yaw) * @cos(pitch), -@sin(pitch), 0 };
+    }
+
+    const active = controls.applied;
+    const receiver_texels = if (active.disabled) 0 else active.receiver_texels;
+    const max_slope_texels = if (active.hardwareSlope() == 0) 0 else active.max_slope_texels;
+    for (light.cascades) |cascade| {
+        const texel = cascade.debug_texel_width;
+        zgui.text("Layer {d}  texel {d:.4} m  receiver {d:.4} m  slope cap {d:.4} m", .{
+            @backingInt(cascade.layer), texel, texel * receiver_texels, texel * max_slope_texels,
+        });
+    }
 }
 
 pub fn endFrame(pass: wgpu.RenderPassEncoder) void {

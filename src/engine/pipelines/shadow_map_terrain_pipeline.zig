@@ -10,6 +10,14 @@ pub fn createShadowMapTerrainPipeline(
     gctx: *zgpu.GraphicsContext,
     bind_group_layouts: *const BindGroupLayouts,
 ) Pipeline {
+    return createWithDepth(gctx, bind_group_layouts, &@import("../textures/shadow_map_texture.zig").ShadowMapTexture.depth_stencil);
+}
+
+pub fn createWithDepth(
+    gctx: *zgpu.GraphicsContext,
+    bind_group_layouts: *const BindGroupLayouts,
+    depth_stencil: *const wgpu.DepthStencilState,
+) Pipeline {
     const pipeline_layout_handle = gctx.createPipelineLayout(&.{
         bind_group_layouts.terrain_height_map.bind_group_layout_handle,
     });
@@ -27,7 +35,7 @@ pub fn createShadowMapTerrainPipeline(
             .cull_mode = .back,
             .topology = .triangle_strip,
         },
-        .depth_stencil = &@import("../textures/shadow_map_texture.zig").ShadowMapTexture.depth_stencil,
+        .depth_stencil = depth_stencil,
         .vertex = wgpu.VertexState{
             .module = vs_module,
             .entry_point = "main",

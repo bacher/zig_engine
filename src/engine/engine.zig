@@ -29,6 +29,7 @@ const BindGroup = @import("./bind_group.zig").BindGroup;
 // -- textures --
 const DepthTexture = @import("./textures/depth_texture.zig").DepthTexture;
 const ShadowMapTexture = @import("./textures/shadow_map_texture.zig").ShadowMapTexture;
+const shadow_debug = @import("shadow_debug.zig");
 const ScreenTexture = @import("./textures/screen_texture.zig").ScreenTexture;
 // -- display object descriptors --
 const ModelDescriptor = @import("./display_object_descriptors/model_descriptor.zig").ModelDescriptor;
@@ -696,6 +697,10 @@ pub const Engine = struct {
         settings_uniform.slice[0] = .{
             .ssao_enabled = engine.state.ssao_enabled,
         };
+        if (comptime shadow_debug.enabled) {
+            const settings_word: u32 = @bitCast(settings_uniform.slice[0]);
+            settings_uniform.slice[0] = @bitCast(scene.directional_light.?.shadow_debug.visualization.encode(settings_word));
+        }
         const camera_chunk_uniform = engine.gctx.uniformsAllocate([3]i32, 1);
         camera_chunk_uniform.slice[0] = scene.camera.chunk;
 
@@ -863,9 +868,13 @@ pub const Engine = struct {
             const encoder = gctx.device.createCommandEncoder(null);
             defer encoder.release();
 
+            const visualize_shadows = if (comptime shadow_debug.enabled)
+                if (engine.active_scene) |scene| scene.directional_light.?.shadow_debug.visualization != .normal else false
+            else
+                false;
             const shader_settings = GPU_PostEffectShaderRuntimeSettings{
-                .ssao_enabled = engine.state.ssao_enabled,
-                .debug_ssao_enabled = engine.state.debug_ssao_enabled,
+                .ssao_enabled = engine.state.ssao_enabled and !visualize_shadows,
+                .debug_ssao_enabled = engine.state.debug_ssao_enabled and !visualize_shadows,
                 .ssao_blur_enabled = engine.state.ssao_blur_enabled,
             };
 
@@ -903,7 +912,7 @@ pub const Engine = struct {
                         }
                         shadow_map_pass.setViewport(0, 0, ShadowMapTexture.resolution, ShadowMapTexture.resolution, 0, cascade.depth_scale);
 
-                        shadow_map_pass.setPipeline(scene.pipelines.shadow_map.pipeline_gpu);
+                        shadow_map_pass.setPipeline(casterPipeline(scene, "shadow_map", scene.pipelines.shadow_map.pipeline_gpu));
 
                         const potentially_visible_game_objects = engine.temp_buffers.getNextVisibleObjectsChunk();
                         const stats = &engine.frame_stats.shadows[@backingInt(cascade.layer)];
@@ -941,20 +950,20 @@ pub const Engine = struct {
                             target_buffer.append(allocator, game_object) catch @panic("Failed to grow draw buffer");
                         }
 
-                        shadow_map_pass.setPipeline(scene.pipelines.shadow_map.pipeline_gpu);
+                        shadow_map_pass.setPipeline(casterPipeline(scene, "shadow_map", scene.pipelines.shadow_map.pipeline_gpu));
 
                         for (engine.temp_buffers.regular_objects.items) |game_object| {
                             engine.drawGameObjectToShadowMap(shadow_map_pass, scene, cascade, game_object);
                         }
 
                         if (engine.temp_buffers.skinned_objects.items.len > 0) {
-                            shadow_map_pass.setPipeline(scene.pipelines.shadow_map_skinned.pipeline_gpu);
+                            shadow_map_pass.setPipeline(casterPipeline(scene, "shadow_map_skinned", scene.pipelines.shadow_map_skinned.pipeline_gpu));
                             for (engine.temp_buffers.skinned_objects.items) |game_object| {
                                 engine.drawGameObjectToShadowMap(shadow_map_pass, scene, cascade, game_object);
                             }
                         }
 
-                        shadow_map_pass.setPipeline(scene.pipelines.shadow_map_voxel.pipeline_gpu);
+                        shadow_map_pass.setPipeline(casterPipeline(scene, "shadow_map_voxel", scene.pipelines.shadow_map_voxel.pipeline_gpu));
                         shadow_map_pass.setBindGroup(1, scene.voxel_bind_group.wgpu_bind_group, &.{});
                         const chunk_view = cascade.casterView(scene.layout);
                         const visible_chunks = scene.voxel_grid.visibleChunks(&chunk_view);
@@ -969,7 +978,7 @@ pub const Engine = struct {
                             engine.drawGameObjectToShadowMap(shadow_map_pass, scene, cascade, game_object);
                         }
 
-                        shadow_map_pass.setPipeline(scene.pipelines.shadow_map_custom_blocks.pipeline_gpu);
+                        shadow_map_pass.setPipeline(casterPipeline(scene, "shadow_map_custom_blocks", scene.pipelines.shadow_map_custom_blocks.pipeline_gpu));
                         shadow_map_pass.setBindGroup(0, scene.scene_bind_group.wgpu_bind_group, &.{
                             clip_from_chunk_uniform.offset, clip_from_chunk_uniform.offset,
                             settings_uniform.offset,        clip_from_chunk_uniform.offset,
@@ -979,7 +988,7 @@ pub const Engine = struct {
                         stats.triangles += scene.voxel_grid.drawCustomBlocks(shadow_map_pass, visible_chunks);
 
                         shadow_map_pass.setBindGroup(1, engine.bind_group_minecraft_texture.wgpu_bind_group, &.{});
-                        stats.triangles += scene.packed_renderer.draw(gctx, shadow_map_pass, true);
+                        stats.triangles += packedCasterDraw(scene, gctx, shadow_map_pass);
 
                         engine.temp_buffers.resetDrawingLists();
                     }
@@ -1314,6 +1323,9 @@ pub const Engine = struct {
                 const light_clip_from_object_array_uniform = getLightClipMatrixArray(scene.layout, engine.gctx, &scene.directional_light.?, transform);
                 const time_uniform = engine.gctx.uniformsAllocate(u32, 1);
                 time_uniform.slice[0] = @intFromFloat(engine.time * 1000);
+                if (comptime shadow_debug.enabled) {
+                    time_uniform.slice[0] = scene.directional_light.?.shadow_debug.visualization.encode(time_uniform.slice[0]);
+                }
 
                 pass.setBindGroup(0, model.bind_group.wgpu_bind_group, &.{
                     clip_from_object_uniform.offset,
@@ -1447,7 +1459,7 @@ pub const Engine = struct {
                 clip_uniform.slice[0] = utils.matMul(cascade.clip_from_chunk, relative_model);
                 const time_uniform = engine.gctx.uniformsAllocate(u32, 1);
                 time_uniform.slice[0] = @intFromFloat(engine.time * 1000);
-                pass.setPipeline(engine.pipelines.shadow_map_terrain.pipeline_gpu);
+                pass.setPipeline(casterPipeline(scene, "shadow_map_terrain", engine.pipelines.shadow_map_terrain.pipeline_gpu));
                 pass.setBindGroup(0, model.bind_group.wgpu_bind_group, &.{ clip_uniform.offset, time_uniform.offset });
                 stats.triangles += getTerrainHeightMapElementsCountForSide(64) - 2;
                 pass.draw(getTerrainHeightMapElementsCountForSide(64), 1, 0, 0);
@@ -2067,6 +2079,20 @@ test "visibility scratch storage grows beyond u16 object counts across all four 
 
 fn getRenderTransform(game_object: *const GameObject, camera: *const @import("camera.zig").Camera) GPU_ChunkTransform {
     return game_object.getRenderTransform(camera);
+}
+
+inline fn casterPipeline(scene: *const Scene, comptime name: []const u8, default: wgpu.RenderPipeline) wgpu.RenderPipeline {
+    if (comptime shadow_debug.enabled) {
+        if (scene.shadow_debug_pipelines) |*pipelines| return @field(pipelines, name).pipeline_gpu;
+    }
+    return default;
+}
+
+inline fn packedCasterDraw(scene: *Scene, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder) u64 {
+    if (comptime shadow_debug.enabled) {
+        if (scene.shadow_debug_pipelines) |*pipelines| return scene.packed_renderer.drawDebugShadows(gctx, pass, &pipelines.cargo);
+    }
+    return scene.packed_renderer.draw(gctx, pass, true);
 }
 
 fn getLightClipMatrixArray(

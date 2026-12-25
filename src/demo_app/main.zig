@@ -20,10 +20,12 @@ const tube = @import("engine").tube;
 const utils = @import("engine").utils;
 const world_math = @import("engine").world_math;
 const zgui_utils = @import("engine").zgui_utils;
+const shadow_demo_available = @import("builtin").mode == .debug;
 
 const Game = struct {
     allocator: std.mem.Allocator,
     menu_open: bool = false,
+    shadow_demo: if (shadow_demo_available) bool else void = if (shadow_demo_available) false else {},
     saved_game_objects: std.StringHashMapUnmanaged(*GameObject) = .empty,
     saved_game_object_groups: std.StringHashMapUnmanaged(*GameObjectGroup) = .empty,
 
@@ -93,6 +95,14 @@ pub fn main(init: std.process.Init) !void {
         },
     );
     defer engine.deinit();
+
+    if (comptime shadow_demo_available) {
+        const args = try init.minimal.args.toSlice(init.arena.allocator());
+        if (args.len == 2 and std.mem.eql(u8, args[1], "--shadow-bias-demo")) {
+            game.shadow_demo = true;
+            return runShadowBiasDemo(engine, window_context, &terrain_textures);
+        }
+    }
 
     const man_model_id = id: {
         const loader = try engine.initLoader("man/man.gltf");
@@ -325,8 +335,72 @@ fn onUpdate(engine: *Engine, game_opaque: *anyopaque) void {
 fn onUIKeyPress(engine: *Engine, params: @import("engine").KeyParams, game_opaque: *anyopaque) bool {
     if (params.key != .escape or !engine.input_controller.focused) return false;
     const game: *Game = @ptrCast(@alignCast(game_opaque));
+    if (comptime shadow_demo_available) {
+        if (game.shadow_demo) {
+            engine.setGameplayInputBlocked(!engine.gameplay_input_blocked);
+            return true;
+        }
+    }
     game.setMenuOpen(engine, !game.menu_open);
     return true;
+}
+
+fn runShadowBiasDemo(engine: *Engine, window: WindowContext, textures: *std.ArrayList(@import("engine").TextureDescriptor)) !void {
+    const scene = try engine.createScene(.{ .size_in_chunks = .{ 32, 32, 8 } });
+    defer scene.deinit();
+    scene.camera.updatePosition(.{ 0, -4, 3 });
+    scene.spectator_camera.pitch = -0.25;
+    scene.spectator_camera.updateCameraView();
+    try scene.addDirectionalLight(.{ .direction = .{ 0.53, 0.35, -0.77, 0 }, .color = @splat(1), .intensity = 1 });
+
+    const color = shadowDemoTexture(engine, .rgba8_unorm, 1, 4, &.{ 193, 191, 180, 255 });
+    textures.appendAssumeCapacity(color);
+    const flat = shadowDemoTexture(engine, .r16_uint, 1, 2, &.{ 0, 0 });
+    textures.appendAssumeCapacity(flat);
+    const floor = try engine.createTerrainHeightMapModel(.{ .layers = .{ color, color }, .mixing_texture = color, .depth_map_texture = flat });
+    const ground = try scene.addTerrainHeightMapObject(.{ .model = floor, .position = .{ 0, 105, 0 } });
+    ground.setScale(115);
+
+    var heights: [64 * 64]u16 = undefined;
+    for (&heights, 0..) |*height, i| {
+        const x: u16 = @intCast(i % 64);
+        // A broad, shallow ramp with a steep step and a neighboring flat strip.
+        height.* = if (x < 6 or x >= 35) 0 else if (x < 29) (x - 6) * 260 else 9500;
+    }
+    const slopes = shadowDemoTexture(engine, .r16_uint, 64, 2, std.mem.asBytes(&heights));
+    textures.appendAssumeCapacity(slopes);
+    const terrain = try engine.createTerrainHeightMapModel(.{ .layers = .{ color, color }, .mixing_texture = color, .depth_map_texture = slopes });
+    const patch = try scene.addTerrainHeightMapObject(.{ .model = terrain, .position = .{ 0, 7, 0.02 } });
+    patch.setScale(8);
+
+    var vertices = [_][3]f32{
+        .{ -0.05, -0.8, 0 }, .{ 0.05, -0.8, 0 }, .{ 0.05, 0.8, 0 },
+        .{ -0.05, -0.8, 0 }, .{ 0.05, 0.8, 0 },  .{ -0.05, 0.8, 0 },
+    };
+    const plate = try engine.loadPrimitive(.{
+        .data = &vertices,
+        .buffer = std.mem.sliceAsBytes(&vertices),
+        .bounding_box = .{ .min = .{ -0.05, -0.8, 0 }, .max = .{ 0.05, 0.8, 0 }, .offset = @splat(0), .radius = 0.81, .origin_radius = 0.81 },
+    });
+    for ([_]world_math.Position{ .{ 1.5, 3.5, 0.06 }, .{ 2.5, 5, 0.24 }, .{ 3.7, 6.5, 0.6 }, .{ 4.8, 8, 1.4 } }) |position| {
+        const object = try scene.addPrimitiveObject(.{ .model = plate, .position = position });
+        object.debug.color = .{ 0.35, 0.2, 0.12, 1 };
+    }
+
+    zgui_utils.zguiInit(engine.allocator, window.window, engine.gctx.device, content_dir);
+    defer zgui_utils.zguiDeinit();
+    engine.setGameplayInputBlocked(true);
+    try engine.runLoop();
+}
+
+fn shadowDemoTexture(engine: *Engine, format: wgpu.TextureFormat, side: u32, pixel_bytes: u32, pixels: []const u8) @import("engine").TextureDescriptor {
+    const gctx = engine.gctx;
+    const extent = wgpu.Extent3D{ .width = side, .height = side, .depth_or_array_layers = 1 };
+    const texture_handle = gctx.createTexture(.{ .size = extent, .format = format, .usage = .{ .texture_binding = true, .copy_dst = true } });
+    const view_handle = gctx.createTextureView(texture_handle, .{});
+    const texture = gctx.lookupResource(texture_handle).?;
+    gctx.queue.writeTexture(.{ .texture = texture }, .{ .bytes_per_row = side * pixel_bytes, .rows_per_image = side }, extent, u8, pixels);
+    return .{ .texture_handle = texture_handle, .texture = texture, .view_handle = view_handle, .view = gctx.lookupResource(view_handle).? };
 }
 
 fn onRender(engine: *Engine, pass: wgpu.RenderPassEncoder, game_opaque: *anyopaque) void {

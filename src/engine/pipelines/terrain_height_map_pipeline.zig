@@ -2,7 +2,7 @@ const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
 
 const wgsl_vs = @embedFile("../shaders/terrain_height_map/geometry.wgsl") ++ @embedFile("../shaders/terrain_height_map/vs.wgsl");
-const wgsl_fs = @import("../shadow_cascades.zig").sampling_shader ++ @embedFile("../shaders/terrain_height_map/fs.wgsl");
+const wgsl_fs = @import("../shadow_cascades.zig").sampling_shader ++ @import("../shadow_debug.zig").fragment(@embedFile("../shaders/terrain_height_map/fs.wgsl"), "frag_coord.w", true);
 
 const Pipeline = @import("../pipeline.zig").Pipeline;
 const BindGroupLayouts = @import("../bind_group_layouts.zig").BindGroupLayouts;

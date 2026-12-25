@@ -9,6 +9,7 @@ const callbacks = @import("world_coordinate_readback.zig");
 const Layouts = @import("bind_group_layouts.zig").BindGroupLayouts;
 const WorldLayout = @import("world_layout.zig").WorldLayout;
 const shadow_cascades = @import("shadow_cascades.zig");
+const shadow_debug = @import("shadow_debug.zig");
 const ShadowInterval = shadow_cascades.Interval;
 const Camera = @import("camera.zig").Camera;
 const light_module = @import("light.zig");
@@ -101,6 +102,19 @@ const transition_probes = probes: {
         }
     }
     break :probes probes;
+};
+
+const VisualizationProbe = struct {
+    depth: f32,
+    mode: shadow_debug.Visualization,
+    layer: usize,
+    rgb: [2][3]f32,
+};
+const visualization_probes = [_]VisualizationProbe{
+    .{ .depth = 28, .mode = .shadow_factor, .layer = 1, .rgb = .{ @splat(0.5), @splat(1) } },
+    .{ .depth = 190, .mode = .shadow_factor, .layer = 0, .rgb = .{ @splat(0.75), @splat(1) } },
+    .{ .depth = 28, .mode = .cascades, .layer = 1, .rgb = @splat(.{ 0.95, 0.55, 0.15 }) },
+    .{ .depth = 48.0265, .mode = .cascades, .layer = 1, .rgb = @splat(.{ 0.55, 0.50, 0.55 }) },
 };
 
 pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
@@ -245,7 +259,8 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     defer depth.release();
     const depth_view = depth.createView(.{});
     defer depth_view.release();
-    const case_count = cases.len + if (real_atlas) @as(usize, 0) else transition_probes.len;
+    const visualization_start = cases.len + if (real_atlas) @as(usize, 0) else transition_probes.len;
+    const case_count = visualization_start + if (shadow_debug.enabled and !real_atlas) visualization_probes.len else @as(usize, 0);
     const mapped_size = bytes * 2 * case_count;
     const mapped = buffer(device, mapped_size, .{ .copy_dst = true, .map_read = true });
     defer mapped.release();
@@ -254,8 +269,9 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     const item = cargo.Instance{ .local = .{ 0, 0, 0 }, .material = 14 };
     const pallet_item = cargo.Instance{ .local = .{ 0, 0, 0 }, .material = 23 };
     for (0..case_count) |index| {
-        const transition = if (index < cases.len) null else transition_probes[index - cases.len];
-        const case = if (transition == null) cases[index] else .cube_front;
+        const transition = if (index >= cases.len and index < visualization_start) transition_probes[index - cases.len] else null;
+        const visualization = if (index >= visualization_start) visualization_probes[index - visualization_start] else null;
+        const case = if (index < cases.len) cases[index] else .cube_front;
         const top = switch (case) {
             .cube_top, .packaging_top, .pallet_top, .road_top, .cargo_pallet_top, .marker, .stopped_marker, .crate_low_top, .shadow_pallet, .shadow_top, .shadow_crate_top => true,
             else => false,
@@ -296,7 +312,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
             for (&matrix) |*row| row[2] = row[3] - row[2];
         }
         const probe = shadowProbe(case);
-        const view_depth = if (probe) |p| p.view_depth else if (transition) |p| p.view_depth else 1;
+        const view_depth = if (probe) |p| p.view_depth else if (transition) |p| p.view_depth else if (visualization) |p| p.depth else 1;
         if (view_depth != 1) {
             // Match perspective clip W while keeping the same rasterized cube.
             for (&matrix) |*row| row.* *= @as(zmath.Vec, @splat(view_depth));
@@ -336,6 +352,14 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
                 // Reusing either texture layer makes both comparisons agree.
                 light_depths[p.layer][0] = between;
                 light_depths[p.layer - 1] = .{ 0, between };
+            }
+        }
+        if (comptime shadow_debug.enabled) {
+            const mode = if (visualization) |p| p.mode else .normal;
+            gctx.queue.writeBuffer(settings_buffer, 0, u32, &.{mode.encode(0)});
+            if (visualization) |p| {
+                light_matrices[p.layer] = across;
+                light_depths[p.layer] = .{ 0, 1 };
             }
         }
         gctx.queue.writeBuffer(light_buffer, 0, zmath.Mat, &light_matrices);
@@ -535,6 +559,17 @@ fn inspect(data: []const u8, caster_depth_scale: f32) !void {
                 try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(unshadowed)) * factor, @as(f32, @floatFromInt(channel)), 1);
             }
             try std.testing.expectEqual(full_light[3], actual[3]);
+        }
+    }
+    if (comptime shadow_debug.enabled) {
+        for (visualization_probes, cases.len + transition_probes.len..) |probe, index| {
+            for ([_]f32{ 0.25, 0.75 }, probe.rgb) |x, expected| {
+                const actual = colorAtIndex(data, index, x, 0.7);
+                for (actual[0..3], expected) |channel, rgb| {
+                    try std.testing.expectApproxEqAbs(rgb * 255, @as(f32, @floatFromInt(channel)), 1);
+                }
+                try std.testing.expectEqual(@as(u8, 255), actual[3]);
+            }
         }
     }
     for ([_]Case{ .packaging_front, .packaging_inside }) |case| {

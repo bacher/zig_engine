@@ -230,6 +230,26 @@ test "shadow bias stays in texel units across cascade fits, overlap and yaw" {
     try std.testing.expect(expanded_depth and minimum_depth);
 }
 
+test "debug shadow bias cap keeps a valid viewport at narrow aspect" {
+    if (comptime @import("shadow_debug.zig").enabled) {
+        var camera = Camera.init(&layout, 0.001);
+        var light = DirectionalLight.init(.{ .direction = .{ 1, 0, 0, 0 }, .color = @splat(1), .intensity = 1 });
+        const cascade = &light.cascades[2];
+        for ([_]f32{ 1, 8 }) |cap| {
+            light.shadow_debug.applied = .{ .receiver_texels = 2, .max_slope_texels = cap };
+            light.applyCameraFrustum(cascade, &camera);
+            try std.testing.expect(cascade.depth_scale > 0 and cascade.depth_scale <= 1);
+            const depth_per_meter = @abs(cascade.clip_from_chunk[0][2]);
+            const depth_per_texel = depth_per_meter * cascade.debug_texel_width;
+            try std.testing.expectApproxEqAbs(cap, @import("light.zig").shadow_depth_bias_clamp / (cascade.depth_scale * depth_per_texel), 0.00001);
+            try std.testing.expectApproxEqAbs(@as(f32, 2), cascade.receiver_depth_bias / depth_per_texel, 0.00001);
+            light.shadow_debug.applied.disabled = true;
+            light.applyCameraFrustum(cascade, &camera);
+            try std.testing.expectEqual(@as(f32, 0), cascade.receiver_depth_bias);
+        }
+    }
+}
+
 test "distant translation preserves camera projection and shadow precision" {
     var near = Camera.init(&layout, 1.5);
     near.updatePosition(.{ 3.25, -2.5, 6.125 });
