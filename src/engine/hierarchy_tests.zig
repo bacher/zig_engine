@@ -518,7 +518,7 @@ test "capacity exhaustion preserves existing objects and freed slots remain usab
     try std.testing.expectEqual(@as(usize, 8), fixture.scene.space_tree.objects.items.len);
 }
 
-test "shadow collection drops unused map margins but keeps offscreen casters past the nominal split" {
+test "shadow collection drops unused map margins and keeps offscreen casters for the slice" {
     try checkShadowCollection(2);
     try checkShadowCollection(VisibilityIndex(GameObject).flat_threshold + 1);
 }
@@ -532,7 +532,9 @@ fn checkShadowCollection(count: u32) !void {
     const margin = try fixture.add(null);
     margin.setPosition(.{ 100, 100, 0 });
     const caster = try fixture.add(null);
-    caster.setPosition(.{ 0, 220, 110 });
+    // Light travels down and slightly toward +Y, reaching the far slice
+    // floor around Y=191 even though the caster is above the camera frustum.
+    caster.setPosition(.{ 0, 190, 110 });
 
     var index: @import("chunk_visibility.zig").Index(usize) = .{};
     defer index.deinit(std.testing.allocator);

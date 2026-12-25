@@ -12,6 +12,7 @@ struct FragmentOut {
 }
 
 @fragment fn main(
+    @builtin(position) fragment_position: vec4f,
     @location(0) normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) position_light_clip_0: vec4<f32>,
@@ -29,6 +30,7 @@ struct FragmentOut {
     let modifier = shadowFactor(
         shadow_map_texture,
         shadow_map_texture_sampler,
+        fragment_position.w,
         position_light_clip_0,
         position_light_clip_1,
         position_light_clip_2,

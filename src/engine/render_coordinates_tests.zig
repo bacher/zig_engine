@@ -7,6 +7,7 @@ const chunks = @import("chunk_utils.zig");
 const GPU_ChunkTransform = @import("chunk_transform.zig").GPU_ChunkTransform;
 const Camera = @import("camera.zig").Camera;
 const DirectionalLight = @import("light.zig").DirectionalLight;
+const ShadowInterval = @import("shadow_cascades.zig").Interval;
 const utils = @import("utils.zig");
 const world_math = @import("world_math.zig");
 
@@ -158,17 +159,17 @@ test "fixed geometry moves by whole shadow texels across chunks and the wrapped 
     for (moved) |changed| try std.testing.expect(changed);
 }
 
-test "rotating the camera preserves cascade scale, texel alignment and XY slice coverage" {
+test "rotating the camera preserves cascade scale and texel alignment with full slice coverage" {
     var camera = Camera.init(&layout, 1);
     camera.updatePosition(.{ 31.95, -7.2, 15.03 });
     var light = DirectionalLight.init(.{ .direction = .{ 0.5, 0.5, -1, 0 }, .color = @splat(1), .intensity = 1 });
-    for ([_]f32{ 1, 16.0 / 9.0, 3 }) |aspect| {
+    for ([_]f32{ 1, 16.0 / 9.0, 5 }) |aspect| {
         camera.updateTargetScreenSize(aspect);
         var initial: [3]zmath.Mat = undefined;
         for (0..32) |step| {
             const angle = @as(f32, @floatFromInt(step)) * (std.math.pi / 16.0);
             camera.updateView(utils.matMul(zmath.rotationX(angle * 0.5), zmath.rotationY(angle)));
-            for (&light.cascades, [_]f32{ 200, 50, 10.53 }, 0..) |*cascade, distance, layer| {
+            for (&light.cascades, 0..) |*cascade, layer| {
                 light.applyCameraFrustum(cascade, &camera);
                 const matrix = cascade.clip_from_chunk;
                 if (step == 0) initial[layer] = matrix;
@@ -177,10 +178,14 @@ test "rotating the camera preserves cascade scale, texel alignment and XY slice 
                     const shift = (matrix[3][axis] - initial[layer][3][axis]) * texels_per_clip_unit;
                     try std.testing.expectApproxEqAbs(@round(shift), shift, 0.001);
                 }
-                const slice = camera.getChunkFrustumPoints(distance).applyMatrix(matrix);
-                inline for (0..2) |axis| {
-                    try std.testing.expect(slice.getMin()[axis] >= -1);
-                    try std.testing.expect(slice.getMax()[axis] <= 1);
+                const interval = ShadowInterval.forLayer(@backingInt(cascade.layer));
+                for (camera.getChunkFrustumCorners(interval.near, interval.far)) |corner| {
+                    const clip = utils.matApply(matrix, corner);
+                    try std.testing.expect(@abs(clip[0]) <= 1 and @abs(clip[1]) <= 1);
+                    try std.testing.expect(clip[2] > 0 and clip[2] < 1);
+                    const nearer_light = corner - zmath.normalize3(light.params.direction) * @as(zmath.Vec, @splat(chunks.CHUNK_SIZE));
+                    const caster_clip = utils.matApply(matrix, nearer_light);
+                    try std.testing.expect(caster_clip[2] >= 0);
                 }
             }
         }
@@ -335,35 +340,35 @@ test "chunk visibility matches homogeneous corner clipping for camera and each l
     try std.testing.expect(offscreen_casters > 0);
 }
 
-test "caster culling preserves every sampled camera ray across the full cascade depth" {
+test "caster culling retains sampled slice receivers across the entire light depth" {
     const visibility = @import("chunk_visibility.zig");
     const resolution: f32 = @import("light.zig").shadow_map_resolution;
     var camera = Camera.init(&layout, 1);
     var light = DirectionalLight.init(.{ .direction = .{ 0.2, 0.3, -1, 0 }, .color = @splat(1), .intensity = 1 });
-    var beyond_slice: [3]bool = @splat(false);
     var offscreen = false;
     var pruned = false;
-    for ([_]f32{ 0.7, 16.0 / 9.0, 3 }) |aspect| {
+    for ([_]f32{ 0.7, 16.0 / 9.0, 5 }) |aspect| {
         camera.updateTargetScreenSize(aspect);
         for (0..12) |i| {
             const angle = @as(f32, @floatFromInt(i)) * std.math.pi / 6.0;
+            light.params.direction = if (i % 2 == 0) .{ 0.2, 0.3, -1, 0 } else .{ 0, 0, -1, 0 };
             camera.updatePosition(.{ 8191.75 + @as(f64, @floatFromInt(i)) / 16, -1e9 + 31.8, 1e9 + 0.25 });
             camera.updateView(utils.matMul(zmath.rotationX(0.6 * @sin(angle)), zmath.rotationY(angle)));
             const eye = visibility.View.init(&layout, camera.chunk, camera.clip_from_world_chunked);
-            for (&light.cascades, [_]f32{ 200, 50, 10.53 }, 0..) |*cascade, distance, layer| {
+            for (&light.cascades) |*cascade| {
                 light.applyCameraFrustum(cascade, &camera);
                 const view = cascade.casterView(&layout);
-                // Independent oracle: unproject rays through screen corners,
-                // edges and interior, including distances past the nominal fit.
-                for ([_]f32{ 0.01, distance * 0.5, distance, distance * 1.1, distance * 2, 400 }) |d| {
+                const interval = ShadowInterval.forLayer(@backingInt(cascade.layer));
+                // Sample screen corners, edges and interior across the interval.
+                for ([_]f32{ interval.near, (interval.near + interval.far) * 0.5, interval.far }) |d| {
                     const grid = [_]f32{ -1, -0.5, 0, 0.5, 1 };
                     for (grid) |x| for (grid) |y| {
                         const receiver = utils.resolvePosition(utils.matApply(camera.world_from_clip_chunked, .{ x, y, @import("projection.zig").near / d, 1 }));
                         const clip = utils.matApply(cascade.clip_from_chunk, receiver);
-                        if (@abs(clip[0]) > 1 or @abs(clip[1]) > 1 or clip[2] < 0 or clip[2] > 1) continue;
-                        if (d > distance) beyond_slice[layer] = true;
+                        try std.testing.expect(@abs(clip[0]) <= 1 and @abs(clip[1]) <= 1);
+                        try std.testing.expect(clip[2] > 0 and clip[2] < 1);
                         // Sampling reads the texel center, which may lie just
-                        // outside the projected receiver polygon.
+                        // outside the projected receiver bounds.
                         var sample = clip;
                         inline for (0..2) |axis| {
                             const texel = @min(resolution - 1, @floor((clip[axis] + 1) * resolution / 2));
@@ -386,6 +391,5 @@ test "caster culling preserves every sampled camera ray across the full cascade 
             }
         }
     }
-    for (beyond_slice) |covered| try std.testing.expect(covered);
     try std.testing.expect(offscreen and pruned);
 }

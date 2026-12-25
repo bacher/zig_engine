@@ -1,11 +1,12 @@
 const std = @import("std");
 const zmath = @import("zmath");
-const debug = @import("debug");
 
 const utils = @import("./utils.zig");
 const BoundBox = @import("./bound_box.zig").BoundBox;
 const Camera = @import("./camera.zig").Camera;
 const Position = @import("world_math.zig").Position;
+const Frustum = @import("frustum.zig").Frustum;
+const Interval = @import("shadow_cascades.zig").Interval;
 
 pub const shadow_map_resolution = 1024;
 
@@ -13,15 +14,17 @@ const CascadeFootprint = struct {
     center_distance: f64,
     width: f32,
 
-    fn init(projection: zmath.Mat, distance: f64) CascadeFootprint {
-        // A symmetric frustum from the eye to the far rectangle. Equate the
-        // distances to the eye and a far corner, clamping at the far plane
-        // when the rectangle alone determines the enclosing sphere.
-        const x = distance / projection[0][0];
-        const y = distance / projection[1][1];
-        const corner_sq = x * x + y * y;
-        const center = @min(distance, (distance * distance + corner_sq) / (2 * distance));
-        const radius = @sqrt(corner_sq + (distance - center) * (distance - center));
+    fn init(projection: zmath.Mat, interval: Interval) CascadeFootprint {
+        // Equate the distances from a center on the camera axis to a near
+        // and a far corner. Clamp at the far plane when its rectangle alone
+        // determines the sphere.
+        const near: f64 = interval.near;
+        const far: f64 = interval.far;
+        const x = 1 / @as(f64, projection[0][0]);
+        const y = 1 / @as(f64, projection[1][1]);
+        const slope_sq = x * x + y * y;
+        const center = @min(far, (near + far) * (1 + slope_sq) / 2);
+        const radius = @sqrt(slope_sq * far * far + (far - center) * (far - center));
         // Reserve one texel on each side for half-texel snapping and roundoff.
         return .{
             .center_distance = center,
@@ -47,8 +50,6 @@ const CascadeFootprint = struct {
     }
 };
 
-const DEBUG_LIGHT = false;
-
 pub const DirectionalLightParams = struct {
     direction: zmath.Vec,
     color: [4]f32,
@@ -68,7 +69,7 @@ pub const DirectionalLightCascade = struct {
     // must use this same origin when projecting their vertices.
     chunk: @import("world_math.zig").ChunkCoords = @splat(0),
     chunk_from_clip: zmath.Mat = undefined,
-    caster_frustum: @import("frustum.zig").Frustum = undefined,
+    caster_frustum: Frustum = undefined,
 
     pub fn casterView(self: *const DirectionalLightCascade, layout: *const @import("world_layout.zig").WorldLayout) @import("chunk_visibility.zig").View {
         return .{ .layout = layout, .origin = self.chunk, .frustum = self.caster_frustum };
@@ -84,7 +85,8 @@ pub const DirectionalLightCascade = struct {
 };
 
 pub const DirectionalLight = struct {
-    const LIGHT_HEIGHT = 300.0;
+    const min_light_depth = 300.0;
+    const caster_headroom = @import("chunk_utils.zig").CHUNK_SIZE;
 
     params: DirectionalLightParams,
     cascades: [3]DirectionalLightCascade = .{
@@ -101,87 +103,43 @@ pub const DirectionalLight = struct {
 
     pub fn applyCameraFrustum(light: *DirectionalLight, cascade: *DirectionalLightCascade, camera: *const Camera) void {
         cascade.chunk = camera.chunk;
-        // Finite coverage in view-space units, independent of camera clipping.
-        const distance: f32 = switch (cascade.layer) {
-            .layer_0 => 200,
-            .layer_1 => 50,
-            .layer_2 => 10.53,
-        };
-        const frustum_points = camera.getChunkFrustumPoints(distance);
+        const interval = Interval.forLayer(@backingInt(cascade.layer));
+        const direction = light.params.direction;
+        const up: zmath.Vec = if (@max(@abs(direction[0]), @abs(direction[1])) <= @abs(direction[2]) * 0.0001)
+            .{ 0, 1, 0, 0 }
+        else
+            .{ 0, 0, 1, 0 };
+        const look_to = zmath.lookToRh(.{ 0, 0, 0, 1 }, direction, up);
 
-        if (DEBUG_LIGHT) {
-            debug.printVecAsVec3Labeled("camera view bound box min", frustum_points.getMin());
-            debug.printVecAsVec3Labeled("camera view bound box max", frustum_points.getMax());
+        var lo: zmath.Vec = @splat(std.math.inf(f32));
+        var hi: zmath.Vec = @splat(-std.math.inf(f32));
+        for (camera.getChunkFrustumCorners(interval.near, interval.far)) |corner| {
+            const point = utils.matApply(look_to, corner);
+            lo = @min(lo, point);
+            hi = @max(hi, point);
         }
 
-        const look_to = zmath.lookToRh(
-            zmath.Vec{ 0, 0, 0, 1 },
-            light.params.direction,
-            zmath.Vec{ 0, 0, 1, 1 },
-        );
-
-        const projected_frustum_points = frustum_points.applyMatrix(look_to);
-
-        if (DEBUG_LIGHT) {
-            debug.printVecAsVec3Labeled("projected camera view bound box min", projected_frustum_points.getMin());
-            debug.printVecAsVec3Labeled("projected camera view bound box max", projected_frustum_points.getMax());
-        }
-
-        const footprint = CascadeFootprint.init(camera.clip_from_view, distance);
+        const footprint = CascadeFootprint.init(camera.clip_from_view, interval);
         const center = footprint.snappedCenter(camera, look_to);
-        const clip_from_view = zmath.orthographicRh(footprint.width, footprint.width, 0.001, LIGHT_HEIGHT);
-
-        if (DEBUG_LIGHT) {
-            std.debug.print("orthographic width and height: {d}\n", .{footprint.width});
-        }
-
-        const min_z = projected_frustum_points.getMin()[2];
-        const move_mat = zmath.translation(
-            -center[0],
-            -center[1],
-            -(min_z + LIGHT_HEIGHT),
-        );
-
-        // --
-        if (DEBUG_LIGHT) {
-            const mat = utils.matMul(move_mat, look_to);
-
-            const projected_and_moved_frustum_points = frustum_points.applyMatrix(mat);
-
-            debug.printVecAsVec3Labeled(
-                "projected and moved camera view bound box min",
-                projected_and_moved_frustum_points.getMin(),
-            );
-            debug.printVecAsVec3Labeled(
-                "projected and moved camera view bound box max",
-                projected_and_moved_frustum_points.getMax(),
-            );
-        }
-        // --
-
-        cascade.clip_from_chunk = utils.matMul(
-            utils.matMul(clip_from_view, move_mat),
-            look_to,
-        );
-
-        // --
-        if (DEBUG_LIGHT) {
-            const ort_frustum_points = frustum_points.applyMatrix(cascade.clip_from_chunk);
-
-            debug.printVecAsVec3Labeled(
-                "ort camera view bound box min",
-                ort_frustum_points.getMin(),
-            );
-            debug.printVecAsVec3Labeled(
-                "ort camera view bound box max",
-                ort_frustum_points.getMax(),
-            );
-        }
-        // --
-
+        // Keep room for casters toward the light even when an oblique or
+        // wide slice occupies most of the usual 300 m depth range.
+        const depth_pad = @max(0.001, 64 * std.math.floatEps(f32) * @max(@abs(lo[2]), @abs(hi[2])));
+        const far_z = lo[2] - depth_pad;
+        const depth = @max(min_light_depth, hi[2] - far_z + caster_headroom + depth_pad);
+        const clip_from_view = zmath.orthographicRh(footprint.width, footprint.width, 0, depth);
+        const move_mat = zmath.translation(-center[0], -center[1], -(far_z + depth));
+        cascade.clip_from_chunk = utils.matMul(utils.matMul(clip_from_view, move_mat), look_to);
         cascade.chunk_from_clip = zmath.inverse(cascade.clip_from_chunk);
-        const receivers = @import("shadow_culling.zig").Footprint.init(camera.clip_from_world_chunked, cascade.chunk_from_clip);
-        cascade.caster_frustum = receivers.casterFrustum(cascade.clip_from_chunk, shadow_map_resolution);
+
+        // Projected slice corners bound all its receivers. Expand by one
+        // texel for nearest sampling and preserve the map's full light depth.
+        const scale = 2 / footprint.width;
+        const pad = @as(f32, 2) / shadow_map_resolution;
+        cascade.caster_frustum = Frustum.initRect(
+            cascade.clip_from_chunk,
+            .{ @max(-1, (lo[0] - center[0]) * scale - pad), @max(-1, (lo[1] - center[1]) * scale - pad) },
+            .{ @min(1, (hi[0] - center[0]) * scale + pad), @min(1, (hi[1] - center[1]) * scale + pad) },
+        );
     }
 };
 
