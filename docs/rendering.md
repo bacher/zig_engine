@@ -377,7 +377,7 @@ The engine rounds the sphere center to the nearest light-space texel in X and Y,
 
 ### Shadow caster culling
 
-Each cascade retains its snapped projection for both drawing and sampling. The object and voxel indexes query the light-space XY rectangle of the eight projected receiver corners, padded by one texel for nearest sampling and clipped to the map. The query retains the full light depth range so an off-screen object between the light and a receiver can still cast a shadow. Custom block batches can span gaps between surviving layers. Packed cargo keeps its existing global batches. [Cascade fit](../src/engine/light.zig)
+Each cascade uses the same snapped texel grid for drawing and sampling. The object and voxel indexes query the light-space XY rectangle of the eight projected receiver corners, padded by one texel for nearest sampling and clipped to the map. The query retains the full light depth range so an off-screen object between the light and a receiver can still cast a shadow. Custom block batches can span gaps between surviving layers. Packed cargo keeps its existing global batches. [Cascade fit](../src/engine/light.zig)
 
 The debug window shows scene objects, resident chunk layers and submitted triangles per cascade. Triangle counts include gaps in custom block batches, packed cargo and degenerate strip triangles. Multiple layers can occupy one chunk. The counters describe submitted work before rasterization.
 
