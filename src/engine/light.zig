@@ -117,12 +117,9 @@ pub const DirectionalLight = struct {
 
         const projected_frustum_points = frustum_points.applyMatrix(look_to);
 
-        const min = projected_frustum_points.getMin();
-        const max = projected_frustum_points.getMax();
-
         if (DEBUG_LIGHT) {
-            debug.printVecAsVec3Labeled("projected camera view bound box min", min);
-            debug.printVecAsVec3Labeled("projected camera view bound box max", max);
+            debug.printVecAsVec3Labeled("projected camera view bound box min", projected_frustum_points.getMin());
+            debug.printVecAsVec3Labeled("projected camera view bound box max", projected_frustum_points.getMax());
         }
 
         const footprint = CascadeFootprint.init(camera.clip_from_view, distance);
@@ -133,10 +130,11 @@ pub const DirectionalLight = struct {
             std.debug.print("orthographic width and height: {d}\n", .{footprint.width});
         }
 
+        const min_z = projected_frustum_points.getMin()[2];
         const move_mat = zmath.translation(
             -center[0],
             -center[1],
-            -(min[2] + LIGHT_HEIGHT),
+            -(min_z + LIGHT_HEIGHT),
         );
 
         // --

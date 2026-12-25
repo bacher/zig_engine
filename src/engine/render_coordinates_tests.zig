@@ -124,10 +124,13 @@ test "fixed geometry moves by whole shadow texels across chunks and the wrapped 
     const seam: world_math.Position = .{ 256, 1e9, -1e9 };
     const object = GPU_ChunkTransform.init(&small, world_math.translation(256.25, 1e9 + 4, -1e9 + 0.5));
     var initial: [3]zmath.Vec = undefined;
+    var previous: [3]zmath.Vec = undefined;
     var moved: [3]bool = @splat(false);
     for (0..129) |step| {
         const delta = (@as(f64, @floatFromInt(step)) - 64) / 64;
+        const old_position = camera.position;
         camera.updatePosition(seam + world_math.Position{ delta, -delta, delta });
+        const movement: @Vector(3, f32) = @floatCast(camera.position - old_position);
         if (WorldLayout.wrap_x) try std.testing.expectEqual(@as(i32, if (delta < 0) 15 else 0), camera.chunk[0]);
         const point = object.relativeTo(&small, camera.chunk)[3];
         for (&light.cascades, 0..) |*cascade, layer| {
@@ -135,10 +138,21 @@ test "fixed geometry moves by whole shadow texels across chunks and the wrapped 
             const projected = utils.matApply(cascade.clip_from_chunk, point);
             if (step == 0) initial[layer] = projected;
             inline for (0..2) |axis| {
+                try std.testing.expect(@abs(projected[axis]) <= 1);
                 const shift = (projected[axis] - initial[layer][axis]) * texels_per_clip_unit;
                 try std.testing.expectApproxEqAbs(@round(shift), shift, 0.001);
                 if (@abs(shift) >= 0.5) moved[layer] = true;
             }
+            if (step != 0) {
+                // A fixed point moves opposite the camera. Each endpoint can
+                // round by half a texel, even across a chunk origin change.
+                const camera_step = utils.matApply(cascade.clip_from_chunk, .{ movement[0], movement[1], movement[2], 0 });
+                inline for (0..2) |axis| {
+                    const actual = (projected[axis] - previous[layer][axis]) * texels_per_clip_unit;
+                    try std.testing.expectApproxEqAbs(-camera_step[axis] * texels_per_clip_unit, actual, 1.001);
+                }
+            }
+            previous[layer] = projected;
         }
     }
     for (moved) |changed| try std.testing.expect(changed);
