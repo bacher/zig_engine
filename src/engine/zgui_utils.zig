@@ -180,15 +180,11 @@ fn drawShadowDebug(scene: *@import("scene.zig").Scene) void {
         controls.visualization = @fromBackingInt(@intCast(view));
     }
 
-    const direction = @import("zmath").normalize3(light.params.direction);
-    var azimuth = std.math.atan2(direction[1], direction[0]) * (180.0 / std.math.pi);
-    var elevation = std.math.asin(std.math.clamp(-direction[2], -1, 1)) * (180.0 / std.math.pi);
-    const azimuth_changed = zgui.sliderFloat("Light azimuth", .{ .v = &azimuth, .min = -180, .max = 180, .cfmt = "%.1f deg" });
-    const elevation_changed = zgui.sliderFloat("Light elevation", .{ .v = &elevation, .min = 5, .max = 90, .cfmt = "%.1f deg" });
+    var angles = LightAngles.fromDirection(light.params.direction);
+    const azimuth_changed = zgui.sliderFloat("Light azimuth", .{ .v = &angles.azimuth, .min = -180, .max = 180, .cfmt = "%.1f deg" });
+    const elevation_changed = zgui.sliderFloat("Light elevation", .{ .v = &angles.elevation, .min = LightAngles.min_elevation, .max = LightAngles.max_elevation, .cfmt = "%.1f deg", .flags = .{ .always_clamp = true } });
     if (azimuth_changed or elevation_changed) {
-        const yaw = azimuth * (std.math.pi / 180.0);
-        const pitch = elevation * (std.math.pi / 180.0);
-        light.params.direction = .{ @cos(yaw) * @cos(pitch), @sin(yaw) * @cos(pitch), -@sin(pitch), 0 };
+        light.params.direction = angles.direction();
     }
 
     const active = controls.applied;
@@ -202,8 +198,56 @@ fn drawShadowDebug(scene: *@import("scene.zig").Scene) void {
     }
 }
 
+const LightAngles = struct {
+    const min_elevation = 5;
+    // Keep a positive horizontal projection so the azimuth survives round trips.
+    const max_elevation = 89.9;
+    const Vec = @import("zmath").Vec;
+
+    azimuth: f32,
+    elevation: f32,
+
+    fn fromDirection(light: Vec) LightAngles {
+        const horizontal = @sqrt(light[0] * light[0] + light[1] * light[1]);
+        return .{
+            .azimuth = if (horizontal == 0) 0 else std.math.atan2(light[1], light[0]) * (180.0 / std.math.pi),
+            .elevation = std.math.clamp(std.math.atan2(-light[2], horizontal) * (180.0 / std.math.pi), min_elevation, max_elevation),
+        };
+    }
+
+    fn direction(self: LightAngles) Vec {
+        const yaw = self.azimuth * (std.math.pi / 180.0);
+        const pitch = std.math.clamp(self.elevation, min_elevation, max_elevation) * (std.math.pi / 180.0);
+        const horizontal = @cos(pitch);
+        return .{ @cos(yaw) * horizontal, @sin(yaw) * horizontal, -@sin(pitch), 0 };
+    }
+};
+
 pub fn endFrame(pass: wgpu.RenderPassEncoder) void {
     zgui.backend.draw(pass);
+}
+
+test "debug light azimuth survives raising and lowering elevation" {
+    if (comptime shadow_debug.enabled) {
+        const initial: LightAngles = .{ .azimuth = 37, .elevation = 30 };
+        const initial_direction = initial.direction();
+        for ([_]f32{ LightAngles.max_elevation, 90, 95 }) |elevation| {
+            const raised: LightAngles = .{ .azimuth = initial.azimuth, .elevation = elevation };
+            var lowered = LightAngles.fromDirection(raised.direction());
+            try std.testing.expectApproxEqAbs(initial.azimuth, lowered.azimuth, 0.0001);
+            lowered.elevation = initial.elevation;
+            const lowered_direction = lowered.direction();
+            inline for (0..2) |axis| try std.testing.expectApproxEqAbs(initial_direction[axis], lowered_direction[axis], 0.0001);
+        }
+
+        var vertical = LightAngles.fromDirection(.{ 0, 0, -1, 0 });
+        try std.testing.expectEqual(@as(f32, 0), vertical.azimuth);
+        try std.testing.expectEqual(@as(f32, LightAngles.max_elevation), vertical.elevation);
+        vertical.elevation = 30;
+        const lowered = vertical.direction();
+        try std.testing.expect(lowered[0] > 0);
+        try std.testing.expectEqual(@as(f32, 0), lowered[1]);
+    }
 }
 
 test "GUI layout scale accounts for framebuffer density on Retina and scaled desktops" {
