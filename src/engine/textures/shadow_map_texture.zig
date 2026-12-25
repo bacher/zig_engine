@@ -7,6 +7,8 @@ const ViewInstance = struct {
 };
 
 pub const ShadowMapTexture = struct {
+    pub const resolution = @import("../light.zig").shadow_map_resolution;
+
     texture: zgpu.TextureHandle,
     array_view: ViewInstance,
     layers_views: [3]ViewInstance,
@@ -16,8 +18,8 @@ pub const ShadowMapTexture = struct {
             .usage = .{ .render_attachment = true, .texture_binding = true },
             .dimension = .tdim_2d,
             .size = .{
-                .width = 1024,
-                .height = 1024,
+                .width = resolution,
+                .height = resolution,
                 .depth_or_array_layers = options.layers_count,
             },
             .format = .r32_float,
