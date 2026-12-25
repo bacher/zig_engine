@@ -48,11 +48,7 @@ pub fn createShadowMapSkinnedPipeline(
             .cull_mode = .back,
             .topology = .triangle_list,
         },
-        .depth_stencil = &wgpu.DepthStencilState{
-            .format = .depth32_float,
-            .depth_write_enabled = true,
-            .depth_compare = .less,
-        },
+        .depth_stencil = &@import("../textures/shadow_map_texture.zig").ShadowMapTexture.depth_stencil,
         .vertex = wgpu.VertexState{
             .module = vs_module,
             .entry_point = "main",

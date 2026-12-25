@@ -8,6 +8,13 @@ const ViewInstance = struct {
 
 pub const ShadowMapTexture = struct {
     pub const resolution = @import("../light.zig").shadow_map_resolution;
+    pub const depth_stencil = wgpu.DepthStencilState{
+        .format = .depth32_float,
+        .depth_write_enabled = true,
+        .depth_compare = .less,
+        .depth_bias_slope_scale = 1,
+        .depth_bias_clamp = @import("../light.zig").shadow_depth_bias_clamp,
+    };
 
     texture: zgpu.TextureHandle,
     array_view: ViewInstance,
