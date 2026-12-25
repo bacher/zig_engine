@@ -31,6 +31,7 @@ const width = 64;
 const sample_x = width / 2;
 const slopes = [_]f32{ 0.75, 5, 0 };
 const yaws = [_]f32{ 0, std.math.pi / 6.0 };
+const debug_caps = if (@import("shadow_debug.zig").enabled) [_]f32{ 2, 3.5 } else [_]f32{};
 const Probe = struct { row: usize, x_offset: f32, gap_texels: f32, bias_texels: f32, factor: f32 };
 const probes = [_]Probe{
     // A point at the far side of its texel sees its own sloped surface.
@@ -58,7 +59,7 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
     const sample_pipeline = device.createComputePipeline(.{ .compute = .{ .module = module, .entry_point = "check" } });
     defer sample_pipeline.release();
     const texture = device.createTexture(.{
-        .size = .{ .width = width, .height = slopes.len, .depth_or_array_layers = yaws.len },
+        .size = .{ .width = width, .height = slopes.len, .depth_or_array_layers = yaws.len + debug_caps.len },
         .format = .depth32_float,
         .usage = .{ .render_attachment = true, .texture_binding = true },
     });
@@ -67,7 +68,8 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
     defer texture_view.release();
     const sampler = device.createSampler(.{});
     defer sampler.release();
-    const sample_count = yaws.len * probes.len;
+    const standard_samples = yaws.len * probes.len;
+    const sample_count = standard_samples + debug_caps.len * 2;
     const receiver_bytes = sample_count * @sizeOf([4]f32);
     const result_bytes = sample_count * @sizeOf([2]f32);
     const receiver_buffer = device.createBuffer(.{ .size = receiver_bytes, .usage = .{ .storage = true, .copy_dst = true } });
@@ -76,7 +78,8 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
     defer results.release();
     const mapped = device.createBuffer(.{ .size = result_bytes, .usage = .{ .map_read = true, .copy_dst = true } });
     defer mapped.release();
-    const vertices = device.createBuffer(.{ .size = yaws.len * slopes.len * 3 * @sizeOf([3]f32), .usage = .{ .vertex = true, .copy_dst = true } });
+    const vertex_bytes = (yaws.len * slopes.len + debug_caps.len) * 3 * @sizeOf([3]f32);
+    const vertices = device.createBuffer(.{ .size = vertex_bytes, .usage = .{ .vertex = true, .copy_dst = true } });
     defer vertices.release();
     const bind_layout = sample_pipeline.getBindGroupLayout(0);
     defer bind_layout.release();
@@ -138,6 +141,65 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
             stored_depths[index] = if (probe.x_offset >= 1) 1 else (caster_z + probe.bias_texels * depth_per_texel) * cascade.depth_scale;
         }
     }
+    if (comptime debug_caps.len != 0) {
+        camera.updateView(zmath.identity());
+        light.params.direction = .{ 0.2, 0.3, -1, 0 };
+        for (debug_caps, 0..) |cap, cap_index| {
+            const layer = yaws.len + cap_index;
+            light.shadow_debug.applied.max_slope_texels = cap;
+            const cascade = &light.cascades[0];
+            light.applyCameraFrustum(cascade, &camera);
+            const world_from_clip = cascade.chunk_from_clip;
+            const clip_step = @as(f32, 2) / ShadowMapTexture.resolution;
+            // A vertical voxel X face has constant world X. Solve that plane
+            // for its depth change when moving right and down one raster texel.
+            const dz_dx = -world_from_clip[0][0] * clip_step / world_from_clip[2][0];
+            const dz_dy = world_from_clip[1][0] * clip_step / world_from_clip[2][0];
+            const light_depth_row = zmath.transpose(cascade.clip_from_chunk)[2];
+            const depth_per_texel = zmath.length3(light_depth_row)[0] * cascade.debug_texel_width;
+            try std.testing.expectApproxEqAbs(@as(f32, 4.422), @abs(dz_dx) / depth_per_texel, 0.01);
+            try std.testing.expectApproxEqAbs(@as(f32, 2.774), @abs(dz_dy) / depth_per_texel, 0.01);
+
+            const x_span = dz_dx * width;
+            const y_span = dz_dy * slopes.len;
+            const first_vertex = (yaws.len * slopes.len + cap_index) * 3;
+            queue.writeBuffer(vertices, first_vertex * @sizeOf([3]f32), [3]f32, &.{
+                .{ -1, -1, 0.5 - 0.5 * x_span + 0.5 * y_span },
+                .{ 3, -1, 0.5 + 1.5 * x_span + 0.5 * y_span },
+                .{ -1, 3, 0.5 - 0.5 * x_span - 1.5 * y_span },
+            });
+            const view = texture.createView(.{ .dimension = .tvdim_2d, .base_array_layer = @intCast(layer), .array_layer_count = 1, .aspect = .depth_only });
+            defer view.release();
+            const pass = encoder.beginRenderPass(.{
+                .color_attachments = null,
+                .color_attachment_count = 0,
+                .depth_stencil_attachment = &.{ .view = view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = 1 },
+            });
+            defer pass.release();
+            pass.setPipeline(cast_pipeline);
+            pass.setVertexBuffer(0, vertices, 0, vertex_bytes);
+            pass.setViewport(0, 0, width, slopes.len, 0, cascade.depth_scale);
+            pass.draw(3, 1, @intCast(first_vertex), 0);
+            pass.end();
+
+            const x_offset: f32 = if (dz_dx < 0) -0.499 else 0.499;
+            const y_offset: f32 = if (dz_dy < 0) -0.499 else 0.499;
+            const caster_center_z = 0.5 + 0.5 * dz_dx;
+            const corner_z = caster_center_z + x_offset * dz_dx + y_offset * dz_dy;
+            const x = 2 * (sample_x + 0.5 + x_offset) / width - 1;
+            const y = -2 * y_offset / slopes.len;
+            var receiver_cascade = cascade.*;
+            receiver_cascade.clip_from_chunk = zmath.identity();
+            const receiver_matrix = receiver_cascade.receiverClipFromChunk();
+            // Sample the face itself and a receiver behind a true caster at
+            // the deepest corner that still resolves to the same texel.
+            for ([_]f32{ 0, 0.5 }, standard_samples + cap_index * 2..) |gap, index| {
+                const receiver = utils.matApply(receiver_matrix, .{ x, y, corner_z + gap * depth_per_texel, 1 });
+                receiver_data[index] = .{ receiver[0], receiver[1], receiver[2], @floatFromInt(layer) };
+                stored_depths[index] = (caster_center_z + cap * depth_per_texel) * cascade.depth_scale;
+            }
+        }
+    }
     queue.writeBuffer(receiver_buffer, 0, [4]f32, &receiver_data);
     const pass = encoder.beginComputePass(null);
     defer pass.release();
@@ -155,9 +217,16 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
     try readback.waitForCallback(device, &mapping.done);
     try std.testing.expectEqual(wgpu.BufferMapAsyncStatus.success, mapping.status);
     const values = mapped.getConstMappedRange([2]f32, 0, sample_count) orelse return error.NoMappedGpuResults;
-    for (values, stored_depths, 0..) |actual, expected_depth, index| {
+    for (values[0..standard_samples], stored_depths[0..standard_samples], 0..) |actual, expected_depth, index| {
         errdefer std.debug.print("Shadow bias yaw={d}, probe={d}\n", .{ yaws[index / probes.len], index % probes.len });
         try std.testing.expectApproxEqAbs(expected_depth, actual[0], light_module.shadow_depth_bias_clamp / 64);
         try std.testing.expectEqual(probes[index % probes.len].factor, actual[1]);
+    }
+    for (debug_caps, 0..) |cap, cap_index| {
+        const index = standard_samples + cap_index * 2;
+        errdefer std.debug.print("Diagonal shadow bias cap={d}\n", .{cap});
+        try std.testing.expectApproxEqAbs(stored_depths[index], values[index][0], light_module.shadow_depth_bias_clamp / 64);
+        if (cap == 3.5) try std.testing.expectEqual(@as(f32, 1), values[index][1]);
+        try std.testing.expectEqual(@as(f32, 0.5), values[index + 1][1]);
     }
 }

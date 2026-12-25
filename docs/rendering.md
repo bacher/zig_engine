@@ -397,6 +397,8 @@ Each layer returns a factor of 0.5 in shadow or 1.0 in full light. The callers m
 
 Run `zig build run -Doptimize=Debug -- --shadow-bias-demo` to open a fixed camera over shallow and steep slopes. Four thin plates at different heights cast onto the flat strip, and a long ground plane extends through the cascade boundaries and final fade. Press Escape to switch between mouse control and flying the camera.
 
+In the Debug voxel app, press **F3** during gameplay to release the mouse for the **Debug** window while the simulation keeps running. Press **F3** or **Escape** to return to gameplay. The **Shadow bias** panel is also clickable while the Escape menu is open.
+
 Open **Shadow bias** in the existing **Debug** window. Set the receiver offset, slope scale, and slope cap, then click **Apply shadow bias** to compare the next frame. The slope cap accepts 1–8 texels. **Disable both biases** sets the receiver and slope offsets to zero when applied. **Reset shadow defaults** restores 0.25 receiver texels, slope scale 1, and a 2-texel cap. The window lists texel width and both bias distances in metres for each layer. Light azimuth and elevation update the scene light as you drag.
 
 **Cascades** colors the shadow-receiving geometry green, orange, and blue from nearest to farthest, with the same transitions and fade as lighting. **Shadow factor** shows the actual sampled attenuation in grayscale before material color and SSAO. An applied nondefault slope scale replaces one set of the active scene's caster pipelines. Reset returns to the shared default pipelines. The controls, shader visualization, and demo option are compiled only in Debug builds.
