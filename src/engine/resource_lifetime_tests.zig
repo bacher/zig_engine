@@ -194,7 +194,7 @@ pub fn check(device: wgpu.Device) !void {
 fn checkHeldDraws(gctx: *zgpu.GraphicsContext, engine: *Engine, held: *const @import("held_block.zig").Renderer, hands: *const @import("empty_hands.zig").Renderer) !void {
     const color = ScreenTexture.init(gctx, 8, 8, .rgba8_unorm);
     defer color.deinit(gctx);
-    const projection = @import("zmath").perspectiveFovRh(std.math.pi / 4.0, 1, 0.01, 200);
+    const projection = @import("projection.zig").camera(1);
     const materials = [_]?@import("voxel/voxel_chunk.zig").BlockType{ .planks, .country_road_adaptive, .custom, null };
     for (materials) |material| {
         const encoder = gctx.device.createCommandEncoder(null);
@@ -206,7 +206,7 @@ fn checkHeldDraws(gctx: *zgpu.GraphicsContext, engine: *Engine, held: *const @im
             .depth_stencil_attachment = &.{
                 .view = engine.depth_texture.view,
                 .depth_load_op = .clear,
-                .depth_clear_value = 1,
+                .depth_clear_value = 0,
                 .depth_store_op = .discard,
             },
         });
@@ -294,7 +294,7 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
         }
         if (count == threshold + 2) _ = try scene.addSkyBoxObject(.{ .model = &other_sky_model });
         while (scene.game_objects.items.len < count) {
-            _ = try scene.addPrimitiveObject(.{ .model = primitive, .position = .{ 0, 1000000, -160 } });
+            _ = try scene.addPrimitiveObject(.{ .model = primitive, .position = .{ 0, -1000000, -160 } });
         }
         engine.prepareSceneObjects();
         const chunks = engine.temp_buffers.visible_objects_lists_chunks.items;
@@ -315,13 +315,15 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
         const pass = encoder.beginRenderPass(.{
             .color_attachments = &colors,
             .color_attachment_count = colors.len,
-            .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .discard, .depth_clear_value = 1 },
+            .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .discard, .depth_clear_value = 0 },
         });
         defer pass.release();
         var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
         const saved_allocator = engine.allocator;
         engine.allocator = failing.allocator();
         engine.drawSceneForward(pass, scene, candidates);
+        const debug_inset = count == threshold + 2;
+        if (debug_inset) engine.drawTextureDebugScreen(pass);
         engine.allocator = saved_allocator;
         try std.testing.expect(!failing.has_induced_failure);
         pass.end();
@@ -338,9 +340,14 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
         try @import("world_coordinate_readback.zig").waitForCallback(gctx.device, &mapping.done);
         try std.testing.expectEqual(wgpu.BufferMapAsyncStatus.success, mapping.status);
         const pixels = readback.getConstMappedRange([4]u8, 0, 64 * 64) orelse return error.NoMappedGpuResults;
-        try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, pixels[32 * 64 + 32]);
+        try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, pixels[31 * 64 + 31]);
         const expected_sky: [4]u8 = if (step == 0 or count == threshold + 2) .{ 0, 255, 0, 255 } else .{ 0, 0, 255, 255 };
         try std.testing.expectEqual(expected_sky, pixels[0]);
+        // The untouched shadow texture samples as zero, so the inset is white.
+        const white = [4]u8{ 255, 255, 255, 255 };
+        const red = [4]u8{ 255, 0, 0, 255 };
+        try std.testing.expectEqual(if (debug_inset) white else red, pixels[36 * 64 + 36]);
+        try std.testing.expectEqual(if (debug_inset) white else expected_sky, pixels[60 * 64 + 60]);
     }
 }
 

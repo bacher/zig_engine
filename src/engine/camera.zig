@@ -1,3 +1,4 @@
+const projection = @import("projection.zig");
 const std = @import("std");
 const math = std.math;
 const zmath = @import("zmath");
@@ -42,7 +43,7 @@ pub const Camera = struct {
             zmath.Vec{ 0, 0, 1, 0 },
         );
 
-        const clip_from_view = createProjectionMatrix(aspect_ratio);
+        const clip_from_view = projection.camera(aspect_ratio);
 
         var camera = Camera{
             .layout = layout,
@@ -96,7 +97,7 @@ pub const Camera = struct {
         }
 
         camera.aspect_ratio = aspect_ratio;
-        camera.clip_from_view = createProjectionMatrix(aspect_ratio);
+        camera.clip_from_view = projection.camera(aspect_ratio);
         camera.view_from_clip = zmath.inverse(camera.clip_from_view);
         camera.updateDerivedMatrices();
     }
@@ -120,15 +121,6 @@ pub const Camera = struct {
         camera.updateDerivedMatrices();
     }
 
-    fn createProjectionMatrix(aspect_ratio: f32) zmath.Mat {
-        return zmath.perspectiveFovRh(
-            0.25 * math.pi,
-            aspect_ratio,
-            0.01,
-            200.0,
-        );
-    }
-
     pub fn getLocalPosition(camera: *const Camera) zmath.Vec {
         const local = chunk_utils.getLocalPosition(camera.position);
         return .{ local[0], local[1], local[2], 1 };
@@ -141,8 +133,8 @@ pub const Camera = struct {
     }
 
     /// Fit shadow cascades without ever reconstructing a world-space frustum.
-    pub fn getChunkFrustumPoints(camera: *const Camera, options: struct { depth: f32 = 1.0 }) FrustumPoints {
-        return FrustumPoints.initFromMatrix(camera.world_from_clip_chunked, camera.getLocalPosition(), options.depth);
+    pub fn getChunkFrustumPoints(camera: *const Camera, distance: f32) FrustumPoints {
+        return FrustumPoints.initFromMatrix(camera.world_from_clip_chunked, camera.getLocalPosition(), projection.near / distance);
     }
 };
 
@@ -162,4 +154,24 @@ test "camera forward direction follows yaw and pitch independently of its positi
         const actual = camera.forwardDirection();
         inline for (0..3) |axis| try std.testing.expectApproxEqAbs(direction[axis], actual[axis], 0.000001);
     }
+}
+
+test "infinite reversed Z preserves distant depth and finite cascade slices" {
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    var camera = Camera.init(&layout, 1);
+    camera.updateTargetScreenSize(1.5);
+    var previous: f32 = 2;
+    for ([_]f32{ projection.near, 1, 200, 1000000 }) |distance| {
+        const clip = utils.matApply(camera.clip_from_view, .{ 0, 0, -distance, 1 });
+        const depth = clip[2] / clip[3];
+        try std.testing.expectEqual(@as(f32, projection.near) / distance, depth);
+        try std.testing.expect(depth > 0 and depth < previous);
+        previous = depth;
+        const view = utils.matApply(camera.view_from_clip, .{ 0, 0, depth, 1 });
+        try std.testing.expectApproxEqRel(-distance, view[2] / view[3], 1e-5);
+    }
+    const sky = utils.matApply(camera.view_from_clip, .{ 0, 0, 0, 1 });
+    try std.testing.expectEqual(@as(f32, 0), sky[3]);
+    const slice = camera.getChunkFrustumPoints(200);
+    try std.testing.expectApproxEqAbs(@as(f32, 200), slice.left_top_far[1] - slice.point_of_view[1], 0.001);
 }

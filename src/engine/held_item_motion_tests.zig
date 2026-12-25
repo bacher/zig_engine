@@ -15,7 +15,7 @@ fn advance(state: *motion.Motion, sample: motion.Input, frames: usize) void {
 
 test "hybrid preserves the approved resting pose and settles after movement and look" {
     const rest: Pose = .{};
-    const projection = zmath.perspectiveFovRh(std.math.pi / 4.0, 16.0 / 9.0, 0.01, 200);
+    const projection = @import("projection.zig").camera(16.0 / 9.0);
     var state: motion.Motion = .{};
     var sample = input(.{ 0, 0, 0 });
     advance(&state, sample, 120);
@@ -298,7 +298,7 @@ test "pitch initializes at the held angle and remains bounded independently of r
 }
 
 test "motion rotates around the item centre and translates in camera space" {
-    const projection = zmath.perspectiveFovRh(std.math.pi / 4.0, 1, 0.01, 200);
+    const projection = @import("projection.zig").camera(1);
     const rest: Pose = .{};
     const original = utils.matApply(rest.viewFromItem(projection), .{ 0.5, 0.5, 0.5, 1 });
     const animated = rest.withMotion(.{ .translation = .{ 0.03, 0.04, -0.02 }, .rotation_degrees = .{ 3, -2, 1 } });
@@ -309,7 +309,7 @@ test "motion rotates around the item centre and translates in camera space" {
 }
 
 test "arbitrary model grip remains anchored when scaling and animating a held item" {
-    const projection = zmath.perspectiveFovRh(std.math.pi / 4.0, 1.5, 0.01, 200);
+    const projection = @import("projection.zig").camera(1.5);
     const rest: Pose = .{ .pivot = .{ 2, -3, 0.25 }, .scale = 1.4, .screen_position = .{ 0.3, -0.8 } };
     const grip: zmath.Vec = .{ rest.pivot[0], rest.pivot[1], rest.pivot[2], 1 };
     const original = utils.matApply(rest.viewFromItem(projection), grip);

@@ -165,7 +165,7 @@ fn checkMaterialAndGeometry(fixture: *Fixture, camera: *const Camera, center: [3
         try std.testing.expectEqualSlices(f32, visible.depth, actual.depth);
         try std.testing.expectEqual(visible.coverage(), actual.coverage());
         for (actual.color, actual.depth) |pixel, depth| {
-            if (depth < 1) try std.testing.expectEqual(@as(u8, 255), pixel[3]);
+            if (depth > 0) try std.testing.expectEqual(@as(u8, 255), pixel[3]);
         }
     }
 }
@@ -222,8 +222,8 @@ fn checkDepthAndCoexistence(fixture: *Fixture, camera: *const Camera, center: [3
     var obscured: usize = 0;
     var exposed: usize = 0;
     for (visible.depth, partial.color, partial.depth, occluder_only.color, occluder_only.depth) |cargo_depth, final_color, final_depth, foreground, foreground_depth| {
-        if (cargo_depth == 1) continue;
-        if (foreground_depth < cargo_depth) {
+        if (cargo_depth == 0) continue;
+        if (foreground_depth > cargo_depth) {
             obscured += 1;
             try std.testing.expectEqual(foreground, final_color);
             try std.testing.expectEqual(foreground_depth, final_depth);
@@ -253,13 +253,13 @@ fn checkDepthAndCoexistence(fixture: *Fixture, camera: *const Camera, center: [3
     try expectSame(coexist, cargo_first);
     var surviving_scenery: usize = 0;
     for (visible.color, visible.depth, scenery_only.color, scenery_only.depth, coexist.color, coexist.depth) |cargo_color, cargo_depth, scene_color, scene_depth, actual_color, actual_depth| {
-        if (cargo_depth < 1) {
+        if (cargo_depth > 0) {
             try std.testing.expectEqual(cargo_color, actual_color);
             try std.testing.expectApproxEqAbs(cargo_depth, actual_depth, 0.000001);
         } else {
             try std.testing.expectEqual(scene_color, actual_color);
             try std.testing.expectEqual(scene_depth, actual_depth);
-            if (scene_depth < 1) surviving_scenery += 1;
+            if (scene_depth > 0) surviving_scenery += 1;
         }
     }
     try std.testing.expect(surviving_scenery > 50);
@@ -296,7 +296,7 @@ fn expectSame(actual: Snapshot, expected: Snapshot) !void {
 }
 
 fn expectProjectedCenter(image: Snapshot, camera: *const Camera, instance: cargo.GPU_Instance) !void {
-    try std.testing.expect(image.depth[try projectedCenterIndex(image, camera, instance)] < 1);
+    try std.testing.expect(image.depth[try projectedCenterIndex(image, camera, instance)] > 0);
 }
 
 fn projectedCenterIndex(image: Snapshot, camera: *const Camera, instance: cargo.GPU_Instance) !usize {
@@ -314,7 +314,7 @@ const Options = struct {
     reference_values: []const blueprint.Instance = &.{},
     miniature_ids: []const blueprint.ChunkId = &.{},
     selection_start: ?u32 = null,
-    clear_depth: f32 = 1,
+    clear_depth: f32 = 0,
     cargo_first: bool = false,
 };
 
@@ -399,7 +399,7 @@ const Snapshot = struct {
     fn coverage(self: Snapshot) usize {
         var count: usize = 0;
         for (self.depth) |depth| {
-            if (depth < 1) count += 1;
+            if (depth > 0) count += 1;
         }
         return count;
     }
@@ -453,7 +453,7 @@ fn checkTravelSamples(fixture: *Fixture, world: *const WorldLayout, directory: ?
         const frame = try fixture.capture(&camera, .{ .scenery_values = scenery.items, .selection_start = selected_start, .cargo_values = &instances });
         errdefer frame.deinit();
         const center_pixel = try projectedCenterIndex(frame, &camera, instances[0]);
-        try std.testing.expect(frame.depth[center_pixel] < backdrop.depth[center_pixel]);
+        try std.testing.expect(frame.depth[center_pixel] > backdrop.depth[center_pixel]);
         if (directory) |path| try frame.write(path, name);
         // The renderer preserves a supplied destination throughout mount hold.
         // Client tests independently exercise actual Flight.pointAt phase laws.

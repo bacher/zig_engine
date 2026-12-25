@@ -105,7 +105,7 @@ Voxels use a separate residency loop, chunk visibility index, and directional fa
 
 Player-facing interface text is written in English. User-generated names retain their original text.
 
-The camera uses a right-handed view with engine Z as up. Its current projection is a 45-degree vertical field of view, near distance 0.01, and far distance 200. Aspect ratio changes rebuild projection matrices.
+The camera uses a right-handed view with engine Z as up. Its current projection is a 45-degree vertical field of view, near distance 0.01, and an infinite far plane. Aspect ratio changes rebuild projection matrices.
 
 The default scene has a spectator controller:
 

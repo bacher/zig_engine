@@ -88,11 +88,11 @@ pub fn check(device: wgpu.Device, mapping: *Mapping) !void {
         const stroke = zmath.Vec{ @floatFromInt(side), @floatFromInt(side), outline.width_pixels, 63 };
         for ([_]enum { visible, distant, occluded, near_clipped, perspective_near, behind }{ .visible, .distant, .occluded, .near_clipped, .perspective_near, .behind }) |case| {
             var transform = zmath.identity();
-            transform[2][2] = 0.1;
+            transform[2][2] = -0.1;
             transform[3] = .{ -0.5, -0.5, switch (case) {
                 .visible, .distant, .occluded => 0.5,
-                .near_clipped, .perspective_near => -0.05,
-                .behind => -1,
+                .near_clipped, .perspective_near => 1.05,
+                .behind => 2,
             }, 1 };
             if (case == .distant) {
                 transform[0][0] = 0.5;
@@ -101,11 +101,11 @@ pub fn check(device: wgpu.Device, mapping: *Mapping) !void {
                 transform[3][1] = -0.25;
             }
             if (case == .perspective_near) {
-                transform = @import("utils.zig").matMul(zmath.perspectiveFovRh(std.math.pi / 2.0, 1, 0.1, 10), zmath.translation(-0.1, -0.1, -0.3));
+                transform = @import("utils.zig").matMul(@import("projection.zig").perspective(std.math.pi / 2.0, 1, 0.1), zmath.translation(-0.1, -0.1, -0.3));
             }
             const data = outline.GPU_Instance{ .clip_from_block = GPU_Mat.init(transform), .block_from_clip = GPU_Mat.init(zmath.inverse(transform)), .stroke = stroke };
             queue.writeBuffer(instance_buffer, instance_offsets.target, outline.GPU_Instance, &.{data});
-            const clear_depth: f32 = if (case == .occluded) 0.25 else if (case == .perspective_near) 1 else 0.5;
+            const clear_depth: f32 = if (case == .occluded) 0.75 else if (case == .perspective_near) 0 else 0.5;
             const encoder = device.createCommandEncoder(null);
             defer encoder.release();
             const attachments = [_]wgpu.RenderPassColorAttachment{.{ .view = color_view, .load_op = .clear, .store_op = .store, .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 1 } }};
@@ -190,8 +190,8 @@ fn checkInstancedBatch(gctx: *zgpu.GraphicsContext, layout: outline.BindGroupLay
         var transform = zmath.identity();
         transform[0][0] = 0.13;
         transform[1][1] = 0.13;
-        transform[2] = .{ 0.025, 0.025, 0.1, 0 };
-        transform[3] = .{ -0.85 + @as(f32, @floatFromInt(index % 8)) * 0.2, -0.85 + @as(f32, @floatFromInt(index / 8)) * 0.2, if (index % 3 == 0) 0.8 else 0.3, 1 };
+        transform[2] = .{ 0.025, 0.025, -0.1, 0 };
+        transform[3] = .{ -0.85 + @as(f32, @floatFromInt(index % 8)) * 0.2, -0.85 + @as(f32, @floatFromInt(index / 8)) * 0.2, if (index % 3 == 0) 0.2 else 0.7, 1 };
         instance.* = .{
             .clip_from_block = GPU_Mat.init(transform),
             .block_from_clip = GPU_Mat.init(zmath.inverse(transform)),
@@ -203,7 +203,7 @@ fn checkInstancedBatch(gctx: *zgpu.GraphicsContext, layout: outline.BindGroupLay
     for ([_]u32{ 20, 34, outline.instance_capacity }) |count| for ([_]bool{ false, true }) |focus_hidden| {
         const last = instances[count - 1];
         instances[count - 1].color = .{ 0, 1, 0, 1 };
-        instances[count - 1].clip_from_block.columns[3][2] = if (focus_hidden) 0.8 else 0.3;
+        instances[count - 1].clip_from_block.columns[3][2] = if (focus_hidden) 0.2 else 0.7;
         instances[count - 1].block_from_clip = GPU_Mat.init(zmath.inverse(@as(zmath.Mat, instances[count - 1].clip_from_block.toMath())));
         queue.writeBuffer(storage, 0, outline.GPU_Instance, instances[0..count]);
         instances[count - 1] = last;
@@ -211,7 +211,7 @@ fn checkInstancedBatch(gctx: *zgpu.GraphicsContext, layout: outline.BindGroupLay
             const encoder = device.createCommandEncoder(null);
             defer encoder.release();
             const attachments = [_]wgpu.RenderPassColorAttachment{.{ .view = color_view, .load_op = .clear, .store_op = .store, .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 1 } }};
-            const pass = encoder.beginRenderPass(.{ .color_attachments = &attachments, .color_attachment_count = attachments.len, .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = 0.65 } });
+            const pass = encoder.beginRenderPass(.{ .color_attachments = &attachments, .color_attachment_count = attachments.len, .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = 0.35 } });
             defer pass.release();
             if (batched) {
                 outline.drawBatch(pass, hidden_pipeline.pipeline_gpu, visible_pipeline, bind_group, 0, count - 1, count);
@@ -245,7 +245,7 @@ fn checkInstancedBatch(gctx: *zgpu.GraphicsContext, layout: outline.BindGroupLay
         }
         try std.testing.expect(colored > count * 10);
         try std.testing.expectEqual(!focus_hidden, green > 0);
-        for (depths) |stored| try std.testing.expectEqual(@as(f32, 0.65), stored);
+        for (depths) |stored| try std.testing.expectEqual(@as(f32, 0.35), stored);
     };
 }
 
@@ -274,7 +274,7 @@ fn checkHints(gctx: *zgpu.GraphicsContext, layouts: *const layouts_module.BindGr
     defer readback.release();
     for ([_]enum { visible, hidden, overlap_visible_first, overlap_hidden_first }{ .visible, .hidden, .overlap_visible_first, .overlap_hidden_first }) |case| {
         const overlap = case == .overlap_visible_first or case == .overlap_hidden_first;
-        const clear_depth: f32 = if (overlap) 0.65 else if (case == .visible) 1 else 0.25;
+        const clear_depth: f32 = if (overlap) 0.35 else if (case == .visible) 0 else 0.75;
         const encoder = device.createCommandEncoder(null);
         defer encoder.release();
         const attachments = [_]wgpu.RenderPassColorAttachment{.{ .view = color_view, .load_op = .clear, .store_op = .store, .clear_value = .{ .r = 0.2, .g = 0.4, .b = 0.6, .a = 1 } }};
@@ -289,8 +289,8 @@ fn checkHints(gctx: *zgpu.GraphicsContext, layouts: *const layouts_module.BindGr
             var transform = zmath.identity();
             transform[0][0] = 0.5;
             transform[1][1] = 0.5;
-            transform[2] = .{ 0.1, 0.1, 0.1, 0 };
-            transform[3] = .{ if (index == 0 or overlap) -0.7 else 0.1, -0.3, if (index == 1 and overlap) 0.8 else 0.5, 1 };
+            transform[2] = .{ 0.1, 0.1, -0.1, 0 };
+            transform[3] = .{ if (index == 0 or overlap) -0.7 else 0.1, -0.3, if (index == 1 and overlap) 0.2 else 0.5, 1 };
             instances[index] = .{
                 .clip_from_block = GPU_Mat.init(transform),
                 .block_from_clip = GPU_Mat.init(zmath.inverse(transform)),
@@ -318,7 +318,7 @@ fn checkHints(gctx: *zgpu.GraphicsContext, layouts: *const layouts_module.BindGr
         for (depths) |stored_depth| try std.testing.expectEqual(clear_depth, stored_depth);
         // The overlap probe must blend faint cyan BEFORE bright orange, regardless
         // of cell order. Interleaved draws produce a different, cyan-tinted stroke.
-        const expected = if (overlap) [_][4]u8{ .{ 149, 126, 84, 255 }, .{ 51, 102, 153, 255 } } else if (clear_depth == 1) [_][4]u8{ .{ 153, 115, 77, 255 }, .{ 26, 179, 204, 255 } } else [_][4]u8{ .{ 82, 106, 130, 255 }, .{ 43, 125, 168, 255 } };
+        const expected = if (overlap) [_][4]u8{ .{ 149, 126, 84, 255 }, .{ 51, 102, 153, 255 } } else if (clear_depth == 0) [_][4]u8{ .{ 153, 115, 77, 255 }, .{ 26, 179, 204, 255 } } else [_][4]u8{ .{ 82, 106, 130, 255 }, .{ 43, 125, 168, 255 } };
         for ([_]usize{ 19, 70 }, expected) |x, pixel| {
             inline for (0..4) |channel| {
                 try std.testing.expect(@abs(@as(i16, pixels[64 * side + x][channel]) - pixel[channel]) <= 1);
@@ -361,7 +361,7 @@ fn checkOblique(gctx: *zgpu.GraphicsContext, layouts: *const layouts_module.Bind
         .layout = cube_layout,
         .primitive = .{ .topology = .triangle_list, .cull_mode = .none },
         .vertex = .{ .module = module, .entry_point = "main" },
-        .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .less },
+        .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater },
     });
     defer cube.release();
     const queue = device.getQueue();
@@ -370,14 +370,13 @@ fn checkOblique(gctx: *zgpu.GraphicsContext, layouts: *const layouts_module.Bind
         eye: zmath.Vec,
         focus: zmath.Vec = .{ 0.5, 0.5, 0.5, 1 },
         fov: f32 = std.math.pi / 2.0,
-        far: f32 = 1000,
         grazing: bool = false,
     }{
         .{ .eye = .{ 2.5, -3, 2, 1 } },
         .{ .eye = .{ 3, 0.5, 2, 1 } },
         .{ .eye = .{ -2, 2, -1.5, 1 } },
         .{ .eye = .{ 0.6, -0.5, 3.5, 1 } },
-        .{ .eye = .{ 1.01, -3, 0.5, 1 }, .focus = .{ 1, 0.5, 0.5, 1 }, .fov = std.math.pi / 4.0, .far = 200, .grazing = true },
+        .{ .eye = .{ 1.01, -3, 0.5, 1 }, .focus = .{ 1, 0.5, 0.5, 1 }, .fov = std.math.pi / 4.0, .grazing = true },
     };
     for ([_]u32{ 128, 256 }) |side| {
         const extent = wgpu.Extent3D{ .width = side, .height = side, .depth_or_array_layers = 1 };
@@ -394,7 +393,7 @@ fn checkOblique(gctx: *zgpu.GraphicsContext, layouts: *const layouts_module.Bind
         defer readback.release();
         for (views, 0..) |view, view_index| {
             const eye = view.eye;
-            const transform = utils.matMul(zmath.perspectiveFovRh(view.fov, 1, 0.01, view.far), zmath.lookAtRh(eye, view.focus, .{ 0, 0, 1, 0 }));
+            const transform = utils.matMul(@import("projection.zig").perspective(view.fov, 1, 0.01), zmath.lookAtRh(eye, view.focus, .{ 0, 0, 1, 0 }));
             const mask = outline.faceMask(.{ eye[0], eye[1], eye[2] });
             const data = outline.GPU_Instance{
                 .clip_from_block = GPU_Mat.init(transform),
@@ -434,7 +433,7 @@ fn checkOblique(gctx: *zgpu.GraphicsContext, layouts: *const layouts_module.Bind
                 const scene = encoder.beginRenderPass(.{
                     .color_attachments = null,
                     .color_attachment_count = 0,
-                    .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = 1 },
+                    .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = 0 },
                 });
                 defer scene.release();
                 if (case != .depth_free) {
@@ -571,16 +570,16 @@ fn checkPartialOcclusion(pixels: []const [4]u8, target_only: []const [4]u8, bloc
         if (isBright(pixel, occupied_overlay)) visible_stroke += 1;
         const x: f32 = @floatFromInt(index % side);
         const y: f32 = @floatFromInt(index / side);
-        const xy = zmath.Vec{ 2 * (x + 0.5) / size - 1, 1 - 2 * (y + 0.5) / size, 0, 1 };
+        const xy = zmath.Vec{ 2 * (x + 0.5) / size - 1, 1 - 2 * (y + 0.5) / size, 1, 1 };
         const near_h = utils.matApply(block_from_clip, xy);
-        const far_h = utils.matApply(block_from_clip, .{ xy[0], xy[1], 1, 1 });
+        const far_h = utils.matApply(block_from_clip, .{ xy[0], xy[1], 0, 1 });
         const origin = near_h / @as(zmath.Vec, @splat(near_h[3]));
-        const direction = far_h / @as(zmath.Vec, @splat(far_h[3])) - origin;
+        const direction = far_h - origin * @as(zmath.Vec, @splat(far_h[3]));
         const t = (-1 - origin[1]) / direction[1];
         const front = origin + direction * @as(zmath.Vec, @splat(t));
         // Exclude rasterization boundaries: these samples lie strictly inside
         // the foreground voxel's nearer y=-1 face, not its coplanar side face.
-        if (t < 0 or t > 1 or front[0] <= 0.001 or front[0] >= 0.999 or front[2] <= 0.001 or front[2] >= 0.999) continue;
+        if (t < 0 or front[0] <= 0.001 or front[0] >= 0.999 or front[2] <= 0.001 or front[2] >= 0.999) continue;
         front_face_probes += 1;
         if (isBright(target_pixel, occupied_overlay)) covered_stroke += 1;
         if (isBright(pixel, occupied_overlay)) leaked += 1;

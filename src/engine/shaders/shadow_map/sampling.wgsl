@@ -48,8 +48,11 @@ fn shadowFactor(
         return select(1.0, 0.5, shadow_map_layer_1_depth + 0.008 < position_light_clip_1.z / position_light_clip_1.w);
     }
 
-    // The widest cascade covers the camera frustum and is the fallback.
-    // but maybe it still makes sense to check the position_light_clip_0.z to be in (0,1) interval.
+    // The camera can see beyond the last finite shadow cascade.
+    if (any(abs(position_light_clip_0.xy) > vec2f(1)) ||
+        position_light_clip_0.z < 0 || position_light_clip_0.z > 1) {
+        return 1.0;
+    }
     return select(1.0, 0.5, shadow_map_layer_0_depth + 0.02 < position_light_clip_0.z / position_light_clip_0.w);
 }
 

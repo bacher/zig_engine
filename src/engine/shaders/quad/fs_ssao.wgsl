@@ -57,10 +57,11 @@ fn reconstructViewSpacePosition(clip_space_xy_pos: vec2f, depth: f32) -> vec3f {
     view_space_normal = (view_space_normal - 0.5) * 2.0; // => [0, 1, 0]
 
     var depth = textureSampleLevel(depth_texture, depth_sampler, uv, 0).r;
+    if (depth == 0) { return 1.0; }
     let view_space_pos = reconstructViewSpacePosition(uvToClipSpacePos(uv), depth);
 
     // (debug) to see depth texture:
-    // let c = sqrt(sqrt(sqrt(1.0 - depth)));
+    // let c = sqrt(sqrt(sqrt(depth)));
     // return vec4f(c, 0, 0, 1.0);
 
     // (debug) to see view space position z:
@@ -94,6 +95,7 @@ fn reconstructViewSpacePosition(clip_space_xy_pos: vec2f, depth: f32) -> vec3f {
         var sample_uv = clipSpaceToUv(clip_space_offset.xy);
         let sample_depth = textureSampleLevel(depth_texture, depth_sampler, sample_uv, 0).r;
 
+        if (sample_depth == 0) { continue; }
         let view_space_real_pos = reconstructViewSpacePosition(clip_space_offset.xy, sample_depth);
 
         let delta = view_space_real_pos.z - view_space_sample_pos.z;

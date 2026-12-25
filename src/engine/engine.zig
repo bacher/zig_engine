@@ -1007,7 +1007,7 @@ pub const Engine = struct {
                     .view = engine.depth_texture.view,
                     .depth_load_op = .clear,
                     .depth_store_op = .store,
-                    .depth_clear_value = 1.0,
+                    .depth_clear_value = 0.0,
                 };
                 const render_pass_info = wgpu.RenderPassDescriptor{
                     .color_attachments = &color_attachments,
@@ -1076,7 +1076,7 @@ pub const Engine = struct {
                 //     .view = engine.depth_texture.view,
                 //     .depth_load_op = .clear,
                 //     .depth_store_op = .store,
-                //     .depth_clear_value = 1.0,
+                //     .depth_clear_value = 0.0,
                 // };
                 const render_pass_info = wgpu.RenderPassDescriptor{
                     .color_attachments = &color_attachments,
@@ -1176,7 +1176,7 @@ pub const Engine = struct {
                     .depth_stencil_attachment = &.{
                         .view = engine.depth_texture.view,
                         .depth_load_op = .clear,
-                        .depth_clear_value = 1,
+                        .depth_clear_value = 0,
                         .depth_store_op = .discard,
                     },
                 });

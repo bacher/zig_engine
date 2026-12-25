@@ -12,7 +12,7 @@ const side = 128;
 const pixels = side * side;
 const bytes = pixels * 4;
 const background = [4]u8{ 32, 64, 96, 255 };
-const Case = enum { cube_front, cube_top, cube_hidden, cube_shadowed, cube_seam, packaging_front, packaging_inside, packaging_top, pallet_top, road_top, cargo_pallet_top, marker, stopped_marker, cube_oblique, road_oblique, cargo_pallet_oblique, marker_oblique, stopped_oblique, mixed_batch, crate_full_side, crate_low_side, crate_low_top, shadow_pallet, shadow_front, shadow_inside, shadow_top, shadow_crate_top };
+const Case = enum { cube_front, cube_top, cube_hidden, cube_shadowed, cube_outside_cascades, cube_widest_only, cube_seam, packaging_front, packaging_inside, packaging_top, pallet_top, road_top, cargo_pallet_top, marker, stopped_marker, cube_oblique, road_oblique, cargo_pallet_oblique, marker_oblique, stopped_oblique, mixed_batch, crate_full_side, crate_low_side, crate_low_top, shadow_pallet, shadow_front, shadow_inside, shadow_top, shadow_crate_top };
 const cases = std.enums.values(Case);
 
 pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
@@ -103,7 +103,8 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     light_matrix[1][1] = 0;
     light_matrix[2][2] = 0;
     light_matrix[3][2] = 0.5;
-    gctx.queue.writeBuffer(light_buffer, 0, zmath.Mat, &.{ light_matrix, light_matrix, light_matrix });
+    var outside = light_matrix;
+    outside[3][0] = 1.1;
     const light_extent = wgpu.Extent3D{ .width = 1, .height = 1, .depth_or_array_layers = 3 };
     const light_texture = device.createTexture(.{ .size = light_extent, .format = .r32_float, .usage = .{ .texture_binding = true, .copy_dst = true } });
     defer light_texture.release();
@@ -172,12 +173,21 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
         }
         if (case == .mixed_batch) matrix[0][0] = 0.8;
         gctx.queue.writeBuffer(origin_buffer, 0, [4]i32, &.{camera_chunk});
+        if (!shadow) {
+            for (&matrix) |*row| row[2] = row[3] - row[2];
+        }
         gctx.queue.writeBuffer(clip_buffer, 0, zmath.Mat, &.{matrix});
-        const light_depth: f32 = if (case == .cube_shadowed) 0 else 1;
+        const narrow = if (case == .cube_outside_cascades or case == .cube_widest_only) outside else light_matrix;
+        const widest = if (case == .cube_outside_cascades) outside else light_matrix;
+        gctx.queue.writeBuffer(light_buffer, 0, zmath.Mat, &.{ widest, narrow, narrow });
+        const light_depth: f32 = switch (case) {
+            .cube_shadowed, .cube_outside_cascades, .cube_widest_only => 0,
+            else => 1,
+        };
         gctx.queue.writeTexture(.{ .texture = light_texture }, .{ .bytes_per_row = 4, .rows_per_image = 1 }, light_extent, f32, &.{ light_depth, light_depth, light_depth });
         var source = cargo.Source{ .chunk = source_chunk, .revision = index + 1 };
         switch (case) {
-            .cube_front, .cube_top, .cube_hidden, .cube_shadowed, .cube_oblique, .cube_seam => source.faces = &faces,
+            .cube_front, .cube_top, .cube_hidden, .cube_shadowed, .cube_outside_cascades, .cube_widest_only, .cube_oblique, .cube_seam => source.faces = &faces,
             .packaging_front, .packaging_inside, .packaging_top, .shadow_front, .shadow_inside, .shadow_top => source.packaging = &.{item},
             .pallet_top, .shadow_pallet => source.pallets = &.{pallet_item},
             .road_top => source.models = &.{item},
@@ -217,7 +227,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
             .{ .view = if (shadow) shadow_view else color_view, .load_op = .clear, .store_op = .store, .clear_value = if (shadow) .{ .r = 1, .g = 1, .b = 1, .a = 1 } else .{ .r = 32.0 / 255.0, .g = 64.0 / 255.0, .b = 96.0 / 255.0, .a = 1 } },
             .{ .view = normal_view, .load_op = .clear, .store_op = .store },
         };
-        const pass = encoder.beginRenderPass(.{ .color_attachments = &color_attachments, .color_attachment_count = if (shadow) 1 else 2, .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = if (case == .cube_hidden) 0.1 else 1 } });
+        const pass = encoder.beginRenderPass(.{ .color_attachments = &color_attachments, .color_attachment_count = if (shadow) 1 else 2, .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = if (shadow) 1 else if (case == .cube_hidden) 0.9 else 0 } });
         defer pass.release();
         pass.setBindGroup(0, scene_binding, &.{ 0, 0, 0, 0, 0 });
         pass.setBindGroup(1, atlas_binding, &.{});
@@ -316,24 +326,26 @@ fn inspect(data: []const u8) !void {
     try std.testing.expect(wood[0] > wood[1] and wood[1] > wood[2]);
     const strap = colorAt(data, .cube_front, 0.5, 0.7);
     try std.testing.expect(strap[0] < 50 and strap[2] < 60);
-    try std.testing.expect(floatAt(data, .cube_front, 0.25, 0.7, true) < 1);
+    try std.testing.expect(floatAt(data, .cube_front, 0.25, 0.7, true) > 0);
     try std.testing.expectEqual(background, colorAt(data, .cube_hidden, 0.25, 0.7));
-    try std.testing.expectApproxEqAbs(@as(f32, 0.1), floatAt(data, .cube_hidden, 0.25, 0.7, true), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9), floatAt(data, .cube_hidden, 0.25, 0.7, true), 1e-5);
     const shaded = colorAt(data, .cube_shadowed, 0.25, 0.7);
+    try std.testing.expectEqual(resource, colorAt(data, .cube_outside_cascades, 0.25, 0.7));
+    try std.testing.expectEqual(shaded, colorAt(data, .cube_widest_only, 0.25, 0.7));
     for (0..3) |axis| try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(resource[axis])) / 2, @as(f32, @floatFromInt(shaded[axis])), 1);
     for ([_]Case{ .packaging_front, .packaging_inside }) |case| {
         try std.testing.expectEqual(background, colorAt(data, case, 0.25, 0.7));
-        try std.testing.expectEqual(@as(f32, 1), floatAt(data, case, 0.25, 0.7, true));
-        try std.testing.expect(floatAt(data, case, 0.5, 0.7, true) < 1);
+        try std.testing.expectEqual(@as(f32, 0), floatAt(data, case, 0.25, 0.7, true));
+        try std.testing.expect(floatAt(data, case, 0.5, 0.7, true) > 0);
         try std.testing.expectEqual(strap, colorAt(data, case, 0.5, 0.7));
     }
     try std.testing.expectEqual(background, colorAt(data, .packaging_top, 0.3, 0.185));
-    try std.testing.expect(floatAt(data, .packaging_top, 0.5, 0.8, true) < 1);
+    try std.testing.expect(floatAt(data, .packaging_top, 0.5, 0.8, true) > 0);
     try std.testing.expectEqual(background, colorAt(data, .pallet_top, 0.3, 0.185));
-    try std.testing.expect(floatAt(data, .pallet_top, 0.3, 0.08, true) < 1);
-    try std.testing.expect(floatAt(data, .road_top, 0.3, 0.3, true) < 0.5);
-    try std.testing.expect(floatAt(data, .cargo_pallet_top, 0.3, 0.12, true) < 1);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.8 - 0.59 * 0.5), floatAt(data, .cargo_pallet_top, 0.3, 0.12, true), 1e-5);
+    try std.testing.expect(floatAt(data, .pallet_top, 0.3, 0.08, true) > 0);
+    try std.testing.expect(floatAt(data, .road_top, 0.3, 0.3, true) > 0.5);
+    try std.testing.expect(floatAt(data, .cargo_pallet_top, 0.3, 0.12, true) > 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2 + 0.59 * 0.5), floatAt(data, .cargo_pallet_top, 0.3, 0.12, true), 1e-5);
     // Centered90% cargo pallet is floating at its original model's scaled z.
     try std.testing.expectEqual(background, colorAt(data, .cargo_pallet_top, 0.025, 0.08));
     const icon = colorAt(data, .marker, 0.5, 0.5);
@@ -342,8 +354,8 @@ fn inspect(data: []const u8) !void {
     try std.testing.expect(stopped[0] > 180 and stopped[1] < 30);
     const stopped_background = colorAt(data, .stopped_marker, 0.38, 0.45);
     try std.testing.expect(stopped_background[0] > stopped_background[2]);
-    try std.testing.expect(floatAt(data, .mixed_batch, 0.15, 0.5, true) < 1);
-    try std.testing.expect(floatAt(data, .mixed_batch, 0.65, 0.56, true) < 1);
+    try std.testing.expect(floatAt(data, .mixed_batch, 0.15, 0.5, true) > 0);
+    try std.testing.expect(floatAt(data, .mixed_batch, 0.65, 0.56, true) > 0);
     for ([_]Case{ .shadow_front, .shadow_inside }) |case| {
         try std.testing.expectEqual(@as(f32, 1), floatAt(data, case, 0.25, 0.7, false));
         try std.testing.expect(floatAt(data, case, 0.5, 0.7, false) < 1);

@@ -22,9 +22,7 @@ pub fn createDebugTexturePipeline(
     const fs_module = zgpu.createWgslShaderModule(gctx.device, wgsl_fs, "fs");
     defer fs_module.release();
 
-    const color_targets = [_]wgpu.ColorTargetState{.{
-        .format = zgpu.GraphicsContext.swapchain_format,
-    }};
+    const color_targets = @import("_first_pass_color_targets.zig").first_pass_color_targets;
 
     const pipeline_descriptor = wgpu.RenderPipelineDescriptor{
         .label = "debug_texture_pipeline",
@@ -35,8 +33,9 @@ pub fn createDebugTexturePipeline(
         },
         .depth_stencil = &wgpu.DepthStencilState{
             .format = .depth32_float,
-            .depth_write_enabled = true,
-            .depth_compare = .less,
+            // The inset is in screen space. Preserve scene depth for SSAO and overlays.
+            .depth_write_enabled = false,
+            .depth_compare = .always,
         },
         .vertex = wgpu.VertexState{
             .module = vs_module,
