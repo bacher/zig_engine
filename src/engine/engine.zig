@@ -901,6 +901,7 @@ pub const Engine = struct {
                             shadow_map_pass.end();
                             shadow_map_pass.release();
                         }
+                        shadow_map_pass.setViewport(0, 0, ShadowMapTexture.resolution, ShadowMapTexture.resolution, 0, cascade.depth_scale);
 
                         shadow_map_pass.setPipeline(scene.pipelines.shadow_map.pipeline_gpu);
 
@@ -1474,12 +1475,15 @@ pub const Engine = struct {
     pub fn drawTextureDebugScreen(engine: *Engine, pass: wgpu.RenderPassEncoder) void {
         pass.setPipeline(engine.pipelines.debug_texture.pipeline_gpu);
 
-        const aspect_ratio_uniform = engine.gctx.uniformsAllocate(f32, 1);
-
-        aspect_ratio_uniform.slice[0] = engine.aspect_ratio;
+        const debug_uniform = engine.gctx.uniformsAllocate([2]f32, 1);
+        var depth_scale: f32 = 1;
+        if (engine.active_scene) |scene| {
+            if (scene.directional_light) |*light| depth_scale = light.cascades[0].depth_scale;
+        }
+        debug_uniform.slice[0] = .{ engine.aspect_ratio, depth_scale };
 
         pass.setBindGroup(0, engine.bind_group_debug_shadow_map_texture.wgpu_bind_group, &.{
-            aspect_ratio_uniform.offset,
+            debug_uniform.offset,
         });
 
         // drawing 6 vertices for fullscreen quad

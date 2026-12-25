@@ -24,10 +24,10 @@ pub const DebugTextureBindGroupLayout = struct {
                 .{ .fragment = true },
                 .non_filtering,
             ),
-            // screen aspect ratio
+            // screen aspect ratio and shadow viewport depth scale
             zgpu.bufferEntry(
                 2,
-                .{ .vertex = true },
+                .{ .vertex = true, .fragment = true },
                 .uniform,
                 true,
                 0,
@@ -47,7 +47,7 @@ pub const DebugTextureBindGroupLayout = struct {
         bind_group_layout: DebugTextureBindGroupLayout,
         gctx: *zgpu.GraphicsContext,
         sampler: zgpu.SamplerHandle,
-        color_texture_view_handle: zgpu.TextureViewHandle,
+        depth_texture_view_handle: zgpu.TextureViewHandle,
     ) BindGroup {
         const bind_group_handle = gctx.createBindGroup(
             bind_group_layout.bind_group_layout_handle,
@@ -55,7 +55,7 @@ pub const DebugTextureBindGroupLayout = struct {
                 // texture
                 .{
                     .binding = 0,
-                    .texture_view_handle = color_texture_view_handle,
+                    .texture_view_handle = depth_texture_view_handle,
                 },
 
                 // sampler
@@ -64,12 +64,12 @@ pub const DebugTextureBindGroupLayout = struct {
                     .sampler_handle = sampler,
                 },
 
-                // screen aspect ratio
+                // screen aspect ratio and shadow viewport depth scale
                 .{
                     .binding = 2,
                     .buffer_handle = gctx.uniforms.buffer,
                     .offset = 0,
-                    .size = @sizeOf(f32),
+                    .size = @sizeOf([2]f32),
                 },
             },
         );

@@ -309,11 +309,11 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
         defer encoder.release();
         const debug_inset = count == threshold + 2;
         if (debug_inset) {
-            for (engine.shadow_map_texture.layers_views, [_]f32{ 0.25, 0.5, 1 }) |layer, stored_depth| {
+            for (engine.shadow_map_texture.layers_views, scene.directional_light.?.cascades, [_]f32{ 0.25, 0.5, 1 }) |layer, cascade, clip_depth| {
                 const shadow_pass = encoder.beginRenderPass(.{
                     .color_attachments = null,
                     .color_attachment_count = 0,
-                    .depth_stencil_attachment = &.{ .view = layer.view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = stored_depth },
+                    .depth_stencil_attachment = &.{ .view = layer.view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = clip_depth * cascade.depth_scale },
                 });
                 shadow_pass.end();
                 shadow_pass.release();

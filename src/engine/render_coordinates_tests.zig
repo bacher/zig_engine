@@ -192,32 +192,42 @@ test "rotating the camera preserves cascade scale and texel alignment with full 
     }
 }
 
-test "wide cascade receiver bias stays at six meters when camera yaw changes light depth" {
-    var camera = Camera.init(&layout, 16.0 / 9.0);
+test "shadow bias stays in texel units across cascade fits, overlap and yaw" {
+    const light_module = @import("light.zig");
+    var camera = Camera.init(&layout, 1);
     var light = DirectionalLight.init(.{ .direction = .{ 1, 0, 0, 0 }, .color = @splat(1), .intensity = 1 });
-    const cascade = &light.cascades[0];
-    const receiver: zmath.Vec = .{ 0, 100, 0, 1 };
-    for ([_]f32{ 0, std.math.pi / 6.0 }, 0..) |yaw, i| {
-        camera.updateView(zmath.rotationY(yaw));
-        light.applyCameraFrustum(cascade, &camera);
-        const depth_per_meter = @abs(cascade.clip_from_chunk[0][2]);
-        if (i == 0) {
-            try std.testing.expect(1 / depth_per_meter > 320);
-        } else {
-            try std.testing.expectApproxEqAbs(@as(f32, 300), 1 / depth_per_meter, 0.001);
+    var expanded_depth = false;
+    var minimum_depth = false;
+    for ([_]f32{ 0.01, 16.0 / 9.0, 5 }) |aspect| {
+        camera.updateTargetScreenSize(aspect);
+        for ([_]f32{ 0, std.math.pi / 6.0 }) |yaw| {
+            camera.updateView(zmath.rotationY(yaw));
+            for (&light.cascades) |*cascade| {
+                light.applyCameraFrustum(cascade, &camera);
+                const depth_per_meter = @abs(cascade.clip_from_chunk[0][2]);
+                const light_depth = 1 / depth_per_meter;
+                expanded_depth = expanded_depth or light_depth > 320;
+                minimum_depth = minimum_depth or @abs(light_depth - 300) < 0.001;
+                const texel_width = 2 / (@abs(cascade.clip_from_chunk[1][0]) * light_module.shadow_map_resolution);
+                const depth_per_texel = texel_width * depth_per_meter;
+                try std.testing.expectApproxEqAbs(@as(f32, 0.25), cascade.receiver_depth_bias / depth_per_texel, 0.00001);
+                try std.testing.expect(cascade.depth_scale > 0 and cascade.depth_scale <= 1);
+                const stored_depth_per_texel = depth_per_texel * cascade.depth_scale;
+                try std.testing.expectApproxEqAbs(@as(f32, 2), light_module.shadow_depth_bias_clamp / stored_depth_per_texel, 0.00001);
+                const interval = ShadowInterval.forReceivers(@backingInt(cascade.layer));
+                for (camera.getChunkFrustumCorners(interval.near, interval.far)) |receiver| {
+                    const raw = utils.matApply(cascade.clip_from_chunk, receiver);
+                    const biased = utils.matApply(cascade.receiverClipFromChunk(), receiver);
+                    inline for ([_]usize{ 0, 1, 3 }) |axis| try std.testing.expectEqual(raw[axis], biased[axis]);
+                    const stored_depth = raw[2] * cascade.depth_scale;
+                    const rounding_texels = 2 * std.math.floatEps(f32) * cascade.depth_scale / stored_depth_per_texel;
+                    try std.testing.expectApproxEqAbs(@as(f32, 0.25), (stored_depth - biased[2]) / stored_depth_per_texel, rounding_texels);
+                    try std.testing.expect(stored_depth + light_module.shadow_depth_bias_clamp < cascade.depth_scale);
+                }
+            }
         }
-        const unmodified = utils.matApply(cascade.clip_from_chunk, receiver);
-        const biased = utils.matApply(cascade.receiverClipFromChunk(), receiver);
-        try std.testing.expectEqual(unmodified[0], biased[0]);
-        try std.testing.expectEqual(unmodified[1], biased[1]);
-        try std.testing.expectEqual(unmodified[3], biased[3]);
-        try std.testing.expectApproxEqAbs(@as(f32, 6), (unmodified[2] - biased[2]) / depth_per_meter, 0.0001);
-
-        const casts = utils.matApply(cascade.clip_from_chunk, .{ -6.3, 100, 0, 1 });
-        const within_bias = utils.matApply(cascade.clip_from_chunk, .{ -5.7, 100, 0, 1 });
-        try std.testing.expect(casts[2] < biased[2]);
-        try std.testing.expect(within_bias[2] >= biased[2]);
     }
+    try std.testing.expect(expanded_depth and minimum_depth);
 }
 
 test "distant translation preserves camera projection and shadow precision" {

@@ -11,7 +11,8 @@ const WorldLayout = @import("world_layout.zig").WorldLayout;
 const shadow_cascades = @import("shadow_cascades.zig");
 const ShadowInterval = shadow_cascades.Interval;
 const Camera = @import("camera.zig").Camera;
-const DirectionalLight = @import("light.zig").DirectionalLight;
+const light_module = @import("light.zig");
+const DirectionalLight = light_module.DirectionalLight;
 const side = 128;
 const pixels = side * side;
 const bytes = pixels * 4;
@@ -72,6 +73,12 @@ fn shadowProbe(case: Case) ?ShadowProbe {
         .cube_outside_cascades => .{ .view_depth = far.far + 0.01, .layer = null },
         else => null,
     };
+}
+
+fn probeMatrix(fit: light_module.DirectionalLightCascade, projection: zmath.Mat) zmath.Mat {
+    var cascade = fit;
+    cascade.clip_from_chunk = projection;
+    return cascade.receiverClipFromChunk();
 }
 
 const TransitionProbe = struct { view_depth: f32, layer: u8, expected_weight: f32 };
@@ -197,6 +204,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
         probe_camera.updateView(zmath.rotationY(yaw));
         for (&light.cascades) |*cascade| light.applyCameraFrustum(cascade, &probe_camera);
     }
+    const caster_depth_scale = probe_lights[0].cascades[0].depth_scale;
     const light_extent = wgpu.Extent3D{ .width = 2, .height = 1, .depth_or_array_layers = 3 };
     const light_texture = device.createTexture(.{ .size = light_extent, .format = .depth32_float, .usage = .{ .texture_binding = true, .render_attachment = true } });
     defer light_texture.release();
@@ -300,27 +308,34 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
             if (p.layer) |layer| {
                 // Every layer contains the cube. Only the interval-selected
                 // layer straddles its biased receiver depth at the two texels.
-                var cascade = probe_lights[@intFromBool(p.yawed)].cascades[layer];
-                const depth_per_meter = @abs(cascade.clip_from_chunk[0][2]); // Light points along +X.
+                const cascade = probe_lights[@intFromBool(p.yawed)].cascades[layer];
+                // Light points along +X, so the map's U axis is along Y.
+                const texel_width = 2 / (@abs(cascade.clip_from_chunk[1][0]) * light_module.shadow_map_resolution);
+                const depth_per_texel = @abs(cascade.clip_from_chunk[0][2]) * texel_width;
                 // Keep the cube's test UVs and receiver depth while using the
                 // bias from the real cascade fit for this camera angle.
-                cascade.clip_from_chunk = across;
-                light_matrices[layer] = cascade.receiverClipFromChunk();
+                light_matrices[layer] = probeMatrix(cascade, across);
                 light_depths = @splat(.{ 1, 0 });
-                const gaps_meters = [3][2]f32{ .{ 6.3, 5.7 }, .{ 2.7, 2.1 }, .{ 0.9, 0.3 } };
-                for (&light_depths[layer], gaps_meters[layer]) |*sample, gap| sample.* = across[3][2] - gap * depth_per_meter;
+                for (&light_depths[layer], [_]f32{ 0.5, 0.125 }) |*sample, gap| sample.* = (across[3][2] - gap * depth_per_texel) * cascade.depth_scale;
             } else {
                 light_depths = @splat(.{ 0, 0 });
             }
         }
         if (transition) |p| {
-            // The reversed UV shadows the right sample in the next layer.
-            // Its receiver depth would shadow both samples in the current layer.
-            light_matrices[p.layer] = across;
-            light_depths[p.layer] = .{ 0, 0.6 };
+            const cascade = probe_lights[0].cascades[p.layer];
+            light_matrices[p.layer] = probeMatrix(cascade, across);
+            light_depths[p.layer] = .{ 0, 0.6 * cascade.depth_scale };
             if (p.layer > 0) {
-                light_matrices[p.layer - 1] = reversed_across;
-                light_depths[p.layer - 1] = .{ 0.7, 0.9 };
+                const next = probe_lights[0].cascades[p.layer - 1];
+                light_matrices[p.layer - 1] = probeMatrix(next, reversed_across);
+                const current_depth = light_matrices[p.layer][3][2];
+                const next_depth = light_matrices[p.layer - 1][3][2];
+                try std.testing.expect(next_depth < current_depth);
+                const between = (current_depth + next_depth) * 0.5;
+                // The next layer reverses the UV to shadow the right sample.
+                // Reusing either texture layer makes both comparisons agree.
+                light_depths[p.layer][0] = between;
+                light_depths[p.layer - 1] = .{ 0, between };
             }
         }
         gctx.queue.writeBuffer(light_buffer, 0, zmath.Mat, &light_matrices);
@@ -385,6 +400,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
         };
         const pass = encoder.beginRenderPass(.{ .color_attachments = if (shadow) null else &color_attachments, .color_attachment_count = if (shadow) 0 else color_attachments.len, .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = if (shadow) 1 else if (case == .cube_hidden) 0.9 else 0 } });
         defer pass.release();
+        if (shadow) pass.setViewport(0, 0, side, side, 0, caster_depth_scale);
         pass.setBindGroup(0, scene_binding, &.{ 0, 0, 0, 0, 0 });
         pass.setBindGroup(1, atlas_binding, &.{});
         // Match Engine.draw: shadow passes receive scene + atlas only. Binding
@@ -414,7 +430,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     try callbacks.waitForCallback(device, &mapping.done);
     try std.testing.expectEqual(wgpu.BufferMapAsyncStatus.success, mapping.status);
     const results = mapped.getConstMappedRange(u8, 0, mapped_size) orelse return error.NoMappedGpuResults;
-    if (!real_atlas) try inspect(results);
+    if (!real_atlas) try inspect(results, caster_depth_scale);
     if (std.c.getenv("PACKED_RENDER_ARTIFACT_DIR")) |path| try writeArtifacts(std.mem.span(path), results, real_atlas);
     const stats = renderer.stats();
     std.debug.print("Packed GPU cases={d}, draws={d}+{d}shadow, uploads={d}B/{d}calls, moved={d}, GPUcapacity={d}B, CPUcapacity~{d}B\n", .{ case_count, stats.draw_calls, stats.shadow_draw_calls, stats.source_upload_bytes, stats.source_upload_calls, stats.moved_records, stats.gpu_capacity_bytes, stats.cpu_capacity_bytes });
@@ -477,15 +493,15 @@ fn colorAtIndex(data: []const u8, index: usize, x: f32, y: f32) [4]u8 {
 fn depthAt(data: []const u8, case: Case, x: f32, y: f32) f32 {
     return @bitCast(data[@as(usize, @backingInt(case)) * bytes * 2 + bytes + pixel(x, y) * 4 ..][0..4].*);
 }
-fn inspect(data: []const u8) !void {
+fn inspect(data: []const u8, caster_depth_scale: f32) !void {
     const full_side = colorAt(data, .crate_full_side, 0.5, 0.65);
     try std.testing.expect(full_side[1] > @as(u16, full_side[0]) * 2 and full_side[1] > @as(u16, full_side[2]) * 2);
     try std.testing.expectEqual(background, colorAt(data, .crate_low_side, 0.5, 0.65));
     const low_top = colorAt(data, .crate_low_top, 0.5, 0.5);
     try std.testing.expect(low_top[1] > @as(u16, low_top[0]) * 2 and low_top[1] > @as(u16, low_top[2]) * 2);
     // The low fill casts a shadow at z = 0.2 + 0.09 + 0.061 above the pallet.
-    try std.testing.expectApproxEqAbs(@as(f32, 0.8 - 0.5 * 0.351), depthAt(data, .shadow_crate_top, 0.5, 0.5), 1e-5);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.25), depthAt(data, .shadow_cube, 0.25, 0.7), 1e-5);
+    try std.testing.expectApproxEqAbs((0.8 - 0.5 * 0.351) * caster_depth_scale, depthAt(data, .shadow_crate_top, 0.5, 0.5), 1e-5 * caster_depth_scale);
+    try std.testing.expectApproxEqAbs(0.25 * caster_depth_scale, depthAt(data, .shadow_cube, 0.25, 0.7), 1e-5 * caster_depth_scale);
     try std.testing.expectEqual(@as(f32, 1), depthAt(data, .shadow_cube, -0.05, 0.7));
     const resource = colorAt(data, .cube_front, 0.25, 0.7);
     try std.testing.expectEqual(resource, colorAt(data, .cube_seam, 0.25, 0.7));

@@ -9,6 +9,11 @@ const Frustum = @import("frustum.zig").Frustum;
 const Interval = @import("shadow_cascades.zig").Interval;
 
 pub const shadow_map_resolution = 1024;
+// A fixed viewport-space clamp small enough to keep the scaled depth range
+// within [0,1] for our 45-degree vertical FOV and 300 m minimum fit.
+pub const shadow_depth_bias_clamp: f32 = 1.0 / 32768.0;
+const slope_bias_limit_texels = 2;
+const receiver_bias_texels = 0.25;
 
 const CascadeFootprint = struct {
     center_distance: f64,
@@ -66,6 +71,7 @@ pub const DirectionalLightCascade = struct {
     layer: DirectLightLayer,
     clip_from_chunk: zmath.Mat = undefined,
     receiver_depth_bias: f32 = undefined,
+    depth_scale: f32 = 1,
     // Cascades are anchored at the camera chunk. Forward and shadow passes
     // must use this same origin when projecting their vertices.
     chunk: @import("world_math.zig").ChunkCoords = @splat(0),
@@ -73,9 +79,10 @@ pub const DirectionalLightCascade = struct {
     caster_frustum: Frustum = undefined,
 
     pub fn receiverClipFromChunk(cascade: *const DirectionalLightCascade) zmath.Mat {
-        // Light clip W is 1. Adjust only the receiver depth used for sampling.
+        // Light clip W is 1. Match the shadow viewport's stored depth range.
         var clip = cascade.clip_from_chunk;
         clip[3][2] -= cascade.receiver_depth_bias;
+        for (&clip) |*column| column[2] *= cascade.depth_scale;
         return clip;
     }
 
@@ -129,18 +136,16 @@ pub const DirectionalLight = struct {
 
         const footprint = CascadeFootprint.init(camera.clip_from_view, interval);
         const center = footprint.snappedCenter(camera, look_to);
+        const texel_width = footprint.width / shadow_map_resolution;
+        const max_slope_bias = slope_bias_limit_texels * texel_width;
         // Keep room for casters toward the light even when an oblique or
         // wide slice occupies most of the usual 300 m depth range.
         const depth_pad = @max(0.001, 64 * std.math.floatEps(f32) * @max(@abs(lo[2]), @abs(hi[2])));
-        const far_z = lo[2] - depth_pad;
+        // Reserve depth for the full positive slope bias at the far receiver.
+        const far_z = lo[2] - max_slope_bias - depth_pad;
         const depth = @max(min_light_depth, hi[2] - far_z + caster_headroom + depth_pad);
-        // Preserve the physical offsets from the original 300 m depth range.
-        const bias_meters: f32 = switch (cascade.layer) {
-            .layer_0 => 6.0,
-            .layer_1 => 2.4,
-            .layer_2 => 0.6,
-        };
-        cascade.receiver_depth_bias = bias_meters / depth;
+        cascade.receiver_depth_bias = receiver_bias_texels * texel_width / depth;
+        cascade.depth_scale = shadow_depth_bias_clamp / (max_slope_bias / depth);
         const clip_from_view = zmath.orthographicRh(footprint.width, footprint.width, 0, depth);
         const move_mat = zmath.translation(-center[0], -center[1], -(far_z + depth));
         cascade.clip_from_chunk = utils.matMul(utils.matMul(clip_from_view, move_mat), look_to);
