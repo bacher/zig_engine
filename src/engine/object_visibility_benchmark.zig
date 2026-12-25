@@ -89,7 +89,7 @@ fn makeViews(layout: *const WorldLayout, shape: Shape, teleport: bool) Views {
         var light = Light.init(.{ .direction = .{ 0.5, 0.5, -1, 0 }, .color = @splat(1), .intensity = 1 });
         for (&light.cascades, set[1..]) |*cascade, *view| {
             light.applyCameraFrustum(cascade, &camera);
-            view.* = View.init(layout, cascade.chunk, cascade.clip_from_chunk);
+            view.* = cascade.casterView(layout);
         }
     }
     return views;
@@ -232,6 +232,8 @@ fn benchMutation(init: std.process.Init, tree: *Tree, objects: []Object, flat_ob
 pub fn main(init: std.process.Init) !void {
     if (builtin.mode != .fast) return error.UseReleaseFast;
     const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4096, 4096, 8 } });
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 2 and std.mem.eql(u8, args[1], "--shadows")) return benchCasters(init, &layout);
     std.debug.print("object_visibility_benchmark synthetic=true mode={s} arch={s} wrap={any} samples={d} small_scene_threshold={d} node_bytes={d} max_key_bits=131 cpu_queries_only=true\n", .{
         @tagName(builtin.mode), @tagName(builtin.cpu.arch), WorldLayout.wrap_x, samples, Tree.flat_threshold, Tree.node_size,
     });
@@ -272,5 +274,127 @@ pub fn main(init: std.process.Init) !void {
         try benchQueries(init, tree, shape, false);
         try benchQueries(init, tree, shape, true);
         try benchMutation(init, tree, objects, flat_objects, shape);
+    }
+}
+
+// Compare the original full map, production rectangle and an experimental
+// polygon narrow phase on exactly the same camera poses and spatial indexes.
+const CasterMode = enum { full, rect, hull };
+const chunk_visibility = @import("chunk_visibility.zig");
+const ChunkIndex = chunk_visibility.Index(world.ChunkCoords);
+const Footprint = @import("shadow_culling.zig").Footprint;
+const resolution = @import("light.zig").shadow_map_resolution;
+
+const Hull = struct {
+    planes: [12]zm.Vec = undefined,
+    len: usize = 0,
+
+    fn init(polygon: *const Footprint, clip: zm.Mat) Hull {
+        var hull: Hull = .{};
+        const x, const y, _, const w = zm.transpose(clip);
+        var a = polygon.vertices[polygon.len - 1];
+        for (polygon.vertices[0..polygon.len]) |b| {
+            // Counterclockwise polygon. Axis-aligned cuts are already
+            // handled by the rectangle. Expand the rest by one texel.
+            const edge = b - a;
+            if (edge[0] != 0 and edge[1] != 0) {
+                const nx = -edge[1];
+                const ny = edge[0];
+                const d = -nx * a[0] - ny * a[1] + (@abs(nx) + @abs(ny)) * 2 / resolution;
+                hull.planes[hull.len] = x * @as(zm.Vec, @splat(@floatCast(nx))) +
+                    y * @as(zm.Vec, @splat(@floatCast(ny))) + w * @as(zm.Vec, @splat(@floatCast(d)));
+                hull.len += 1;
+            }
+            a = b;
+        }
+        return hull;
+    }
+
+    fn visible(self: *const Hull, lo: zm.Vec, hi: zm.Vec) bool {
+        for (self.planes[0..self.len]) |p| {
+            const positive = @select(f32, p >= @as(zm.Vec, @splat(0)), hi, lo);
+            if (@reduce(.Add, p * positive) < 0) return false;
+        }
+        return true;
+    }
+};
+
+const ShadowPose = struct { camera: Camera, light: Light };
+const Counts = struct { chunks: usize = 0, objects: usize = 0 };
+
+fn measureCasters(tree: *Tree, index: *ChunkIndex, poses: []const ShadowPose, mode: CasterMode) Counts {
+    var total: Counts = .{};
+    for (poses) |*pose| for (&pose.light.cascades) |*cascade| {
+        var view = View.init(tree.layout, cascade.chunk, cascade.clip_from_chunk);
+        var hull: Hull = .{};
+        if (mode != .full) {
+            const polygon = Footprint.init(pose.camera.clip_from_world_chunked, cascade.chunk_from_clip);
+            view.frustum = polygon.casterFrustum(cascade.clip_from_chunk, resolution);
+            if (mode == .hull) hull = Hull.init(&polygon, cascade.clip_from_chunk);
+        }
+        const objects = tree.query(&view, .shadow);
+        const chunks = index.query(&view);
+        if (mode != .hull) {
+            total.objects += objects.len;
+            total.chunks += chunks.len;
+        } else {
+            for (objects) |object| {
+                const box = object.visibility_bounds.?;
+                const offset = view.chunkOffset(box.chunk);
+                total.objects += @intFromBool(hull.visible(box.lo + offset, box.hi + offset));
+            }
+            for (chunks) |coord| {
+                const lo = view.chunkOffset(coord);
+                total.chunks += @intFromBool(hull.visible(lo, lo + zm.Vec{ 32, 32, 32, 0 }));
+            }
+        }
+    };
+    return total;
+}
+
+fn benchCasters(init: std.process.Init, layout: *const WorldLayout) !void {
+    const tree = try Tree.init(init.gpa, layout);
+    defer tree.deinit();
+    const objects = try init.gpa.alloc(Object, 128 * 128);
+    defer init.gpa.free(objects);
+    try tree.reserve(objects.len);
+    for (objects, 0..) |*object, id| {
+        const p: world.Position = .{ @as(f64, @floatFromInt(id % 128)) * 4 - 256, @as(f64, @floatFromInt(id / 128)) * 4 - 256, 1 + @as(f64, @floatFromInt(id % 5)) };
+        object.* = .{ .id = id, .position = p, .visibility_bounds = makeBounds(layout, p) };
+        try tree.addObject(object);
+    }
+    var index: ChunkIndex = .{};
+    defer index.deinit(init.gpa);
+    try index.begin(init.gpa, layout, 32 * 32);
+    for (0..32 * 32) |i| {
+        const coord = layout.origin_chunk + world.ChunkCoords{ @as(i32, @intCast(i % 32)) - 16, @as(i32, @intCast(i / 32)) - 16, -1 };
+        index.add(coord, coord);
+    }
+    index.finish();
+
+    var poses: [24]ShadowPose = undefined;
+    for (&poses, 0..) |*pose, i| {
+        pose.camera = Camera.init(layout, 16.0 / 9.0);
+        pose.camera.updatePosition(.{ 0.25, -4.5, 8 });
+        pose.camera.updateView(utils.matMul(zm.rotationX(0.22), zm.rotationY(@as(f32, @floatFromInt(i)) * std.math.pi / 12)));
+        pose.light = Light.init(.{ .direction = .{ 0.2, 0.3, -1, 0 }, .color = @splat(1), .intensity = 1 });
+        for (&pose.light.cascades) |*cascade| pose.light.applyCameraFrustum(cascade, &pose.camera);
+    }
+    const modes = std.enums.values(CasterMode);
+    var timings: [3][samples]u64 = undefined;
+    var counts: [3]Counts = undefined;
+    for (0..samples + 1) |sample| for (0..modes.len) |offset| {
+        const i = (sample + offset) % modes.len;
+        const start = std.Io.Clock.awake.now(init.io);
+        counts[i] = measureCasters(tree, &index, &poses, modes[i]);
+        const ns = elapsed(init.io, start);
+        if (sample != 0) timings[i][sample - 1] = ns;
+    };
+    for (modes, counts, &timings) |mode, count, *times| {
+        // One exposed 32x32 top surface per terrain chunk, one cube per object.
+        const triangles = count.chunks * 2048 + count.objects * 12;
+        std.debug.print("shadow synthetic wrap={any} mode={s} frames={d} total_chunks={d} total_objects={d} estimated_triangles={d} cpu_us_per_frame={d:.2}\n", .{
+            WorldLayout.wrap_x, @tagName(mode), poses.len, count.chunks, count.objects, triangles, median(times, poses.len) / 1000,
+        });
     }
 }

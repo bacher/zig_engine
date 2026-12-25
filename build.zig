@@ -933,6 +933,7 @@ pub fn build(b: *std.Build) void {
 
     const gpu_test_step = b.step("test-gpu", "Validate world pipelines and coordinate arithmetic for both compiled wrapping modes with headless Dawn");
     const render_test_step = b.step("test-render", "Run CPU coordinate, scene visibility and hierarchy tests for both wrapping modes");
+    const shadow_benchmark_step = b.step("bench-shadow-culling", "Compare full, rectangular and polygon shadow caster queries in ReleaseFast");
     const object_visibility_benchmark_step = b.step("bench-object-visibility", "Compare ReleaseFast flat and sparse ordinary-object visibility for both topologies");
     for (engines) |library| {
         const engine_config = library.root_module.import_table.get("engine_config").?;
@@ -949,6 +950,9 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
+        const shadow_run = b.addRunArtifact(object_visibility_benchmark);
+        shadow_run.addArg("--shadows");
+        shadow_benchmark_step.dependOn(&shadow_run.step);
         object_visibility_benchmark_step.dependOn(&b.addRunArtifact(object_visibility_benchmark).step);
         const render_coordinates_tests = b.addTest(.{
             .filters = test_filters,

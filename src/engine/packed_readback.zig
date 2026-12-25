@@ -235,8 +235,16 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
         // the sampled shadow map while writing it would create a feedback hazard.
         if (!shadow) pass.setBindGroup(2, light_binding, &.{0});
         const draws_before = renderer.stats().draw_calls;
-        renderer.draw(gctx, pass, shadow);
-        if (case == .mixed_batch) try std.testing.expectEqual(@as(u64, 2), renderer.stats().draw_calls - draws_before);
+        const triangles = renderer.draw(gctx, pass, shadow);
+        switch (case) {
+            .cube_front => try std.testing.expectEqual(12, triangles),
+            .shadow_front => try std.testing.expectEqual(cargo.packaging_vertex_count / 3, triangles),
+            .mixed_batch => {
+                try std.testing.expectEqual(@as(u64, 2), renderer.stats().draw_calls - draws_before);
+                try std.testing.expectEqual(2 * (cargo.model_vertex_count + cargo.packaging_vertex_count) / 3, triangles);
+            },
+            else => {},
+        }
         pass.end();
         encoder.copyTextureToBuffer(.{ .texture = if (shadow) shadow_color else color }, .{ .buffer = mapped, .layout = .{ .offset = index * bytes * 2, .bytes_per_row = side * 4, .rows_per_image = side } }, extent);
         encoder.copyTextureToBuffer(.{ .texture = depth, .aspect = .depth_only }, .{ .buffer = mapped, .layout = .{ .offset = index * bytes * 2 + bytes, .bytes_per_row = side * 4, .rows_per_image = side } }, extent);

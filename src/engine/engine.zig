@@ -183,6 +183,11 @@ pub const Engine = struct {
     frame_stats: struct {
         game_objects_drawn_count: u32 = 0,
         shadow_map_pass_time_taken: f32 = 0,
+        shadows: [3]struct {
+            objects: usize = 0,
+            chunk_layers: usize = 0,
+            triangles: u64 = 0,
+        } = @splat(.{}),
         main_pass_time_taken: f32 = 0,
 
         // ---
@@ -620,7 +625,7 @@ pub const Engine = struct {
             const light = if (scene.directional_light) |*light| light else @panic("Configure a directional light with Scene.addDirectionalLight before drawing the scene");
             for (&light.cascades, 0..) |*cascade, pass| {
                 light.applyCameraFrustum(cascade, scene.camera);
-                const view = View.init(scene.layout, cascade.chunk, cascade.clip_from_chunk);
+                const view = cascade.casterView(scene.layout);
                 engine.collectObjectPass(scene, &view, .shadow, &changed);
                 std.debug.assert(engine.temp_buffers.visible_objects_lists_chunks.items.len == pass + 1);
             }
@@ -782,7 +787,7 @@ pub const Engine = struct {
             const view_index: ?u3 = if (dx == 0 or dy == 0 or dz == 0) null else @as(u3, @intFromBool(dx < 0)) << 2 |
                 @as(u3, @intFromBool(dy < 0)) << 1 |
                 @as(u3, @intFromBool(dz < 0));
-            info.drawFaces(pass, view_index);
+            _ = info.drawFaces(pass, view_index);
         }
 
         pass.setPipeline(scene.pipelines.basic.pipeline_gpu);
@@ -810,8 +815,8 @@ pub const Engine = struct {
         pass.setBindGroup(1, engine.bind_group_minecraft_texture.wgpu_bind_group, &.{});
         pass.setBindGroup(2, engine.bind_group_shadow_map.wgpu_bind_group, &.{global_light_clip_matrix_array.offset});
         pass.setBindGroup(3, scene.voxel_bind_group.wgpu_bind_group, &.{});
-        scene.voxel_grid.drawCustomBlocks(pass, visible_chunks);
-        scene.packed_renderer.draw(gctx, pass, false);
+        _ = scene.voxel_grid.drawCustomBlocks(pass, visible_chunks);
+        _ = scene.packed_renderer.draw(gctx, pass, false);
 
         if (DEBUG_SHOW_WIREFRAME_OBJECTS) {
             pass.setPipeline(engine.pipelines.lines.pipeline_gpu);
@@ -912,6 +917,8 @@ pub const Engine = struct {
                         shadow_map_pass.setPipeline(scene.pipelines.shadow_map.pipeline_gpu);
 
                         const potentially_visible_game_objects = engine.temp_buffers.getNextVisibleObjectsChunk();
+                        const stats = &engine.frame_stats.shadows[@backingInt(cascade.layer)];
+                        stats.* = .{ .objects = potentially_visible_game_objects.len };
 
                         const clip_from_chunk_uniform = engine.gctx.uniformsAllocate(zmath.Mat, 1);
                         clip_from_chunk_uniform.slice[0] = cascade.clip_from_chunk;
@@ -960,12 +967,13 @@ pub const Engine = struct {
 
                         shadow_map_pass.setPipeline(scene.pipelines.shadow_map_voxel.pipeline_gpu);
                         shadow_map_pass.setBindGroup(1, scene.voxel_bind_group.wgpu_bind_group, &.{});
-                        const chunk_view = @import("chunk_visibility.zig").View.init(scene.layout, cascade.chunk, cascade.clip_from_chunk);
+                        const chunk_view = cascade.casterView(scene.layout);
                         const visible_chunks = scene.voxel_grid.visibleChunks(&chunk_view);
+                        stats.chunk_layers = visible_chunks.len;
                         for (visible_chunks) |slot| {
                             const chunk = &scene.voxel_grid.chunks.items[slot];
                             const info = chunk.gpu_residence_info orelse continue;
-                            info.drawFaces(shadow_map_pass, null);
+                            stats.triangles += info.drawFaces(shadow_map_pass, null);
                         }
 
                         for (engine.temp_buffers.rest_objects.items) |game_object| {
@@ -979,10 +987,10 @@ pub const Engine = struct {
                             camera_chunk_uniform.offset,
                         });
                         shadow_map_pass.setBindGroup(1, scene.voxel_bind_group.wgpu_bind_group, &.{});
-                        scene.voxel_grid.drawCustomBlocks(shadow_map_pass, visible_chunks);
+                        stats.triangles += scene.voxel_grid.drawCustomBlocks(shadow_map_pass, visible_chunks);
 
                         shadow_map_pass.setBindGroup(1, engine.bind_group_minecraft_texture.wgpu_bind_group, &.{});
-                        scene.packed_renderer.draw(gctx, shadow_map_pass, true);
+                        stats.triangles += scene.packed_renderer.draw(gctx, shadow_map_pass, true);
 
                         engine.temp_buffers.resetDrawingLists();
                     }
@@ -1424,6 +1432,7 @@ pub const Engine = struct {
         cascade: *const DirectionalLightCascade,
         game_object: *GameObject,
     ) void {
+        const stats = &engine.frame_stats.shadows[@backingInt(cascade.layer)];
         switch (game_object.model) {
             .regular_model => |model| {
                 const model_descriptor = model.model_descriptor;
@@ -1440,6 +1449,7 @@ pub const Engine = struct {
                 if (game_object.joints_bind_group) |joints_bind_group| {
                     pass.setBindGroup(1, joints_bind_group.wgpu_bind_group, &.{});
                 }
+                stats.triangles += model_descriptor.index.elements_count / 3;
                 pass.drawIndexed(model.model_descriptor.index.elements_count, 1, 0, 0, game_object.instance_index orelse 0);
             },
             .terrain_height_map_model => |model| {
@@ -1450,16 +1460,19 @@ pub const Engine = struct {
                 time_uniform.slice[0] = @intFromFloat(engine.time * 1000);
                 pass.setPipeline(engine.pipelines.shadow_map_terrain.pipeline_gpu);
                 pass.setBindGroup(0, model.bind_group.wgpu_bind_group, &.{ clip_uniform.offset, time_uniform.offset });
+                stats.triangles += getTerrainHeightMapElementsCountForSide(64) - 2;
                 pass.draw(getTerrainHeightMapElementsCountForSide(64), 1, 0, 0);
             },
             .window_box_model => |window_box_model| {
                 const model_descriptor = window_box_model.model_descriptor;
                 model_descriptor.position.applyVertexBuffer(pass, 0);
+                stats.triangles += model_descriptor.position.elements_count / 3;
                 pass.draw(window_box_model.model_descriptor.position.elements_count, 1, 0, game_object.instance_index orelse 0);
             },
             .primitive_colorized => |primitive_colorized_model| {
                 const model_descriptor = primitive_colorized_model.model_descriptor;
                 model_descriptor.position.applyVertexBuffer(pass, 0);
+                stats.triangles += model_descriptor.position.elements_count / 3;
                 pass.draw(primitive_colorized_model.model_descriptor.position.elements_count, 1, 0, game_object.instance_index orelse 0);
             },
             .skybox_model,

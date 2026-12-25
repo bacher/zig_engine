@@ -357,7 +357,9 @@ pub const Renderer = struct {
     /// Caller supplies scene/atlas groups0..1 and the sampled-light group2 only
     /// for color rendering. All retained sources draw together; there is no
     /// camera-facing index or side grouping.
-    pub fn draw(self: *Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, shadow: bool) void {
+    /// Returns the number of triangles submitted by this pass.
+    pub fn draw(self: *Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, shadow: bool) u64 {
+        var vertices: u64 = 0;
         inline for (batch_names, 0..) |name, i| {
             // Flat advisory icons do not cast shadows onto their own pallet.
             const count: u32 = @intCast(@field(self, name).entries.items.len);
@@ -366,9 +368,11 @@ pub const Renderer = struct {
                 pass.setBindGroup(if (shadow) shadow_source_group else color_source_group, gctx.lookupResource(self.binding).?, &.{});
                 pass.draw(vertex_counts[i], count, 0, 0);
                 if (shadow) self.counters.shadow_draw_calls += 1 else self.counters.draw_calls += 1;
-                self.counters.vertex_invocations += @as(u64, vertex_counts[i]) * count;
+                vertices += @as(u64, vertex_counts[i]) * count;
             }
         }
+        self.counters.vertex_invocations += vertices;
+        return vertices / 3;
     }
 };
 

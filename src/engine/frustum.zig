@@ -24,10 +24,20 @@ pub const Frustum = struct {
     };
 
     pub fn init(clip_from_space: zmath.Mat) Frustum {
+        return initRect(clip_from_space, @splat(-1), @splat(1));
+    }
+
+    /// Restrict CPU visibility to an XY rectangle without changing rasterization.
+    pub fn initRect(clip_from_space: zmath.Mat, lo: @Vector(2, f32), hi: @Vector(2, f32)) Frustum {
         const x, const y, const z, const w = zmath.transpose(clip_from_space);
         // WebGPU clip volume: -w <= x,y <= w and 0 <= z <= w.
         return .{ .planes = .{
-            Plane.init(w, x), Plane.init(w, -x), Plane.init(w, y), Plane.init(w, -y), Plane.init(z, @splat(0)), Plane.init(w, -z),
+            Plane.init(x, w * @as(zmath.Vec, @splat(-lo[0]))),
+            Plane.init(-x, w * @as(zmath.Vec, @splat(hi[0]))),
+            Plane.init(y, w * @as(zmath.Vec, @splat(-lo[1]))),
+            Plane.init(-y, w * @as(zmath.Vec, @splat(hi[1]))),
+            Plane.init(z, @splat(0)),
+            Plane.init(w, -z),
         } };
     }
 
