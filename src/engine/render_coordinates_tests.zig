@@ -192,6 +192,34 @@ test "rotating the camera preserves cascade scale and texel alignment with full 
     }
 }
 
+test "wide cascade receiver bias stays at six meters when camera yaw changes light depth" {
+    var camera = Camera.init(&layout, 16.0 / 9.0);
+    var light = DirectionalLight.init(.{ .direction = .{ 1, 0, 0, 0 }, .color = @splat(1), .intensity = 1 });
+    const cascade = &light.cascades[0];
+    const receiver: zmath.Vec = .{ 0, 100, 0, 1 };
+    for ([_]f32{ 0, std.math.pi / 6.0 }, 0..) |yaw, i| {
+        camera.updateView(zmath.rotationY(yaw));
+        light.applyCameraFrustum(cascade, &camera);
+        const depth_per_meter = @abs(cascade.clip_from_chunk[0][2]);
+        if (i == 0) {
+            try std.testing.expect(1 / depth_per_meter > 320);
+        } else {
+            try std.testing.expectApproxEqAbs(@as(f32, 300), 1 / depth_per_meter, 0.001);
+        }
+        const unmodified = utils.matApply(cascade.clip_from_chunk, receiver);
+        const biased = utils.matApply(cascade.receiverClipFromChunk(), receiver);
+        try std.testing.expectEqual(unmodified[0], biased[0]);
+        try std.testing.expectEqual(unmodified[1], biased[1]);
+        try std.testing.expectEqual(unmodified[3], biased[3]);
+        try std.testing.expectApproxEqAbs(@as(f32, 6), (unmodified[2] - biased[2]) / depth_per_meter, 0.0001);
+
+        const casts = utils.matApply(cascade.clip_from_chunk, .{ -6.3, 100, 0, 1 });
+        const within_bias = utils.matApply(cascade.clip_from_chunk, .{ -5.7, 100, 0, 1 });
+        try std.testing.expect(casts[2] < biased[2]);
+        try std.testing.expect(within_bias[2] >= biased[2]);
+    }
+}
+
 test "distant translation preserves camera projection and shadow precision" {
     var near = Camera.init(&layout, 1.5);
     near.updatePosition(.{ 3.25, -2.5, 6.125 });

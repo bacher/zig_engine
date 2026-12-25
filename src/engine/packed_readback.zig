@@ -9,6 +9,8 @@ const callbacks = @import("world_coordinate_readback.zig");
 const Layouts = @import("bind_group_layouts.zig").BindGroupLayouts;
 const WorldLayout = @import("world_layout.zig").WorldLayout;
 const ShadowInterval = @import("shadow_cascades.zig").Interval;
+const Camera = @import("camera.zig").Camera;
+const DirectionalLight = @import("light.zig").DirectionalLight;
 const side = 128;
 const pixels = side * side;
 const bytes = pixels * 4;
@@ -23,6 +25,7 @@ const Case = enum {
     cube_middle_end,
     cube_far_start,
     cube_far_end,
+    cube_far_yawed,
     cube_outside_cascades,
     cube_seam,
     packaging_front,
@@ -50,7 +53,7 @@ const Case = enum {
 };
 const cases = std.enums.values(Case);
 
-const ShadowProbe = struct { view_depth: f32, layer: ?usize };
+const ShadowProbe = struct { view_depth: f32, layer: ?usize, yawed: bool = false };
 
 fn shadowProbe(case: Case) ?ShadowProbe {
     const near = ShadowInterval.forLayer(2);
@@ -63,6 +66,7 @@ fn shadowProbe(case: Case) ?ShadowProbe {
         .cube_middle_end => .{ .view_depth = middle.far - 0.01, .layer = 1 },
         .cube_far_start => .{ .view_depth = far.near + 0.01, .layer = 0 },
         .cube_far_end => .{ .view_depth = far.far - 0.01, .layer = 0 },
+        .cube_far_yawed => .{ .view_depth = far.far - 0.01, .layer = 0, .yawed = true },
         .cube_outside_cascades => .{ .view_depth = far.far + 0.01, .layer = null },
         else => null,
     };
@@ -159,6 +163,12 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     var across = light_matrix;
     across[0][0] = 1;
     across[3] = .{ -0.5, 0, 0.5, 1 };
+    var probe_camera = Camera.init(&world, 16.0 / 9.0);
+    var probe_lights: [2]DirectionalLight = @splat(.init(.{ .direction = .{ 1, 0, 0, 0 }, .color = @splat(1), .intensity = 1 }));
+    for (&probe_lights, [_]f32{ 0, std.math.pi / 6.0 }) |*light, yaw| {
+        probe_camera.updateView(zmath.rotationY(yaw));
+        for (&light.cascades) |*cascade| light.applyCameraFrustum(cascade, &probe_camera);
+    }
     const light_extent = wgpu.Extent3D{ .width = 2, .height = 1, .depth_or_array_layers = 3 };
     const light_texture = device.createTexture(.{ .size = light_extent, .format = .r32_float, .usage = .{ .texture_binding = true, .copy_dst = true } });
     defer light_texture.release();
@@ -242,14 +252,15 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
             if (p.layer) |layer| {
                 // Every layer contains the cube. Only the interval-selected
                 // layer straddles its biased receiver depth at the two texels.
-                light_matrices[layer] = across;
+                var cascade = probe_lights[@intFromBool(p.yawed)].cascades[layer];
+                const depth_per_meter = @abs(cascade.clip_from_chunk[0][2]); // Light points along +X.
+                // Keep the cube's test UVs and receiver depth while using the
+                // bias from the real cascade fit for this camera angle.
+                cascade.clip_from_chunk = across;
+                light_matrices[layer] = cascade.receiverClipFromChunk();
                 light_depths = @splat(.{ 1, 0 });
-                light_depths[layer] = switch (layer) {
-                    0 => .{ 0.479, 0.481 },
-                    1 => .{ 0.491, 0.493 },
-                    2 => .{ 0.497, 0.499 },
-                    else => unreachable,
-                };
+                const gaps_meters = [3][2]f32{ .{ 6.3, 5.7 }, .{ 2.7, 2.1 }, .{ 0.9, 0.3 } };
+                for (&light_depths[layer], gaps_meters[layer]) |*sample, gap| sample.* = across[3][2] - gap * depth_per_meter;
             } else {
                 light_depths = @splat(.{ 0, 0 });
             }
@@ -258,7 +269,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
         gctx.queue.writeTexture(.{ .texture = light_texture }, .{ .bytes_per_row = light_extent.width * 4, .rows_per_image = 1 }, light_extent, [2]f32, &light_depths);
         var source = cargo.Source{ .chunk = source_chunk, .revision = index + 1 };
         switch (case) {
-            .cube_front, .cube_top, .cube_hidden, .cube_near_start, .cube_near_end, .cube_middle_start, .cube_middle_end, .cube_far_start, .cube_far_end, .cube_outside_cascades, .cube_oblique, .cube_seam => source.faces = &faces,
+            .cube_front, .cube_top, .cube_hidden, .cube_near_start, .cube_near_end, .cube_middle_start, .cube_middle_end, .cube_far_start, .cube_far_end, .cube_far_yawed, .cube_outside_cascades, .cube_oblique, .cube_seam => source.faces = &faces,
             .packaging_front, .packaging_inside, .packaging_top, .shadow_front, .shadow_inside, .shadow_top => source.packaging = &.{item},
             .pallet_top, .shadow_pallet => source.pallets = &.{pallet_item},
             .road_top => source.models = &.{item},

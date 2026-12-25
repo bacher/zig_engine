@@ -14,15 +14,12 @@ fn shadowFactor(
 
     var layer = 0;
     var light_clip_pos = position_light_clip_0;
-    var bias = 0.02;
     if (reciprocal_view_depth >= SHADOW_CASCADE_FAR_RECIPROCAL.z) {
         layer = 2;
         light_clip_pos = position_light_clip_2;
-        bias = 0.002;
     } else if (reciprocal_view_depth >= SHADOW_CASCADE_FAR_RECIPROCAL.y) {
         layer = 1;
         light_clip_pos = position_light_clip_1;
-        bias = 0.008;
     }
 
     // The shadow map has a single mip level. Explicit LOD avoids depending on
@@ -34,7 +31,8 @@ fn shadowFactor(
         layer,
         0.0,
     ).r;
-    return select(1.0, 0.5, shadow_map_depth + bias < light_clip_pos.z / light_clip_pos.w);
+    // The receiver matrix already applies the layer's depth bias.
+    return select(1.0, 0.5, shadow_map_depth < light_clip_pos.z / light_clip_pos.w);
 }
 
 // Light projections are orthographic, so x/y are already in clip-space bounds.

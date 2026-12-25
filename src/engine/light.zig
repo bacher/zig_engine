@@ -65,11 +65,19 @@ const DirectLightLayer = enum(u8) {
 pub const DirectionalLightCascade = struct {
     layer: DirectLightLayer,
     clip_from_chunk: zmath.Mat = undefined,
+    receiver_depth_bias: f32 = undefined,
     // Cascades are anchored at the camera chunk. Forward and shadow passes
     // must use this same origin when projecting their vertices.
     chunk: @import("world_math.zig").ChunkCoords = @splat(0),
     chunk_from_clip: zmath.Mat = undefined,
     caster_frustum: Frustum = undefined,
+
+    pub fn receiverClipFromChunk(cascade: *const DirectionalLightCascade) zmath.Mat {
+        // Light clip W is 1. Adjust only the receiver depth used for sampling.
+        var clip = cascade.clip_from_chunk;
+        clip[3][2] -= cascade.receiver_depth_bias;
+        return clip;
+    }
 
     pub fn casterView(self: *const DirectionalLightCascade, layout: *const @import("world_layout.zig").WorldLayout) @import("chunk_visibility.zig").View {
         return .{ .layout = layout, .origin = self.chunk, .frustum = self.caster_frustum };
@@ -126,6 +134,13 @@ pub const DirectionalLight = struct {
         const depth_pad = @max(0.001, 64 * std.math.floatEps(f32) * @max(@abs(lo[2]), @abs(hi[2])));
         const far_z = lo[2] - depth_pad;
         const depth = @max(min_light_depth, hi[2] - far_z + caster_headroom + depth_pad);
+        // Preserve the physical offsets from the original 300 m depth range.
+        const bias_meters: f32 = switch (cascade.layer) {
+            .layer_0 => 6.0,
+            .layer_1 => 2.4,
+            .layer_2 => 0.6,
+        };
+        cascade.receiver_depth_bias = bias_meters / depth;
         const clip_from_view = zmath.orthographicRh(footprint.width, footprint.width, 0, depth);
         const move_mat = zmath.translation(-center[0], -center[1], -(far_z + depth));
         cascade.clip_from_chunk = utils.matMul(utils.matMul(clip_from_view, move_mat), look_to);
