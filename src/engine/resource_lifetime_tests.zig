@@ -483,7 +483,7 @@ fn checkSceneMutation(engine: *Engine, id: Engine.LoadedModelId) !void {
                 first.setPosition(.{ (@as(f64, @floatFromInt(x)) - 4) * 20, 20, @as(f64, @floatFromInt(height)) * 20 });
                 if (first.visibleInView(&camera_view, .camera)) continue;
                 for (scene.directional_light.?.cascades) |cascade| {
-                    const view = View.init(scene.layout, cascade.chunk, cascade.clip_from_chunk);
+                    const view = cascade.casterView(scene.layout);
                     if (first.visibleInView(&view, .shadow)) {
                         shadow_only = true;
                         break :search;

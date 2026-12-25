@@ -68,6 +68,11 @@ pub const DirectionalLightCascade = struct {
     // must use this same origin when projecting their vertices.
     chunk: @import("world_math.zig").ChunkCoords = @splat(0),
     chunk_from_clip: zmath.Mat = undefined,
+    caster_frustum: @import("frustum.zig").Frustum = undefined,
+
+    pub fn casterView(self: *const DirectionalLightCascade, layout: *const @import("world_layout.zig").WorldLayout) @import("chunk_visibility.zig").View {
+        return .{ .layout = layout, .origin = self.chunk, .frustum = self.caster_frustum };
+    }
 
     // TODO:
     // Current approach with single bounding box is not optimal, the light view
@@ -175,6 +180,8 @@ pub const DirectionalLight = struct {
         // --
 
         cascade.chunk_from_clip = zmath.inverse(cascade.clip_from_chunk);
+        const receivers = @import("shadow_culling.zig").Footprint.init(camera.clip_from_world_chunked, cascade.chunk_from_clip);
+        cascade.caster_frustum = receivers.casterFrustum(cascade.clip_from_chunk, shadow_map_resolution);
     }
 };
 

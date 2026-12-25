@@ -91,7 +91,7 @@ test "sparse scene visibility equals flat for independent camera and cascades ac
             var light = Light.init(.{ .direction = .{ 0.5, 0.5, -1, 0 }, .color = @splat(1), .intensity = 1 });
             for (&light.cascades) |*cascade| {
                 light.applyCameraFrustum(cascade, &camera);
-                const view = View.init(&layout, cascade.chunk, cascade.clip_from_chunk);
+                const view = cascade.casterView(&layout);
                 const shadow_hits = try expectFlat(tree, &view, .shadow);
                 try std.testing.expect(!shadow_hits.isSet(objects.len - 1));
                 offscreen_casters += shadow_hits.differenceWith(camera_hits).count();

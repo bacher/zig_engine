@@ -483,16 +483,21 @@ pub const VoxelGrid = struct {
         return index.query(view);
     }
 
-    pub fn drawCustomBlocks(self: *const Self, pass: anytype, visible: []const usize) void {
-        if (self.custom_block_count == 0) return;
+    /// Return submitted triangles including any gaps within the batched ranges.
+    pub fn drawCustomBlocks(self: *const Self, pass: anytype, visible: []const usize) u64 {
+        if (self.custom_block_count == 0) return 0;
+        var triangles: u64 = 0;
         var ranges: [2]visibility.InstanceRange = @splat(.{});
         for (visible) |slot| {
             const chunk = &self.chunks.items[slot];
             for (&ranges, chunk.custom_ranges) |*range, r| range.include(r.first, r.end);
         }
         for (ranges, [_]u32{ custom.slope_vertex_count, custom.adaptive_vertex_count }) |range, vertices| {
-            if (range.first < range.end) pass.draw(vertices, range.end - range.first, 0, range.first);
+            if (range.first >= range.end) continue;
+            pass.draw(vertices, range.end - range.first, 0, range.first);
+            triangles += @as(u64, vertices / 3) * (range.end - range.first);
         }
+        return triangles;
     }
 };
 
@@ -813,11 +818,12 @@ test "custom-only chunks retain whole instance batches across views and swap rem
         const visible = grid.visibleChunks(&view);
         try std.testing.expectEqual(if (i == 0) @as(usize, 2) else 1, visible.len);
         var draws: Draws = .{};
-        grid.drawCustomBlocks(&draws, visible);
+        const triangles = grid.drawCustomBlocks(&draws, visible);
         // At y=0 the first and third chunks straddle the frustum. Both draws
         // span all nine instances of their shape, including the middle chunk.
         const start: u32 = if (i == 0) 0 else 3;
         const count: u32 = if (i == 0) 9 else 3;
+        try std.testing.expectEqual(@as(u64, count) * ((custom.slope_vertex_count + custom.adaptive_vertex_count) / 3), triangles);
         const adaptive_base: u32 = if (i == 2) 6 else 9;
         try std.testing.expectEqualSlices(Draws.Call, &.{
             .{ .vertices = custom.slope_vertex_count, .first = start, .count = count },

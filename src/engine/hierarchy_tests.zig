@@ -319,7 +319,7 @@ test "scene visibility shadow-only dirty objects update before their cascade pas
             object.setPosition(.{ (@as(f64, @floatFromInt(x)) - 4) * 20, 20, @as(f64, @floatFromInt(height)) * 20 });
             if (object.visibleInView(&camera_view, .camera)) continue;
             for (light.cascades) |cascade| {
-                const view = View.init(&layout, cascade.chunk, cascade.clip_from_chunk);
+                const view = cascade.casterView(&layout);
                 if (object.visibleInView(&view, .shadow)) {
                     found = true;
                     break :search;
@@ -512,4 +512,34 @@ test "capacity exhaustion preserves existing objects and freed slots remain usab
     const replacement = try fixture.add(null);
     try std.testing.expectEqual(@as(u32, 3), replacement.instance_index.?);
     try std.testing.expectEqual(@as(usize, 8), fixture.scene.space_tree.objects.items.len);
+}
+
+test "shadow collection drops unused map margins but keeps offscreen casters past the nominal split" {
+    var fixture: SceneFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    fixture.camera.updateTargetScreenSize(0.7);
+    fixture.scene.directional_light.?.params.direction = .{ 0, 0.01, -1, 0 };
+    const margin = try fixture.add(null);
+    margin.setPosition(.{ 100, 100, 0 });
+    const caster = try fixture.add(null);
+    caster.setPosition(.{ 0, 220, 110 });
+    _ = fixture.engine.collectSceneObjects();
+
+    const cascade = &fixture.scene.directional_light.?.cascades[0];
+    const full = @import("chunk_visibility.zig").View.init(&layout, cascade.chunk, cascade.clip_from_chunk);
+    try std.testing.expect(margin.visibleInView(&full, .shadow));
+    try std.testing.expect(!passContains(&fixture, 0, margin));
+    try std.testing.expect(!passContains(&fixture, 3, caster));
+    try std.testing.expect(passContains(&fixture, 0, caster));
+
+    // The same two caster regions as whole resident chunk layers.
+    var index: @import("chunk_visibility.zig").Index(u8) = .{};
+    defer index.deinit(std.testing.allocator);
+    try index.begin(std.testing.allocator, &layout, 2);
+    index.add(layout.getChunkCoords(margin.position), 0);
+    index.add(layout.getChunkCoords(caster.position), 1);
+    index.finish();
+    try std.testing.expectEqual(2, index.query(&full).len);
+    try std.testing.expectEqualSlices(u8, &.{1}, index.query(&cascade.casterView(&layout)));
 }

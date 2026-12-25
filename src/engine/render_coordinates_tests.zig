@@ -334,3 +334,58 @@ test "chunk visibility matches homogeneous corner clipping for camera and each l
     }
     try std.testing.expect(offscreen_casters > 0);
 }
+
+test "caster culling preserves every sampled camera ray across the full cascade depth" {
+    const visibility = @import("chunk_visibility.zig");
+    const resolution: f32 = @import("light.zig").shadow_map_resolution;
+    var camera = Camera.init(&layout, 1);
+    var light = DirectionalLight.init(.{ .direction = .{ 0.2, 0.3, -1, 0 }, .color = @splat(1), .intensity = 1 });
+    var beyond_slice: [3]bool = @splat(false);
+    var offscreen = false;
+    var pruned = false;
+    for ([_]f32{ 0.7, 16.0 / 9.0, 3 }) |aspect| {
+        camera.updateTargetScreenSize(aspect);
+        for (0..12) |i| {
+            const angle = @as(f32, @floatFromInt(i)) * std.math.pi / 6.0;
+            camera.updatePosition(.{ 8191.75 + @as(f64, @floatFromInt(i)) / 16, -1e9 + 31.8, 1e9 + 0.25 });
+            camera.updateView(utils.matMul(zmath.rotationX(0.6 * @sin(angle)), zmath.rotationY(angle)));
+            const eye = visibility.View.init(&layout, camera.chunk, camera.clip_from_world_chunked);
+            for (&light.cascades, [_]f32{ 200, 50, 10.53 }, 0..) |*cascade, distance, layer| {
+                light.applyCameraFrustum(cascade, &camera);
+                const view = cascade.casterView(&layout);
+                // Independent oracle: unproject rays through screen corners,
+                // edges and interior, including distances past the nominal fit.
+                for ([_]f32{ 0.01, distance * 0.5, distance, distance * 1.1, distance * 2, 400 }) |d| {
+                    const grid = [_]f32{ -1, -0.5, 0, 0.5, 1 };
+                    for (grid) |x| for (grid) |y| {
+                        const receiver = utils.resolvePosition(utils.matApply(camera.world_from_clip_chunked, .{ x, y, @import("projection.zig").near / d, 1 }));
+                        const clip = utils.matApply(cascade.clip_from_chunk, receiver);
+                        if (@abs(clip[0]) > 1 or @abs(clip[1]) > 1 or clip[2] < 0 or clip[2] > 1) continue;
+                        if (d > distance) beyond_slice[layer] = true;
+                        // Sampling reads the texel center, which may lie just
+                        // outside the projected receiver polygon.
+                        var sample = clip;
+                        inline for (0..2) |axis| {
+                            const texel = @min(resolution - 1, @floor((clip[axis] + 1) * resolution / 2));
+                            sample[axis] = (texel + 0.5) * 2 / resolution - 1;
+                        }
+                        for ([_]f32{ 0.001, 0.5, 0.999 }) |z| {
+                            sample[2] = z;
+                            const caster = utils.resolvePosition(utils.matApply(cascade.chunk_from_clip, sample));
+                            try std.testing.expect(view.classify(caster, caster) != .outside);
+                            if (z < clip[2] and eye.classify(caster, caster) == .outside) offscreen = true;
+                        }
+                    };
+                }
+                const full = visibility.View.init(&layout, cascade.chunk, cascade.clip_from_chunk);
+                for ([_]f32{ -0.95, 0.95 }) |x| for ([_]f32{ -0.95, 0.95 }) |y| {
+                    const point = utils.resolvePosition(utils.matApply(cascade.chunk_from_clip, .{ x, y, 0.5, 1 }));
+                    try std.testing.expect(full.classify(point, point) != .outside);
+                    if (view.classify(point, point) == .outside) pruned = true;
+                };
+            }
+        }
+    }
+    for (beyond_slice) |covered| try std.testing.expect(covered);
+    try std.testing.expect(offscreen and pruned);
+}

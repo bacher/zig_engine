@@ -142,6 +142,9 @@ pub fn drawDebugWindow(engine: *const Engine) void {
     // zgui.text("gpu_frame_number: {d}", .{stats.gpu_frame_number});
     zgui.text("objects drawn: {d}", .{engine.frame_stats.game_objects_drawn_count});
     zgui.text("shadow map pass time taken: {d:.3}ms", .{engine.frame_stats.shadow_map_pass_time_taken});
+    for (engine.frame_stats.shadows, 0..) |stats_layer, layer| {
+        zgui.text("shadow {d}  {d} objects  {d} chunk layers  {d} triangles", .{ layer, stats_layer.objects, stats_layer.chunk_layers, stats_layer.triangles });
+    }
     zgui.text("main pass time taken: {d:.3}ms", .{engine.frame_stats.main_pass_time_taken});
     zgui.text("object candidates (4 passes): {d}", .{engine.frame_stats.object_visibility.candidates});
     zgui.text("object bounds tests (4 passes): {d}", .{engine.frame_stats.object_visibility.exact_tests});
