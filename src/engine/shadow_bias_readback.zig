@@ -226,7 +226,8 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
         const index = standard_samples + cap_index * 2;
         errdefer std.debug.print("Diagonal shadow bias cap={d}\n", .{cap});
         try std.testing.expectApproxEqAbs(stored_depths[index], values[index][0], light_module.shadow_depth_bias_clamp / 64);
-        if (cap == 3.5) try std.testing.expectEqual(@as(f32, 1), values[index][1]);
+        const self_factor: f32 = if (cap == 2) 0.5 else 1;
+        try std.testing.expectEqual(self_factor, values[index][1]);
         try std.testing.expectEqual(@as(f32, 0.5), values[index + 1][1]);
     }
 }
