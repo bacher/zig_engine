@@ -8,12 +8,69 @@ const cargo = @import("packed_renderer.zig");
 const callbacks = @import("world_coordinate_readback.zig");
 const Layouts = @import("bind_group_layouts.zig").BindGroupLayouts;
 const WorldLayout = @import("world_layout.zig").WorldLayout;
+const ShadowInterval = @import("shadow_cascades.zig").Interval;
+const Camera = @import("camera.zig").Camera;
+const DirectionalLight = @import("light.zig").DirectionalLight;
 const side = 128;
 const pixels = side * side;
 const bytes = pixels * 4;
 const background = [4]u8{ 32, 64, 96, 255 };
-const Case = enum { cube_front, cube_top, cube_hidden, cube_shadowed, cube_middle_cascade, cube_widest_only, cube_outside_cascades, cube_seam, packaging_front, packaging_inside, packaging_top, pallet_top, road_top, cargo_pallet_top, marker, stopped_marker, cube_oblique, road_oblique, cargo_pallet_oblique, marker_oblique, stopped_oblique, mixed_batch, crate_full_side, crate_low_side, crate_low_top, shadow_pallet, shadow_front, shadow_inside, shadow_top, shadow_crate_top };
+const Case = enum {
+    cube_front,
+    cube_top,
+    cube_hidden,
+    cube_near_start,
+    cube_near_end,
+    cube_middle_start,
+    cube_middle_end,
+    cube_far_start,
+    cube_far_end,
+    cube_far_yawed,
+    cube_outside_cascades,
+    cube_seam,
+    packaging_front,
+    packaging_inside,
+    packaging_top,
+    pallet_top,
+    road_top,
+    cargo_pallet_top,
+    marker,
+    stopped_marker,
+    cube_oblique,
+    road_oblique,
+    cargo_pallet_oblique,
+    marker_oblique,
+    stopped_oblique,
+    mixed_batch,
+    crate_full_side,
+    crate_low_side,
+    crate_low_top,
+    shadow_pallet,
+    shadow_front,
+    shadow_inside,
+    shadow_top,
+    shadow_crate_top,
+};
 const cases = std.enums.values(Case);
+
+const ShadowProbe = struct { view_depth: f32, layer: ?usize, yawed: bool = false };
+
+fn shadowProbe(case: Case) ?ShadowProbe {
+    const near = ShadowInterval.forLayer(2);
+    const middle = ShadowInterval.forLayer(1);
+    const far = ShadowInterval.forLayer(0);
+    return switch (case) {
+        .cube_near_start => .{ .view_depth = near.near, .layer = 2 },
+        .cube_near_end => .{ .view_depth = near.far - 0.01, .layer = 2 },
+        .cube_middle_start => .{ .view_depth = middle.near + 0.01, .layer = 1 },
+        .cube_middle_end => .{ .view_depth = middle.far - 0.01, .layer = 1 },
+        .cube_far_start => .{ .view_depth = far.near + 0.01, .layer = 0 },
+        .cube_far_end => .{ .view_depth = far.far - 0.01, .layer = 0 },
+        .cube_far_yawed => .{ .view_depth = far.far - 0.01, .layer = 0, .yawed = true },
+        .cube_outside_cascades => .{ .view_depth = far.far + 0.01, .layer = null },
+        else => null,
+    };
+}
 
 pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
     const allocator = std.testing.allocator;
@@ -106,12 +163,12 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     var across = light_matrix;
     across[0][0] = 1;
     across[3] = .{ -0.5, 0, 0.5, 1 };
-    var outside_x = light_matrix;
-    outside_x[3][0] = 1.1;
-    var outside_y = light_matrix;
-    outside_y[3][1] = -1.1;
-    var outside_z = light_matrix;
-    outside_z[3][2] = 1.1;
+    var probe_camera = Camera.init(&world, 16.0 / 9.0);
+    var probe_lights: [2]DirectionalLight = @splat(.init(.{ .direction = .{ 1, 0, 0, 0 }, .color = @splat(1), .intensity = 1 }));
+    for (&probe_lights, [_]f32{ 0, std.math.pi / 6.0 }) |*light, yaw| {
+        probe_camera.updateView(zmath.rotationY(yaw));
+        for (&light.cascades) |*cascade| light.applyCameraFrustum(cascade, &probe_camera);
+    }
     const light_extent = wgpu.Extent3D{ .width = 2, .height = 1, .depth_or_array_layers = 3 };
     const light_texture = device.createTexture(.{ .size = light_extent, .format = .r32_float, .usage = .{ .texture_binding = true, .copy_dst = true } });
     defer light_texture.release();
@@ -183,28 +240,36 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
         if (!shadow) {
             for (&matrix) |*row| row[2] = row[3] - row[2];
         }
+        const probe = shadowProbe(case);
+        if (probe) |p| {
+            // Match perspective clip W while keeping the same rasterized cube.
+            for (&matrix) |*row| row.* *= @as(zmath.Vec, @splat(p.view_depth));
+        }
         gctx.queue.writeBuffer(clip_buffer, 0, zmath.Mat, &.{matrix});
-        const light_matrices: [3]zmath.Mat = switch (case) {
-            .cube_shadowed => .{ light_matrix, light_matrix, across },
-            .cube_middle_cascade => .{ light_matrix, across, outside_z },
-            .cube_widest_only => .{ across, outside_y, outside_x },
-            .cube_outside_cascades => .{ outside_z, outside_y, outside_x },
-            else => @splat(light_matrix),
-        };
+        var light_matrices: [3]zmath.Mat = @splat(light_matrix);
+        var light_depths: [3][2]f32 = @splat(.{ 1, 1 });
+        if (probe) |p| {
+            if (p.layer) |layer| {
+                // Every layer contains the cube. Only the interval-selected
+                // layer straddles its biased receiver depth at the two texels.
+                var cascade = probe_lights[@intFromBool(p.yawed)].cascades[layer];
+                const depth_per_meter = @abs(cascade.clip_from_chunk[0][2]); // Light points along +X.
+                // Keep the cube's test UVs and receiver depth while using the
+                // bias from the real cascade fit for this camera angle.
+                cascade.clip_from_chunk = across;
+                light_matrices[layer] = cascade.receiverClipFromChunk();
+                light_depths = @splat(.{ 1, 0 });
+                const gaps_meters = [3][2]f32{ .{ 6.3, 5.7 }, .{ 2.7, 2.1 }, .{ 0.9, 0.3 } };
+                for (&light_depths[layer], gaps_meters[layer]) |*sample, gap| sample.* = across[3][2] - gap * depth_per_meter;
+            } else {
+                light_depths = @splat(.{ 0, 0 });
+            }
+        }
         gctx.queue.writeBuffer(light_buffer, 0, zmath.Mat, &light_matrices);
-        // The selected layer straddles its biased receiver depth at the two
-        // texels. The other layers would give the opposite result at those UVs.
-        const light_depths: [3][2]f32 = switch (case) {
-            .cube_shadowed => .{ .{ 1, 0 }, .{ 1, 0 }, .{ 0.497, 0.499 } },
-            .cube_middle_cascade => .{ .{ 1, 0 }, .{ 0.491, 0.493 }, .{ 1, 0 } },
-            .cube_widest_only => .{ .{ 0.479, 0.481 }, .{ 1, 0 }, .{ 1, 0 } },
-            .cube_outside_cascades => @splat(.{ 0, 0 }),
-            else => @splat(.{ 1, 1 }),
-        };
         gctx.queue.writeTexture(.{ .texture = light_texture }, .{ .bytes_per_row = light_extent.width * 4, .rows_per_image = 1 }, light_extent, [2]f32, &light_depths);
         var source = cargo.Source{ .chunk = source_chunk, .revision = index + 1 };
         switch (case) {
-            .cube_front, .cube_top, .cube_hidden, .cube_shadowed, .cube_middle_cascade, .cube_widest_only, .cube_outside_cascades, .cube_oblique, .cube_seam => source.faces = &faces,
+            .cube_front, .cube_top, .cube_hidden, .cube_near_start, .cube_near_end, .cube_middle_start, .cube_middle_end, .cube_far_start, .cube_far_end, .cube_far_yawed, .cube_outside_cascades, .cube_oblique, .cube_seam => source.faces = &faces,
             .packaging_front, .packaging_inside, .packaging_top, .shadow_front, .shadow_inside, .shadow_top => source.packaging = &.{item},
             .pallet_top, .shadow_pallet => source.pallets = &.{pallet_item},
             .road_top => source.models = &.{item},
@@ -355,13 +420,17 @@ fn inspect(data: []const u8) !void {
     try std.testing.expectEqual(background, colorAt(data, .cube_hidden, 0.25, 0.7));
     try std.testing.expectApproxEqAbs(@as(f32, 0.9), floatAt(data, .cube_hidden, 0.25, 0.7, true), 1e-5);
     const lit = colorAt(data, .cube_front, 0.75, 0.7);
-    for ([_]Case{ .cube_shadowed, .cube_middle_cascade, .cube_widest_only }) |case| {
+    for (cases) |case| {
+        const probe = shadowProbe(case) orelse continue;
+        if (probe.layer == null) {
+            try std.testing.expectEqual(resource, colorAt(data, case, 0.25, 0.7));
+            continue;
+        }
         const shaded = colorAt(data, case, 0.25, 0.7);
         for (0..3) |axis| try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(resource[axis])) / 2, @as(f32, @floatFromInt(shaded[axis])), 1);
         try std.testing.expectEqual(resource[3], shaded[3]);
         try std.testing.expectEqual(lit, colorAt(data, case, 0.75, 0.7));
     }
-    try std.testing.expectEqual(resource, colorAt(data, .cube_outside_cascades, 0.25, 0.7));
     for ([_]Case{ .packaging_front, .packaging_inside }) |case| {
         try std.testing.expectEqual(background, colorAt(data, case, 0.25, 0.7));
         try std.testing.expectEqual(@as(f32, 0), floatAt(data, case, 0.25, 0.7, true));

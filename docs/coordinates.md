@@ -48,7 +48,7 @@ For example, `1_000_000_000.125` retains the `.125` offset in the CPU transform 
 
 ## Camera and shadows
 
-The camera builds its translation matrix from `getLocalPosition`, which removes the origin in `f64` before returning local `f32` coordinates. Its view, projection, inverse projection, and frustum calculations use that local frame. The old absolute-world `f32` camera matrices and world-frustum helpers have been removed; use `getChunkFrustumPoints` for rendering queries.
+The camera builds its translation matrix from `getLocalPosition`, which removes the origin in `f64` before returning local `f32` coordinates. Its view, projection, inverse projection, and frustum calculations use that local frame. `getChunkFrustumPoints` returns the eye and four far corners, and `getChunkFrustumCorners` returns the eight corners between two camera depths for directional shadow slices.
 
 Directional cascades use a world-aligned texel grid. The CPU projects the sphere center and the unwrapped camera chunk origin onto the light axes in `f64`. It rounds the center to whole texels before subtracting the projected origin and narrowing the result to `f32`. This keeps the grid continuous as the storage chunk wraps across X. Shadow casting and sampling both use that frame. Terrain rebases its model transform to each cascade's origin before composing the light matrix; meshes and voxels subtract chunks in the shaders. Window-box camera calculations, billboard directions, and wireframe bounds also operate on rebased transforms. Skyboxes use camera rotation only.
 

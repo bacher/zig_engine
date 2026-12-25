@@ -428,7 +428,8 @@ fn checkSceneMutation(engine: *Engine, id: Engine.LoadedModelId) !void {
         const scene = try engine.createScene(.{ .size_in_chunks = .{ 8, 8, 8 } });
         defer scene.deinit();
         engine.active_scene = scene;
-        try scene.addDirectionalLight(.{ .direction = .{ 0.5, 0.5, -1, 0 }, .color = .{ 1, 1, 1, 1 }, .intensity = 1 });
+        // Light rays across the near objects continue through every slice.
+        try scene.addDirectionalLight(.{ .direction = .{ 0, 1, 0, 0 }, .color = .{ 1, 1, 1, 1 }, .intensity = 1 });
         const first = try scene.addObject(.{ .model_id = id, .position = .{ 0, 4, 0 }, .parent = null });
         engine.prepareSceneObjects();
         const uploaded = scene.instance_buffer.buffer[0];
@@ -450,8 +451,7 @@ fn checkSceneMutation(engine: *Engine, id: Engine.LoadedModelId) !void {
         const old_binding = scene.scene_bind_group.bind_group_handle;
         // Grow past both the initial capacity and the previous hardcoded cap.
         for (1..4097) |i| {
-            // All growth/readback fixtures lie inside the camera and each
-            // cascade. Culling must not weaken the clean-entry growth check.
+            // The camera sees every object and every slice can receive its shadow.
             _ = try scene.addObject(.{ .model_id = id, .position = .{ @as(f64, @floatFromInt(i)) / 32768, 4, 0 }, .parent = null });
         }
         try std.testing.expect(scene.instance_buffer.buffer.len >= 4097);

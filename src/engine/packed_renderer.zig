@@ -37,7 +37,7 @@ const shadow_source_group = 2;
 const vertex_counts = [category_count]u32{ 6, model_vertex_count, packaging_vertex_count, model_vertex_count, 6, food_container.vertex_count };
 const entry_points: [category_count][*:0]const u8 = batch_names;
 pub const geometry_shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/pallet_geometry.wgsl") ++ food_container.shader ++ @embedFile("shaders/packed_geometry.wgsl");
-pub const color_shader = std.fmt.comptimePrint("const PACKED_SOURCE_GROUP = {d}u;\n", .{color_source_group}) ++ geometry_shader ++ @embedFile("shaders/packed_vs.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/shadow_map/sampling.wgsl") ++ @embedFile("shaders/packed_appearance.wgsl") ++ @embedFile("shaders/packed_fs.wgsl");
+pub const color_shader = std.fmt.comptimePrint("const PACKED_SOURCE_GROUP = {d}u;\n", .{color_source_group}) ++ geometry_shader ++ @embedFile("shaders/packed_vs.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @import("shadow_cascades.zig").sampling_shader ++ @embedFile("shaders/packed_appearance.wgsl") ++ @embedFile("shaders/packed_fs.wgsl");
 pub const shadow_shader = std.fmt.comptimePrint("const PACKED_SOURCE_GROUP = {d}u;\n", .{shadow_source_group}) ++ geometry_shader ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/packed_appearance.wgsl") ++ @embedFile("shaders/packed_shadow.wgsl");
 
 pub const Stats = struct {

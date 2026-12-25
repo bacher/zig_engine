@@ -2087,7 +2087,7 @@ fn getLightClipMatrixArray(
 
     for (&light.cascades, 0..) |*cascade, i| {
         const light_clip_from_object = utils.matMul(
-            cascade.clip_from_chunk,
+            cascade.receiverClipFromChunk(),
             transform.relativeTo(layout, cascade.chunk),
         );
         uniform.slice[i] = light_clip_from_object;
@@ -2106,7 +2106,7 @@ fn getGlobalLightClipMatrixArray(
     const uniform = gctx.uniformsAllocate(zmath.Mat, 3);
 
     for (&light.cascades, 0..) |*cascade, i| {
-        uniform.slice[i] = cascade.clip_from_chunk;
+        uniform.slice[i] = cascade.receiverClipFromChunk();
     }
 
     // Have to recreated the struct even though uniform and resulting struct

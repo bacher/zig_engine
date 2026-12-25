@@ -9,7 +9,7 @@ struct FragmentOut { @location(0) color: vec4f, @location(1) normal: vec4f, }
     let side = input.material_and_side.y;
     // Derivatives are evaluated uniformly before coverage decisions.
     let wood = textureSample(color_texture, texture_sampler, (vec2f(4.0, 0.0) + input.cell_position.xy) * ATLAS_SLOT);
-    let modifier = shadowFactor(shadow_map_texture, shadow_map_texture_sampler, input.light_0, input.light_1, input.light_2);
+    let modifier = shadowFactor(shadow_map_texture, shadow_map_texture_sampler, input.position.w, input.light_0, input.light_1, input.light_2);
     var color = packagingColor(input.cell_position, side, input.kind_and_disabled.x, sampled, wood);
     if input.kind_and_disabled.x == 3u && input.kind_and_disabled.y != 0u {
         let p = input.cell_position.xy;

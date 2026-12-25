@@ -118,6 +118,7 @@ const bayer_size = vec2(4, 4);
     let modifier = shadowFactor(
         shadow_map_texture,
         shadow_map_texture_sampler,
+        frag_coord.w,
         position_light_clip_0,
         position_light_clip_1,
         position_light_clip_2,

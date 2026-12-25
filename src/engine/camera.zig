@@ -132,9 +132,23 @@ pub const Camera = struct {
         return @floatCast(@shuffle(f32, forward, undefined, @Vector(3, i32){ 0, 1, 2 }));
     }
 
-    /// Fit shadow cascades without ever reconstructing a world-space frustum.
+    /// Return the eye and four far corners in the camera chunk frame.
     pub fn getChunkFrustumPoints(camera: *const Camera, distance: f32) FrustumPoints {
         return FrustumPoints.initFromMatrix(camera.world_from_clip_chunked, camera.getLocalPosition(), projection.near / distance);
+    }
+
+    /// Return the four near corners followed by the four far corners in the
+    /// camera chunk frame. Distances are measured along the camera's view axis.
+    pub fn getChunkFrustumCorners(camera: *const Camera, near: f32, far: f32) [8]zmath.Vec {
+        var corners: [8]zmath.Vec = undefined;
+        for ([_]f32{ near, far }, 0..) |distance, end| {
+            const depth = projection.near / distance;
+            for (0..4) |side| {
+                const clip: zmath.Vec = .{ if (side & 1 == 0) -1 else 1, if (side & 2 == 0) -1 else 1, depth, 1 };
+                corners[end * 4 + side] = utils.resolvePosition(utils.matApply(camera.world_from_clip_chunked, clip));
+            }
+        }
+        return corners;
     }
 };
 
@@ -172,6 +186,7 @@ test "infinite reversed Z preserves distant depth and finite cascade slices" {
     }
     const sky = utils.matApply(camera.view_from_clip, .{ 0, 0, 0, 1 });
     try std.testing.expectEqual(@as(f32, 0), sky[3]);
-    const slice = camera.getChunkFrustumPoints(200);
-    try std.testing.expectApproxEqAbs(@as(f32, 200), slice.left_top_far[1] - slice.point_of_view[1], 0.001);
+    const corners = camera.getChunkFrustumCorners(50, 200);
+    try std.testing.expectApproxEqAbs(@as(f32, 50), corners[0][1], 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 200), corners[4][1], 0.001);
 }
