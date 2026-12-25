@@ -322,6 +322,8 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
         const saved_allocator = engine.allocator;
         engine.allocator = failing.allocator();
         engine.drawSceneForward(pass, scene, candidates);
+        const debug_inset = count == threshold + 2;
+        if (debug_inset) engine.drawTextureDebugScreen(pass);
         engine.allocator = saved_allocator;
         try std.testing.expect(!failing.has_induced_failure);
         pass.end();
@@ -338,9 +340,14 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
         try @import("world_coordinate_readback.zig").waitForCallback(gctx.device, &mapping.done);
         try std.testing.expectEqual(wgpu.BufferMapAsyncStatus.success, mapping.status);
         const pixels = readback.getConstMappedRange([4]u8, 0, 64 * 64) orelse return error.NoMappedGpuResults;
-        try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, pixels[32 * 64 + 32]);
+        try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, pixels[31 * 64 + 31]);
         const expected_sky: [4]u8 = if (step == 0 or count == threshold + 2) .{ 0, 255, 0, 255 } else .{ 0, 0, 255, 255 };
         try std.testing.expectEqual(expected_sky, pixels[0]);
+        // The untouched shadow texture samples as zero, so the inset is white.
+        const white = [4]u8{ 255, 255, 255, 255 };
+        const red = [4]u8{ 255, 0, 0, 255 };
+        try std.testing.expectEqual(if (debug_inset) white else red, pixels[36 * 64 + 36]);
+        try std.testing.expectEqual(if (debug_inset) white else expected_sky, pixels[60 * 64 + 60]);
     }
 }
 
