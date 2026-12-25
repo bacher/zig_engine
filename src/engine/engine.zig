@@ -787,7 +787,7 @@ pub const Engine = struct {
             const view_index: ?u3 = if (dx == 0 or dy == 0 or dz == 0) null else @as(u3, @intFromBool(dx < 0)) << 2 |
                 @as(u3, @intFromBool(dy < 0)) << 1 |
                 @as(u3, @intFromBool(dz < 0));
-            info.drawFaces(pass, view_index);
+            _ = info.drawFaces(pass, view_index);
         }
 
         pass.setPipeline(scene.pipelines.basic.pipeline_gpu);
@@ -816,7 +816,7 @@ pub const Engine = struct {
         pass.setBindGroup(2, engine.bind_group_shadow_map.wgpu_bind_group, &.{global_light_clip_matrix_array.offset});
         pass.setBindGroup(3, scene.voxel_bind_group.wgpu_bind_group, &.{});
         _ = scene.voxel_grid.drawCustomBlocks(pass, visible_chunks);
-        scene.packed_renderer.draw(gctx, pass, false);
+        _ = scene.packed_renderer.draw(gctx, pass, false);
 
         if (DEBUG_SHOW_WIREFRAME_OBJECTS) {
             pass.setPipeline(engine.pipelines.lines.pipeline_gpu);
@@ -973,8 +973,7 @@ pub const Engine = struct {
                         for (visible_chunks) |slot| {
                             const chunk = &scene.voxel_grid.chunks.items[slot];
                             const info = chunk.gpu_residence_info orelse continue;
-                            info.drawFaces(shadow_map_pass, null);
-                            stats.triangles += (info.vertexCount(0) + info.vertexCount(7)) / 3;
+                            stats.triangles += info.drawFaces(shadow_map_pass, null);
                         }
 
                         for (engine.temp_buffers.rest_objects.items) |game_object| {
@@ -991,9 +990,7 @@ pub const Engine = struct {
                         stats.triangles += scene.voxel_grid.drawCustomBlocks(shadow_map_pass, visible_chunks);
 
                         shadow_map_pass.setBindGroup(1, engine.bind_group_minecraft_texture.wgpu_bind_group, &.{});
-                        const before = scene.packed_renderer.counters.vertex_invocations;
-                        scene.packed_renderer.draw(gctx, shadow_map_pass, true);
-                        stats.triangles += (scene.packed_renderer.counters.vertex_invocations - before) / 3;
+                        stats.triangles += scene.packed_renderer.draw(gctx, shadow_map_pass, true);
 
                         engine.temp_buffers.resetDrawingLists();
                     }

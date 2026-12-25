@@ -167,6 +167,7 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, overs
         pass.setBindGroup(2, shadow_binding, &.{0});
         pass.setBindGroup(3, voxel_binding.wgpu_bind_group, &.{});
         var resident_layers: usize = 0;
+        var triangles: u32 = 0;
         const chunk_view = @import("chunk_visibility.zig").View.init(&layout, coords, clip);
         for (grid.visibleChunks(&chunk_view)) |slot| {
             const chunk = grid.chunks.items[slot];
@@ -175,10 +176,12 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, overs
             // Compare the combined draw with both constituent views, including
             // the checkerboard whose full face count exceeds 16 bits.
             if (frame == 1) {
-                info.drawFaces(pass, 0);
-                info.drawFaces(pass, 7);
-            } else info.drawFaces(pass, null);
+                triangles += info.drawFaces(pass, 0);
+                triangles += info.drawFaces(pass, 7);
+            } else triangles += info.drawFaces(pass, null);
         }
+        const cubes: u32 = if (oversized) 16_384 + @as(u32, @intFromBool(frame != 2)) else 2;
+        try std.testing.expectEqual(cubes * 12, triangles);
         try std.testing.expectEqual(@as(usize, if (frame == 2) 1 else 2), resident_layers);
         pass.end();
         const offset = frame * image_bytes * 2;

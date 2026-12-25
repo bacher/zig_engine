@@ -136,6 +136,10 @@ const SceneFixture = struct {
     camera: @import("camera.zig").Camera,
 
     fn init(self: *SceneFixture) !void {
+        try self.initCapacity(8);
+    }
+
+    fn initCapacity(self: *SceneFixture, capacity: u32) !void {
         const allocator = std.testing.allocator;
         self.engine = undefined;
         self.engine.allocator = allocator;
@@ -154,12 +158,12 @@ const SceneFixture = struct {
         };
         const tree = try VisibilityIndex(GameObject).init(allocator, &layout);
         errdefer tree.deinit();
-        const buffer = try allocator.alloc(GPU_ChunkTransform, 8);
+        const buffer = try allocator.alloc(GPU_ChunkTransform, capacity);
         errdefer allocator.free(buffer);
         @memset(buffer, std.mem.zeroes(GPU_ChunkTransform));
-        var dirty = try std.DynamicBitSetUnmanaged.initEmpty(allocator, 8);
+        var dirty = try std.DynamicBitSetUnmanaged.initEmpty(allocator, capacity);
         errdefer dirty.deinit(allocator);
-        const free = try std.ArrayList(u32).initCapacity(allocator, 8);
+        const free = try std.ArrayList(u32).initCapacity(allocator, capacity);
         self.scene = undefined;
         self.scene.layout = &layout;
         self.scene.camera = &self.camera;
@@ -173,7 +177,7 @@ const SceneFixture = struct {
         self.scene.space_tree = tree;
         self.scene.instance_buffer = .{
             .buffer = buffer,
-            .max_capacity = 8,
+            .max_capacity = capacity,
             .free_indices = free,
             .outdated_indices = dirty,
             .handle = undefined,
@@ -515,8 +519,13 @@ test "capacity exhaustion preserves existing objects and freed slots remain usab
 }
 
 test "shadow collection drops unused map margins but keeps offscreen casters past the nominal split" {
+    try checkShadowCollection(2);
+    try checkShadowCollection(VisibilityIndex(GameObject).flat_threshold + 1);
+}
+
+fn checkShadowCollection(count: u32) !void {
     var fixture: SceneFixture = undefined;
-    try fixture.init();
+    try fixture.initCapacity(count);
     defer fixture.deinit();
     fixture.camera.updateTargetScreenSize(0.7);
     fixture.scene.directional_light.?.params.direction = .{ 0, 0.01, -1, 0 };
@@ -524,6 +533,20 @@ test "shadow collection drops unused map margins but keeps offscreen casters pas
     margin.setPosition(.{ 100, 100, 0 });
     const caster = try fixture.add(null);
     caster.setPosition(.{ 0, 220, 110 });
+
+    var index: @import("chunk_visibility.zig").Index(usize) = .{};
+    defer index.deinit(std.testing.allocator);
+    try index.begin(std.testing.allocator, &layout, count);
+    index.add(layout.getChunkCoords(margin.position), 0);
+    index.add(layout.getChunkCoords(caster.position), 1);
+    // Distinct distant cells force both trees to split and leave the same
+    // two nearby candidates as in the flat scenario.
+    for (2..count) |id| {
+        const filler = try fixture.add(null);
+        filler.setPosition(.{ 0, 512 + 32 * @as(f64, @floatFromInt(id)), 0 });
+        index.add(layout.getChunkCoords(filler.position), id);
+    }
+    index.finish();
     _ = fixture.engine.collectSceneObjects();
 
     const cascade = &fixture.scene.directional_light.?.cascades[0];
@@ -533,13 +556,10 @@ test "shadow collection drops unused map margins but keeps offscreen casters pas
     try std.testing.expect(!passContains(&fixture, 3, caster));
     try std.testing.expect(passContains(&fixture, 0, caster));
 
-    // The same two caster regions as whole resident chunk layers.
-    var index: @import("chunk_visibility.zig").Index(u8) = .{};
-    defer index.deinit(std.testing.allocator);
-    try index.begin(std.testing.allocator, &layout, 2);
-    index.add(layout.getChunkCoords(margin.position), 0);
-    index.add(layout.getChunkCoords(caster.position), 1);
-    index.finish();
     try std.testing.expectEqual(2, index.query(&full).len);
-    try std.testing.expectEqualSlices(u8, &.{1}, index.query(&cascade.casterView(&layout)));
+    try std.testing.expectEqualSlices(usize, &.{1}, index.query(&cascade.casterView(&layout)));
+    if (count > VisibilityIndex(GameObject).flat_threshold) {
+        try std.testing.expect(fixture.engine.frame_stats.object_visibility.node_tests > 1);
+        try std.testing.expect(index.tested_nodes > 1);
+    }
 }

@@ -326,10 +326,12 @@ pub const GpuResidenceInfo = struct {
 
     /// A null view submits all six sides in one draw. The shader consumes
     /// the two complementary three-side lists consecutively in that mode.
-    pub fn drawFaces(self: GpuResidenceInfo, pass: anytype, view: ?u3) void {
+    /// Returns the number of submitted triangles.
+    pub fn drawFaces(self: GpuResidenceInfo, pass: anytype, view: ?u3) u32 {
         const vertices = if (view) |v| self.vertexCount(v) else self.vertexCount(0) + self.vertexCount(7);
         const mode: u32 = if (view) |v| v else 8;
         if (vertices > 0) pass.draw(vertices, 1, 0, (self.chunk_index << 4) | mode);
+        return vertices / 3;
     }
 };
 
