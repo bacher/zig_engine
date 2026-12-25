@@ -5,7 +5,47 @@ const debug = @import("debug");
 const utils = @import("./utils.zig");
 const BoundBox = @import("./bound_box.zig").BoundBox;
 const Camera = @import("./camera.zig").Camera;
-const FrustumPoints = @import("./frustum.zig").FrustumPoints;
+const Position = @import("world_math.zig").Position;
+
+pub const shadow_map_resolution = 1024;
+
+const CascadeFootprint = struct {
+    center_distance: f64,
+    width: f32,
+
+    fn init(projection: zmath.Mat, distance: f64) CascadeFootprint {
+        // A symmetric frustum from the eye to the far rectangle. Equate the
+        // distances to the eye and a far corner, clamping at the far plane
+        // when the rectangle alone determines the enclosing sphere.
+        const x = distance / projection[0][0];
+        const y = distance / projection[1][1];
+        const corner_sq = x * x + y * y;
+        const center = @min(distance, (distance * distance + corner_sq) / (2 * distance));
+        const radius = @sqrt(corner_sq + (distance - center) * (distance - center));
+        // Reserve one texel on each side for half-texel snapping and roundoff.
+        return .{
+            .center_distance = center,
+            .width = @floatCast(2 * radius * shadow_map_resolution / (shadow_map_resolution - 2)),
+        };
+    }
+
+    fn snappedCenter(self: CascadeFootprint, camera: *const Camera, light_view: zmath.Mat) [2]f32 {
+        // Only the storage chunk wraps. Keep the continuous world image for
+        // snapping, then subtract its origin before narrowing to GPU precision.
+        const size: Position = @splat(@import("chunk_utils.zig").CHUNK_SIZE);
+        const origin = @floor(camera.position / size) * size;
+        const center = camera.position + camera.forwardDirection() * @as(Position, @splat(self.center_distance));
+        const texel = @as(f64, self.width) / shadow_map_resolution;
+        var result: [2]f32 = undefined;
+        inline for (0..2) |axis| {
+            const basis: Position = .{ light_view[0][axis], light_view[1][axis], light_view[2][axis] };
+            const world = @reduce(.Add, center * basis);
+            const snapped = @round(world / texel) * texel;
+            result[axis] = @floatCast(snapped - @reduce(.Add, origin * basis));
+        }
+        return result;
+    }
+};
 
 const DEBUG_LIGHT = false;
 
@@ -57,11 +97,12 @@ pub const DirectionalLight = struct {
     pub fn applyCameraFrustum(light: *DirectionalLight, cascade: *DirectionalLightCascade, camera: *const Camera) void {
         cascade.chunk = camera.chunk;
         // Finite coverage in view-space units, independent of camera clipping.
-        const frustum_points = camera.getChunkFrustumPoints(switch (cascade.layer) {
+        const distance: f32 = switch (cascade.layer) {
             .layer_0 => 200,
             .layer_1 => 50,
             .layer_2 => 10.53,
-        });
+        };
+        const frustum_points = camera.getChunkFrustumPoints(distance);
 
         if (DEBUG_LIGHT) {
             debug.printVecAsVec3Labeled("camera view bound box min", frustum_points.getMin());
@@ -76,32 +117,24 @@ pub const DirectionalLight = struct {
 
         const projected_frustum_points = frustum_points.applyMatrix(look_to);
 
-        const min = projected_frustum_points.getMin();
-        const max = projected_frustum_points.getMax();
-
         if (DEBUG_LIGHT) {
-            debug.printVecAsVec3Labeled("projected camera view bound box min", min);
-            debug.printVecAsVec3Labeled("projected camera view bound box max", max);
+            debug.printVecAsVec3Labeled("projected camera view bound box min", projected_frustum_points.getMin());
+            debug.printVecAsVec3Labeled("projected camera view bound box max", projected_frustum_points.getMax());
         }
 
-        const clip_from_view = zmath.orthographicRh(
-            max[0] - min[0],
-            max[1] - min[1],
-            0.001,
-            LIGHT_HEIGHT,
-        );
+        const footprint = CascadeFootprint.init(camera.clip_from_view, distance);
+        const center = footprint.snappedCenter(camera, look_to);
+        const clip_from_view = zmath.orthographicRh(footprint.width, footprint.width, 0.001, LIGHT_HEIGHT);
 
         if (DEBUG_LIGHT) {
-            std.debug.print("orthographic width: {d}, height: {d}\n", .{
-                max[0] - min[0],
-                max[1] - min[1],
-            });
+            std.debug.print("orthographic width and height: {d}\n", .{footprint.width});
         }
 
+        const min_z = projected_frustum_points.getMin()[2];
         const move_mat = zmath.translation(
-            -(max[0] + min[0]) / 2,
-            -(max[1] + min[1]) / 2,
-            -(min[2] + LIGHT_HEIGHT),
+            -center[0],
+            -center[1],
+            -(min_z + LIGHT_HEIGHT),
         );
 
         // --

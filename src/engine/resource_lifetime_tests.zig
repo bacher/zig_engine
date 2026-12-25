@@ -84,7 +84,7 @@ fn createEngine(gctx: *zgpu.GraphicsContext) !*Engine {
     engine.texture_repeat_sampler = gctx.createSampler(.{ .address_mode_u = .repeat });
     engine.texture_mirror_sampler = gctx.createSampler(.{ .address_mode_u = .mirror_repeat });
     engine.depth_texture = DepthTexture.init(gctx, 8, 8);
-    engine.shadow_map_depth_texture = DepthTexture.init(gctx, 1024, 1024);
+    engine.shadow_map_depth_texture = DepthTexture.init(gctx, ShadowMapTexture.resolution, ShadowMapTexture.resolution);
     engine.shadow_map_texture = ShadowMapTexture.init(gctx, .{ .layers_count = 3 });
     engine.first_pass_color_output_texture = ScreenTexture.init(gctx, 8, 8, .rgba16_float);
     engine.first_pass_normal_output_texture = ScreenTexture.init(gctx, 8, 8, .rgba16_float);

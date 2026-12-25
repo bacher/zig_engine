@@ -114,7 +114,80 @@ test "camera initialization agrees with updating its initial position" {
     for (initial_clip, camera.clip_from_world_chunked) |expected, actual| try expectVector(expected, actual, 0.00001);
 }
 
-test "camera and all shadow cascades are invariant under a distant chunk translation" {
+const texels_per_clip_unit = @as(f32, @import("light.zig").shadow_map_resolution) / 2;
+
+test "fixed geometry moves by whole shadow texels across chunks and the wrapped seam" {
+    const small = try WorldLayout.init(.{ .size_in_chunks = .{ 16, 16, 8 } });
+    var camera = Camera.init(&small, 16.0 / 9.0);
+    var light = DirectionalLight.init(.{ .direction = .{ 0.2, 0.3, -1, 0 }, .color = @splat(1), .intensity = 1 });
+    // Camera X stays continuous while the storage chunk wraps from 15 to 0.
+    const seam: world_math.Position = .{ 256, 1e9, -1e9 };
+    const object = GPU_ChunkTransform.init(&small, world_math.translation(256.25, 1e9 + 4, -1e9 + 0.5));
+    var initial: [3]zmath.Vec = undefined;
+    var previous: [3]zmath.Vec = undefined;
+    var moved: [3]bool = @splat(false);
+    for (0..129) |step| {
+        const delta = (@as(f64, @floatFromInt(step)) - 64) / 64;
+        const old_position = camera.position;
+        camera.updatePosition(seam + world_math.Position{ delta, -delta, delta });
+        const movement: @Vector(3, f32) = @floatCast(camera.position - old_position);
+        if (WorldLayout.wrap_x) try std.testing.expectEqual(@as(i32, if (delta < 0) 15 else 0), camera.chunk[0]);
+        const point = object.relativeTo(&small, camera.chunk)[3];
+        for (&light.cascades, 0..) |*cascade, layer| {
+            light.applyCameraFrustum(cascade, &camera);
+            const projected = utils.matApply(cascade.clip_from_chunk, point);
+            if (step == 0) initial[layer] = projected;
+            inline for (0..2) |axis| {
+                try std.testing.expect(@abs(projected[axis]) <= 1);
+                const shift = (projected[axis] - initial[layer][axis]) * texels_per_clip_unit;
+                try std.testing.expectApproxEqAbs(@round(shift), shift, 0.001);
+                if (@abs(shift) >= 0.5) moved[layer] = true;
+            }
+            if (step != 0) {
+                // A fixed point moves opposite the camera. Each endpoint can
+                // round by half a texel, even across a chunk origin change.
+                const camera_step = utils.matApply(cascade.clip_from_chunk, .{ movement[0], movement[1], movement[2], 0 });
+                inline for (0..2) |axis| {
+                    const actual = (projected[axis] - previous[layer][axis]) * texels_per_clip_unit;
+                    try std.testing.expectApproxEqAbs(-camera_step[axis] * texels_per_clip_unit, actual, 1.001);
+                }
+            }
+            previous[layer] = projected;
+        }
+    }
+    for (moved) |changed| try std.testing.expect(changed);
+}
+
+test "rotating the camera preserves cascade scale, texel alignment and XY slice coverage" {
+    var camera = Camera.init(&layout, 1);
+    camera.updatePosition(.{ 31.95, -7.2, 15.03 });
+    var light = DirectionalLight.init(.{ .direction = .{ 0.5, 0.5, -1, 0 }, .color = @splat(1), .intensity = 1 });
+    for ([_]f32{ 1, 16.0 / 9.0, 3 }) |aspect| {
+        camera.updateTargetScreenSize(aspect);
+        var initial: [3]zmath.Mat = undefined;
+        for (0..32) |step| {
+            const angle = @as(f32, @floatFromInt(step)) * (std.math.pi / 16.0);
+            camera.updateView(utils.matMul(zmath.rotationX(angle * 0.5), zmath.rotationY(angle)));
+            for (&light.cascades, [_]f32{ 200, 50, 10.53 }, 0..) |*cascade, distance, layer| {
+                light.applyCameraFrustum(cascade, &camera);
+                const matrix = cascade.clip_from_chunk;
+                if (step == 0) initial[layer] = matrix;
+                inline for (0..2) |axis| {
+                    for (0..3) |row| try std.testing.expectEqual(initial[layer][row][axis], matrix[row][axis]);
+                    const shift = (matrix[3][axis] - initial[layer][3][axis]) * texels_per_clip_unit;
+                    try std.testing.expectApproxEqAbs(@round(shift), shift, 0.001);
+                }
+                const slice = camera.getChunkFrustumPoints(distance).applyMatrix(matrix);
+                inline for (0..2) |axis| {
+                    try std.testing.expect(slice.getMin()[axis] >= -1);
+                    try std.testing.expect(slice.getMax()[axis] <= 1);
+                }
+            }
+        }
+    }
+}
+
+test "distant translation preserves camera projection and shadow precision" {
     var near = Camera.init(&layout, 1.5);
     near.updatePosition(.{ 3.25, -2.5, 6.125 });
     near.updateView(zmath.rotationZ(0.3));
@@ -139,10 +212,13 @@ test "camera and all shadow cascades are invariant under a distant chunk transla
         near_light.applyCameraFrustum(near_cascade, &near);
         far_light.applyCameraFrustum(far_cascade, &far);
         try std.testing.expectEqual(far.chunk, far_cascade.chunk);
-        for (near_cascade.clip_from_chunk, far_cascade.clip_from_chunk) |expected, actual| try expectVector(expected, actual, 0.00001);
+        for (0..3) |row| try expectVector(near_cascade.clip_from_chunk[row], far_cascade.clip_from_chunk[row], 0.00001);
         const near_shadow = utils.matApply(utils.matMul(near_cascade.clip_from_chunk, near_model), vertex);
         const far_shadow = utils.matApply(utils.matMul(far_cascade.clip_from_chunk, far_model), vertex);
-        try expectVector(near_shadow, far_shadow, 0.00001);
+        // A billion metres need not span an integral number of texels.
+        // Each center rounds by at most half a texel on the world grid.
+        inline for (0..2) |axis| try std.testing.expectApproxEqAbs(near_shadow[axis], far_shadow[axis], 1 / texels_per_clip_unit + 0.00001);
+        inline for (2..4) |axis| try std.testing.expectApproxEqAbs(near_shadow[axis], far_shadow[axis], 0.00001);
         // The CPU per-object path and GPU-style position-then-projection path agree.
         try expectVector(far_shadow, utils.matApply(far_cascade.clip_from_chunk, utils.matApply(far_model, vertex)), 0.00001);
     }

@@ -282,7 +282,7 @@ pub const Engine = struct {
         const first_pass_normal_output_texture = ScreenTexture.init(gctx, w, h, NORMAL_OUTPUT_FORMAT);
         const ssao_output_texture = ScreenTexture.init(gctx, w, h, SSAO_OUTPUT_FORMAT);
         const shadow_map_texture = ShadowMapTexture.init(gctx, .{ .layers_count = 3 });
-        const shadow_map_depth_texture = DepthTexture.init(gctx, 1024, 1024);
+        const shadow_map_depth_texture = DepthTexture.init(gctx, ShadowMapTexture.resolution, ShadowMapTexture.resolution);
 
         // -- samplers --
         const texture_sampler = gctx.createSampler(.{});
