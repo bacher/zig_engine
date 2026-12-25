@@ -178,7 +178,7 @@ test "rotating the camera preserves cascade scale and texel alignment with full 
                     const shift = (matrix[3][axis] - initial[layer][3][axis]) * texels_per_clip_unit;
                     try std.testing.expectApproxEqAbs(@round(shift), shift, 0.001);
                 }
-                const interval = ShadowInterval.forLayer(@backingInt(cascade.layer));
+                const interval = ShadowInterval.forReceivers(@backingInt(cascade.layer));
                 for (camera.getChunkFrustumCorners(interval.near, interval.far)) |corner| {
                     const clip = utils.matApply(matrix, corner);
                     try std.testing.expect(@abs(clip[0]) <= 1 and @abs(clip[1]) <= 1);
@@ -368,27 +368,31 @@ test "chunk visibility matches homogeneous corner clipping for camera and each l
     try std.testing.expect(offscreen_casters > 0);
 }
 
-test "caster culling retains sampled slice receivers across the entire light depth" {
+test "caster culling retains slice and overlap receivers across the entire light depth" {
     const visibility = @import("chunk_visibility.zig");
     const resolution: f32 = @import("light.zig").shadow_map_resolution;
     var camera = Camera.init(&layout, 1);
     var light = DirectionalLight.init(.{ .direction = .{ 0.2, 0.3, -1, 0 }, .color = @splat(1), .intensity = 1 });
     var offscreen = false;
     var pruned = false;
+    const receiver_starts = [3]f32{ 46.053, 9.478, @import("projection.zig").near };
     for ([_]f32{ 0.7, 16.0 / 9.0, 5 }) |aspect| {
         camera.updateTargetScreenSize(aspect);
         for (0..12) |i| {
             const angle = @as(f32, @floatFromInt(i)) * std.math.pi / 6.0;
-            light.params.direction = if (i % 2 == 0) .{ 0.2, 0.3, -1, 0 } else .{ 0, 0, -1, 0 };
+            light.params.direction = if (i % 2 == 0) .{ 0, 0, -1, 0 } else .{ 0.2, 0.3, -1, 0 };
             camera.updatePosition(.{ 8191.75 + @as(f64, @floatFromInt(i)) / 16, -1e9 + 31.8, 1e9 + 0.25 });
             camera.updateView(utils.matMul(zmath.rotationX(0.6 * @sin(angle)), zmath.rotationY(angle)));
             const eye = visibility.View.init(&layout, camera.chunk, camera.clip_from_world_chunked);
             for (&light.cascades) |*cascade| {
                 light.applyCameraFrustum(cascade, &camera);
                 const view = cascade.casterView(&layout);
-                const interval = ShadowInterval.forLayer(@backingInt(cascade.layer));
-                // Sample screen corners, edges and interior across the interval.
-                for ([_]f32{ interval.near, (interval.near + interval.far) * 0.5, interval.far }) |d| {
+                const layer = @backingInt(cascade.layer);
+                const interval = ShadowInterval.forLayer(layer);
+                const overlap_start = receiver_starts[layer];
+                try std.testing.expectApproxEqAbs(overlap_start, ShadowInterval.forReceivers(layer).near, 0.00001);
+                // Sample the overlap boundaries, nominal slice, and screen edges.
+                for ([_]f32{ overlap_start, (overlap_start + interval.near) * 0.5, interval.near, (interval.near + interval.far) * 0.5, interval.far }) |d| {
                     const grid = [_]f32{ -1, -0.5, 0, 0.5, 1 };
                     for (grid) |x| for (grid) |y| {
                         const receiver = utils.resolvePosition(utils.matApply(camera.world_from_clip_chunked, .{ x, y, @import("projection.zig").near / d, 1 }));

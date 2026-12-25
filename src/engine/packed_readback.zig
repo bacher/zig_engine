@@ -8,7 +8,8 @@ const cargo = @import("packed_renderer.zig");
 const callbacks = @import("world_coordinate_readback.zig");
 const Layouts = @import("bind_group_layouts.zig").BindGroupLayouts;
 const WorldLayout = @import("world_layout.zig").WorldLayout;
-const ShadowInterval = @import("shadow_cascades.zig").Interval;
+const shadow_cascades = @import("shadow_cascades.zig");
+const ShadowInterval = shadow_cascades.Interval;
 const Camera = @import("camera.zig").Camera;
 const DirectionalLight = @import("light.zig").DirectionalLight;
 const side = 128;
@@ -61,16 +62,38 @@ fn shadowProbe(case: Case) ?ShadowProbe {
     const far = ShadowInterval.forLayer(0);
     return switch (case) {
         .cube_near_start => .{ .view_depth = near.near, .layer = 2 },
-        .cube_near_end => .{ .view_depth = near.far - 0.01, .layer = 2 },
+        .cube_near_end => .{ .view_depth = shadow_cascades.transitionStart(2) - 0.01, .layer = 2 },
         .cube_middle_start => .{ .view_depth = middle.near + 0.01, .layer = 1 },
-        .cube_middle_end => .{ .view_depth = middle.far - 0.01, .layer = 1 },
+        .cube_middle_end => .{ .view_depth = shadow_cascades.transitionStart(1) - 0.01, .layer = 1 },
         .cube_far_start => .{ .view_depth = far.near + 0.01, .layer = 0 },
-        .cube_far_end => .{ .view_depth = far.far - 0.01, .layer = 0 },
-        .cube_far_yawed => .{ .view_depth = far.far - 0.01, .layer = 0, .yawed = true },
+        .cube_far_end => .{ .view_depth = shadow_cascades.transitionStart(0) - 0.01, .layer = 0 },
+        .cube_far_yawed => .{ .view_depth = shadow_cascades.transitionStart(0) - 0.01, .layer = 0, .yawed = true },
         .cube_outside_cascades => .{ .view_depth = far.far + 0.01, .layer = null },
         else => null,
     };
 }
+
+const TransitionProbe = struct { view_depth: f32, layer: u8, expected_weight: f32 };
+const transition_probes = probes: {
+    // Assert the cubic weights at quarter points as well as both endpoints
+    // and their neighbors, so a linear blend or a discontinuity both fail.
+    const points = [7][2]f32{
+        .{ -0.01, 0 },      .{ 0, 0 }, .{ 0.25, 0.15625 }, .{ 0.5, 0.5 },
+        .{ 0.75, 0.84375 }, .{ 1, 1 }, .{ 1.01, 1 },
+    };
+    var probes: [3 * points.len]TransitionProbe = undefined;
+    for (0..3) |i| {
+        const layer: u8 = @intCast(i);
+        // Pin the documented final fade independently of the shader constants.
+        const start = if (layer == 0) 180 else shadow_cascades.transitionStart(layer);
+        const end = if (layer == 0) 200 else ShadowInterval.forLayer(layer).far;
+        const span = end - start;
+        for (points, probes[i * points.len ..][0..points.len]) |point, *probe| {
+            probe.* = .{ .view_depth = start + span * point[0], .layer = layer, .expected_weight = point[1] };
+        }
+    }
+    break :probes probes;
+};
 
 pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
     const allocator = std.testing.allocator;
@@ -163,6 +186,10 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     var across = light_matrix;
     across[0][0] = 1;
     across[3] = .{ -0.5, 0, 0.5, 1 };
+    var reversed_across = across;
+    reversed_across[0][0] = -1;
+    reversed_across[3][0] = 0.5;
+    reversed_across[3][2] = 0.8;
     var probe_camera = Camera.init(&world, 16.0 / 9.0);
     var probe_lights: [2]DirectionalLight = @splat(.init(.{ .direction = .{ 1, 0, 0, 0 }, .color = @splat(1), .intensity = 1 }));
     for (&probe_lights, [_]f32{ 0, std.math.pi / 6.0 }) |*light, yaw| {
@@ -194,13 +221,17 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     defer shadow_color.release();
     const shadow_view = shadow_color.createView(.{});
     defer shadow_view.release();
-    const mapped = buffer(device, bytes * 2 * cases.len, .{ .copy_dst = true, .map_read = true });
+    const case_count = cases.len + if (real_atlas) @as(usize, 0) else transition_probes.len;
+    const mapped_size = bytes * 2 * case_count;
+    const mapped = buffer(device, mapped_size, .{ .copy_dst = true, .map_read = true });
     defer mapped.release();
     var faces: [6]cargo.Face = undefined;
     for (&faces, 0..) |*face, direction| face.* = .{ .local = .{ 0, 0, 0 }, .material = 2, .direction = @intCast(direction) };
     const item = cargo.Instance{ .local = .{ 0, 0, 0 }, .material = 14 };
     const pallet_item = cargo.Instance{ .local = .{ 0, 0, 0 }, .material = 23 };
-    for (cases, 0..) |case, index| {
+    for (0..case_count) |index| {
+        const transition = if (index < cases.len) null else transition_probes[index - cases.len];
+        const case = if (transition == null) cases[index] else .cube_front;
         const top = switch (case) {
             .cube_top, .packaging_top, .pallet_top, .road_top, .cargo_pallet_top, .marker, .stopped_marker, .crate_low_top, .shadow_pallet, .shadow_top, .shadow_crate_top => true,
             else => false,
@@ -241,9 +272,10 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
             for (&matrix) |*row| row[2] = row[3] - row[2];
         }
         const probe = shadowProbe(case);
-        if (probe) |p| {
+        const view_depth = if (probe) |p| p.view_depth else if (transition) |p| p.view_depth else 1;
+        if (view_depth != 1) {
             // Match perspective clip W while keeping the same rasterized cube.
-            for (&matrix) |*row| row.* *= @as(zmath.Vec, @splat(p.view_depth));
+            for (&matrix) |*row| row.* *= @as(zmath.Vec, @splat(view_depth));
         }
         gctx.queue.writeBuffer(clip_buffer, 0, zmath.Mat, &.{matrix});
         var light_matrices: [3]zmath.Mat = @splat(light_matrix);
@@ -263,6 +295,16 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
                 for (&light_depths[layer], gaps_meters[layer]) |*sample, gap| sample.* = across[3][2] - gap * depth_per_meter;
             } else {
                 light_depths = @splat(.{ 0, 0 });
+            }
+        }
+        if (transition) |p| {
+            // The reversed UV shadows the right sample in the next layer.
+            // Its receiver depth would shadow both samples in the current layer.
+            light_matrices[p.layer] = across;
+            light_depths[p.layer] = .{ 0, 0.6 };
+            if (p.layer > 0) {
+                light_matrices[p.layer - 1] = reversed_across;
+                light_depths[p.layer - 1] = .{ 0.7, 0.9 };
             }
         }
         gctx.queue.writeBuffer(light_buffer, 0, zmath.Mat, &light_matrices);
@@ -335,15 +377,15 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
         gctx.queue.submit(&.{commands});
     }
     mapping.* = .{};
-    mapped.mapAsync(.{ .read = true }, 0, bytes * 2 * cases.len, callbacks.MapResponse.callback, mapping);
+    mapped.mapAsync(.{ .read = true }, 0, mapped_size, callbacks.MapResponse.callback, mapping);
     defer mapped.unmap();
     try callbacks.waitForCallback(device, &mapping.done);
     try std.testing.expectEqual(wgpu.BufferMapAsyncStatus.success, mapping.status);
-    const results = mapped.getConstMappedRange(u8, 0, bytes * 2 * cases.len) orelse return error.NoMappedGpuResults;
+    const results = mapped.getConstMappedRange(u8, 0, mapped_size) orelse return error.NoMappedGpuResults;
     if (!real_atlas) try inspect(results);
     if (std.c.getenv("PACKED_RENDER_ARTIFACT_DIR")) |path| try writeArtifacts(std.mem.span(path), results, real_atlas);
     const stats = renderer.stats();
-    std.debug.print("Packed GPU cases={d}, draws={d}+{d}shadow, uploads={d}B/{d}calls, moved={d}, GPUcapacity={d}B, CPUcapacity~{d}B\n", .{ cases.len, stats.draw_calls, stats.shadow_draw_calls, stats.source_upload_bytes, stats.source_upload_calls, stats.moved_records, stats.gpu_capacity_bytes, stats.cpu_capacity_bytes });
+    std.debug.print("Packed GPU cases={d}, draws={d}+{d}shadow, uploads={d}B/{d}calls, moved={d}, GPUcapacity={d}B, CPUcapacity~{d}B\n", .{ case_count, stats.draw_calls, stats.shadow_draw_calls, stats.source_upload_bytes, stats.source_upload_calls, stats.moved_records, stats.gpu_capacity_bytes, stats.cpu_capacity_bytes });
 }
 
 fn writeArtifacts(directory: []const u8, data: []const u8, real_atlas: bool) !void {
@@ -395,7 +437,10 @@ fn pixel(x: f32, y: f32) usize {
     return py * side + px;
 }
 fn colorAt(data: []const u8, case: Case, x: f32, y: f32) [4]u8 {
-    return data[@as(usize, @backingInt(case)) * bytes * 2 + pixel(x, y) * 4 ..][0..4].*;
+    return colorAtIndex(data, @backingInt(case), x, y);
+}
+fn colorAtIndex(data: []const u8, index: usize, x: f32, y: f32) [4]u8 {
+    return data[index * bytes * 2 + pixel(x, y) * 4 ..][0..4].*;
 }
 fn floatAt(data: []const u8, case: Case, x: f32, y: f32, depth: bool) f32 {
     return @bitCast(data[@as(usize, @backingInt(case)) * bytes * 2 + (if (depth) @as(usize, bytes) else 0) + pixel(x, y) * 4 ..][0..4].*);
@@ -430,6 +475,17 @@ fn inspect(data: []const u8) !void {
         for (0..3) |axis| try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(resource[axis])) / 2, @as(f32, @floatFromInt(shaded[axis])), 1);
         try std.testing.expectEqual(resource[3], shaded[3]);
         try std.testing.expectEqual(lit, colorAt(data, case, 0.75, 0.7));
+    }
+    for (transition_probes, cases.len..) |probe, index| {
+        errdefer std.debug.print("Shadow transition layer={d} depth={d} expected weight={d}\n", .{ probe.layer, probe.view_depth, probe.expected_weight });
+        const factors = [2]f32{ 0.5 + 0.5 * probe.expected_weight, if (probe.layer == 0) 1 else 1 - 0.5 * probe.expected_weight };
+        for ([_]f32{ 0.25, 0.75 }, [2][4]u8{ resource, lit }, factors) |x, full_light, factor| {
+            const actual = colorAtIndex(data, index, x, 0.7);
+            for (actual[0..3], full_light[0..3]) |channel, unshadowed| {
+                try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(unshadowed)) * factor, @as(f32, @floatFromInt(channel)), 1);
+            }
+            try std.testing.expectEqual(full_light[3], actual[3]);
+        }
     }
     for ([_]Case{ .packaging_front, .packaging_inside }) |case| {
         try std.testing.expectEqual(background, colorAt(data, case, 0.25, 0.7));
