@@ -84,8 +84,7 @@ fn createEngine(gctx: *zgpu.GraphicsContext) !*Engine {
     engine.texture_repeat_sampler = gctx.createSampler(.{ .address_mode_u = .repeat });
     engine.texture_mirror_sampler = gctx.createSampler(.{ .address_mode_u = .mirror_repeat });
     engine.depth_texture = DepthTexture.init(gctx, 8, 8);
-    engine.shadow_map_depth_texture = DepthTexture.init(gctx, ShadowMapTexture.resolution, ShadowMapTexture.resolution);
-    engine.shadow_map_texture = ShadowMapTexture.init(gctx, .{ .layers_count = 3 });
+    engine.shadow_map_texture = ShadowMapTexture.init(gctx);
     engine.first_pass_color_output_texture = ScreenTexture.init(gctx, 8, 8, .rgba16_float);
     engine.first_pass_normal_output_texture = ScreenTexture.init(gctx, 8, 8, .rgba16_float);
     engine.ssao_output_texture = ScreenTexture.init(gctx, 8, 8, .r16_float);
@@ -308,6 +307,18 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
 
         const encoder = gctx.device.createCommandEncoder(null);
         defer encoder.release();
+        const debug_inset = count == threshold + 2;
+        if (debug_inset) {
+            for (engine.shadow_map_texture.layers_views, [_]f32{ 0.25, 0.5, 1 }) |layer, stored_depth| {
+                const shadow_pass = encoder.beginRenderPass(.{
+                    .color_attachments = null,
+                    .color_attachment_count = 0,
+                    .depth_stencil_attachment = &.{ .view = layer.view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = stored_depth },
+                });
+                shadow_pass.end();
+                shadow_pass.release();
+            }
+        }
         const colors = [_]wgpu.RenderPassColorAttachment{
             .{ .view = color_view, .load_op = .clear, .store_op = .store },
             .{ .view = normal_view, .load_op = .clear, .store_op = .store },
@@ -322,7 +333,6 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
         const saved_allocator = engine.allocator;
         engine.allocator = failing.allocator();
         engine.drawSceneForward(pass, scene, candidates);
-        const debug_inset = count == threshold + 2;
         if (debug_inset) engine.drawTextureDebugScreen(pass);
         engine.allocator = saved_allocator;
         try std.testing.expect(!failing.has_induced_failure);
@@ -343,11 +353,11 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
         try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, pixels[31 * 64 + 31]);
         const expected_sky: [4]u8 = if (step == 0 or count == threshold + 2) .{ 0, 255, 0, 255 } else .{ 0, 0, 255, 255 };
         try std.testing.expectEqual(expected_sky, pixels[0]);
-        // The untouched shadow texture samples as zero, so the inset is white.
-        const white = [4]u8{ 255, 255, 255, 255 };
+        // The inset inverts native depth from layer 0 (1 - 0.25).
+        const inset_color = [4]u8{ 191, 191, 191, 255 };
         const red = [4]u8{ 255, 0, 0, 255 };
-        try std.testing.expectEqual(if (debug_inset) white else red, pixels[36 * 64 + 36]);
-        try std.testing.expectEqual(if (debug_inset) white else expected_sky, pixels[60 * 64 + 60]);
+        try std.testing.expectEqual(if (debug_inset) inset_color else red, pixels[36 * 64 + 36]);
+        try std.testing.expectEqual(if (debug_inset) inset_color else expected_sky, pixels[60 * 64 + 60]);
     }
 }
 

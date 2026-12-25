@@ -29,7 +29,7 @@ flowchart LR
 
 | Stage | Current behavior |
 | --- | --- |
-| Shadows | One pass for each of three cascades per scene light; writes an `r32_float` layer with a separate depth attachment. |
+| Shadows | One depth-only pass per cascade writes directly to its layer of a `depth32_float` texture array. |
 | Forward scene | Clears and renders color (`rgba8_unorm`), encoded view-space normals (`rgb10_a2_unorm`), and depth. Some pipelines disable normal writes. |
 | SSAO | Full-screen pass reconstructs view-space positions from depth and uses the normal texture to estimate occlusion; output is `r16_float`. |
 | Final composite | Full-screen pass copies scene color or multiplies it by SSAO. Optional blur/debug display are applied here. |
@@ -369,7 +369,7 @@ focus/pause transitions, and preserving motion through material selection.
 
 ## Directional shadows and light limitations
 
-A light records a direction, color, and intensity, and has three cascades. Each cascade is anchored at the camera chunk. The nominal intervals for layers 2, 1, and 0 are 0.01–10.53 m, 10.53–50 m, and 50–200 m along the camera's view axis. Each 1024 by 1024 shadow layer uses an orthographic projection with forward depth, a clear value of 1, and a `less` test.
+A light records a direction, color, and intensity, and has three cascades. Each cascade is anchored at the camera chunk. The nominal intervals for layers 2, 1, and 0 are 0.01–10.53 m, 10.53–50 m, and 50–200 m along the camera's view axis. Each 1024 by 1024 shadow layer uses an orthographic projection with forward depth, a clear value of 1, and a `less` test. The shadow debug inset shows the inverted depth of layer 0.
 
 The two shorter intervals blend to the next layer over their last 10%. Layer 1 starts covering receivers at 9.478 m and layer 0 starts at 46.053 m. Each cascade uses a square light-space footprint around the sphere enclosing all eight corners of its receiver slice, including its overlap with the preceding interval. The projection and receiver distances determine the radius, so rotating the camera preserves the world-space texel size. One texel of padding on each side covers center rounding and floating-point error. The depth range is at least 300 m and grows when needed to fit the receiver corners, roundoff allowance, and 32 m of caster headroom toward the light.
 
@@ -383,11 +383,11 @@ The debug window shows scene objects, resident chunk layers and submitted triang
 
 Run `zig build bench-shadow-culling -Doptimize=ReleaseFast` to compare full-map queries and the production slice rectangle. It uses the same 24 camera headings at 16:9 over 1,024 terrain chunks and 16,384 small objects as the earlier infinite-cone benchmark. Counts sum all three passes over all headings. Estimated triangles assume 1,024 exposed quads per chunk and 12 triangles per object. Query timing is the median of nine runs after warm-up with the cascade fit and receiver rectangle prepared in advance. The prior rectangle timing included its infinite-cone footprint calculation.
 
-Regular meshes, skinned meshes, primitives, window boxes, height-map terrain, and resident voxel geometry cast shadows. Terrain's visible and shadow shaders share the height-derived vertex function; voxel shaders likewise share face-derived geometry. Shadow sampling uses the same chunk frame as casting.
+Regular meshes, skinned meshes, primitives, window boxes, height-map terrain, resident voxel geometry, and packed cargo cast shadows. Opaque casters use vertex-only pipelines. Packed cargo cutouts keep a fragment stage that discards uncovered strap and alpha-tested fragments before depth is stored. Terrain's visible and shadow shaders share the height-derived vertex function. Voxel shaders likewise share face-derived geometry. Shadow sampling uses the same chunk frame as casting.
 
 The mesh (including skinned meshes), voxel, height-map, and packed fragment shaders share `shadow_map/sampling.wgsl`. Zig generates shader constants for the splits and transition starts from the same distances used for the CPU fit and prepends them with the shared WGSL to each fragment source at compile time. `shadowFactor` takes the texture, sampler, reciprocal camera depth, and three light-space positions, keeping it independent of the pipeline's bind group indices. [CPU splits](../src/engine/shadow_cascades.zig) · [Shared WGSL source](../src/engine/shaders/shadow_map/sampling.wgsl)
 
-The shared function compares the fragment position's reciprocal clip W with the reciprocal splits and samples at explicit LOD 0. It samples one layer in the interior of an interval and both adjacent layers in the overlap. A cubic smoothstep in linear camera depth interpolates their shadow factors. From 180 to 200 m the shader uses the same curve to fade the single layer 0 sample to full light. At 200 m and beyond it returns full light without sampling the map.
+The shared function compares the fragment position's reciprocal clip W with the reciprocal splits and reads the nearest depth texel at explicit LOD 0. It samples one layer in the interior of an interval and both adjacent layers in the overlap. A cubic smoothstep in linear camera depth interpolates their shadow factors. From 180 to 200 m the shader uses the same curve to fade the single layer 0 sample to full light. At 200 m and beyond it returns full light without sampling the map.
 
 Layers 2, 1, and 0 have receiver depth biases of 0.6, 2.4, and 6 m respectively. The CPU divides each bias by the fitted light depth and subtracts it from the receiver matrix's clip Z translation. The comparison uses that biased depth and the original caster depth from the map, so changing a cascade's depth range preserves its bias in metres. Each layer returns a factor of 0.5 in shadow or 1.0 in full light. The callers multiply RGB by the resulting factor and discard fragments with alpha below 0.25 in the visible pass. The mesh shadow path renders geometry without sampling that alpha texture, so transparent cutouts and shadows need separate validation.
 

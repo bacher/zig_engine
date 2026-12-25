@@ -104,11 +104,10 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, overs
     const atlas_entries = [_]wgpu.BindGroupEntry{ .{ .binding = 0, .texture_view = atlas_view, .size = 0 }, .{ .binding = 1, .sampler = sampler, .size = 0 } };
     const atlas_binding = device.createBindGroup(.{ .layout = gctx.lookupResource(layouts.regular.bind_group_layout_handle).?, .entries = &atlas_entries, .entry_count = atlas_entries.len });
     defer atlas_binding.release();
-    const shadow = device.createTexture(.{ .size = .{ .width = 1, .height = 1, .depth_or_array_layers = 3 }, .format = .r32_float, .usage = .{ .texture_binding = true, .copy_dst = true } });
+    const shadow = device.createTexture(.{ .size = .{ .width = 1, .height = 1, .depth_or_array_layers = 3 }, .format = .depth32_float, .usage = .{ .texture_binding = true, .render_attachment = true } });
     defer shadow.release();
-    const shadow_view = shadow.createView(.{ .dimension = .tvdim_2d_array });
+    const shadow_view = shadow.createView(.{ .dimension = .tvdim_2d_array, .aspect = .depth_only });
     defer shadow_view.release();
-    gctx.queue.writeTexture(.{ .texture = shadow }, .{ .bytes_per_row = 4, .rows_per_image = 1 }, .{ .width = 1, .height = 1, .depth_or_array_layers = 3 }, f32, &.{ 1, 1, 1 });
     const shadow_entries = [_]wgpu.BindGroupEntry{
         .{ .binding = 0, .buffer = uniforms, .offset = 768, .size = 192 },
         .{ .binding = 1, .texture_view = shadow_view, .size = 0 },
@@ -155,6 +154,19 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, overs
         }
         const encoder = device.createCommandEncoder(null);
         defer encoder.release();
+        if (frame == 0) {
+            for (0..3) |layer| {
+                const view = shadow.createView(.{ .dimension = .tvdim_2d, .base_array_layer = @intCast(layer), .array_layer_count = 1, .aspect = .depth_only });
+                defer view.release();
+                const clear = encoder.beginRenderPass(.{
+                    .color_attachments = null,
+                    .color_attachment_count = 0,
+                    .depth_stencil_attachment = &.{ .view = view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = 1 },
+                });
+                clear.end();
+                clear.release();
+            }
+        }
         const attachments = [_]wgpu.RenderPassColorAttachment{
             .{ .view = color_view, .load_op = .clear, .store_op = .store, .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 1 } },
             .{ .view = normal_view, .load_op = .clear, .store_op = .store, .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 0 } },

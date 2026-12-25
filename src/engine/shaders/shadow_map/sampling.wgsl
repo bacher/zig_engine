@@ -1,7 +1,7 @@
 // Shared by mesh, skinned mesh, voxel, height-map, and packed fragment shaders.
 // Texture parameters keep this independent of each pipeline's bind group index.
 fn shadowFactor(
-    shadow_texture: texture_2d_array<f32>,
+    shadow_texture: texture_depth_2d_array,
     shadow_sampler: sampler,
     reciprocal_view_depth: f32,
     position_light_clip_0: vec4<f32>,
@@ -38,7 +38,7 @@ fn shadowFactor(
 }
 
 fn sampleShadowLayer(
-    shadow_texture: texture_2d_array<f32>,
+    shadow_texture: texture_depth_2d_array,
     shadow_sampler: sampler,
     light_clip_pos: vec4f,
     layer: i32,
@@ -50,8 +50,8 @@ fn sampleShadowLayer(
         shadow_sampler,
         shadowClipToUv(light_clip_pos),
         layer,
-        0.0,
-    ).r;
+        0,
+    );
     // The receiver matrix already applies the layer's depth bias.
     return select(1.0, 0.5, shadow_map_depth < light_clip_pos.z / light_clip_pos.w);
 }

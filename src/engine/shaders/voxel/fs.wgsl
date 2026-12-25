@@ -3,7 +3,7 @@
 @group(1) @binding(1) var texture_sampler: sampler;
 
 // shadow map bind group
-@group(2) @binding(1) var shadow_map_texture: texture_2d_array<f32>;
+@group(2) @binding(1) var shadow_map_texture: texture_depth_2d_array;
 @group(2) @binding(2) var shadow_map_texture_sampler: sampler;
 
 struct FragmentOut {

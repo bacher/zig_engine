@@ -51,6 +51,7 @@ const Case = enum {
     shadow_inside,
     shadow_top,
     shadow_crate_top,
+    shadow_cube,
 };
 const cases = std.enums.values(Case);
 
@@ -197,10 +198,29 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
         for (&light.cascades) |*cascade| light.applyCameraFrustum(cascade, &probe_camera);
     }
     const light_extent = wgpu.Extent3D{ .width = 2, .height = 1, .depth_or_array_layers = 3 };
-    const light_texture = device.createTexture(.{ .size = light_extent, .format = .r32_float, .usage = .{ .texture_binding = true, .copy_dst = true } });
+    const light_texture = device.createTexture(.{ .size = light_extent, .format = .depth32_float, .usage = .{ .texture_binding = true, .render_attachment = true } });
     defer light_texture.release();
-    const light_view = light_texture.createView(.{ .dimension = .tvdim_2d_array, .array_layer_count = 3 });
+    const light_view = light_texture.createView(.{ .dimension = .tvdim_2d_array, .aspect = .depth_only });
     defer light_view.release();
+    var light_layer_views: [3]wgpu.TextureView = undefined;
+    for (&light_layer_views, 0..) |*view, i| {
+        view.* = light_texture.createView(.{ .dimension = .tvdim_2d, .base_array_layer = @intCast(i), .array_layer_count = 1, .aspect = .depth_only });
+    }
+    defer for (light_layer_views) |view| view.release();
+    // Render test depths because WebGPU depth attachments cannot be populated
+    // with queue.writeTexture. The viewport maps clip Z to the desired texel.
+    const fill_shader = zgpu.createWgslShaderModule(device,
+        \\@vertex fn main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+        \\    let vertices = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+        \\    return vec4f(vertices[i], 0, 1);
+        \\}
+    , "packed shadow test depth fill");
+    defer fill_shader.release();
+    const fill_pipeline = device.createRenderPipeline(.{
+        .vertex = .{ .module = fill_shader, .entry_point = "main" },
+        .depth_stencil = &.{ .format = .depth32_float, .depth_compare = .always, .depth_write_enabled = true },
+    });
+    defer fill_pipeline.release();
     const light_entries = [_]wgpu.BindGroupEntry{ .{ .binding = 0, .buffer = light_buffer, .size = 192 }, .{ .binding = 1, .texture_view = light_view, .size = 0 }, .{ .binding = 2, .sampler = sampler, .size = 0 } };
     const light_binding = device.createBindGroup(.{ .layout = gctx.lookupResource(layouts.shadow_map.bind_group_layout_handle).?, .entries = &light_entries, .entry_count = light_entries.len });
     defer light_binding.release();
@@ -217,10 +237,6 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     defer depth.release();
     const depth_view = depth.createView(.{});
     defer depth_view.release();
-    const shadow_color = device.createTexture(.{ .size = extent, .format = .r32_float, .usage = .{ .render_attachment = true, .copy_src = true } });
-    defer shadow_color.release();
-    const shadow_view = shadow_color.createView(.{});
-    defer shadow_view.release();
     const case_count = cases.len + if (real_atlas) @as(usize, 0) else transition_probes.len;
     const mapped_size = bytes * 2 * case_count;
     const mapped = buffer(device, mapped_size, .{ .copy_dst = true, .map_read = true });
@@ -238,7 +254,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
         };
         const inside = case == .packaging_inside or case == .shadow_inside;
         const shadow = switch (case) {
-            .shadow_pallet, .shadow_front, .shadow_inside, .shadow_top, .shadow_crate_top => true,
+            .shadow_pallet, .shadow_front, .shadow_inside, .shadow_top, .shadow_crate_top, .shadow_cube => true,
             else => false,
         };
         const oblique = case == .cube_oblique or case == .road_oblique or case == .cargo_pallet_oblique or case == .marker_oblique or case == .stopped_oblique;
@@ -308,10 +324,9 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
             }
         }
         gctx.queue.writeBuffer(light_buffer, 0, zmath.Mat, &light_matrices);
-        gctx.queue.writeTexture(.{ .texture = light_texture }, .{ .bytes_per_row = light_extent.width * 4, .rows_per_image = 1 }, light_extent, [2]f32, &light_depths);
         var source = cargo.Source{ .chunk = source_chunk, .revision = index + 1 };
         switch (case) {
-            .cube_front, .cube_top, .cube_hidden, .cube_near_start, .cube_near_end, .cube_middle_start, .cube_middle_end, .cube_far_start, .cube_far_end, .cube_far_yawed, .cube_outside_cascades, .cube_oblique, .cube_seam => source.faces = &faces,
+            .cube_front, .cube_top, .cube_hidden, .cube_near_start, .cube_near_end, .cube_middle_start, .cube_middle_end, .cube_far_start, .cube_far_end, .cube_far_yawed, .cube_outside_cascades, .cube_oblique, .cube_seam, .shadow_cube => source.faces = &faces,
             .packaging_front, .packaging_inside, .packaging_top, .shadow_front, .shadow_inside, .shadow_top => source.packaging = &.{item},
             .pallet_top, .shadow_pallet => source.pallets = &.{pallet_item},
             .road_top => source.models = &.{item},
@@ -347,11 +362,28 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
         renderer.upload(gctx);
         const encoder = device.createCommandEncoder(null);
         defer encoder.release();
+        if (!shadow) {
+            for (light_layer_views, light_depths) |view, pair| {
+                const fill = encoder.beginRenderPass(.{
+                    .color_attachments = null,
+                    .color_attachment_count = 0,
+                    .depth_stencil_attachment = &.{ .view = view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = pair[1] },
+                });
+                defer fill.release();
+                if (pair[0] != pair[1]) {
+                    fill.setPipeline(fill_pipeline);
+                    fill.setViewport(0, 0, 2, 1, pair[0], pair[0]);
+                    fill.setScissorRect(0, 0, 1, 1);
+                    fill.draw(3, 1, 0, 0);
+                }
+                fill.end();
+            }
+        }
         const color_attachments = [_]wgpu.RenderPassColorAttachment{
-            .{ .view = if (shadow) shadow_view else color_view, .load_op = .clear, .store_op = .store, .clear_value = if (shadow) .{ .r = 1, .g = 1, .b = 1, .a = 1 } else .{ .r = 32.0 / 255.0, .g = 64.0 / 255.0, .b = 96.0 / 255.0, .a = 1 } },
+            .{ .view = color_view, .load_op = .clear, .store_op = .store, .clear_value = .{ .r = 32.0 / 255.0, .g = 64.0 / 255.0, .b = 96.0 / 255.0, .a = 1 } },
             .{ .view = normal_view, .load_op = .clear, .store_op = .store },
         };
-        const pass = encoder.beginRenderPass(.{ .color_attachments = &color_attachments, .color_attachment_count = if (shadow) 1 else 2, .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = if (shadow) 1 else if (case == .cube_hidden) 0.9 else 0 } });
+        const pass = encoder.beginRenderPass(.{ .color_attachments = if (shadow) null else &color_attachments, .color_attachment_count = if (shadow) 0 else color_attachments.len, .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = if (shadow) 1 else if (case == .cube_hidden) 0.9 else 0 } });
         defer pass.release();
         pass.setBindGroup(0, scene_binding, &.{ 0, 0, 0, 0, 0 });
         pass.setBindGroup(1, atlas_binding, &.{});
@@ -361,7 +393,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
         const draws_before = renderer.stats().draw_calls;
         const triangles = renderer.draw(gctx, pass, shadow);
         switch (case) {
-            .cube_front => try std.testing.expectEqual(12, triangles),
+            .cube_front, .shadow_cube => try std.testing.expectEqual(12, triangles),
             .shadow_front => try std.testing.expectEqual(cargo.packaging_vertex_count / 3, triangles),
             .mixed_batch => {
                 try std.testing.expectEqual(@as(u64, 2), renderer.stats().draw_calls - draws_before);
@@ -370,7 +402,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
             else => {},
         }
         pass.end();
-        encoder.copyTextureToBuffer(.{ .texture = if (shadow) shadow_color else color }, .{ .buffer = mapped, .layout = .{ .offset = index * bytes * 2, .bytes_per_row = side * 4, .rows_per_image = side } }, extent);
+        if (!shadow) encoder.copyTextureToBuffer(.{ .texture = color }, .{ .buffer = mapped, .layout = .{ .offset = index * bytes * 2, .bytes_per_row = side * 4, .rows_per_image = side } }, extent);
         encoder.copyTextureToBuffer(.{ .texture = depth, .aspect = .depth_only }, .{ .buffer = mapped, .layout = .{ .offset = index * bytes * 2 + bytes, .bytes_per_row = side * 4, .rows_per_image = side } }, extent);
         const commands = encoder.finish(null);
         defer commands.release();
@@ -442,8 +474,8 @@ fn colorAt(data: []const u8, case: Case, x: f32, y: f32) [4]u8 {
 fn colorAtIndex(data: []const u8, index: usize, x: f32, y: f32) [4]u8 {
     return data[index * bytes * 2 + pixel(x, y) * 4 ..][0..4].*;
 }
-fn floatAt(data: []const u8, case: Case, x: f32, y: f32, depth: bool) f32 {
-    return @bitCast(data[@as(usize, @backingInt(case)) * bytes * 2 + (if (depth) @as(usize, bytes) else 0) + pixel(x, y) * 4 ..][0..4].*);
+fn depthAt(data: []const u8, case: Case, x: f32, y: f32) f32 {
+    return @bitCast(data[@as(usize, @backingInt(case)) * bytes * 2 + bytes + pixel(x, y) * 4 ..][0..4].*);
 }
 fn inspect(data: []const u8) !void {
     const full_side = colorAt(data, .crate_full_side, 0.5, 0.65);
@@ -452,18 +484,20 @@ fn inspect(data: []const u8) !void {
     const low_top = colorAt(data, .crate_low_top, 0.5, 0.5);
     try std.testing.expect(low_top[1] > @as(u16, low_top[0]) * 2 and low_top[1] > @as(u16, low_top[2]) * 2);
     // The low fill casts a shadow at z = 0.2 + 0.09 + 0.061 above the pallet.
-    try std.testing.expectApproxEqAbs(@as(f32, 0.8 - 0.5 * 0.351), floatAt(data, .shadow_crate_top, 0.5, 0.5, false), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.8 - 0.5 * 0.351), depthAt(data, .shadow_crate_top, 0.5, 0.5), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), depthAt(data, .shadow_cube, 0.25, 0.7), 1e-5);
+    try std.testing.expectEqual(@as(f32, 1), depthAt(data, .shadow_cube, -0.05, 0.7));
     const resource = colorAt(data, .cube_front, 0.25, 0.7);
     try std.testing.expectEqual(resource, colorAt(data, .cube_seam, 0.25, 0.7));
-    try std.testing.expectEqual(floatAt(data, .cube_front, 0.25, 0.7, true), floatAt(data, .cube_seam, 0.25, 0.7, true));
+    try std.testing.expectEqual(depthAt(data, .cube_front, 0.25, 0.7), depthAt(data, .cube_seam, 0.25, 0.7));
     try std.testing.expect(resource[2] > resource[1] and resource[1] > resource[0]);
     const wood = colorAt(data, .cube_front, 0.25, 0.17);
     try std.testing.expect(wood[0] > wood[1] and wood[1] > wood[2]);
     const strap = colorAt(data, .cube_front, 0.5, 0.7);
     try std.testing.expect(strap[0] < 50 and strap[2] < 60);
-    try std.testing.expect(floatAt(data, .cube_front, 0.25, 0.7, true) > 0);
+    try std.testing.expect(depthAt(data, .cube_front, 0.25, 0.7) > 0);
     try std.testing.expectEqual(background, colorAt(data, .cube_hidden, 0.25, 0.7));
-    try std.testing.expectApproxEqAbs(@as(f32, 0.9), floatAt(data, .cube_hidden, 0.25, 0.7, true), 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.9), depthAt(data, .cube_hidden, 0.25, 0.7), 1e-5);
     const lit = colorAt(data, .cube_front, 0.75, 0.7);
     for (cases) |case| {
         const probe = shadowProbe(case) orelse continue;
@@ -489,17 +523,17 @@ fn inspect(data: []const u8) !void {
     }
     for ([_]Case{ .packaging_front, .packaging_inside }) |case| {
         try std.testing.expectEqual(background, colorAt(data, case, 0.25, 0.7));
-        try std.testing.expectEqual(@as(f32, 0), floatAt(data, case, 0.25, 0.7, true));
-        try std.testing.expect(floatAt(data, case, 0.5, 0.7, true) > 0);
+        try std.testing.expectEqual(@as(f32, 0), depthAt(data, case, 0.25, 0.7));
+        try std.testing.expect(depthAt(data, case, 0.5, 0.7) > 0);
         try std.testing.expectEqual(strap, colorAt(data, case, 0.5, 0.7));
     }
     try std.testing.expectEqual(background, colorAt(data, .packaging_top, 0.3, 0.185));
-    try std.testing.expect(floatAt(data, .packaging_top, 0.5, 0.8, true) > 0);
+    try std.testing.expect(depthAt(data, .packaging_top, 0.5, 0.8) > 0);
     try std.testing.expectEqual(background, colorAt(data, .pallet_top, 0.3, 0.185));
-    try std.testing.expect(floatAt(data, .pallet_top, 0.3, 0.08, true) > 0);
-    try std.testing.expect(floatAt(data, .road_top, 0.3, 0.3, true) > 0.5);
-    try std.testing.expect(floatAt(data, .cargo_pallet_top, 0.3, 0.12, true) > 0);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.2 + 0.59 * 0.5), floatAt(data, .cargo_pallet_top, 0.3, 0.12, true), 1e-5);
+    try std.testing.expect(depthAt(data, .pallet_top, 0.3, 0.08) > 0);
+    try std.testing.expect(depthAt(data, .road_top, 0.3, 0.3) > 0.5);
+    try std.testing.expect(depthAt(data, .cargo_pallet_top, 0.3, 0.12) > 0);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.2 + 0.59 * 0.5), depthAt(data, .cargo_pallet_top, 0.3, 0.12), 1e-5);
     // Centered90% cargo pallet is floating at its original model's scaled z.
     try std.testing.expectEqual(background, colorAt(data, .cargo_pallet_top, 0.025, 0.08));
     const icon = colorAt(data, .marker, 0.5, 0.5);
@@ -508,18 +542,16 @@ fn inspect(data: []const u8) !void {
     try std.testing.expect(stopped[0] > 180 and stopped[1] < 30);
     const stopped_background = colorAt(data, .stopped_marker, 0.38, 0.45);
     try std.testing.expect(stopped_background[0] > stopped_background[2]);
-    try std.testing.expect(floatAt(data, .mixed_batch, 0.15, 0.5, true) > 0);
-    try std.testing.expect(floatAt(data, .mixed_batch, 0.65, 0.56, true) > 0);
+    try std.testing.expect(depthAt(data, .mixed_batch, 0.15, 0.5) > 0);
+    try std.testing.expect(depthAt(data, .mixed_batch, 0.65, 0.56) > 0);
     for ([_]Case{ .shadow_front, .shadow_inside }) |case| {
-        try std.testing.expectEqual(@as(f32, 1), floatAt(data, case, 0.25, 0.7, false));
-        try std.testing.expect(floatAt(data, case, 0.5, 0.7, false) < 1);
-        try std.testing.expectEqual(floatAt(data, case, 0.5, 0.7, true), floatAt(data, case, 0.5, 0.7, false));
+        try std.testing.expectEqual(@as(f32, 1), depthAt(data, case, 0.25, 0.7));
+        try std.testing.expect(depthAt(data, case, 0.5, 0.7) < 1);
     }
-    try std.testing.expectEqual(@as(f32, 1), floatAt(data, .shadow_top, 0.3, 0.185, false));
-    try std.testing.expect(floatAt(data, .shadow_top, 0.5, 0.8, false) < 1);
-    try std.testing.expectEqual(@as(f32, 1), floatAt(data, .shadow_pallet, 0.3, 0.185, false));
-    try std.testing.expect(floatAt(data, .shadow_pallet, 0.3, 0.08, false) < 1);
-    try std.testing.expectEqual(floatAt(data, .shadow_pallet, 0.3, 0.08, true), floatAt(data, .shadow_pallet, 0.3, 0.08, false));
+    try std.testing.expectEqual(@as(f32, 1), depthAt(data, .shadow_top, 0.3, 0.185));
+    try std.testing.expect(depthAt(data, .shadow_top, 0.5, 0.8) < 1);
+    try std.testing.expectEqual(@as(f32, 1), depthAt(data, .shadow_pallet, 0.3, 0.185));
+    try std.testing.expect(depthAt(data, .shadow_pallet, 0.3, 0.08) < 1);
 }
 
 fn measureUpdates(renderer: *cargo.Renderer, gctx: *zgpu.GraphicsContext) !void {
