@@ -161,7 +161,6 @@ pub const Engine = struct {
     // -- textures --
     depth_texture: DepthTexture,
     shadow_map_texture: ShadowMapTexture,
-    shadow_map_depth_texture: DepthTexture,
     first_pass_color_output_texture: ScreenTexture,
     first_pass_normal_output_texture: ScreenTexture,
     ssao_output_texture: ScreenTexture,
@@ -286,8 +285,7 @@ pub const Engine = struct {
         const first_pass_color_output_texture = ScreenTexture.init(gctx, w, h, COLOR_OUTPUT_FORMAT);
         const first_pass_normal_output_texture = ScreenTexture.init(gctx, w, h, NORMAL_OUTPUT_FORMAT);
         const ssao_output_texture = ScreenTexture.init(gctx, w, h, SSAO_OUTPUT_FORMAT);
-        const shadow_map_texture = ShadowMapTexture.init(gctx, .{ .layers_count = 3 });
-        const shadow_map_depth_texture = DepthTexture.init(gctx, ShadowMapTexture.resolution, ShadowMapTexture.resolution);
+        const shadow_map_texture = ShadowMapTexture.init(gctx);
 
         // -- samplers --
         const texture_sampler = gctx.createSampler(.{});
@@ -425,7 +423,6 @@ pub const Engine = struct {
             .first_pass_normal_output_texture = first_pass_normal_output_texture,
             .ssao_output_texture = ssao_output_texture,
             .shadow_map_texture = shadow_map_texture,
-            .shadow_map_depth_texture = shadow_map_depth_texture,
             .uv_test_texture = uv_test_texture,
             .minecraft_texture = minecraft_texture,
 
@@ -493,7 +490,6 @@ pub const Engine = struct {
         engine.first_pass_normal_output_texture.deinit(engine.gctx);
         engine.ssao_output_texture.deinit(engine.gctx);
         ShadowMapTexture.deinit(engine.gctx, engine.shadow_map_texture);
-        engine.shadow_map_depth_texture.deinit(engine.gctx);
         engine.uv_test_texture.deinit(engine.gctx);
         engine.minecraft_texture.deinit(engine.gctx);
         engine.gctx.releaseResource(engine.texture_sampler);
@@ -876,13 +872,6 @@ pub const Engine = struct {
             // shadow map pass
             {
                 if (engine.active_scene) |scene| {
-                    const depth_attachment = wgpu.RenderPassDepthStencilAttachment{
-                        .view = engine.shadow_map_depth_texture.view,
-                        .depth_load_op = .clear,
-                        .depth_store_op = .store,
-                        .depth_clear_value = 1.0,
-                    };
-
                     // var timer = std.time.Timer.start() catch @panic("Failed to start timer");
                     // defer engine.frame_stats.shadow_map_pass_time_taken = @as(f32, @floatFromInt(timer.read())) * 0.000001;
                     const timer = std.Io.Timestamp.now(engine.io, .awake);
@@ -894,17 +883,16 @@ pub const Engine = struct {
                     const light = &scene.directional_light.?;
                     for (&light.cascades) |*cascade| {
                         const shadow_map_view = engine.shadow_map_texture.layers_views[@backingInt(cascade.layer)].view;
-
-                        const shadow_map_attachments = [_]wgpu.RenderPassColorAttachment{.{
+                        const depth_attachment = wgpu.RenderPassDepthStencilAttachment{
                             .view = shadow_map_view,
-                            .load_op = .clear,
-                            .store_op = .store,
-                            .clear_value = .{ .r = 1.0, .g = 1.0, .b = 1.0, .a = 1.0 },
-                        }};
+                            .depth_load_op = .clear,
+                            .depth_store_op = .store,
+                            .depth_clear_value = 1.0,
+                        };
 
                         const shadow_map_render_pass_info = wgpu.RenderPassDescriptor{
-                            .color_attachments = &shadow_map_attachments,
-                            .color_attachment_count = shadow_map_attachments.len,
+                            .color_attachments = null,
+                            .color_attachment_count = 0,
                             .depth_stencil_attachment = &depth_attachment,
                         };
 

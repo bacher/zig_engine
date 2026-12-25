@@ -13,31 +13,30 @@ pub const ShadowMapTexture = struct {
     array_view: ViewInstance,
     layers_views: [3]ViewInstance,
 
-    pub fn init(gctx: *zgpu.GraphicsContext, options: struct { layers_count: u8 = 1 }) ShadowMapTexture {
+    pub fn init(gctx: *zgpu.GraphicsContext) ShadowMapTexture {
+        var layers_views: [3]ViewInstance = undefined;
         const texture = gctx.createTexture(.{
             .usage = .{ .render_attachment = true, .texture_binding = true },
             .dimension = .tdim_2d,
             .size = .{
                 .width = resolution,
                 .height = resolution,
-                .depth_or_array_layers = options.layers_count,
+                .depth_or_array_layers = layers_views.len,
             },
-            .format = .r32_float,
-            // .format = .depth32_float,
-            // or .depth32_float can be used?
+            .format = .depth32_float,
             .mip_level_count = 1,
             .sample_count = 1,
         });
 
-        const array_view_handle = gctx.createTextureView(texture, .{});
+        const array_view_handle = gctx.createTextureView(texture, .{ .dimension = .tvdim_2d_array, .aspect = .depth_only });
         const array_view = gctx.lookupResource(array_view_handle) orelse @panic("Can't create a texture");
-
-        var layers_views: [3]ViewInstance = undefined;
 
         for (&layers_views, 0..) |*layer_view, i| {
             const layer_view_handle = gctx.createTextureView(texture, .{
+                .dimension = .tvdim_2d,
                 .base_array_layer = @intCast(i),
                 .array_layer_count = 1,
+                .aspect = .depth_only,
             });
 
             const view = gctx.lookupResource(layer_view_handle) orelse @panic("Can't create a texture");

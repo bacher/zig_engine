@@ -173,11 +173,11 @@ pub const Renderer = struct {
         defer shadow_module.release();
         var pipelines: [category_count]zgpu.RenderPipelineHandle = undefined;
         var shadows: [category_count]zgpu.RenderPipelineHandle = undefined;
-        const shadow_targets = [_]wgpu.ColorTargetState{.{ .format = .r32_float }};
+        const shadow_fragment = wgpu.FragmentState{ .module = shadow_module, .entry_point = "main" };
         for (entry_points, 0..) |entry, i| {
             const primitive = wgpu.PrimitiveState{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = if (i == 2) .none else .back };
             pipelines[i] = gctx.createRenderPipeline(pipeline_layout, .{ .label = "packed cargo", .primitive = primitive, .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater }, .vertex = .{ .module = module, .entry_point = entry }, .fragment = &.{ .module = module, .entry_point = "main", .targets = &targets, .target_count = targets.len } });
-            shadows[i] = gctx.createRenderPipeline(shadow_pipeline_layout, .{ .label = "packed cargo shadow", .primitive = primitive, .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .less }, .vertex = .{ .module = shadow_module, .entry_point = entry }, .fragment = &.{ .module = shadow_module, .entry_point = "main", .targets = &shadow_targets, .target_count = shadow_targets.len } });
+            shadows[i] = gctx.createRenderPipeline(shadow_pipeline_layout, .{ .label = "packed cargo shadow", .primitive = primitive, .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .less }, .vertex = .{ .module = shadow_module, .entry_point = entry }, .fragment = if (i == 0) null else &shadow_fragment });
         }
         var result: Renderer = .{ .allocator = allocator, .sources = .init(allocator), .chunk_buffer = gctx.createBuffer(.{ .label = "packed source chunks", .usage = .{ .storage = true, .copy_dst = true }, .size = 16 }), .faces = .init(gctx), .models = .init(gctx), .packaging = .init(gctx), .pallets = .init(gctx), .markers = .init(gctx), .containers = .init(gctx), .layout = layout, .binding = undefined, .pipelines = pipelines, .shadow_pipelines = shadows };
         result.binding = result.createBinding(gctx);

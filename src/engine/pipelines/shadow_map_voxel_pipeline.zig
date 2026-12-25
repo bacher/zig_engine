@@ -2,7 +2,6 @@ const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
 
 pub const shader_body = @embedFile("../shaders/voxel/block_geometry.wgsl") ++ @embedFile("../shaders/voxel/geometry.wgsl") ++ @embedFile("../shaders/shadow_map/voxel_vs.wgsl");
-const wgsl_fs = @embedFile("../shaders/shadow_map/fs.wgsl");
 
 const Pipeline = @import("../pipeline.zig").Pipeline;
 const BindGroupLayouts = @import("../bind_group_layouts.zig").BindGroupLayouts;
@@ -20,13 +19,6 @@ pub fn createShadowMapVoxelPipeline(
 
     const vs_module = zgpu.createWgslShaderModule(gctx.device, wgsl_vs, "vs");
     defer vs_module.release();
-
-    const fs_module = zgpu.createWgslShaderModule(gctx.device, wgsl_fs, "fs");
-    defer fs_module.release();
-
-    const color_targets = [_]wgpu.ColorTargetState{.{
-        .format = .r32_float,
-    }};
 
     const vertex_buffers = [_]wgpu.VertexBufferLayout{};
 
@@ -47,12 +39,6 @@ pub fn createShadowMapVoxelPipeline(
             .entry_point = "main",
             .buffers = &vertex_buffers,
             .buffer_count = vertex_buffers.len,
-        },
-        .fragment = &wgpu.FragmentState{
-            .module = fs_module,
-            .entry_point = "main",
-            .targets = &color_targets,
-            .target_count = color_targets.len,
         },
     };
 

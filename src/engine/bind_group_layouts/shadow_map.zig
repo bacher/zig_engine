@@ -22,7 +22,7 @@ pub const ShadowMapBindGroupLayout = struct {
             zgpu.textureEntry(
                 1,
                 .{ .fragment = true },
-                .unfilterable_float,
+                .depth,
                 .tvdim_2d_array,
                 false,
             ),

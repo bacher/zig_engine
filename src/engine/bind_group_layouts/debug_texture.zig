@@ -14,7 +14,7 @@ pub const DebugTextureBindGroupLayout = struct {
             zgpu.textureEntry(
                 0,
                 .{ .fragment = true },
-                .unfilterable_float,
+                .depth,
                 .tvdim_2d_array,
                 false,
             ),
