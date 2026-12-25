@@ -78,7 +78,7 @@ pub fn run(init: std.process.Init) !void {
     const depth_view = depth.createView(.{});
     defer depth_view.release();
     const attachments = [_]wgpu.RenderPassColorAttachment{.{ .view = color_view, .load_op = .clear, .store_op = .store }};
-    const descriptor = wgpu.RenderPassDescriptor{ .color_attachments = &attachments, .color_attachment_count = attachments.len, .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = 1 } };
+    const descriptor = wgpu.RenderPassDescriptor{ .color_attachments = &attachments, .color_attachment_count = attachments.len, .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = 0 } };
     const frames_per_sample = 1000;
     for ([_]u32{ 1, 20, 34, 64 }) |count| {
         var samples: [2][11]u64 = undefined;

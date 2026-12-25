@@ -56,12 +56,11 @@ pub const DirectionalLight = struct {
 
     pub fn applyCameraFrustum(light: *DirectionalLight, cascade: *DirectionalLightCascade, camera: *const Camera) void {
         cascade.chunk = camera.chunk;
-        const frustum_points = camera.getChunkFrustumPoints(.{
-            .depth = switch (cascade.layer) {
-                .layer_0 => 1.0,
-                .layer_1 => 0.99985,
-                .layer_2 => 0.9991,
-            },
+        // Finite coverage in view-space units, independent of camera clipping.
+        const frustum_points = camera.getChunkFrustumPoints(switch (cascade.layer) {
+            .layer_0 => 200,
+            .layer_1 => 50,
+            .layer_2 => 10.53,
         });
 
         if (DEBUG_LIGHT) {

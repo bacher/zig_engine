@@ -74,7 +74,7 @@ pub const Renderer = struct {
         const pipeline = gctx.createRenderPipeline(pipeline_layout, .{
             .label = "held block",
             .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .back },
-            .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .less },
+            .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater },
             .vertex = .{ .module = module, .entry_point = "vs" },
             .fragment = &.{ .module = module, .entry_point = "fs", .targets = &targets, .target_count = targets.len },
         });
@@ -110,7 +110,7 @@ pub const Renderer = struct {
 test "held block pose is centred below the crosshair and clipped by the bottom edge" {
     const pose: Pose = .{};
     for ([_]f32{ 1, 4.0 / 3.0, 16.0 / 9.0, 21.0 / 9.0 }) |aspect| {
-        const projection = zmath.perspectiveFovRh(std.math.pi / 4.0, aspect, 0.01, 200);
+        const projection = @import("projection.zig").camera(aspect);
         const uniform = GPU_Uniform.init(projection, .tree_trunk, 0, pose);
         const centre = utils.resolvePosition(utils.matApply(uniform.clip_from_block.toMath(), .{ 0.5, 0.5, 0.5, 1 }));
         try std.testing.expectApproxEqAbs(pose.screen_position[0], centre[0], 0.00001);

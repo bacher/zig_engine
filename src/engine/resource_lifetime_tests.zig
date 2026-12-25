@@ -194,7 +194,7 @@ pub fn check(device: wgpu.Device) !void {
 fn checkHeldDraws(gctx: *zgpu.GraphicsContext, engine: *Engine, held: *const @import("held_block.zig").Renderer, hands: *const @import("empty_hands.zig").Renderer) !void {
     const color = ScreenTexture.init(gctx, 8, 8, .rgba8_unorm);
     defer color.deinit(gctx);
-    const projection = @import("zmath").perspectiveFovRh(std.math.pi / 4.0, 1, 0.01, 200);
+    const projection = @import("projection.zig").camera(1);
     const materials = [_]?@import("voxel/voxel_chunk.zig").BlockType{ .planks, .country_road_adaptive, .custom, null };
     for (materials) |material| {
         const encoder = gctx.device.createCommandEncoder(null);
@@ -206,7 +206,7 @@ fn checkHeldDraws(gctx: *zgpu.GraphicsContext, engine: *Engine, held: *const @im
             .depth_stencil_attachment = &.{
                 .view = engine.depth_texture.view,
                 .depth_load_op = .clear,
-                .depth_clear_value = 1,
+                .depth_clear_value = 0,
                 .depth_store_op = .discard,
             },
         });
@@ -294,7 +294,7 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
         }
         if (count == threshold + 2) _ = try scene.addSkyBoxObject(.{ .model = &other_sky_model });
         while (scene.game_objects.items.len < count) {
-            _ = try scene.addPrimitiveObject(.{ .model = primitive, .position = .{ 0, 1000000, -160 } });
+            _ = try scene.addPrimitiveObject(.{ .model = primitive, .position = .{ 0, -1000000, -160 } });
         }
         engine.prepareSceneObjects();
         const chunks = engine.temp_buffers.visible_objects_lists_chunks.items;
@@ -315,7 +315,7 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
         const pass = encoder.beginRenderPass(.{
             .color_attachments = &colors,
             .color_attachment_count = colors.len,
-            .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .discard, .depth_clear_value = 1 },
+            .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .discard, .depth_clear_value = 0 },
         });
         defer pass.release();
         var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });

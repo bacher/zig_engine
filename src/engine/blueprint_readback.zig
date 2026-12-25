@@ -54,12 +54,12 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse) !void
     const layout = try @import("world_layout.zig").WorldLayout.init(.{ .size_in_chunks = .{ 8, 8, 8 } });
     var camera = Camera.init(&layout, 1);
     // Oblique orthographic view separates front/back rails, with all geometry
-    // behind the simulated foreground surface at depth 0.25 and in front of 1.
+    // behind the simulated foreground surface at depth 0.75 and in front of 0.
     camera.clip_from_world_chunked = zmath.identity();
     camera.clip_from_world_chunked[0][0] = 0.25;
     camera.clip_from_world_chunked[1][1] = 0.25;
-    camera.clip_from_world_chunked[2] = .{ 0.06, 0.04, -0.05, 0 };
-    camera.clip_from_world_chunked[3] = .{ -0.75, -0.75, 0.75, 1 };
+    camera.clip_from_world_chunked[2] = .{ 0.06, 0.04, 0.05, 0 };
+    camera.clip_from_world_chunked[3] = .{ -0.75, -0.75, 0.25, 1 };
     var instances: std.ArrayList(blueprint.Instance) = .empty;
     defer instances.deinit(allocator);
     // Miniature, full-size preview, and another instance's frame precede the
@@ -95,8 +95,8 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse) !void
             .color_attachments = &attachments,
             .color_attachment_count = attachments.len,
             .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = switch (case) {
-                .visible, .visible_selected => 1,
-                else => 0.25,
+                .visible, .visible_selected => 0,
+                else => 0.75,
             } },
         });
         defer pass.release();
@@ -152,10 +152,10 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse) !void
     var quarter_blend_count: usize = 0;
     for (visible.pixels, visible.depths, hidden.pixels, hidden.depths, selected.pixels, selected.depths, reference.depths) |solid, visible_depth, absent, absent_depth, ghost, ghost_depth, reference_depth| {
         try std.testing.expectEqual(background, absent);
-        try std.testing.expectEqual(@as(f32, 0.25), absent_depth);
-        try std.testing.expectEqual(@as(f32, 0.25), ghost_depth);
-        try std.testing.expectEqual(@as(f32, 0.25), reference_depth);
-        if (visible_depth < 1) visible_count += 1;
+        try std.testing.expectEqual(@as(f32, 0.75), absent_depth);
+        try std.testing.expectEqual(@as(f32, 0.75), ghost_depth);
+        try std.testing.expectEqual(@as(f32, 0.75), reference_depth);
+        if (visible_depth > 0) visible_count += 1;
         if (!std.meta.eql(ghost, background)) {
             ghost_count += 1;
             try std.testing.expectEqual(@as(u8, 255), ghost[3]);
@@ -180,7 +180,7 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse) !void
     var coverage_pixels: usize = 0;
     for (coverage_hidden.pixels, coverage_unselected.pixels, coverage_hidden.depths) |ghost, absent, depth_value| {
         try std.testing.expectEqual(background, absent);
-        try std.testing.expectEqual(@as(f32, 0.25), depth_value);
+        try std.testing.expectEqual(@as(f32, 0.75), depth_value);
         if (!std.meta.eql(ghost, background)) coverage_pixels += 1;
     }
     try std.testing.expect(coverage_pixels > 100 and coverage_pixels < pixel_count / 4);
@@ -245,7 +245,7 @@ fn checkCachedMiniatures(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRes
         try blueprint.appendFrame(&extras, allocator, &camera, origin, .{ 2, 2, 2 });
         try extras.append(allocator, blueprint.blockInstance(&camera, origin + blueprint.Cell{ 4, 2, 0 }, .dirt, false, true));
         try dynamic.appendSlice(allocator, extras.items);
-        const clear_depth: f32 = if (scene_index % 2 == 0) 1 else 0.25;
+        const clear_depth: f32 = if (scene_index % 2 == 0) 0 else 0.75;
         try target.draw(gctx, &reference, atlas_binding, &camera, dynamic.items, 2, null, false, allocator, clear_depth, pair_index * 2);
         const ids = try renderer.visibleMiniatures(&camera);
         try target.drawWithMiniatures(gctx, &renderer, atlas_binding, &camera, extras.items, 0, null, false, allocator, clear_depth, pair_index * 2 + 1, ids);
@@ -256,7 +256,7 @@ fn checkCachedMiniatures(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRes
         try renderer.replaceMiniatureChunk(gctx, 0, chunk, revision, &.{.{ .local = .{ 99, 99, 99 }, .material = 0 }});
         var moved = camera;
         moved.chunk[0] +%= 1;
-        try target.drawWithMiniatures(gctx, &renderer, atlas_binding, &moved, &.{}, null, null, false, allocator, 1, null, &visible);
+        try target.drawWithMiniatures(gctx, &renderer, atlas_binding, &moved, &.{}, null, null, false, allocator, 0, null, &visible);
         try std.testing.expectEqual(stats.cache_builds, renderer.miniatureCacheStats().cache_builds);
         try std.testing.expectEqual(stats.source_upload_bytes, renderer.miniatureCacheStats().source_upload_bytes);
     }
@@ -279,8 +279,8 @@ fn checkCachedMiniatures(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRes
         try std.testing.expectEqual(@as(u32, if (stage == 3) 0 else 1), renderer.miniatureChunkCount(0));
         dynamic.clearRetainingCapacity();
         if (stage != 3) try dynamic.append(allocator, blueprint.blockInstance(&camera, if (stage == 0) .{ 128, 128, 128 } else .{ 129, 128, 128 }, if (stage == 0) .planks else .rebar, true, false));
-        try target.draw(gctx, &reference, atlas_binding, &camera, dynamic.items, null, null, false, allocator, 1, pair_index * 2);
-        try target.drawWithMiniatures(gctx, &renderer, atlas_binding, &camera, &.{}, null, null, false, allocator, 1, pair_index * 2 + 1, &visible);
+        try target.draw(gctx, &reference, atlas_binding, &camera, dynamic.items, null, null, false, allocator, 0, pair_index * 2);
+        try target.drawWithMiniatures(gctx, &renderer, atlas_binding, &camera, &.{}, null, null, false, allocator, 0, pair_index * 2 + 1, &visible);
         pair_index += 1;
     }
     try renderer.replaceMiniatureChunk(gctx, 0, .{ 4, 4, 4 }, 110, &original);
@@ -292,7 +292,7 @@ fn checkCachedMiniatures(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRes
     renderer.clearMiniatures(gctx);
     try renderer.replaceMiniatureChunk(gctx, 0, .{ 4, 4, 4 }, 110, &original);
     try std.testing.expectEqual(@as(u32, 1), renderer.miniatureChunkCount(0));
-    try std.testing.expectError(error.MiniatureCapacityExceeded, target.drawWithMiniaturesLimit(gctx, &renderer, atlas_binding, &camera, &.{}, null, null, false, allocator, 1, null, &.{0}, 0));
+    try std.testing.expectError(error.MiniatureCapacityExceeded, target.drawWithMiniaturesLimit(gctx, &renderer, atlas_binding, &camera, &.{}, null, null, false, allocator, 0, null, &.{0}, 0));
     try std.testing.expectError(error.InvalidMiniatureChunk, renderer.replaceMiniatureChunk(gctx, 0, .{ 4, 4, 4 }, 111, &.{.{ .local = .{ 0, 0, 0 }, .material = 0 }}));
     try std.testing.expectEqual(@as(u32, 1), renderer.miniatureChunkCount(0));
 
@@ -335,8 +335,8 @@ fn checkCachedMiniatures(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRes
     @memset(large, .{ .position = .{ 10000, 10000, 10000, 0 }, .scale = .{ 0.25, 0.25, 0.25, 0 }, .material = .{ @backingInt(BlockType.planks), 0, 0, 0 } });
     large[0] = blueprint.blockInstance(&camera, .{ 128, 128, 128 }, .planks, true, false);
     large[1] = blueprint.blockInstance(&camera, .{ 129, 128, 128 }, .rebar, true, false);
-    try target.draw(gctx, &reference, atlas_binding, &camera, large[0..2], null, null, false, allocator, 1, pair_index * 2);
-    try target.draw(gctx, &renderer, atlas_binding, &camera, large, null, null, false, allocator, 1, pair_index * 2 + 1);
+    try target.draw(gctx, &reference, atlas_binding, &camera, large[0..2], null, null, false, allocator, 0, pair_index * 2);
+    try target.draw(gctx, &renderer, atlas_binding, &camera, large, null, null, false, allocator, 0, pair_index * 2 + 1);
     try std.testing.expect(renderer.allocated_capacity >= large.len);
     pair_index += 1;
     mapping.* = .{};
@@ -480,15 +480,15 @@ fn previewCamera(layout: *const WorldLayout, scene: PreviewScene) Camera {
         camera.clip_from_world_chunked[a][0] = 0.24;
         camera.clip_from_world_chunked[b][0] = 0.06;
         camera.clip_from_world_chunked[b][1] = 0.28;
-        camera.clip_from_world_chunked[depth_axis][2] = 0x1p-38;
+        camera.clip_from_world_chunked[depth_axis][2] = -0x1p-38;
         camera.clip_from_world_chunked[3] = .{ -0.7 - anchor[a] * 0.24 - anchor[b] * 0.06, -0.6 - anchor[b] * 0.28, 0.5, 1 };
         return camera;
     }
     camera.clip_from_world_chunked = zmath.identity();
     camera.clip_from_world_chunked[0] = .{ 0.24, 0, 0, 0 };
     camera.clip_from_world_chunked[1] = .{ 0, 0.28, 0, 0 };
-    camera.clip_from_world_chunked[2] = .{ 0.06, 0.04, -0.05, 0 };
-    camera.clip_from_world_chunked[3] = .{ -0.75 - anchor[0] * 0.24 - anchor[2] * 0.06, -0.65 - anchor[1] * 0.28 - anchor[2] * 0.04, 0.75 + anchor[2] * 0.05, 1 };
+    camera.clip_from_world_chunked[2] = .{ 0.06, 0.04, 0.05, 0 };
+    camera.clip_from_world_chunked[3] = .{ -0.75 - anchor[0] * 0.24 - anchor[2] * 0.06, -0.65 - anchor[1] * 0.28 - anchor[2] * 0.04, 0.25 - anchor[2] * 0.05, 1 };
     return camera;
 }
 
@@ -528,8 +528,8 @@ fn checkLongFrameEnd(gctx: *zgpu.GraphicsContext, renderer: *blueprint.Renderer,
     camera.clip_from_world_chunked = zmath.identity();
     camera.clip_from_world_chunked[0][0] = 0.5;
     camera.clip_from_world_chunked[1][1] = 0.5;
-    camera.clip_from_world_chunked[2] = .{ 0.12, 0.08, -0.08, 0 };
-    camera.clip_from_world_chunked[3] = .{ 1.4, -0.5, 0.75, 1 };
+    camera.clip_from_world_chunked[2] = .{ 0.12, 0.08, 0.08, 0 };
+    camera.clip_from_world_chunked[3] = .{ 1.4, -0.5, 0.25, 1 };
     var actual: std.ArrayList(blueprint.Instance) = .empty;
     defer actual.deinit(allocator);
     var expected: std.ArrayList(blueprint.Instance) = .empty;
@@ -553,7 +553,7 @@ fn checkLongFrameEnd(gctx: *zgpu.GraphicsContext, renderer: *blueprint.Renderer,
     try std.testing.expectEqual(@as(u32, 13), selected_start);
     try std.testing.expectEqual(@as(usize, 12), actual.items.len - selected_start);
     try std.testing.expectEqual(actual.items.len, expected.items.len);
-    for ([_]f32{ 1, 0.25 }) |clear_depth| {
+    for ([_]f32{ 0, 0.75 }) |clear_depth| {
         try target.draw(gctx, renderer, atlas, &camera, expected.items, selected_start, null, false, allocator, clear_depth, pair_index.* * 2);
         try target.draw(gctx, renderer, atlas, &camera, actual.items, selected_start, null, false, allocator, clear_depth, pair_index.* * 2 + 1);
         pair_index.* += 1;
@@ -614,8 +614,8 @@ fn checkCachedPreview(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRespon
             try blueprint.appendFrame(&dynamic, allocator, &camera, previewOriginCell(scene.origin), frame_size);
             const extras = dynamic.items.len;
             try appendPreviewReference(&dynamic, allocator, &camera, preview);
-            try target.draw(gctx, &reference, atlas_binding, &camera, dynamic.items, 1, null, false, allocator, 1, pair_index * 2);
-            try target.draw(gctx, &renderer, atlas_binding, &camera, dynamic.items[0..extras], 1, preview, true, if (pair_index == 0) allocator else failing.allocator(), 1, pair_index * 2 + 1);
+            try target.draw(gctx, &reference, atlas_binding, &camera, dynamic.items, 1, null, false, allocator, 0, pair_index * 2);
+            try target.draw(gctx, &renderer, atlas_binding, &camera, dynamic.items[0..extras], 1, preview, true, if (pair_index == 0) allocator else failing.allocator(), 0, pair_index * 2 + 1);
             const stats = renderer.previewCacheStats();
             try std.testing.expect(stats.counters_enabled);
             try std.testing.expectEqual(@as(u64, 1), stats.cache_builds);
@@ -634,20 +634,20 @@ fn checkCachedPreview(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRespon
     dynamic.clearRetainingCapacity();
     try appendPreviewReference(&dynamic, allocator, &camera, preview);
     // A cached preview also draws when there are no dynamic instances at all.
-    try target.draw(gctx, &reference, atlas_binding, &camera, dynamic.items, null, null, false, allocator, 1, pair_index * 2);
-    try target.draw(gctx, &renderer, atlas_binding, &camera, &.{}, null, preview, true, failing.allocator(), 1, pair_index * 2 + 1);
+    try target.draw(gctx, &reference, atlas_binding, &camera, dynamic.items, null, null, false, allocator, 0, pair_index * 2);
+    try target.draw(gctx, &renderer, atlas_binding, &camera, &.{}, null, preview, true, failing.allocator(), 0, pair_index * 2 + 1);
     pair_index += 1;
     dynamic.clearRetainingCapacity();
     try dynamic.append(allocator, blueprint.blockInstance(&camera, .{ 132, 132, 128 }, .planks, true, false));
     try blueprint.appendFrame(&dynamic, allocator, &camera, .{ 128, 128, 128 }, preview.size);
     // Cached preview must never enter the selected rails' faint occluded pass.
-    try target.draw(gctx, &reference, atlas_binding, &camera, dynamic.items, 1, null, false, allocator, 0.25, pair_index * 2);
-    try target.draw(gctx, &renderer, atlas_binding, &camera, dynamic.items, 1, preview, true, failing.allocator(), 0.25, pair_index * 2 + 1);
+    try target.draw(gctx, &reference, atlas_binding, &camera, dynamic.items, 1, null, false, allocator, 0.75, pair_index * 2);
+    try target.draw(gctx, &renderer, atlas_binding, &camera, dynamic.items, 1, preview, true, failing.allocator(), 0.75, pair_index * 2 + 1);
     pair_index += 1;
     // An unavailable origin hides geometry while retaining the cached source.
     preview.origin = null;
-    try target.draw(gctx, &reference, atlas_binding, &camera, dynamic.items, 1, null, false, allocator, 1, pair_index * 2);
-    try target.draw(gctx, &renderer, atlas_binding, &camera, dynamic.items, 1, preview, true, failing.allocator(), 1, pair_index * 2 + 1);
+    try target.draw(gctx, &reference, atlas_binding, &camera, dynamic.items, 1, null, false, allocator, 0, pair_index * 2);
+    try target.draw(gctx, &renderer, atlas_binding, &camera, dynamic.items, 1, preview, true, failing.allocator(), 0, pair_index * 2 + 1);
     pair_index += 1;
     try std.testing.expectEqual(@as(usize, preview_pair_count - 1), pair_index);
     try std.testing.expectEqual(@as(u64, 1), renderer.previewCacheStats().cache_builds);
@@ -658,18 +658,18 @@ fn checkCachedPreview(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRespon
     // Definition and scene-generation changes independently invalidate one cache.
     preview.origin = preview_scenes[0].origin;
     preview.definition_id += 1;
-    try target.draw(gctx, &renderer, atlas_binding, &camera, &.{}, null, preview, true, allocator, 1, null);
+    try target.draw(gctx, &renderer, atlas_binding, &camera, &.{}, null, preview, true, allocator, 0, null);
     try std.testing.expectEqual(@as(u64, 2), renderer.previewCacheStats().cache_builds);
     try std.testing.expectEqual(@as(u64, 1), renderer.previewCacheStats().cache_releases);
     preview.generation += 1;
-    try target.draw(gctx, &renderer, atlas_binding, &camera, &.{}, null, preview, true, allocator, 1, null);
+    try target.draw(gctx, &renderer, atlas_binding, &camera, &.{}, null, preview, true, allocator, 0, null);
     try std.testing.expectEqual(@as(u64, 3), renderer.previewCacheStats().cache_builds);
     try std.testing.expectEqual(@as(u64, 3 * 8 * 16), renderer.previewCacheStats().source_upload_bytes);
     try std.testing.expectEqual(@as(u64, 2), renderer.previewCacheStats().cache_releases);
-    for (0..2) |_| try target.draw(gctx, &renderer, atlas_binding, &camera, &.{}, null, null, true, failing.allocator(), 1, null);
+    for (0..2) |_| try target.draw(gctx, &renderer, atlas_binding, &camera, &.{}, null, null, true, failing.allocator(), 0, null);
     try std.testing.expectEqual(@as(u32, 0), renderer.previewCacheStats().cached_instances);
     try std.testing.expectEqual(@as(u64, 3), renderer.previewCacheStats().cache_releases);
-    try target.draw(gctx, &renderer, atlas_binding, &camera, &.{}, null, preview, true, allocator, 1, null);
+    try target.draw(gctx, &renderer, atlas_binding, &camera, &.{}, null, preview, true, allocator, 0, null);
     try std.testing.expectEqual(@as(u64, 4), renderer.previewCacheStats().cache_builds);
     try std.testing.expectEqual(@as(u64, 4 * 8 * 16), renderer.previewCacheStats().source_upload_bytes);
     try std.testing.expectEqual(@as(u32, 8), renderer.previewCacheStats().cached_instances);
@@ -677,8 +677,8 @@ fn checkCachedPreview(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRespon
     // Replacement allocation failure clears the previous definition before
     // rendering dynamic miniatures/rails; it cannot leave an old preview behind.
     preview.generation += 1;
-    try target.draw(gctx, &reference, atlas_binding, &camera, dynamic.items, 1, null, false, allocator, 1, pair_index * 2);
-    try std.testing.expectError(error.OutOfMemory, target.draw(gctx, &renderer, atlas_binding, &camera, dynamic.items, 1, preview, true, failing.allocator(), 1, pair_index * 2 + 1));
+    try target.draw(gctx, &reference, atlas_binding, &camera, dynamic.items, 1, null, false, allocator, 0, pair_index * 2);
+    try std.testing.expectError(error.OutOfMemory, target.draw(gctx, &renderer, atlas_binding, &camera, dynamic.items, 1, preview, true, failing.allocator(), 0, pair_index * 2 + 1));
     pair_index += 1;
     try std.testing.expectEqual(@as(usize, preview_pair_count), pair_index);
     try std.testing.expect(failing.has_induced_failure);
@@ -689,13 +689,13 @@ fn checkCachedPreview(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRespon
     var budget_allocator = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
     var oversized = preview;
     oversized.target_count = blueprint.capacity + 1;
-    try std.testing.expectError(error.PreviewCapacityExceeded, target.draw(gctx, &renderer, atlas_binding, &camera, dynamic.items, 1, oversized, true, budget_allocator.allocator(), 1, null));
+    try std.testing.expectError(error.PreviewCapacityExceeded, target.draw(gctx, &renderer, atlas_binding, &camera, dynamic.items, 1, oversized, true, budget_allocator.allocator(), 0, null));
     try std.testing.expect(!budget_allocator.has_induced_failure);
     try std.testing.expectEqual(@as(u64, 4), renderer.previewCacheStats().cache_builds);
     try std.testing.expectEqual(@as(u64, 4), renderer.previewCacheStats().cache_releases);
     try std.testing.expectEqual(@as(u32, 0), renderer.previewCacheStats().cached_instances);
     // Recover after both errors and leave a live cache for the deinit leak check.
-    try target.draw(gctx, &renderer, atlas_binding, &camera, &.{}, null, preview, true, allocator, 1, null);
+    try target.draw(gctx, &renderer, atlas_binding, &camera, &.{}, null, preview, true, allocator, 0, null);
     try std.testing.expectEqual(@as(u64, 5), renderer.previewCacheStats().cache_builds);
     try std.testing.expectEqual(@as(u64, 5 * 8 * 16), renderer.previewCacheStats().source_upload_bytes);
     try std.testing.expectEqual(@as(u32, 8), renderer.previewCacheStats().cached_instances);
@@ -716,6 +716,6 @@ fn checkCachedPreview(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRespon
             changed += 1;
         };
         try std.testing.expect(changed > 20);
-        if (index == preview_scenes.len * 4 + 1 or index == preview_pair_count - 3) for (actual.depths) |depth| try std.testing.expectEqual(@as(f32, 0.25), depth);
+        if (index == preview_scenes.len * 4 + 1 or index == preview_pair_count - 3) for (actual.depths) |depth| try std.testing.expectEqual(@as(f32, 0.75), depth);
     }
 }

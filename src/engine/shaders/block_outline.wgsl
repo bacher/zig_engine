@@ -46,9 +46,11 @@ struct VertexOut {
     var b = outline.clip_from_block * vec4f(corner(edge.y), 1);
     // Clip to WebGPU's near plane before dividing by w or expanding the stroke.
     // Fully clipped and end-on edges emit a degenerate triangle outside the view.
-    if (a.z < 0 && b.z < 0) { return hidden; }
-    if (a.z < 0) { a = mix(a, b, a.z / (a.z - b.z)); }
-    if (b.z < 0) { b = mix(b, a, b.z / (b.z - a.z)); }
+    let da = a.w - a.z;
+    let db = b.w - b.z;
+    if (da < 0 && db < 0) { return hidden; }
+    if (da < 0) { a = mix(a, b, da / (da - db)); }
+    if (db < 0) { b = mix(b, a, db / (db - da)); }
     if (a.w <= 0 || b.w <= 0) { return hidden; }
     let delta = (b.xy / b.w - a.xy / a.w) * outline.stroke.xy;
     let edge_length = length(delta);
@@ -67,12 +69,13 @@ struct VertexOut {
 // own outline. Other geometry still participates in the ordinary depth test.
 fn strokeDepth(outline: Outline, pixel: vec2f, edge_depth: f32, faces: u32) -> f32 {
     let xy = vec2f(2 * pixel.x / outline.stroke.x - 1, 1 - 2 * pixel.y / outline.stroke.y);
-    let near_h = outline.block_from_clip * vec4f(xy, 0, 1);
-    let far_h = outline.block_from_clip * vec4f(xy, 1, 1);
+    let near_h = outline.block_from_clip * vec4f(xy, 1, 1);
+    let far_h = outline.block_from_clip * vec4f(xy, 0, 1);
     let origin = near_h.xyz / near_h.w;
-    let direction = far_h.xyz / far_h.w - origin;
+    // The point at infinity is a direction (w = 0) for perspective.
+    let direction = far_h.xyz - origin * far_h.w;
     var enter = 0.0;
-    var exit = 1.0;
+    var exit = 1e30;
     var intersects = true;
     for (var axis = 0u; axis < 3u; axis++) {
         if (abs(direction[axis]) < 0.00000001) {
@@ -87,7 +90,7 @@ fn strokeDepth(outline: Outline, pixel: vec2f, edge_depth: f32, faces: u32) -> f
     var depth = edge_depth;
     if (intersects && enter <= exit) {
         let surface = outline.clip_from_block * vec4f(origin + direction * enter, 1);
-        depth = min(depth, surface.z / surface.w);
+        depth = max(depth, surface.z / surface.w);
     }
     // The outer half of the stroke can lie just beyond the target cell, on a
     // coplanar neighbor. Continue only this edge's visible adjacent face planes
@@ -97,7 +100,7 @@ fn strokeDepth(outline: Outline, pixel: vec2f, edge_depth: f32, faces: u32) -> f
         for (var side = 0u; side < 2u; side++) {
             if ((faces & (1u << (2u * axis + side))) == 0u) { continue; }
             let t = (f32(side) - origin[axis]) / direction[axis];
-            if (t < 0 || t > 1) { continue; }
+            if (t < 0) { continue; }
             let point = origin + direction * t;
             // A pixel-wide margin can reach metres away at grazing angles.
             // Limit extension to a quarter voxel around the face; otherwise
@@ -105,7 +108,7 @@ fn strokeDepth(outline: Outline, pixel: vec2f, edge_depth: f32, faces: u32) -> f
             const margin = 0.25;
             if (any(point < vec3f(-margin)) || any(point > vec3f(1 + margin))) { continue; }
             let plane = outline.clip_from_block * vec4f(point, 1);
-            depth = min(depth, plane.z / plane.w);
+            depth = max(depth, plane.z / plane.w);
         }
     }
     return depth;
@@ -128,7 +131,7 @@ struct FragmentOut {
     if (outline.parameters.x != 0 && corrected_faces != 0u) {
         depth = strokeDepth(outline, input.position.xy, depth, corrected_faces);
     }
-    // Eight f32 epsilon units cover reconstruction/rasterization rounding only.
-    output.depth = clamp(depth - 0.0000009536743164, 0, 1);
+    // Relative bias covers subpixel rasterization of sloped faces.
+    output.depth = clamp(depth * 1.00025, 0, 1);
     return output;
 }

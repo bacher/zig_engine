@@ -117,11 +117,11 @@ pub fn overlayInstance(camera: *const Camera, overlay: Overlay, viewport: @Vecto
 }
 
 pub fn createPipeline(gctx: *zgpu.GraphicsContext, layout: BindGroupLayout, format: wgpu.TextureFormat) Pipeline {
-    return createDepthPipeline(gctx, layout, format, .less_equal);
+    return createDepthPipeline(gctx, layout, format, .greater_equal);
 }
 
 pub fn createOccludedPipeline(gctx: *zgpu.GraphicsContext, layout: BindGroupLayout, format: wgpu.TextureFormat) Pipeline {
-    return createDepthPipeline(gctx, layout, format, .greater);
+    return createDepthPipeline(gctx, layout, format, .less);
 }
 
 fn createDepthPipeline(gctx: *zgpu.GraphicsContext, bindings: BindGroupLayout, format: wgpu.TextureFormat, compare: wgpu.CompareFunction) Pipeline {
@@ -133,7 +133,7 @@ fn createDepthPipeline(gctx: *zgpu.GraphicsContext, bindings: BindGroupLayout, f
         .color = .{ .src_factor = .src_alpha, .dst_factor = .one_minus_src_alpha, .operation = .add },
         .alpha = .{ .src_factor = .one, .dst_factor = .one_minus_src_alpha, .operation = .add },
     } }};
-    const constants = [_]wgpu.ConstantEntry{.{ .key = "opacity_scale", .value = if (compare == .greater) 0.3 else 1 }};
+    const constants = [_]wgpu.ConstantEntry{.{ .key = "opacity_scale", .value = if (compare == .less) 0.3 else 1 }};
     const handle = gctx.createRenderPipeline(layout, .{
         .label = "block_outline",
         .primitive = .{ .topology = .triangle_list, .cull_mode = .none },

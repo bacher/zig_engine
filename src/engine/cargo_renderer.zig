@@ -105,7 +105,7 @@ pub const Renderer = struct {
         const pipeline = gctx.createRenderPipeline(pipeline_layout, .{
             .label = "cargo cubes",
             .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .back },
-            .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .less_equal },
+            .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater_equal },
             .vertex = .{ .module = module, .entry_point = switch (geometry) {
                 .cube => "vs",
                 .food_container => "foodContainerVs",
@@ -175,20 +175,22 @@ test "cargo cubes retain fractional storage centers near large coordinates and t
     }
 }
 
-test "cargo cubes use the ordinary world frustum including far and behind-camera clipping" {
+test "cargo cubes use the ordinary world frustum without a far plane" {
     const layout = try @import("world_layout.zig").WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
     var camera = Camera.init(&layout, 1);
     camera.updatePosition(.{ 0, 0, 0 });
     try std.testing.expect(visible(&camera, cubeInstance(&camera, .{ 64, 72, 64 }, .planks)));
     try std.testing.expect(!visible(&camera, cubeInstance(&camera, .{ 64, 56, 64 }, .planks)));
-    try std.testing.expect(!visible(&camera, cubeInstance(&camera, .{ 64, 364, 64 }, .planks)));
+    try std.testing.expect(visible(&camera, cubeInstance(&camera, .{ 64, 364, 64 }, .planks)));
     try std.testing.expect(!visible(&camera, cubeInstance(&camera, .{ 74, 72, 64 }, .planks)));
 }
 
-test "cargo frustum retains the far face accepted by shader clip rounding" {
+test "finite frustum retains the far face accepted by shader clip rounding" {
     const layout = try @import("world_layout.zig").WorldLayout.init(.{ .size_in_chunks = .{ 64, 64, 32 } });
     var camera = Camera.init(&layout, 1);
     camera.updatePosition(.{ 0, 0, 0 });
+    const finite_projection = zmath.perspectiveFovRh(std.math.pi / 4.0, 1, 0.01, 200);
+    camera.clip_from_world_chunked = zmath.mul(camera.view_from_world_chunked, finite_projection);
     // The old unpadded center/radius test rejected this cube even though its
     // closest face rounds to z == w in the shader's clip transform.
     const instance: GPU_Instance = .{ .center = .{ 0, 200.46550, 0 }, .material = @backingInt(BlockType.planks) };

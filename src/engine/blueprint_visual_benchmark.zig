@@ -285,8 +285,8 @@ fn cameraFor(layout: *const WorldLayout, frame: usize, motion: bool, origin_offs
     camera.clip_from_world_chunked = zmath.identity();
     camera.clip_from_world_chunked[0] = .{ 0.016, 0, 0, 0 };
     camera.clip_from_world_chunked[1] = .{ 0, 0.018, 0, 0 };
-    camera.clip_from_world_chunked[2] = .{ 0.002, 0.002, -0.008, 0 };
-    camera.clip_from_world_chunked[3] = .{ -0.9 - local * 0.016 - anchor * 0.002, -0.9 - anchor * 0.02, 0.8 + anchor * 0.008, 1 };
+    camera.clip_from_world_chunked[2] = .{ 0.002, 0.002, 0.008, 0 };
+    camera.clip_from_world_chunked[3] = .{ -0.9 - local * 0.016 - anchor * 0.002, -0.9 - anchor * 0.02, 0.2 - anchor * 0.008, 1 };
     return camera;
 }
 
@@ -302,8 +302,8 @@ fn sparseCameraFor(layout: *const WorldLayout, frame: usize, motion: bool) Camer
     camera.clip_from_world_chunked = zmath.identity();
     camera.clip_from_world_chunked[0] = .{ 0.0075, 0, 0, 0 };
     camera.clip_from_world_chunked[1] = .{ 0, 0.0075, 0, 0 };
-    camera.clip_from_world_chunked[2] = .{ 0.00075, 0.0006, -0.003, 0 };
-    camera.clip_from_world_chunked[3] = .{ -0.9 - local * 0.0075, -0.9, 0.8, 1 };
+    camera.clip_from_world_chunked[2] = .{ 0.00075, 0.0006, 0.003, 0 };
+    camera.clip_from_world_chunked[3] = .{ -0.9 - local * 0.0075, -0.9, 0.2, 1 };
     return camera;
 }
 
@@ -393,7 +393,7 @@ fn run(io: std.Io, allocator: std.mem.Allocator, gctx: *zgpu.GraphicsContext, at
             const encoder = gctx.device.createCommandEncoder(null);
             defer encoder.release();
             const attachments = [_]wgpu.RenderPassColorAttachment{.{ .view = offscreen.color_view, .load_op = .clear, .store_op = .store, .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 1 } }};
-            const pass = encoder.beginRenderPass(.{ .color_attachments = &attachments, .color_attachment_count = attachments.len, .depth_stencil_attachment = &.{ .view = offscreen.depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = 1 } });
+            const pass = encoder.beginRenderPass(.{ .color_attachments = &attachments, .color_attachment_count = attachments.len, .depth_stencil_attachment = &.{ .view = offscreen.depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = 0 } });
             defer pass.release();
             switch (mode) {
                 .dynamic => renderer.draw(gctx, pass, atlas, &camera, dynamic.items, null),

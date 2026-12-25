@@ -78,8 +78,8 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, overs
     var clip = identity;
     clip[0][0] = 0.5;
     clip[1][1] = 0.5;
-    clip[2][2] = -0.1;
-    clip[3] = .{ -4.75, -4.25, 1.3, 1 };
+    clip[2][2] = 0.1;
+    clip[3] = .{ -4.75, -4.25, -0.3, 1 };
     gctx.queue.writeBuffer(uniforms, 0, zmath.Mat, &.{identity});
     gctx.queue.writeBuffer(uniforms, 256, zmath.Mat, &.{clip});
     gctx.queue.writeBuffer(uniforms, 512, [4]i32, &.{.{ 1, 1, 1, 0 }});
@@ -159,7 +159,7 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, overs
             .{ .view = color_view, .load_op = .clear, .store_op = .store, .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 1 } },
             .{ .view = normal_view, .load_op = .clear, .store_op = .store, .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 0 } },
         };
-        const pass = encoder.beginRenderPass(.{ .color_attachments = &attachments, .color_attachment_count = attachments.len, .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = 1 } });
+        const pass = encoder.beginRenderPass(.{ .color_attachments = &attachments, .color_attachment_count = attachments.len, .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = 0 } });
         defer pass.release();
         pass.setPipeline(pipeline.pipeline_gpu);
         pass.setBindGroup(0, scene_binding, &.{ 0, 0, 0, 0, 0 });
@@ -202,7 +202,7 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, overs
         try std.testing.expectEqualSlices(f32, before_depth, depths);
     }
     var counts: [2]usize = .{ 0, 0 };
-    for (before, before_depth, 0..) |pixel, stored_depth, index| if (stored_depth < 1) {
+    for (before, before_depth, 0..) |pixel, stored_depth, index| if (stored_depth > 0) {
         try std.testing.expect(pixel[0] > 0);
         counts[@intFromBool(index % side >= side / 2)] += 1;
     };

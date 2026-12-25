@@ -69,7 +69,7 @@ pub const Renderer = struct {
         const pipeline = gctx.createRenderPipeline(pipeline_layout, .{
             .label = "empty hands",
             .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .back },
-            .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .less },
+            .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater },
             .vertex = .{ .module = module, .entry_point = "vs" },
             .fragment = &.{ .module = module, .entry_point = "fs", .targets = &targets, .target_count = targets.len },
         });
@@ -102,7 +102,7 @@ pub const Renderer = struct {
 
 test "empty hands frame the lower view without covering the crosshair" {
     for ([_]f32{ 1, 4.0 / 3.0, 16.0 / 9.0, 21.0 / 9.0 }) |aspect| {
-        const projection = zmath.perspectiveFovRh(std.math.pi / 4.0, aspect, 0.01, 200);
+        const projection = @import("projection.zig").camera(aspect);
         const resting = GPU_Uniform.init(projection, .{});
         const offset: Offset = .{ .translation = .{ 0.02, 0.10, -0.01 }, .rotation_degrees = .{ 2, -3, 1 } };
         const moving = GPU_Uniform.init(projection, offset);

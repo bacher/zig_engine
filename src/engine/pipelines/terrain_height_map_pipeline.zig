@@ -37,7 +37,7 @@ pub fn createTerrainHeightMapPipeline(
         .depth_stencil = &wgpu.DepthStencilState{
             .format = .depth32_float,
             .depth_write_enabled = true,
-            .depth_compare = .less,
+            .depth_compare = .greater,
         },
         .vertex = wgpu.VertexState{
             .module = vs_module,
