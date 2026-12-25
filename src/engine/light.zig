@@ -111,7 +111,7 @@ pub const DirectionalLight = struct {
 
     pub fn applyCameraFrustum(light: *DirectionalLight, cascade: *DirectionalLightCascade, camera: *const Camera) void {
         cascade.chunk = camera.chunk;
-        const interval = Interval.forLayer(@backingInt(cascade.layer));
+        const interval = Interval.forReceivers(@backingInt(cascade.layer));
         const direction = light.params.direction;
         const up: zmath.Vec = if (@max(@abs(direction[0]), @abs(direction[1])) <= @abs(direction[2]) * 0.0001)
             .{ 0, 1, 0, 0 }
