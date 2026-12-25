@@ -84,8 +84,10 @@ const transition_probes = probes: {
     var probes: [3 * points.len]TransitionProbe = undefined;
     for (0..3) |i| {
         const layer: u8 = @intCast(i);
-        const start = shadow_cascades.transitionStart(layer);
-        const span = ShadowInterval.forLayer(layer).far - start;
+        // Pin the documented final fade independently of the shader constants.
+        const start = if (layer == 0) 180 else shadow_cascades.transitionStart(layer);
+        const end = if (layer == 0) 200 else ShadowInterval.forLayer(layer).far;
+        const span = end - start;
         for (points, probes[i * points.len ..][0..points.len]) |point, *probe| {
             probe.* = .{ .view_depth = start + span * point[0], .layer = layer, .expected_weight = point[1] };
         }
@@ -187,6 +189,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     var reversed_across = across;
     reversed_across[0][0] = -1;
     reversed_across[3][0] = 0.5;
+    reversed_across[3][2] = 0.8;
     var probe_camera = Camera.init(&world, 16.0 / 9.0);
     var probe_lights: [2]DirectionalLight = @splat(.init(.{ .direction = .{ 1, 0, 0, 0 }, .color = @splat(1), .intensity = 1 }));
     for (&probe_lights, [_]f32{ 0, std.math.pi / 6.0 }) |*light, yaw| {
@@ -295,13 +298,13 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
             }
         }
         if (transition) |p| {
-            // The current layer shadows the left sample. The next layer
-            // reverses the UV so it shadows the right sample instead.
+            // The reversed UV shadows the right sample in the next layer.
+            // Its receiver depth would shadow both samples in the current layer.
             light_matrices[p.layer] = across;
-            light_depths[p.layer] = .{ 0, 1 };
+            light_depths[p.layer] = .{ 0, 0.6 };
             if (p.layer > 0) {
                 light_matrices[p.layer - 1] = reversed_across;
-                light_depths[p.layer - 1] = .{ 0.25, 0.75 };
+                light_depths[p.layer - 1] = .{ 0.7, 0.9 };
             }
         }
         gctx.queue.writeBuffer(light_buffer, 0, zmath.Mat, &light_matrices);
