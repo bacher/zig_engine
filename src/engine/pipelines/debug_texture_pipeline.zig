@@ -3,7 +3,7 @@ const wgpu = zgpu.wgpu;
 const camera_depth = @import("../camera_depth.zig");
 
 const wgsl_vs = @embedFile("../shaders/debug_texture/vs.wgsl");
-const wgsl_fs = @embedFile("../shaders/color_space.wgsl") ++ @embedFile("../shaders/debug_texture/fs.wgsl");
+const wgsl_fs = @embedFile("../shaders/gbuffer.wgsl") ++ @embedFile("../shaders/color_space.wgsl") ++ @embedFile("../shaders/debug_texture/fs.wgsl");
 
 const Pipeline = @import("../pipeline.zig").Pipeline;
 const BindGroupLayouts = @import("../bind_group_layouts.zig").BindGroupLayouts;
@@ -23,7 +23,7 @@ pub fn createDebugTexturePipeline(
     const fs_module = zgpu.createWgslShaderModule(gctx.device, wgsl_fs, "fs");
     defer fs_module.release();
 
-    const color_targets = @import("_first_pass_color_targets.zig").first_pass_color_targets;
+    const color_targets = @import("_first_pass_color_targets.zig").first_pass_color_with_normals_targets;
 
     const pipeline_descriptor = wgpu.RenderPipelineDescriptor{
         .label = "debug_texture_pipeline",

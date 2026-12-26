@@ -2,7 +2,7 @@ const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
 
 const wgsl_vs = @embedFile("../shaders/quad/vs.wgsl");
-const wgsl_fs = @embedFile("../shaders/quad/fs_ssao.wgsl");
+const wgsl_fs = @embedFile("../shaders/gbuffer.wgsl") ++ @embedFile("../shaders/quad/fs_ssao.wgsl");
 
 const Pipeline = @import("../pipeline.zig").Pipeline;
 const BindGroupLayouts = @import("../bind_group_layouts.zig").BindGroupLayouts;

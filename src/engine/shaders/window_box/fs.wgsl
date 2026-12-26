@@ -10,7 +10,7 @@ fn isInBound(uv: vec2<f32>) -> bool {
 
 @fragment fn main(
     @location(0) _local_xy: vec2<f32>,
-) -> @location(0) vec4<f32> {
+) -> GBufferOutput {
     // all formulas assume that quad starts at point (0,0), but underlying mesh is
     // quad with coordinates (-0.5, -0.5), (0.5, 0.5), so we have to make
     // correction by shifting everything by 0.5 in each direction.
@@ -74,5 +74,5 @@ fn isInBound(uv: vec2<f32>) -> bool {
     }
 
     let front_color = textureSample(color_texture, texture_sampler, vec2(t3 * local_xy.x, 1 - t3 * local_xy.y));
-    return mix(color, front_color, front_color.a);
+    return unlitSceneSurface(mix(color, front_color, front_color.a));
 }

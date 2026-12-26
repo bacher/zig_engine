@@ -1,26 +1,27 @@
 # Rendering as implemented
 
-The engine has a fixed sequence of WebGPU passes assembled in `Engine.draw`. It renders the active scene into intermediate textures, applies screen-space ambient occlusion (SSAO), composites to the swapchain, then draws application/GUI overlays. This document describes that sequence and its current constraints.
+The engine has a fixed sequence of WebGPU passes assembled in `Engine.draw`. It renders the active scene into a G-buffer, applies screen-space ambient occlusion (SSAO), resolves lighting and color to the swapchain, then draws application/GUI overlays. This document describes that sequence and its current constraints.
 
 ## Frame data and pass order
 
-The camera uses reversed Z with an infinite far plane. For a positive view distance `d = -view.z`, depth is `0.01 / d`. The scene and held-item passes clear `depth32_float` to zero. SSAO treats zero as an unoccluded background and skips zero-valued samples because they reconstruct to directions at infinity. World residency and streaming still determine which objects are available to draw. [Camera projection](../src/engine/projection.zig)
+The camera uses reversed Z with an infinite far plane. For a positive view distance `d = -view.z`, depth is `0.01 / d`. The scene and held-item passes clear `depth32_float` to zero. SSAO skips points with zero depth because they reconstruct to directions at infinity. It also skips unlit pixels. World residency and streaming still determine which objects are available to draw. [Camera projection](../src/engine/projection.zig)
 
 Most opaque camera geometry writes depth and uses `greater` to select closer surfaces. Blueprints and flying cargo use `greater_equal` so they can draw at equal depth. Visible outlines also accept equal depth and leave the depth texture intact. Occluded outlines and blueprint ghosts use `less` with depth writes disabled. Shadow maps clear to one and use `less` with depth writes enabled. [Camera depth states](../src/engine/camera_depth.zig) · [Shadow map depth state](../src/engine/textures/shadow_map_texture.zig)
 
-Before encoding passes, the engine fits directional-light cascades and queries cached object bounds against each cascade's frustum and the camera frustum independently. The scene-object index prunes sparse occupied origin cells using the shared chunk-relative `View` and `Frustum` classifier, with a flat predicate for scenes of at most 64 objects. Its storage and mutation work depend on registered objects; camera motion and teleports never rebuild it. A caster can enter a cascade list while remaining outside the camera list. Background skyboxes bypass finite bounds and never enter cascade lists. The forward encoder draws the dedicated cubemap first, then every registered background in current visibility-registry order before voxel and ordinary foreground geometry. It gathers backgrounds in unused reserved scratch while grouping foreground, then sorts only the background pointers by registry index. This preserves their relative order after swap-removal and across the flat-query threshold without another collection or allocation. Chunk-owned geometry has a separate spatial index. See [sparse scene-object visibility](scene-object-visibility.md) for the data structure and measured tradeoffs.
+Before encoding passes, the engine fits directional-light cascades and queries cached object bounds against each cascade's frustum and the camera frustum independently. The scene-object index prunes sparse occupied origin cells using the shared chunk-relative `View` and `Frustum` classifier, with a flat predicate for scenes of at most 64 objects. Its storage and mutation work depend on registered objects; camera motion and teleports never rebuild it. A caster can enter a cascade list while remaining outside the camera list. Background skyboxes bypass finite bounds and never enter cascade lists. The geometry pass draws the dedicated cubemap first, then every registered background in current visibility-registry order before voxel and ordinary foreground geometry. It gathers backgrounds in unused reserved scratch while grouping foreground, then sorts only the background pointers by registry index. This preserves their relative order after swap-removal and across the flat-query threshold without another collection or allocation. Chunk-owned geometry has a separate spatial index. See [sparse scene-object visibility](scene-object-visibility.md) for the data structure and measured tradeoffs.
 
 Dirty transforms are refreshed for the union of those candidates before the engine uploads the changed instance range. CPU collection preserves upload-dirty state; candidate flags clear only after preparation queues the GPU write. Fully culled objects keep their flags, including entries spanned by that contiguous upload. Each candidate's transform is converted at most once per collection. Billboards refresh whenever they are candidates because their render orientation follows the camera. Their cached bounds enclose every orientation about the object origin, so candidate selection does not depend on a stale billboard rotation. See [scene visibility and the skinned-asset authoring contract](scenes.md#visibility-behavior).
 
 ```mermaid
 flowchart LR
-    Shadow[Three shadow layers] --> Forward[Forward color and normal pass]
-    Forward --> Color[Color texture]
-    Forward --> Normal[View-space normal texture]
-    Forward --> Depth[Depth texture]
+    Shadow[Three shadow layers] --> Geometry[Geometry pass]
+    Geometry --> Albedo[Albedo and shadow visibility]
+    Geometry --> Normal[View-space normal and shading class]
+    Geometry --> Depth[Depth texture]
     Normal --> SSAO[SSAO pass]
     Depth --> SSAO
-    Color --> Final[Final composite]
+    Albedo --> Final[Final pass]
+    Normal --> Final
     SSAO --> Final
     Final --> Focus[Block outlines and translucent cell hints]
     Focus --> WorldOverlay[Blueprints and cargo against scene depth]
@@ -32,9 +33,9 @@ flowchart LR
 | Stage | Current behavior |
 | --- | --- |
 | Shadows | One depth-only pass per cascade writes directly to its layer of a `depth32_float` texture array. |
-| Forward scene | Clears and renders linear scene color (`rgba16_float`), encoded view-space normals (`rgb10_a2_unorm`), and depth. Color arithmetic uses shader `f32`. Some pipelines disable normal writes. |
+| Geometry | Writes linear RGB albedo and raw directional shadow visibility to `rgba16_float`. The `rgb10_a2_unorm` attachment stores encoded view-space normals and a shading class in alpha. Opaque scene depth uses `depth32_float`. |
 | SSAO | Full-screen pass reconstructs view-space positions from depth and uses the normal texture to estimate occlusion; output is `r16_float`. |
-| Final composite | Multiplies linear scene RGB by SSAO when enabled, clips to the SDR range, and encodes RGB as sRGB for the `bgra8_unorm` swapchain. SSAO debug uses the raw occlusion value as display grayscale. |
+| Final | Resolves hemispheric ambient and directional diffuse lighting in linear `f32`. SSAO attenuates ambient and shadow visibility attenuates direct sunlight. Applies manual exposure, Khronos PBR Neutral tone mapping, and one sRGB encoding for the `bgra8_unorm` swapchain. |
 | Block outlines | Loads swapchain color and scene depth. Draws green focus edges and colored translucent cell hints as three-pixel-wide triangle pairs, with faint occluded hints and no depth writes. |
 | World-space overlay | Loads swapchain color and scene depth for blueprint previews, target miniatures and flying cargo cubes. Opaque terrain hides cargo behind it. |
 | 3D overlay | If `onRenderOverlay3D` exists, loads swapchain color and clears the reused scene depth attachment for camera-space geometry, including held blocks and empty hands. |
@@ -50,9 +51,9 @@ Procedural material swatches start with sRGB palette values and convert before s
 
 ## Geometry paths
 
-Regular meshes use position, normal, UV, and index buffers. Skinned meshes additionally use four joint indices and weights per vertex. Models share GPU mesh data, while each object references its own instance index. Each object/mesh is submitted separately; the current renderer does not combine all instances of one model into one draw.
+Regular meshes use position, normal, UV, and index buffers. Skinned meshes use four joint indices and weights per vertex. Their normals use the inverse transpose of the blended joint transform to account for nonuniform scale. Models share GPU mesh data, while each object references its own instance index. Each object/mesh is submitted separately; the current renderer does not combine all instances of one model into one draw.
 
-Colorized primitives and window boxes use their own pipeline/bindings. A window box receives the camera position transformed into model space. Height-map terrain constructs vertices in WGSL from a sampled integer height texture; the grid side is currently fixed to 64. It is a different terrain representation from the voxel application's generated block world.
+Colorized primitives and window boxes use their own pipeline/bindings. A window box receives the camera position transformed into model space. Height-map terrain constructs vertices in WGSL from a sampled integer height texture and computes each triangle’s view-space normal from position derivatives. The grid side is currently fixed to 64. It is a different terrain representation from the voxel application's generated block world.
 
 Skyboxes use camera rotation and projection, omitting translation. The dedicated cubemap skybox is drawn separately before voxels and the queried ordinary objects. Skyboxes are excluded from shadow casting.
 
@@ -208,7 +209,7 @@ Plain concrete (ID 26) uses a gray finish on the stone tile. Terrain, held block
 and warehouse cargo use the shared material function.
 
 Chunk metadata describes eight combinations of three directions, one direction from each axis.
-The instance index encodes the chunk metadata slot and a four-bit mode. The forward pass
+The instance index encodes the chunk metadata slot and a four-bit mode. The geometry pass
 chooses a three-side combination (0–7) from the signed camera/chunk delta. When any component
 is zero, mode 8 covers all six sides. The vertex shader reads combination 0 followed by
 combination 7 in the same draw. Each selected terrain or construction layer costs at most one draw.
@@ -377,7 +378,7 @@ focus/pause transitions, and preserving motion through material selection.
 
 ## Directional shadows and light limitations
 
-A light records a direction, color, and intensity, and has three cascades. Both applications start with the same white directional light at azimuth −47° and elevation 47°. Each cascade is anchored at the camera chunk. The nominal intervals for layers 2, 1, and 0 are 0.01–10.53 m, 10.53–50 m, and 50–200 m along the camera's view axis. Each 1024 by 1024 shadow layer uses an orthographic projection with forward depth, a clear value of 1, and a `less` test. The shadow debug inset reads raw depth, reverses the viewport depth scaling, and displays the inverted depth of layer 0.
+A light records a direction, color, and intensity, and has three cascades. Both applications start with warm sunlight at azimuth −47° and elevation 47°, with linear RGB color (1.0, 0.84, 0.68) and intensity 1.1. Each cascade is anchored at the camera chunk. The nominal intervals for layers 2, 1, and 0 are 0.01–10.53 m, 10.53–50 m, and 50–200 m along the camera's view axis. Each 1024 by 1024 shadow layer uses an orthographic projection with forward depth, a clear value of 1, and a `less` test. The shadow debug inset reads raw depth, reverses the viewport depth scaling, and displays the inverted depth of layer 0.
 
 The two shorter intervals blend to the next layer over their last 10%. Layer 1 starts covering receivers at 9.478 m and layer 0 starts at 46.053 m. Each cascade uses a square light-space footprint around the sphere enclosing all eight corners of its receiver slice, including its overlap with the preceding interval. The projection and receiver distances determine the radius, so rotating the camera preserves the world-space texel size. Two texels of padding on each side accommodate the filter footprint, snapping, and floating-point error. The depth range is at least 300 m, with 32 m of caster headroom toward the light and space for roundoff and up to 2.5 texels of positive slope bias beyond the farthest receiver.
 
@@ -399,13 +400,13 @@ The shared function compares the fragment position's reciprocal clip W with the 
 
 The receiver bias is one quarter of a world-space shadow texel. The CPU divides that distance by the fitted light depth and subtracts it from receiver clip Z. All caster pipelines use a hardware slope scale of 1.65. Each cascade scales its depth viewport from zero so the hardware clamp of `2^-15` corresponds to 2.5 world-space texels. Together, the biases cover the combined X and Y depth change across a diagonal filter footprint on axis-aligned voxel walls under the default light. Flat casters have zero slope bias, so their contact shadows still use the quarter-texel receiver bias. The receiver matrix applies the same depth scale before sampling, keeping both offsets in texel units as yaw or aspect ratio changes the light depth fit.
 
-Each layer maps filtered visibility to `0.5 + 0.5 * visibility`. The callers multiply RGB by the resulting factor and discard fragments with alpha below 0.25 in the visible pass. The mesh shadow path renders geometry without sampling that alpha texture, so transparent cutouts and shadows need separate validation.
+Each layer returns filtered visibility between zero and one. Visible lit geometry discards fragments with alpha below 0.25 before storing unattenuated albedo and the cascade visibility. The mesh shadow path renders geometry without sampling that alpha texture, so transparent cutouts may still cast solid shadows.
 
 ## Lighting contract and extension plan
 
 The current renderer supports one directional light per rendered scene. Call `try scene.addDirectionalLight(params)` during setup, before the scene is drawn. The scene stores the light by value in `scene.directional_light`; a second addition returns `error.DirectionalLightAlreadyExists` and leaves the existing light and cascades unchanged. Scene creation starts with no light so setup and teardown can run without one. Drawing an active scene without a configured light is a programming error and panics with a setup instruction, before any passes are encoded.
 
-Both shadow and forward passes use this same directional light. Its three cascades own the three shared shadow layers for the current scene's frame. Lights need no separate allocation or teardown. To change the configured light, update `scene.directional_light.?.params`; the next draw refits the cascades. Color and intensity are stored in `DirectionalLightParams`, but current shading uses only shadow attenuation and does not consume those fields. This contract does not yet provide diffuse/specular lighting.
+Shadow fitting and final shading use the same `scene.directional_light.?.params`. The three cascades own the shared shadow layers for the current frame. The direction specifies the path of the rays in world space, so diffuse shading transforms its negation into view space. Changing the parameters updates the cascades and shading on the next draw. Both apps use the shared warm sun and a cooler ambient sky by default. Scene ambient sky and ground irradiance are configurable through `scene.ambient_light` in linear RGB.
 
 The intended future contract is **at most one directional light, plus multiple point lights and multiple spot lights in the same scene**. Point and spot lights are planned, with no immediate implementation priority. Keep the directional slot separate from future collections of local lights; a list of directional lights does not express this contract.
 
@@ -420,21 +421,27 @@ The accumulation method, local-light limits, and which local lights cast shadows
 
 ## SSAO and final composition
 
-SSAO uses a 16-sample kernel and a repeated 4-by-4 noise pattern. Depth is reconstructed into view space using the inverse projection. The sample radius is 0.5 and bias is 0.025. Normal values are encoded from [-1, 1] into [0, 1] and decoded in the SSAO shader.
+SSAO uses a 16-sample kernel and a repeated 4-by-4 noise pattern. Depth is reconstructed into view space using the inverse projection. The sample radius is 0.5 and bias is 0.025. Both full-screen passes decode and normalize the view-space normal. Normal alpha classifies display colors (0), unlit scene colors (1/3), and lit geometry (1). Skies, window boxes, and debug geometry write their class even when they replace earlier geometry.
 
-The final shader optionally applies a weighted 3-by-3 blur to the SSAO texture, multiplies RGB by the resulting occlusion factor, and preserves alpha. Debug mode displays the factor as grayscale. E, R, and B control enablement, debug display, and blur respectively.
+The final pass interpolates from ground to sky irradiance using `0.5 + 0.5 * dot(N, up)`. The world Z-up vector and sun direction are transformed by the same camera rotation as the geometry normals. Lighting in view space stays tied to world orientation when the camera moves.
+
+```text
+scene_rgb = albedo * (hemisphere_ambient * AO + max(dot(N, L), 0) * sun_color * sun_intensity * shadow_visibility)
+```
+
+The final pass evaluates lighting, exposure, and tone mapping in `f32` and writes directly to the SDR swapchain. `engine.exposure_ev` defaults to zero and scales scene RGB by `2^EV` before tone mapping. Skies and window boxes share scene exposure and tone mapping and preserve source alpha. Debug geometry and clear colors go directly through sRGB encoding. Lit geometry writes opaque display alpha. [Khronos PBR Neutral reference](https://github.com/KhronosGroup/ToneMapping/blob/main/PBR_Neutral/pbrNeutral.glsl)
+
+The optional weighted 3-by-3 blur filters the SSAO result before it attenuates ambient light. The debug view writes raw occlusion as display grayscale. Ctrl+E, Ctrl+R, and Ctrl+B control enablement, debug display, and blur, respectively.
 
 ## Resize and diagnostics
 
-After presentation reports a swapchain resize, the loop updates screen size/aspect ratio and recreates the depth, color, normal, and SSAO textures. The next scene update refreshes the camera projection.
+After presentation reports a swapchain resize, the loop updates screen size and aspect ratio, recreates the depth, color, normal, and SSAO textures, and rebuilds both full-screen bind groups with the new views. The next scene update refreshes the camera projection.
 
 Before each GUI frame, the engine reads the window's current content scale and framebuffer density. On macOS, GUI layout and mouse input use GLFW logical window units, with framebuffer density applied during rendering; layout scaling accounts for that density so Retina scaling is applied once. For example, a 1280×820 window can have a 2560×1640 framebuffer while the mouse center is (640, 410). zgui's combined `backend.newFrame` wrapper prepares both backends, but then replaces GLFW's logical display size with framebuffer dimensions and forces framebuffer scale to 1, causing widget hit tests to disagree with the visible cursor. The application calls the WGPU and GLFW frame preparation functions directly, then `zgui.newFrame` to start the core ImGui frame with GLFW's matching display and mouse units. The core call alone does not prepare either backend. This behavior is present in both the previous and updated zgui revisions; updating the dependency alone does not fix it.
 
 Other platforms retain the existing combined wrapper. A separate, pre-existing issue remains in zgui's GLFW mouse conversion: it multiplies cursor positions by content scale on Windows even though GLFW window size, framebuffer size, and cursor positions already use matching client pixel units. At 200% content scale, a cursor at (640, 410) is therefore submitted to ImGui as (1280, 820) without a corresponding change to display dimensions. The macOS workaround does not address this Windows issue, and the menu's injected display-unit mouse tests do not exercise the native backend conversion. Switching frame preparation calls alone would not remove that multiplication.
 
 DPI changes restore GUI dimensions from the unscaled style before resizing them, avoiding rounding drift during repeated monitor changes. The voxel crosshair and message layout use this same scale; message fonts keep their unscaled 14px and 20px sizes, which the GUI scales and rasterizes for the current display.
-
-**Review point:** `recreateScreenDependantTextures` recreates those textures, but does not recreate the SSAO/final bind groups that were constructed with their original views. The static code path therefore does not establish correct rebinding after resize. This is an implementation concern to verify, not a documented promise that resizing is complete.
 
 Frame statistics include candidate object count, uploaded instance-range size, visibility-index counters, and shadow/main-pass elapsed times. The timers wrap CPU pass encoding; they are not GPU timestamp measurements. The object count is the queried ordinary-object list length, excluding voxel face draws and the separate cubemap skybox.
 
@@ -452,4 +459,4 @@ Frame statistics include candidate object count, uploaded instance-range size, v
 - [`voxel_tests.zig`](../src/engine/voxel_tests.zig): face/upload data and allocator behavior without creating a GPU device.
 - [`construction_layer_readback.zig`](../src/engine/construction_layer_readback.zig): production voxel color/depth comparison before, during, and after a nonempty terrain/construction layer handoff.
 
-`zig build test` exercises the registered CPU tests under both application wrapping configurations. `zig build test-gpu` separately validates the eight specialized pipelines and their cache sharing, reference lifetimes, and allocation cleanup with headless Dawn in each compiled wrapping mode. It also validates the height-map pipeline, covering every pipeline that embeds the shared shadow sampler, and executes the production coordinate helper to compare GPU readback with CPU results at seams, half-period ties, f32 precision boundaries, and signed i32 limits, using three world widths. Its material readback executes the shared production color and UV helpers for all ordinary material IDs and all six face directions. These checks do not replace a runtime visual check of rendering, alpha/shadow agreement, SSAO, or resize.
+`zig build test` exercises the registered CPU tests under both application wrapping configurations. `zig build test-gpu` separately validates the eight specialized pipelines and their cache sharing, reference lifetimes, and allocation cleanup with headless Dawn in each compiled wrapping mode. It also validates the height-map pipeline, covering every pipeline that embeds the shared shadow sampler, and executes the production coordinate helper to compare GPU readback with CPU results at seams, half-period ties, f32 precision boundaries, and signed i32 limits, using three world widths. Its material readback executes the shared production color and UV helpers for all ordinary material IDs and all six face directions. GPU readbacks also cover unattenuated albedo across cascade visibility changes, alpha cutouts on sloped height maps, skinned normals under unequal joint scale, unlit scene and debug shading classes, ambient and direct lighting, SSAO modes, exposure, and highlight compression.

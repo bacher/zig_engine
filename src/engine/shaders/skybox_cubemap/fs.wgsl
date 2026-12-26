@@ -9,6 +9,6 @@ fn if_nan(x: f32) -> bool {
 
 @fragment fn main(
   @location(0) frag_position: vec3f,
-) -> @location(0) vec4<f32> {
-    return textureSample(color_texture, texture_sampler, frag_position);
+) -> GBufferOutput {
+    return unlitSceneSurface(textureSample(color_texture, texture_sampler, frag_position));
 }

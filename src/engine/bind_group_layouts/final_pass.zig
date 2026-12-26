@@ -1,96 +1,60 @@
 const zgpu = @import("zgpu");
-const wgpu = zgpu.wgpu;
 const zmath = @import("zmath");
 
-const TextureDescriptor = @import("../types.zig").TextureDescriptor;
 const BindGroup = @import("../bind_group.zig").BindGroup;
 const GPU_PostEffectShaderRuntimeSettings = @import("./_types.zig").GPU_PostEffectShaderRuntimeSettings;
+const light = @import("../light.zig");
+const utils = @import("../utils.zig");
+
+pub const GPU_FinalPassUniform = extern struct {
+    to_sun: [3]f32 align(16) = .{ 0, 0, 1 },
+    sun_intensity: f32 = 0,
+    world_up: [3]f32 align(16) = .{ 0, 0, 1 },
+    exposure_ev: f32 = 0,
+    sun_color: [3]f32 align(16) = @splat(0),
+    settings: GPU_PostEffectShaderRuntimeSettings,
+    ambient_sky: [3]f32 align(16) = @splat(0),
+    _sky_pad: f32 = 0,
+    ambient_ground: [3]f32 align(16) = @splat(0),
+    _ground_pad: f32 = 0,
+
+    pub fn setLighting(
+        self: *GPU_FinalPassUniform,
+        view_from_world: zmath.Mat,
+        sun: light.DirectionalLightParams,
+        ambient: light.AmbientLight,
+    ) void {
+        // The cascade direction points along the incident light. Diffuse
+        // lighting needs the direction from the surface toward the sun.
+        const to_sun = utils.matApply(view_from_world, .{ -sun.direction[0], -sun.direction[1], -sun.direction[2], 0 });
+        const up = utils.matApply(view_from_world, .{ 0, 0, 1, 0 });
+        const direction = zmath.normalize3(to_sun);
+        self.to_sun = .{ direction[0], direction[1], direction[2] };
+        self.world_up = .{ up[0], up[1], up[2] };
+        self.sun_color = sun.color[0..3].*;
+        self.sun_intensity = sun.intensity;
+        self.ambient_sky = ambient.sky;
+        self.ambient_ground = ambient.ground;
+    }
+};
+
+comptime {
+    if (@sizeOf(GPU_FinalPassUniform) != 80 or @alignOf(GPU_FinalPassUniform) != 16)
+        @compileError("Final pass uniform does not match its WGSL layout");
+}
 
 pub const FinalPassBindGroupLayout = struct {
     bind_group_layout_handle: zgpu.BindGroupLayoutHandle,
 
     pub fn init(gctx: *zgpu.GraphicsContext) FinalPassBindGroupLayout {
-        const bind_group_layout_handle = gctx.createBindGroupLayout(&.{
-            // depth texture
-            zgpu.textureEntry(
-                0,
-                .{ .fragment = true },
-                .unfilterable_float, // or .depth
-                .tvdim_2d,
-                false,
-            ),
-            // color texture
-            zgpu.textureEntry(
-                1,
-                .{ .fragment = true },
-                .float,
-                .tvdim_2d,
-                false,
-            ),
-            // normal texture
-            zgpu.textureEntry(
-                2,
-                .{ .fragment = true },
-                .float,
-                .tvdim_2d,
-                false,
-            ),
-            // color sampler
-            zgpu.samplerEntry(
-                3,
-                .{ .fragment = true },
-                .filtering, // TODO: Maybe it's better to have non_filtering for texture -> texture transformations?
-            ),
-            // depth sampler (depth texture has UnfilterableFloat type)
-            zgpu.samplerEntry(
-                4,
-                .{ .fragment = true },
-                .non_filtering,
-            ),
-            // view to clip matrix
-            zgpu.bufferEntry(
-                5,
-                .{ .fragment = true },
-                .uniform,
-                true,
-                0,
-            ),
-            // clip to view matrix
-            zgpu.bufferEntry(
-                6,
-                .{ .fragment = true },
-                .uniform,
-                true,
-                0,
-            ),
-            // settings
-            zgpu.bufferEntry(
-                7,
-                .{ .fragment = true },
-                .uniform,
-                true,
-                0,
-            ),
-            // ssao texture
-            zgpu.textureEntry(
-                8,
-                .{ .fragment = true },
-                .float,
-                .tvdim_2d,
-                false,
-            ),
-            // texel size
-            zgpu.bufferEntry(
-                9,
-                .{ .fragment = true },
-                .uniform,
-                true,
-                0,
-            ),
-        });
-
         return .{
-            .bind_group_layout_handle = bind_group_layout_handle,
+            .bind_group_layout_handle = gctx.createBindGroupLayout(&.{
+                zgpu.textureEntry(0, .{ .fragment = true }, .float, .tvdim_2d, false), // Albedo/visibility
+                zgpu.textureEntry(1, .{ .fragment = true }, .float, .tvdim_2d, false), // Normal/lit flag
+                zgpu.textureEntry(2, .{ .fragment = true }, .float, .tvdim_2d, false), // SSAO
+                zgpu.samplerEntry(3, .{ .fragment = true }, .filtering),
+                zgpu.bufferEntry(4, .{ .fragment = true }, .uniform, true, @sizeOf(GPU_FinalPassUniform)),
+            }),
         };
     }
 
@@ -102,84 +66,17 @@ pub const FinalPassBindGroupLayout = struct {
         bind_group_layout: FinalPassBindGroupLayout,
         gctx: *zgpu.GraphicsContext,
         sampler: zgpu.SamplerHandle,
-        depth_texture_view_handle: zgpu.TextureViewHandle,
         color_texture_view_handle: zgpu.TextureViewHandle,
         normal_texture_view_handle: zgpu.TextureViewHandle,
         ssao_texture_view_handle: zgpu.TextureViewHandle,
     ) BindGroup {
-        const bind_group_handle = gctx.createBindGroup(
-            bind_group_layout.bind_group_layout_handle,
-            &.{
-                // depth texture
-                .{
-                    .binding = 0,
-                    .texture_view_handle = depth_texture_view_handle,
-                },
-
-                // color texture
-                .{
-                    .binding = 1,
-                    .texture_view_handle = color_texture_view_handle,
-                },
-
-                // normal texture
-                .{
-                    .binding = 2,
-                    .texture_view_handle = normal_texture_view_handle,
-                },
-
-                // color sampler
-                .{
-                    .binding = 3,
-                    .sampler_handle = sampler,
-                },
-
-                // depth sampler
-                .{
-                    .binding = 4,
-                    .sampler_handle = sampler,
-                },
-
-                // view to clip matrix
-                .{
-                    .binding = 5,
-                    .buffer_handle = gctx.uniforms.buffer,
-                    .offset = 0,
-                    .size = @sizeOf(zmath.Mat),
-                },
-
-                // clip to view matrix
-                .{
-                    .binding = 6,
-                    .buffer_handle = gctx.uniforms.buffer,
-                    .offset = 0,
-                    .size = @sizeOf(zmath.Mat),
-                },
-
-                // settings
-                .{
-                    .binding = 7,
-                    .buffer_handle = gctx.uniforms.buffer,
-                    .offset = 0,
-                    .size = @sizeOf(GPU_PostEffectShaderRuntimeSettings),
-                },
-
-                // ssao texture
-                .{
-                    .binding = 8,
-                    .texture_view_handle = ssao_texture_view_handle,
-                },
-
-                // texel size
-                .{
-                    .binding = 9,
-                    .buffer_handle = gctx.uniforms.buffer,
-                    .offset = 0,
-                    .size = @sizeOf(@Vector(2, f32)),
-                },
-            },
-        );
-
+        const bind_group_handle = gctx.createBindGroup(bind_group_layout.bind_group_layout_handle, &.{
+            .{ .binding = 0, .texture_view_handle = color_texture_view_handle },
+            .{ .binding = 1, .texture_view_handle = normal_texture_view_handle },
+            .{ .binding = 2, .texture_view_handle = ssao_texture_view_handle },
+            .{ .binding = 3, .sampler_handle = sampler },
+            .{ .binding = 4, .buffer_handle = gctx.uniforms.buffer, .offset = 0, .size = @sizeOf(GPU_FinalPassUniform) },
+        });
         return .{
             .wgpu_bind_group = gctx.lookupResource(bind_group_handle).?,
             .bind_group_handle = bind_group_handle,

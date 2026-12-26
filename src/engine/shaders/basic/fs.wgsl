@@ -6,11 +6,6 @@
 @group(2) @binding(1) var shadow_map_texture: texture_depth_2d_array;
 @group(2) @binding(2) var shadow_map_texture_sampler: sampler_comparison;
 
-struct FragmentOut {
-    @location(0) color: vec4<f32>,
-    @location(1) normal: vec4<f32>,
-}
-
 @fragment fn main(
     @builtin(position) fragment_position: vec4f,
     @location(0) normal: vec3<f32>,
@@ -18,15 +13,14 @@ struct FragmentOut {
     @location(2) position_light_clip_0: vec4<f32>,
     @location(3) position_light_clip_1: vec4<f32>,
     @location(4) position_light_clip_2: vec4<f32>,
-) -> FragmentOut {
-    let normal_rgb_encoded = vec4f((normalize(normal) + 1.0) * 0.5, 0); // [-1..1] -> [0..1] encoding
+) -> GBufferOutput {
     let color = textureSample(color_texture, texture_sampler, uv);
 
     if (color.a < 0.25) {
         discard;
     }
 
-    let modifier = shadowFactor(
+    let visibility = shadowVisibility(
         shadow_map_texture,
         shadow_map_texture_sampler,
         fragment_position.w,
@@ -35,8 +29,5 @@ struct FragmentOut {
         position_light_clip_2,
     );
 
-    return FragmentOut(
-        vec4f(color.rgb * srgbToLinear(vec3f(modifier)).r, color.a),
-        normal_rgb_encoded,
-    );
+    return litSurface(color.rgb, visibility, normal);
 }

@@ -4,7 +4,7 @@
 
 @fragment fn main(
     @location(0) uv: vec2<f32>,
-) -> @location(0) vec4<f32> {
+) -> GBufferOutput {
     let depth = min(1.0, textureSampleLevel(shadow_texture, texture_sampler, uv, 0, 0) / aspect_ratio_and_depth_scale.y);
-    return vec4f(srgbToLinear(vec3f(1.0 - depth)), 1.0);
+    return displaySurface(vec4f(srgbToLinear(vec3f(1.0 - depth)), 1.0));
 }

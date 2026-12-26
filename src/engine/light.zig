@@ -62,8 +62,16 @@ const CascadeFootprint = struct {
     }
 };
 
+pub const AmbientLight = struct {
+    /// Linear RGB irradiance on an upward- or downward-facing surface.
+    sky: [3]f32 = .{ 0.38, 0.46, 0.60 },
+    ground: [3]f32 = .{ 0.18, 0.15, 0.12 },
+};
+
 pub const DirectionalLightParams = struct {
+    /// World-space direction in which sunlight travels.
     direction: zmath.Vec,
+    /// Linear RGB. The fourth component is unused.
     color: [4]f32,
     intensity: f32,
 };
@@ -75,8 +83,8 @@ pub const default_directional_light: DirectionalLightParams = light: {
     const horizontal = @cos(elevation);
     break :light .{
         .direction = .{ @cos(azimuth) * horizontal, @sin(azimuth) * horizontal, -@sin(elevation), 0 },
-        .color = @splat(1),
-        .intensity = 1,
+        .color = .{ 1, 0.84, 0.68, 1 },
+        .intensity = 1.1,
     };
 };
 

@@ -41,22 +41,22 @@ const yaws = [_]f32{ 0, std.math.pi / 6.0 };
 const wall_probes = [_]struct { phase: f32, gap_texels: f32, factor: f32 }{
     .{ .phase = 0.75, .gap_texels = 0, .factor = 1 },
     .{ .phase = 0.95, .gap_texels = 0, .factor = 1 },
-    .{ .phase = 0.95, .gap_texels = 6, .factor = 0.5 },
+    .{ .phase = 0.95, .gap_texels = 6, .factor = 0 },
 };
 const Probe = struct { row: usize, x_offset: f32, y_offset: f32 = 0, gap_texels: f32, bias_texels: f32, factor: f32 };
 const probes = [_]Probe{
     // A point at the far side of its texel sees its own sloped surface.
     .{ .row = 0, .x_offset = 0.45, .gap_texels = 0.45 * slopes[0], .bias_texels = 1.65 * slopes[0], .factor = 1 },
     .{ .row = 1, .x_offset = 0, .gap_texels = 2.25, .bias_texels = 2.5, .factor = 1 },
-    .{ .row = 1, .x_offset = 0, .gap_texels = 3, .bias_texels = 2.5, .factor = 0.5 },
+    .{ .row = 1, .x_offset = 0, .gap_texels = 3, .bias_texels = 2.5, .factor = 0 },
     // A one-texel flat caster preserves its nearby contact shadow.
-    .{ .row = 2, .x_offset = 0, .gap_texels = 0.5, .bias_texels = 0, .factor = 0.5 },
+    .{ .row = 2, .x_offset = 0, .gap_texels = 0.5, .bias_texels = 0, .factor = 0 },
     .{ .row = 2, .x_offset = 0, .gap_texels = 0.125, .bias_texels = 0, .factor = 1 },
     .{ .row = 2, .x_offset = 1, .gap_texels = 0.5, .bias_texels = 0, .factor = 1 },
     // The caster covers only the top-left of the four texels. The three
     // cleared depths pass comparison and the caster fails. Interpolating
     // depths before comparing would return full light.
-    .{ .row = 2, .x_offset = 0.25, .y_offset = 0.375, .gap_texels = 0.5, .bias_texels = 0, .factor = 1 - 0.5 * 0.75 * 0.625 },
+    .{ .row = 2, .x_offset = 0.25, .y_offset = 0.375, .gap_texels = 0.5, .bias_texels = 0, .factor = 1 - 0.75 * 0.625 },
 };
 
 fn wallDepth(gradient: [2]f32, x: f32, y: f32) f32 {
@@ -227,7 +227,7 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
         errdefer std.debug.print("Shadow bias yaw={d}, probe={d}\n", .{ yaw, sample });
         try std.testing.expectApproxEqAbs(expected_depth, actual[0], light_module.shadow_depth_bias_clamp / 64);
         // Hardware may quantize the filtered visibility to 8 bits.
-        const factor_tolerance = 0.5 / 255.0;
+        const factor_tolerance = 1.0 / 255.0;
         if (sample < probes.len) {
             const probe = probes[sample];
             try std.testing.expectApproxEqAbs(probe.factor, actual[1], factor_tolerance);

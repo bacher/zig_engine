@@ -5,6 +5,8 @@ const wgpu = zgpu.wgpu;
 const zstbi = @import("zstbi");
 const load = @import("load_texture.zig");
 const callbacks = @import("world_coordinate_readback.zig");
+const GPU_FinalPassUniform = @import("bind_group_layouts/final_pass.zig").GPU_FinalPassUniform;
+const GPU_PostEffectShaderRuntimeSettings = @import("bind_group_layouts/_types.zig").GPU_PostEffectShaderRuntimeSettings;
 
 const Pixel = [4]u8;
 const pixel_extent: wgpu.Extent3D = .{ .width = 1, .height = 1 };
@@ -20,11 +22,31 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
     inline for (pools) |name| @field(gctx, name) = .{ .pool = try @TypeOf(@field(gctx, name).pool).initCapacity(allocator, 16) };
     defer inline for (pools) |name| @field(gctx, name).pool.deinit();
 
-    const color = device.createTexture(.{ .size = pixel_extent, .format = @import("pipelines/_first_pass_color_targets.zig").COLOR_OUTPUT_FORMAT, .usage = .{ .texture_binding = true, .copy_dst = true } });
+    const albedo_samples = [_][4]f16{
+        .{ 0.18, 0.003, 1.5, 0.4 }, // Unlit color and source alpha.
+        .{ 0.18, 0.27, 0.45, 1 },
+        .{ 0.18, 0.27, 0.45, 0.4 },
+        .{ 0.18, 0.27, 0.45, 0 },
+        .{ 4, 1.5, 0.3, 1 },
+    };
+    const color_format = @import("pipelines/_first_pass_color_targets.zig").COLOR_OUTPUT_FORMAT;
+    const color = makeSampleArray(device, gctx.queue, color_format, [4]f16, &albedo_samples);
     defer color.release();
-    const color_view = color.createView(.{});
-    defer color_view.release();
-    gctx.queue.writeTexture(.{ .texture = color }, .{ .bytes_per_row = 8, .rows_per_image = 1 }, pixel_extent, [4]f16, &.{.{ 0.18, 0.003, 1.5, 0.4 }});
+    const color_views = makeLayerViews(color, albedo_samples.len);
+    defer for (color_views) |view| view.release();
+
+    // Display color, lit +Z, lit -Z, lit +X, and unlit scene color.
+    const normals = [_]u32{
+        0,
+        512 | 512 << 10 | 1023 << 20 | 3 << 30,
+        512 | 512 << 10 | 3 << 30,
+        1023 | 512 << 10 | 512 << 20 | 3 << 30,
+        1 << 30,
+    };
+    const normal = makeSampleArray(device, gctx.queue, .rgb10_a2_unorm, u32, &normals);
+    defer normal.release();
+    const normal_views = makeLayerViews(normal, normals.len);
+    defer for (normal_views) |view| view.release();
 
     const occlusion_extent: wgpu.Extent3D = .{ .width = 3, .height = 3 };
     const occlusion = device.createTexture(.{ .size = occlusion_extent, .format = .r16_float, .usage = .{ .texture_binding = true, .copy_dst = true } });
@@ -75,25 +97,45 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
     defer output.release();
     const output_view = output.createView(.{});
     defer output_view.release();
-    const ao_flags = [_]u32{ 0, 1, 3, 5, 7 };
-    // Expected outputs in BGRA order.
-    const expected_ao = [ao_flags.len]Pixel{ .{ 255, 10, 118, 102 }, .{ 225, 5, 85, 102 }, .{ 128, 128, 128, 255 }, .{ 120, 1, 41, 102 }, .{ 32, 32, 32, 255 } };
-    const frame_count = ao_flags.len + 3 + faces.len;
+    const Probe = struct {
+        color_index: usize = 1,
+        normal_index: usize = 1,
+        flags: u32 = 0,
+        exposure_ev: f32 = 0,
+        expected: Pixel,
+    };
+    // Expected BGRA values from the hemisphere and diffuse equations followed
+    // by the reference PBR Neutral curve and the sRGB transfer function.
+    const probes = [_]Probe{
+        .{ .expected = .{ 198, 163, 139, 255 } },
+        .{ .flags = 1, .expected = .{ 176, 148, 129, 255 } },
+        .{ .flags = 3, .expected = .{ 128, 128, 128, 255 } },
+        .{ .flags = 5, .expected = .{ 156, 136, 122, 255 } },
+        .{ .flags = 7, .expected = .{ 32, 32, 32, 255 } },
+        .{ .color_index = 2, .expected = .{ 163, 124, 98, 255 } },
+        .{ .color_index = 3, .expected = .{ 132, 87, 50, 255 } },
+        .{ .normal_index = 2, .expected = .{ 92, 56, 22, 255 } },
+        .{ .normal_index = 3, .expected = .{ 114, 72, 37, 255 } },
+        .{ .color_index = 4, .expected = .{ 184, 208, 254, 255 } },
+        .{ .color_index = 4, .exposure_ev = 1, .expected = .{ 213, 226, 254, 255 } },
+        .{ .exposure_ev = -1, .expected = .{ 140, 112, 93, 255 } },
+        .{ .color_index = 0, .normal_index = 0, .flags = 5, .exposure_ev = 1, .expected = .{ 255, 10, 118, 102 } },
+        .{ .color_index = 0, .normal_index = 4, .flags = 5, .expected = .{ 248, 76, 116, 102 } },
+        .{ .color_index = 0, .normal_index = 4, .flags = 5, .exposure_ev = 1, .expected = .{ 252, 131, 152, 102 } },
+    };
+    const frame_count = probes.len + 3 + faces.len;
     const bytes = frame_count * offset_alignment;
     const readback = device.createBuffer(.{ .size = bytes, .usage = .{ .copy_dst = true, .map_read = true } });
     defer readback.release();
     const uniforms = device.createBuffer(.{ .size = bytes, .usage = .{ .uniform = true, .copy_dst = true } });
     defer uniforms.release();
-    const texel_size = device.createBuffer(.{ .size = 8, .usage = .{ .uniform = true, .copy_dst = true } });
-    defer texel_size.release();
-    gctx.queue.writeBuffer(texel_size, 0, [2]f32, &.{.{ 1.0 / 3.0, 1.0 / 3.0 }});
 
     var views: [frame_count]wgpu.TextureView = undefined;
-    @memset(views[0..ao_flags.len], color_view);
-    views[ao_flags.len] = color_image.view;
-    views[ao_flags.len + 1] = data_image.view;
-    views[ao_flags.len + 2] = mip_view;
-    const cube_views = views[ao_flags.len + 3 ..];
+    for (views[0..probes.len], probes) |*view, probe| view.* = color_views[probe.color_index];
+    views[probes.len] = color_image.view;
+    views[probes.len + 1] = data_image.view;
+    views[probes.len + 2] = mip_view;
+    const cube_views = views[probes.len + 3 ..];
     for (cube_views, 0..) |*view, i| {
         view.* = cube.texture.createView(.{
             .dimension = .tvdim_2d,
@@ -109,13 +151,22 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
     defer encoder.release();
     for (views, 0..) |view, i| {
         const offset = i * offset_alignment;
-        gctx.queue.writeBuffer(uniforms, offset, u32, &.{if (i < ao_flags.len) ao_flags[i] else 0});
+        const probe: Probe = if (i < probes.len) probes[i] else .{ .normal_index = 0, .expected = undefined };
+        const uniform: GPU_FinalPassUniform = .{
+            .settings = @as(GPU_PostEffectShaderRuntimeSettings, @bitCast(probe.flags)),
+            .exposure_ev = probe.exposure_ev,
+            .sun_color = .{ 1, 0.8, 0.6 },
+            .sun_intensity = 1.25,
+            .ambient_sky = .{ 0.4, 0.5, 0.6 },
+            .ambient_ground = .{ 0.2, 0.25, 0.3 },
+        };
+        gctx.queue.writeBuffer(uniforms, offset, GPU_FinalPassUniform, &.{uniform});
         const entries = [_]wgpu.BindGroupEntry{
-            .{ .binding = 1, .texture_view = view, .size = 0 },
+            .{ .binding = 0, .texture_view = view, .size = 0 },
+            .{ .binding = 1, .texture_view = normal_views[probe.normal_index], .size = 0 },
+            .{ .binding = 2, .texture_view = occlusion_view, .size = 0 },
             .{ .binding = 3, .sampler = sampler, .size = 0 },
-            .{ .binding = 7, .buffer = uniforms, .offset = offset, .size = 4 },
-            .{ .binding = 8, .texture_view = occlusion_view, .size = 0 },
-            .{ .binding = 9, .buffer = texel_size, .size = 8 },
+            .{ .binding = 4, .buffer = uniforms, .offset = offset, .size = @sizeOf(GPU_FinalPassUniform) },
         };
         const bindings = device.createBindGroup(.{ .layout = layout, .entries = &entries, .entry_count = entries.len });
         defer bindings.release();
@@ -136,7 +187,7 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
     try std.testing.expectEqual(wgpu.BufferMapAsyncStatus.success, mapping.status);
     const result = readback.getConstMappedRange(u8, 0, bytes) orelse return error.NoMappedGpuResults;
     for (0..frame_count) |i| {
-        const expected: Pixel = if (i < expected_ao.len) expected_ao[i] else switch (i - expected_ao.len) {
+        const expected: Pixel = if (i < probes.len) probes[i].expected else switch (i - probes.len) {
             0 => .{ 32, 64, 128, 90 },
             1 => .{ 99, 137, 188, 90 },
             2 => .{ 188, 188, 188, 50 },
@@ -146,4 +197,19 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
         errdefer std.debug.print("Composite sample {d}: expected {any}, got {any}\n", .{ i, expected, actual });
         for (expected, actual) |want, got| try std.testing.expect(@abs(@as(i16, want) - got) <= 1);
     }
+}
+
+fn makeSampleArray(device: wgpu.Device, queue: wgpu.Queue, format: wgpu.TextureFormat, comptime Sample: type, samples: []const Sample) wgpu.Texture {
+    const extent: wgpu.Extent3D = .{ .width = 1, .height = 1, .depth_or_array_layers = @intCast(samples.len) };
+    const texture = device.createTexture(.{ .size = extent, .format = format, .usage = .{ .texture_binding = true, .copy_dst = true } });
+    queue.writeTexture(.{ .texture = texture }, .{ .bytes_per_row = @sizeOf(Sample), .rows_per_image = 1 }, extent, Sample, samples);
+    return texture;
+}
+
+fn makeLayerViews(texture: wgpu.Texture, comptime count: usize) [count]wgpu.TextureView {
+    var views: [count]wgpu.TextureView = undefined;
+    for (&views, 0..) |*view, i| {
+        view.* = texture.createView(.{ .dimension = .tvdim_2d, .base_array_layer = @intCast(i), .array_layer_count = 1 });
+    }
+    return views;
 }

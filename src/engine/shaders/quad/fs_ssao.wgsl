@@ -51,15 +51,12 @@ fn reconstructViewSpacePosition(clip_space_xy_pos: vec2f, depth: f32) -> vec3f {
     @builtin(position) frag_coord: vec4<f32>,
     @location(0) uv: vec2<f32>,
 ) -> @location(0) f32 {
-    var view_space_normal = textureSampleLevel(view_space_normal_texture, depth_sampler, uv, 0).xyz;
-    // (debug) Display normals
-    // return vec4f(view_space_normal, 1);
+    let encoded_normal = textureLoad(view_space_normal_texture, vec2i(frag_coord.xy), 0);
+    if !isLitSurface(encoded_normal) { return 1.0; }
+    let view_space_normal = decodeViewNormal(encoded_normal);
 
-    // rgb [0..1] -> normal [-1..1] decoding
-    view_space_normal = (view_space_normal - 0.5) * 2.0; // => [0, 1, 0]
-
-    var depth = textureSampleLevel(depth_texture, depth_sampler, uv, 0).r;
-    if (depth == 0) { return 1.0; }
+    let depth = textureSampleLevel(depth_texture, depth_sampler, uv, 0).r;
+    if depth == 0 { return 1.0; }
     let view_space_pos = reconstructViewSpacePosition(uvToClipSpacePos(uv), depth);
 
     // (debug) to see depth texture:

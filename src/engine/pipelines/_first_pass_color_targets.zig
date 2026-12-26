@@ -10,18 +10,6 @@ pub const SSAO_OUTPUT_FORMAT = wgpu.TextureFormat.r16_float;
 //  - While validating [TextureDescriptor].
 //  - While calling [Device].CreateTexture([TextureDescriptor]).
 
-pub const first_pass_color_targets = [_]wgpu.ColorTargetState{
-    // color
-    .{
-        .format = COLOR_OUTPUT_FORMAT,
-    },
-    // normal
-    .{
-        .format = NORMAL_OUTPUT_FORMAT,
-        .write_mask = .{}, // .{} = disabled mask (0x00000000)
-    },
-};
-
 pub const first_pass_color_with_normals_targets = [_]wgpu.ColorTargetState{
     // color
     .{

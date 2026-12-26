@@ -31,9 +31,13 @@ fn counts(gctx: *zgpu.GraphicsContext) Counts {
 }
 
 fn texture(gctx: *zgpu.GraphicsContext, format: wgpu.TextureFormat) types.TextureDescriptor {
+    return textureWithExtent(gctx, format, .{ .width = 1, .height = 1 });
+}
+
+fn textureWithExtent(gctx: *zgpu.GraphicsContext, format: wgpu.TextureFormat, extent: wgpu.Extent3D) types.TextureDescriptor {
     const handle = gctx.createTexture(.{
         .usage = .{ .texture_binding = true, .copy_dst = true },
-        .size = .{ .width = 1, .height = 1 },
+        .size = extent,
         .format = format,
     });
     const view = gctx.createTextureView(handle, .{});
@@ -98,7 +102,7 @@ fn createEngine(gctx: *zgpu.GraphicsContext) !*Engine {
     engine.bind_group_lines = layouts.lines.createBindGroup(gctx);
     engine.bind_group_block_outline = layouts.block_outline.createBindGroup(gctx);
     engine.bind_group_ssao_pass = layouts.ssao_pass.createBindGroup(gctx, engine.texture_sampler, engine.depth_texture.view_handle, engine.first_pass_normal_output_texture.view_handle);
-    engine.bind_group_final_pass = layouts.final_pass.createBindGroup(gctx, engine.texture_sampler, engine.depth_texture.view_handle, engine.first_pass_color_output_texture.view_handle, engine.first_pass_normal_output_texture.view_handle, engine.ssao_output_texture.view_handle);
+    engine.bind_group_final_pass = layouts.final_pass.createBindGroup(gctx, engine.texture_sampler, engine.first_pass_color_output_texture.view_handle, engine.first_pass_normal_output_texture.view_handle, engine.ssao_output_texture.view_handle);
     engine.bind_group_debug_regular = layouts.regular.createBindGroup(gctx, engine.texture_repeat_sampler, engine.uv_test_texture);
     engine.bind_group_minecraft_texture = layouts.regular.createBindGroup(gctx, engine.texture_repeat_sampler, engine.minecraft_texture);
     engine.identity_joint_matrix_buffer = try SkeletalAnimation.createIdentityJointMatrixBuffer(gctx);
@@ -147,8 +151,12 @@ pub fn check(device: wgpu.Device) !void {
     // Context stays alive across complete engine teardown and recreation.
     for (0..2) |iteration| {
         {
-            const height_texture = texture(&gctx, .r16_uint);
+            const height_extent: wgpu.Extent3D = .{ .width = 64, .height = 1 };
+            const height_texture = textureWithExtent(&gctx, .r16_uint, height_extent);
             defer height_texture.deinit(&gctx);
+            var ramp: [64]u16 = undefined;
+            for (&ramp, 0..) |*height, x| height.* = @intCast(1024 * x);
+            gctx.queue.writeTexture(.{ .texture = height_texture.texture }, .{ .bytes_per_row = 128, .rows_per_image = 1 }, height_extent, u16, &ramp);
             {
                 const engine = try createEngine(&gctx);
                 defer engine.deinit();
@@ -290,11 +298,13 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
     scene.camera.updatePosition(.{ 0, -4, -160 });
 
     const extent: wgpu.Extent3D = .{ .width = 64, .height = 64 };
+    const color_bytes = 64 * 64 * @sizeOf([4]f16);
+    const readback_bytes = color_bytes + 64 * 64 * @sizeOf(u32);
     const color = gctx.device.createTexture(.{ .size = extent, .format = scene_targets.COLOR_OUTPUT_FORMAT, .usage = .{ .render_attachment = true, .copy_src = true } });
     defer color.release();
     const color_view = color.createView(.{});
     defer color_view.release();
-    const normal = gctx.device.createTexture(.{ .size = extent, .format = .rgb10_a2_unorm, .usage = .{ .render_attachment = true } });
+    const normal = gctx.device.createTexture(.{ .size = extent, .format = .rgb10_a2_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
     defer normal.release();
     const normal_view = normal.createView(.{});
     defer normal_view.release();
@@ -302,7 +312,7 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
     defer depth.release();
     const depth_view = depth.createView(.{});
     defer depth_view.release();
-    const readback = gctx.device.createBuffer(.{ .size = 64 * 64 * @sizeOf([4]f16), .usage = .{ .copy_dst = true, .map_read = true } });
+    const readback = gctx.device.createBuffer(.{ .size = readback_bytes, .usage = .{ .copy_dst = true, .map_read = true } });
     defer readback.release();
     const threshold = @import("scene_object_visibility.zig").Index(@import("game_object.zig").GameObject).flat_threshold;
     for ([_]usize{ 3, 3, threshold, threshold + 1, threshold + 2 }, 0..) |count, step| {
@@ -343,7 +353,8 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
         }
         const colors = [_]wgpu.RenderPassColorAttachment{
             .{ .view = color_view, .load_op = .clear, .store_op = .store },
-            .{ .view = normal_view, .load_op = .clear, .store_op = .store },
+            // A lit sentinel verifies that unlit writers actively erase any previous flag.
+            .{ .view = normal_view, .load_op = .clear, .store_op = .store, .clear_value = .{ .r = 0.5, .g = 0.5, .b = 1, .a = 1 } },
         };
         const pass = encoder.beginRenderPass(.{
             .color_attachments = &colors,
@@ -360,11 +371,12 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
         try std.testing.expect(!failing.has_induced_failure);
         pass.end();
         encoder.copyTextureToBuffer(.{ .texture = color }, .{ .buffer = readback, .layout = .{ .bytes_per_row = 64 * @sizeOf([4]f16), .rows_per_image = 64 } }, extent);
+        encoder.copyTextureToBuffer(.{ .texture = normal }, .{ .buffer = readback, .layout = .{ .offset = color_bytes, .bytes_per_row = 64 * @sizeOf(u32), .rows_per_image = 64 } }, extent);
         const commands = encoder.finish(null);
         defer commands.release();
         gctx.submit(&.{commands});
         var mapping: MutationMap = .{};
-        readback.mapAsync(.{ .read = true }, 0, 64 * 64 * @sizeOf([4]f16), MutationMap.callback, &mapping);
+        readback.mapAsync(.{ .read = true }, 0, readback_bytes, MutationMap.callback, &mapping);
         defer {
             readback.unmap();
             while (!mapping.done) gctx.device.tick();
@@ -372,6 +384,12 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
         try @import("world_coordinate_readback.zig").waitForCallback(gctx.device, &mapping.done);
         try std.testing.expectEqual(wgpu.BufferMapAsyncStatus.success, mapping.status);
         const pixels = readback.getConstMappedRange([4]f16, 0, 64 * 64) orelse return error.NoMappedGpuResults;
+        const normals = readback.getConstMappedRange(u32, color_bytes, 64 * 64) orelse return error.NoMappedGpuResults;
+        const sky_class = @as(u32, 1) << 30;
+        try std.testing.expectEqual(sky_class, normals[0]);
+        try std.testing.expectEqual(@as(u32, 0), normals[31 * 64 + 31]);
+        try std.testing.expectEqual(@as(u32, 0), normals[36 * 64 + 36]);
+        try std.testing.expectEqual(if (debug_inset) 0 else sky_class, normals[60 * 64 + 60]);
         try std.testing.expectEqual([4]f16{ 1, 0, 0, 1 }, pixels[31 * 64 + 31]);
         const expected_sky: [4]f16 = if (step == 0 or count == threshold + 2) .{ 0, 1, 0, 1 } else .{ 0, 0, 1, 1 };
         try std.testing.expectEqual(expected_sky, pixels[0]);
@@ -386,6 +404,7 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
 fn checkScenes(engine: *Engine, params: Engine.CreateTerrainHeightMapDescriptorParams) !void {
     try checkTerrainHeightViews(engine, params);
     const terrain = try engine.createTerrainHeightMapModel(params);
+    try checkTerrainGBuffer(engine, terrain, params.layers[0].texture);
     const loader = try engine.initLoader("man/man.gltf");
     defer loader.deinit();
     const id = try engine.loadModel(&loader, loader.findFirstObjectWithMesh().?, .{ .animations = &.{"walkLikeMan"} });
@@ -416,6 +435,100 @@ fn checkScenes(engine: *Engine, params: Engine.CreateTerrainHeightMapDescriptorP
         engine.active_scene = second;
     }
     try std.testing.expectEqualDeep(baseline, counts(engine.gctx));
+}
+
+fn checkTerrainGBuffer(engine: *Engine, terrain: *@import("model.zig").TerrainHeightMapModel, material: wgpu.Texture) !void {
+    const gctx = engine.gctx;
+    const zmath = @import("zmath");
+    const scene = try engine.createScene(.{ .size_in_chunks = .{ 8, 8, 8 } });
+    defer scene.deinit();
+    engine.active_scene = scene;
+    try scene.addDirectionalLight(@import("light.zig").default_directional_light);
+    _ = try scene.addTerrainHeightMapObject(.{ .model = terrain, .position = .{ 0, 0, 0 } });
+    scene.camera.updatePosition(.{ 0, 0, 4 });
+    scene.camera.updateView(zmath.rotationX(std.math.pi * 0.5));
+    engine.prepareSceneObjects();
+
+    const extent: wgpu.Extent3D = .{ .width = 64, .height = 64 };
+    const color = gctx.device.createTexture(.{ .size = extent, .format = scene_targets.COLOR_OUTPUT_FORMAT, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer color.release();
+    const color_view = color.createView(.{});
+    defer color_view.release();
+    const normal = gctx.device.createTexture(.{ .size = extent, .format = scene_targets.NORMAL_OUTPUT_FORMAT, .usage = .{ .render_attachment = true, .copy_src = true } });
+    defer normal.release();
+    const normal_view = normal.createView(.{});
+    defer normal_view.release();
+    const depth = gctx.device.createTexture(.{ .size = extent, .format = .depth32_float, .usage = .{ .render_attachment = true } });
+    defer depth.release();
+    const depth_view = depth.createView(.{});
+    defer depth_view.release();
+    const readback = gctx.device.createBuffer(.{ .size = 512, .usage = .{ .copy_dst = true, .map_read = true } });
+    defer readback.release();
+
+    for ([_]u8{ 255, 32 }) |alpha| {
+        const sample_extent: wgpu.Extent3D = .{ .width = 1, .height = 1 };
+        const encoder = gctx.device.createCommandEncoder(null);
+        defer encoder.release();
+        for (engine.shadow_map_texture.layers_views) |layer| {
+            const pass = encoder.beginRenderPass(.{
+                .color_attachment_count = 0,
+                .color_attachments = null,
+                .depth_stencil_attachment = &.{
+                    .view = layer.view,
+                    .depth_load_op = .clear,
+                    .depth_store_op = .store,
+                    .depth_clear_value = ShadowMapTexture.clear_depth,
+                },
+            });
+            pass.end();
+            pass.release();
+        }
+        gctx.queue.writeTexture(.{ .texture = material }, .{ .bytes_per_row = 4, .rows_per_image = 1 }, sample_extent, [4]u8, &.{.{ 64, 128, 192, alpha }});
+        const colors = [_]wgpu.RenderPassColorAttachment{
+            .{ .view = color_view, .load_op = .clear, .store_op = .store },
+            .{ .view = normal_view, .load_op = .clear, .store_op = .store },
+        };
+        const pass = encoder.beginRenderPass(.{
+            .color_attachments = &colors,
+            .color_attachment_count = colors.len,
+            .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .discard },
+        });
+        defer pass.release();
+        engine.drawSceneForward(pass, scene, scene.game_objects.items);
+        pass.end();
+        encoder.copyTextureToBuffer(.{ .texture = color, .origin = .{ .x = 32, .y = 32 } }, .{ .buffer = readback, .layout = .{ .bytes_per_row = 256, .rows_per_image = 1 } }, sample_extent);
+        encoder.copyTextureToBuffer(.{ .texture = normal, .origin = .{ .x = 32, .y = 32 } }, .{ .buffer = readback, .layout = .{ .offset = 256, .bytes_per_row = 256, .rows_per_image = 1 } }, sample_extent);
+        const commands = encoder.finish(null);
+        defer commands.release();
+        gctx.submit(&.{commands});
+        var mapping: MutationMap = .{};
+        readback.mapAsync(.{ .read = true }, 0, 512, MutationMap.callback, &mapping);
+        defer {
+            readback.unmap();
+            while (!mapping.done) gctx.device.tick();
+        }
+        try @import("world_coordinate_readback.zig").waitForCallback(gctx.device, &mapping.done);
+        try std.testing.expectEqual(wgpu.BufferMapAsyncStatus.success, mapping.status);
+        const rgba = (readback.getConstMappedRange([4]f16, 0, 1) orelse return error.NoMappedGpuResults)[0];
+        const encoded_normal = (readback.getConstMappedRange(u32, 256, 1) orelse return error.NoMappedGpuResults)[0];
+        if (alpha < 64) {
+            try std.testing.expectEqual([4]f16{ 0, 0, 0, 0 }, rgba);
+            try std.testing.expectEqual(@as(u32, 0), encoded_normal);
+        } else {
+            // The material texture decodes sRGB 64/128/192 before the store.
+            for ([3]f32{ 0.0512695, 0.215861, 0.527115 }, rgba[0..3]) |channel, value| {
+                try std.testing.expectApproxEqAbs(channel, @as(f32, value), 0.001);
+            }
+            try std.testing.expectEqual(@as(f16, 1), rgba[3]);
+            try std.testing.expectEqual(@as(u32, 3), encoded_normal >> 30);
+            const slope = (1024.0 / 65535.0) / (2.0 / 64.0);
+            const expected = zmath.normalize3(.{ -slope, 0, 1, 0 });
+            inline for (0..3) |axis| {
+                const encoded: f32 = @floatFromInt((encoded_normal >> (axis * 10)) & 1023);
+                try std.testing.expectApproxEqAbs(expected[axis], encoded * (2.0 / 1023.0) - 1.0, 0.004);
+            }
+        }
+    }
 }
 
 fn checkTerrainHeightViews(engine: *Engine, params: Engine.CreateTerrainHeightMapDescriptorParams) !void {
