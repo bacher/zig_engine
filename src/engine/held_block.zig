@@ -11,7 +11,7 @@ const Pipeline = @import("pipeline.zig").Pipeline;
 const BindGroup = @import("bind_group.zig").BindGroup;
 const food_container = @import("food_container.zig");
 
-pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/pallet_geometry.wgsl") ++ food_container.shader ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/held_block.wgsl");
+pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/pallet_geometry.wgsl") ++ food_container.shader ++ @embedFile("shaders/color_space.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/held_block.wgsl");
 
 pub fn vertexCount(block: BlockType) u32 {
     return switch (block) {

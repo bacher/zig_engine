@@ -14,9 +14,9 @@ struct FragmentOut { @location(0) color: vec4f, @location(1) normal: vec4f, }
     if input.kind_and_disabled.x == 3u && input.kind_and_disabled.y != 0u {
         let p = input.cell_position.xy;
         if abs(p.x - p.y) >= 0.12 && abs(p.x + p.y - 1.0) >= 0.12 { discard; }
-        color = vec4f(0.85, 0.035, 0.025, 1.0);
+        color = vec4f(srgbToLinear(vec3f(0.85, 0.035, 0.025)), 1.0);
     }
     if color.a < 0.25 { discard; }
     let normal = normalize(select(-input.normal, input.normal, front));
-    return FragmentOut(vec4f(color.rgb * modifier, 1.0), vec4f((normal + 1.0) * 0.5, 0.0));
+    return FragmentOut(vec4f(color.rgb * srgbToLinear(vec3f(modifier)).r, 1.0), vec4f((normal + 1.0) * 0.5, 0.0));
 }

@@ -47,7 +47,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse) !voi
     try std.testing.expectEqual(@as(u32, 1024), image.width);
     try std.testing.expectEqual(@as(u32, 1024), image.height);
     const atlas_extent = wgpu.Extent3D{ .width = image.width, .height = image.height, .depth_or_array_layers = 1 };
-    const atlas = device.createTexture(.{ .size = atlas_extent, .format = .rgba8_unorm, .usage = .{ .texture_binding = true, .copy_dst = true } });
+    const atlas = device.createTexture(.{ .size = atlas_extent, .format = .rgba8_unorm_srgb, .usage = .{ .texture_binding = true, .copy_dst = true } });
     defer atlas.release();
     const atlas_view = atlas.createView(.{});
     defer atlas_view.release();

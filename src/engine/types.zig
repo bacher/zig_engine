@@ -74,14 +74,16 @@ pub const TextureDescriptor = struct {
         gctx: *zgpu.GraphicsContext,
         allocator: std.mem.Allocator,
     ) !void {
-        const commands = commands: {
-            const encoder = gctx.device.createCommandEncoder(null);
-            defer encoder.release();
+        const info = gctx.lookupResourceInfo(descriptor.texture_handle) orelse return error.TextureIsNoAvailable;
+        if (info.mip_level_count <= 1) return;
+        if (info.usage.render_attachment) return @import("textures/mipmaps.zig").generate(gctx, info);
+        if (info.format == .rgba8_unorm_srgb or info.format == .bgra8_unorm_srgb) return error.MipmapsRequireRenderAttachment;
 
-            gctx.generateMipmaps(allocator, encoder, descriptor.texture_handle);
-
-            break :commands encoder.finish(null);
-        };
+        // Textures created by callers can still use the zgpu storage-based path.
+        const encoder = gctx.device.createCommandEncoder(null);
+        defer encoder.release();
+        gctx.generateMipmaps(allocator, encoder, descriptor.texture_handle);
+        const commands = encoder.finish(null);
         defer commands.release();
         gctx.submit(&.{commands});
     }

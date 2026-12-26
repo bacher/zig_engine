@@ -46,7 +46,7 @@ pub const WindowBoxDescriptor = struct {
             gctx,
             allocator,
             color_texture_image,
-            .{ .generate_mipmaps = true },
+            .{ .generate_mipmaps = true, .srgb = true },
         );
 
         return .{

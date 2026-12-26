@@ -3,7 +3,7 @@ const wgpu = zgpu.wgpu;
 const camera_depth = @import("../camera_depth.zig");
 
 const wgsl_vs = @embedFile("../shaders/primitive_colorized/vs.wgsl");
-const wgsl_fs = @embedFile("../shaders/primitive_colorized/fs.wgsl");
+const wgsl_fs = @embedFile("../shaders/color_space.wgsl") ++ @embedFile("../shaders/primitive_colorized/fs.wgsl");
 
 const Pipeline = @import("../pipeline.zig").Pipeline;
 const BindGroupLayouts = @import("../bind_group_layouts.zig").BindGroupLayouts;

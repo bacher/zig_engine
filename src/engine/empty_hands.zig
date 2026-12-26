@@ -13,7 +13,7 @@ const BindGroup = @import("bind_group.zig").BindGroup;
 const RegularBindGroupLayout = @import("bind_group_layouts/regular.zig").RegularBindGroupLayout;
 const TextureDescriptor = @import("types.zig").TextureDescriptor;
 
-pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/empty_hands.wgsl");
+pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/color_space.wgsl") ++ @embedFile("shaders/empty_hands.wgsl");
 pub const dimensions: [3]f32 = .{ 0.22, 0.22, 0.66 };
 const poses: [2]Pose = .{
     .{ .screen_position = .{ -0.52, -1.20 }, .distance = 1.5, .rotation_degrees = .{ -35, -12, -12 }, .scale = 1, .pivot = .{ 0.11, 0.11, 0.33 } },

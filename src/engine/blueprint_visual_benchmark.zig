@@ -523,7 +523,7 @@ pub fn main(init: std.process.Init) !void {
     defer inline for (pools) |name| @field(gctx, name).pool.deinit();
     var atlas_layout = @import("bind_group_layouts/regular.zig").RegularBindGroupLayout.init(&gctx, .tvdim_2d);
     defer atlas_layout.deinit(&gctx);
-    const atlas = gpu.device.createTexture(.{ .size = .{ .width = 1, .height = 1, .depth_or_array_layers = 1 }, .format = .rgba8_unorm, .usage = .{ .texture_binding = true, .copy_dst = true } });
+    const atlas = gpu.device.createTexture(.{ .size = .{ .width = 1, .height = 1, .depth_or_array_layers = 1 }, .format = .rgba8_unorm_srgb, .usage = .{ .texture_binding = true, .copy_dst = true } });
     defer atlas.release();
     const atlas_view = atlas.createView(.{});
     defer atlas_view.release();

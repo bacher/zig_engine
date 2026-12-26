@@ -19,9 +19,8 @@ const SSAO_BLUR_ENABLED_MASK = 0x4;
 ) -> @location(0) vec4<f32> {
     let color = textureSampleLevel(color_texture, texture_sampler, uv, 0);
 
-    // if SSAO is disabled, return original color
     if ((settings & SSAO_ENABLED_MASK) == 0) {
-        return color;
+        return vec4f(linearToSrgb(color.rgb), color.a);
     }
 
     var occlusion = 0.0;
@@ -40,10 +39,10 @@ const SSAO_BLUR_ENABLED_MASK = 0x4;
         occlusion = textureSampleLevel(ssao_texture, texture_sampler, uv, 0).r;
     }
 
-    // SSAO debug mode: display occlusion as color
+    // Diagnostic grayscale represents the raw occlusion value.
     if ((settings & DEBUG_SSAO_ENABLED_MASK) != 0) {
         return vec4f(occlusion, occlusion, occlusion, 1);
     }
 
-    return vec4f(color.rgb * occlusion, color.a);
+    return vec4f(linearToSrgb(color.rgb * occlusion), color.a);
 }

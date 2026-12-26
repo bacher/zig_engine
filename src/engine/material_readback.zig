@@ -33,7 +33,7 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
     const count: usize = material_sample_count;
     const result_count = count + 5;
     const bytes = result_count * @sizeOf(Result);
-    const source = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ compute;
+    const source = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/color_space.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ compute;
     const shader = zgpu.createWgslShaderModule(device, source, "material_readback");
     defer shader.release();
     const pipeline = device.createComputePipeline(.{ .compute = .{ .module = shader, .entry_point = "main" } });
@@ -105,8 +105,8 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
     const lid = results[count + 3].color;
     const seam = results[count + 4].color;
     try std.testing.expect(body[0] > body[1] * 4 and body[0] > body[2] * 4);
-    try std.testing.expect(latch[0] > 0.7 and latch[1] > 0.7 and latch[2] > 0.7);
-    try std.testing.expect(handle[0] < 0.12 and handle[1] < 0.12 and handle[2] < 0.12);
+    try std.testing.expect(latch[0] > 0.48 and latch[1] > 0.48 and latch[2] > 0.48);
+    try std.testing.expect(handle[0] < 0.015 and handle[1] < 0.015 and handle[2] < 0.015);
     try std.testing.expect(lid[0] > body[0]);
     try std.testing.expect(seam[0] < body[0] / 2);
 }

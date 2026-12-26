@@ -13,7 +13,7 @@ const zmath = @import("zmath");
 const Camera = @import("camera.zig").Camera;
 const BlockType = @import("voxel/voxel_chunk.zig").BlockType;
 const chunks = @import("chunk_utils.zig");
-const shader = (if (WorldLayout.wrap_x) "const BLUEPRINT_WRAP_X = true;\n" else "const BLUEPRINT_WRAP_X = false;\n") ++ @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/blueprint.wgsl");
+const shader = (if (WorldLayout.wrap_x) "const BLUEPRINT_WRAP_X = true;\n" else "const BLUEPRINT_WRAP_X = false;\n") ++ @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/color_space.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/blueprint.wgsl");
 pub const capacity = 1_100_000;
 pub const frame_instance_count: u32 = 12;
 pub const coverage_frame_max_instances: u32 = 16;

@@ -366,7 +366,7 @@ pub const Engine = struct {
             gctx,
             allocator,
             uv_test_image,
-            .{ .generate_mipmaps = false }, // TODO: set true, maybe???
+            .{ .srgb = true },
         ) catch @panic("uv-test texture can't be loaded");
 
         var minecraft_texture_image = gltf_loader.StbiWrapper.loadTextureData(
@@ -380,7 +380,7 @@ pub const Engine = struct {
             gctx,
             allocator,
             minecraft_texture_image,
-            .{ .generate_mipmaps = true },
+            .{ .generate_mipmaps = true, .srgb = true },
         ) catch @panic("minecraft texture can't be loaded");
 
         const bind_group_debug_regular = bind_group_layouts.regular.createBindGroup(gctx, texture_repeat_sampler, uv_test_texture);
@@ -1557,6 +1557,8 @@ pub const Engine = struct {
         forced_num_components: u32 = 4,
         generate_mipmaps: bool = false,
         format: ?wgpu.TextureFormat = null,
+        /// Use sRGB for 8-bit RGBA color when no explicit format is provided.
+        srgb: bool = false,
     };
 
     /// Returns a caller-owned texture. Borrowers must be destroyed before TextureDescriptor.deinit.
@@ -1575,6 +1577,7 @@ pub const Engine = struct {
             .{
                 .generate_mipmaps = options.generate_mipmaps,
                 .format = options.format,
+                .srgb = options.srgb,
             },
         );
     }

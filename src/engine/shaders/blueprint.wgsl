@@ -80,12 +80,13 @@ fn previewChunkOffset(chunk: vec3i, camera: vec3i) -> vec3f {
     return Vertex(transform.clip_from_chunk * vec4f(position, 1), vertex.uv, vertex.normal, vertex.material_and_side, 0u, position);
 }
 fn surfaceLight(normal: vec3f) -> f32 {
-    return 0.6 + 0.4 * max(dot(normal, normalize(vec3f(-0.4, -0.3, 0.8))), 0.0);
+    let shade = 0.6 + 0.4 * max(dot(normal, normalize(vec3f(-0.4, -0.3, 0.8))), 0.0);
+    return srgbToLinear(vec3f(shade)).r;
 }
 fn frameColor(input: Vertex) -> vec3f {
     let stripe = fract((input.stripe_position.x + input.stripe_position.y + input.stripe_position.z) * 3.0);
     let color = select(vec3f(0.025), vec3f(1, 0.82, 0.02), stripe < 0.5);
-    return color * surfaceLight(input.normal);
+    return linearToSrgb(srgbToLinear(color) * surfaceLight(input.normal));
 }
 @fragment fn fs_occluded(input: Vertex) -> @location(0) vec4f {
     return vec4f(frameColor(input), 0.25);
@@ -97,5 +98,5 @@ fn frameColor(input: Vertex) -> vec3f {
     if input.mode == 2u { return vec4f(1, 0.08, 0.06, 1); }
     let color = materialColor(input.material_side, sampled, input.uv);
     if color.a < 0.25 { discard; }
-    return vec4f(color.rgb * light, 1);
+    return vec4f(linearToSrgb(color.rgb * light), 1);
 }

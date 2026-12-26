@@ -37,7 +37,7 @@ struct FragmentOut {
     );
 
     return FragmentOut(
-        vec4f(color.rgb * modifier, color.a),
+        vec4f(color.rgb * srgbToLinear(vec3f(modifier)).r, color.a),
         normal_rgb_encoded,
     );
 }

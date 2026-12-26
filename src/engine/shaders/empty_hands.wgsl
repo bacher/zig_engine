@@ -43,5 +43,6 @@ fn armUv(side: u32, position: vec3f, hand: u32) -> vec2f {
 @fragment fn fs(input: HandVertex) -> @location(0) vec4f {
     let color = textureSample(skin, skin_sampler, input.uv);
     let diffuse = max(dot(normalize(input.normal), normalize(vec3f(-0.4, 0.7, 0.6))), 0.0);
-    return vec4f(color.rgb * (0.65 + 0.35 * diffuse), 1.0);
+    let light = srgbToLinear(vec3f(0.65 + 0.35 * diffuse)).r;
+    return vec4f(linearToSrgb(color.rgb * light), 1.0);
 }

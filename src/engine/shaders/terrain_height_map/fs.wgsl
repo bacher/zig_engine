@@ -124,5 +124,5 @@ const bayer_size = vec2(4, 4);
         position_light_clip_2,
     );
 
-    return vec4f(color.rgb * modifier, color.a);
+    return vec4f(color.rgb * srgbToLinear(vec3f(modifier)).r, color.a);
 }
