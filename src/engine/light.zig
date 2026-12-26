@@ -12,8 +12,15 @@ pub const shadow_map_resolution = 1024;
 // A fixed viewport-space clamp small enough to keep the scaled depth range
 // within [0,1] for our 45-degree vertical FOV and 300 m minimum fit.
 pub const shadow_depth_bias_clamp: f32 = 1.0 / 32768.0;
-const slope_bias_limit_texels = 2;
+// The far corner of a 2x2 filter can span almost one texel on both axes.
+// With the receiver bias, these settings cover the summed depth slopes
+// on axis-aligned voxel walls under the default light.
+pub const shadow_depth_bias_slope_scale: f32 = 1.65;
+const slope_bias_limit_texels = 2.5;
 const receiver_bias_texels = 0.25;
+// Each bilinear comparison can reach a texel center almost one texel away.
+const filter_radius_texels = 1;
+const footprint_padding_texels = filter_radius_texels + 1;
 
 const CascadeFootprint = struct {
     center_distance: f64,
@@ -30,10 +37,10 @@ const CascadeFootprint = struct {
         const slope_sq = x * x + y * y;
         const center = @min(far, (near + far) * (1 + slope_sq) / 2);
         const radius = @sqrt(slope_sq * far * far + (far - center) * (far - center));
-        // Reserve one texel on each side for half-texel snapping and roundoff.
+        // Reserve space on each side for the filter, center snapping, and roundoff.
         return .{
             .center_distance = center,
-            .width = @floatCast(2 * radius * shadow_map_resolution / (shadow_map_resolution - 2)),
+            .width = @floatCast(2 * radius * shadow_map_resolution / (shadow_map_resolution - 2 * footprint_padding_texels)),
         };
     }
 
@@ -59,6 +66,18 @@ pub const DirectionalLightParams = struct {
     direction: zmath.Vec,
     color: [4]f32,
     intensity: f32,
+};
+
+pub const default_directional_light: DirectionalLightParams = light: {
+    const degrees_to_radians: f32 = std.math.pi / 180.0;
+    const azimuth = -47.0 * degrees_to_radians;
+    const elevation = 47.0 * degrees_to_radians;
+    const horizontal = @cos(elevation);
+    break :light .{
+        .direction = .{ @cos(azimuth) * horizontal, @sin(azimuth) * horizontal, -@sin(elevation), 0 },
+        .color = @splat(1),
+        .intensity = 1,
+    };
 };
 
 const DirectLightLayer = enum(u8) {
@@ -151,10 +170,10 @@ pub const DirectionalLight = struct {
         cascade.clip_from_chunk = utils.matMul(utils.matMul(clip_from_view, move_mat), look_to);
         cascade.chunk_from_clip = zmath.inverse(cascade.clip_from_chunk);
 
-        // Projected slice corners bound all its receivers. Expand by one
-        // texel for nearest sampling and preserve the map's full light depth.
+        // Projected slice corners bound all its receivers. Include the PCF
+        // footprint and half a texel around its outermost sample centers.
         const scale = 2 / footprint.width;
-        const pad = @as(f32, 2) / shadow_map_resolution;
+        const pad = 2 * (filter_radius_texels + 0.5) / @as(f32, shadow_map_resolution);
         cascade.caster_frustum = Frustum.initRect(
             cascade.clip_from_chunk,
             .{ @max(-1, (lo[0] - center[0]) * scale - pad), @max(-1, (lo[1] - center[1]) * scale - pad) },

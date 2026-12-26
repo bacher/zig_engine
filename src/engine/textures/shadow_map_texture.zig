@@ -9,15 +9,23 @@ const ViewInstance = struct {
 pub const ShadowMapTexture = struct {
     pub const resolution = @import("../light.zig").shadow_map_resolution;
     pub const clear_depth: f32 = 1;
+    pub const comparison_sampler = wgpu.SamplerDescriptor{
+        .address_mode_u = .clamp_to_edge,
+        .address_mode_v = .clamp_to_edge,
+        .mag_filter = .linear,
+        .min_filter = .linear,
+        .compare = .less_equal,
+    };
     pub const depth_stencil = wgpu.DepthStencilState{
         .format = .depth32_float,
         .depth_write_enabled = true,
         .depth_compare = .less,
-        .depth_bias_slope_scale = 1,
+        .depth_bias_slope_scale = @import("../light.zig").shadow_depth_bias_slope_scale,
         .depth_bias_clamp = @import("../light.zig").shadow_depth_bias_clamp,
     };
 
     texture: zgpu.TextureHandle,
+    sampler: zgpu.SamplerHandle,
     array_view: ViewInstance,
     layers_views: [3]ViewInstance,
 
@@ -57,6 +65,7 @@ pub const ShadowMapTexture = struct {
 
         return .{
             .texture = texture,
+            .sampler = gctx.createSampler(comparison_sampler),
             .array_view = .{
                 .view = array_view,
                 .view_handle = array_view_handle,
@@ -66,6 +75,7 @@ pub const ShadowMapTexture = struct {
     }
 
     pub fn deinit(gctx: *zgpu.GraphicsContext, shadow_map_texture: ShadowMapTexture) void {
+        gctx.releaseResource(shadow_map_texture.sampler);
         gctx.releaseResource(shadow_map_texture.array_view.view_handle);
         for (shadow_map_texture.layers_views) |layer_view| {
             gctx.releaseResource(layer_view.view_handle);

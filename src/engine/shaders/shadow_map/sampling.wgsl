@@ -2,7 +2,7 @@
 // Texture parameters keep this independent of each pipeline's bind group index.
 fn shadowFactor(
     shadow_texture: texture_depth_2d_array,
-    shadow_sampler: sampler,
+    shadow_sampler: sampler_comparison,
     reciprocal_view_depth: f32,
     position_light_clip_0: vec4<f32>,
     position_light_clip_1: vec4<f32>,
@@ -39,21 +39,20 @@ fn shadowFactor(
 
 fn sampleShadowLayer(
     shadow_texture: texture_depth_2d_array,
-    shadow_sampler: sampler,
+    shadow_sampler: sampler_comparison,
     light_clip_pos: vec4f,
     layer: i32,
 ) -> f32 {
-    // The shadow map has a single mip level. Explicit LOD avoids depending on
-    // derivatives when neighboring fragments choose different cascades.
-    let shadow_map_depth = textureSampleLevel(
+    // Level zero needs no derivatives when neighboring fragments choose
+    // different cascades. The receiver matrix already applies the depth bias.
+    let visibility = textureSampleCompareLevel(
         shadow_texture,
         shadow_sampler,
         shadowClipToUv(light_clip_pos),
         layer,
-        0,
+        light_clip_pos.z / light_clip_pos.w,
     );
-    // The receiver matrix already applies the layer's depth bias.
-    return select(1.0, 0.5, shadow_map_depth < light_clip_pos.z / light_clip_pos.w);
+    return 0.5 + 0.5 * visibility;
 }
 
 // Light projections are orthographic, so x/y are already in clip-space bounds.

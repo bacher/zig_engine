@@ -4579,11 +4579,7 @@ pub fn main(init: std.process.Init) !void {
 
     // -- Light --
 
-    try scene.addDirectionalLight(.{
-        .direction = zmath.normalize3(zmath.Vec{ 0.2, 0.3, -1, 1 }),
-        .color = .{ 1, 1, 1, 1 },
-        .intensity = 1.0,
-    });
+    try scene.addDirectionalLight(@import("engine").default_directional_light);
 
     // -- ZGui --
 

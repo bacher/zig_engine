@@ -1,7 +1,7 @@
 @group(1) @binding(0) var color_texture: texture_2d<f32>;
 @group(1) @binding(1) var texture_sampler: sampler;
 @group(2) @binding(1) var shadow_map_texture: texture_depth_2d_array;
-@group(2) @binding(2) var shadow_map_texture_sampler: sampler;
+@group(2) @binding(2) var shadow_map_texture_sampler: sampler_comparison;
 struct FragmentOut { @location(0) color: vec4f, @location(1) normal: vec4f, }
 
 @fragment fn main(input: PackedOutput, @builtin(front_facing) front: bool) -> FragmentOut {

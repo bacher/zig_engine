@@ -26,11 +26,11 @@ pub const ShadowMapBindGroupLayout = struct {
                 .tvdim_2d_array,
                 false,
             ),
-            // shadow map texture sampler
+            // Shadow comparison sampler
             zgpu.samplerEntry(
                 2,
                 .{ .fragment = true },
-                .non_filtering,
+                .comparison,
             ),
         });
 

@@ -92,7 +92,7 @@ fn createEngine(gctx: *zgpu.GraphicsContext) !*Engine {
     engine.minecraft_texture = texture(gctx, .rgba8_unorm);
     const layouts = engine.bind_group_layouts;
     engine.bind_group_debug_shadow_map_texture = layouts.debug_texture.createBindGroup(gctx, engine.texture_sampler, engine.shadow_map_texture.array_view.view_handle);
-    engine.bind_group_shadow_map = layouts.shadow_map.createBindGroup(gctx, engine.texture_sampler, engine.shadow_map_texture.array_view.view_handle);
+    engine.bind_group_shadow_map = layouts.shadow_map.createBindGroup(gctx, engine.shadow_map_texture.sampler, engine.shadow_map_texture.array_view.view_handle);
     engine.bind_group_lines = layouts.lines.createBindGroup(gctx);
     engine.bind_group_block_outline = layouts.block_outline.createBindGroup(gctx);
     engine.bind_group_ssao_pass = layouts.ssao_pass.createBindGroup(gctx, engine.texture_sampler, engine.depth_texture.view_handle, engine.first_pass_normal_output_texture.view_handle);

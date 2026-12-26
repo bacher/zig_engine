@@ -8,6 +8,7 @@ const VoxelGrid = @import("voxel/voxel_grid.zig").VoxelGrid;
 const layouts_module = @import("bind_group_layouts.zig");
 const voxel_pipeline = @import("pipelines/voxel_pipeline.zig");
 const callbacks = @import("world_coordinate_readback.zig");
+const ShadowMapTexture = @import("textures/shadow_map_texture.zig").ShadowMapTexture;
 const side = 128;
 const pixel_count = side * side;
 const image_bytes = pixel_count * 4;
@@ -108,10 +109,12 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, overs
     defer shadow.release();
     const shadow_view = shadow.createView(.{ .dimension = .tvdim_2d_array, .aspect = .depth_only });
     defer shadow_view.release();
+    const shadow_sampler = device.createSampler(ShadowMapTexture.comparison_sampler);
+    defer shadow_sampler.release();
     const shadow_entries = [_]wgpu.BindGroupEntry{
         .{ .binding = 0, .buffer = uniforms, .offset = 768, .size = 192 },
         .{ .binding = 1, .texture_view = shadow_view, .size = 0 },
-        .{ .binding = 2, .sampler = sampler, .size = 0 },
+        .{ .binding = 2, .sampler = shadow_sampler, .size = 0 },
     };
     const shadow_binding = device.createBindGroup(.{ .layout = gctx.lookupResource(layouts.shadow_map.bind_group_layout_handle).?, .entries = &shadow_entries, .entry_count = shadow_entries.len });
     defer shadow_binding.release();

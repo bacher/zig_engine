@@ -213,7 +213,7 @@ test "shadow bias stays in texel units across cascade fits, overlap and yaw" {
                 try std.testing.expectApproxEqAbs(@as(f32, 0.25), cascade.receiver_depth_bias / depth_per_texel, 0.00001);
                 try std.testing.expect(cascade.depth_scale > 0 and cascade.depth_scale <= 1);
                 const stored_depth_per_texel = depth_per_texel * cascade.depth_scale;
-                try std.testing.expectApproxEqAbs(@as(f32, 2), light_module.shadow_depth_bias_clamp / stored_depth_per_texel, 0.00001);
+                try std.testing.expectApproxEqAbs(@as(f32, 2.5), light_module.shadow_depth_bias_clamp / stored_depth_per_texel, 0.00001);
                 const interval = ShadowInterval.forReceivers(@backingInt(cascade.layer));
                 for (camera.getChunkFrustumCorners(interval.near, interval.far)) |receiver| {
                     const raw = utils.matApply(cascade.clip_from_chunk, receiver);
@@ -378,7 +378,7 @@ test "chunk visibility matches homogeneous corner clipping for camera and each l
     try std.testing.expect(offscreen_casters > 0);
 }
 
-test "caster culling retains slice and overlap receivers across the entire light depth" {
+test "caster culling retains the PCF footprint across slices, overlaps, and light depth" {
     const visibility = @import("chunk_visibility.zig");
     const resolution: f32 = @import("light.zig").shadow_map_resolution;
     var camera = Camera.init(&layout, 1);
@@ -409,18 +409,22 @@ test "caster culling retains slice and overlap receivers across the entire light
                         const clip = utils.matApply(cascade.clip_from_chunk, receiver);
                         try std.testing.expect(@abs(clip[0]) <= 1 and @abs(clip[1]) <= 1);
                         try std.testing.expect(clip[2] > 0 and clip[2] < 1);
-                        // Sampling reads the texel center, which may lie just
-                        // outside the projected receiver bounds.
-                        var sample = clip;
-                        inline for (0..2) |axis| {
-                            const texel = @min(resolution - 1, @floor((clip[axis] + 1) * resolution / 2));
-                            sample[axis] = (texel + 0.5) * 2 / resolution - 1;
-                        }
-                        for ([_]f32{ 0.001, 0.5, 0.999 }) |z| {
-                            sample[2] = z;
-                            const caster = utils.resolvePosition(utils.matApply(cascade.chunk_from_clip, sample));
-                            try std.testing.expect(view.classify(caster, caster) != .outside);
-                            if (z < clip[2] and eye.classify(caster, caster) == .outside) offscreen = true;
+                        // The four sampled texels fit inside the map, and
+                        // culling preserves the corners of their footprint.
+                        for (0..4) |corner| {
+                            var sample = clip;
+                            inline for (0..2) |axis| {
+                                const first_texel = @floor((clip[axis] + 1) * resolution / 2 - 0.5);
+                                const edge = first_texel + if (corner & (1 << axis) != 0) @as(f32, 2) else 0;
+                                sample[axis] = edge * 2 / resolution - 1;
+                                try std.testing.expect(@abs(sample[axis]) <= 1);
+                            }
+                            for ([_]f32{ 0.001, 0.5, 0.999 }) |z| {
+                                sample[2] = z;
+                                const caster = utils.resolvePosition(utils.matApply(cascade.chunk_from_clip, sample));
+                                try std.testing.expect(view.classify(caster, caster) != .outside);
+                                if (z < clip[2] and eye.classify(caster, caster) == .outside) offscreen = true;
+                            }
                         }
                     };
                 }

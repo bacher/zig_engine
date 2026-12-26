@@ -12,6 +12,7 @@ const shadow_cascades = @import("shadow_cascades.zig");
 const ShadowInterval = shadow_cascades.Interval;
 const Camera = @import("camera.zig").Camera;
 const light_module = @import("light.zig");
+const ShadowMapTexture = @import("textures/shadow_map_texture.zig").ShadowMapTexture;
 const DirectionalLight = light_module.DirectionalLight;
 const side = 128;
 const pixels = side * side;
@@ -192,11 +193,12 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     light_matrix[2][2] = 0;
     light_matrix[3][2] = 0.75;
     var across = light_matrix;
-    across[0][0] = 1;
-    across[3] = .{ -0.5, 0, 0.5, 1 };
+    // The left and right color probes lie beyond the filter's transition.
+    across[0][0] = 2;
+    across[3] = .{ -1, 0, 0.5, 1 };
     var reversed_across = across;
-    reversed_across[0][0] = -1;
-    reversed_across[3][0] = 0.5;
+    reversed_across[0][0] = -2;
+    reversed_across[3][0] = 1;
     reversed_across[3][2] = 0.8;
     var probe_camera = Camera.init(&world, 16.0 / 9.0);
     var probe_lights: [2]DirectionalLight = @splat(.init(.{ .direction = .{ 1, 0, 0, 0 }, .color = @splat(1), .intensity = 1 }));
@@ -229,7 +231,9 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
         .depth_stencil = &.{ .format = .depth32_float, .depth_compare = .always, .depth_write_enabled = true },
     });
     defer fill_pipeline.release();
-    const light_entries = [_]wgpu.BindGroupEntry{ .{ .binding = 0, .buffer = light_buffer, .size = 192 }, .{ .binding = 1, .texture_view = light_view, .size = 0 }, .{ .binding = 2, .sampler = sampler, .size = 0 } };
+    const shadow_sampler = device.createSampler(ShadowMapTexture.comparison_sampler);
+    defer shadow_sampler.release();
+    const light_entries = [_]wgpu.BindGroupEntry{ .{ .binding = 0, .buffer = light_buffer, .size = 192 }, .{ .binding = 1, .texture_view = light_view, .size = 0 }, .{ .binding = 2, .sampler = shadow_sampler, .size = 0 } };
     const light_binding = device.createBindGroup(.{ .layout = gctx.lookupResource(layouts.shadow_map.bind_group_layout_handle).?, .entries = &light_entries, .entry_count = light_entries.len });
     defer light_binding.release();
 
