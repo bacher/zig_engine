@@ -3,6 +3,7 @@ const zgui = @import("zgui");
 const zglfw = @import("zglfw");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
+const shadow_debug = @import("shadow_debug.zig");
 
 const Engine = @import("./engine.zig").Engine;
 
@@ -106,13 +107,13 @@ pub fn beginFrame(window: *zglfw.Window) void {
     // zgui.showDemoWindow(null);
 }
 
-pub fn drawDebugWindow(engine: *const Engine) void {
+pub fn drawDebugWindow(engine: *Engine) void {
     _ = zgui.begin("Debug", .{
         .flags = .{
             .always_auto_resize = true,
             .no_saved_settings = true,
             .no_collapse = true,
-            .no_mouse_inputs = true,
+            .no_mouse_inputs = if (shadow_debug.enabled) !engine.gameplay_input_blocked else true,
             .no_focus_on_appearing = true,
             .no_nav_focus = true,
             .no_move = true,
@@ -152,11 +153,105 @@ pub fn drawDebugWindow(engine: *const Engine) void {
     zgui.text("instances written: {d}", .{engine.frame_stats.instances_written_count});
     zgui.endGroup();
 
+    if (comptime shadow_debug.enabled) {
+        if (zgui.collapsingHeader("Shadow bias", .{})) drawShadowDebug(engine.active_scene.?);
+    }
     zgui.end();
 }
 
+fn drawShadowDebug(scene: *@import("scene.zig").Scene) void {
+    const light = if (scene.directional_light) |*light| light else return;
+    const controls = &light.shadow_debug;
+    const pending = &controls.pending;
+    _ = zgui.sliderFloat("Receiver bias (texels)", .{ .v = &pending.receiver_texels, .min = 0, .max = 2 });
+    _ = zgui.sliderFloat("Slope scale", .{ .v = &pending.slope_scale, .min = 0, .max = 4 });
+    _ = zgui.sliderFloat("Maximum slope bias (texels)", .{ .v = &pending.max_slope_texels, .min = 1, .max = 8 });
+    _ = zgui.checkbox("Disable both biases", .{ .v = &pending.disabled });
+    var culling: i32 = @backingInt(pending.culling);
+    if (zgui.combo("Shadow culling", .{ .current_item = &culling, .items_separated_by_zeros = "Default\x00Back faces\x00Front faces\x00None\x00" })) {
+        pending.culling = @fromBackingInt(@intCast(culling));
+    }
+    if (zgui.button("Apply shadow bias", .{})) scene.applyShadowDebug() catch {};
+    zgui.sameLine(.{});
+    if (zgui.button("Reset shadow defaults", .{})) {
+        pending.* = .{};
+        scene.applyShadowDebug() catch {};
+        controls.visualization = .normal;
+    }
+    if (controls.apply_failed) zgui.text("Could not apply shadow bias", .{});
+    var view: i32 = @backingInt(controls.visualization);
+    if (zgui.combo("Shadow view", .{ .current_item = &view, .items_separated_by_zeros = "Lit geometry\x00Cascades\x00Shadow factor\x00" })) {
+        controls.visualization = @fromBackingInt(@intCast(view));
+    }
+
+    var angles = LightAngles.fromDirection(light.params.direction);
+    const azimuth_changed = zgui.sliderFloat("Light azimuth", .{ .v = &angles.azimuth, .min = -180, .max = 180, .cfmt = "%.1f deg" });
+    const elevation_changed = zgui.sliderFloat("Light elevation", .{ .v = &angles.elevation, .min = LightAngles.min_elevation, .max = LightAngles.max_elevation, .cfmt = "%.1f deg", .flags = .{ .always_clamp = true } });
+    if (azimuth_changed or elevation_changed) {
+        light.params.direction = angles.direction();
+    }
+
+    const active = controls.applied;
+    const receiver_texels = if (active.disabled) 0 else active.receiver_texels;
+    const max_slope_texels = if (active.hardwareSlope() == 0) 0 else active.max_slope_texels;
+    for (light.cascades) |cascade| {
+        const texel = cascade.debug_texel_width;
+        zgui.text("Layer {d}  texel {d:.4} m  receiver {d:.4} m  slope cap {d:.4} m", .{
+            @backingInt(cascade.layer), texel, texel * receiver_texels, texel * max_slope_texels,
+        });
+    }
+}
+
+const LightAngles = struct {
+    const min_elevation = 5;
+    // Keep a positive horizontal projection so the azimuth survives round trips.
+    const max_elevation = 89.9;
+    const Vec = @import("zmath").Vec;
+
+    azimuth: f32,
+    elevation: f32,
+
+    fn fromDirection(light: Vec) LightAngles {
+        const horizontal = @sqrt(light[0] * light[0] + light[1] * light[1]);
+        return .{
+            .azimuth = if (horizontal == 0) 0 else std.math.atan2(light[1], light[0]) * (180.0 / std.math.pi),
+            .elevation = std.math.clamp(std.math.atan2(-light[2], horizontal) * (180.0 / std.math.pi), min_elevation, max_elevation),
+        };
+    }
+
+    fn direction(self: LightAngles) Vec {
+        const yaw = self.azimuth * (std.math.pi / 180.0);
+        const pitch = std.math.clamp(self.elevation, min_elevation, max_elevation) * (std.math.pi / 180.0);
+        const horizontal = @cos(pitch);
+        return .{ @cos(yaw) * horizontal, @sin(yaw) * horizontal, -@sin(pitch), 0 };
+    }
+};
+
 pub fn endFrame(pass: wgpu.RenderPassEncoder) void {
     zgui.backend.draw(pass);
+}
+
+test "debug light azimuth survives raising and lowering elevation" {
+    if (comptime shadow_debug.enabled) {
+        const initial: LightAngles = .{ .azimuth = 37, .elevation = 30 };
+        const initial_direction = initial.direction();
+        for ([_]f32{ LightAngles.max_elevation, 90, 95 }) |elevation| {
+            const raised: LightAngles = .{ .azimuth = initial.azimuth, .elevation = elevation };
+            var lowered = LightAngles.fromDirection(raised.direction());
+            try std.testing.expectApproxEqAbs(initial.azimuth, lowered.azimuth, 0.0001);
+            lowered.elevation = initial.elevation;
+            const lowered_direction = lowered.direction();
+            inline for (0..2) |axis| try std.testing.expectApproxEqAbs(initial_direction[axis], lowered_direction[axis], 0.0001);
+        }
+
+        var vertical = LightAngles.fromDirection(.{ 0, 0, -1, 0 });
+        try std.testing.expectEqual(@as(f32, 0), vertical.azimuth);
+        try std.testing.expectEqual(@as(f32, LightAngles.max_elevation), vertical.elevation);
+        vertical.elevation = 30;
+        const lowered = vertical.direction();
+        try std.testing.expect(lowered[0] > 0);
+        try std.testing.expectEqual(@as(f32, 0), lowered[1]);
+    }
 }
 
 test "GUI layout scale accounts for framebuffer density on Retina and scaled desktops" {

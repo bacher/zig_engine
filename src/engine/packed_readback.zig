@@ -9,6 +9,7 @@ const callbacks = @import("world_coordinate_readback.zig");
 const Layouts = @import("bind_group_layouts.zig").BindGroupLayouts;
 const WorldLayout = @import("world_layout.zig").WorldLayout;
 const shadow_cascades = @import("shadow_cascades.zig");
+const shadow_debug = @import("shadow_debug.zig");
 const ShadowInterval = shadow_cascades.Interval;
 const Camera = @import("camera.zig").Camera;
 const light_module = @import("light.zig");
@@ -101,6 +102,30 @@ const transition_probes = probes: {
         }
     }
     break :probes probes;
+};
+
+const VisualizationProbe = struct {
+    depth: f32,
+    mode: shadow_debug.Visualization,
+    layer: usize,
+    rgb: [2][3]f32,
+};
+const visualization_probes = [_]VisualizationProbe{
+    .{ .depth = 28, .mode = .shadow_factor, .layer = 1, .rgb = .{ @splat(0.5), @splat(1) } },
+    .{ .depth = 190, .mode = .shadow_factor, .layer = 0, .rgb = .{ @splat(0.75), @splat(1) } },
+    .{ .depth = 28, .mode = .cascades, .layer = 1, .rgb = @splat(.{ 0.95, 0.55, 0.15 }) },
+    .{ .depth = 48.0265, .mode = .cascades, .layer = 1, .rgb = @splat(.{ 0.55, 0.50, 0.55 }) },
+};
+
+const CullingProbe = struct { mode: shadow_debug.Culling, view: Case, clip_depth: ?f32 };
+const culling_probes = [_]CullingProbe{
+    .{ .mode = .back, .view = .shadow_front, .clip_depth = 0.25 },
+    .{ .mode = .back, .view = .shadow_inside, .clip_depth = null },
+    .{ .mode = .front, .view = .shadow_front, .clip_depth = 0.75 },
+    .{ .mode = .front, .view = .shadow_inside, .clip_depth = 0.4 },
+    .{ .mode = .none, .view = .shadow_front, .clip_depth = 0.25 },
+    .{ .mode = .none, .view = .shadow_inside, .clip_depth = 0.4 },
+    .{ .mode = .default, .view = .shadow_inside, .clip_depth = 0.4 },
 };
 
 pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
@@ -245,7 +270,9 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     defer depth.release();
     const depth_view = depth.createView(.{});
     defer depth_view.release();
-    const case_count = cases.len + if (real_atlas) @as(usize, 0) else transition_probes.len;
+    const visualization_start = cases.len + if (real_atlas) @as(usize, 0) else transition_probes.len;
+    const culling_start = visualization_start + if (shadow_debug.enabled and !real_atlas) visualization_probes.len else @as(usize, 0);
+    const case_count = culling_start + if (shadow_debug.enabled and !real_atlas) culling_probes.len else @as(usize, 0);
     const mapped_size = bytes * 2 * case_count;
     const mapped = buffer(device, mapped_size, .{ .copy_dst = true, .map_read = true });
     defer mapped.release();
@@ -254,8 +281,10 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     const item = cargo.Instance{ .local = .{ 0, 0, 0 }, .material = 14 };
     const pallet_item = cargo.Instance{ .local = .{ 0, 0, 0 }, .material = 23 };
     for (0..case_count) |index| {
-        const transition = if (index < cases.len) null else transition_probes[index - cases.len];
-        const case = if (transition == null) cases[index] else .cube_front;
+        const transition = if (index >= cases.len and index < visualization_start) transition_probes[index - cases.len] else null;
+        const visualization = if (index >= visualization_start and index < culling_start) visualization_probes[index - visualization_start] else null;
+        const culling = if (index >= culling_start) culling_probes[index - culling_start] else null;
+        const case = if (index < cases.len) cases[index] else if (culling) |probe| probe.view else .cube_front;
         const top = switch (case) {
             .cube_top, .packaging_top, .pallet_top, .road_top, .cargo_pallet_top, .marker, .stopped_marker, .crate_low_top, .shadow_pallet, .shadow_top, .shadow_crate_top => true,
             else => false,
@@ -296,7 +325,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
             for (&matrix) |*row| row[2] = row[3] - row[2];
         }
         const probe = shadowProbe(case);
-        const view_depth = if (probe) |p| p.view_depth else if (transition) |p| p.view_depth else 1;
+        const view_depth = if (probe) |p| p.view_depth else if (transition) |p| p.view_depth else if (visualization) |p| p.depth else 1;
         if (view_depth != 1) {
             // Match perspective clip W while keeping the same rasterized cube.
             for (&matrix) |*row| row.* *= @as(zmath.Vec, @splat(view_depth));
@@ -338,6 +367,14 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
                 light_depths[p.layer - 1] = .{ 0, between };
             }
         }
+        if (comptime shadow_debug.enabled) {
+            const mode = if (visualization) |p| p.mode else .normal;
+            gctx.queue.writeBuffer(settings_buffer, 0, u32, &.{mode.encode(0)});
+            if (visualization) |p| {
+                light_matrices[p.layer] = across;
+                light_depths[p.layer] = .{ 0, 1 };
+            }
+        }
         gctx.queue.writeBuffer(light_buffer, 0, zmath.Mat, &light_matrices);
         var source = cargo.Source{ .chunk = source_chunk, .revision = index + 1 };
         switch (case) {
@@ -375,6 +412,15 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
         if (case == .mixed_batch) try renderer.upsertSource(gctx, 2, .{ .chunk = source.chunk, .revision = index + 1, .models = &.{.{ .local = .{ 1, 0, 0 }, .material = 23 }}, .packaging = &.{.{ .local = .{ 1, 0, 0 }, .material = 23 }} });
         try renderer.upsertSource(gctx, 1, source);
         renderer.upload(gctx);
+        const shadow_override: ?[cargo.category_count]zgpu.RenderPipelineHandle = if (comptime shadow_debug.enabled) blk: {
+            const culling_probe = culling orelse break :blk null;
+            const mode = @import("shadow_debug_pipelines.zig").cullOverride(culling_probe.mode);
+            const caster_depth = &@import("textures/shadow_map_texture.zig").ShadowMapTexture.depth_stencil;
+            break :blk try renderer.createDebugShadowPipelines(gctx, &layouts, &world, caster_depth, mode);
+        } else null;
+        defer if (shadow_override) |pipelines| {
+            for (pipelines) |pipeline| gctx.releaseResource(pipeline);
+        };
         const encoder = device.createCommandEncoder(null);
         defer encoder.release();
         if (!shadow) {
@@ -407,7 +453,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
         // the sampled shadow map while writing it would create a feedback hazard.
         if (!shadow) pass.setBindGroup(2, light_binding, &.{0});
         const draws_before = renderer.stats().draw_calls;
-        const triangles = renderer.draw(gctx, pass, shadow);
+        const triangles = if (shadow_override) |*pipelines| renderer.drawDebugShadows(gctx, pass, pipelines) else renderer.draw(gctx, pass, shadow);
         switch (case) {
             .cube_front, .shadow_cube => try std.testing.expectEqual(12, triangles),
             .shadow_front => try std.testing.expectEqual(cargo.packaging_vertex_count / 3, triangles),
@@ -491,7 +537,10 @@ fn colorAtIndex(data: []const u8, index: usize, x: f32, y: f32) [4]u8 {
     return data[index * bytes * 2 + pixel(x, y) * 4 ..][0..4].*;
 }
 fn depthAt(data: []const u8, case: Case, x: f32, y: f32) f32 {
-    return @bitCast(data[@as(usize, @backingInt(case)) * bytes * 2 + bytes + pixel(x, y) * 4 ..][0..4].*);
+    return depthAtIndex(data, @backingInt(case), x, y);
+}
+fn depthAtIndex(data: []const u8, index: usize, x: f32, y: f32) f32 {
+    return @bitCast(data[index * bytes * 2 + bytes + pixel(x, y) * 4 ..][0..4].*);
 }
 fn inspect(data: []const u8, caster_depth_scale: f32) !void {
     const full_side = colorAt(data, .crate_full_side, 0.5, 0.65);
@@ -535,6 +584,25 @@ fn inspect(data: []const u8, caster_depth_scale: f32) !void {
                 try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(unshadowed)) * factor, @as(f32, @floatFromInt(channel)), 1);
             }
             try std.testing.expectEqual(full_light[3], actual[3]);
+        }
+    }
+    if (comptime shadow_debug.enabled) {
+        for (visualization_probes, cases.len + transition_probes.len..) |probe, index| {
+            for ([_]f32{ 0.25, 0.75 }, probe.rgb) |x, expected| {
+                const actual = colorAtIndex(data, index, x, 0.7);
+                for (actual[0..3], expected) |channel, rgb| {
+                    try std.testing.expectApproxEqAbs(rgb * 255, @as(f32, @floatFromInt(channel)), 1);
+                }
+                try std.testing.expectEqual(@as(u8, 255), actual[3]);
+            }
+        }
+        for (culling_probes, cases.len + transition_probes.len + visualization_probes.len..) |probe, index| {
+            // The strap's near side is clipped from the interior view.
+            // All culling modes still discard fragments beside the strap.
+            errdefer std.debug.print("Packed shadow culling mode={s}, view={s}\n", .{ @tagName(probe.mode), @tagName(probe.view) });
+            const expected_depth = if (probe.clip_depth) |depth| depth * caster_depth_scale else 1;
+            try std.testing.expectApproxEqAbs(expected_depth, depthAtIndex(data, index, 0.5, 0.7), 1e-5 * caster_depth_scale);
+            try std.testing.expectEqual(@as(f32, 1), depthAtIndex(data, index, 0.25, 0.7));
         }
     }
     for ([_]Case{ .packaging_front, .packaging_inside }) |case| {

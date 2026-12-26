@@ -440,6 +440,7 @@ fn checkSceneMutation(engine: *Engine, id: Engine.LoadedModelId) !void {
         engine.active_scene = scene;
         // Light rays across the near objects continue through every slice.
         try scene.addDirectionalLight(.{ .direction = .{ 0, 1, 0, 0 }, .color = .{ 1, 1, 1, 1 }, .intensity = 1 });
+        if (comptime @import("shadow_debug.zig").enabled) try checkDebugShadowPipelines(engine, scene);
         const first = try scene.addObject(.{ .model_id = id, .position = .{ 0, 4, 0 }, .parent = null });
         engine.prepareSceneObjects();
         const uploaded = scene.instance_buffer.buffer[0];
@@ -549,6 +550,57 @@ fn checkSceneMutation(engine: *Engine, id: Engine.LoadedModelId) !void {
         try std.testing.expect(engine.gctx.isResourceValid(model.model_descriptor.position.handle));
     }
     try std.testing.expectEqualDeep(baseline, counts(engine.gctx));
+}
+
+fn checkDebugShadowPipelines(engine: *Engine, scene: *Scene) !void {
+    const gctx = engine.gctx;
+    const live = gctx.render_pipeline_pool.pool.liveHandleCount();
+    const baseline = counts(gctx);
+    const controls = &scene.directional_light.?.shadow_debug;
+    controls.pending.receiver_texels = 0.5;
+    controls.pending.max_slope_texels = 1;
+    try scene.applyShadowDebug();
+    try std.testing.expectEqual(@as(f32, 0.5), controls.applied.receiver_texels);
+    try std.testing.expect(scene.shadow_debug_pipelines == null);
+    try std.testing.expectEqualDeep(baseline, counts(gctx));
+
+    controls.pending.culling = .back;
+    try scene.applyShadowDebug();
+    const culled = scene.shadow_debug_pipelines.?.shadow_map.pipeline_handle;
+    const override_count = 5 + @import("packed_renderer.zig").category_count;
+    try std.testing.expectEqual(live + override_count, gctx.render_pipeline_pool.pool.liveHandleCount());
+    try scene.applyShadowDebug();
+    try std.testing.expectEqual(culled, scene.shadow_debug_pipelines.?.shadow_map.pipeline_handle);
+
+    controls.pending.disabled = true;
+    try scene.applyShadowDebug();
+    try std.testing.expectEqual(@as(f32, 0), controls.applied.hardwareSlope());
+    try std.testing.expectEqual(.back, controls.applied.culling);
+    try std.testing.expect(!gctx.isResourceValid(culled));
+    const disabled = scene.shadow_debug_pipelines.?.shadow_map.pipeline_handle;
+    try std.testing.expectEqual(live + override_count, gctx.render_pipeline_pool.pool.liveHandleCount());
+
+    controls.pending.disabled = false;
+    controls.pending.slope_scale = 1.5;
+    controls.pending.culling = .front;
+    try scene.applyShadowDebug();
+    const tuned = scene.shadow_debug_pipelines.?.shadow_map.pipeline_handle;
+    try std.testing.expect(!gctx.isResourceValid(disabled));
+    try std.testing.expectEqual(live + override_count, gctx.render_pipeline_pool.pool.liveHandleCount());
+    controls.pending.receiver_texels = 1;
+    try scene.applyShadowDebug();
+    try std.testing.expectEqual(tuned, scene.shadow_debug_pipelines.?.shadow_map.pipeline_handle);
+    controls.pending.max_slope_texels = 0.5;
+    try std.testing.expectError(error.InvalidDebugShadowSettings, scene.applyShadowDebug());
+    try std.testing.expectEqual(@as(f32, 1), controls.applied.max_slope_texels);
+
+    controls.pending = .{};
+    try scene.applyShadowDebug();
+    try std.testing.expectEqualDeep(controls.pending, controls.applied);
+    try std.testing.expectEqual(.default, controls.applied.culling);
+    try std.testing.expect(scene.shadow_debug_pipelines == null);
+    try std.testing.expect(!gctx.isResourceValid(tuned));
+    try std.testing.expectEqualDeep(baseline, counts(gctx));
 }
 
 fn objectInPass(engine: *const Engine, pass: usize, object: *const @import("game_object.zig").GameObject) bool {

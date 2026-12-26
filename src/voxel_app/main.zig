@@ -93,6 +93,7 @@ const held_block_pose: held_block.Pose = .{};
 const held_container_pose: held_block.Pose = .{ .screen_position = .{ 0, -0.88 }, .rotation_degrees = .{ 28, 36, -0.1 } };
 
 const DEBUG = true;
+const debug_cursor_enabled = @import("builtin").mode == .debug;
 
 /// Chunks within this distance are requested; reachable chunks are uploaded to the GPU.
 const CHUNK_LOAD_RADIUS = 3;
@@ -134,6 +135,7 @@ const Game = struct {
     next_autosave_at: f64 = 60,
     next_compaction_at: f64 = 600,
     overlay: Overlay = .none,
+    debug_cursor: if (debug_cursor_enabled) bool else void = if (debug_cursor_enabled) false else {},
     map_state: world_map.State = .{},
     map_teleport: ?struct { xy: [2]f64, deadline: f64, request_id: ?u64 = null } = null,
     map_teleport_error: ?[]const u8 = null,
@@ -278,7 +280,11 @@ const Game = struct {
     }
 
     fn updateGameplayInputBlock(game: *Game) void {
-        game.engine.setGameplayInputBlocked(game.hand_craft_open or game.overlay != .none or game.blueprint_tool.controlsBlocked() or game.warehouse_tool.dialog != null or game.workbench_tool.dialog != null or game.gatherer_dialog != null or game.construction_inspection != null or game.extraction_draft.stage == .confirmation or game.quarry_management_open);
+        const overlay_blocks_input = game.hand_craft_open or game.overlay != .none or game.blueprint_tool.controlsBlocked() or game.warehouse_tool.dialog != null or game.workbench_tool.dialog != null or game.gatherer_dialog != null or game.construction_inspection != null or game.extraction_draft.stage == .confirmation or game.quarry_management_open;
+        if (comptime debug_cursor_enabled) {
+            if (overlay_blocks_input) game.debug_cursor = false;
+            game.engine.setGameplayInputBlocked(overlay_blocks_input or game.debug_cursor);
+        } else game.engine.setGameplayInputBlocked(overlay_blocks_input);
     }
 
     fn foodWait(game: *Game, identity: ObjectIdentity, visible: bool) ?world_data_service.FoodWait {
@@ -2732,6 +2738,7 @@ const Game = struct {
 
     fn beginExit(game: *Game) void {
         if (game.exit_requested) return;
+        if (comptime debug_cursor_enabled) game.debug_cursor = false;
         game.extraction_draft.leave();
         game.quarry_management_open = false;
         game.hand_craft_open = false;
@@ -4652,6 +4659,24 @@ fn onUIKeyPress(engine: *Engine, key_params: KeyParams, game_opaque: *anyopaque)
 
 fn handleUIKeyPress(game: *Game, key_params: KeyParams) bool {
     if (game.exit_requested) return true;
+    if (comptime debug_cursor_enabled) {
+        if (game.debug_cursor) {
+            if (key_params.key == .F3 or key_params.key == .escape) {
+                game.debug_cursor = false;
+                game.updateGameplayInputBlock();
+            }
+            return true;
+        }
+        if (key_params.key == .F3) {
+            if (!game.engine.gameplay_input_blocked and !game.engine.paused and
+                game.blueprint_tool.mode == .none and !game.extraction_draft.active())
+            {
+                game.debug_cursor = true;
+                game.updateGameplayInputBlock();
+            }
+            return true;
+        }
+    }
     if (game.hand_craft_open) {
         if (key_params.key == .escape) game.closeHandCraft();
         return true;
@@ -4818,6 +4843,10 @@ fn onUIMouseButtonPress(engine: *Engine, params: MouseButtonParams, game_opaque:
 }
 
 fn handleExtractionMousePress(game: *Game, params: MouseButtonParams) bool {
+    if (comptime debug_cursor_enabled) {
+        // The GLFW backend still forwards this click to ImGui after this callback.
+        if (game.debug_cursor) return true;
+    }
     const active = game.extraction_draft.active() or game.quarry_management_open;
     if (params.button != .left) return active;
     if (active) {
@@ -5993,6 +6022,62 @@ test "map Escape, menu, and exit transitions preserve modal input capture" {
     try std.testing.expect(!fixture.engine.paused);
     try std.testing.expect(!fixture.engine.gameplay_input_blocked);
     try std.testing.expectEqual(.always, fixture.input.cursor_capture);
+}
+
+test "debug cursor blocks game actions without pausing and respects modal tools" {
+    if (comptime debug_cursor_enabled) {
+        var fixture: StreamingTest = .{};
+        fixture.init();
+        defer fixture.deinit();
+        const game = &fixture.game;
+        const toggle: KeyParams = .{ .key = .F3, .mods = .{} };
+        const escape: KeyParams = .{ .key = .escape, .mods = .{} };
+        game.block_interaction.press(.key);
+        game.jump_requested = true;
+        fixture.input.cursor_position_delta = .{ 5, 10 };
+        try std.testing.expect(handleUIKeyPress(game, toggle));
+        try std.testing.expect(game.debug_cursor and fixture.engine.gameplay_input_blocked);
+        try std.testing.expect(!fixture.engine.paused and game.overlay == .none);
+        try std.testing.expectEqual(.never, fixture.input.cursor_capture);
+        try std.testing.expectEqual([2]f32{ 0, 0 }, fixture.input.cursor_position_delta);
+        try std.testing.expectEqual(null, game.block_interaction.requested);
+        try std.testing.expect(!game.jump_requested);
+
+        for ([_]zglfw.Key{ .m, .g, .b, .tab, .q, .e, .space }) |key| {
+            const params: KeyParams = .{ .key = key, .mods = .{} };
+            try std.testing.expect(handleUIKeyPress(game, params));
+            handleKeyPress(game, params);
+        }
+        for ([_]zglfw.MouseButton{ .left, .right }) |button| {
+            const params: MouseButtonParams = .{ .button = button, .mods = .{} };
+            try std.testing.expect(handleExtractionMousePress(game, params));
+            handleMouseButtonPress(game, params);
+        }
+        try std.testing.expect(!game.jump_requested and !game.extraction_click and !game.extraction_draft.active());
+        try std.testing.expect(game.overlay == .none and !game.hand_craft_open and game.blueprint_tool.mode == .none);
+        try std.testing.expectEqual(null, game.block_interaction.requested);
+        try std.testing.expectEqual(0, game.tool_commands.items.len);
+        game.updateGameplayInputBlock();
+        try std.testing.expect(fixture.engine.gameplay_input_blocked);
+
+        try std.testing.expect(handleUIKeyPress(game, escape));
+        try std.testing.expect(!game.debug_cursor and !fixture.engine.gameplay_input_blocked and game.overlay == .none);
+        try std.testing.expectEqual(.always, fixture.input.cursor_capture);
+        try std.testing.expect(handleUIKeyPress(game, toggle));
+        try std.testing.expect(handleUIKeyPress(game, toggle));
+        try std.testing.expect(!game.debug_cursor and !fixture.engine.gameplay_input_blocked);
+
+        try std.testing.expect(handleUIKeyPress(game, toggle));
+        game.setOverlay(.world_map);
+        try std.testing.expect(!game.debug_cursor and fixture.engine.gameplay_input_blocked);
+        try std.testing.expect(handleUIKeyPress(game, toggle));
+        try std.testing.expect(game.overlay == .world_map and !game.debug_cursor);
+        try std.testing.expect(handleUIKeyPress(game, escape));
+        try std.testing.expect(!fixture.engine.gameplay_input_blocked);
+        game.blueprint_tool.mode = .capture;
+        try std.testing.expect(handleUIKeyPress(game, toggle));
+        try std.testing.expect(game.blueprint_tool.mode == .capture and !game.debug_cursor);
+    }
 }
 
 test "world map freezes spectator movement and look without replaying mouse deltas" {

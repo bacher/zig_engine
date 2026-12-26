@@ -2,7 +2,7 @@ const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
 
 pub const shader_body = @embedFile("../shaders/voxel/block_geometry.wgsl") ++ @embedFile("../shaders/voxel/geometry.wgsl") ++ @embedFile("../shaders/voxel/vs.wgsl");
-const wgsl_fs = @import("../shadow_cascades.zig").sampling_shader ++ @embedFile("../shaders/voxel/material_color.wgsl") ++ @embedFile("../shaders/voxel/fs.wgsl");
+const wgsl_fs = @import("../shadow_cascades.zig").sampling_shader ++ @embedFile("../shaders/voxel/material_color.wgsl") ++ @import("../shadow_debug.zig").fragment(@embedFile("../shaders/voxel/fs.wgsl"), "fragment_position.w", false);
 
 const Pipeline = @import("../pipeline.zig").Pipeline;
 const BindGroupLayouts = @import("../bind_group_layouts.zig").BindGroupLayouts;

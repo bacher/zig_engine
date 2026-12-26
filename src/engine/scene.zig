@@ -6,6 +6,8 @@ const wgpu = zgpu.wgpu;
 const WorldSettings = @import("world_layout.zig").WorldSettings;
 const WorldLayout = @import("world_layout.zig").WorldLayout;
 const WorldPipelines = @import("pipelines.zig").WorldPipelines;
+const shadow_debug = @import("shadow_debug.zig");
+const ShadowDebugPipelines = @import("shadow_debug_pipelines.zig").Pipelines;
 const Engine = @import("./engine.zig").Engine;
 const GameObject = @import("./game_object.zig").GameObject;
 const GameObjectGroup = @import("./game_object_group.zig").GameObjectGroup;
@@ -33,6 +35,7 @@ pub const Scene = struct {
     layout: *const WorldLayout,
     /// Borrowed from the engine cache; one reference for this scene's lifetime.
     pipelines: *const WorldPipelines,
+    shadow_debug_pipelines: if (shadow_debug.enabled) ?ShadowDebugPipelines else void = if (shadow_debug.enabled) null else {},
     engine: *Engine,
     allocator: std.mem.Allocator,
     game_objects: std.ArrayList(*GameObject) = undefined,
@@ -181,6 +184,26 @@ pub const Scene = struct {
         return scene;
     }
 
+    pub fn applyShadowDebug(scene: *Scene) !void {
+        if (comptime shadow_debug.enabled) {
+            const light = if (scene.directional_light) |*light| light else return error.NoDirectionalLight;
+            const controls = &light.shadow_debug;
+            errdefer controls.apply_failed = true;
+            const pending = controls.pending;
+            if (!pending.valid()) return error.InvalidDebugShadowSettings;
+            if (pending.hardwareSlope() != controls.applied.hardwareSlope() or pending.culling != controls.applied.culling) {
+                const previous = scene.shadow_debug_pipelines;
+                scene.shadow_debug_pipelines = if (pending.hardwareSlope() == shadow_debug.default_slope_scale and pending.culling == .default)
+                    null
+                else
+                    try ShadowDebugPipelines.init(scene, pending);
+                if (previous) |pipelines| pipelines.deinit(scene.engine.gctx);
+            }
+            controls.applied = pending;
+            controls.apply_failed = false;
+        }
+    }
+
     pub fn deinit(scene: *Scene) void {
         std.debug.assert(!scene.is_drawing);
         const gctx = scene.engine.gctx;
@@ -196,6 +219,9 @@ pub const Scene = struct {
 
         scene.voxel_bind_group.deinit(gctx);
         scene.voxel_grid.deinit(gctx);
+        if (comptime shadow_debug.enabled) {
+            if (scene.shadow_debug_pipelines) |pipelines| pipelines.deinit(gctx);
+        }
         scene.packed_renderer.deinit(gctx);
 
         for (scene.game_objects.items) |game_object| game_object.deinit(gctx);

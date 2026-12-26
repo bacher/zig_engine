@@ -37,7 +37,7 @@ const shadow_source_group = 2;
 const vertex_counts = [category_count]u32{ 6, model_vertex_count, packaging_vertex_count, model_vertex_count, 6, food_container.vertex_count };
 const entry_points: [category_count][*:0]const u8 = batch_names;
 pub const geometry_shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/pallet_geometry.wgsl") ++ food_container.shader ++ @embedFile("shaders/packed_geometry.wgsl");
-pub const color_shader = std.fmt.comptimePrint("const PACKED_SOURCE_GROUP = {d}u;\n", .{color_source_group}) ++ geometry_shader ++ @embedFile("shaders/packed_vs.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @import("shadow_cascades.zig").sampling_shader ++ @embedFile("shaders/packed_appearance.wgsl") ++ @embedFile("shaders/packed_fs.wgsl");
+pub const color_shader = std.fmt.comptimePrint("const PACKED_SOURCE_GROUP = {d}u;\n", .{color_source_group}) ++ geometry_shader ++ @embedFile("shaders/packed_vs.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @import("shadow_cascades.zig").sampling_shader ++ @embedFile("shaders/packed_appearance.wgsl") ++ @import("shadow_debug.zig").fragment(@embedFile("shaders/packed_fs.wgsl"), "input.position.w", false);
 pub const shadow_shader = std.fmt.comptimePrint("const PACKED_SOURCE_GROUP = {d}u;\n", .{shadow_source_group}) ++ geometry_shader ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/packed_appearance.wgsl") ++ @embedFile("shaders/packed_shadow.wgsl");
 
 pub const Stats = struct {
@@ -162,26 +162,44 @@ pub const Renderer = struct {
         });
         const pipeline_layout = gctx.createPipelineLayout(&.{ layouts.scene.bind_group_layout_handle, layouts.regular.bind_group_layout_handle, layouts.shadow_map.bind_group_layout_handle, layout });
         defer gctx.releaseResource(pipeline_layout);
-        // Shadow casting never samples a shadow map. Keep the geometry group
-        // contiguous so no unused sampled-shadow bind group is required while
-        // that same texture is the active render target.
-        const shadow_pipeline_layout = gctx.createPipelineLayout(&.{ layouts.scene.bind_group_layout_handle, layouts.regular.bind_group_layout_handle, layout });
-        defer gctx.releaseResource(shadow_pipeline_layout);
         const module = zgpu.createWgslShaderModule(gctx.device, source.ptr, "packed cargo");
         defer module.release();
-        const shadow_module = zgpu.createWgslShaderModule(gctx.device, shadow_source.ptr, "packed cargo shadows");
-        defer shadow_module.release();
         var pipelines: [category_count]zgpu.RenderPipelineHandle = undefined;
-        var shadows: [category_count]zgpu.RenderPipelineHandle = undefined;
-        const shadow_fragment = wgpu.FragmentState{ .module = shadow_module, .entry_point = "main" };
         for (entry_points, 0..) |entry, i| {
-            const primitive = wgpu.PrimitiveState{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = if (i == 2) .none else .back };
-            pipelines[i] = gctx.createRenderPipeline(pipeline_layout, .{ .label = "packed cargo", .primitive = primitive, .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater }, .vertex = .{ .module = module, .entry_point = entry }, .fragment = &.{ .module = module, .entry_point = "main", .targets = &targets, .target_count = targets.len } });
-            shadows[i] = gctx.createRenderPipeline(shadow_pipeline_layout, .{ .label = "packed cargo shadow", .primitive = primitive, .depth_stencil = &@import("textures/shadow_map_texture.zig").ShadowMapTexture.depth_stencil, .vertex = .{ .module = shadow_module, .entry_point = entry }, .fragment = if (i == 0) null else &shadow_fragment });
+            pipelines[i] = gctx.createRenderPipeline(pipeline_layout, .{ .label = "packed cargo", .primitive = batchPrimitive(i), .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater }, .vertex = .{ .module = module, .entry_point = entry }, .fragment = &.{ .module = module, .entry_point = "main", .targets = &targets, .target_count = targets.len } });
         }
+        const shadows = createShadowPipelines(gctx, layouts, layout, shadow_source, &@import("textures/shadow_map_texture.zig").ShadowMapTexture.depth_stencil, null);
         var result: Renderer = .{ .allocator = allocator, .sources = .init(allocator), .chunk_buffer = gctx.createBuffer(.{ .label = "packed source chunks", .usage = .{ .storage = true, .copy_dst = true }, .size = 16 }), .faces = .init(gctx), .models = .init(gctx), .packaging = .init(gctx), .pallets = .init(gctx), .markers = .init(gctx), .containers = .init(gctx), .layout = layout, .binding = undefined, .pipelines = pipelines, .shadow_pipelines = shadows };
         result.binding = result.createBinding(gctx);
         return result;
+    }
+
+    fn batchPrimitive(i: usize) wgpu.PrimitiveState {
+        return .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = if (i == 2) .none else .back };
+    }
+
+    fn createShadowPipelines(gctx: *zgpu.GraphicsContext, layouts: *const BindGroupLayouts, geometry_layout: zgpu.BindGroupLayoutHandle, source: [:0]const u8, depth_stencil: *const wgpu.DepthStencilState, cull_override: ?wgpu.CullMode) [category_count]zgpu.RenderPipelineHandle {
+        // The atlas and geometry are the only bindings after the scene group.
+        const layout = gctx.createPipelineLayout(&.{ layouts.scene.bind_group_layout_handle, layouts.regular.bind_group_layout_handle, geometry_layout });
+        defer gctx.releaseResource(layout);
+        const module = zgpu.createWgslShaderModule(gctx.device, source, "packed cargo shadows");
+        defer module.release();
+        const fragment = wgpu.FragmentState{ .module = module, .entry_point = "main" };
+        var pipelines: [category_count]zgpu.RenderPipelineHandle = undefined;
+        for (entry_points, &pipelines, 0..) |entry, *pipeline, i| {
+            var primitive = batchPrimitive(i);
+            if (comptime @import("shadow_debug.zig").enabled) {
+                if (cull_override) |mode| primitive.cull_mode = mode;
+            }
+            pipeline.* = gctx.createRenderPipeline(layout, .{ .label = "packed cargo shadow", .primitive = primitive, .depth_stencil = depth_stencil, .vertex = .{ .module = module, .entry_point = entry }, .fragment = if (i == 0) null else &fragment });
+        }
+        return pipelines;
+    }
+
+    pub fn createDebugShadowPipelines(self: *const Renderer, gctx: *zgpu.GraphicsContext, layouts: *const BindGroupLayouts, world: *const WorldLayout, depth_stencil: *const wgpu.DepthStencilState, cull_override: ?wgpu.CullMode) ![category_count]zgpu.RenderPipelineHandle {
+        const source = try world.shaderSource(self.allocator, shadow_shader);
+        defer self.allocator.free(source);
+        return createShadowPipelines(gctx, layouts, self.layout, source, depth_stencil, cull_override);
     }
 
     fn createBinding(self: *Renderer, gctx: *zgpu.GraphicsContext) zgpu.BindGroupHandle {
@@ -359,12 +377,20 @@ pub const Renderer = struct {
     /// camera-facing index or side grouping.
     /// Returns the number of triangles submitted by this pass.
     pub fn draw(self: *Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, shadow: bool) u64 {
+        return self.drawBatches(gctx, pass, shadow, if (shadow) &self.shadow_pipelines else &self.pipelines);
+    }
+
+    pub fn drawDebugShadows(self: *Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, pipelines: *const [category_count]zgpu.RenderPipelineHandle) u64 {
+        return self.drawBatches(gctx, pass, true, pipelines);
+    }
+
+    inline fn drawBatches(self: *Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, shadow: bool, pipelines: *const [category_count]zgpu.RenderPipelineHandle) u64 {
         var vertices: u64 = 0;
         inline for (batch_names, 0..) |name, i| {
             // Flat advisory icons do not cast shadows onto their own pallet.
             const count: u32 = @intCast(@field(self, name).entries.items.len);
             if (count != 0 and (!shadow or i != 4)) {
-                pass.setPipeline(gctx.lookupResource(if (shadow) self.shadow_pipelines[i] else self.pipelines[i]).?);
+                pass.setPipeline(gctx.lookupResource(pipelines[i]).?);
                 pass.setBindGroup(if (shadow) shadow_source_group else color_source_group, gctx.lookupResource(self.binding).?, &.{});
                 pass.draw(vertex_counts[i], count, 0, 0);
                 if (shadow) self.counters.shadow_draw_calls += 1 else self.counters.draw_calls += 1;

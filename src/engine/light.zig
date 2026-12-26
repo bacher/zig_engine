@@ -7,13 +7,12 @@ const Camera = @import("./camera.zig").Camera;
 const Position = @import("world_math.zig").Position;
 const Frustum = @import("frustum.zig").Frustum;
 const Interval = @import("shadow_cascades.zig").Interval;
+const shadow_debug = @import("shadow_debug.zig");
 
 pub const shadow_map_resolution = 1024;
 // A fixed viewport-space clamp small enough to keep the scaled depth range
 // within [0,1] for our 45-degree vertical FOV and 300 m minimum fit.
 pub const shadow_depth_bias_clamp: f32 = 1.0 / 32768.0;
-const slope_bias_limit_texels = 2;
-const receiver_bias_texels = 0.25;
 
 const CascadeFootprint = struct {
     center_distance: f64,
@@ -72,6 +71,7 @@ pub const DirectionalLightCascade = struct {
     clip_from_chunk: zmath.Mat = undefined,
     receiver_depth_bias: f32 = undefined,
     depth_scale: f32 = 1,
+    debug_texel_width: if (shadow_debug.enabled) f32 else void = if (shadow_debug.enabled) 0 else {},
     // Cascades are anchored at the camera chunk. Forward and shadow passes
     // must use this same origin when projecting their vertices.
     chunk: @import("world_math.zig").ChunkCoords = @splat(0),
@@ -104,6 +104,7 @@ pub const DirectionalLight = struct {
     const caster_headroom = @import("chunk_utils.zig").CHUNK_SIZE;
 
     params: DirectionalLightParams,
+    shadow_debug: if (shadow_debug.enabled) @import("shadow_debug.zig").Controls else void = if (@import("shadow_debug.zig").enabled) .{} else {},
     cascades: [3]DirectionalLightCascade = .{
         .{ .layer = .layer_0 },
         .{ .layer = .layer_1 },
@@ -137,6 +138,12 @@ pub const DirectionalLight = struct {
         const footprint = CascadeFootprint.init(camera.clip_from_view, interval);
         const center = footprint.snappedCenter(camera, look_to);
         const texel_width = footprint.width / shadow_map_resolution;
+        const slope_bias_limit_texels = if (shadow_debug.enabled) light.shadow_debug.applied.max_slope_texels else shadow_debug.default_max_slope_texels;
+        const receiver_bias_texels = if (shadow_debug.enabled)
+            (if (light.shadow_debug.applied.disabled) 0 else light.shadow_debug.applied.receiver_texels)
+        else
+            shadow_debug.default_receiver_texels;
+        if (comptime shadow_debug.enabled) cascade.debug_texel_width = texel_width;
         const max_slope_bias = slope_bias_limit_texels * texel_width;
         // Keep room for casters toward the light even when an oblique or
         // wide slice occupies most of the usual 300 m depth range.
