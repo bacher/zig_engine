@@ -65,8 +65,11 @@ const bayer_size = vec2(4, 4);
     @location(1) position_light_clip_0: vec4<f32>,
     @location(2) position_light_clip_1: vec4<f32>,
     @location(3) position_light_clip_2: vec4<f32>,
+    @location(4) view_position: vec3f,
     @builtin(position) frag_coord: vec4<f32>,
-) -> @location(0) vec4<f32> {
+) -> GBufferOutput {
+    // Screen Y increases downward. Reverse the cross product to recover the front-face normal.
+    let view_normal = cross(dpdy(view_position), dpdx(view_position));
     let seed: u32 = time_ms / 256;
     // let seed: u32 = 0u;
     let pixel = vec2u(floor(frag_coord.xy)); // integer pixel index
@@ -115,7 +118,7 @@ const bayer_size = vec2(4, 4);
         discard;
     }
 
-    let modifier = shadowFactor(
+    let visibility = shadowVisibility(
         shadow_map_texture,
         shadow_map_texture_sampler,
         frag_coord.w,
@@ -124,5 +127,5 @@ const bayer_size = vec2(4, 4);
         position_light_clip_2,
     );
 
-    return vec4f(color.rgb * srgbToLinear(vec3f(modifier)).r, color.a);
+    return litSurface(color.rgb, visibility, view_normal);
 }

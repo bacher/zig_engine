@@ -62,6 +62,7 @@ const DirectionalLight = @import("./light.zig").DirectionalLight;
 const DirectionalLightCascade = @import("./light.zig").DirectionalLightCascade;
 const GPU_SceneShaderRuntimeSettings = @import("./bind_group_layouts/scene.zig").GPU_SceneShaderRuntimeSettings;
 const GPU_PostEffectShaderRuntimeSettings = @import("./bind_group_layouts/_types.zig").GPU_PostEffectShaderRuntimeSettings;
+const GPU_FinalPassUniform = @import("./bind_group_layouts/final_pass.zig").GPU_FinalPassUniform;
 const zgui_utils = @import("./zgui_utils.zig");
 
 const DEBUG_INTERNAL_TEXTURE = false;
@@ -138,6 +139,7 @@ pub const Engine = struct {
     previous_cursor_capture: @import("input_controller.zig").CursorCapture = .always,
 
     state: EngineState = .{},
+    exposure_ev: f32 = 0,
 
     // ---
     pipelines: Pipelines,
@@ -331,7 +333,6 @@ pub const Engine = struct {
         const bind_group_final_pass = bind_group_layouts.final_pass.createBindGroup(
             gctx,
             texture_sampler,
-            depth_texture.view_handle,
             first_pass_color_output_texture.view_handle,
             first_pass_normal_output_texture.view_handle,
             ssao_output_texture.view_handle,
@@ -987,7 +988,7 @@ pub const Engine = struct {
                 }
             }
 
-            // forward rendering pass
+            // Geometry pass
             {
                 const color_attachments = [_]wgpu.RenderPassColorAttachment{
                     .{
@@ -1042,7 +1043,6 @@ pub const Engine = struct {
                     pass.release();
                 }
 
-                // TODO: remove duplication with the final pass:
                 const clip_from_view_uniform = engine.gctx.uniformsAllocate(zmath.Mat, 1);
                 const view_from_clip_uniform = engine.gctx.uniformsAllocate(zmath.Mat, 1);
                 const shader_run_time_settings_uniform = engine.gctx.uniformsAllocate(GPU_PostEffectShaderRuntimeSettings, 1);
@@ -1081,26 +1081,14 @@ pub const Engine = struct {
                     pass.release();
                 }
 
-                const clip_from_view_uniform = engine.gctx.uniformsAllocate(zmath.Mat, 1);
-                const view_from_clip_uniform = engine.gctx.uniformsAllocate(zmath.Mat, 1);
-                const shader_run_time_settings_uniform = engine.gctx.uniformsAllocate(GPU_PostEffectShaderRuntimeSettings, 1);
-                shader_run_time_settings_uniform.slice[0] = shader_settings;
-                const frag_size_uniform = engine.gctx.uniformsAllocate(@Vector(2, f32), 1);
-                frag_size_uniform.slice[0] = @Vector(2, f32){ 1.0, 1.0 } / engine.screen_size;
-
+                const final_uniform = gctx.uniformsAllocate(GPU_FinalPassUniform, 1);
+                final_uniform.slice[0] = .{ .settings = shader_settings, .exposure_ev = engine.exposure_ev };
                 if (engine.active_scene) |scene| {
-                    clip_from_view_uniform.slice[0] = scene.camera.clip_from_view;
-                    view_from_clip_uniform.slice[0] = scene.camera.view_from_clip;
+                    final_uniform.slice[0].setLighting(scene.camera.view_from_world_chunked, scene.directional_light.?.params, scene.ambient_light);
                 }
 
-                // render
                 pass.setPipeline(engine.pipelines.screen_quad_pipeline.pipeline_gpu);
-                pass.setBindGroup(0, engine.bind_group_final_pass.wgpu_bind_group, &.{
-                    clip_from_view_uniform.offset,
-                    view_from_clip_uniform.offset,
-                    shader_run_time_settings_uniform.offset,
-                    frag_size_uniform.offset,
-                });
+                pass.setBindGroup(0, engine.bind_group_final_pass.wgpu_bind_group, &.{final_uniform.offset});
                 pass.draw(6, 1, 0, 0);
             }
 
@@ -1310,9 +1298,13 @@ pub const Engine = struct {
                 const time_uniform = engine.gctx.uniformsAllocate(u32, 1);
                 time_uniform.slice[0] = @intFromFloat(engine.time * 1000);
 
+                const view_from_object_uniform = engine.gctx.uniformsAllocate(zmath.Mat, 1);
+                view_from_object_uniform.slice[0] = utils.matMul(scene.camera.view_from_world_chunked, camera_chunk_from_model);
+
                 pass.setBindGroup(0, model.bind_group.wgpu_bind_group, &.{
                     clip_from_object_uniform.offset,
                     time_uniform.offset,
+                    view_from_object_uniform.offset,
                 });
                 pass.setBindGroup(1, engine.bind_group_shadow_map.wgpu_bind_group, &.{
                     light_clip_from_object_array_uniform.offset,
@@ -1443,7 +1435,11 @@ pub const Engine = struct {
                 const time_uniform = engine.gctx.uniformsAllocate(u32, 1);
                 time_uniform.slice[0] = @intFromFloat(engine.time * 1000);
                 pass.setPipeline(engine.pipelines.shadow_map_terrain.pipeline_gpu);
-                pass.setBindGroup(0, model.bind_group.wgpu_bind_group, &.{ clip_uniform.offset, time_uniform.offset });
+                pass.setBindGroup(0, model.bind_group.wgpu_bind_group, &.{
+                    clip_uniform.offset,
+                    time_uniform.offset,
+                    clip_uniform.offset, // Shadow vertices do not use the view matrix.
+                });
                 stats.triangles += getTerrainHeightMapElementsCountForSide(64) - 2;
                 pass.draw(getTerrainHeightMapElementsCountForSide(64), 1, 0, 0);
             },
@@ -1780,7 +1776,6 @@ pub const Engine = struct {
         engine.bind_group_final_pass = engine.bind_group_layouts.final_pass.createBindGroup(
             gctx,
             engine.texture_sampler,
-            engine.depth_texture.view_handle,
             engine.first_pass_color_output_texture.view_handle,
             engine.first_pass_normal_output_texture.view_handle,
             engine.ssao_output_texture.view_handle,

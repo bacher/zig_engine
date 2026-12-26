@@ -1,6 +1,6 @@
 // Shared by mesh, skinned mesh, voxel, height-map, and packed fragment shaders.
 // Texture parameters keep this independent of each pipeline's bind group index.
-fn shadowFactor(
+fn shadowVisibility(
     shadow_texture: texture_depth_2d_array,
     shadow_sampler: sampler_comparison,
     reciprocal_view_depth: f32,
@@ -45,14 +45,13 @@ fn sampleShadowLayer(
 ) -> f32 {
     // Level zero needs no derivatives when neighboring fragments choose
     // different cascades. The receiver matrix already applies the depth bias.
-    let visibility = textureSampleCompareLevel(
+    return textureSampleCompareLevel(
         shadow_texture,
         shadow_sampler,
         shadowClipToUv(light_clip_pos),
         layer,
         light_clip_pos.z / light_clip_pos.w,
     );
-    return 0.5 + 0.5 * visibility;
 }
 
 // Light projections are orthographic, so x/y are already in clip-space bounds.

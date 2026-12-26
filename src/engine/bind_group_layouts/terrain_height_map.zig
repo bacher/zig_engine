@@ -68,6 +68,8 @@ pub const TerrainHeightMapBindGroupLayout = struct {
                 true,
                 0,
             ),
+            // view from object matrix used for face normals
+            zgpu.bufferEntry(7, .{ .vertex = true }, .uniform, true, @sizeOf(zmath.Mat)),
         });
 
         return .{
@@ -135,6 +137,12 @@ pub const TerrainHeightMapBindGroupLayout = struct {
                     .buffer_handle = gctx.uniforms.buffer,
                     .offset = 0,
                     .size = @sizeOf(u32),
+                },
+                .{
+                    .binding = 7,
+                    .buffer_handle = gctx.uniforms.buffer,
+                    .offset = 0,
+                    .size = @sizeOf(zmath.Mat),
                 },
             },
         );

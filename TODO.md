@@ -8,6 +8,7 @@
 - [x] Rename BindGroupDefinition into BindGroupLayouts
 - [x] Move BindGroupLayouts initialization into layouts file (instead of engine.zig)
 
+- [ ] Evaluate LDR sky brightness and independent sky exposure in outdoor views and when looking outdoors from interiors. Review window box exposure as a lower-priority follow-up.
 - [ ] Add multiple point and spot lights alongside at most one directional light; implement light accumulation and per-light shadow allocation (deferred; see [lighting plan](docs/rendering.md#lighting-contract-and-extension-plan)).
 
 - [ ] Complete global voxel GPU memory budgets, fragmentation/pressure recovery, and growth/eviction validation (local construction-layer capacity preflight and oversized-chunk handling already exist; see [voxel follow-ups](docs/voxel-world.md#deferred-capacity-and-lifetime-work)).

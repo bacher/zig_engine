@@ -41,6 +41,7 @@ pub const Scene = struct {
     is_drawing: bool = false,
     /// Configure before drawing. Future point/spot lights will have separate collections.
     directional_light: ?DirectionalLight = null,
+    ambient_light: light_module.AmbientLight = .{},
     skybox_object: ?*GameObject,
     space_tree: *VisibilityIndex(GameObject),
     voxel_grid: *VoxelGrid,

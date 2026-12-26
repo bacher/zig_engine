@@ -548,23 +548,18 @@ fn inspect(data: []const u8, caster_depth_scale: f32) !void {
             try std.testing.expectEqual(resource, colorAt(data, case, 0.25, 0.7));
             continue;
         }
-        const shaded = colorAt(data, case, 0.25, 0.7);
-        const shaded_linear = linearColor(data, @backingInt(case), pixel(0.25, 0.7));
-        for (left_linear[0..3], shaded_linear[0..3]) |full_light, actual| {
-            try std.testing.expectApproxEqAbs(@as(f32, full_light) * srgbToLinear(0.5), @as(f32, actual), 0.001);
-        }
-        try std.testing.expectEqual(resource[3], shaded[3]);
+        const shaded = linearColor(data, @backingInt(case), pixel(0.25, 0.7));
+        try std.testing.expectEqual(left_linear[0..3].*, shaded[0..3].*);
+        try std.testing.expectEqual(@as(f16, 0), shaded[3]);
         try std.testing.expectEqual(lit, colorAt(data, case, 0.75, 0.7));
     }
     for (transition_probes, cases.len..) |probe, index| {
         errdefer std.debug.print("Shadow transition layer={d} depth={d} expected weight={d}\n", .{ probe.layer, probe.view_depth, probe.expected_weight });
-        const factors = [2]f32{ 0.5 + 0.5 * probe.expected_weight, if (probe.layer == 0) 1 else 1 - 0.5 * probe.expected_weight };
-        for ([_]f32{ 0.25, 0.75 }, [2][4]f16{ left_linear, right_linear }, factors) |x, full_light, factor| {
+        const visibility = [2]f32{ probe.expected_weight, if (probe.layer == 0) 1 else 1 - probe.expected_weight };
+        for ([_]f32{ 0.25, 0.75 }, [2][4]f16{ left_linear, right_linear }, visibility) |x, full_light, factor| {
             const actual = linearColor(data, index, pixel(x, 0.7));
-            for (actual[0..3], full_light[0..3]) |channel, unshadowed| {
-                try std.testing.expectApproxEqAbs(@as(f32, unshadowed) * srgbToLinear(factor), @as(f32, channel), 0.001);
-            }
-            try std.testing.expectEqual(full_light[3], actual[3]);
+            try std.testing.expectEqual(full_light[0..3].*, actual[0..3].*);
+            try std.testing.expectApproxEqAbs(factor, @as(f32, actual[3]), 0.001);
         }
     }
     for ([_]Case{ .packaging_front, .packaging_inside }) |case| {

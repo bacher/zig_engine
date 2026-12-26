@@ -11,7 +11,7 @@ const terrain_pipeline = @import("pipelines/terrain_height_map_pipeline.zig");
 const custom_readback = @import("custom_block_readback.zig");
 const material_readback = @import("material_readback.zig");
 
-test "GPU color textures, cube mipmaps and final SSAO composite use linear RGB" {
+test "GPU deferred lighting, exposure, SSAO and texture mips produce the expected SDR pixels" {
     var uncaptured: ValidationResponse = .{};
     var validation: ValidationResponse = .{};
     var mapping: coordinate_readback.MapResponse = .{};
