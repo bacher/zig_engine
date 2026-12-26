@@ -3,6 +3,7 @@ const GPU_Mat = @import("gpu_types.zig").GPU_Mat;
 const std = @import("std");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
+const camera_depth = @import("camera_depth.zig");
 const zmath = @import("zmath");
 const Camera = @import("camera.zig").Camera;
 const WorldLayout = @import("world_layout.zig").WorldLayout;
@@ -117,14 +118,16 @@ pub fn overlayInstance(camera: *const Camera, overlay: Overlay, viewport: @Vecto
 }
 
 pub fn createPipeline(gctx: *zgpu.GraphicsContext, layout: BindGroupLayout, format: wgpu.TextureFormat) Pipeline {
-    return createDepthPipeline(gctx, layout, format, .greater_equal);
+    return createDepthPipeline(gctx, layout, format, .visible);
 }
 
 pub fn createOccludedPipeline(gctx: *zgpu.GraphicsContext, layout: BindGroupLayout, format: wgpu.TextureFormat) Pipeline {
-    return createDepthPipeline(gctx, layout, format, .less);
+    return createDepthPipeline(gctx, layout, format, .hidden);
 }
 
-fn createDepthPipeline(gctx: *zgpu.GraphicsContext, bindings: BindGroupLayout, format: wgpu.TextureFormat, compare: wgpu.CompareFunction) Pipeline {
+const Mode = enum { visible, hidden };
+
+fn createDepthPipeline(gctx: *zgpu.GraphicsContext, bindings: BindGroupLayout, format: wgpu.TextureFormat, mode: Mode) Pipeline {
     const layout = gctx.createPipelineLayout(&.{bindings.bind_group_layout_handle});
     defer gctx.releaseResource(layout);
     const module = zgpu.createWgslShaderModule(gctx.device, shader, "block_outline");
@@ -133,15 +136,14 @@ fn createDepthPipeline(gctx: *zgpu.GraphicsContext, bindings: BindGroupLayout, f
         .color = .{ .src_factor = .src_alpha, .dst_factor = .one_minus_src_alpha, .operation = .add },
         .alpha = .{ .src_factor = .one, .dst_factor = .one_minus_src_alpha, .operation = .add },
     } }};
-    const constants = [_]wgpu.ConstantEntry{.{ .key = "opacity_scale", .value = if (compare == .less) 0.3 else 1 }};
+    const constants = [_]wgpu.ConstantEntry{.{ .key = "opacity_scale", .value = if (mode == .hidden) 0.3 else 1 }};
     const handle = gctx.createRenderPipeline(layout, .{
         .label = "block_outline",
         .primitive = .{ .topology = .triangle_list, .cull_mode = .none },
-        .depth_stencil = &.{
-            .format = .depth32_float,
-            .depth_write_enabled = false,
-            .depth_compare = compare,
-            // Fragment depth follows the target surface under the expanded stroke.
+        // Fragment depth follows the target surface under the expanded stroke.
+        .depth_stencil = switch (mode) {
+            .visible => &camera_depth.visible_overlay,
+            .hidden => &camera_depth.hidden_overlay,
         },
         .vertex = .{ .module = module, .entry_point = "vs" },
         .fragment = &.{ .module = module, .entry_point = "fs", .targets = &targets, .target_count = targets.len, .constants = &constants, .constant_count = constants.len },

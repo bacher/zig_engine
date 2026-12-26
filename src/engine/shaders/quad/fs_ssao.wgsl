@@ -39,6 +39,8 @@ fn clipSpaceToUv(clip_space_xy_pos: vec2f) -> vec2f {
     return clip_space_xy_pos * vec2f(0.5, -0.5) + 0.5;
 }
 
+// The camera depth clear value in projection.zig is zero. It represents infinity,
+// so callers skip zero before dividing by the reconstructed homogeneous w.
 fn reconstructViewSpacePosition(clip_space_xy_pos: vec2f, depth: f32) -> vec3f {
     var view_space_pos = view_from_clip * vec4f(clip_space_xy_pos, depth, 1.0);
     view_space_pos = view_space_pos / view_space_pos.w;

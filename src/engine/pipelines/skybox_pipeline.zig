@@ -1,5 +1,6 @@
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
+const camera_depth = @import("../camera_depth.zig");
 
 const wgsl_vs = @embedFile("../shaders/skybox/vs.wgsl");
 const wgsl_fs = @embedFile("../shaders/skybox/fs.wgsl");
@@ -58,7 +59,7 @@ pub fn createSkyboxPipeline(
         // Even though skybox does not have depth, we need to declare it to avoid
         // incompatibility with [RenderPassEncoder] format.
         .depth_stencil = &wgpu.DepthStencilState{
-            .format = .depth32_float,
+            .format = camera_depth.format,
             .depth_write_enabled = false,
             .depth_compare = .always,
         },

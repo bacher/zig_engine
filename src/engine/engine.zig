@@ -5,6 +5,7 @@ const GPU_ChunkTransform = @import("chunk_transform.zig").GPU_ChunkTransform;
 const math = std.math;
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
+const projection = @import("projection.zig");
 const zglfw = @import("zglfw");
 const zmath = @import("zmath");
 const zstbi = @import("zstbi");
@@ -887,7 +888,7 @@ pub const Engine = struct {
                             .view = shadow_map_view,
                             .depth_load_op = .clear,
                             .depth_store_op = .store,
-                            .depth_clear_value = 1.0,
+                            .depth_clear_value = ShadowMapTexture.clear_depth,
                         };
 
                         const shadow_map_render_pass_info = wgpu.RenderPassDescriptor{
@@ -1004,7 +1005,7 @@ pub const Engine = struct {
                     .view = engine.depth_texture.view,
                     .depth_load_op = .clear,
                     .depth_store_op = .store,
-                    .depth_clear_value = 0.0,
+                    .depth_clear_value = projection.camera_depth.clear,
                 };
                 const render_pass_info = wgpu.RenderPassDescriptor{
                     .color_attachments = &color_attachments,
@@ -1069,12 +1070,6 @@ pub const Engine = struct {
                     .load_op = .clear,
                     .store_op = .store,
                 }};
-                // const depth_attachment = wgpu.RenderPassDepthStencilAttachment{
-                //     .view = engine.depth_texture.view,
-                //     .depth_load_op = .clear,
-                //     .depth_store_op = .store,
-                //     .depth_clear_value = 0.0,
-                // };
                 const render_pass_info = wgpu.RenderPassDescriptor{
                     .color_attachments = &color_attachments,
                     .color_attachment_count = color_attachments.len,
@@ -1173,7 +1168,7 @@ pub const Engine = struct {
                     .depth_stencil_attachment = &.{
                         .view = engine.depth_texture.view,
                         .depth_load_op = .clear,
-                        .depth_clear_value = 0,
+                        .depth_clear_value = projection.camera_depth.clear,
                         .depth_store_op = .discard,
                     },
                 });

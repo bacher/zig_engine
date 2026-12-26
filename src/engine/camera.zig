@@ -179,12 +179,12 @@ test "infinite reversed Z preserves distant depth and finite cascade slices" {
         const clip = utils.matApply(camera.clip_from_view, .{ 0, 0, -distance, 1 });
         const depth = clip[2] / clip[3];
         try std.testing.expectEqual(@as(f32, projection.near) / distance, depth);
-        try std.testing.expect(depth > 0 and depth < previous);
+        try std.testing.expect(depth > projection.camera_depth.clear and depth < previous);
         previous = depth;
         const view = utils.matApply(camera.view_from_clip, .{ 0, 0, depth, 1 });
         try std.testing.expectApproxEqRel(-distance, view[2] / view[3], 1e-5);
     }
-    const sky = utils.matApply(camera.view_from_clip, .{ 0, 0, 0, 1 });
+    const sky = utils.matApply(camera.view_from_clip, .{ 0, 0, projection.camera_depth.clear, 1 });
     try std.testing.expectEqual(@as(f32, 0), sky[3]);
     const corners = camera.getChunkFrustumCorners(50, 200);
     try std.testing.expectApproxEqAbs(@as(f32, 50), corners[0][1], 0.001);
