@@ -564,15 +564,25 @@ fn checkDebugShadowPipelines(engine: *Engine, scene: *Scene) !void {
     try std.testing.expect(scene.shadow_debug_pipelines == null);
     try std.testing.expectEqualDeep(baseline, counts(gctx));
 
+    controls.pending.culling = .back;
+    try scene.applyShadowDebug();
+    const culled = scene.shadow_debug_pipelines.?.shadow_map.pipeline_handle;
+    const override_count = 5 + @import("packed_renderer.zig").category_count;
+    try std.testing.expectEqual(live + override_count, gctx.render_pipeline_pool.pool.liveHandleCount());
+    try scene.applyShadowDebug();
+    try std.testing.expectEqual(culled, scene.shadow_debug_pipelines.?.shadow_map.pipeline_handle);
+
     controls.pending.disabled = true;
     try scene.applyShadowDebug();
     try std.testing.expectEqual(@as(f32, 0), controls.applied.hardwareSlope());
+    try std.testing.expectEqual(.back, controls.applied.culling);
+    try std.testing.expect(!gctx.isResourceValid(culled));
     const disabled = scene.shadow_debug_pipelines.?.shadow_map.pipeline_handle;
-    const override_count = 5 + @import("packed_renderer.zig").category_count;
     try std.testing.expectEqual(live + override_count, gctx.render_pipeline_pool.pool.liveHandleCount());
 
     controls.pending.disabled = false;
     controls.pending.slope_scale = 1.5;
+    controls.pending.culling = .front;
     try scene.applyShadowDebug();
     const tuned = scene.shadow_debug_pipelines.?.shadow_map.pipeline_handle;
     try std.testing.expect(!gctx.isResourceValid(disabled));
@@ -587,6 +597,7 @@ fn checkDebugShadowPipelines(engine: *Engine, scene: *Scene) !void {
     controls.pending = .{};
     try scene.applyShadowDebug();
     try std.testing.expectEqualDeep(controls.pending, controls.applied);
+    try std.testing.expectEqual(.default, controls.applied.culling);
     try std.testing.expect(scene.shadow_debug_pipelines == null);
     try std.testing.expect(!gctx.isResourceValid(tuned));
     try std.testing.expectEqualDeep(baseline, counts(gctx));

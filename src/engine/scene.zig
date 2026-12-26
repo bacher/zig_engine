@@ -191,9 +191,12 @@ pub const Scene = struct {
             errdefer controls.apply_failed = true;
             const pending = controls.pending;
             if (!pending.valid()) return error.InvalidDebugShadowSettings;
-            if (pending.hardwareSlope() != controls.applied.hardwareSlope()) {
+            if (pending.hardwareSlope() != controls.applied.hardwareSlope() or pending.culling != controls.applied.culling) {
                 const previous = scene.shadow_debug_pipelines;
-                scene.shadow_debug_pipelines = if (pending.hardwareSlope() == shadow_debug.default_slope_scale) null else try ShadowDebugPipelines.init(scene, pending.hardwareSlope());
+                scene.shadow_debug_pipelines = if (pending.hardwareSlope() == shadow_debug.default_slope_scale and pending.culling == .default)
+                    null
+                else
+                    try ShadowDebugPipelines.init(scene, pending);
                 if (previous) |pipelines| pipelines.deinit(scene.engine.gctx);
             }
             controls.applied = pending;

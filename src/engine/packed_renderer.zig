@@ -168,7 +168,7 @@ pub const Renderer = struct {
         for (entry_points, 0..) |entry, i| {
             pipelines[i] = gctx.createRenderPipeline(pipeline_layout, .{ .label = "packed cargo", .primitive = batchPrimitive(i), .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater }, .vertex = .{ .module = module, .entry_point = entry }, .fragment = &.{ .module = module, .entry_point = "main", .targets = &targets, .target_count = targets.len } });
         }
-        const shadows = createShadowPipelines(gctx, layouts, layout, shadow_source, &@import("textures/shadow_map_texture.zig").ShadowMapTexture.depth_stencil);
+        const shadows = createShadowPipelines(gctx, layouts, layout, shadow_source, &@import("textures/shadow_map_texture.zig").ShadowMapTexture.depth_stencil, null);
         var result: Renderer = .{ .allocator = allocator, .sources = .init(allocator), .chunk_buffer = gctx.createBuffer(.{ .label = "packed source chunks", .usage = .{ .storage = true, .copy_dst = true }, .size = 16 }), .faces = .init(gctx), .models = .init(gctx), .packaging = .init(gctx), .pallets = .init(gctx), .markers = .init(gctx), .containers = .init(gctx), .layout = layout, .binding = undefined, .pipelines = pipelines, .shadow_pipelines = shadows };
         result.binding = result.createBinding(gctx);
         return result;
@@ -178,7 +178,7 @@ pub const Renderer = struct {
         return .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = if (i == 2) .none else .back };
     }
 
-    fn createShadowPipelines(gctx: *zgpu.GraphicsContext, layouts: *const BindGroupLayouts, geometry_layout: zgpu.BindGroupLayoutHandle, source: [:0]const u8, depth_stencil: *const wgpu.DepthStencilState) [category_count]zgpu.RenderPipelineHandle {
+    fn createShadowPipelines(gctx: *zgpu.GraphicsContext, layouts: *const BindGroupLayouts, geometry_layout: zgpu.BindGroupLayoutHandle, source: [:0]const u8, depth_stencil: *const wgpu.DepthStencilState, cull_override: ?wgpu.CullMode) [category_count]zgpu.RenderPipelineHandle {
         // The atlas and geometry are the only bindings after the scene group.
         const layout = gctx.createPipelineLayout(&.{ layouts.scene.bind_group_layout_handle, layouts.regular.bind_group_layout_handle, geometry_layout });
         defer gctx.releaseResource(layout);
@@ -187,15 +187,19 @@ pub const Renderer = struct {
         const fragment = wgpu.FragmentState{ .module = module, .entry_point = "main" };
         var pipelines: [category_count]zgpu.RenderPipelineHandle = undefined;
         for (entry_points, &pipelines, 0..) |entry, *pipeline, i| {
-            pipeline.* = gctx.createRenderPipeline(layout, .{ .label = "packed cargo shadow", .primitive = batchPrimitive(i), .depth_stencil = depth_stencil, .vertex = .{ .module = module, .entry_point = entry }, .fragment = if (i == 0) null else &fragment });
+            var primitive = batchPrimitive(i);
+            if (comptime @import("shadow_debug.zig").enabled) {
+                if (cull_override) |mode| primitive.cull_mode = mode;
+            }
+            pipeline.* = gctx.createRenderPipeline(layout, .{ .label = "packed cargo shadow", .primitive = primitive, .depth_stencil = depth_stencil, .vertex = .{ .module = module, .entry_point = entry }, .fragment = if (i == 0) null else &fragment });
         }
         return pipelines;
     }
 
-    pub fn createDebugShadowPipelines(self: *const Renderer, gctx: *zgpu.GraphicsContext, layouts: *const BindGroupLayouts, world: *const WorldLayout, depth_stencil: *const wgpu.DepthStencilState) ![category_count]zgpu.RenderPipelineHandle {
+    pub fn createDebugShadowPipelines(self: *const Renderer, gctx: *zgpu.GraphicsContext, layouts: *const BindGroupLayouts, world: *const WorldLayout, depth_stencil: *const wgpu.DepthStencilState, cull_override: ?wgpu.CullMode) ![category_count]zgpu.RenderPipelineHandle {
         const source = try world.shaderSource(self.allocator, shadow_shader);
         defer self.allocator.free(source);
-        return createShadowPipelines(gctx, layouts, self.layout, source, depth_stencil);
+        return createShadowPipelines(gctx, layouts, self.layout, source, depth_stencil, cull_override);
     }
 
     fn createBinding(self: *Renderer, gctx: *zgpu.GraphicsContext) zgpu.BindGroupHandle {

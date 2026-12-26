@@ -167,6 +167,10 @@ fn drawShadowDebug(scene: *@import("scene.zig").Scene) void {
     _ = zgui.sliderFloat("Slope scale", .{ .v = &pending.slope_scale, .min = 0, .max = 4 });
     _ = zgui.sliderFloat("Maximum slope bias (texels)", .{ .v = &pending.max_slope_texels, .min = 1, .max = 8 });
     _ = zgui.checkbox("Disable both biases", .{ .v = &pending.disabled });
+    var culling: i32 = @backingInt(pending.culling);
+    if (zgui.combo("Shadow culling", .{ .current_item = &culling, .items_separated_by_zeros = "Default\x00Back faces\x00Front faces\x00None\x00" })) {
+        pending.culling = @fromBackingInt(@intCast(culling));
+    }
     if (zgui.button("Apply shadow bias", .{})) scene.applyShadowDebug() catch {};
     zgui.sameLine(.{});
     if (zgui.button("Reset shadow defaults", .{})) {

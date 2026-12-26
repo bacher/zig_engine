@@ -11,14 +11,15 @@ pub fn createShadowMapSkinnedPipeline(
     bind_group_layouts: *const BindGroupLayouts,
     wgsl_vs: [:0]const u8,
 ) Pipeline {
-    return createWithDepth(gctx, bind_group_layouts, wgsl_vs, &@import("../textures/shadow_map_texture.zig").ShadowMapTexture.depth_stencil);
+    return createWithRasterState(gctx, bind_group_layouts, wgsl_vs, &@import("../textures/shadow_map_texture.zig").ShadowMapTexture.depth_stencil, null);
 }
 
-pub fn createWithDepth(
+pub fn createWithRasterState(
     gctx: *zgpu.GraphicsContext,
     bind_group_layouts: *const BindGroupLayouts,
     wgsl_vs: [:0]const u8,
     depth_stencil: *const wgpu.DepthStencilState,
+    cull_override: ?wgpu.CullMode,
 ) Pipeline {
     const pipeline_layout_handle = gctx.createPipelineLayout(&.{
         bind_group_layouts.scene.bind_group_layout_handle,
@@ -54,7 +55,7 @@ pub fn createWithDepth(
         .label = "shadow_map_skinned_pipeline",
         .primitive = wgpu.PrimitiveState{
             .front_face = .ccw,
-            .cull_mode = .back,
+            .cull_mode = cull_override orelse .back,
             .topology = .triangle_list,
         },
         .depth_stencil = depth_stencil,

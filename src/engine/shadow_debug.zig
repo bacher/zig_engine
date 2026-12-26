@@ -15,11 +15,14 @@ pub const Visualization = enum(u2) {
     }
 };
 
+pub const Culling = enum(u2) { default, back, front, none };
+
 pub const Settings = struct {
     receiver_texels: f32 = default_receiver_texels,
     slope_scale: f32 = default_slope_scale,
     max_slope_texels: f32 = default_max_slope_texels,
     disabled: bool = false,
+    culling: Culling = .default,
 
     pub fn hardwareSlope(self: Settings) f32 {
         return if (self.disabled) 0 else self.slope_scale;

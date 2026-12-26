@@ -401,7 +401,9 @@ In the Debug voxel app, press **F3** during gameplay to release the mouse for th
 
 Open **Shadow bias** in the existing **Debug** window. Set the receiver offset, slope scale, and slope cap, then click **Apply shadow bias** to compare the next frame. The slope cap accepts 1–8 texels. **Disable both biases** sets the receiver and slope offsets to zero when applied. **Reset shadow defaults** restores 0.25 receiver texels, slope scale 1, and a 2-texel cap. The window lists texel width and both bias distances in metres for each layer. Light azimuth and elevation update the scene light as you drag.
 
-**Cascades** colors the shadow-receiving geometry green, orange, and blue from nearest to farthest, with the same transitions and fade as lighting. **Shadow factor** shows the actual sampled attenuation in grayscale before material color and SSAO. An applied nondefault slope scale replaces one set of the active scene's caster pipelines. Reset returns to the shared default pipelines. The controls, shader visualization, and demo option are compiled only in Debug builds.
+**Shadow culling** applies to every shadow caster after you click **Apply shadow bias**. **Default** uses each caster's usual setting, including double-sided packed packaging. **Back faces** and **Front faces** discard the named faces. **None** renders both sides. This setting works with or without bias. **Reset shadow defaults** restores **Default**.
+
+**Cascades** colors the shadow-receiving geometry green, orange, and blue from nearest to farthest, with the same transitions and fade as lighting. **Shadow factor** shows the actual sampled attenuation in grayscale before material color and SSAO. An applied nondefault slope scale or culling mode replaces one set of the active scene's caster pipelines. Reset returns to the shared default pipelines. The controls, shader visualization, and demo option are compiled only in Debug builds.
 
 ## Lighting contract and extension plan
 
