@@ -21,14 +21,21 @@ const utils = @import("engine").utils;
 const world_math = @import("engine").world_math;
 const zgui_utils = @import("engine").zgui_utils;
 
+const debug_cursor_enabled = @import("builtin").mode == .debug;
+
 const Game = struct {
     allocator: std.mem.Allocator,
     menu_open: bool = false,
+    debug_cursor: if (debug_cursor_enabled) bool else void = if (debug_cursor_enabled) false else {},
     saved_game_objects: std.StringHashMapUnmanaged(*GameObject) = .empty,
     saved_game_object_groups: std.StringHashMapUnmanaged(*GameObjectGroup) = .empty,
 
     fn setMenuOpen(game: *Game, engine: *Engine, open: bool) void {
         game.menu_open = open;
+        if (comptime debug_cursor_enabled) {
+            game.debug_cursor = false;
+            engine.debug_panels_interactive = open;
+        }
         engine.setPaused(open);
         engine.setGameplayInputBlocked(open);
     }
@@ -318,10 +325,63 @@ fn onUpdate(engine: *Engine, game_opaque: *anyopaque) void {
 }
 
 fn onUIKeyPress(engine: *Engine, params: @import("engine").KeyParams, game_opaque: *anyopaque) bool {
-    if (params.key != .escape or !engine.input_controller.focused) return false;
+    if (!engine.input_controller.focused) return false;
     const game: *Game = @ptrCast(@alignCast(game_opaque));
+    if (comptime debug_cursor_enabled) {
+        if (game.debug_cursor) {
+            if (params.key == .F3 or params.key == .escape) {
+                game.debug_cursor = false;
+                engine.debug_panels_interactive = false;
+                engine.setGameplayInputBlocked(false);
+            }
+            return true;
+        }
+        if (params.key == .F3) {
+            if (!engine.paused and !engine.gameplay_input_blocked) {
+                game.debug_cursor = true;
+                engine.debug_panels_interactive = true;
+                engine.setGameplayInputBlocked(true);
+            }
+            return true;
+        }
+    }
+    if (params.key != .escape) return false;
     game.setMenuOpen(engine, !game.menu_open);
     return true;
+}
+
+test "demo debug cursor and Escape menu have independent pause behavior" {
+    var engine: Engine = undefined;
+    var input: @TypeOf(engine.input_controller.*) = undefined;
+    input.cursor_capture = .always;
+    input.focused = true;
+    engine.input_controller = &input;
+    engine.paused = false;
+    engine.gameplay_input_blocked = false;
+    var game: Game = .{ .allocator = std.testing.allocator };
+    engine.callbacks = .{ .argument = &game, .onUpdate = null, .onRender = null };
+    const toggle: @import("engine").KeyParams = .{ .key = .F3, .mods = .{} };
+    const escape: @import("engine").KeyParams = .{ .key = .escape, .mods = .{} };
+    if (comptime debug_cursor_enabled) {
+        try std.testing.expect(onUIKeyPress(&engine, toggle, &game));
+        try std.testing.expect(engine.debug_panels_interactive and engine.gameplay_input_blocked);
+        try std.testing.expect(!game.menu_open and !engine.paused);
+        try std.testing.expectEqual(.never, input.cursor_capture);
+        try std.testing.expect(onUIKeyPress(&engine, .{ .key = .e, .mods = .{ .control = true } }, &game));
+        try std.testing.expect(onUIKeyPress(&engine, escape, &game));
+        try std.testing.expect(!engine.debug_panels_interactive and !engine.gameplay_input_blocked);
+        try std.testing.expect(!game.menu_open and !engine.paused);
+        try std.testing.expectEqual(.always, input.cursor_capture);
+    } else try std.testing.expect(!onUIKeyPress(&engine, toggle, &game));
+
+    try std.testing.expect(onUIKeyPress(&engine, escape, &game));
+    try std.testing.expect(game.menu_open and engine.paused and engine.gameplay_input_blocked);
+    try std.testing.expectEqual(debug_cursor_enabled, onUIKeyPress(&engine, toggle, &game));
+    try std.testing.expect(game.menu_open and engine.paused and engine.gameplay_input_blocked);
+    if (comptime debug_cursor_enabled) try std.testing.expect(engine.debug_panels_interactive and !game.debug_cursor);
+    try std.testing.expect(onUIKeyPress(&engine, escape, &game));
+    try std.testing.expect(!game.menu_open and !engine.paused and !engine.gameplay_input_blocked);
+    try std.testing.expectEqual(.always, input.cursor_capture);
 }
 
 fn onRender(engine: *Engine, pass: wgpu.RenderPassEncoder, game_opaque: *anyopaque) void {
@@ -336,7 +396,7 @@ fn onRender(engine: *Engine, pass: wgpu.RenderPassEncoder, game_opaque: *anyopaq
     });
     const scale = zgui.getStyle().font_scale_dpi;
     zgui.setNextWindowPos(.{ .x = screen[0] / 2, .y = screen[1] / 2, .pivot_x = 0.5, .pivot_y = 0.5 });
-    zgui.setNextWindowFocus();
+    if (comptime !debug_cursor_enabled) zgui.setNextWindowFocus();
     _ = zgui.begin("Demo menu", .{ .flags = .{
         .always_auto_resize = true,
         .no_title_bar = true,

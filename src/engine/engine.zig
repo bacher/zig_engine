@@ -60,8 +60,10 @@ const GameObject = @import("./game_object.zig").GameObject;
 const xRotate = @import("./game_object.zig").xRotate;
 const DirectionalLight = @import("./light.zig").DirectionalLight;
 const DirectionalLightCascade = @import("./light.zig").DirectionalLightCascade;
+const default_directional_light = @import("./light.zig").default_directional_light;
 const GPU_SceneShaderRuntimeSettings = @import("./bind_group_layouts/scene.zig").GPU_SceneShaderRuntimeSettings;
-const GPU_PostEffectShaderRuntimeSettings = @import("./bind_group_layouts/_types.zig").GPU_PostEffectShaderRuntimeSettings;
+const post_effect = @import("./bind_group_layouts/_types.zig");
+const GPU_PostEffectShaderRuntimeSettings = post_effect.GPU_PostEffectShaderRuntimeSettings;
 const GPU_FinalPassUniform = @import("./bind_group_layouts/final_pass.zig").GPU_FinalPassUniform;
 const zgui_utils = @import("./zgui_utils.zig");
 
@@ -72,8 +74,10 @@ const GraphicsContextState = @typeInfo(@TypeOf(zgpu.GraphicsContext.present)).@"
 
 const EngineState = struct {
     ssao_enabled: bool = true,
-    debug_ssao_enabled: bool = false,
     ssao_blur_enabled: bool = true,
+    ssao_strength: f32 = 1,
+    lighting_view: post_effect.LightingView = .final,
+    tone_mapper: post_effect.ToneMapper = .pbr_neutral,
 };
 
 const EngineInitOptions = struct {
@@ -127,6 +131,8 @@ pub const Engine = struct {
     aspect_ratio: f32,
     window_context: WindowContext,
     zgui: bool = false,
+    /// Set by the application while its current UI permits diagnostic input.
+    debug_panels_interactive: bool = false,
     callbacks: Callbacks,
     content_dir: []const u8,
     clock_start: std.Io.Timestamp,
@@ -513,22 +519,22 @@ pub const Engine = struct {
         if (engine.gameplay_input_blocked) return;
         switch (key_params.key) {
             .e => if (key_params.mods.control) {
-                if (engine.state.debug_ssao_enabled) {
+                if (engine.state.lighting_view == .ambient_occlusion) {
                     engine.state.ssao_enabled = true;
-                    engine.state.debug_ssao_enabled = false;
+                    engine.state.lighting_view = .final;
                 } else {
                     engine.state.ssao_enabled = !engine.state.ssao_enabled;
                 }
                 std.debug.print("SSAO = {}\n", .{engine.state.ssao_enabled});
             },
             .r => if (key_params.mods.control) {
-                if (!engine.state.debug_ssao_enabled) {
+                if (engine.state.lighting_view != .ambient_occlusion) {
                     engine.state.ssao_enabled = true;
-                    engine.state.debug_ssao_enabled = true;
+                    engine.state.lighting_view = .ambient_occlusion;
                 } else {
-                    engine.state.debug_ssao_enabled = false;
+                    engine.state.lighting_view = .final;
                 }
-                std.debug.print("Debug SSAO = {}\n", .{engine.state.debug_ssao_enabled});
+                std.debug.print("Debug SSAO = {}\n", .{engine.state.lighting_view == .ambient_occlusion});
             },
             .b => if (key_params.mods.control) {
                 engine.state.ssao_blur_enabled = !engine.state.ssao_blur_enabled;
@@ -539,6 +545,15 @@ pub const Engine = struct {
 
         if (engine.callbacks.onKeyPress) |callback| {
             callback(engine, key_params, engine.callbacks.argument);
+        }
+    }
+
+    pub fn resetLighting(engine: *Engine) void {
+        engine.state = .{};
+        engine.exposure_ev = 0;
+        if (engine.active_scene) |scene| {
+            if (scene.directional_light) |*sun| sun.params = default_directional_light;
+            scene.ambient_light = .{};
         }
     }
 
@@ -867,8 +882,9 @@ pub const Engine = struct {
 
             const shader_settings = GPU_PostEffectShaderRuntimeSettings{
                 .ssao_enabled = engine.state.ssao_enabled,
-                .debug_ssao_enabled = engine.state.debug_ssao_enabled,
                 .ssao_blur_enabled = engine.state.ssao_blur_enabled,
+                .lighting_view = engine.state.lighting_view,
+                .tone_mapper = engine.state.tone_mapper,
             };
 
             // shadow map pass
@@ -1082,7 +1098,11 @@ pub const Engine = struct {
                 }
 
                 const final_uniform = gctx.uniformsAllocate(GPU_FinalPassUniform, 1);
-                final_uniform.slice[0] = .{ .settings = shader_settings, .exposure_ev = engine.exposure_ev };
+                final_uniform.slice[0] = .{
+                    .settings = shader_settings,
+                    .exposure_ev = engine.exposure_ev,
+                    .ssao_strength = engine.state.ssao_strength,
+                };
                 if (engine.active_scene) |scene| {
                     final_uniform.slice[0].setLighting(scene.camera.view_from_world_chunked, scene.directional_light.?.params, scene.ambient_light);
                 }
@@ -1185,7 +1205,7 @@ pub const Engine = struct {
 
                 if (engine.zgui) {
                     zgui_utils.beginFrame(engine.window_context.window);
-                    zgui_utils.drawDebugWindow(engine);
+                    zgui_utils.drawDiagnostics(engine);
                 }
 
                 onRender(engine, pass, engine.callbacks.argument);
@@ -2025,9 +2045,9 @@ test "SSAO debug shortcuts require Ctrl and Ctrl E exits the debug view" {
     Engine.onKeyPress(&engine, .{ .key = .e, .mods = .{ .control = true } });
     try std.testing.expect(!engine.state.ssao_enabled);
     Engine.onKeyPress(&engine, .{ .key = .r, .mods = .{ .control = true } });
-    try std.testing.expect(engine.state.ssao_enabled and engine.state.debug_ssao_enabled);
+    try std.testing.expect(engine.state.ssao_enabled and engine.state.lighting_view == .ambient_occlusion);
     Engine.onKeyPress(&engine, .{ .key = .e, .mods = .{ .control = true } });
-    try std.testing.expect(engine.state.ssao_enabled and !engine.state.debug_ssao_enabled);
+    try std.testing.expect(engine.state.ssao_enabled and engine.state.lighting_view == .final);
 }
 
 fn slowOperation() void {

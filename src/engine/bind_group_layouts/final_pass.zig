@@ -12,9 +12,9 @@ pub const GPU_FinalPassUniform = extern struct {
     world_up: [3]f32 align(16) = .{ 0, 0, 1 },
     exposure_ev: f32 = 0,
     sun_color: [3]f32 align(16) = @splat(0),
-    settings: GPU_PostEffectShaderRuntimeSettings,
+    settings: GPU_PostEffectShaderRuntimeSettings = .{},
     ambient_sky: [3]f32 align(16) = @splat(0),
-    _sky_pad: f32 = 0,
+    ssao_strength: f32 = 1,
     ambient_ground: [3]f32 align(16) = @splat(0),
     _ground_pad: f32 = 0,
 
@@ -33,14 +33,16 @@ pub const GPU_FinalPassUniform = extern struct {
         self.world_up = .{ up[0], up[1], up[2] };
         self.sun_color = sun.color[0..3].*;
         self.sun_intensity = sun.intensity;
-        self.ambient_sky = ambient.sky;
-        self.ambient_ground = ambient.ground;
+        for (&self.ambient_sky, ambient.sky) |*result, color| result.* = color * ambient.sky_intensity;
+        for (&self.ambient_ground, ambient.ground) |*result, color| result.* = color * ambient.ground_intensity;
     }
 };
 
 comptime {
     if (@sizeOf(GPU_FinalPassUniform) != 80 or @alignOf(GPU_FinalPassUniform) != 16)
         @compileError("Final pass uniform does not match its WGSL layout");
+    if (@offsetOf(GPU_FinalPassUniform, "ssao_strength") != 60)
+        @compileError("SSAO strength does not match its WGSL offset");
 }
 
 pub const FinalPassBindGroupLayout = struct {

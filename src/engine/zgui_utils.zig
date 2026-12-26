@@ -5,6 +5,8 @@ const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
 
 const Engine = @import("./engine.zig").Engine;
+const Scene = @import("scene.zig").Scene;
+const SunAngles = @import("light.zig").SunAngles;
 
 pub const DpiScaling = struct {
     base_style: zgui.Style,
@@ -106,26 +108,51 @@ pub fn beginFrame(window: *zglfw.Window) void {
     // zgui.showDemoWindow(null);
 }
 
-pub fn drawDebugWindow(engine: *const Engine) void {
-    _ = zgui.begin("Debug", .{
+pub fn drawDiagnostics(engine: *Engine) void {
+    const scene = engine.active_scene orelse return;
+    drawDebugWindow(engine, scene);
+    if (@import("builtin").mode == .debug) drawLightingWindow(engine, scene);
+}
+
+const DiagnosticPanel = enum { debug, lighting };
+
+fn beginDiagnosticWindow(panel: DiagnosticPanel, interactive: bool) bool {
+    const scale = zgui.getStyle().font_scale_dpi;
+    const margin = 14 * scale;
+    const screen = zgui.io.getDisplaySize();
+    const side_by_side = screen[0] >= 850 * scale;
+    const position: [2]f32 = switch (panel) {
+        .debug => .{ margin, margin },
+        .lighting => if (side_by_side) .{ 486 * scale, margin } else .{ margin, @min(360 * scale, screen[1] * 0.6) },
+    };
+    zgui.setNextWindowPos(.{ .x = position[0], .y = position[1], .cond = .once });
+    if (panel == .lighting) zgui.setNextWindowCollapsed(.{ .collapsed = true, .cond = .once });
+    return zgui.begin(switch (panel) {
+        .debug => "Debug",
+        .lighting => "Lighting",
+    }, .{
         .flags = .{
             .always_auto_resize = true,
             .no_saved_settings = true,
-            .no_collapse = true,
-            .no_mouse_inputs = true,
             .no_focus_on_appearing = true,
-            .no_nav_focus = true,
-            .no_move = true,
+            .no_mouse_inputs = !interactive,
+            .no_nav_inputs = !interactive,
+            .no_nav_focus = !interactive,
+            .no_move = !interactive,
             .no_resize = true,
         },
     });
+}
 
-    const camera = engine.active_scene.?.camera;
+fn drawDebugWindow(engine: *Engine, scene: *const Scene) void {
+    const expanded = beginDiagnosticWindow(.debug, engine.debug_panels_interactive);
+    defer zgui.end();
+    if (!expanded) return;
 
     zgui.text("camera: {d:2.2}, {d:2.2}, {d:2.2}", .{
-        camera.position[0],
-        camera.position[1],
-        camera.position[2],
+        scene.camera.position[0],
+        scene.camera.position[1],
+        scene.camera.position[2],
     });
 
     const stats = &engine.gctx.stats;
@@ -151,8 +178,99 @@ pub fn drawDebugWindow(engine: *const Engine) void {
     zgui.text("object hierarchy tests (4 passes): {d}", .{engine.frame_stats.object_visibility.node_tests});
     zgui.text("instances written: {d}", .{engine.frame_stats.instances_written_count});
     zgui.endGroup();
+}
 
-    zgui.end();
+fn diagnosticCombo(
+    label: [:0]const u8,
+    selected: anytype,
+    labels: std.EnumArray(std.meta.Child(@TypeOf(selected)), [:0]const u8),
+    interactive: bool,
+) void {
+    if (!zgui.beginCombo(label, .{ .preview_value = labels.get(selected.*) })) return;
+    defer zgui.endCombo();
+    if (!interactive) {
+        zgui.closeCurrentPopup();
+        return;
+    }
+    for (std.enums.values(std.meta.Child(@TypeOf(selected)))) |option| {
+        const current = selected.* == option;
+        if (zgui.selectable(labels.get(option), .{ .selected = current })) selected.* = option;
+        if (current) zgui.setItemDefaultFocus();
+    }
+}
+
+fn drawLightingWindow(engine: *Engine, scene: *Scene) void {
+    const expanded = beginDiagnosticWindow(.lighting, engine.debug_panels_interactive);
+    defer zgui.end();
+    if (!expanded) return;
+    drawLightingControls(engine, scene);
+}
+
+fn drawLightingControls(engine: *Engine, scene: *Scene) void {
+    zgui.pushItemWidth(190 * zgui.getStyle().font_scale_dpi);
+    defer zgui.popItemWidth();
+    zgui.beginDisabled(.{ .disabled = !engine.debug_panels_interactive });
+    defer zgui.endDisabled();
+
+    if (scene.directional_light) |*sun| {
+        zgui.separatorText("Sun");
+        var angles = SunAngles.fromDirection(sun.params.direction);
+        const azimuth_changed = tuningSlider("Azimuth (deg)", &angles.azimuth, SunAngles.min_azimuth, SunAngles.max_azimuth);
+        const elevation_changed = tuningSlider("Elevation (deg)", &angles.elevation, SunAngles.min_elevation, SunAngles.max_elevation);
+        if (azimuth_changed or elevation_changed) sun.params.direction = angles.direction();
+        editLinearColor("Sun color", sun.params.color[0..3]);
+        _ = tuningSlider("Sun intensity", &sun.params.intensity, 0, 8);
+    }
+
+    zgui.separatorText("Hemisphere");
+    editLinearColor("Sky color", &scene.ambient_light.sky);
+    _ = tuningSlider("Sky intensity", &scene.ambient_light.sky_intensity, 0, 4);
+    editLinearColor("Ground color", &scene.ambient_light.ground);
+    _ = tuningSlider("Ground intensity", &scene.ambient_light.ground_intensity, 0, 4);
+
+    zgui.separatorText("SSAO");
+    _ = zgui.checkbox("Enabled", .{ .v = &engine.state.ssao_enabled });
+    zgui.sameLine(.{});
+    _ = zgui.checkbox("Blur", .{ .v = &engine.state.ssao_blur_enabled });
+    _ = tuningSlider("Strength", &engine.state.ssao_strength, 0, 3);
+
+    zgui.separatorText("Exposure");
+    _ = tuningSlider("Exposure (EV)", &engine.exposure_ev, -6, 6);
+    diagnosticCombo("Tone mapper", &engine.state.tone_mapper, .init(.{
+        .pbr_neutral = "Khronos PBR Neutral",
+        .agx = "AgX (approximation)",
+        .aces = "ACES (approximation)",
+    }), engine.debug_panels_interactive);
+
+    zgui.separator();
+    diagnosticCombo("View", &engine.state.lighting_view, .init(.{
+        .final = "Final",
+        .albedo = "Albedo",
+        .normal = "View-space normals",
+        .shadow_visibility = "CSM visibility",
+        .ambient_occlusion = "SSAO",
+        .direct = "Direct lighting",
+        .ambient = "Ambient lighting",
+    }), engine.debug_panels_interactive);
+    if (zgui.button("Reset lighting defaults", .{})) engine.resetLighting();
+}
+
+fn tuningSlider(label: [:0]const u8, value: *f32, min: f32, max: f32) bool {
+    return zgui.sliderFloat(label, .{ .v = value, .min = min, .max = max, .cfmt = "%.2f", .flags = .{ .always_clamp = true } });
+}
+
+fn editLinearColor(label: [:0]const u8, linear: *[3]f32) void {
+    var display: [3]f32 = undefined;
+    for (&display, linear) |*channel, value| {
+        const clipped = std.math.clamp(value, 0, 1);
+        channel.* = if (clipped <= 0.0031308) 12.92 * clipped else 1.055 * std.math.pow(f32, clipped, 1.0 / 2.4) - 0.055;
+    }
+    if (zgui.colorEdit3(label, .{ .col = &display, .flags = .{ .no_picker = true } })) {
+        for (linear, display) |*channel, value| {
+            const clipped = std.math.clamp(value, 0, 1);
+            channel.* = if (clipped <= 0.04045) clipped / 12.92 else std.math.pow(f32, (clipped + 0.055) / 1.055, 2.4);
+        }
+    }
 }
 
 pub fn endFrame(pass: wgpu.RenderPassEncoder) void {
@@ -164,4 +282,118 @@ test "GUI layout scale accounts for framebuffer density on Retina and scaled des
     try std.testing.expectEqualDeep([2]f32{ 2, 2 }, layoutScale(.{ 2, 2 }, .{ 1280, 800 }, .{ 1280, 800 }));
     try std.testing.expectEqualDeep([2]f32{ 1, 1 }, layoutScale(.{ 1, 1 }, .{ 1280, 800 }, .{ 1280, 800 }));
     try std.testing.expectEqualDeep([2]f32{ 1, 1 }, layoutScale(.{ 2, 2 }, .{ 0, 0 }, .{ 0, 0 }));
+}
+
+const DiagnosticPanelTest = struct {
+    const Window = struct {
+        position: [2]f32,
+        size: [2]f32,
+        title_height: f32,
+        collapsed: bool,
+
+        fn title(window: Window, x_offset: f32) [2]f32 {
+            return .{ window.position[0] + x_offset, window.position[1] + window.title_height * 0.5 };
+        }
+    };
+
+    engine: Engine = undefined,
+    scene: Scene = undefined,
+    reset_center: [2]f32 = undefined,
+
+    fn frame(fixture: *DiagnosticPanelTest, mouse: [2]f32, down: bool) [2]Window {
+        zgui.io.addMousePositionEvent(mouse[0], mouse[1]);
+        zgui.io.addMouseButtonEvent(.left, down);
+        zgui.newFrame();
+        var windows: [2]Window = undefined;
+        for (std.enums.values(DiagnosticPanel), &windows) |panel, *window| {
+            const expanded = beginDiagnosticWindow(panel, fixture.engine.debug_panels_interactive);
+            defer zgui.end();
+            if (expanded) switch (panel) {
+                .debug => zgui.textUnformatted("shadow 2  0 objects  0 chunk layers  0 triangles"),
+                .lighting => {
+                    drawLightingControls(&fixture.engine, &fixture.scene);
+                    const min = zgui.getItemRectMin();
+                    const max = zgui.getItemRectMax();
+                    fixture.reset_center = .{ (min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5 };
+                },
+            };
+            window.* = .{
+                .position = zgui.getWindowPos(),
+                .size = zgui.getWindowSize(),
+                .title_height = zgui.getFrameHeight(),
+                .collapsed = zgui.isWindowCollapsed(),
+            };
+        }
+        zgui.render();
+        return windows;
+    }
+};
+
+test "diagnostic panels drag and collapse independently in logical mouse units on Retina" {
+    zgui.init(std.testing.allocator);
+    defer zgui.deinit();
+    zgui.io.setIniFilename(null);
+    zgui.io.setBackendFlags(.{ .renderer_has_textures = true });
+    zgui.io.setDisplaySize(1280, 820);
+    zgui.io.setDisplayFramebufferScale(2, 2);
+    zgui.io.setDeltaTime(1.0 / 60.0);
+    var dpi = DpiScaling.init();
+    dpi.update(layoutScale(.{ 2, 2 }, .{ 1280, 820 }, .{ 2560, 1640 }));
+
+    var fixture: DiagnosticPanelTest = .{};
+    fixture.engine.debug_panels_interactive = false;
+    fixture.engine.active_scene = &fixture.scene;
+    fixture.engine.state = .{};
+    fixture.engine.exposure_ev = 0;
+    fixture.scene.directional_light = .init(@import("light.zig").default_directional_light);
+    fixture.scene.ambient_light = .{};
+    _ = fixture.frame(.{ 0, 0 }, false);
+    const initial = fixture.frame(.{ 0, 0 }, false);
+    try std.testing.expect(!initial[0].collapsed and initial[1].collapsed);
+    try std.testing.expect(initial[0].position[0] + initial[0].size[0] < initial[1].position[0]);
+    try std.testing.expectEqual(initial[0].position[1], initial[1].position[1]);
+
+    // Another UI owns the mouse while diagnostics are passive.
+    const passive_start = initial[0].title(60);
+    _ = fixture.frame(passive_start, false);
+    try std.testing.expect(!zgui.io.getWantCaptureMouse());
+    _ = fixture.frame(passive_start, true);
+    _ = fixture.frame(.{ 240, 130 }, true);
+    try std.testing.expectEqual(initial[0].position, fixture.frame(.{ 240, 130 }, false)[0].position);
+
+    fixture.engine.debug_panels_interactive = true;
+    var windows = initial;
+    for (0..2) |i| {
+        const start = windows[i].title(60);
+        const end = [2]f32{ start[0] + 74, start[1] + 102 };
+        _ = fixture.frame(start, false);
+        _ = fixture.frame(start, true);
+        _ = fixture.frame(end, true);
+        windows = fixture.frame(end, false);
+        try std.testing.expectEqual([2]f32{ initial[i].position[0] + 74, initial[i].position[1] + 102 }, windows[i].position);
+
+        const collapse = windows[i].title(zgui.getStyle().frame_padding[0] + 8);
+        _ = fixture.frame(.{ 0, 0 }, false);
+        _ = fixture.frame(collapse, false);
+        _ = fixture.frame(collapse, false);
+        _ = fixture.frame(collapse, true);
+        _ = fixture.frame(collapse, false);
+        windows = fixture.frame(collapse, false);
+        errdefer std.debug.print("Panel {d} collapse at {any}: start {any} end {any}; menu button {any}\n", .{ i, collapse, initial[i], windows[i], zgui.getStyle().window_menu_button_position });
+        try std.testing.expect(initial[i].collapsed != windows[i].collapsed);
+    }
+    try std.testing.expect(windows[0].collapsed and !windows[1].collapsed);
+    try std.testing.expectEqual([2]f32{ initial[0].position[0] + 74, initial[0].position[1] + 102 }, windows[0].position);
+    try std.testing.expect(windows[1].position[1] + windows[1].size[1] < 820);
+
+    fixture.engine.exposure_ev = 2;
+    fixture.engine.state.tone_mapper = .agx;
+    fixture.scene.directional_light.?.params.intensity = 4;
+    const reset_center = fixture.reset_center;
+    _ = fixture.frame(reset_center, false);
+    _ = fixture.frame(reset_center, true);
+    _ = fixture.frame(reset_center, false);
+    try std.testing.expectEqual(@as(f32, 0), fixture.engine.exposure_ev);
+    try std.testing.expectEqual(.pbr_neutral, fixture.engine.state.tone_mapper);
+    try std.testing.expectEqual(@as(f32, 1.1), fixture.scene.directional_light.?.params.intensity);
 }

@@ -94,6 +94,8 @@ The voxel app starts in player mode: W/A/S/D walk, mouse movement looks around, 
 
 Q switches between player and debug spectator modes. Each spectator excursion starts at the player's eyes; the player freezes and returning restores its position and view. Spectator controls are W/A/S/D, Space/C for up/down, and looking by moving the mouse without holding a button, as in player mode. The demo app uses these spectator controls by default. Escape opens or closes the in-game menu. Resume closes the menu; Exit quits through the normal save-on-exit flow. The menu pauses single-player gameplay, including world time and automatic quarry and construction starts, and releases the cursor. Ctrl+E toggles SSAO, Ctrl+R toggles its debug view, and Ctrl+B toggles blur; B opens the blueprint chooser.
 
+In debug builds of either app, press F3 during gameplay to release the cursor and use the debug panels. Gameplay controls are blocked while the simulation continues. Press F3 again or Escape to return to gameplay.
+
 In the voxel app, M toggles the [world map](docs/world-map.md). The inset map shows the whole world's terrain and a gold directional player marker. Spectator mode adds a cyan directional marker and dims the original player marker. While the map is open, movement, camera look, and block tools are blocked; simulation continues. M, Escape, or the Close button returns to the game. Escape closes the map before opening the game menu.
 
 Debug builds let you teleport the active player or spectator by clicking the map with Mouse1. A successful teleport closes the map. Player destinations use the current safe standing surface; spectator destinations are four metres above the generated land or water. Release builds keep the map view-only.
