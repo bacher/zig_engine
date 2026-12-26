@@ -2,7 +2,9 @@ const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
 
 const wgsl_vs = @embedFile("../shaders/quad/vs.wgsl");
-pub const fragment_source = @embedFile("../shaders/color_space.wgsl") ++ @embedFile("../shaders/gbuffer.wgsl") ++ @embedFile("../shaders/quad/pbr_neutral.wgsl") ++ @embedFile("../shaders/quad/fs_final.wgsl");
+const composite_source = @embedFile("../shaders/color_space.wgsl") ++ @embedFile("../shaders/gbuffer.wgsl") ++ @embedFile("../shaders/quad/pbr_neutral.wgsl") ++ @embedFile("../shaders/quad/tone_mapping.wgsl") ++ @embedFile("../shaders/quad/fs_final.wgsl");
+pub const fragment_source = "const LIGHTING_DEBUG = true;\n" ++ composite_source;
+const release_fragment_source = "const LIGHTING_DEBUG = false;\n" ++ composite_source;
 
 const Pipeline = @import("../pipeline.zig").Pipeline;
 const BindGroupLayouts = @import("../bind_group_layouts.zig").BindGroupLayouts;
@@ -20,7 +22,8 @@ pub fn createScreenQuadPipeline(
     const vs_module = zgpu.createWgslShaderModule(gctx.device, wgsl_vs, "vs");
     defer vs_module.release();
 
-    const fs_module = zgpu.createWgslShaderModule(gctx.device, fragment_source, "final composite");
+    const fs_source = if (@import("builtin").mode == .debug) fragment_source else release_fragment_source;
+    const fs_module = zgpu.createWgslShaderModule(gctx.device, fs_source, "final composite");
     defer fs_module.release();
 
     const color_targets = [_]wgpu.ColorTargetState{.{

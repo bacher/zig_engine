@@ -51,6 +51,7 @@ fn reconstructViewSpacePosition(clip_space_xy_pos: vec2f, depth: f32) -> vec3f {
     @builtin(position) frag_coord: vec4<f32>,
     @location(0) uv: vec2<f32>,
 ) -> @location(0) f32 {
+    if (settings & 0x1u) == 0u { return 1.0; }
     let encoded_normal = textureLoad(view_space_normal_texture, vec2i(frag_coord.xy), 0);
     if !isLitSurface(encoded_normal) { return 1.0; }
     let view_space_normal = decodeViewNormal(encoded_normal);

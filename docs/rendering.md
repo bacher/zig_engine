@@ -35,13 +35,13 @@ flowchart LR
 | Shadows | One depth-only pass per cascade writes directly to its layer of a `depth32_float` texture array. |
 | Geometry | Writes linear RGB albedo and raw directional shadow visibility to `rgba16_float`. The `rgb10_a2_unorm` attachment stores encoded view-space normals and a shading class in alpha. Opaque scene depth uses `depth32_float`. |
 | SSAO | Full-screen pass reconstructs view-space positions from depth and uses the normal texture to estimate occlusion; output is `r16_float`. |
-| Final | Resolves hemispheric ambient and directional diffuse lighting in linear `f32`. SSAO attenuates ambient and shadow visibility attenuates direct sunlight. Applies manual exposure, Khronos PBR Neutral tone mapping, and one sRGB encoding for the `bgra8_unorm` swapchain. |
+| Final | Resolves hemispheric ambient and directional diffuse lighting in linear `f32`. SSAO attenuates ambient and shadow visibility attenuates direct sunlight. Applies manual exposure, tone mapping (Khronos PBR Neutral by default), and one sRGB encoding for the `bgra8_unorm` swapchain. |
 | Block outlines | Loads swapchain color and scene depth. Draws green focus edges and colored translucent cell hints as three-pixel-wide triangle pairs, with faint occluded hints and no depth writes. |
 | World-space overlay | Loads swapchain color and scene depth for blueprint previews, target miniatures and flying cargo cubes. Opaque terrain hides cargo behind it. |
 | 3D overlay | If `onRenderOverlay3D` exists, loads swapchain color and clears the reused scene depth attachment for camera-space geometry, including held blocks and empty hands. |
 | Overlay | If `onRender` exists, loads the swapchain color without a depth attachment, invokes the application callback, and renders GUI when enabled. |
 
-The SSAO pass is still encoded when SSAO is disabled. The final shader bypasses its result in that case. GUI frame creation and the engine debug window currently occur inside the optional `onRender` branch.
+When SSAO is disabled its pass returns full visibility before sampling depth or normals, and the final shader skips the SSAO texture. GUI frame creation and the engine's diagnostic windows occur inside the optional `onRender` branch.
 
 ### Color textures and overlays
 
@@ -431,7 +431,25 @@ scene_rgb = albedo * (hemisphere_ambient * AO + max(dot(N, L), 0) * sun_color * 
 
 The final pass evaluates lighting, exposure, and tone mapping in `f32` and writes directly to the SDR swapchain. `engine.exposure_ev` defaults to zero and scales scene RGB by `2^EV` before tone mapping. Skies and window boxes share scene exposure and tone mapping and preserve source alpha. Debug geometry and clear colors go directly through sRGB encoding. Lit geometry writes opaque display alpha. [Khronos PBR Neutral reference](https://github.com/KhronosGroup/ToneMapping/blob/main/PBR_Neutral/pbrNeutral.glsl)
 
-The optional weighted 3-by-3 blur filters the SSAO result before it attenuates ambient light. The debug view writes raw occlusion as display grayscale. Ctrl+E, Ctrl+R, and Ctrl+B control enablement, debug display, and blur, respectively.
+The optional weighted 3-by-3 blur filters the SSAO result. Strength scales the darkening from full visibility to the filtered result, using `clamp(1 - (1 - AO) * strength, 0, 1)`. Strength defaults to 1. Ctrl+E, Ctrl+R, and Ctrl+B control enablement, debug display, and blur, respectively.
+
+## Lighting diagnostics
+
+Debug builds show a separate **Lighting** window alongside **Debug** when GUI rendering is enabled. Lighting starts collapsed. F3 releases the cursor for diagnostics. Drag either title bar to move the window and click its triangle to expand or collapse it. ImGui keeps each window's position and collapse state for the current session. The Lighting controls scroll when there is limited space below the title bar. Debug continues to show frame statistics.
+
+Lighting controls edit the active scene and take effect on the next rendered frame. Sun azimuth runs from −180° to 180°, measured from world +X toward +Y in the direction of the sun. Elevation is limited to 1°–89° to keep the shadow view clear of the horizon and zenith. The edited direction drives both the cascade fit and diffuse lighting. Color controls use sRGB swatches, which are converted to linear RGB for shading. The sky and ground each have an intensity multiplier. The panel also controls SSAO enablement, blur and strength, and exposure in EV. Reset restores the shared sun and hemisphere defaults, SSAO settings, zero exposure, the Final view, and the Khronos PBR Neutral mapper.
+
+| View | Output |
+| --- | --- |
+| Final | Composited and tone-mapped scene. |
+| Albedo | G-buffer RGB with sRGB encoding. |
+| View-space normals | Lit surface normals mapped from [−1, 1] to [0, 1] per channel. |
+| CSM visibility | Directional shadow visibility from G-buffer alpha, displayed as grayscale. |
+| SSAO | The ambient visibility factor after the blur and strength settings, displayed as grayscale. |
+| Direct lighting | The sun contribution with diffuse angle and shadowing, after exposure and tone mapping. |
+| Ambient lighting | The hemisphere contribution with SSAO, after exposure and tone mapping. |
+
+Unlit surfaces appear black in the normal, CSM, direct, and ambient views. Albedo and visibility views bypass exposure and tone mapping. The two comparison tone mappers are Benjamin Wrensch's fit of Troy Sobotka's AgX and Krzysztof Narkowicz's fit of the ACES RRT + ODT curve. The final pass converts the AgX fit's gamma-2.2 result to linear RGB before applying the common sRGB output transfer function. [AgX approximation](https://iolite-engine.com/blog_posts/minimal_agx_implementation) · [ACES approximation](https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/)
 
 ## Resize and diagnostics
 
@@ -449,7 +467,8 @@ Frame statistics include candidate object count, uploaded instance-range size, v
 
 - [`engine.zig`](../src/engine/engine.zig): `draw`, `drawGameObject`, `drawGameObjectToShadowMap`, transform adjustment, and resize handling.
 - [`light.zig`](../src/engine/light.zig): cascade fitting and camera-relative origins.
-- [`lighting_tests.zig`](../src/engine/lighting_tests.zig): single-light setup and rejection of a second directional light without changing existing state.
+- [`lighting_tests.zig`](../src/engine/lighting_tests.zig): single-light setup, angle limits and shared cascade/lighting direction, hemisphere intensity, and reset behavior.
+- [`zgui_utils.zig`](../src/engine/zgui_utils.zig): headless ImGui drag, collapse, and reset clicks using a 1280×820 logical display at 2× framebuffer density.
 - [`pipelines.zig`](../src/engine/pipelines.zig), [`pipelines/`](../src/engine/pipelines), and [`bind_group_layouts/`](../src/engine/bind_group_layouts): pipeline and binding configuration.
 - [`shaders/basic/`](../src/engine/shaders/basic), [`shaders/voxel/`](../src/engine/shaders/voxel), [`shaders/shadow_map/`](../src/engine/shaders/shadow_map), and [`shaders/quad/`](../src/engine/shaders/quad): vertex generation, shadow comparisons, and post-processing.
 - [`render_coordinates_tests.zig`](../src/engine/render_coordinates_tests.zig): agreement of camera/shadow projections and translation invariance across all cascades.
@@ -459,4 +478,4 @@ Frame statistics include candidate object count, uploaded instance-range size, v
 - [`voxel_tests.zig`](../src/engine/voxel_tests.zig): face/upload data and allocator behavior without creating a GPU device.
 - [`construction_layer_readback.zig`](../src/engine/construction_layer_readback.zig): production voxel color/depth comparison before, during, and after a nonempty terrain/construction layer handoff.
 
-`zig build test` exercises the registered CPU tests under both application wrapping configurations. `zig build test-gpu` separately validates the eight specialized pipelines and their cache sharing, reference lifetimes, and allocation cleanup with headless Dawn in each compiled wrapping mode. It also validates the height-map pipeline, covering every pipeline that embeds the shared shadow sampler, and executes the production coordinate helper to compare GPU readback with CPU results at seams, half-period ties, f32 precision boundaries, and signed i32 limits, using three world widths. Its material readback executes the shared production color and UV helpers for all ordinary material IDs and all six face directions. GPU readbacks also cover unattenuated albedo across cascade visibility changes, alpha cutouts on sloped height maps, skinned normals under unequal joint scale, unlit scene and debug shading classes, ambient and direct lighting, SSAO modes, exposure, and highlight compression.
+`zig build test` exercises the registered CPU tests under both application wrapping configurations. `zig build test-gpu` separately validates the eight specialized pipelines and their cache sharing, reference lifetimes, and allocation cleanup with headless Dawn in each compiled wrapping mode. It also validates the height-map pipeline, covering every pipeline that embeds the shared shadow sampler, and executes the production coordinate helper to compare GPU readback with CPU results at seams, half-period ties, f32 precision boundaries, and signed i32 limits, using three world widths. Its material readback executes the shared production color and UV helpers for all ordinary material IDs and all six face directions. GPU readbacks also cover unattenuated albedo across cascade visibility changes, alpha cutouts on sloped height maps, skinned normals under unequal joint scale, unlit scene and debug shading classes, every lighting view, SSAO strength and blur, exposure, and all three tone mappers.

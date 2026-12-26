@@ -100,18 +100,19 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
     const Probe = struct {
         color_index: usize = 1,
         normal_index: usize = 1,
-        flags: u32 = 0,
+        settings: GPU_PostEffectShaderRuntimeSettings = .{ .ssao_enabled = false },
         exposure_ev: f32 = 0,
+        ssao_strength: f32 = 1,
         expected: Pixel,
     };
     // Expected BGRA values from the hemisphere and diffuse equations followed
     // by the reference PBR Neutral curve and the sRGB transfer function.
     const probes = [_]Probe{
         .{ .expected = .{ 198, 163, 139, 255 } },
-        .{ .flags = 1, .expected = .{ 176, 148, 129, 255 } },
-        .{ .flags = 3, .expected = .{ 128, 128, 128, 255 } },
-        .{ .flags = 5, .expected = .{ 156, 136, 122, 255 } },
-        .{ .flags = 7, .expected = .{ 32, 32, 32, 255 } },
+        .{ .settings = .{ .ssao_blur_enabled = false }, .expected = .{ 176, 148, 129, 255 } },
+        .{ .settings = .{ .ssao_blur_enabled = false, .lighting_view = .ambient_occlusion }, .expected = .{ 128, 128, 128, 255 } },
+        .{ .settings = .{}, .expected = .{ 156, 136, 122, 255 } },
+        .{ .settings = .{ .lighting_view = .ambient_occlusion }, .expected = .{ 32, 32, 32, 255 } },
         .{ .color_index = 2, .expected = .{ 163, 124, 98, 255 } },
         .{ .color_index = 3, .expected = .{ 132, 87, 50, 255 } },
         .{ .normal_index = 2, .expected = .{ 92, 56, 22, 255 } },
@@ -119,9 +120,24 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
         .{ .color_index = 4, .expected = .{ 184, 208, 254, 255 } },
         .{ .color_index = 4, .exposure_ev = 1, .expected = .{ 213, 226, 254, 255 } },
         .{ .exposure_ev = -1, .expected = .{ 140, 112, 93, 255 } },
-        .{ .color_index = 0, .normal_index = 0, .flags = 5, .exposure_ev = 1, .expected = .{ 255, 10, 118, 102 } },
-        .{ .color_index = 0, .normal_index = 4, .flags = 5, .expected = .{ 248, 76, 116, 102 } },
-        .{ .color_index = 0, .normal_index = 4, .flags = 5, .exposure_ev = 1, .expected = .{ 252, 131, 152, 102 } },
+        .{ .color_index = 0, .normal_index = 0, .exposure_ev = 1, .expected = .{ 255, 10, 118, 102 } },
+        .{ .color_index = 0, .normal_index = 4, .expected = .{ 248, 76, 116, 102 } },
+        .{ .color_index = 0, .normal_index = 4, .exposure_ev = 1, .expected = .{ 252, 131, 152, 102 } },
+        .{ .settings = .{ .ssao_blur_enabled = false }, .ssao_strength = 0.5, .expected = .{ 188, 156, 134, 255 } },
+        .{ .settings = .{ .ssao_blur_enabled = false, .lighting_view = .ambient_occlusion }, .ssao_strength = 0.5, .expected = .{ 191, 191, 191, 255 } },
+        .{ .settings = .{ .ssao_enabled = false, .lighting_view = .ambient_occlusion }, .expected = .{ 255, 255, 255, 255 } },
+        .{ .settings = .{ .lighting_view = .albedo, .tone_mapper = .agx }, .exposure_ev = 2, .expected = .{ 179, 142, 118, 255 } },
+        .{ .settings = .{ .lighting_view = .normal }, .expected = .{ 255, 128, 128, 255 } },
+        .{ .normal_index = 4, .settings = .{ .lighting_view = .normal }, .expected = .{ 0, 0, 0, 255 } },
+        .{ .color_index = 2, .settings = .{ .lighting_view = .shadow_visibility }, .expected = .{ 102, 102, 102, 255 } },
+        .{ .color_index = 2, .settings = .{ .lighting_view = .direct }, .expected = .{ 87, 74, 63, 255 } },
+        .{ .color_index = 3, .settings = .{ .lighting_view = .direct }, .expected = .{ 0, 0, 0, 255 } },
+        .{ .settings = .{ .ssao_blur_enabled = false, .lighting_view = .ambient }, .expected = .{ 92, 56, 22, 255 } },
+        .{ .settings = .{ .ssao_blur_enabled = false, .lighting_view = .ambient }, .ssao_strength = 3, .expected = .{ 0, 0, 0, 255 } },
+        .{ .settings = .{ .ssao_enabled = false, .tone_mapper = .agx }, .exposure_ev = 1, .expected = .{ 209, 194, 183, 255 } },
+        .{ .settings = .{ .ssao_enabled = false, .tone_mapper = .aces }, .exposure_ev = 1, .expected = .{ 236, 225, 214, 255 } },
+        .{ .color_index = 0, .normal_index = 0, .settings = .{ .tone_mapper = .aces }, .expected = .{ 255, 10, 118, 102 } },
+        .{ .color_index = 0, .normal_index = 4, .settings = .{ .tone_mapper = .agx }, .expected = .{ 225, 100, 144, 102 } },
     };
     const frame_count = probes.len + 3 + faces.len;
     const bytes = frame_count * offset_alignment;
@@ -153,8 +169,9 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
         const offset = i * offset_alignment;
         const probe: Probe = if (i < probes.len) probes[i] else .{ .normal_index = 0, .expected = undefined };
         const uniform: GPU_FinalPassUniform = .{
-            .settings = @as(GPU_PostEffectShaderRuntimeSettings, @bitCast(probe.flags)),
+            .settings = probe.settings,
             .exposure_ev = probe.exposure_ev,
+            .ssao_strength = probe.ssao_strength,
             .sun_color = .{ 1, 0.8, 0.6 },
             .sun_intensity = 1.25,
             .ambient_sky = .{ 0.4, 0.5, 0.6 },

@@ -6,6 +6,7 @@ struct FinalPassUniform {
     sun_color: vec3f,
     settings: u32,
     ambient_sky: vec3f,
+    ssao_strength: f32,
     ambient_ground: vec3f,
 }
 
@@ -16,13 +17,22 @@ struct FinalPassUniform {
 @group(0) @binding(4) var<uniform> uniforms: FinalPassUniform;
 
 const SSAO_ENABLED_MASK = 0x1u;
-const DEBUG_SSAO_ENABLED_MASK = 0x2u;
-const SSAO_BLUR_ENABLED_MASK = 0x4u;
+const SSAO_BLUR_ENABLED_MASK = 0x2u;
+// GPU_PostEffectShaderRuntimeSettings in bind_group_layouts/_types.zig.
+const VIEW_SHIFT = 2u;
+const VIEW_MASK = 0x7u;
+const VIEW_ALBEDO = 1u;
+const VIEW_NORMAL = 2u;
+const VIEW_SHADOW = 3u;
+const VIEW_AO = 4u;
+const VIEW_DIRECT = 5u;
+const VIEW_AMBIENT = 6u;
+const TONE_MAPPER_SHIFT = 5u;
+const TONE_MAPPER_MASK = 0x3u;
+const TONE_MAPPER_AGX = 1u;
+const TONE_MAPPER_ACES = 2u;
 
-fn ambientOcclusion(uv: vec2f) -> f32 {
-    if (uniforms.settings & SSAO_ENABLED_MASK) == 0u {
-        return 1.0;
-    }
+fn sampleAmbientOcclusion(uv: vec2f) -> f32 {
     if (uniforms.settings & SSAO_BLUR_ENABLED_MASK) == 0u {
         return textureSampleLevel(ssao_texture, texture_sampler, uv, 0).r;
     }
@@ -38,32 +48,77 @@ fn ambientOcclusion(uv: vec2f) -> f32 {
     return occlusion / 16.0;
 }
 
-fn lightSurface(albedo: vec3f, visibility: f32, normal: vec3f, occlusion: f32) -> vec3f {
+fn ambientOcclusion(uv: vec2f) -> f32 {
+    if (uniforms.settings & SSAO_ENABLED_MASK) == 0u || uniforms.ssao_strength <= 0.0 {
+        return 1.0;
+    }
+    return clamp(1.0 - (1.0 - sampleAmbientOcclusion(uv)) * uniforms.ssao_strength, 0.0, 1.0);
+}
+
+fn hemisphericIrradiance(normal: vec3f) -> vec3f {
     let hemisphere_weight = clamp(dot(normal, uniforms.world_up) * 0.5 + 0.5, 0.0, 1.0);
-    let ambient = mix(uniforms.ambient_ground, uniforms.ambient_sky, hemisphere_weight);
+    return mix(uniforms.ambient_ground, uniforms.ambient_sky, hemisphere_weight);
+}
+
+fn sunIrradiance(normal: vec3f, visibility: f32) -> vec3f {
     let diffuse = max(dot(normal, uniforms.to_sun), 0.0);
-    let sun = uniforms.sun_color * (diffuse * uniforms.sun_intensity * visibility);
-    return albedo * (ambient * occlusion + sun);
+    return uniforms.sun_color * (diffuse * uniforms.sun_intensity * visibility);
+}
+
+fn toneMap(rgb: vec3f) -> vec3f {
+    if LIGHTING_DEBUG {
+        let mapper = (uniforms.settings >> TONE_MAPPER_SHIFT) & TONE_MAPPER_MASK;
+        switch mapper {
+            case TONE_MAPPER_AGX: { return agxApproximation(rgb); }
+            case TONE_MAPPER_ACES: { return acesApproximation(rgb); }
+            default: {}
+        }
+    }
+    return pbrNeutral(rgb);
 }
 
 fn displayRgb(scene_rgb: vec3f) -> vec3f {
-    return linearToSrgb(pbrNeutral(max(scene_rgb * exp2(uniforms.exposure_ev), vec3f(0.0))));
+    return linearToSrgb(toneMap(max(scene_rgb * exp2(uniforms.exposure_ev), vec3f(0.0))));
+}
+
+fn debugLighting(view: u32, color: vec4f, encoded_normal: vec4f, uv: vec2f) -> vec3f {
+    if view == VIEW_ALBEDO {
+        return linearToSrgb(color.rgb);
+    }
+    if !isLitSurface(encoded_normal) {
+        return vec3f(0.0);
+    }
+    let normal = decodeViewNormal(encoded_normal);
+    switch view {
+        case VIEW_NORMAL: { return normal * 0.5 + 0.5; }
+        case VIEW_SHADOW: { return vec3f(color.a); }
+        case VIEW_DIRECT: { return displayRgb(color.rgb * sunIrradiance(normal, color.a)); }
+        case VIEW_AMBIENT: { return displayRgb(color.rgb * hemisphericIrradiance(normal) * ambientOcclusion(uv)); }
+        default: { return vec3f(0.0); }
+    }
 }
 
 @fragment fn main(
     @builtin(position) frag_coord: vec4f,
     @location(0) uv: vec2f,
 ) -> @location(0) vec4f {
-    const debug_flags = SSAO_ENABLED_MASK | DEBUG_SSAO_ENABLED_MASK;
-    if (uniforms.settings & debug_flags) == debug_flags {
+    let view = (uniforms.settings >> VIEW_SHIFT) & VIEW_MASK;
+    // Ctrl+R remains available in builds without the Lighting panel.
+    if view == VIEW_AO {
         return vec4f(vec3f(ambientOcclusion(uv)), 1.0);
     }
 
     let pixel = vec2i(frag_coord.xy);
     let color = textureLoad(color_texture, pixel, 0);
     let encoded_normal = textureLoad(view_space_normal_texture, pixel, 0);
+    if LIGHTING_DEBUG && view != 0u {
+        return vec4f(debugLighting(view, color, encoded_normal, uv), 1.0);
+    }
     if isLitSurface(encoded_normal) {
-        let scene_rgb = lightSurface(color.rgb, color.a, decodeViewNormal(encoded_normal), ambientOcclusion(uv));
+        let normal = decodeViewNormal(encoded_normal);
+        let ambient = hemisphericIrradiance(normal) * ambientOcclusion(uv);
+        let direct = sunIrradiance(normal, color.a);
+        let scene_rgb = color.rgb * (ambient + direct);
         return vec4f(displayRgb(scene_rgb), 1.0);
     }
     if encoded_normal.a > 0.0 {

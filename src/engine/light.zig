@@ -63,9 +63,43 @@ const CascadeFootprint = struct {
 };
 
 pub const AmbientLight = struct {
-    /// Linear RGB irradiance on an upward- or downward-facing surface.
+    /// Linear RGB irradiance at unit intensity on upward- and downward-facing surfaces.
     sky: [3]f32 = .{ 0.38, 0.46, 0.60 },
     ground: [3]f32 = .{ 0.18, 0.15, 0.12 },
+    sky_intensity: f32 = 1,
+    ground_intensity: f32 = 1,
+};
+
+pub const SunAngles = struct {
+    azimuth: f32,
+    elevation: f32,
+
+    pub const min_azimuth = -180;
+    pub const max_azimuth = 180;
+    // Keep the sun above the horizon and away from the zenith where the
+    // shadow camera switches its up vector.
+    pub const min_elevation = 1;
+    pub const max_elevation = 89;
+    const radians_per_degree: f32 = std.math.pi / 180.0;
+
+    pub fn fromDirection(incident: zmath.Vec) SunAngles {
+        const x = -incident[0];
+        const y = -incident[1];
+        return .{
+            .azimuth = std.math.atan2(y, x) / radians_per_degree,
+            .elevation = std.math.atan2(-incident[2], @sqrt(x * x + y * y)) / radians_per_degree,
+        };
+    }
+
+    pub fn direction(angles: SunAngles) zmath.Vec {
+        const azimuth = std.math.clamp(angles.azimuth, min_azimuth, max_azimuth);
+        const azimuth_radians = azimuth * radians_per_degree;
+        const elevation = std.math.clamp(angles.elevation, min_elevation, max_elevation) * radians_per_degree;
+        const horizontal = @cos(elevation);
+        // Preserve the chosen slider endpoint when atan2 reads it back.
+        const y = if (@abs(azimuth) == max_azimuth) std.math.copysign(@as(f32, 0), azimuth) else @sin(azimuth_radians);
+        return .{ -@cos(azimuth_radians) * horizontal, -y * horizontal, -@sin(elevation), 0 };
+    }
 };
 
 pub const DirectionalLightParams = struct {
