@@ -71,7 +71,7 @@ pub const SkyBoxCubemapDescriptor = struct {
             gctx,
             allocator,
             color_texture_images,
-            .{ .generate_mipmaps = true },
+            .{ .generate_mipmaps = true, .srgb = true },
         );
 
         return .{

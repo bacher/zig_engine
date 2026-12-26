@@ -13,7 +13,7 @@ const food_container = @import("food_container.zig");
 
 pub const side: f32 = 0.5;
 pub const vertex_count: u32 = 36;
-pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ food_container.shader ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/cargo.wgsl");
+pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ food_container.shader ++ @embedFile("shaders/color_space.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/cargo.wgsl");
 
 pub const GPU_Instance = extern struct {
     center: [3]f32,

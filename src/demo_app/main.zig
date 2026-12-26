@@ -131,8 +131,7 @@ pub fn main(init: std.process.Init) !void {
     // -- Terrain height map --
 
     const mountains_texture = try engine.loadTexture("content/terrain/rocky-land-and-rivers/diffuse.png", .{
-        // TODO: why mipmaps fails?
-        .generate_mipmaps = false,
+        .srgb = true,
     });
 
     terrain_textures.appendAssumeCapacity(mountains_texture);

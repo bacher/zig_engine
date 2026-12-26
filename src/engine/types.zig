@@ -3,6 +3,7 @@ const std = @import("std");
 const zmath = @import("zmath");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
+const mipmaps = @import("textures/mipmaps.zig");
 
 pub const max_skin_joints = 64;
 
@@ -74,14 +75,19 @@ pub const TextureDescriptor = struct {
         gctx: *zgpu.GraphicsContext,
         allocator: std.mem.Allocator,
     ) !void {
-        const commands = commands: {
-            const encoder = gctx.device.createCommandEncoder(null);
-            defer encoder.release();
+        const info = gctx.lookupResourceInfo(descriptor.texture_handle) orelse return error.TextureIsNoAvailable;
+        if (info.mip_level_count <= 1) return;
+        const method = try mipmaps.selectMethod(info.format, info.usage.render_attachment);
+        if (info.dimension != .tdim_2d or info.sample_count != 1 or !info.usage.texture_binding)
+            return error.InvalidMipmapTexture;
+        if (method == .render) return mipmaps.renderLevels(gctx, info);
 
-            gctx.generateMipmaps(allocator, encoder, descriptor.texture_handle);
-
-            break :commands encoder.finish(null);
-        };
+        if (!info.usage.copy_dst) return error.InvalidMipmapTexture;
+        try mipmaps.validateStorageSize(info.size);
+        const encoder = gctx.device.createCommandEncoder(null);
+        defer encoder.release();
+        gctx.generateMipmaps(allocator, encoder, descriptor.texture_handle);
+        const commands = encoder.finish(null);
         defer commands.release();
         gctx.submit(&.{commands});
     }

@@ -32,15 +32,21 @@ flowchart LR
 | Stage | Current behavior |
 | --- | --- |
 | Shadows | One depth-only pass per cascade writes directly to its layer of a `depth32_float` texture array. |
-| Forward scene | Clears and renders color (`rgba8_unorm`), encoded view-space normals (`rgb10_a2_unorm`), and depth. Some pipelines disable normal writes. |
+| Forward scene | Clears and renders linear scene color (`rgba16_float`), encoded view-space normals (`rgb10_a2_unorm`), and depth. Color arithmetic uses shader `f32`. Some pipelines disable normal writes. |
 | SSAO | Full-screen pass reconstructs view-space positions from depth and uses the normal texture to estimate occlusion; output is `r16_float`. |
-| Final composite | Full-screen pass copies scene color or multiplies it by SSAO. Optional blur/debug display are applied here. |
+| Final composite | Multiplies linear scene RGB by SSAO when enabled, clips to the SDR range, and encodes RGB as sRGB for the `bgra8_unorm` swapchain. SSAO debug uses the raw occlusion value as display grayscale. |
 | Block outlines | Loads swapchain color and scene depth. Draws green focus edges and colored translucent cell hints as three-pixel-wide triangle pairs, with faint occluded hints and no depth writes. |
 | World-space overlay | Loads swapchain color and scene depth for blueprint previews, target miniatures and flying cargo cubes. Opaque terrain hides cargo behind it. |
 | 3D overlay | If `onRenderOverlay3D` exists, loads swapchain color and clears the reused scene depth attachment for camera-space geometry, including held blocks and empty hands. |
 | Overlay | If `onRender` exists, loads the swapchain color without a depth attachment, invokes the application callback, and renders GUI when enabled. |
 
 The SSAO pass is still encoded when SSAO is disabled. The final shader bypasses its result in that case. GUI frame creation and the engine debug window currently occur inside the optional `onRender` branch.
+
+### Color textures and overlays
+
+The voxel atlas, glTF base color, UV fallback, skies, window box, terrain diffuse and player skin use `rgba8_unorm_srgb` for 8-bit color images. Hardware sampling decodes RGB to linear light and preserves alpha. The render mipmap path filters the previous level and writes the destination level through the same format, separately for each cubemap face. Explicit `rgba8_snorm` and `rgba32_float` data textures use the zgpu storage mipmap path. HDR images use a linear float format. The terrain mask, height map, shadow maps, depth, normals and SSAO retain their data formats. [Texture upload](../src/engine/load_texture.zig) · [Mipmaps](../src/engine/textures/mipmaps.zig)
+
+Procedural material swatches start with sRGB palette values and convert before scene shading. Blueprints, flying cargo, held blocks and empty hands sample the same color textures, shade in linear RGB, and encode their output before writing to the swapchain. GUI colors, world map image pixels, and block-outline colors remain authored in display space. Swapchain overlay blending uses those display values. [Final composite](../src/engine/shaders/quad/fs_final.wgsl)
 
 ## Geometry paths
 

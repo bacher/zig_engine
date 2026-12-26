@@ -3,6 +3,7 @@ const std = @import("std");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
 const zstbi = @import("zstbi");
+const scene_targets = @import("pipelines/_first_pass_color_targets.zig");
 const Engine = @import("engine.zig").Engine;
 const InputController = @import("input_controller.zig").InputController(Engine);
 const types = @import("types.zig");
@@ -14,6 +15,7 @@ const ScreenTexture = @import("textures/screen_texture.zig").ScreenTexture;
 const ShadowMapTexture = @import("textures/shadow_map_texture.zig").ShadowMapTexture;
 const SkeletalAnimation = @import("skeletal_animation.zig");
 const GltfLoader = @import("gltf_loader").GltfLoader;
+const load_texture = @import("load_texture.zig");
 
 const pool_names = .{
     "buffer_pool",          "texture_pool",          "texture_view_pool", "sampler_pool",
@@ -85,11 +87,11 @@ fn createEngine(gctx: *zgpu.GraphicsContext) !*Engine {
     engine.texture_mirror_sampler = gctx.createSampler(.{ .address_mode_u = .mirror_repeat });
     engine.depth_texture = DepthTexture.init(gctx, 8, 8);
     engine.shadow_map_texture = ShadowMapTexture.init(gctx);
-    engine.first_pass_color_output_texture = ScreenTexture.init(gctx, 8, 8, .rgba16_float);
-    engine.first_pass_normal_output_texture = ScreenTexture.init(gctx, 8, 8, .rgba16_float);
+    engine.first_pass_color_output_texture = ScreenTexture.init(gctx, 8, 8, scene_targets.COLOR_OUTPUT_FORMAT);
+    engine.first_pass_normal_output_texture = ScreenTexture.init(gctx, 8, 8, scene_targets.NORMAL_OUTPUT_FORMAT);
     engine.ssao_output_texture = ScreenTexture.init(gctx, 8, 8, .r16_float);
-    engine.uv_test_texture = texture(gctx, .rgba8_unorm);
-    engine.minecraft_texture = texture(gctx, .rgba8_unorm);
+    engine.uv_test_texture = texture(gctx, .rgba8_unorm_srgb);
+    engine.minecraft_texture = texture(gctx, .rgba8_unorm_srgb);
     const layouts = engine.bind_group_layouts;
     engine.bind_group_debug_shadow_map_texture = layouts.debug_texture.createBindGroup(gctx, engine.texture_sampler, engine.shadow_map_texture.array_view.view_handle);
     engine.bind_group_shadow_map = layouts.shadow_map.createBindGroup(gctx, engine.shadow_map_texture.sampler, engine.shadow_map_texture.array_view.view_handle);
@@ -113,9 +115,9 @@ pub fn check(device: wgpu.Device) !void {
     defer gctx.queue.release();
     gctx.uniforms = .{};
     gctx.stats = .{};
-    gctx.window_provider = .{ .window = undefined, .fn_getTime = fakeTime, .fn_getFramebufferSize = undefined };
     gctx.mipgens = .init(allocator);
     defer gctx.mipgens.deinit();
+    gctx.window_provider = .{ .window = undefined, .fn_getTime = fakeTime, .fn_getFramebufferSize = undefined };
     inline for (pool_names) |name| @field(gctx, name) = .{ .pool = try @TypeOf(@field(gctx, name).pool).initCapacity(allocator, 256) };
     defer inline for (pool_names) |name| @field(gctx, name).pool.deinit();
     gctx.uniforms.buffer = gctx.createBuffer(.{ .usage = .{ .uniform = true, .copy_dst = true }, .size = 4 * 1024 * 1024 });
@@ -131,24 +133,15 @@ pub fn check(device: wgpu.Device) !void {
         // Outstanding submissions and map callbacks reference this graphics context.
         while (gctx.stats.cpu_frame_number != gctx.stats.gpu_frame_number or !allMapped(&gctx)) device.tick();
         for (staging) |handle| gctx.destroyResource(handle);
-        var it = gctx.mipgens.valueIterator();
-        while (it.next()) |mipgen| {
+        var mipgens = gctx.mipgens.valueIterator();
+        while (mipgens.next()) |mipgen| {
             gctx.releaseResource(mipgen.pipeline);
             gctx.releaseResource(mipgen.bind_group_layout);
             for (mipgen.scratch_texture_views) |view| gctx.releaseResource(view);
             gctx.destroyResource(mipgen.scratch_texture);
         }
     }
-    // Mipmap scratch resources belong to the graphics context and are retained across engines.
-    // Warm the cache before measuring engine-owned resources or injecting allocation failures.
-    {
-        try zstbi.init(allocator);
-        defer zstbi.deinit();
-        var image = try @import("texture_loader.zig").loadTextureData(allocator, "content/window-block/wb-texture.png");
-        defer image.deinit();
-        const uploaded = try @import("load_texture.zig").loadTextureIntoGpu(&gctx, allocator, image, .{ .generate_mipmaps = true });
-        uploaded.deinit(&gctx);
-    }
+    try checkStorageMipmaps(&gctx);
     const context_baseline = counts(&gctx);
 
     // Context stays alive across complete engine teardown and recreation.
@@ -187,6 +180,35 @@ pub fn check(device: wgpu.Device) !void {
         }
         try std.testing.expectEqualDeep(context_baseline, counts(&gctx));
     }
+}
+
+fn checkStorageMipmaps(gctx: *zgpu.GraphicsContext) !void {
+    const allocator = std.testing.allocator;
+    const side = 256;
+    var pixels: [side * side][4]i8 = @splat(.{ -32, 64, -96, 127 });
+    const image = zstbi.Image{
+        .width = side,
+        .height = side,
+        .num_components = 4,
+        .bytes_per_component = 1,
+        .bytes_per_row = side * 4,
+        .is_hdr = false,
+        .data = std.mem.asBytes(&pixels),
+    };
+    const unsupported = load_texture.LoadTextureOptions{ .format = .rgba8_uint, .generate_mipmaps = true };
+    const before = counts(gctx);
+    try std.testing.expectError(error.UnsupportedMipmapFormat, load_texture.loadTextureIntoGpu(gctx, allocator, image, unsupported));
+    try std.testing.expectError(error.UnsupportedMipmapFormat, load_texture.loadCubeTextureIntoGpu(gctx, allocator, @splat(image), unsupported));
+    try std.testing.expectEqualDeep(before, counts(gctx));
+
+    const format = wgpu.TextureFormat.rgba8_snorm;
+    const uploaded = try load_texture.loadTextureIntoGpu(gctx, allocator, image, .{ .format = format, .generate_mipmaps = true });
+    defer uploaded.deinit(gctx);
+    const info = gctx.lookupResourceInfo(uploaded.texture_handle).?;
+    try std.testing.expectEqual(format, info.format);
+    try std.testing.expectEqual(@as(u32, 9), info.mip_level_count);
+    try std.testing.expect(!info.usage.render_attachment);
+    try std.testing.expect(gctx.mipgens.contains(format));
 }
 
 /// Exercise the production previews with the 3D overlay's fresh depth attachment.
@@ -268,7 +290,7 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
     scene.camera.updatePosition(.{ 0, -4, -160 });
 
     const extent: wgpu.Extent3D = .{ .width = 64, .height = 64 };
-    const color = gctx.device.createTexture(.{ .size = extent, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    const color = gctx.device.createTexture(.{ .size = extent, .format = scene_targets.COLOR_OUTPUT_FORMAT, .usage = .{ .render_attachment = true, .copy_src = true } });
     defer color.release();
     const color_view = color.createView(.{});
     defer color_view.release();
@@ -280,7 +302,7 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
     defer depth.release();
     const depth_view = depth.createView(.{});
     defer depth_view.release();
-    const readback = gctx.device.createBuffer(.{ .size = 64 * 64 * 4, .usage = .{ .copy_dst = true, .map_read = true } });
+    const readback = gctx.device.createBuffer(.{ .size = 64 * 64 * @sizeOf([4]f16), .usage = .{ .copy_dst = true, .map_read = true } });
     defer readback.release();
     const threshold = @import("scene_object_visibility.zig").Index(@import("game_object.zig").GameObject).flat_threshold;
     for ([_]usize{ 3, 3, threshold, threshold + 1, threshold + 2 }, 0..) |count, step| {
@@ -337,25 +359,25 @@ fn checkRegisteredBackgroundDrawOrder(engine: *Engine) !void {
         engine.allocator = saved_allocator;
         try std.testing.expect(!failing.has_induced_failure);
         pass.end();
-        encoder.copyTextureToBuffer(.{ .texture = color }, .{ .buffer = readback, .layout = .{ .bytes_per_row = 64 * 4, .rows_per_image = 64 } }, extent);
+        encoder.copyTextureToBuffer(.{ .texture = color }, .{ .buffer = readback, .layout = .{ .bytes_per_row = 64 * @sizeOf([4]f16), .rows_per_image = 64 } }, extent);
         const commands = encoder.finish(null);
         defer commands.release();
         gctx.submit(&.{commands});
         var mapping: MutationMap = .{};
-        readback.mapAsync(.{ .read = true }, 0, 64 * 64 * 4, MutationMap.callback, &mapping);
+        readback.mapAsync(.{ .read = true }, 0, 64 * 64 * @sizeOf([4]f16), MutationMap.callback, &mapping);
         defer {
             readback.unmap();
             while (!mapping.done) gctx.device.tick();
         }
         try @import("world_coordinate_readback.zig").waitForCallback(gctx.device, &mapping.done);
         try std.testing.expectEqual(wgpu.BufferMapAsyncStatus.success, mapping.status);
-        const pixels = readback.getConstMappedRange([4]u8, 0, 64 * 64) orelse return error.NoMappedGpuResults;
-        try std.testing.expectEqual([4]u8{ 255, 0, 0, 255 }, pixels[31 * 64 + 31]);
-        const expected_sky: [4]u8 = if (step == 0 or count == threshold + 2) .{ 0, 255, 0, 255 } else .{ 0, 0, 255, 255 };
+        const pixels = readback.getConstMappedRange([4]f16, 0, 64 * 64) orelse return error.NoMappedGpuResults;
+        try std.testing.expectEqual([4]f16{ 1, 0, 0, 1 }, pixels[31 * 64 + 31]);
+        const expected_sky: [4]f16 = if (step == 0 or count == threshold + 2) .{ 0, 1, 0, 1 } else .{ 0, 0, 1, 1 };
         try std.testing.expectEqual(expected_sky, pixels[0]);
-        // The inset inverts native depth from layer 0 (1 - 0.25).
-        const inset_color = [4]u8{ 191, 191, 191, 255 };
-        const red = [4]u8{ 255, 0, 0, 255 };
+        // The inset shows sRGB 0.75, the inverse native depth from layer 0.
+        const inset_color = [4]f16{ 0.522522, 0.522522, 0.522522, 1 };
+        const red = [4]f16{ 1, 0, 0, 1 };
         try std.testing.expectEqual(if (debug_inset) inset_color else red, pixels[36 * 64 + 36]);
         try std.testing.expectEqual(if (debug_inset) inset_color else expected_sky, pixels[60 * 64 + 60]);
     }

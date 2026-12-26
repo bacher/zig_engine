@@ -4434,7 +4434,7 @@ pub fn main(init: std.process.Init) !void {
         engine.bind_group_layouts.regular.bind_group_layout_handle,
         engine.gctx.swapchain_descriptor.format,
     );
-    game.player_skin = try engine.loadTexture(content_dir ++ "/default-skin.png", .{});
+    game.player_skin = try engine.loadTexture(content_dir ++ "/default-skin.png", .{ .srgb = true });
     game.empty_hands_renderer = empty_hands.Renderer.init(
         engine.gctx,
         engine.bind_group_layouts.regular,

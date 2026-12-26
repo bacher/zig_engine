@@ -73,7 +73,7 @@ pub const ModelDescriptor = struct {
                 gctx,
                 allocator,
                 image,
-                .{ .generate_mipmaps = image.width == image.height },
+                .{ .generate_mipmaps = image.width == image.height, .srgb = true },
             );
             owns_color_texture = true;
         } else if (options.color_texture_fallback) |fallback| {

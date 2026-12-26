@@ -2,7 +2,7 @@ const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
 
 const wgsl_vs = @embedFile("../shaders/quad/vs.wgsl");
-const wgsl_fs = @embedFile("../shaders/quad/fs_final.wgsl");
+pub const fragment_source = @embedFile("../shaders/color_space.wgsl") ++ @embedFile("../shaders/quad/fs_final.wgsl");
 
 const Pipeline = @import("../pipeline.zig").Pipeline;
 const BindGroupLayouts = @import("../bind_group_layouts.zig").BindGroupLayouts;
@@ -20,7 +20,7 @@ pub fn createScreenQuadPipeline(
     const vs_module = zgpu.createWgslShaderModule(gctx.device, wgsl_vs, "vs");
     defer vs_module.release();
 
-    const fs_module = zgpu.createWgslShaderModule(gctx.device, wgsl_fs, "fs");
+    const fs_module = zgpu.createWgslShaderModule(gctx.device, fragment_source, "final composite");
     defer fs_module.release();
 
     const color_targets = [_]wgpu.ColorTargetState{.{

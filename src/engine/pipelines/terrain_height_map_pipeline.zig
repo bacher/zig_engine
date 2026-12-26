@@ -3,7 +3,7 @@ const wgpu = zgpu.wgpu;
 const camera_depth = @import("../camera_depth.zig");
 
 const wgsl_vs = @embedFile("../shaders/terrain_height_map/geometry.wgsl") ++ @embedFile("../shaders/terrain_height_map/vs.wgsl");
-const wgsl_fs = @import("../shadow_cascades.zig").sampling_shader ++ @embedFile("../shaders/terrain_height_map/fs.wgsl");
+const wgsl_fs = @import("../shadow_cascades.zig").sampling_shader ++ @embedFile("../shaders/color_space.wgsl") ++ @embedFile("../shaders/terrain_height_map/fs.wgsl");
 
 const Pipeline = @import("../pipeline.zig").Pipeline;
 const BindGroupLayouts = @import("../bind_group_layouts.zig").BindGroupLayouts;

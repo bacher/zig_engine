@@ -32,6 +32,6 @@ struct CargoVertex {
 
 @fragment fn fs(input: CargoVertex) -> @location(0) vec4f {
     let color = materialColor(input.material_side, textureSample(atlas, atlas_sampler, input.uv), input.uv);
-    let light = 0.6 + 0.4 * max(dot(input.normal, normalize(vec3f(-0.4, -0.3, 0.8))), 0.0);
-    return vec4f(color.rgb * light, 1);
+    let shade = 0.6 + 0.4 * max(dot(input.normal, normalize(vec3f(-0.4, -0.3, 0.8))), 0.0);
+    return vec4f(linearToSrgb(color.rgb * srgbToLinear(vec3f(shade)).r), 1);
 }

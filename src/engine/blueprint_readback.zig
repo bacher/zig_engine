@@ -40,7 +40,7 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse) !void
     defer renderer.deinit(gctx);
 
     const texel_extent = wgpu.Extent3D{ .width = 1, .height = 1, .depth_or_array_layers = 1 };
-    const atlas = device.createTexture(.{ .size = texel_extent, .format = .rgba8_unorm, .usage = .{ .texture_binding = true, .copy_dst = true } });
+    const atlas = device.createTexture(.{ .size = texel_extent, .format = .rgba8_unorm_srgb, .usage = .{ .texture_binding = true, .copy_dst = true } });
     defer atlas.release();
     const atlas_view = atlas.createView(.{});
     defer atlas_view.release();
@@ -199,7 +199,7 @@ fn checkCachedMiniatures(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRes
     var renderer = blueprint.Renderer.initWithAllocator(gctx, atlas_layout.bind_group_layout_handle, .rgba8_unorm, allocator);
     defer renderer.deinit(gctx);
     const extent = wgpu.Extent3D{ .width = 1, .height = 1, .depth_or_array_layers = 1 };
-    const atlas = device.createTexture(.{ .size = extent, .format = .rgba8_unorm, .usage = .{ .texture_binding = true, .copy_dst = true } });
+    const atlas = device.createTexture(.{ .size = extent, .format = .rgba8_unorm_srgb, .usage = .{ .texture_binding = true, .copy_dst = true } });
     defer atlas.release();
     const atlas_view = atlas.createView(.{});
     defer atlas_view.release();
@@ -580,7 +580,7 @@ fn checkCachedPreview(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRespon
         texel.* = .{ @intCast(32 + (13 * x + 3 * y) % 192), @intCast(32 + (5 * x + 17 * y) % 192), @intCast(32 + (19 * x + 7 * y) % 192), 255 };
     }
     const atlas_extent = wgpu.Extent3D{ .width = atlas_side, .height = atlas_side, .depth_or_array_layers = 1 };
-    const atlas = device.createTexture(.{ .size = atlas_extent, .format = .rgba8_unorm, .usage = .{ .texture_binding = true, .copy_dst = true } });
+    const atlas = device.createTexture(.{ .size = atlas_extent, .format = .rgba8_unorm_srgb, .usage = .{ .texture_binding = true, .copy_dst = true } });
     defer atlas.release();
     const atlas_view = atlas.createView(.{});
     defer atlas_view.release();

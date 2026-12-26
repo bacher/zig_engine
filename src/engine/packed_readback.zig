@@ -16,7 +16,9 @@ const ShadowMapTexture = @import("textures/shadow_map_texture.zig").ShadowMapTex
 const DirectionalLight = light_module.DirectionalLight;
 const side = 128;
 const pixels = side * side;
-const bytes = pixels * 4;
+const color_bytes = pixels * @sizeOf([4]f16);
+const depth_bytes = pixels * @sizeOf(f32);
+const frame_bytes = color_bytes + depth_bytes;
 const background = [4]u8{ 32, 64, 96, 255 };
 const Case = enum {
     cube_front,
@@ -162,7 +164,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     defer scene_binding.release();
     const extent = wgpu.Extent3D{ .width = side, .height = side, .depth_or_array_layers = 1 };
     const atlas_extent = if (real_atlas) wgpu.Extent3D{ .width = 1024, .height = 1024, .depth_or_array_layers = 1 } else extent;
-    const atlas = device.createTexture(.{ .size = atlas_extent, .format = .rgba8_unorm, .usage = .{ .texture_binding = true, .copy_dst = true } });
+    const atlas = device.createTexture(.{ .size = atlas_extent, .format = .rgba8_unorm_srgb, .usage = .{ .texture_binding = true, .copy_dst = true } });
     defer atlas.release();
     const atlas_view = atlas.createView(.{});
     defer atlas_view.release();
@@ -237,7 +239,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     const light_binding = device.createBindGroup(.{ .layout = gctx.lookupResource(layouts.shadow_map.bind_group_layout_handle).?, .entries = &light_entries, .entry_count = light_entries.len });
     defer light_binding.release();
 
-    const color = device.createTexture(.{ .size = extent, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    const color = device.createTexture(.{ .size = extent, .format = @import("pipelines/_first_pass_color_targets.zig").COLOR_OUTPUT_FORMAT, .usage = .{ .render_attachment = true, .copy_src = true } });
     defer color.release();
     const color_view = color.createView(.{});
     defer color_view.release();
@@ -250,7 +252,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
     const depth_view = depth.createView(.{});
     defer depth_view.release();
     const case_count = cases.len + if (real_atlas) @as(usize, 0) else transition_probes.len;
-    const mapped_size = bytes * 2 * case_count;
+    const mapped_size = frame_bytes * case_count;
     const mapped = buffer(device, mapped_size, .{ .copy_dst = true, .map_read = true });
     defer mapped.release();
     var faces: [6]cargo.Face = undefined;
@@ -399,7 +401,7 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
             }
         }
         const color_attachments = [_]wgpu.RenderPassColorAttachment{
-            .{ .view = color_view, .load_op = .clear, .store_op = .store, .clear_value = .{ .r = 32.0 / 255.0, .g = 64.0 / 255.0, .b = 96.0 / 255.0, .a = 1 } },
+            .{ .view = color_view, .load_op = .clear, .store_op = .store, .clear_value = .{ .r = srgbToLinear(32.0 / 255.0), .g = srgbToLinear(64.0 / 255.0), .b = srgbToLinear(96.0 / 255.0), .a = 1 } },
             .{ .view = normal_view, .load_op = .clear, .store_op = .store },
         };
         const pass = encoder.beginRenderPass(.{ .color_attachments = if (shadow) null else &color_attachments, .color_attachment_count = if (shadow) 0 else color_attachments.len, .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = if (shadow) 1 else if (case == .cube_hidden) 0.9 else 0 } });
@@ -422,8 +424,8 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
             else => {},
         }
         pass.end();
-        if (!shadow) encoder.copyTextureToBuffer(.{ .texture = color }, .{ .buffer = mapped, .layout = .{ .offset = index * bytes * 2, .bytes_per_row = side * 4, .rows_per_image = side } }, extent);
-        encoder.copyTextureToBuffer(.{ .texture = depth, .aspect = .depth_only }, .{ .buffer = mapped, .layout = .{ .offset = index * bytes * 2 + bytes, .bytes_per_row = side * 4, .rows_per_image = side } }, extent);
+        if (!shadow) encoder.copyTextureToBuffer(.{ .texture = color }, .{ .buffer = mapped, .layout = .{ .offset = index * frame_bytes, .bytes_per_row = side * @sizeOf([4]f16), .rows_per_image = side } }, extent);
+        encoder.copyTextureToBuffer(.{ .texture = depth, .aspect = .depth_only }, .{ .buffer = mapped, .layout = .{ .offset = index * frame_bytes + color_bytes, .bytes_per_row = side * 4, .rows_per_image = side } }, extent);
         const commands = encoder.finish(null);
         defer commands.release();
         gctx.queue.submit(&.{commands});
@@ -447,8 +449,10 @@ fn writeArtifacts(directory: []const u8, data: []const u8, real_atlas: bool) !vo
         const image = try allocator.alloc(u8, 15 + pixels * 3);
         defer allocator.free(image);
         @memcpy(image[0..15], "P6\n128 128\n255\n");
-        const input = data[@as(usize, @backingInt(case)) * bytes * 2 ..][0..bytes];
-        for (0..pixels) |index| @memcpy(image[15 + index * 3 ..][0..3], input[index * 4 ..][0..3]);
+        for (0..pixels) |index| {
+            const color = displayColor(linearColor(data, @backingInt(case), index));
+            @memcpy(image[15 + index * 3 ..][0..3], color[0..3]);
+        }
         const path = try std.fmt.allocPrint(allocator, "{s}/{s}-{s}{s}.ppm", .{ directory, @tagName(case), if (WorldLayout.wrap_x) "wrapped" else "finite", if (real_atlas) "-content" else "" });
         defer allocator.free(path);
         try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = image });
@@ -492,10 +496,27 @@ fn colorAt(data: []const u8, case: Case, x: f32, y: f32) [4]u8 {
     return colorAtIndex(data, @backingInt(case), x, y);
 }
 fn colorAtIndex(data: []const u8, index: usize, x: f32, y: f32) [4]u8 {
-    return data[index * bytes * 2 + pixel(x, y) * 4 ..][0..4].*;
+    return displayColor(linearColor(data, index, pixel(x, y)));
+}
+fn linearColor(data: []const u8, frame: usize, index: usize) [4]f16 {
+    const size = @sizeOf([4]f16);
+    return @bitCast(data[frame * frame_bytes + index * size ..][0..size].*);
+}
+fn srgbToLinear(srgb: f32) f32 {
+    return if (srgb <= 0.04045) srgb / 12.92 else std.math.pow(f32, (srgb + 0.055) / 1.055, 2.4);
+}
+fn displayColor(linear: [4]f16) [4]u8 {
+    var display: [4]u8 = undefined;
+    for (linear[0..3], display[0..3]) |channel, *encoded| {
+        const value: f32 = std.math.clamp(@as(f32, channel), 0, 1);
+        const srgb = if (value <= 0.0031308) 12.92 * value else 1.055 * std.math.pow(f32, value, 1.0 / 2.4) - 0.055;
+        encoded.* = @intFromFloat(@round(srgb * 255));
+    }
+    display[3] = @intFromFloat(@round(@as(f32, linear[3]) * 255));
+    return display;
 }
 fn depthAt(data: []const u8, case: Case, x: f32, y: f32) f32 {
-    return @bitCast(data[@as(usize, @backingInt(case)) * bytes * 2 + bytes + pixel(x, y) * 4 ..][0..4].*);
+    return @bitCast(data[@as(usize, @backingInt(case)) * frame_bytes + color_bytes + pixel(x, y) * 4 ..][0..4].*);
 }
 fn inspect(data: []const u8, caster_depth_scale: f32) !void {
     const full_side = colorAt(data, .crate_full_side, 0.5, 0.65);
@@ -519,6 +540,8 @@ fn inspect(data: []const u8, caster_depth_scale: f32) !void {
     try std.testing.expectEqual(background, colorAt(data, .cube_hidden, 0.25, 0.7));
     try std.testing.expectApproxEqAbs(@as(f32, 0.9), depthAt(data, .cube_hidden, 0.25, 0.7), 1e-5);
     const lit = colorAt(data, .cube_front, 0.75, 0.7);
+    const left_linear = linearColor(data, @backingInt(Case.cube_front), pixel(0.25, 0.7));
+    const right_linear = linearColor(data, @backingInt(Case.cube_front), pixel(0.75, 0.7));
     for (cases) |case| {
         const probe = shadowProbe(case) orelse continue;
         if (probe.layer == null) {
@@ -526,17 +549,20 @@ fn inspect(data: []const u8, caster_depth_scale: f32) !void {
             continue;
         }
         const shaded = colorAt(data, case, 0.25, 0.7);
-        for (0..3) |axis| try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(resource[axis])) / 2, @as(f32, @floatFromInt(shaded[axis])), 1);
+        const shaded_linear = linearColor(data, @backingInt(case), pixel(0.25, 0.7));
+        for (left_linear[0..3], shaded_linear[0..3]) |full_light, actual| {
+            try std.testing.expectApproxEqAbs(@as(f32, full_light) * srgbToLinear(0.5), @as(f32, actual), 0.001);
+        }
         try std.testing.expectEqual(resource[3], shaded[3]);
         try std.testing.expectEqual(lit, colorAt(data, case, 0.75, 0.7));
     }
     for (transition_probes, cases.len..) |probe, index| {
         errdefer std.debug.print("Shadow transition layer={d} depth={d} expected weight={d}\n", .{ probe.layer, probe.view_depth, probe.expected_weight });
         const factors = [2]f32{ 0.5 + 0.5 * probe.expected_weight, if (probe.layer == 0) 1 else 1 - 0.5 * probe.expected_weight };
-        for ([_]f32{ 0.25, 0.75 }, [2][4]u8{ resource, lit }, factors) |x, full_light, factor| {
-            const actual = colorAtIndex(data, index, x, 0.7);
+        for ([_]f32{ 0.25, 0.75 }, [2][4]f16{ left_linear, right_linear }, factors) |x, full_light, factor| {
+            const actual = linearColor(data, index, pixel(x, 0.7));
             for (actual[0..3], full_light[0..3]) |channel, unshadowed| {
-                try std.testing.expectApproxEqAbs(@as(f32, @floatFromInt(unshadowed)) * factor, @as(f32, @floatFromInt(channel)), 1);
+                try std.testing.expectApproxEqAbs(@as(f32, unshadowed) * srgbToLinear(factor), @as(f32, channel), 0.001);
             }
             try std.testing.expectEqual(full_light[3], actual[3]);
         }

@@ -11,7 +11,9 @@ const callbacks = @import("world_coordinate_readback.zig");
 const ShadowMapTexture = @import("textures/shadow_map_texture.zig").ShadowMapTexture;
 const side = 128;
 const pixel_count = side * side;
-const image_bytes = pixel_count * 4;
+const color_bytes = pixel_count * @sizeOf([4]f16);
+const depth_bytes = pixel_count * @sizeOf(f32);
+const frame_bytes = color_bytes + depth_bytes;
 
 pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
     return checkSurface(device, mapping, false);
@@ -120,7 +122,7 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, overs
     defer shadow_binding.release();
 
     const extent = wgpu.Extent3D{ .width = side, .height = side, .depth_or_array_layers = 1 };
-    const color = device.createTexture(.{ .size = extent, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
+    const color = device.createTexture(.{ .size = extent, .format = @import("pipelines/_first_pass_color_targets.zig").COLOR_OUTPUT_FORMAT, .usage = .{ .render_attachment = true, .copy_src = true } });
     defer color.release();
     const color_view = color.createView(.{});
     defer color_view.release();
@@ -132,7 +134,7 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, overs
     defer depth.release();
     const depth_view = depth.createView(.{});
     defer depth_view.release();
-    const readback = device.createBuffer(.{ .size = image_bytes * 2 * 3, .usage = .{ .copy_dst = true, .map_read = true } });
+    const readback = device.createBuffer(.{ .size = frame_bytes * 3, .usage = .{ .copy_dst = true, .map_read = true } });
     defer readback.release();
     const coords: @Vector(3, i32) = .{ 1, 1, 1 };
     try grid.tryAppendChunk(.{ .chunk_coords = coords, .chunk_surface_data = try surface(&.{.{ 10, 8, 8 }}), .geometry_stamp = .{ .surface_revision = 1 } });
@@ -199,24 +201,24 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, overs
         try std.testing.expectEqual(cubes * 12, triangles);
         try std.testing.expectEqual(@as(usize, if (frame == 2) 1 else 2), resident_layers);
         pass.end();
-        const offset = frame * image_bytes * 2;
-        encoder.copyTextureToBuffer(.{ .texture = color }, .{ .buffer = readback, .layout = .{ .offset = offset, .bytes_per_row = side * 4, .rows_per_image = side } }, extent);
-        encoder.copyTextureToBuffer(.{ .texture = depth, .aspect = .depth_only }, .{ .buffer = readback, .layout = .{ .offset = offset + image_bytes, .bytes_per_row = side * 4, .rows_per_image = side } }, extent);
+        const offset = frame * frame_bytes;
+        encoder.copyTextureToBuffer(.{ .texture = color }, .{ .buffer = readback, .layout = .{ .offset = offset, .bytes_per_row = side * @sizeOf([4]f16), .rows_per_image = side } }, extent);
+        encoder.copyTextureToBuffer(.{ .texture = depth, .aspect = .depth_only }, .{ .buffer = readback, .layout = .{ .offset = offset + color_bytes, .bytes_per_row = side * 4, .rows_per_image = side } }, extent);
         const command = encoder.finish(null);
         defer command.release();
         gctx.queue.submit(&.{command});
     }
     mapping.* = .{};
-    readback.mapAsync(.{ .read = true }, 0, image_bytes * 2 * 3, callbacks.MapResponse.callback, mapping);
+    readback.mapAsync(.{ .read = true }, 0, frame_bytes * 3, callbacks.MapResponse.callback, mapping);
     defer readback.unmap();
     try callbacks.waitForCallback(device, &mapping.done);
     try std.testing.expectEqual(wgpu.BufferMapAsyncStatus.success, mapping.status);
-    const before = readback.getConstMappedRange([4]u8, 0, pixel_count) orelse return error.NoMappedGpuResults;
-    const before_depth = readback.getConstMappedRange(f32, image_bytes, pixel_count) orelse return error.NoMappedGpuResults;
+    const before = readback.getConstMappedRange([4]f16, 0, pixel_count) orelse return error.NoMappedGpuResults;
+    const before_depth = readback.getConstMappedRange(f32, color_bytes, pixel_count) orelse return error.NoMappedGpuResults;
     for (1..3) |frame| {
-        const pixels = readback.getConstMappedRange([4]u8, frame * image_bytes * 2, pixel_count) orelse return error.NoMappedGpuResults;
-        const depths = readback.getConstMappedRange(f32, frame * image_bytes * 2 + image_bytes, pixel_count) orelse return error.NoMappedGpuResults;
-        try std.testing.expectEqualSlices([4]u8, before, pixels);
+        const pixels = readback.getConstMappedRange([4]f16, frame * frame_bytes, pixel_count) orelse return error.NoMappedGpuResults;
+        const depths = readback.getConstMappedRange(f32, frame * frame_bytes + color_bytes, pixel_count) orelse return error.NoMappedGpuResults;
+        try std.testing.expectEqualSlices([4]f16, before, pixels);
         try std.testing.expectEqualSlices(f32, before_depth, depths);
     }
     var counts: [2]usize = .{ 0, 0 };

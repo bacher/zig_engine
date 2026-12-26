@@ -14,10 +14,10 @@ fn palletCoverage(p: vec3f, side: u32) -> bool {
 fn packagingColor(p: vec3f, side: u32, kind: u32, base: vec4f, wood: vec4f) -> vec4f {
     if kind == 2u {
         if !strapCoverage(p, side) { discard; }
-        return vec4f(0.11, 0.14, 0.16, 1.0);
+        return vec4f(srgbToLinear(vec3f(0.11, 0.14, 0.16)), 1.0);
     }
     if kind == 0u {
-        if strapCoverage(p, side) { return vec4f(0.11, 0.14, 0.16, 1.0); }
+        if strapCoverage(p, side) { return vec4f(srgbToLinear(vec3f(0.11, 0.14, 0.16)), 1.0); }
         if palletCoverage(p, side) { return vec4f(wood.rgb, 1.0); }
         return vec4f(base.rgb, 1.0);
     }
