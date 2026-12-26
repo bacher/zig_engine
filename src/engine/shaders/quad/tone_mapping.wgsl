@@ -28,3 +28,18 @@ fn agxApproximation(rgb: vec3f) -> vec3f {
 fn acesApproximation(rgb: vec3f) -> vec3f {
     return clamp((rgb * (2.51 * rgb + 0.03)) / (rgb * (2.43 * rgb + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
 }
+
+struct DisplaySettings {
+    exposure_ev: f32,
+    tone_mapper: u32,
+}
+
+fn displayRgb(scene_rgb: vec3f, settings: DisplaySettings) -> vec3f {
+    let rgb = max(scene_rgb * exp2(settings.exposure_ev), vec3f(0.0));
+    // ToneMapper in bind_group_layouts/_types.zig.
+    switch settings.tone_mapper {
+        case 1u: { return linearToSrgb(agxApproximation(rgb)); }
+        case 2u: { return linearToSrgb(acesApproximation(rgb)); }
+        default: { return linearToSrgb(pbrNeutral(rgb)); }
+    }
+}

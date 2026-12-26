@@ -5,6 +5,9 @@ const wgpu = zgpu.wgpu;
 const zmath = @import("zmath");
 const cargo = @import("cargo_renderer.zig");
 const blueprint = @import("blueprint_renderer.zig");
+const held_block = @import("held_block.zig");
+const GPU_DisplaySettings = @import("display_color.zig").GPU_DisplaySettings;
+const ToneMapper = @import("bind_group_layouts/_types.zig").ToneMapper;
 const Camera = @import("camera.zig").Camera;
 const WorldLayout = @import("world_layout.zig").WorldLayout;
 const BlockType = @import("voxel/voxel_chunk.zig").BlockType;
@@ -74,20 +77,19 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse) !voi
     try checkBatch(&fixture, &camera, center, visible.coverage());
     try checkCoordinates(&fixture, &world, eye, center, visible);
     try checkDepthAndCoexistence(&fixture, &camera, center, visible);
-    try checkFoodContainers(&fixture, &world, center);
     const directory = if (std.c.getenv("CARGO_RENDER_ARTIFACT_DIR")) |path| std.mem.span(path) else null;
+    try checkFoodContainers(&fixture, &world, center, directory);
     if (directory) |path| try visible.write(path, "half-block-yield");
     try checkTravelSamples(&fixture, &world, directory);
     std.debug.print("Cargo GPU readback: real atlas, half-block geometry, yield appearance, perspective/rebasing, opaque depth, selection and cached miniatures ({s})\n", .{if (WorldLayout.wrap_x) "wrapped" else "finite"});
 }
 
-fn checkFoodContainers(fixture: *Fixture, world: *const WorldLayout, center: [3]f64) !void {
+fn checkFoodContainers(fixture: *Fixture, world: *const WorldLayout, center: [3]f64, directory: ?[]const u8) !void {
     var atlas_layout = @import("bind_group_layouts/regular.zig").RegularBindGroupLayout.init(fixture.gctx, .tvdim_2d);
     defer atlas_layout.deinit(fixture.gctx);
     var renderer = cargo.Renderer.initFoodContainers(fixture.gctx, atlas_layout.bind_group_layout_handle, .rgba8_unorm);
     defer renderer.deinit(fixture.gctx);
-    // Creating the held pipeline validates the same geometry in the camera-space vertex entry point.
-    const held = @import("held_block.zig").Renderer.init(fixture.gctx, atlas_layout.bind_group_layout_handle, .rgba8_unorm);
+    const held = held_block.Renderer.init(fixture.gctx, atlas_layout.bind_group_layout_handle, .rgba8_unorm);
     defer held.deinit(fixture.gctx);
     const previous = fixture.renderer;
     fixture.renderer = &renderer;
@@ -98,6 +100,18 @@ fn checkFoodContainers(fixture: *Fixture, world: *const WorldLayout, center: [3]
     defer empty.deinit();
     try std.testing.expect(empty.coverage() > 100);
     try std.testing.expectEqual(null, firstFoodPixel(empty));
+
+    const filled_basket = cargo.foodContainerInstance(&camera, center, .basket, 10);
+    try checkFoodExposure(fixture, &camera, .{ .cargo_values = &.{filled_basket} }, directory);
+    try checkFoodExposure(fixture, &camera, .{ .held = .{ .renderer = &held, .material = .food_crate, .fill_level = 10 } }, null);
+
+    const ordinary_held = HeldDraw{ .renderer = &held, .material = .planks };
+    const default_hand = try fixture.capture(&camera, .{ .held = ordinary_held });
+    defer default_hand.deinit();
+    const bright_hand = try fixture.capture(&camera, .{ .held = ordinary_held, .display = .{ .exposure_ev = 1, .tone_mapper = @backingInt(ToneMapper.aces) } });
+    defer bright_hand.deinit();
+    try std.testing.expect(default_hand.coverage() > 100);
+    try expectSame(default_hand, bright_hand);
 
     var previous_row: ?usize = null;
     for (1..11) |level| {
@@ -110,9 +124,63 @@ fn checkFoodContainers(fixture: *Fixture, world: *const WorldLayout, center: [3]
     }
 }
 
+fn checkFoodExposure(fixture: *Fixture, camera: *const Camera, draw: Options, directory: ?[]const u8) !void {
+    var options = draw;
+    options.display.exposure_ev = -1;
+    const dark = try fixture.capture(camera, options);
+    defer dark.deinit();
+    options.display.exposure_ev = 1;
+    const bright = try fixture.capture(camera, options);
+    defer bright.deinit();
+    options.display.tone_mapper = @backingInt(ToneMapper.aces);
+    const aces = try fixture.capture(camera, options);
+    defer aces.deinit();
+    try std.testing.expectEqualSlices(f32, dark.depth, bright.depth);
+    try std.testing.expectEqualSlices(f32, dark.depth, aces.depth);
+
+    var fill_pixels: usize = 0;
+    var bright_wood_pixels: usize = 0;
+    var remapped_pixels: usize = 0;
+    for (dark.color, bright.color, aces.color, dark.depth) |low, high, remapped, depth| {
+        if (depth == 0) {
+            try std.testing.expectEqual(background, high);
+            try std.testing.expectEqual(background, remapped);
+            continue;
+        }
+        if (!std.meta.eql(high, remapped)) remapped_pixels += 1;
+        if (isFoodPixel(low)) {
+            // On the fill, both exposures keep the peak below the Neutral shoulder.
+            // The linear G-R difference cancels the common black offset. Two stops
+            // must multiply it by four, within 8-bit output quantization error.
+            const low_chroma = linearChannel(low[1]) - linearChannel(low[0]);
+            const high_chroma = linearChannel(high[1]) - linearChannel(high[0]);
+            try std.testing.expectApproxEqAbs(low_chroma * 4, high_chroma, 0.008);
+            fill_pixels += 1;
+        } else if (high[0] > low[0] +| 8) {
+            bright_wood_pixels += 1;
+        }
+    }
+    try std.testing.expect(fill_pixels > 100);
+    try std.testing.expect(bright_wood_pixels > 100);
+    try std.testing.expect(remapped_pixels > 100);
+    if (directory) |path| {
+        try dark.write(path, "basket-ev-minus-one");
+        try bright.write(path, "basket-ev-plus-one");
+    }
+}
+
+fn linearChannel(encoded: u8) f32 {
+    const value = @as(f32, @floatFromInt(encoded)) / 255.0;
+    return if (value <= 0.04045) value / 12.92 else std.math.pow(f32, (value + 0.055) / 1.055, 2.4);
+}
+
+fn isFoodPixel(color: [4]u8) bool {
+    return color[1] > @as(u16, color[0]) * 2 and color[1] > @as(u16, color[2]) * 2;
+}
+
 fn firstFoodPixel(frame: Snapshot) ?usize {
     for (frame.color, 0..) |color, i| {
-        if (color[1] > @as(u16, color[0]) * 2 and color[1] > @as(u16, color[2]) * 2) return i / frame.width;
+        if (isFoodPixel(color)) return i / frame.width;
     }
     return null;
 }
@@ -308,6 +376,12 @@ fn projectedCenterIndex(image: Snapshot, camera: *const Camera, instance: cargo.
     return y * image.width + x;
 }
 
+const HeldDraw = struct {
+    renderer: *const held_block.Renderer,
+    material: BlockType,
+    fill_level: u4 = 0,
+};
+
 const Options = struct {
     cargo_values: []const cargo.GPU_Instance = &.{},
     scenery_values: []const blueprint.Instance = &.{},
@@ -316,6 +390,8 @@ const Options = struct {
     selection_start: ?u32 = null,
     clear_depth: f32 = 0,
     cargo_first: bool = false,
+    held: ?HeldDraw = null,
+    display: GPU_DisplaySettings = .{},
 };
 
 const Fixture = struct {
@@ -335,11 +411,15 @@ const Fixture = struct {
         const attachments = [_]wgpu.RenderPassColorAttachment{.{ .view = target.color_view, .load_op = .clear, .store_op = .store, .clear_value = .{ .r = 32.0 / 255.0, .g = 64.0 / 255.0, .b = 96.0 / 255.0, .a = 1 } }};
         const pass = encoder.beginRenderPass(.{ .color_attachments = &attachments, .color_attachment_count = attachments.len, .depth_stencil_attachment = &.{ .view = target.depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = options.clear_depth } });
         defer pass.release();
-        if (options.cargo_first) try self.renderer.draw(self.gctx, pass, self.atlas, camera, options.cargo_values);
+        if (options.cargo_first) try self.renderer.drawWithDisplay(self.gctx, pass, self.atlas, camera, options.cargo_values, options.display);
         self.scenery.draw(self.gctx, pass, self.atlas, camera, options.scenery_values, options.selection_start);
         try self.scenery.drawMiniatures(self.gctx, pass, self.atlas, camera, options.miniature_ids, blueprint.capacity);
-        if (!options.cargo_first) try self.renderer.draw(self.gctx, pass, self.atlas, camera, options.cargo_values);
+        if (!options.cargo_first) try self.renderer.drawWithDisplay(self.gctx, pass, self.atlas, camera, options.cargo_values, options.display);
         self.reference.draw(self.gctx, pass, self.atlas, camera, options.reference_values, null);
+        if (options.held) |held| held.renderer.drawWithFillAndDisplay(self.gctx, pass, self.atlas, camera.clip_from_view, held.material, held.fill_level, .{
+            .screen_position = .{ 0, -0.88 },
+            .rotation_degrees = .{ 28, 36, -0.1 },
+        }, options.display);
         pass.end();
         const extent = wgpu.Extent3D{ .width = target.width, .height = target.height, .depth_or_array_layers = 1 };
         const image_bytes = @as(u64, target.width) * target.height * 4;

@@ -29,8 +29,6 @@ const VIEW_DIRECT = 5u;
 const VIEW_AMBIENT = 6u;
 const TONE_MAPPER_SHIFT = 5u;
 const TONE_MAPPER_MASK = 0x3u;
-const TONE_MAPPER_AGX = 1u;
-const TONE_MAPPER_ACES = 2u;
 
 fn sampleAmbientOcclusion(uv: vec2f) -> f32 {
     if (uniforms.settings & SSAO_BLUR_ENABLED_MASK) == 0u {
@@ -65,20 +63,9 @@ fn sunIrradiance(normal: vec3f, visibility: f32) -> vec3f {
     return uniforms.sun_color * (diffuse * uniforms.sun_intensity * visibility);
 }
 
-fn toneMap(rgb: vec3f) -> vec3f {
-    if LIGHTING_DEBUG {
-        let mapper = (uniforms.settings >> TONE_MAPPER_SHIFT) & TONE_MAPPER_MASK;
-        switch mapper {
-            case TONE_MAPPER_AGX: { return agxApproximation(rgb); }
-            case TONE_MAPPER_ACES: { return acesApproximation(rgb); }
-            default: {}
-        }
-    }
-    return pbrNeutral(rgb);
-}
-
-fn displayRgb(scene_rgb: vec3f) -> vec3f {
-    return linearToSrgb(toneMap(max(scene_rgb * exp2(uniforms.exposure_ev), vec3f(0.0))));
+fn compositeDisplaySettings() -> DisplaySettings {
+    let mapper = (uniforms.settings >> TONE_MAPPER_SHIFT) & TONE_MAPPER_MASK;
+    return DisplaySettings(uniforms.exposure_ev, select(0u, mapper, LIGHTING_DEBUG));
 }
 
 fn debugLighting(view: u32, color: vec4f, encoded_normal: vec4f, uv: vec2f) -> vec3f {
@@ -92,8 +79,8 @@ fn debugLighting(view: u32, color: vec4f, encoded_normal: vec4f, uv: vec2f) -> v
     switch view {
         case VIEW_NORMAL: { return normal * 0.5 + 0.5; }
         case VIEW_SHADOW: { return vec3f(color.a); }
-        case VIEW_DIRECT: { return displayRgb(color.rgb * sunIrradiance(normal, color.a)); }
-        case VIEW_AMBIENT: { return displayRgb(color.rgb * hemisphericIrradiance(normal) * ambientOcclusion(uv)); }
+        case VIEW_DIRECT: { return displayRgb(color.rgb * sunIrradiance(normal, color.a), compositeDisplaySettings()); }
+        case VIEW_AMBIENT: { return displayRgb(color.rgb * hemisphericIrradiance(normal) * ambientOcclusion(uv), compositeDisplaySettings()); }
         default: { return vec3f(0.0); }
     }
 }
@@ -119,10 +106,10 @@ fn debugLighting(view: u32, color: vec4f, encoded_normal: vec4f, uv: vec2f) -> v
         let ambient = hemisphericIrradiance(normal) * ambientOcclusion(uv);
         let direct = sunIrradiance(normal, color.a);
         let scene_rgb = color.rgb * (ambient + direct);
-        return vec4f(displayRgb(scene_rgb), 1.0);
+        return vec4f(displayRgb(scene_rgb, compositeDisplaySettings()), 1.0);
     }
     if encoded_normal.a > 0.0 {
-        return vec4f(displayRgb(color.rgb), color.a);
+        return vec4f(displayRgb(color.rgb, compositeDisplaySettings()), color.a);
     }
     return vec4f(linearToSrgb(color.rgb), color.a);
 }

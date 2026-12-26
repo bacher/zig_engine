@@ -10,21 +10,28 @@ const Frustum = @import("frustum.zig").Frustum;
 const BlockType = @import("voxel/voxel_chunk.zig").BlockType;
 const chunks = @import("chunk_utils.zig");
 const food_container = @import("food_container.zig");
+const display_color = @import("display_color.zig");
+const GPU_DisplaySettings = display_color.GPU_DisplaySettings;
 
 pub const side: f32 = 0.5;
 pub const vertex_count: u32 = 36;
-pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ food_container.shader ++ @embedFile("shaders/color_space.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/cargo.wgsl");
+pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ food_container.shader ++ display_color.shader ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/cargo.wgsl");
 
 pub const GPU_Instance = extern struct {
     center: [3]f32,
     material: u32,
 };
-pub const GPU_Transform = extern struct { clip_from_chunk: GPU_Mat };
+pub const GPU_Transform = extern struct {
+    clip_from_chunk: GPU_Mat,
+    display: GPU_DisplaySettings,
+    _padding: [2]u32 = .{ 0, 0 },
+};
 
 comptime {
     std.debug.assert(@sizeOf(GPU_Instance) == 16);
     std.debug.assert(@offsetOf(GPU_Instance, "material") == 12);
-    std.debug.assert(@sizeOf(GPU_Transform) == 64);
+    std.debug.assert(@sizeOf(GPU_Transform) == 80);
+    std.debug.assert(@offsetOf(GPU_Transform, "display") == 64);
 }
 
 /// Storage-space center, including lifted X from the shared flight segment.
@@ -89,7 +96,7 @@ pub const Renderer = struct {
 
     fn initGeometry(gctx: *zgpu.GraphicsContext, atlas_layout: zgpu.BindGroupLayoutHandle, format: wgpu.TextureFormat, geometry: Geometry) Renderer {
         const layout = gctx.createBindGroupLayout(&.{
-            zgpu.bufferEntry(0, .{ .vertex = true }, .uniform, false, @sizeOf(GPU_Transform)),
+            zgpu.bufferEntry(0, .{ .vertex = true, .fragment = geometry == .food_container }, .uniform, false, @sizeOf(GPU_Transform)),
             zgpu.bufferEntry(1, .{ .vertex = true }, .read_only_storage, false, @sizeOf(GPU_Instance)),
         });
         const uniform = gctx.createBuffer(.{ .label = "cargo camera", .usage = .{ .uniform = true, .copy_dst = true }, .size = @sizeOf(GPU_Transform) });
@@ -111,7 +118,10 @@ pub const Renderer = struct {
                 .cube => "vs",
                 .food_container => "foodContainerVs",
             } },
-            .fragment = &.{ .module = module, .entry_point = "fs", .targets = &targets, .target_count = targets.len },
+            .fragment = &.{ .module = module, .entry_point = switch (geometry) {
+                .cube => "fs",
+                .food_container => "foodContainerFs",
+            }, .targets = &targets, .target_count = targets.len },
         });
         return .{ .layout = layout, .uniform = uniform, .instances = instances, .binding = binding, .pipeline = pipeline, .vertices = switch (geometry) {
             .cube => vertex_count,
@@ -130,6 +140,10 @@ pub const Renderer = struct {
     /// One upload and draw on the existing world-depth pass. The buffer belongs
     /// only to cargo, so simultaneous blueprint uploads cannot overwrite it.
     pub fn draw(self: *Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, atlas: wgpu.BindGroup, camera: *const Camera, values: []const GPU_Instance) !void {
+        try self.drawWithDisplay(gctx, pass, atlas, camera, values, .{});
+    }
+
+    pub fn drawWithDisplay(self: *Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, atlas: wgpu.BindGroup, camera: *const Camera, values: []const GPU_Instance, display: GPU_DisplaySettings) !void {
         if (values.len == 0) return;
         if (values.len > self.allocated_capacity) {
             var limits: wgpu.SupportedLimits = .{};
@@ -148,7 +162,7 @@ pub const Renderer = struct {
             self.binding = binding;
             self.allocated_capacity = capacity;
         }
-        const transform: GPU_Transform = .{ .clip_from_chunk = GPU_Mat.init(camera.clip_from_world_chunked) };
+        const transform: GPU_Transform = .{ .clip_from_chunk = GPU_Mat.init(camera.clip_from_world_chunked), .display = display };
         gctx.queue.writeBuffer(gctx.lookupResource(self.uniform).?, 0, GPU_Transform, &.{transform});
         gctx.queue.writeBuffer(gctx.lookupResource(self.instances).?, 0, GPU_Instance, values);
         pass.setPipeline(gctx.lookupResource(self.pipeline).?);

@@ -37,7 +37,7 @@ flowchart LR
 | SSAO | Full-screen pass reconstructs view-space positions from depth and uses the normal texture to estimate occlusion; output is `r16_float`. |
 | Final | Resolves hemispheric ambient and directional diffuse lighting in linear `f32`. SSAO attenuates ambient and shadow visibility attenuates direct sunlight. Applies manual exposure, tone mapping (Khronos PBR Neutral by default), and one sRGB encoding for the `bgra8_unorm` swapchain. |
 | Block outlines | Loads swapchain color and scene depth. Draws green focus edges and colored translucent cell hints as three-pixel-wide triangle pairs, with faint occluded hints and no depth writes. |
-| World-space overlay | Loads swapchain color and scene depth for blueprint previews, target miniatures and flying cargo cubes. Opaque terrain hides cargo behind it. |
+| World-space overlay | Loads swapchain color and scene depth for blueprint previews, target miniatures, flying cargo cubes, and placed and flying food containers. Opaque terrain hides cargo and food containers behind it. |
 | 3D overlay | If `onRenderOverlay3D` exists, loads swapchain color and clears the reused scene depth attachment for camera-space geometry, including held blocks and empty hands. |
 | Overlay | If `onRender` exists, loads the swapchain color without a depth attachment, invokes the application callback, and renders GUI when enabled. |
 
@@ -48,6 +48,8 @@ When SSAO is disabled its pass returns full visibility before sampling depth or 
 The voxel atlas, glTF base color, UV fallback, skies, window box, terrain diffuse and player skin use `rgba8_unorm_srgb` for 8-bit color images. Hardware sampling decodes RGB to linear light and preserves alpha. The render mipmap path filters the previous level and writes the destination level through the same format, separately for each cubemap face. Explicit `rgba8_snorm` and `rgba32_float` data textures use the zgpu storage mipmap path. HDR images use a linear float format. The terrain mask, height map, shadow maps, depth, normals and SSAO retain their data formats. [Texture upload](../src/engine/load_texture.zig) · [Mipmaps](../src/engine/textures/mipmaps.zig)
 
 Procedural material swatches start with sRGB palette values and convert before scene shading. Blueprints, flying cargo, held blocks and empty hands sample the same color textures, shade in linear RGB, and encode their output before writing to the swapchain. GUI colors, world map image pixels, and block-outline colors remain authored in display space. Swapchain overlay blending uses those display values. [Final composite](../src/engine/shaders/quad/fs_final.wgsl)
+
+Placed, flying, and held food containers shade their wood and contents in their respective 3D overlay passes. Both food container shaders use the final pass's display transform to apply the frame's exposure and tone mapper before the single sRGB encoding. Packed warehouse food containers receive the same transform through the G-buffer's final pass. [Display transform](../src/engine/shaders/quad/tone_mapping.wgsl)
 
 ## Geometry paths
 

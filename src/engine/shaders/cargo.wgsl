@@ -1,4 +1,7 @@
-struct GPU_CargoTransform { clip_from_chunk: mat4x4f }
+struct GPU_CargoTransform {
+    clip_from_chunk: mat4x4f,
+    display: DisplaySettings,
+}
 struct GPU_CargoInstance { center: vec3f, material: u32 }
 @group(0) @binding(0) var<uniform> transform: GPU_CargoTransform;
 @group(0) @binding(1) var<storage, read> instances: array<GPU_CargoInstance>;
@@ -30,8 +33,16 @@ struct CargoVertex {
         vertex.uv, vertex.normal, vertex.material_and_side);
 }
 
-@fragment fn fs(input: CargoVertex) -> @location(0) vec4f {
+fn shadedCargoColor(input: CargoVertex) -> vec3f {
     let color = materialColor(input.material_side, textureSample(atlas, atlas_sampler, input.uv), input.uv);
     let shade = 0.6 + 0.4 * max(dot(input.normal, normalize(vec3f(-0.4, -0.3, 0.8))), 0.0);
-    return vec4f(linearToSrgb(color.rgb * srgbToLinear(vec3f(shade)).r), 1);
+    return color.rgb * srgbToLinear(vec3f(shade)).r;
+}
+
+@fragment fn fs(input: CargoVertex) -> @location(0) vec4f {
+    return vec4f(linearToSrgb(shadedCargoColor(input)), 1.0);
+}
+
+@fragment fn foodContainerFs(input: CargoVertex) -> @location(0) vec4f {
+    return vec4f(displayRgb(shadedCargoColor(input), transform.display), 1.0);
 }

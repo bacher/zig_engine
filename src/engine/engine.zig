@@ -65,6 +65,7 @@ const GPU_SceneShaderRuntimeSettings = @import("./bind_group_layouts/scene.zig")
 const post_effect = @import("./bind_group_layouts/_types.zig");
 const GPU_PostEffectShaderRuntimeSettings = post_effect.GPU_PostEffectShaderRuntimeSettings;
 const GPU_FinalPassUniform = @import("./bind_group_layouts/final_pass.zig").GPU_FinalPassUniform;
+const GPU_DisplaySettings = @import("display_color.zig").GPU_DisplaySettings;
 const zgui_utils = @import("./zgui_utils.zig");
 
 const DEBUG_INTERNAL_TEXTURE = false;
@@ -547,6 +548,11 @@ pub const Engine = struct {
         if (engine.callbacks.onKeyPress) |callback| {
             callback(engine, key_params, engine.callbacks.argument);
         }
+    }
+
+    pub fn displaySettings(engine: *const Engine) GPU_DisplaySettings {
+        const mapper: post_effect.ToneMapper = if (@import("builtin").mode == .debug) engine.state.tone_mapper else .pbr_neutral;
+        return .{ .exposure_ev = engine.exposure_ev, .tone_mapper = @backingInt(mapper) };
     }
 
     pub fn resetLighting(engine: *Engine) void {

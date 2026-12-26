@@ -80,7 +80,10 @@ where they verify different parts of the same scenario.
 | AC46 | The requesting-payer freight evaluator runs the 60 m vertical trip with 600 paid, rejects contributions of 600 and 400, then projects 400 delivered after accepting a 399-unit receiver payment. The arithmetic test independently checks conservation for all three cases. [Freight tests](../../src/voxel_app/food_freight.zig) · [Food accounting](../../src/voxel_app/food.zig) |
 
 The offscreen GPU food case checks fill visibility through crate walls and top,
-basket fill, cargo depth and shadows. The CPU rendering and scripted application
+basket fill, cargo depth and shadows. It reads back the wood and contents of a
+placed basket and a held food crate at −1 and +1 EV, verifies the expected
+exposure gain on the fill, and checks tone mapping and depth at both exposures.
+The CPU rendering and scripted application
 tests also check hand units and packed and flying fill transitions. [GPU tests](../../src/engine/world_shader_tests.zig)
 
 Timed results use controlled world time on an Apple M4 Max. The report records

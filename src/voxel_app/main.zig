@@ -2263,7 +2263,7 @@ const Game = struct {
     fn drawFoodContainers(game: *Game, scene: *Scene, pass: wgpu.RenderPassEncoder) !void {
         const renderer = if (game.food_container_renderer) |*renderer| renderer else return;
         try game.buildFoodRenderInstances(scene, game.foodTick());
-        try renderer.draw(game.engine.gctx, pass, game.engine.bind_group_minecraft_texture.wgpu_bind_group, scene.camera, game.food_render_instances.items);
+        try renderer.drawWithDisplay(game.engine.gctx, pass, game.engine.bind_group_minecraft_texture.wgpu_bind_group, scene.camera, game.food_render_instances.items, game.engine.displaySettings());
     }
 
     fn foodCoverageShape(game: *Game) ?food_coverage.Shape {
@@ -4918,7 +4918,7 @@ fn onRenderOverlay3D(engine: *Engine, pass: wgpu.RenderPassEncoder, game_opaque:
         const fill = if (game.heldFood(now)) |item| food_presentation.fillLevel(item.crate.units) else 0;
         const pose = if (material == .basket or material == .food_crate) held_container_pose else held_block_pose;
         if (game.held_block_renderer) |*renderer| {
-            if (engine.active_scene) |scene| renderer.drawWithFill(
+            if (engine.active_scene) |scene| renderer.drawWithFillAndDisplay(
                 engine.gctx,
                 pass,
                 engine.bind_group_minecraft_texture.wgpu_bind_group,
@@ -4926,6 +4926,7 @@ fn onRenderOverlay3D(engine: *Engine, pass: wgpu.RenderPassEncoder, game_opaque:
                 material,
                 fill,
                 pose.withMotion(game.held_motion.offset),
+                engine.displaySettings(),
             );
         }
     } else if (game.control_mode == .player) {

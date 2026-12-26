@@ -10,8 +10,10 @@ const BlockType = @import("voxel/voxel_chunk.zig").BlockType;
 const Pipeline = @import("pipeline.zig").Pipeline;
 const BindGroup = @import("bind_group.zig").BindGroup;
 const food_container = @import("food_container.zig");
+const display_color = @import("display_color.zig");
+const GPU_DisplaySettings = display_color.GPU_DisplaySettings;
 
-pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/pallet_geometry.wgsl") ++ food_container.shader ++ @embedFile("shaders/color_space.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/held_block.wgsl");
+pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/pallet_geometry.wgsl") ++ food_container.shader ++ display_color.shader ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/held_block.wgsl");
 
 pub fn vertexCount(block: BlockType) u32 {
     return switch (block) {
@@ -28,14 +30,16 @@ pub const Pose = @import("held_item_pose.zig").Pose;
 pub const GPU_Uniform = extern struct {
     clip_from_block: GPU_Mat,
     view_from_block: GPU_Mat,
-    material: [4]u32,
+    material: [2]u32,
+    exposure_ev: f32 = 0,
+    tone_mapper: u32 = 0,
 
     pub fn init(projection: zmath.Mat, block: BlockType, fill_level: u4, pose: Pose) GPU_Uniform {
         const view = pose.viewFromItem(projection);
         return .{
             .clip_from_block = GPU_Mat.init(utils.matMul(projection, view)),
             .view_from_block = GPU_Mat.init(view),
-            .material = .{ @backingInt(block), fill_level, 0, 0 },
+            .material = .{ @backingInt(block), fill_level },
         };
     }
 };
@@ -46,6 +50,8 @@ comptime {
     std.debug.assert(@offsetOf(GPU_Uniform, "clip_from_block") == 0);
     std.debug.assert(@offsetOf(GPU_Uniform, "view_from_block") == 64);
     std.debug.assert(@offsetOf(GPU_Uniform, "material") == 128);
+    std.debug.assert(@offsetOf(GPU_Uniform, "exposure_ev") == 136);
+    std.debug.assert(@offsetOf(GPU_Uniform, "tone_mapper") == 140);
 }
 
 /// Owns preview GPU resources; borrows the engine's atlas layout and bind group.
@@ -57,7 +63,7 @@ pub const Renderer = struct {
 
     pub fn init(gctx: *zgpu.GraphicsContext, atlas_layout: zgpu.BindGroupLayoutHandle, format: wgpu.TextureFormat) Renderer {
         const layout = gctx.createBindGroupLayout(&.{
-            zgpu.bufferEntry(0, .{ .vertex = true }, .uniform, false, @sizeOf(GPU_Uniform)),
+            zgpu.bufferEntry(0, .{ .vertex = true, .fragment = true }, .uniform, false, @sizeOf(GPU_Uniform)),
         });
         const buffer = gctx.createBuffer(.{
             .label = "held block pose",
@@ -99,7 +105,13 @@ pub const Renderer = struct {
     }
 
     pub fn drawWithFill(renderer: *const Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, atlas: wgpu.BindGroup, projection: zmath.Mat, block: BlockType, fill_level: u4, pose: Pose) void {
-        const uniform = GPU_Uniform.init(projection, block, fill_level, pose);
+        renderer.drawWithFillAndDisplay(gctx, pass, atlas, projection, block, fill_level, pose, .{});
+    }
+
+    pub fn drawWithFillAndDisplay(renderer: *const Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, atlas: wgpu.BindGroup, projection: zmath.Mat, block: BlockType, fill_level: u4, pose: Pose, display: GPU_DisplaySettings) void {
+        var uniform = GPU_Uniform.init(projection, block, fill_level, pose);
+        uniform.exposure_ev = display.exposure_ev;
+        uniform.tone_mapper = display.tone_mapper;
         gctx.queue.writeBuffer(gctx.lookupResource(renderer.buffer).?, 0, GPU_Uniform, &.{uniform});
         pass.setPipeline(renderer.pipeline.pipeline_gpu);
         pass.setBindGroup(0, renderer.binding.wgpu_bind_group, null);

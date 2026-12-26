@@ -2,7 +2,7 @@ const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
 
 const wgsl_vs = @embedFile("../shaders/quad/vs.wgsl");
-const composite_source = @embedFile("../shaders/color_space.wgsl") ++ @embedFile("../shaders/gbuffer.wgsl") ++ @embedFile("../shaders/quad/pbr_neutral.wgsl") ++ @embedFile("../shaders/quad/tone_mapping.wgsl") ++ @embedFile("../shaders/quad/fs_final.wgsl");
+const composite_source = @import("../display_color.zig").shader ++ @embedFile("../shaders/gbuffer.wgsl") ++ @embedFile("../shaders/quad/fs_final.wgsl");
 pub const fragment_source = "const LIGHTING_DEBUG = true;\n" ++ composite_source;
 const release_fragment_source = "const LIGHTING_DEBUG = false;\n" ++ composite_source;
 
