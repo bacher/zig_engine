@@ -12,7 +12,11 @@ pub const shadow_map_resolution = 1024;
 // A fixed viewport-space clamp small enough to keep the scaled depth range
 // within [0,1] for our 45-degree vertical FOV and 300 m minimum fit.
 pub const shadow_depth_bias_clamp: f32 = 1.0 / 32768.0;
-const slope_bias_limit_texels = 2;
+// The far corner of a 2x2 filter can span almost one texel on both axes.
+// With the receiver bias, these settings cover the summed depth slopes
+// on axis-aligned voxel walls under the default light.
+pub const shadow_depth_bias_slope_scale: f32 = 1.65;
+const slope_bias_limit_texels = 2.5;
 const receiver_bias_texels = 0.25;
 // Each bilinear comparison can reach a texel center almost one texel away.
 const filter_radius_texels = 1;

@@ -213,7 +213,7 @@ test "shadow bias stays in texel units across cascade fits, overlap and yaw" {
                 try std.testing.expectApproxEqAbs(@as(f32, 0.25), cascade.receiver_depth_bias / depth_per_texel, 0.00001);
                 try std.testing.expect(cascade.depth_scale > 0 and cascade.depth_scale <= 1);
                 const stored_depth_per_texel = depth_per_texel * cascade.depth_scale;
-                try std.testing.expectApproxEqAbs(@as(f32, 2), light_module.shadow_depth_bias_clamp / stored_depth_per_texel, 0.00001);
+                try std.testing.expectApproxEqAbs(@as(f32, 2.5), light_module.shadow_depth_bias_clamp / stored_depth_per_texel, 0.00001);
                 const interval = ShadowInterval.forReceivers(@backingInt(cascade.layer));
                 for (camera.getChunkFrustumCorners(interval.near, interval.far)) |receiver| {
                     const raw = utils.matApply(cascade.clip_from_chunk, receiver);
