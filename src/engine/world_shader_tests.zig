@@ -27,6 +27,22 @@ test "GPU deferred lighting, exposure, SSAO and texture mips produce the expecte
     try std.testing.expectEqual(@as(usize, 0), uncaptured.errors);
 }
 
+test "GPU skinned normals remain perpendicular under unequal and mirrored joint scales" {
+    var uncaptured: ValidationResponse = .{};
+    var validation: ValidationResponse = .{};
+    var mapping: coordinate_readback.MapResponse = .{};
+    const gpu = try HeadlessDawn.init();
+    defer gpu.deinit();
+    gpu.device.setUncapturedErrorCallback(ValidationResponse.callback, &uncaptured);
+    gpu.device.pushErrorScope(.validation);
+    const checked = @import("skinned_normal_readback.zig").check(gpu.device, &mapping);
+    _ = gpu.device.popErrorScope(ValidationResponse.callback, &validation);
+    try coordinate_readback.waitForCallback(gpu.device, &validation.done);
+    try std.testing.expectEqual(@as(usize, 0), validation.errors);
+    try checked;
+    try std.testing.expectEqual(@as(usize, 0), uncaptured.errors);
+}
+
 test "GPU shadow bias preserves contact and PCF weights depth comparisons bilinearly" {
     var uncaptured: ValidationResponse = .{};
     var validation: ValidationResponse = .{};

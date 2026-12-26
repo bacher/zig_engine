@@ -47,7 +47,7 @@ For each new draw time, the player:
 3. Computes each palette entry as `inverse(mesh_global) * joint_global * inverse_bind`.
 4. Fills unused GPU entries with identity matrices and uploads the palette.
 
-Evaluation is triggered by visible/shadow draws. Calls repeated at the same time are skipped. The vertex shader weights four transformed positions; the current visible shader transforms normals through the object/view matrices without applying the joint deformation to normals.
+Evaluation is triggered by visible/shadow draws. Calls repeated at the same time are skipped. The visible and shadow vertex shaders weight four joint-transformed positions. The geometry pass transforms vertex normals by the inverse transpose of the blended joint basis, then transforms them into view space.
 
 The GPU palette has 64 matrices. Upload copies at most 64 computed joint matrices, and shaders index that fixed palette. This is a current format limit, not evidence of safe support for arbitrary larger skins.
 

@@ -2,7 +2,7 @@ const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
 const camera_depth = @import("../camera_depth.zig");
 
-pub const shader_body = @embedFile("../shaders/basic/skinned_vs.wgsl");
+pub const shader_body = @embedFile("../shaders/basic/skinned_normal.wgsl") ++ @embedFile("../shaders/basic/skinned_vs.wgsl");
 const wgsl_fs = @import("../shadow_cascades.zig").sampling_shader ++ @embedFile("../shaders/gbuffer.wgsl") ++ @embedFile("../shaders/basic/fs.wgsl");
 
 const Pipeline = @import("../pipeline.zig").Pipeline;

@@ -515,8 +515,9 @@ fn checkTerrainGBuffer(engine: *Engine, terrain: *@import("model.zig").TerrainHe
             try std.testing.expectEqual([4]f16{ 0, 0, 0, 0 }, rgba);
             try std.testing.expectEqual(@as(u32, 0), encoded_normal);
         } else {
-            inline for ([3]f32{ 64, 128, 192 }, rgba[0..3]) |channel, value| {
-                try std.testing.expectApproxEqAbs(channel / 255, @as(f32, value), 0.001);
+            // The material texture decodes sRGB 64/128/192 before the store.
+            for ([3]f32{ 0.0512695, 0.215861, 0.527115 }, rgba[0..3]) |channel, value| {
+                try std.testing.expectApproxEqAbs(channel, @as(f32, value), 0.001);
             }
             try std.testing.expectEqual(@as(f16, 1), rgba[3]);
             try std.testing.expectEqual(@as(u32, 3), encoded_normal >> 30);

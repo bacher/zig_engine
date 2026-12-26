@@ -23,8 +23,19 @@ struct VertexOut {
     @location(3) joints: vec4<u32>,
     @location(4) weights: vec4<f32>,
 ) -> VertexOut {
-    let position4 = skinVector(vec4f(position, 1.0), joints, weights);
-    let skinned_normal = skinVector(vec4f(normal, 0.0), joints, weights);
+    let joint_x = joint_matrices[joints.x];
+    let joint_y = joint_matrices[joints.y];
+    let joint_z = joint_matrices[joints.z];
+    let joint_w = joint_matrices[joints.w];
+    let local_position = vec4f(position, 1.0);
+    let position4 = (joint_x * local_position) * weights.x +
+        (joint_y * local_position) * weights.y +
+        (joint_z * local_position) * weights.z +
+        (joint_w * local_position) * weights.w;
+
+    let blended = joint_x * weights.x + joint_y * weights.y + joint_z * weights.z + joint_w * weights.w;
+    let linear = mat3x3f(blended[0].xyz, blended[1].xyz, blended[2].xyz);
+    let skinned_normal = vec4f(transformSkinnedNormal(linear, normal), 0.0);
 
     let relative_position = relativePosition(instances[instance_index], origin_chunk, position4);
     var output: VertexOut;
@@ -35,13 +46,4 @@ struct VertexOut {
     output.position_light_clip_2 = light_clip_from_chunk_array[2] * relative_position;
     output.texcoord = texcoord;
     return output;
-}
-
-fn skinVector(vector: vec4f, joints: vec4u, weights: vec4f) -> vec4f {
-    return (
-        (joint_matrices[joints.x] * vector) * weights.x +
-        (joint_matrices[joints.y] * vector) * weights.y +
-        (joint_matrices[joints.z] * vector) * weights.z +
-        (joint_matrices[joints.w] * vector) * weights.w
-    );
 }

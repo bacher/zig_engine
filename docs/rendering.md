@@ -51,7 +51,7 @@ Procedural material swatches start with sRGB palette values and convert before s
 
 ## Geometry paths
 
-Regular meshes use position, normal, UV, and index buffers. Skinned meshes additionally use four joint indices and weights per vertex to transform positions and normals. Models share GPU mesh data, while each object references its own instance index. Each object/mesh is submitted separately; the current renderer does not combine all instances of one model into one draw.
+Regular meshes use position, normal, UV, and index buffers. Skinned meshes use four joint indices and weights per vertex. Their normals use the inverse transpose of the blended joint transform to account for nonuniform scale. Models share GPU mesh data, while each object references its own instance index. Each object/mesh is submitted separately; the current renderer does not combine all instances of one model into one draw.
 
 Colorized primitives and window boxes use their own pipeline/bindings. A window box receives the camera position transformed into model space. Height-map terrain constructs vertices in WGSL from a sampled integer height texture and computes each triangle’s view-space normal from position derivatives. The grid side is currently fixed to 64. It is a different terrain representation from the voxel application's generated block world.
 
@@ -209,7 +209,7 @@ Plain concrete (ID 26) uses a gray finish on the stone tile. Terrain, held block
 and warehouse cargo use the shared material function.
 
 Chunk metadata describes eight combinations of three directions, one direction from each axis.
-The instance index encodes the chunk metadata slot and a four-bit mode. The forward pass
+The instance index encodes the chunk metadata slot and a four-bit mode. The geometry pass
 chooses a three-side combination (0–7) from the signed camera/chunk delta. When any component
 is zero, mode 8 covers all six sides. The vertex shader reads combination 0 followed by
 combination 7 in the same draw. Each selected terrain or construction layer costs at most one draw.
@@ -378,7 +378,7 @@ focus/pause transitions, and preserving motion through material selection.
 
 ## Directional shadows and light limitations
 
-A light records a direction, color, and intensity, and has three cascades. Both applications start with the same white directional light at azimuth −47° and elevation 47°. Each cascade is anchored at the camera chunk. The nominal intervals for layers 2, 1, and 0 are 0.01–10.53 m, 10.53–50 m, and 50–200 m along the camera's view axis. Each 1024 by 1024 shadow layer uses an orthographic projection with forward depth, a clear value of 1, and a `less` test. The shadow debug inset reads raw depth, reverses the viewport depth scaling, and displays the inverted depth of layer 0.
+A light records a direction, color, and intensity, and has three cascades. Both applications start with warm sunlight at azimuth −47° and elevation 47°, with linear RGB color (1.0, 0.84, 0.68) and intensity 1.1. Each cascade is anchored at the camera chunk. The nominal intervals for layers 2, 1, and 0 are 0.01–10.53 m, 10.53–50 m, and 50–200 m along the camera's view axis. Each 1024 by 1024 shadow layer uses an orthographic projection with forward depth, a clear value of 1, and a `less` test. The shadow debug inset reads raw depth, reverses the viewport depth scaling, and displays the inverted depth of layer 0.
 
 The two shorter intervals blend to the next layer over their last 10%. Layer 1 starts covering receivers at 9.478 m and layer 0 starts at 46.053 m. Each cascade uses a square light-space footprint around the sphere enclosing all eight corners of its receiver slice, including its overlap with the preceding interval. The projection and receiver distances determine the radius, so rotating the camera preserves the world-space texel size. Two texels of padding on each side accommodate the filter footprint, snapping, and floating-point error. The depth range is at least 300 m, with 32 m of caster headroom toward the light and space for roundoff and up to 2.5 texels of positive slope bias beyond the farthest receiver.
 
@@ -459,4 +459,4 @@ Frame statistics include candidate object count, uploaded instance-range size, v
 - [`voxel_tests.zig`](../src/engine/voxel_tests.zig): face/upload data and allocator behavior without creating a GPU device.
 - [`construction_layer_readback.zig`](../src/engine/construction_layer_readback.zig): production voxel color/depth comparison before, during, and after a nonempty terrain/construction layer handoff.
 
-`zig build test` exercises the registered CPU tests under both application wrapping configurations. `zig build test-gpu` separately validates the eight specialized pipelines and their cache sharing, reference lifetimes, and allocation cleanup with headless Dawn in each compiled wrapping mode. It also validates the height-map pipeline, covering every pipeline that embeds the shared shadow sampler, and executes the production coordinate helper to compare GPU readback with CPU results at seams, half-period ties, f32 precision boundaries, and signed i32 limits, using three world widths. Its material readback executes the shared production color and UV helpers for all ordinary material IDs and all six face directions. GPU readbacks also cover unattenuated albedo across cascade visibility changes, alpha cutouts on sloped height maps, unlit scene and debug shading classes, ambient and direct lighting, SSAO modes, exposure, and highlight compression.
+`zig build test` exercises the registered CPU tests under both application wrapping configurations. `zig build test-gpu` separately validates the eight specialized pipelines and their cache sharing, reference lifetimes, and allocation cleanup with headless Dawn in each compiled wrapping mode. It also validates the height-map pipeline, covering every pipeline that embeds the shared shadow sampler, and executes the production coordinate helper to compare GPU readback with CPU results at seams, half-period ties, f32 precision boundaries, and signed i32 limits, using three world widths. Its material readback executes the shared production color and UV helpers for all ordinary material IDs and all six face directions. GPU readbacks also cover unattenuated albedo across cascade visibility changes, alpha cutouts on sloped height maps, skinned normals under unequal joint scale, unlit scene and debug shading classes, ambient and direct lighting, SSAO modes, exposure, and highlight compression.
