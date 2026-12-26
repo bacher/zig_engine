@@ -1,3 +1,4 @@
+const std = @import("std");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
 
@@ -9,8 +10,10 @@ const fragment_source =
     \\}
 ;
 
-pub fn generate(gctx: *zgpu.GraphicsContext, info: zgpu.TextureInfo) !void {
-    switch (info.format) {
+pub const Method = enum { render, storage };
+
+pub fn selectMethod(format: wgpu.TextureFormat, render_attachment: bool) !Method {
+    const supports_render_mips = switch (format) {
         .r8_unorm,
         .rg8_unorm,
         .rgba8_unorm,
@@ -20,9 +23,24 @@ pub fn generate(gctx: *zgpu.GraphicsContext, info: zgpu.TextureInfo) !void {
         .r16_float,
         .rg16_float,
         .rgba16_float,
-        => {},
-        else => return error.UnsupportedMipmapFormat,
-    }
+        => true,
+        else => false,
+    };
+    if (supports_render_mips and render_attachment) return .render;
+    // These float-sampled formats have storage shaders in the pinned zgpu.
+    return switch (format) {
+        .rgba8_unorm, .rgba8_snorm, .rgba16_float, .rgba32_float => .storage,
+        else => if (supports_render_mips) error.MipmapsRequireRenderAttachment else error.UnsupportedMipmapFormat,
+    };
+}
+
+pub fn validateStorageSize(size: wgpu.Extent3D) !void {
+    // zgpu's storage downsampler uses a fixed 1024x1024 scratch texture.
+    if (size.width != size.height or size.width > 2048 or !std.math.isPowerOfTwo(size.width))
+        return error.UnsupportedStorageMipmapSize;
+}
+
+pub fn renderLevels(gctx: *zgpu.GraphicsContext, info: zgpu.TextureInfo) !void {
     const texture = info.gpuobj orelse return error.TextureIsNoAvailable;
     const device = gctx.device;
     const vs = zgpu.createWgslShaderModule(device, @embedFile("../shaders/quad/vs.wgsl"), "mipmap vertex");

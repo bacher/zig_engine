@@ -5,6 +5,7 @@ const wgpu = zgpu.wgpu;
 const zstbi = @import("zstbi");
 
 const TextureDescriptor = @import("./types.zig").TextureDescriptor;
+const mipmaps = @import("textures/mipmaps.zig");
 
 pub const LoadTextureOptions = struct {
     generate_mipmaps: bool = false,
@@ -21,6 +22,26 @@ fn imageFormat(image: zstbi.Image, options: LoadTextureOptions) !wgpu.TextureFor
     return zgpu.imageInfoToTextureFormat(image.num_components, image.bytes_per_component, image.is_hdr);
 }
 
+fn createTexture(
+    gctx: *zgpu.GraphicsContext,
+    format: wgpu.TextureFormat,
+    size: wgpu.Extent3D,
+    generate_mipmaps: bool,
+) !zgpu.TextureHandle {
+    const level_count = if (generate_mipmaps)
+        std.math.log2_int(u32, @max(size.width, size.height)) + 1
+    else
+        1;
+    const method = if (level_count > 1) try mipmaps.selectMethod(format, true) else null;
+    if (method == .storage) try mipmaps.validateStorageSize(size);
+    return gctx.createTexture(.{
+        .usage = .{ .texture_binding = true, .copy_dst = true, .render_attachment = method == .render },
+        .size = size,
+        .format = format,
+        .mip_level_count = level_count,
+    });
+}
+
 pub fn loadTextureIntoGpu(
     gctx: *zgpu.GraphicsContext,
     allocator: std.mem.Allocator,
@@ -30,23 +51,7 @@ pub fn loadTextureIntoGpu(
     const options: LoadTextureOptions = options_maybe orelse .{};
     const format = try imageFormat(image, options);
 
-    const texture_handle = gctx.createTexture(.{
-        .usage = .{
-            .texture_binding = true,
-            .copy_dst = true,
-            .render_attachment = options.generate_mipmaps,
-        },
-        .size = .{
-            .width = image.width,
-            .height = image.height,
-            .depth_or_array_layers = 1,
-        },
-        .format = format,
-        .mip_level_count = if (options.generate_mipmaps)
-            std.math.log2_int(u32, @max(image.width, image.height)) + 1
-        else
-            1,
-    });
+    const texture_handle = try createTexture(gctx, format, .{ .width = image.width, .height = image.height }, options.generate_mipmaps);
 
     errdefer gctx.destroyResource(texture_handle);
 
@@ -98,23 +103,11 @@ pub fn loadCubeTextureIntoGpu(
             return error.MismatchedCubemapFaces;
     }
 
-    const texture_handle = gctx.createTexture(.{
-        .usage = .{
-            .texture_binding = true,
-            .copy_dst = true,
-            .render_attachment = options.generate_mipmaps,
-        },
-        .size = .{
-            .width = first.width,
-            .height = first.height,
-            .depth_or_array_layers = 6,
-        },
-        .format = format,
-        .mip_level_count = if (options.generate_mipmaps)
-            std.math.log2_int(u32, first.width) + 1
-        else
-            1,
-    });
+    const texture_handle = try createTexture(gctx, format, .{
+        .width = first.width,
+        .height = first.height,
+        .depth_or_array_layers = 6,
+    }, options.generate_mipmaps);
 
     errdefer gctx.destroyResource(texture_handle);
 

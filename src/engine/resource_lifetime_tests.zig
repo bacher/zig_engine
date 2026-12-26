@@ -15,6 +15,7 @@ const ScreenTexture = @import("textures/screen_texture.zig").ScreenTexture;
 const ShadowMapTexture = @import("textures/shadow_map_texture.zig").ShadowMapTexture;
 const SkeletalAnimation = @import("skeletal_animation.zig");
 const GltfLoader = @import("gltf_loader").GltfLoader;
+const load_texture = @import("load_texture.zig");
 
 const pool_names = .{
     "buffer_pool",          "texture_pool",          "texture_view_pool", "sampler_pool",
@@ -114,6 +115,8 @@ pub fn check(device: wgpu.Device) !void {
     defer gctx.queue.release();
     gctx.uniforms = .{};
     gctx.stats = .{};
+    gctx.mipgens = .init(allocator);
+    defer gctx.mipgens.deinit();
     gctx.window_provider = .{ .window = undefined, .fn_getTime = fakeTime, .fn_getFramebufferSize = undefined };
     inline for (pool_names) |name| @field(gctx, name) = .{ .pool = try @TypeOf(@field(gctx, name).pool).initCapacity(allocator, 256) };
     defer inline for (pool_names) |name| @field(gctx, name).pool.deinit();
@@ -130,7 +133,15 @@ pub fn check(device: wgpu.Device) !void {
         // Outstanding submissions and map callbacks reference this graphics context.
         while (gctx.stats.cpu_frame_number != gctx.stats.gpu_frame_number or !allMapped(&gctx)) device.tick();
         for (staging) |handle| gctx.destroyResource(handle);
+        var mipgens = gctx.mipgens.valueIterator();
+        while (mipgens.next()) |mipgen| {
+            gctx.releaseResource(mipgen.pipeline);
+            gctx.releaseResource(mipgen.bind_group_layout);
+            for (mipgen.scratch_texture_views) |view| gctx.releaseResource(view);
+            gctx.destroyResource(mipgen.scratch_texture);
+        }
     }
+    try checkStorageMipmaps(&gctx);
     const context_baseline = counts(&gctx);
 
     // Context stays alive across complete engine teardown and recreation.
@@ -169,6 +180,35 @@ pub fn check(device: wgpu.Device) !void {
         }
         try std.testing.expectEqualDeep(context_baseline, counts(&gctx));
     }
+}
+
+fn checkStorageMipmaps(gctx: *zgpu.GraphicsContext) !void {
+    const allocator = std.testing.allocator;
+    const side = 256;
+    var pixels: [side * side][4]i8 = @splat(.{ -32, 64, -96, 127 });
+    const image = zstbi.Image{
+        .width = side,
+        .height = side,
+        .num_components = 4,
+        .bytes_per_component = 1,
+        .bytes_per_row = side * 4,
+        .is_hdr = false,
+        .data = std.mem.asBytes(&pixels),
+    };
+    const unsupported = load_texture.LoadTextureOptions{ .format = .rgba8_uint, .generate_mipmaps = true };
+    const before = counts(gctx);
+    try std.testing.expectError(error.UnsupportedMipmapFormat, load_texture.loadTextureIntoGpu(gctx, allocator, image, unsupported));
+    try std.testing.expectError(error.UnsupportedMipmapFormat, load_texture.loadCubeTextureIntoGpu(gctx, allocator, @splat(image), unsupported));
+    try std.testing.expectEqualDeep(before, counts(gctx));
+
+    const format = wgpu.TextureFormat.rgba8_snorm;
+    const uploaded = try load_texture.loadTextureIntoGpu(gctx, allocator, image, .{ .format = format, .generate_mipmaps = true });
+    defer uploaded.deinit(gctx);
+    const info = gctx.lookupResourceInfo(uploaded.texture_handle).?;
+    try std.testing.expectEqual(format, info.format);
+    try std.testing.expectEqual(@as(u32, 9), info.mip_level_count);
+    try std.testing.expect(!info.usage.render_attachment);
+    try std.testing.expect(gctx.mipgens.contains(format));
 }
 
 /// Exercise the production previews with the 3D overlay's fresh depth attachment.
