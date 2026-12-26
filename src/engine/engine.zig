@@ -314,7 +314,7 @@ pub const Engine = struct {
         );
         const bind_group_shadow_map = bind_group_layouts.shadow_map.createBindGroup(
             gctx,
-            texture_sampler,
+            shadow_map_texture.sampler,
             shadow_map_texture.array_view.view_handle,
         );
         const bind_group_lines = bind_group_layouts.lines.createBindGroup(gctx);

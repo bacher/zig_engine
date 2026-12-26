@@ -11,7 +11,7 @@ const terrain_pipeline = @import("pipelines/terrain_height_map_pipeline.zig");
 const custom_readback = @import("custom_block_readback.zig");
 const material_readback = @import("material_readback.zig");
 
-test "GPU shadow bias removes slope acne, preserves contact and clamps steep casters" {
+test "GPU shadow bias preserves contact and PCF weights depth comparisons bilinearly" {
     var uncaptured: ValidationResponse = .{};
     var validation: ValidationResponse = .{};
     var mapping: coordinate_readback.MapResponse = .{};

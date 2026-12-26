@@ -1,4 +1,4 @@
-//! Measure raster bias and sample the resulting native shadow depths on the GPU.
+//! Measure raster bias and hardware percentage-closer filtering on the GPU.
 const std = @import("std");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
@@ -11,9 +11,9 @@ const ShadowMapTexture = @import("textures/shadow_map_texture.zig").ShadowMapTex
 
 const shader = @import("shadow_cascades.zig").sampling_shader ++
     \\@group(0) @binding(0) var map: texture_depth_2d_array;
-    \\@group(0) @binding(1) var nearest: sampler;
+    \\@group(0) @binding(1) var comparison: sampler_comparison;
     \\@group(0) @binding(2) var<storage, read> receivers: array<vec4f>;
-    \\@group(0) @binding(3) var<storage, read_write> samples: array<vec2f>;
+    \\@group(0) @binding(3) var<storage, read_write> samples: array<vec4f>;
     \\@vertex fn renderCaster(@location(0) clip: vec3f) -> @builtin(position) vec4f {
     \\    return vec4f(clip, 1);
     \\}
@@ -22,16 +22,20 @@ const shader = @import("shadow_cascades.zig").sampling_shader ++
     \\    let receiver = receivers[id.x];
     \\    let layer = i32(receiver.w);
     \\    let clip = vec4f(receiver.xyz, 1);
-    \\    let stored = textureSampleLevel(map, nearest, shadowClipToUv(clip), layer, 0);
-    \\    samples[id.x] = vec2f(stored, sampleShadowLayer(map, nearest, clip, layer));
+    \\    let texel = vec2i(shadowClipToUv(clip) * vec2f(textureDimensions(map)));
+    \\    let stored = textureLoad(map, texel, layer, 0);
+    \\    let factor = sampleShadowLayer(map, comparison, clip, layer);
+    \\    let equal_depth = sampleShadowLayer(map, comparison, vec4f(clip.xy, stored, 1), layer);
+    \\    samples[id.x] = vec4f(stored, factor, equal_depth, 0);
     \\}
 ;
 
 const width = 64;
+const height = 4;
 const sample_x = width / 2;
 const slopes = [_]f32{ 0.75, 5, 0 };
 const yaws = [_]f32{ 0, std.math.pi / 6.0 };
-const Probe = struct { row: usize, x_offset: f32, gap_texels: f32, bias_texels: f32, factor: f32 };
+const Probe = struct { row: usize, x_offset: f32, y_offset: f32 = 0, gap_texels: f32, bias_texels: f32, factor: f32 };
 const probes = [_]Probe{
     // A point at the far side of its texel sees its own sloped surface.
     .{ .row = 0, .x_offset = 0.45, .gap_texels = 0.45 * slopes[0], .bias_texels = slopes[0], .factor = 1 },
@@ -41,6 +45,10 @@ const probes = [_]Probe{
     .{ .row = 2, .x_offset = 0, .gap_texels = 0.5, .bias_texels = 0, .factor = 0.5 },
     .{ .row = 2, .x_offset = 0, .gap_texels = 0.125, .bias_texels = 0, .factor = 1 },
     .{ .row = 2, .x_offset = 1, .gap_texels = 0.5, .bias_texels = 0, .factor = 1 },
+    // The caster covers only the top-left of the four texels. The three
+    // cleared depths pass comparison and the caster fails. Interpolating
+    // depths before comparing would return full light.
+    .{ .row = 2, .x_offset = 0.25, .y_offset = 0.375, .gap_texels = 0.5, .bias_texels = 0, .factor = 1 - 0.5 * 0.75 * 0.625 },
 };
 
 pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
@@ -58,18 +66,18 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
     const sample_pipeline = device.createComputePipeline(.{ .compute = .{ .module = module, .entry_point = "check" } });
     defer sample_pipeline.release();
     const texture = device.createTexture(.{
-        .size = .{ .width = width, .height = slopes.len, .depth_or_array_layers = yaws.len },
+        .size = .{ .width = width, .height = height, .depth_or_array_layers = yaws.len },
         .format = .depth32_float,
         .usage = .{ .render_attachment = true, .texture_binding = true },
     });
     defer texture.release();
     const texture_view = texture.createView(.{ .dimension = .tvdim_2d_array, .aspect = .depth_only });
     defer texture_view.release();
-    const sampler = device.createSampler(.{});
+    const sampler = device.createSampler(ShadowMapTexture.comparison_sampler);
     defer sampler.release();
     const sample_count = yaws.len * probes.len;
     const receiver_bytes = sample_count * @sizeOf([4]f32);
-    const result_bytes = sample_count * @sizeOf([2]f32);
+    const result_bytes = sample_count * @sizeOf([4]f32);
     const receiver_buffer = device.createBuffer(.{ .size = receiver_bytes, .usage = .{ .storage = true, .copy_dst = true } });
     defer receiver_buffer.release();
     const results = device.createBuffer(.{ .size = result_bytes, .usage = .{ .storage = true, .copy_src = true } });
@@ -132,7 +140,7 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
             const center_x = sample_x + 0.5;
             const caster_z = 0.5 + (center_x - width * 0.5) * slopes[probe.row] * depth_per_texel;
             const x = 2 * (center_x + probe.x_offset) / width - 1;
-            const y = 1 - 2 * (@as(f32, @floatFromInt(probe.row)) + 0.5) / slopes.len;
+            const y = 1 - 2 * (@as(f32, @floatFromInt(probe.row)) + 0.5 + probe.y_offset) / height;
             const receiver = utils.matApply(receiver_cascade.receiverClipFromChunk(), .{ x, y, caster_z + probe.gap_texels * depth_per_texel, 1 });
             receiver_data[index] = .{ receiver[0], receiver[1], receiver[2], @floatFromInt(layer) };
             stored_depths[index] = if (probe.x_offset >= 1) 1 else (caster_z + probe.bias_texels * depth_per_texel) * cascade.depth_scale;
@@ -154,10 +162,16 @@ pub fn check(device: wgpu.Device, mapping: *readback.MapResponse) !void {
     defer mapped.unmap();
     try readback.waitForCallback(device, &mapping.done);
     try std.testing.expectEqual(wgpu.BufferMapAsyncStatus.success, mapping.status);
-    const values = mapped.getConstMappedRange([2]f32, 0, sample_count) orelse return error.NoMappedGpuResults;
+    const values = mapped.getConstMappedRange([4]f32, 0, sample_count) orelse return error.NoMappedGpuResults;
     for (values, stored_depths, 0..) |actual, expected_depth, index| {
         errdefer std.debug.print("Shadow bias yaw={d}, probe={d}\n", .{ yaws[index / probes.len], index % probes.len });
         try std.testing.expectApproxEqAbs(expected_depth, actual[0], light_module.shadow_depth_bias_clamp / 64);
-        try std.testing.expectEqual(probes[index % probes.len].factor, actual[1]);
+        const probe = probes[index % probes.len];
+        // Hardware may quantize the filtered visibility to 8 bits.
+        try std.testing.expectApproxEqAbs(probe.factor, actual[1], 0.5 / 255.0);
+        if (probe.x_offset == 0 and probe.y_offset == 0) {
+            // At a texel center, the comparison must accept its exact stored depth.
+            try std.testing.expectEqual(@as(f32, 1), actual[2]);
+        }
     }
 }

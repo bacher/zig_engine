@@ -4,7 +4,7 @@
 
 // shadow map bind group
 @group(2) @binding(1) var shadow_map_texture: texture_depth_2d_array;
-@group(2) @binding(2) var shadow_map_texture_sampler: sampler;
+@group(2) @binding(2) var shadow_map_texture_sampler: sampler_comparison;
 
 struct FragmentOut {
     @location(0) color: vec4<f32>,

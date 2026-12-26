@@ -8,7 +8,7 @@
 
 // shadow map bind group
 @group(1) @binding(1) var shadow_map_texture: texture_depth_2d_array;
-@group(1) @binding(2) var shadow_map_texture_sampler: sampler;
+@group(1) @binding(2) var shadow_map_texture_sampler: sampler_comparison;
 
 fn hash1(p: u32, seed: u32) -> u32 {
     var h = p * 374761393u + seed * 1442695041u;
