@@ -1,5 +1,6 @@
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
+const camera_depth = @import("../camera_depth.zig");
 
 pub const shader_body = @embedFile("../shaders/basic/vs.wgsl");
 const wgsl_fs = @import("../shadow_cascades.zig").sampling_shader ++ @embedFile("../shaders/basic/fs.wgsl");
@@ -55,11 +56,7 @@ pub fn createBasicPipeline(
             // .cull_mode = .none,
             .topology = .triangle_list,
         },
-        .depth_stencil = &wgpu.DepthStencilState{
-            .format = .depth32_float,
-            .depth_write_enabled = true,
-            .depth_compare = .greater,
-        },
+        .depth_stencil = &camera_depth.opaque_strict,
         .vertex = wgpu.VertexState{
             .module = vs_module,
             .entry_point = "main",

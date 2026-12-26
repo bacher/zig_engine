@@ -6,6 +6,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
+const camera_depth = @import("camera_depth.zig");
+const projection = @import("projection.zig");
 const zmath = @import("zmath");
 const blueprint = @import("blueprint_renderer.zig");
 const Camera = @import("camera.zig").Camera;
@@ -216,7 +218,7 @@ const Offscreen = struct {
     fn init(device: wgpu.Device, side: u32) Offscreen {
         const extent: wgpu.Extent3D = .{ .width = side, .height = side, .depth_or_array_layers = 1 };
         const color = device.createTexture(.{ .size = extent, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
-        const depth = device.createTexture(.{ .size = extent, .format = .depth32_float, .usage = .{ .render_attachment = true } });
+        const depth = device.createTexture(.{ .size = extent, .format = camera_depth.format, .usage = .{ .render_attachment = true } });
         return .{ .color = color, .color_view = color.createView(.{}), .depth = depth, .depth_view = depth.createView(.{}), .readback = device.createBuffer(.{ .size = @as(u64, side) * side * 4, .usage = .{ .copy_dst = true, .map_read = true } }), .side = side };
     }
     fn deinit(self: Offscreen) void {
@@ -393,7 +395,7 @@ fn run(io: std.Io, allocator: std.mem.Allocator, gctx: *zgpu.GraphicsContext, at
             const encoder = gctx.device.createCommandEncoder(null);
             defer encoder.release();
             const attachments = [_]wgpu.RenderPassColorAttachment{.{ .view = offscreen.color_view, .load_op = .clear, .store_op = .store, .clear_value = .{ .r = 0, .g = 0, .b = 0, .a = 1 } }};
-            const pass = encoder.beginRenderPass(.{ .color_attachments = &attachments, .color_attachment_count = attachments.len, .depth_stencil_attachment = &.{ .view = offscreen.depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = 0 } });
+            const pass = encoder.beginRenderPass(.{ .color_attachments = &attachments, .color_attachment_count = attachments.len, .depth_stencil_attachment = &.{ .view = offscreen.depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = projection.camera_depth.clear } });
             defer pass.release();
             switch (mode) {
                 .dynamic => renderer.draw(gctx, pass, atlas, &camera, dynamic.items, null),

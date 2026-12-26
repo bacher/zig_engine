@@ -8,6 +8,7 @@ pub const cache_counters_enabled = builtin.is_test or @import("engine_options").
 const WorldLayout = @import("world_layout.zig").WorldLayout;
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
+const camera_depth = @import("camera_depth.zig");
 const zmath = @import("zmath");
 const Camera = @import("camera.zig").Camera;
 const BlockType = @import("voxel/voxel_chunk.zig").BlockType;
@@ -297,9 +298,9 @@ pub const Renderer = struct {
         const module = zgpu.createWgslShaderModule(gctx.device, shader, "blueprints");
         defer module.release();
         const targets = [_]wgpu.ColorTargetState{.{ .format = format }};
-        const pipeline = gctx.createRenderPipeline(pipeline_layout, .{ .label = "blueprints", .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .back }, .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater_equal }, .vertex = .{ .module = module, .entry_point = "vs" }, .fragment = &.{ .module = module, .entry_point = "fs", .targets = &targets, .target_count = targets.len } });
-        const preview_pipeline = gctx.createRenderPipeline(pipeline_layout, .{ .label = "cached blueprint preview", .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .back }, .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater_equal }, .vertex = .{ .module = module, .entry_point = "vs_preview" }, .fragment = &.{ .module = module, .entry_point = "fs", .targets = &targets, .target_count = targets.len } });
-        const miniature_pipeline = gctx.createRenderPipeline(pipeline_layout, .{ .label = "cached blueprint miniatures", .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .back }, .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater_equal }, .vertex = .{ .module = module, .entry_point = "vs_miniature" }, .fragment = &.{ .module = module, .entry_point = "fs", .targets = &targets, .target_count = targets.len } });
+        const pipeline = gctx.createRenderPipeline(pipeline_layout, .{ .label = "blueprints", .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .back }, .depth_stencil = &camera_depth.opaque_inclusive, .vertex = .{ .module = module, .entry_point = "vs" }, .fragment = &.{ .module = module, .entry_point = "fs", .targets = &targets, .target_count = targets.len } });
+        const preview_pipeline = gctx.createRenderPipeline(pipeline_layout, .{ .label = "cached blueprint preview", .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .back }, .depth_stencil = &camera_depth.opaque_inclusive, .vertex = .{ .module = module, .entry_point = "vs_preview" }, .fragment = &.{ .module = module, .entry_point = "fs", .targets = &targets, .target_count = targets.len } });
+        const miniature_pipeline = gctx.createRenderPipeline(pipeline_layout, .{ .label = "cached blueprint miniatures", .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .back }, .depth_stencil = &camera_depth.opaque_inclusive, .vertex = .{ .module = module, .entry_point = "vs_miniature" }, .fragment = &.{ .module = module, .entry_point = "fs", .targets = &targets, .target_count = targets.len } });
         const occluded_targets = [_]wgpu.ColorTargetState{.{ .format = format, .blend = &.{
             .color = .{ .src_factor = .src_alpha, .dst_factor = .one_minus_src_alpha, .operation = .add },
             .alpha = .{ .src_factor = .one, .dst_factor = .one_minus_src_alpha, .operation = .add },
@@ -307,7 +308,7 @@ pub const Renderer = struct {
         const occluded_pipeline = gctx.createRenderPipeline(pipeline_layout, .{
             .label = "occluded capture frame",
             .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .back },
-            .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = false, .depth_compare = .less },
+            .depth_stencil = &camera_depth.hidden_overlay,
             .vertex = .{ .module = module, .entry_point = "vs" },
             .fragment = &.{ .module = module, .entry_point = "fs_occluded", .targets = &occluded_targets, .target_count = occluded_targets.len },
         });

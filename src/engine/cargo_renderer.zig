@@ -3,6 +3,7 @@ const GPU_Mat = @import("gpu_types.zig").GPU_Mat;
 const std = @import("std");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
+const camera_depth = @import("camera_depth.zig");
 const zmath = @import("zmath");
 const Camera = @import("camera.zig").Camera;
 const Frustum = @import("frustum.zig").Frustum;
@@ -105,7 +106,7 @@ pub const Renderer = struct {
         const pipeline = gctx.createRenderPipeline(pipeline_layout, .{
             .label = "cargo cubes",
             .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .back },
-            .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater_equal },
+            .depth_stencil = &camera_depth.opaque_inclusive,
             .vertex = .{ .module = module, .entry_point = switch (geometry) {
                 .cube => "vs",
                 .food_container => "foodContainerVs",

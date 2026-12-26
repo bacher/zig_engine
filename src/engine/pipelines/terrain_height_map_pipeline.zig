@@ -1,5 +1,6 @@
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
+const camera_depth = @import("../camera_depth.zig");
 
 const wgsl_vs = @embedFile("../shaders/terrain_height_map/geometry.wgsl") ++ @embedFile("../shaders/terrain_height_map/vs.wgsl");
 const wgsl_fs = @import("../shadow_cascades.zig").sampling_shader ++ @embedFile("../shaders/terrain_height_map/fs.wgsl");
@@ -34,11 +35,7 @@ pub fn createTerrainHeightMapPipeline(
             // .cull_mode = .none,
             .topology = .triangle_strip,
         },
-        .depth_stencil = &wgpu.DepthStencilState{
-            .format = .depth32_float,
-            .depth_write_enabled = true,
-            .depth_compare = .greater,
-        },
+        .depth_stencil = &camera_depth.opaque_strict,
         .vertex = wgpu.VertexState{
             .module = vs_module,
             .entry_point = "main",

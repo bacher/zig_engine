@@ -1,5 +1,6 @@
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
+const camera_depth = @import("../camera_depth.zig");
 
 const wgsl_vs = @embedFile("../shaders/debug_texture/vs.wgsl");
 const wgsl_fs = @embedFile("../shaders/debug_texture/fs.wgsl");
@@ -32,7 +33,7 @@ pub fn createDebugTexturePipeline(
             .topology = .triangle_list,
         },
         .depth_stencil = &wgpu.DepthStencilState{
-            .format = .depth32_float,
+            .format = camera_depth.format,
             // The inset is in screen space. Preserve scene depth for SSAO and overlays.
             .depth_write_enabled = false,
             .depth_compare = .always,

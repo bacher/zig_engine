@@ -3,6 +3,7 @@ const GPU_Mat = @import("gpu_types.zig").GPU_Mat;
 const std = @import("std");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
+const camera_depth = @import("camera_depth.zig");
 const zmath = @import("zmath");
 const utils = @import("utils.zig");
 const Pose = @import("held_item_pose.zig").Pose;
@@ -69,7 +70,7 @@ pub const Renderer = struct {
         const pipeline = gctx.createRenderPipeline(pipeline_layout, .{
             .label = "empty hands",
             .primitive = .{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = .back },
-            .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater },
+            .depth_stencil = &camera_depth.opaque_strict,
             .vertex = .{ .module = module, .entry_point = "vs" },
             .fragment = &.{ .module = module, .entry_point = "fs", .targets = &targets, .target_count = targets.len },
         });

@@ -1,5 +1,6 @@
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
+const camera_depth = @import("../camera_depth.zig");
 
 pub const DepthTexture = struct {
     texture: zgpu.TextureHandle,
@@ -15,7 +16,7 @@ pub const DepthTexture = struct {
                 .height = height,
                 .depth_or_array_layers = 1,
             },
-            .format = .depth32_float,
+            .format = camera_depth.format,
             .mip_level_count = 1,
             .sample_count = 1,
         });

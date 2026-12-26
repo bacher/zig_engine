@@ -8,6 +8,7 @@ const ViewInstance = struct {
 
 pub const ShadowMapTexture = struct {
     pub const resolution = @import("../light.zig").shadow_map_resolution;
+    pub const clear_depth: f32 = 1;
     pub const depth_stencil = wgpu.DepthStencilState{
         .format = .depth32_float,
         .depth_write_enabled = true,
@@ -30,7 +31,7 @@ pub const ShadowMapTexture = struct {
                 .height = resolution,
                 .depth_or_array_layers = layers_views.len,
             },
-            .format = .depth32_float,
+            .format = depth_stencil.format,
             .mip_level_count = 1,
             .sample_count = 1,
         });

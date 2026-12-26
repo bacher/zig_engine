@@ -1,5 +1,6 @@
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
+const camera_depth = @import("../camera_depth.zig");
 
 const wgsl_vs = @embedFile("../shaders/primitive_colorized/vs.wgsl");
 const wgsl_fs = @embedFile("../shaders/primitive_colorized/fs.wgsl");
@@ -39,11 +40,7 @@ pub fn createPrimitiveColorizedPipeline(
             .cull_mode = .back,
             .topology = .triangle_list,
         },
-        .depth_stencil = &wgpu.DepthStencilState{
-            .format = .depth32_float,
-            .depth_write_enabled = true,
-            .depth_compare = .greater,
-        },
+        .depth_stencil = &camera_depth.opaque_strict,
         .vertex = wgpu.VertexState{
             .module = vs_module,
             .entry_point = "main",

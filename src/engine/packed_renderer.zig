@@ -2,6 +2,7 @@
 const std = @import("std");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
+const camera_depth = @import("camera_depth.zig");
 const WorldLayout = @import("world_layout.zig").WorldLayout;
 const BindGroupLayouts = @import("bind_group_layouts.zig").BindGroupLayouts;
 const targets = @import("pipelines/_first_pass_color_targets.zig").first_pass_color_with_normals_targets;
@@ -176,7 +177,7 @@ pub const Renderer = struct {
         const shadow_fragment = wgpu.FragmentState{ .module = shadow_module, .entry_point = "main" };
         for (entry_points, 0..) |entry, i| {
             const primitive = wgpu.PrimitiveState{ .topology = .triangle_list, .front_face = .ccw, .cull_mode = if (i == 2) .none else .back };
-            pipelines[i] = gctx.createRenderPipeline(pipeline_layout, .{ .label = "packed cargo", .primitive = primitive, .depth_stencil = &.{ .format = .depth32_float, .depth_write_enabled = true, .depth_compare = .greater }, .vertex = .{ .module = module, .entry_point = entry }, .fragment = &.{ .module = module, .entry_point = "main", .targets = &targets, .target_count = targets.len } });
+            pipelines[i] = gctx.createRenderPipeline(pipeline_layout, .{ .label = "packed cargo", .primitive = primitive, .depth_stencil = &camera_depth.opaque_strict, .vertex = .{ .module = module, .entry_point = entry }, .fragment = &.{ .module = module, .entry_point = "main", .targets = &targets, .target_count = targets.len } });
             shadows[i] = gctx.createRenderPipeline(shadow_pipeline_layout, .{ .label = "packed cargo shadow", .primitive = primitive, .depth_stencil = &@import("textures/shadow_map_texture.zig").ShadowMapTexture.depth_stencil, .vertex = .{ .module = shadow_module, .entry_point = entry }, .fragment = if (i == 0) null else &shadow_fragment });
         }
         var result: Renderer = .{ .allocator = allocator, .sources = .init(allocator), .chunk_buffer = gctx.createBuffer(.{ .label = "packed source chunks", .usage = .{ .storage = true, .copy_dst = true }, .size = 16 }), .faces = .init(gctx), .models = .init(gctx), .packaging = .init(gctx), .pallets = .init(gctx), .markers = .init(gctx), .containers = .init(gctx), .layout = layout, .binding = undefined, .pipelines = pipelines, .shadow_pipelines = shadows };
