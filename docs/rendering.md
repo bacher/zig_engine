@@ -435,7 +435,7 @@ The optional weighted 3-by-3 blur filters the SSAO result. Strength scales the d
 
 ## Lighting diagnostics
 
-Debug builds show a separate **Lighting** window alongside **Debug** when GUI rendering is enabled. Lighting starts collapsed. F3 releases the cursor for diagnostics. Drag either title bar to move the window and click its triangle to expand or collapse it. ImGui keeps each window's position and collapse state for the current session. Debug continues to show frame statistics.
+Debug builds show a separate **Lighting** window alongside **Debug** when GUI rendering is enabled. Lighting starts collapsed. F3 releases the cursor for diagnostics. Drag either title bar to move the window and click its triangle to expand or collapse it. ImGui keeps each window's position and collapse state for the current session. The Lighting controls scroll when there is limited space below the title bar. Debug continues to show frame statistics.
 
 Lighting controls edit the active scene and take effect on the next rendered frame. Sun azimuth runs from −180° to 180°, measured from world +X toward +Y in the direction of the sun. Elevation is limited to 1°–89° to keep the shadow view clear of the horizon and zenith. The edited direction drives both the cascade fit and diffuse lighting. Color controls use sRGB swatches, which are converted to linear RGB for shading. The sky and ground each have an intensity multiplier. The panel also controls SSAO enablement, blur and strength, and exposure in EV. Reset restores the shared sun and hemisphere defaults, SSAO settings, zero exposure, the Final view, and the Khronos PBR Neutral mapper.
 

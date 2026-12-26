@@ -116,18 +116,26 @@ pub fn drawDiagnostics(engine: *Engine) void {
 
 const DiagnosticPanel = enum { debug, lighting };
 
-fn beginDiagnosticWindow(panel: DiagnosticPanel, interactive: bool) bool {
+fn beginDiagnosticWindow(panel: DiagnosticPanel, engine: *Engine) bool {
+    const interactive = engine.debug_panels_interactive;
     const scale = zgui.getStyle().font_scale_dpi;
     const margin = 14 * scale;
     const screen = zgui.io.getDisplaySize();
-    const side_by_side = screen[0] >= 850 * scale;
+    const lighting_x = @min(486 * scale, @max(margin, screen[0] - 350 * scale));
     const position: [2]f32 = switch (panel) {
         .debug => .{ margin, margin },
-        .lighting => if (side_by_side) .{ 486 * scale, margin } else .{ margin, @min(360 * scale, screen[1] * 0.6) },
+        .lighting => .{ lighting_x, if (screen[0] < 400 * scale) 44 * scale else margin },
     };
     zgui.setNextWindowPos(.{ .x = position[0], .y = position[1], .cond = .once });
-    if (panel == .lighting) zgui.setNextWindowCollapsed(.{ .collapsed = true, .cond = .once });
-    return zgui.begin(switch (panel) {
+    if (panel == .lighting) {
+        zgui.setNextWindowCollapsed(.{ .collapsed = true, .cond = .once });
+        // Bound the panel on short viewports so its controls can scroll.
+        const available = screen[1] - (engine.lighting_window_y orelse position[1]) - margin;
+        if (available < 560 * scale) {
+            zgui.setNextWindowSize(.{ .w = 0, .h = @max(60 * scale, available) });
+        }
+    }
+    const expanded = zgui.begin(switch (panel) {
         .debug => "Debug",
         .lighting => "Lighting",
     }, .{
@@ -142,10 +150,12 @@ fn beginDiagnosticWindow(panel: DiagnosticPanel, interactive: bool) bool {
             .no_resize = true,
         },
     });
+    if (panel == .lighting) engine.lighting_window_y = zgui.getWindowPos()[1];
+    return expanded;
 }
 
 fn drawDebugWindow(engine: *Engine, scene: *const Scene) void {
-    const expanded = beginDiagnosticWindow(.debug, engine.debug_panels_interactive);
+    const expanded = beginDiagnosticWindow(.debug, engine);
     defer zgui.end();
     if (!expanded) return;
 
@@ -200,7 +210,7 @@ fn diagnosticCombo(
 }
 
 fn drawLightingWindow(engine: *Engine, scene: *Scene) void {
-    const expanded = beginDiagnosticWindow(.lighting, engine.debug_panels_interactive);
+    const expanded = beginDiagnosticWindow(.lighting, engine);
     defer zgui.end();
     if (!expanded) return;
     drawLightingControls(engine, scene);
@@ -265,7 +275,7 @@ fn editLinearColor(label: [:0]const u8, linear: *[3]f32) void {
         const clipped = std.math.clamp(value, 0, 1);
         channel.* = if (clipped <= 0.0031308) 12.92 * clipped else 1.055 * std.math.pow(f32, clipped, 1.0 / 2.4) - 0.055;
     }
-    if (zgui.colorEdit3(label, .{ .col = &display, .flags = .{ .no_picker = true } })) {
+    if (zgui.colorEdit3(label, .{ .col = &display, .flags = .{ .no_picker = true, .no_options = true } })) {
         for (linear, display) |*channel, value| {
             const clipped = std.math.clamp(value, 0, 1);
             channel.* = if (clipped <= 0.04045) clipped / 12.92 else std.math.pow(f32, (clipped + 0.055) / 1.055, 2.4);
@@ -290,6 +300,8 @@ const DiagnosticPanelTest = struct {
         size: [2]f32,
         title_height: f32,
         collapsed: bool,
+        scroll: f32,
+        scroll_limit: f32,
 
         fn title(window: Window, x_offset: f32) [2]f32 {
             return .{ window.position[0] + x_offset, window.position[1] + window.title_height * 0.5 };
@@ -306,7 +318,7 @@ const DiagnosticPanelTest = struct {
         zgui.newFrame();
         var windows: [2]Window = undefined;
         for (std.enums.values(DiagnosticPanel), &windows) |panel, *window| {
-            const expanded = beginDiagnosticWindow(panel, fixture.engine.debug_panels_interactive);
+            const expanded = beginDiagnosticWindow(panel, &fixture.engine);
             defer zgui.end();
             if (expanded) switch (panel) {
                 .debug => zgui.textUnformatted("shadow 2  0 objects  0 chunk layers  0 triangles"),
@@ -322,6 +334,8 @@ const DiagnosticPanelTest = struct {
                 .size = zgui.getWindowSize(),
                 .title_height = zgui.getFrameHeight(),
                 .collapsed = zgui.isWindowCollapsed(),
+                .scroll = zgui.getScrollY(),
+                .scroll_limit = zgui.getScrollMaxY(),
             };
         }
         zgui.render();
@@ -342,6 +356,7 @@ test "diagnostic panels drag and collapse independently in logical mouse units o
 
     var fixture: DiagnosticPanelTest = .{};
     fixture.engine.debug_panels_interactive = false;
+    fixture.engine.lighting_window_y = null;
     fixture.engine.active_scene = &fixture.scene;
     fixture.engine.state = .{};
     fixture.engine.exposure_ev = 0;
@@ -354,7 +369,7 @@ test "diagnostic panels drag and collapse independently in logical mouse units o
     try std.testing.expectEqual(initial[0].position[1], initial[1].position[1]);
 
     // Another UI owns the mouse while diagnostics are passive.
-    const passive_start = initial[0].title(60);
+    const passive_start = initial[0].title(30);
     _ = fixture.frame(passive_start, false);
     try std.testing.expect(!zgui.io.getWantCaptureMouse());
     _ = fixture.frame(passive_start, true);
@@ -371,16 +386,14 @@ test "diagnostic panels drag and collapse independently in logical mouse units o
         _ = fixture.frame(end, true);
         windows = fixture.frame(end, false);
         try std.testing.expectEqual([2]f32{ initial[i].position[0] + 74, initial[i].position[1] + 102 }, windows[i].position);
+        try std.testing.expectEqual(initial[i].collapsed, windows[i].collapsed);
 
         const collapse = windows[i].title(zgui.getStyle().frame_padding[0] + 8);
-        _ = fixture.frame(.{ 0, 0 }, false);
-        _ = fixture.frame(collapse, false);
         _ = fixture.frame(collapse, false);
         _ = fixture.frame(collapse, true);
         _ = fixture.frame(collapse, false);
         windows = fixture.frame(collapse, false);
-        errdefer std.debug.print("Panel {d} collapse at {any}: start {any} end {any}; menu button {any}\n", .{ i, collapse, initial[i], windows[i], zgui.getStyle().window_menu_button_position });
-        try std.testing.expect(initial[i].collapsed != windows[i].collapsed);
+        try std.testing.expectEqual(!initial[i].collapsed, windows[i].collapsed);
     }
     try std.testing.expect(windows[0].collapsed and !windows[1].collapsed);
     try std.testing.expectEqual([2]f32{ initial[0].position[0] + 74, initial[0].position[1] + 102 }, windows[0].position);
@@ -396,4 +409,17 @@ test "diagnostic panels drag and collapse independently in logical mouse units o
     try std.testing.expectEqual(@as(f32, 0), fixture.engine.exposure_ev);
     try std.testing.expectEqual(.pbr_neutral, fixture.engine.state.tone_mapper);
     try std.testing.expectEqual(@as(f32, 1.1), fixture.scene.directional_light.?.params.intensity);
+
+    zgui.io.setDisplaySize(1280, 320);
+    _ = fixture.frame(.{ 0, 0 }, false);
+    const small = fixture.frame(.{ 0, 0 }, false);
+    try std.testing.expectEqual(windows[1].position, small[1].position);
+    try std.testing.expect(small[1].position[1] + small[1].size[1] <= 320);
+    try std.testing.expect(small[1].scroll_limit > 0);
+    const wheel = [2]f32{ small[1].position[0] + 60, small[1].position[1] + 50 };
+    _ = fixture.frame(wheel, false);
+    zgui.io.addMouseWheelEvent(0, -24);
+    const scrolled = fixture.frame(wheel, false);
+    try std.testing.expectEqual(scrolled[1].scroll_limit, scrolled[1].scroll);
+    try std.testing.expect(fixture.reset_center[1] < 320);
 }

@@ -133,6 +133,7 @@ pub const Engine = struct {
     zgui: bool = false,
     /// Set by the application while its current UI permits diagnostic input.
     debug_panels_interactive: bool = false,
+    lighting_window_y: ?f32 = null,
     callbacks: Callbacks,
     content_dir: []const u8,
     clock_start: std.Io.Timestamp,

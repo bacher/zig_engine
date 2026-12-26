@@ -94,6 +94,14 @@ test "sun angle edits preserve the shared cascade and lighting direction at both
     }
 }
 
+test "sun azimuth round trips at both slider endpoints" {
+    for ([_]f32{ light.SunAngles.min_azimuth, light.SunAngles.max_azimuth }) |endpoint| {
+        const angles: light.SunAngles = .{ .azimuth = endpoint, .elevation = 47 };
+        const readback = light.SunAngles.fromDirection(angles.direction());
+        try std.testing.expectApproxEqAbs(endpoint, readback.azimuth, 0.001);
+    }
+}
+
 test "reset lighting restores defaults and keeps the configured cascade slots" {
     const Engine = @import("engine.zig").Engine;
     var scene: Scene = undefined;

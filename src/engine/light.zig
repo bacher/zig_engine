@@ -92,10 +92,13 @@ pub const SunAngles = struct {
     }
 
     pub fn direction(angles: SunAngles) zmath.Vec {
-        const azimuth = std.math.clamp(angles.azimuth, min_azimuth, max_azimuth) * radians_per_degree;
+        const azimuth = std.math.clamp(angles.azimuth, min_azimuth, max_azimuth);
+        const azimuth_radians = azimuth * radians_per_degree;
         const elevation = std.math.clamp(angles.elevation, min_elevation, max_elevation) * radians_per_degree;
         const horizontal = @cos(elevation);
-        return .{ -@cos(azimuth) * horizontal, -@sin(azimuth) * horizontal, -@sin(elevation), 0 };
+        // Preserve the chosen slider endpoint when atan2 reads it back.
+        const y = if (@abs(azimuth) == max_azimuth) std.math.copysign(@as(f32, 0), azimuth) else @sin(azimuth_radians);
+        return .{ -@cos(azimuth_radians) * horizontal, -y * horizontal, -@sin(elevation), 0 };
     }
 };
 
