@@ -21666,6 +21666,19 @@ pub const TreePlayerFixture = if (@import("builtin").is_test) struct {
         try (TreeChunkSaveTest{ .action = .seed }).invoke(service);
     }
 
+    pub fn seedCuttable(service: *WorldDataService) !void {
+        const Seed = struct {
+            fn run(service_: *WorldDataService, context: *anyopaque) void {
+                const result: *anyerror!void = @ptrCast(@alignCast(context));
+                result.* = TreeCutDiscoveryTest.seedTree(service_, tree);
+            }
+        };
+        var result: anyerror!void = error.TestSeedNotRun;
+        var call: QuarryWorkloadBenchmark.Call = .{ .context = &result, .run = Seed.run };
+        QuarryWorkloadBenchmark.invoke(service, &call);
+        return result;
+    }
+
     pub fn createWithOneCommandSlot(layout: *const WorldLayout) !*WorldDataService {
         return WorldDataService.createConfigured(std.testing.io, std.testing.allocator, layout, .flat, null, .{ .pending_commands = 1 }, .controlled, .manual_fixture, false);
     }

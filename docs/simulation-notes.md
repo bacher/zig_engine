@@ -534,7 +534,7 @@ Once outstanding operations and deliveries finish, the object remains intact and
 
 The [warehouse lifecycle decision](../specs/features/warehouses.md#q4--empty-is-not-obligation-free-wh-04) applies this rule to both incoming and outgoing automatic deliveries, keeps manual extraction available while stopping/stopped, and requires stopped, empty, obligation-free storage for unregister or material change. Material change preserves registration and stopped status; only explicit Enable reopens automatic admission. Accepted warehouse deliveries finish normally, and save/load retains the stopped intent and outstanding work.
 
-Quarries implement this lifecycle through Shift+G and the existing client command ledger.
+Quarries implement this lifecycle through Shift+X and the existing client command ledger.
 New registrations are enabled; a saved Stop prevents every new job acceptance, including
 a queued candidate retried after Stop. Accepted extraction and hauling keep their promises
 and finish through handover. Manual mining, permanent claims and structural guarantees

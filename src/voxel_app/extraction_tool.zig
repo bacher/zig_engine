@@ -1,8 +1,10 @@
-//! The selection, quarry confirmation, and input edges of the extraction tool.
+//! Shared box selection for quarry designation and tree cutting orders.
 const std = @import("std");
 const zone = @import("extraction_zone.zig");
+const cuts = @import("tree_cut_orders.zig");
 
 pub const Draft = struct {
+    pub const Kind = enum { quarry, cut_trees };
     pub const Stage = enum { inactive, anchor, footprint, depth, ready, confirmation };
     pub const Issue = enum {
         no_anchor,
@@ -27,6 +29,7 @@ pub const Draft = struct {
     };
 
     pub const pixels_per_block = 12;
+    kind: Kind = .quarry,
     stage: Stage = .inactive,
     generation: u64 = 0,
     budgets: zone.Budgets = .{},
@@ -34,10 +37,10 @@ pub const Draft = struct {
     target: ?[3]u32 = null,
     anchor: ?[3]u32 = null,
     bounds: ?zone.Bounds = null,
-    depth: f64 = 1,
+    height_offset: f64 = 0,
 
-    pub fn enter(self: *Draft) void {
-        self.* = .{ .stage = .anchor, .generation = self.generation +% 1, .budgets = self.budgets, .issue = .no_anchor };
+    pub fn enter(self: *Draft, kind: Kind) void {
+        self.* = .{ .kind = kind, .stage = .anchor, .generation = self.generation +% 1, .budgets = self.budgets, .issue = .no_anchor };
     }
 
     pub fn leave(self: *Draft) void {
@@ -70,14 +73,27 @@ pub const Draft = struct {
         if (self.issue == null) self.bounds = bounds;
     }
 
-    pub fn adjustDepth(self: *Draft, world_size: [3]u32, vertical_pixels: f64) void {
-        const top = self.anchor.?[2];
-        const max_depth: f64 = @floatFromInt(@as(u64, top) + 1);
-        if (std.math.isFinite(vertical_pixels)) self.depth = std.math.clamp(self.depth + vertical_pixels / pixels_per_block, 1, max_depth);
-        const depth: u32 = @intFromFloat(@round(self.depth));
-        self.bounds.?.size[2] = depth;
-        self.bounds.?.min[2] = top - (depth - 1);
+    pub fn adjustHeight(self: *Draft, world_size: [3]u32, vertical_pixels: f64) void {
+        const anchor_z = self.anchor.?[2];
+        const below: f64 = @floatFromInt(anchor_z);
+        const above: f64 = if (self.kind == .cut_trees) @floatFromInt(world_size[2] - 1 - anchor_z) else 0;
+        if (std.math.isFinite(vertical_pixels)) self.height_offset = std.math.clamp(self.height_offset - vertical_pixels / pixels_per_block, -below, above);
+        const opposite_z: u32 = @intCast(@as(i64, anchor_z) + @as(i64, @intFromFloat(@round(self.height_offset))));
+        const bottom = @min(anchor_z, opposite_z);
+        self.bounds.?.min[2] = bottom;
+        self.bounds.?.size[2] = @max(anchor_z, opposite_z) - bottom + 1;
         self.checkBudget(world_size);
+    }
+
+    pub fn cutSelection(self: Draft) ?cuts.Selection {
+        if (self.kind != .cut_trees or self.issue != null) return null;
+        switch (self.stage) {
+            .depth, .ready, .confirmation => {},
+            else => return null,
+        }
+        const anchor = self.anchor orelse return null;
+        const bounds = self.bounds orelse return null;
+        return .{ .bounds = bounds, .first = .{ anchor[0], anchor[1] } };
     }
 
     pub fn confirmClick(self: *Draft, world_size: [3]u32) void {
@@ -128,25 +144,25 @@ pub const Draft = struct {
 test "extraction draft selects both XY directions and adjusts buried depth without a target" {
     const world_size = [3]u32{ 128, 128, 96 };
     var draft: Draft = .{};
-    draft.enter();
+    draft.enter(.quarry);
     draft.updateAnchor(.{ 15, 13, 18 });
     draft.confirmClick(world_size);
     draft.updateFootprint(world_size, .{ 11, 17 });
     draft.confirmClick(world_size);
     try std.testing.expectEqual(.depth, draft.stage);
     try std.testing.expectEqualDeep(zone.Bounds{ .min = .{ 11, 13, 18 }, .size = .{ 5, 5, 1 } }, draft.bounds.?);
-    draft.adjustDepth(world_size, 7 * Draft.pixels_per_block);
+    draft.adjustHeight(world_size, 7 * Draft.pixels_per_block);
     try std.testing.expectEqualDeep(zone.Bounds{ .min = .{ 11, 13, 11 }, .size = .{ 5, 5, 8 } }, draft.bounds.?);
-    draft.adjustDepth(world_size, -7 * Draft.pixels_per_block);
+    draft.adjustHeight(world_size, -7 * Draft.pixels_per_block);
     try std.testing.expectEqual(@as(u32, 1), draft.bounds.?.size[2]);
-    draft.adjustDepth(world_size, 1000);
+    draft.adjustHeight(world_size, 1000);
     try std.testing.expectEqualDeep(zone.Bounds{ .min = .{ 11, 13, 0 }, .size = .{ 5, 5, 19 } }, draft.bounds.?);
 }
 
 test "extraction draft retains its previous bounds on a half-period tie" {
     const world_size = [3]u32{ 128, 96, 96 };
     var draft: Draft = .{};
-    draft.enter();
+    draft.enter(.quarry);
     draft.updateAnchor(.{ 127, 20, 30 });
     draft.confirmClick(world_size);
     draft.updateFootprint(world_size, .{ 0, 20 });
@@ -165,7 +181,7 @@ test "extraction draft retains its previous bounds on a half-period tie" {
 test "extraction draft checks cell and aligned chunk budgets before opening confirmation" {
     const world_size = [3]u32{ 128, 96, 96 };
     var draft: Draft = .{ .budgets = .{ .max_cells = 2, .max_source_chunks = 2 } };
-    draft.enter();
+    draft.enter(.quarry);
     draft.updateAnchor(.{ 31, 20, 30 });
     draft.confirmClick(world_size);
     draft.budgets.max_source_chunks = 1;
@@ -180,4 +196,27 @@ test "extraction draft checks cell and aligned chunk budgets before opening conf
     draft.confirmClick(world_size);
     try std.testing.expect(draft.openConfirmation(world_size));
     try std.testing.expect(draft.canSubmit());
+}
+
+test "cutting draft wraps inclusive XY and clamps either signed height endpoint" {
+    const world_size = [3]u32{ 128, 96, 96 };
+    var draft: Draft = .{};
+    draft.enter(.cut_trees);
+    draft.updateAnchor(.{ 0, 20, 75 });
+    draft.confirmClick(world_size);
+    draft.updateFootprint(world_size, .{ 127, 21 });
+    draft.confirmClick(world_size);
+    const one_layer = draft.cutSelection().?;
+    try std.testing.expectEqualDeep(zone.Bounds{ .min = .{ 127, 20, 75 }, .size = .{ 2, 2, 1 } }, one_layer.bounds);
+    try std.testing.expectEqual([2]u32{ 0, 20 }, one_layer.first);
+    try std.testing.expect(!draft.openConfirmation(world_size));
+    draft.adjustHeight(world_size, -10000);
+    try std.testing.expectEqualDeep(zone.Bounds{ .min = .{ 127, 20, 75 }, .size = .{ 2, 2, 21 } }, draft.bounds.?);
+    draft.adjustHeight(world_size, 10000);
+    try std.testing.expectEqualDeep(zone.Bounds{ .min = .{ 127, 20, 0 }, .size = .{ 2, 2, 76 } }, draft.bounds.?);
+    try std.testing.expectEqual(1, draft.cutSelection().?.workerLimit());
+    draft.adjustHeight(world_size, -75 * Draft.pixels_per_block);
+    draft.confirmClick(world_size);
+    try std.testing.expect(draft.openConfirmation(world_size));
+    try std.testing.expectEqualDeep(one_layer, draft.cutSelection().?);
 }

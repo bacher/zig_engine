@@ -201,10 +201,10 @@ below are initial playtest choices.
 
 - R14: In ordinary player control, a fresh X opens a non-pausing menu with two
   choices, `Quarry` and `Cut trees`. Quarry enters the existing footprint, depth
-  and confirmation flow. Remove G from entry and cancellation. Move nearby management
-  from Shift+G to Shift+X for both kinds of work, retaining quarry Stop/Enable
-  and reach. Keep spectator X removal. Cancel unfinished edit holds, capture menu clicks, suppress held edits
-  until release, and preserve the existing draft movement and Escape rules.
+  and confirmation flow. Shift+X opens nearby management for both kinds of work,
+  retaining quarry Stop/Enable and reach. Keep spectator X removal. Cancel unfinished
+  edit holds, capture menu clicks, suppress held edits until release, and preserve
+  the existing draft movement and Escape rules.
 - R15: For Cut trees select two opposite XY corners with the quarry's inclusive
   footprint, shortest wrapped X interval and half-world rejection. Then require
   the player to set and confirm the vertical span, even for a single layer.
@@ -817,7 +817,7 @@ needed to reconcile edits. Sending only descriptors over a future network is def
 
 ### Phase 3 — Automation and publication
 
-- [ ] T9: Route X and Shift+X, require height selection and persist the box and first corner (AC18–AC20, AC30, AC75, AC77, AC87–AC88).
+- [x] T9: Route X and Shift+X, require height selection and persist the box and first corner (AC18–AC20, AC30, AC75, AC77, AC87–AC88).
 - [x] T10: Schedule cuts from the first corner with the area cap, 150-food starts, Stop/Enable and cancellation (AC20–AC22, AC31, AC71–AC73, AC76–AC78, AC89–AC90).
 - [x] T11: Register every pile for pickup and reserve warehouse space through level six (AC17, AC22, AC24, AC32–AC36, AC41–AC42, AC45).
 - [x] T17: Share one departure deadline across warehouse and direct workbench routes and reserve bench demand atomically (AC79–AC84, AC91).

@@ -214,7 +214,7 @@ zig build test
 
 The regional cases exercise:
 
-- The actual `Game` warehouse registration and G draft confirmation actions, using
+- The actual `Game` warehouse registration and quarry draft confirmation actions, using
   the real player/client/service, followed by both phases, physical source removal,
   a superseded task/terrain view and real warehouse stock/incoming reconciliation.
 - Automatic source/demand matching, overlapping source and endpoint subscriptions,
@@ -263,7 +263,7 @@ checklist is reproducible but is not recorded as an executed interactive pass.
 2. Right-click the pallet and register crushed-stone storage with an active column,
    stock below its four-item target and automatic work enabled. For one handover,
    designate a one-block quarry. For a longer flow, use a larger supported box.
-3. Press G, select an eligible nearby natural-stone block/footprint, fix the depth,
+3. Press X, choose Quarry, select an eligible nearby natural-stone footprint, fix the depth,
    press Enter and confirm. Keep the warehouse's floor outside the quarry. The
    physical source disappears at acceptance. A natural-stone extraction lasts
    18 simulation seconds; arrival also includes the accepted displacement haul.
