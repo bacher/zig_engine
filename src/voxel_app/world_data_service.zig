@@ -12367,10 +12367,21 @@ pub const WorldDataService = struct {
         return true;
     }
 
-    /// The executor must prepare the same start and commit its food payment
-    /// in this turn before recording the accepted cut.
-    pub fn commitPaidTreeCut(self: *WorldDataService, paid: tree_cut_orders.PaidCut) void {
-        self.worker_state.cut_orders.commitPaid(paid);
+    pub const PreparedTreeCut = struct { paid: tree_cut_orders.PaidCut };
+
+    /// Reserve space for the future pile before accepting payment. A final cut
+    /// can reuse the space occupied by its retiring order.
+    pub fn preparePaidTreeCut(self: *WorldDataService, id: tree_cut_orders.Id, instance: tree_ownership.Instance) !PreparedTreeCut {
+        const state = &self.worker_state;
+        const paid = try state.cut_orders.preparePaid(id, instance, state.time);
+        const extra = state.cut_orders.get(id).?.extraPilesForStart();
+        try self.ensureTreeSaveCapacity(null, 0, 0, .{ .reserved_piles = @intCast(extra) });
+        return .{ .paid = paid };
+    }
+
+    /// Prepare and commit in the same executor turn as payment.
+    pub fn commitPaidTreeCut(self: *WorldDataService, prepared: PreparedTreeCut) void {
+        self.worker_state.cut_orders.commitPaid(prepared.paid);
         self.lifecycle.unsaved_work = true;
     }
 
@@ -12519,15 +12530,12 @@ pub const WorldDataService = struct {
             active.stage == .young and active.instance.eql(target.instance)
         else
             false;
-        const retired_targets = if (cut_claim) |claim| retired: {
+        var save_delta: TreeSaveDelta = .{ .piles = 1, .growth = if (retires_growth) -1 else 0 };
+        if (cut_claim) |claim| {
             const order = state.cut_orders.get(claim.order).?;
-            break :retired if (order.remaining() == 1) order.targets.len else 0;
-        } else 0;
-        const save_delta: TreeSaveDelta = .{
-            .piles = 1,
-            .growth = if (retires_growth) -1 else 0,
-            .cut_order_targets = -@as(isize, @intCast(retired_targets)),
-        };
+            if (order.remaining() == 1) save_delta.cut_order_targets = -@as(isize, @intCast(order.targets.len));
+            save_delta.reserved_piles = -@as(isize, @intCast(order.releasedPilesForResolution(paid != null)));
+        }
         var benches = try self.prepareFellingWorkbenches(&read, &removed, pile, self.workbenchSaveRecordLimit(0, save_delta));
         defer benches.deinit(live);
         const added_workbenches = benches.additions.records.count() -| benches.removals.count();
@@ -13365,7 +13373,7 @@ pub const WorldDataService = struct {
         return std.math.add(usize, try std.math.mul(usize, 2, zones.encoded_size), zones.overhead_bytes);
     }
 
-    const TreeSaveDelta = struct { piles: i8 = 0, growth: i8 = 0, deliveries: usize = 0, cut_order_targets: isize = 0 };
+    const TreeSaveDelta = struct { piles: i8 = 0, growth: i8 = 0, deliveries: usize = 0, cut_order_targets: isize = 0, reserved_piles: isize = 0 };
     const GlobalCaptureBound = struct { retained: usize, scratch: usize, validation: usize = 0 };
 
     fn globalCaptureBound(self: *const WorldDataService, additional_gatherers: usize, delta: TreeSaveDelta, additional_workbenches: usize, comptime cut: enum { admission, capture }) GlobalCaptureBound {
@@ -13376,14 +13384,22 @@ pub const WorldDataService = struct {
         };
         const workbench_bytes = if (workbench_payload == 0) 0 else format.global_size + workbench_payload;
         const workbench_scratch = (state.workbenches.records.count() + additional_workbenches) * @sizeOf(workbench.Id);
-        const write_piles = state.log_piles.next_id != 1 or delta.piles > 0;
+        const reserved_piles = switch (cut) {
+            .admission => if (delta.reserved_piles < 0)
+                state.cut_orders.reserved_piles - @abs(delta.reserved_piles)
+            else
+                state.cut_orders.reserved_piles + @abs(delta.reserved_piles),
+            .capture => 0,
+        };
+        const write_piles = state.log_piles.next_id != 1 or delta.piles > 0 or reserved_piles != 0;
         const write_growth = state.tree_growth.next_id != 1 or delta.growth > 0;
         const write_cuts = state.cut_orders.next_id != 1 or delta.cut_order_targets > 0;
         if (state.gatherers.next_id == 1 and additional_gatherers == 0 and !write_piles and !write_growth and !write_cuts) {
             return .{ .retained = 2 * workbench_bytes, .scratch = workbench_scratch };
         }
         const gatherers = state.gatherers.records.count() + additional_gatherers;
-        const piles = if (delta.piles < 0) state.log_piles.records.count() - @abs(delta.piles) else state.log_piles.records.count() + @abs(delta.piles);
+        const live_piles = if (delta.piles < 0) state.log_piles.records.count() - @abs(delta.piles) else state.log_piles.records.count() + @abs(delta.piles);
+        const piles = live_piles + reserved_piles;
         const pile_bytes = if (write_piles) format.global_section_header_size + log_pile_wire.header_size + piles * log_pile_wire.record_size else 0;
         const trees = if (delta.growth < 0) state.tree_growth.count() - @abs(delta.growth) else state.tree_growth.count() + @abs(delta.growth);
         const growth_bytes = if (write_growth) format.global_section_header_size + tree_growth_wire.header_size + trees * tree_growth_wire.record_size else 0;
@@ -18279,7 +18295,7 @@ test "tree cut order reopens stopped and canceled, protects paid work and trades
         const first = tree_ownership.Record.planted(.{ .root = .{ 127, 21, 64 }, .variant = .{ .shape_id = .compact, .quarter_turns = 0 } }, 1);
         const second = tree_ownership.Record.generated(.{ .root = .{ 5, 21, 64 }, .variant = .{ .shape_id = .broad, .quarter_turns = 0 } });
         const start: world_clock.Time = .{ .milliseconds = 91, .sub_ms_ns = 810 };
-        phase: enum { seed_and_stop, cancel, finish },
+        phase: enum { seed_and_stop, seed_both, cancel, finish, finish_both },
         result: anyerror!void = {},
 
         fn target(record: tree_ownership.Record) tree_felling.Target {
@@ -18289,9 +18305,9 @@ test "tree cut order reopens stopped and canceled, protects paid work and trades
         fn run(self: *@This(), service: *WorldDataService) !void {
             const state = &service.worker_state;
             const size = service.layout.size_in_blocks;
-            const selection = try tree_cut_orders.Selection.fromCorners(size, first.descriptor.root, .{ 133, 21, 64 });
+            const selection = try tree_cut_orders.Selection.fromCorners(size, first.descriptor.root, .{ 136, 30, 64 });
             switch (self.phase) {
-                .seed_and_stop => {
+                .seed_and_stop, .seed_both => {
                     for ([_]tree_ownership.Record{ first, second }) |record| {
                         try WorkbenchTest.raw(state, record.supportCell().?, .{ .put = .dirt });
                         try TreeFellingTest.addTree(state, record);
@@ -18311,11 +18327,25 @@ test "tree cut order reopens stopped and canceled, protects paid work and trades
                         try std.testing.expectEqual(1, state.cut_orders.next_id);
                     }
                     const id = try service.confirmTreeCutOrder(selection, &.{ second, first });
-                    const paid = try state.cut_orders.preparePaid(id, first.instance(), state.time);
-                    service.commitPaidTreeCut(paid);
+                    if (self.phase == .seed_both) {
+                        const actual = service.globalCaptureBound(0, .{}, 0, .capture).retained / 2;
+                        saved.limits.max_tree_global_bytes = actual;
+                        try std.testing.expectError(error.Capacity, service.preparePaidTreeCut(id, first.instance()));
+                        try std.testing.expectEqual(2, state.cut_orders.get(id).?.pending);
+                        try std.testing.expectEqual(0, state.cut_orders.reserved_piles);
+                        saved.limits.max_tree_global_bytes = actual + format.global_section_header_size + log_pile_wire.header_size + log_pile_wire.record_size;
+                        service.commitPaidTreeCut(try service.preparePaidTreeCut(id, first.instance()));
+                        try std.testing.expectError(error.Capacity, service.ensureTreeSaveCapacity(null, 0, 0, .{ .piles = 1 }));
+                        service.commitPaidTreeCut(try service.preparePaidTreeCut(id, second.instance()));
+                        try std.testing.expectEqual(2, state.cut_orders.get(id).?.active);
+                        try std.testing.expectEqual(1, state.cut_orders.reserved_piles);
+                        return;
+                    }
+                    const prepared = try service.preparePaidTreeCut(id, first.instance());
+                    service.commitPaidTreeCut(prepared);
                     try std.testing.expect(service.setTreeCutOrderStopped(id, true));
                     try std.testing.expectError(error.TreeCutPaid, service.tryFellTree(target(first)));
-                    try std.testing.expectError(error.CutNotDue, service.tryFellPaidTree(target(first), paid));
+                    try std.testing.expectError(error.CutNotDue, service.tryFellPaidTree(target(first), prepared.paid));
                 },
                 .cancel => {
                     const order = state.cut_orders.get(1).?;
@@ -18346,6 +18376,16 @@ test "tree cut order reopens stopped and canceled, protects paid work and trades
                     _ = try service.tryFellPaidTree(target(first), paid);
                     try std.testing.expectError(error.StalePaidCut, service.tryFellPaidTree(target(first), paid));
                     try std.testing.expectEqual(0, state.cut_orders.orders.count());
+                    try std.testing.expectEqual(2, state.log_piles.records.count());
+                },
+                .finish_both => {
+                    service.store.?.limits.max_tree_global_bytes = service.globalCaptureBound(0, .{}, 0, .admission).retained / 2;
+                    while (state.cut_orders.nextPaid()) |paid| {
+                        const record = if (paid.instance.eql(first.instance())) first else second;
+                        _ = try service.tryFellPaidTree(target(record), paid);
+                    }
+                    try std.testing.expectEqual(0, state.cut_orders.orders.count());
+                    try std.testing.expectEqual(0, state.cut_orders.reserved_piles);
                     try std.testing.expectEqual(2, state.log_piles.records.count());
                 },
             }
@@ -18392,6 +18432,19 @@ test "tree cut order reopens stopped and canceled, protects paid work and trades
     try std.testing.expectEqual(3, saved.cuts.next_id);
     try std.testing.expectEqual(0, saved.cuts.order_count);
     try std.testing.expectEqual(2 * log_pile_wire.record_size, saved.piles.records.len);
+
+    const tight = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, Test.start);
+    defer tight.deinit();
+    try (Test{ .phase = .seed_both }).invoke(tight.service);
+    try std.testing.expectEqual(.complete, (try tight.waitSave(tight.service.requestSave(false))).phase);
+    try tight.reopen();
+    try tight.service.advanceTo((try tree_cut_orders.Timing.at(Test.start)).deadline);
+    try (Test{ .phase = .finish_both }).invoke(tight.service);
+    try std.testing.expectEqual(.complete, (try tight.waitSave(tight.service.requestSave(false))).phase);
+    try tight.reopen();
+    const completed = try format.globalSimulation(tight.store.global);
+    try std.testing.expectEqual(0, completed.cuts.order_count);
+    try std.testing.expectEqual(2 * log_pile_wire.record_size, completed.piles.records.len);
 }
 
 const TreeFellingTest = struct {

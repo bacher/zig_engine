@@ -518,12 +518,17 @@ lifetime. Pending and resolved rows store zero timestamps. A paid deadline is
 pending or paid target retains one exclusive claim to its adult root. Retain
 paid work when stopped or canceled. Cancellation resolves the pending targets
 immediately. Omit orders once every row resolves. The worker checks retained
-claims against adult roots in the saved chunk images or the generator.
+claims against adult roots in the saved chunk images or the generator. On
+reopen, derive the save capacity reserved for the future piles from the paid
+rows. When every remaining cut is paid, the final cut uses the space from its
+retired order.
 
 Retain the next order ID after the last order retires. Clock-only commits
 retain the section. WAL validation rejects a decreased next ID, reuse of a
 retired ID, changes to an existing order's selection or target identities, and
-changes to the start or deadline of a cut that remains paid.
+changes to the start or deadline of a cut that remains paid. A later commit can
+resolve a paid cut or omit its order only once that cut's deadline has elapsed.
+Newly paid rows must start at or after the previous committed world time.
 [Tree cutting order codec](../../src/voxel_app/persistence/tree_cut_orders.zig)
 
 Each player record has this layout:

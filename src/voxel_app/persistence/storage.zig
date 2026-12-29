@@ -454,7 +454,9 @@ pub const Store = struct {
             const prior = try format.globalSimulation(self.global);
             if (simulation.piles.next_id < prior.piles.next_id) return error.InvalidPileLifetime;
             if (simulation.growth.next_id < prior.growth.next_id) return error.InvalidTreeLifetime;
-            try cut_orders.validateAdvance(prior.cuts, simulation.cuts);
+            if (prior.cuts.next_id != 1 or simulation.cuts.next_id != 1) {
+                try cut_orders.validateAdvance(prior.cuts, simulation.cuts, try format.decodeGlobal(self.global), time);
+            }
         }
         try format.validatePlayersAt(players, player_count, .at(time));
         try deferred_work.validate(pending_work, self.dimensions, self.limits.max_pending_work);
@@ -921,7 +923,8 @@ pub const Store = struct {
             const players = try readAlloc(self.allocator, file, cursor, plen);
             defer self.allocator.free(players);
             cursor = try add(cursor, plen);
-            const captured_tick: food.Tick = .at(try format.decodeGlobal(global));
+            const captured_time = try format.decodeGlobal(global);
+            const captured_tick: food.Tick = .at(captured_time);
             try format.validatePlayersAt(players, pcount, captured_tick);
             if (size - cursor < 8) {
                 segment.tail = true;
@@ -1066,7 +1069,10 @@ pub const Store = struct {
             next_tree_id = simulation.growth.next_id;
             if (simulation.cuts.next_id < next_cut_order_id) return error.InvalidCutOrderLifetime;
             next_cut_order_id = simulation.cuts.next_id;
-            if (apply) try cut_orders.validateAdvance((try format.globalSimulation(self.global)).cuts, simulation.cuts);
+            if (apply and next_cut_order_id != 1) {
+                const previous_time = try format.decodeGlobal(self.global);
+                try cut_orders.validateAdvance((try format.globalSimulation(self.global)).cuts, simulation.cuts, previous_time, captured_time);
+            }
             cursor = try add(cursor, 56);
             previous = .{ .sequence = sequence, .digest = digest };
             if (apply) {
@@ -1577,11 +1583,29 @@ test "tree cut order WAL keeps paid terms and prevents an order ID from being re
     const paid = try testCutGlobal(a, &state, time);
     defer a.free(paid);
 
-    try fixture.store.beginSnapshot(1, paid, &.{}, 0, 0);
+    const clock = format.encodeGlobal(time);
+    try fixture.store.beginSnapshot(1, &clock, &.{}, 0, 0);
     _ = try fixture.store.commitSnapshot();
-    try std.testing.expectError(error.InvalidCutOrderTransition, fixture.store.beginSnapshot(2, pending, &.{}, 0, 0));
+    const backdated = try a.dupe(u8, paid);
+    defer a.free(backdated);
+    const timing = backdated.len - 2 * (8 + 4);
+    std.mem.writeInt(u64, backdated[timing..][0..8], job.timing.start.milliseconds - 1, .little);
+    std.mem.writeInt(u64, backdated[timing + 12 ..][0..8], job.timing.deadline.milliseconds - 1, .little);
+    try std.testing.expectError(error.InvalidCutOrderTransition, fixture.store.beginSnapshot(2, backdated, &.{}, 0, 0));
+    try fixture.store.beginSnapshot(2, pending, &.{}, 0, 0);
+    _ = try fixture.store.commitSnapshot();
+    try std.testing.expectError(error.InvalidCutOrderTransition, fixture.store.beginSnapshot(3, backdated, &.{}, 0, 0));
+    try fixture.store.beginSnapshot(3, paid, &.{}, 0, 0);
+    _ = try fixture.store.commitSnapshot();
+    try std.testing.expectError(error.InvalidCutOrderTransition, fixture.store.beginSnapshot(4, pending, &.{}, 0, 0));
+    var premature = Orders.State.init(state.world_size);
+    defer premature.deinit(a);
+    premature.next_id = state.next_id;
+    const early = try testCutGlobal(a, &premature, time);
+    defer a.free(early);
+    try std.testing.expectError(error.InvalidCutOrderTransition, fixture.store.beginSnapshot(4, early, &.{}, 0, 0));
     const later = format.encodeGlobal(job.timing.deadline);
-    try fixture.store.beginSnapshot(2, &later, &.{}, 0, 0);
+    try fixture.store.beginSnapshot(4, &later, &.{}, 0, 0);
     _ = try fixture.store.commitSnapshot();
     try fixture.reopen();
     try std.testing.expectEqualSlices(u8, (try format.globalSimulation(paid)).cuts.records, (try format.globalSimulation(fixture.store.global)).cuts.records);
@@ -1589,13 +1613,13 @@ test "tree cut order WAL keeps paid terms and prevents an order ID from being re
     try state.finishPaid(a, job, job.timing.deadline);
     const retired = try testCutGlobal(a, &state, job.timing.deadline);
     defer a.free(retired);
-    try fixture.store.beginSnapshot(3, retired, &.{}, 0, 0);
+    try fixture.store.beginSnapshot(5, retired, &.{}, 0, 0);
     _ = try fixture.store.commitSnapshot();
     try fixture.reopen();
     try fixture.store.compact();
     try fixture.reopen();
     try std.testing.expectEqual(2, (try format.globalSimulation(fixture.store.global)).cuts.next_id);
-    try std.testing.expectError(error.InvalidCutOrderLifetime, fixture.store.beginSnapshot(4, paid, &.{}, 0, 0));
+    try std.testing.expectError(error.InvalidCutOrderLifetime, fixture.store.beginSnapshot(6, paid, &.{}, 0, 0));
 }
 
 fn testCutGlobal(a: std.mem.Allocator, state: *const @import("../tree_cut_orders.zig").State, time: format.WorldTime) ![]u8 {

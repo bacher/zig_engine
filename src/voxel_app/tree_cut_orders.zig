@@ -148,6 +148,23 @@ pub const Order = struct {
         return self.mode == .enabled and self.pending != 0 and self.active < self.limit;
     }
 
+    fn pileSlots(pending: usize, active: usize) usize {
+        // The last paid cut can trade the retiring order for its pile.
+        return active - @intFromBool(pending == 0 and active != 0);
+    }
+
+    pub fn reservedPiles(self: Order) usize {
+        return pileSlots(self.pending, self.active);
+    }
+
+    pub fn extraPilesForStart(self: Order) usize {
+        return pileSlots(self.pending - 1, self.active + 1) - self.reservedPiles();
+    }
+
+    pub fn releasedPilesForResolution(self: Order, paid: bool) usize {
+        return self.reservedPiles() - pileSlots(self.pending - @intFromBool(!paid), self.active - @intFromBool(paid));
+    }
+
     fn reservedSlots(self: Order) usize {
         return @min(self.limit, self.targets.len);
     }
@@ -168,6 +185,7 @@ pub const State = struct {
     revision: u64 = 0,
     snapshot_targets: usize = 0,
     deadline_slots: usize = 0,
+    reserved_piles: usize = 0,
 
     pub fn init(world_size: Cell) State {
         return .{ .world_size = world_size };
@@ -255,6 +273,7 @@ pub const State = struct {
         }
         self.deadline_slots += order.reservedSlots();
         self.snapshot_targets += order.targets.len;
+        self.reserved_piles += order.reservedPiles();
     }
 
     pub fn setStopped(self: *State, id: Id, stopped: bool) bool {
@@ -269,6 +288,7 @@ pub const State = struct {
     pub fn cancel(self: *State, allocator: std.mem.Allocator, id: Id) bool {
         const order = self.orders.getPtr(id) orelse return false;
         if (order.mode == .canceled) return false;
+        const reserved = order.reservedPiles();
         order.mode = .canceled;
         for (order.targets[order.first_pending..]) |*target| {
             if (target.status != .pending) continue;
@@ -277,6 +297,7 @@ pub const State = struct {
         }
         order.first_pending = order.targets.len;
         order.pending = 0;
+        self.reserved_piles -= reserved - order.reservedPiles();
         self.retireIfDone(allocator, order);
         self.revision +%= 1;
         return true;
@@ -308,6 +329,7 @@ pub const State = struct {
         const order = self.orders.getPtr(paid.ref.order).?;
         const target = &order.targets[paid.ref.rank];
         std.debug.assert(order.canStart() and target.status == .pending and target.instance.eql(paid.instance));
+        self.reserved_piles += order.extraPilesForStart();
         target.status = .{ .paid = paid.timing };
         order.pending -= 1;
         order.active += 1;
@@ -337,6 +359,7 @@ pub const State = struct {
 
     fn resolve(self: *State, allocator: std.mem.Allocator, order: *Order, rank: Rank) void {
         const target = &order.targets[rank];
+        self.reserved_piles -= order.releasedPilesForResolution(target.status == .paid);
         switch (target.status) {
             .pending => order.pending -= 1,
             .paid => {
