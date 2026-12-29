@@ -35,7 +35,15 @@ fn validateGlobalSimulation(simulation: format.GlobalSimulation, dimensions: [3]
 pub const Limits = struct { max_chunks: usize = 1_000_000, max_segments: usize = 128, max_players_bytes: usize = 16 * 1024 * 1024, max_pending_work: usize = 4096, blueprints: blueprint_records.Limits = .{}, warehouses: warehouse_records.Limits = .{}, zones: zone_records.Limits = .{} };
 pub const Initial = struct { world_uuid: Uuid, descriptor: []const u8, global: []const u8, players: []const u8, player_count: u64, chunks: []const []const u8 = &.{}, blueprints: []const u8 = &.{}, pending_work: []const u8 = &.{}, warehouses: []const u8 = &.{}, zones: []const u8 = &.{} };
 const HeaderSize = 120;
-const MaxRecord = format.maximum_chunk_size;
+const Versions = struct {
+    write: u32 = format.current_write_version,
+    minimum: u32 = format.minimum_readable_version,
+
+    fn accepts(self: Versions, version: u32) bool {
+        return self.minimum <= version and version <= self.write;
+    }
+};
+const tree_fixture_versions: Versions = .{ .write = format.tree_metadata_version, .minimum = format.tree_metadata_version };
 const Location = struct { file: io.File, offset: u64, length: u32, revision: u64, food_expiry: ?food.Time = null };
 const Segment = struct { name: [:0]u8, file: io.File, header: [120]u8, predecessor: SnapshotIdentity, end: u64, final: SnapshotIdentity, tail: bool = false, used: bool = false, established: bool = true };
 pub const Phase = enum { ready, appending, committing, repair_required };
@@ -59,6 +67,7 @@ pub const Store = struct {
     allocator: std.mem.Allocator,
     directory: io.Directory,
     limits: Limits,
+    versions: Versions = .{},
     world_uuid: Uuid,
     dimensions: [3]u32,
     descriptor: []u8,
@@ -88,6 +97,15 @@ pub const Store = struct {
         return createWithFaults(a, path, initial, limits, null);
     }
     fn createWithFaults(a: std.mem.Allocator, path: [:0]const u8, initial: Initial, limits: Limits, faults: ?*io.Faults) !Store {
+        return createVersioned(a, path, initial, limits, faults, .{});
+    }
+    /// Exercise the future chunk schema through normal storage paths without
+    /// writing tree data under the current production version.
+    pub fn createTreeFixture(a: std.mem.Allocator, path: [:0]const u8, initial: Initial, limits: Limits) !Store {
+        if (!@import("builtin").is_test) @compileError("test fixture");
+        return createVersioned(a, path, initial, limits, null, tree_fixture_versions);
+    }
+    fn createVersioned(a: std.mem.Allocator, path: [:0]const u8, initial: Initial, limits: Limits, faults: ?*io.Faults, versions: Versions) !Store {
         var creation_path = try io.CreationPath.init(a, path, faults);
         defer creation_path.deinit();
         var dir = try creation_path.openDirectory();
@@ -105,18 +123,19 @@ pub const Store = struct {
         }
         if (existing_segments.len != 0) return error.AlreadyExists;
         const desc = try format.decodeDescriptor(initial.descriptor);
+        const codec = format.ChunkCodec.forVersion(desc.dimensions, versions.write);
         try validateGlobal(initial.global, desc.dimensions);
         const captured_tick: food.Tick = .at(try format.decodeGlobal(initial.global));
         try format.validatePlayersAt(initial.players, initial.player_count, captured_tick);
         if (initial.players.len > limits.max_players_bytes) return error.Capacity;
         try deferred_work.validate(initial.pending_work, desc.dimensions, limits.max_pending_work);
-        try validateWarehouses(a, initial.warehouses, desc.dimensions, limits.warehouses, initial.global, format.current_write_version);
+        try validateWarehouses(a, initial.warehouses, desc.dimensions, limits.warehouses, initial.global, versions.write);
         try validateZones(initial.zones, desc.dimensions, limits.zones);
         var blueprints = try blueprint_records.decodeState(a, initial.blueprints, desc.dimensions, limits.blueprints);
         errdefer blueprints.deinit();
         var hash = hasher("ZGW-INIT-1\x00");
         hash.update(&initial.world_uuid);
-        hashInt(&hash, u32, format.current_write_version);
+        hashInt(&hash, u32, versions.write);
         hashInt(&hash, u64, 0);
         hashInt(&hash, u32, @intCast(initial.descriptor.len));
         hash.update(initial.descriptor);
@@ -137,7 +156,7 @@ pub const Store = struct {
         if (initial.chunks.len > limits.max_chunks) return error.Capacity;
         var last_id: ?u32 = null;
         for (initial.chunks) |bytes| {
-            _ = try format.validateChunkRecordAt(initial.world_uuid, bytes, desc.dimensions, captured_tick);
+            _ = try codec.validateAt(initial.world_uuid, bytes, captured_tick);
             const id = get(u32, bytes, 4);
             if (last_id != null and id <= last_id.?) return error.Corruption;
             last_id = id;
@@ -152,6 +171,8 @@ pub const Store = struct {
         const players = try a.dupe(u8, initial.players);
         errdefer a.free(players);
         var self: Store = .{ .allocator = a, .directory = dir, .limits = limits, .world_uuid = initial.world_uuid, .dimensions = desc.dimensions, .descriptor = descriptor, .global = global, .players = players, .player_count = initial.player_count, .sequence = 0, .digest = digest, .base = undefined, .base_sequence = 0, .index = std.AutoHashMap(u32, Location).init(a) };
+        self.versions = versions;
+        self.initial_version = versions.write;
         const pending_work = try a.dupe(u8, initial.pending_work);
         errdefer a.free(pending_work);
         self.pending_work = pending_work;
@@ -175,7 +196,7 @@ pub const Store = struct {
         var source_offset: u64 = 0;
         for (initial.chunks) |bytes| {
             try source.write(bytes, source_offset);
-            const expiry = try format.validateChunkRecordAt(initial.world_uuid, bytes, desc.dimensions, captured_tick);
+            const expiry = try codec.validateAt(initial.world_uuid, bytes, captured_tick);
             try self.index.put(get(u32, bytes, 4), .{ .file = source, .offset = source_offset, .length = @intCast(bytes.len), .revision = get(u64, bytes, 8), .food_expiry = expiry });
             source_offset = try add(source_offset, bytes.len);
         }
@@ -200,6 +221,13 @@ pub const Store = struct {
         return self;
     }
     pub fn open(a: std.mem.Allocator, path: [:0]const u8, limits: Limits) !Store {
+        return openVersioned(a, path, limits, .{});
+    }
+    pub fn openTreeFixture(a: std.mem.Allocator, path: [:0]const u8, limits: Limits) !Store {
+        if (!@import("builtin").is_test) @compileError("test fixture");
+        return openVersioned(a, path, limits, tree_fixture_versions);
+    }
+    fn openVersioned(a: std.mem.Allocator, path: [:0]const u8, limits: Limits, versions: Versions) !Store {
         var owned = false;
         const dir = try io.Directory.open(path);
         errdefer if (!owned) dir.close();
@@ -208,7 +236,7 @@ pub const Store = struct {
         var header: [120]u8 = undefined;
         try base.read(&header, 0);
         const version = get(u32, &header, 8);
-        if (!std.mem.eql(u8, header[0..8], "ZGWORLD\x00") or version < format.minimum_readable_version or version > format.current_write_version or get(u32, &header, 12) != 120) return error.UnsupportedFormat;
+        if (!std.mem.eql(u8, header[0..8], "ZGWORLD\x00") or !versions.accepts(version) or get(u32, &header, 12) != 120) return error.UnsupportedFormat;
         const size = try base.size();
         if (get(u64, &header, 16) != size) return error.Corruption;
         try verifyFile(base, size, "ZGW-BASE-1\x00", null);
@@ -258,6 +286,7 @@ pub const Store = struct {
         const captured_tick: food.Tick = .at(try format.decodeGlobal(global));
         try format.validatePlayersAt(players, player_count, captured_tick);
         var self: Store = .{ .allocator = a, .directory = dir, .limits = limits, .world_uuid = header[24..40].*, .dimensions = desc.dimensions, .descriptor = descriptor, .global = global, .players = players, .player_count = player_count, .sequence = get(u64, &header, 40), .digest = header[48..80].*, .base = base, .base_sequence = get(u64, &header, 40), .index = std.AutoHashMap(u32, Location).init(a) };
+        self.versions = versions;
         self.initial_version = version;
         owned = true;
         errdefer self.deinit();
@@ -357,7 +386,15 @@ pub const Store = struct {
                 index.putAssumeCapacity(entry.key_ptr.*, location);
             }
         }
-        return .{ .allocator = self.allocator, .file = file, .index = index, .world_uuid = self.world_uuid, .dimensions = self.dimensions, .sequence = self.base_sequence };
+        return .{ .allocator = self.allocator, .file = file, .index = index, .world_uuid = self.world_uuid, .codec = self.chunkCodec(), .sequence = self.base_sequence };
+    }
+
+    pub fn chunkCodec(self: *const Store) format.ChunkCodec {
+        return .forVersion(self.dimensions, self.versions.write);
+    }
+
+    pub fn persistsTrees(self: *const Store) bool {
+        return self.versions.write >= format.tree_metadata_version;
     }
     pub fn setFaults(self: *Store, faults: ?*io.Faults) void {
         self.directory.faults = faults;
@@ -378,7 +415,7 @@ pub const Store = struct {
         if (location.file.fd != self.base.fd) return error.NotInBase;
         const bytes = try readAlloc(a, location.file, location.offset, location.length);
         errdefer a.free(bytes);
-        try format.validateChunkRecord(self.world_uuid, bytes, self.dimensions);
+        try self.chunkCodec().validate(self.world_uuid, bytes);
         if (get(u32, bytes, 4) != id or get(u64, bytes, 8) != location.revision) return error.Corruption;
         return bytes;
     }
@@ -489,7 +526,7 @@ pub const Store = struct {
     pub fn appendChunk(self: *Store, bytes: []const u8) !void {
         if (self.phase != .appending) return error.WriterBusy;
         const tx = &self.transaction.?;
-        const expiry = try format.validateChunkRecordAt(self.world_uuid, bytes, self.dimensions, .at(try format.decodeGlobal(tx.global)));
+        const expiry = try self.chunkCodec().validateAt(self.world_uuid, bytes, .at(try format.decodeGlobal(tx.global)));
         if (tx.count >= tx.expected) return error.Corruption;
         const id = get(u32, bytes, 4);
         if (tx.chunks.contains(id)) return error.Corruption;
@@ -605,7 +642,7 @@ pub const Store = struct {
         errdefer if (!adopted) file.close();
         var header: [120]u8 = @splat(0);
         @memcpy(header[0..8], "ZGWAL\x00\x00\x00");
-        put(u32, &header, 8, format.current_write_version);
+        put(u32, &header, 8, self.versions.write);
         put(u32, &header, 12, 120);
         @memcpy(header[16..32], &self.world_uuid);
         @memcpy(header[32..48], &uuid);
@@ -659,6 +696,7 @@ pub const Store = struct {
         var zones = try self.zones.clone(a);
         errdefer zones.deinit();
         var frozen: Store = .{ .allocator = a, .directory = dir, .limits = self.limits, .world_uuid = self.world_uuid, .dimensions = self.dimensions, .descriptor = descriptor, .global = global, .players = players, .player_count = self.player_count, .sequence = self.sequence, .digest = self.digest, .base = base, .base_sequence = self.base_sequence, .index = std.AutoHashMap(u32, Location).init(a) };
+        frozen.versions = self.versions;
         frozen.initial_version = self.initial_version;
         frozen.pending_work = pending_work;
         frozen.warehouses = warehouses;
@@ -767,11 +805,12 @@ pub const Store = struct {
         var prefix: [4]u8 = undefined;
         try file.read(&prefix, offset);
         const length = get(u32, &prefix, 0);
-        if (length < 58 or length > MaxRecord) return error.Corruption;
+        const codec = self.chunkCodec();
+        if (length < 58 or length > codec.maximumRecordSize()) return error.Corruption;
         if (length > end - offset) return error.UnexpectedEof;
         const bytes = try readAlloc(self.allocator, file, offset, length);
         errdefer self.allocator.free(bytes);
-        expiry.* = try format.validateChunkRecordAt(self.world_uuid, bytes, self.dimensions, captured_tick);
+        expiry.* = try codec.validateAt(self.world_uuid, bytes, captured_tick);
         return bytes;
     }
     fn recover(self: *Store) !void {
@@ -795,7 +834,7 @@ pub const Store = struct {
             var digest: Digest = undefined;
             h.final(&digest);
             if (!std.mem.eql(u8, &digest, header[88..120])) return error.Corruption;
-            if (version < format.minimum_readable_version or version > format.current_write_version) return error.UnsupportedFormat;
+            if (!self.versions.accepts(version)) return error.UnsupportedFormat;
             const pred: SnapshotIdentity = .{ .sequence = get(u64, &header, 48), .digest = header[56..88].* };
             for (self.segments.items) |s| if (std.mem.eql(u8, s.header[32..48], header[32..48])) return error.Corruption;
             var segment: Segment = .{ .name = z, .file = file, .header = header, .predecessor = pred, .end = 120, .final = pred };
@@ -1183,7 +1222,7 @@ pub const Store = struct {
         }
         var header: [120]u8 = @splat(0);
         @memcpy(header[0..8], "ZGWORLD\x00");
-        put(u32, &header, 8, if (self.sequence == 0) self.initial_version else format.current_write_version);
+        put(u32, &header, 8, if (self.sequence == 0) self.initial_version else self.versions.write);
         put(u32, &header, 12, 120);
         put(u64, &header, 16, try add(cursor, 32));
         @memcpy(header[24..40], &self.world_uuid);
@@ -1208,7 +1247,7 @@ pub const BaseCatalog = struct {
     file: io.File,
     index: std.AutoHashMap(u32, Location),
     world_uuid: Uuid,
-    dimensions: [3]u32,
+    codec: format.ChunkCodec,
     sequence: u64,
     pub fn deinit(self: *BaseCatalog) void {
         self.file.close();
@@ -1220,7 +1259,7 @@ pub const BaseCatalog = struct {
     }
     pub fn prepareRead(self: *const BaseCatalog, id: u32) !?BaseRead {
         const location = self.index.get(id) orelse return null;
-        return .{ .file = try self.file.duplicate(), .offset = location.offset, .length = location.length, .revision = location.revision, .id = id, .world_uuid = self.world_uuid, .dimensions = self.dimensions };
+        return .{ .file = try self.file.duplicate(), .offset = location.offset, .length = location.length, .revision = location.revision, .id = id, .world_uuid = self.world_uuid, .codec = self.codec };
     }
 };
 pub const BaseRead = struct {
@@ -1230,7 +1269,7 @@ pub const BaseRead = struct {
     revision: u64,
     id: u32,
     world_uuid: Uuid,
-    dimensions: [3]u32,
+    codec: format.ChunkCodec,
     pub fn deinit(self: *BaseRead) void {
         self.file.close();
         self.* = undefined;
@@ -1238,7 +1277,7 @@ pub const BaseRead = struct {
     pub fn read(self: *const BaseRead, a: std.mem.Allocator) ![]u8 {
         const bytes = try readAlloc(a, self.file, self.offset, self.length);
         errdefer a.free(bytes);
-        try format.validateChunkRecord(self.world_uuid, bytes, self.dimensions);
+        try self.codec.validate(self.world_uuid, bytes);
         if (get(u32, bytes, 4) != self.id or get(u64, bytes, 8) != self.revision) return error.Corruption;
         return bytes;
     }
