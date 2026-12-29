@@ -8,6 +8,7 @@ const Engine = @import("./engine.zig").Engine;
 const Scene = @import("scene.zig").Scene;
 const SunAngles = @import("light.zig").SunAngles;
 const DirectionalDiffuse = @import("light.zig").DirectionalDiffuse;
+const lighting_preset = @import("lighting_preset.zig");
 
 pub const DpiScaling = struct {
     base_style: zgui.Style,
@@ -144,7 +145,7 @@ fn beginDiagnosticWindow(panel: DiagnosticPanel, engine: *Engine) bool {
         zgui.setNextWindowCollapsed(.{ .collapsed = true, .cond = .once });
         // Bound the panel on short viewports so its controls can scroll.
         const available = screen[1] - (y.* orelse position[1]) - margin;
-        const auto_height = if (panel == .lighting) 670 * scale else 380 * scale;
+        const auto_height = if (panel == .lighting) 760 * scale else 380 * scale;
         if (available < auto_height) {
             zgui.setNextWindowSize(.{ .w = 0, .h = @max(60 * scale, available) });
         }
@@ -232,10 +233,14 @@ fn drawLightingWindow(engine: *Engine, scene: *Scene) void {
 }
 
 fn drawLightingControls(engine: *Engine, scene: *Scene) void {
-    zgui.pushItemWidth(190 * zgui.getStyle().font_scale_dpi);
+    const item_width = tuningItemWidth();
+    zgui.pushItemWidth(item_width);
     defer zgui.popItemWidth();
     zgui.beginDisabled(.{ .disabled = !engine.debug_panels_interactive });
     defer zgui.endDisabled();
+
+    if (@import("builtin").mode == .debug)
+        engine.lighting_presets.draw(engine, engine.lighting_preset_dir, item_width);
 
     if (scene.directional_light) |*sun| {
         zgui.separatorText("Sun");
@@ -244,24 +249,24 @@ fn drawLightingControls(engine: *Engine, scene: *Scene) void {
         const elevation_changed = tuningSlider("Elevation (deg)", &angles.elevation, SunAngles.min_elevation, SunAngles.max_elevation);
         if (azimuth_changed or elevation_changed) sun.params.direction = angles.direction();
         editLinearColor("Sun color", sun.params.color[0..3]);
-        _ = tuningSlider("Sun intensity", &sun.params.intensity, 0, 8);
+        _ = tuningSlider("Sun intensity", &sun.params.intensity, 0, lighting_preset.max_sun_intensity);
         drawDirectionalDiffuseControls(&sun.params.diffuse, engine.debug_panels_interactive);
     }
 
     zgui.separatorText("Hemisphere");
     editLinearColor("Sky color", &scene.ambient_light.sky);
-    _ = tuningSlider("Sky intensity", &scene.ambient_light.sky_intensity, 0, 4);
+    _ = tuningSlider("Sky intensity", &scene.ambient_light.sky_intensity, 0, lighting_preset.max_ambient_intensity);
     editLinearColor("Ground color", &scene.ambient_light.ground);
-    _ = tuningSlider("Ground intensity", &scene.ambient_light.ground_intensity, 0, 4);
+    _ = tuningSlider("Ground intensity", &scene.ambient_light.ground_intensity, 0, lighting_preset.max_ambient_intensity);
 
     zgui.separatorText("SSAO");
     _ = zgui.checkbox("Enabled", .{ .v = &engine.state.ssao_enabled });
     zgui.sameLine(.{});
     _ = zgui.checkbox("Blur", .{ .v = &engine.state.ssao_blur_enabled });
-    _ = tuningSlider("Strength", &engine.state.ssao_strength, 0, 3);
+    _ = tuningSlider("Strength", &engine.state.ssao_strength, 0, lighting_preset.max_ssao_strength);
 
     zgui.separatorText("Exposure");
-    _ = tuningSlider("Exposure (EV)", &engine.exposure_ev, -6, 6);
+    _ = tuningSlider("Exposure (EV)", &engine.exposure_ev, -lighting_preset.max_exposure_ev, lighting_preset.max_exposure_ev);
     diagnosticCombo("Tone mapper", &engine.state.tone_mapper, .init(.{
         .pbr_neutral = "Khronos PBR Neutral",
         .agx = "AgX (approximation)",
@@ -288,7 +293,7 @@ fn drawColorGradingWindow(engine: *Engine) void {
 }
 
 fn drawColorGradingControls(engine: *Engine) void {
-    zgui.pushItemWidth(190 * zgui.getStyle().font_scale_dpi);
+    zgui.pushItemWidth(tuningItemWidth());
     defer zgui.popItemWidth();
     zgui.beginDisabled(.{ .disabled = !engine.debug_panels_interactive });
     defer zgui.endDisabled();
@@ -351,6 +356,11 @@ fn drawDirectionalDiffuseControls(settings: *DirectionalDiffuse, interactive: bo
         else => {},
     }
     if (!std.meta.eql(initial, diffuse)) settings.* = diffuse.clamped();
+}
+
+fn tuningItemWidth() f32 {
+    const scale = zgui.getStyle().font_scale_dpi;
+    return std.math.clamp(zgui.io.getDisplaySize()[0] - 178 * scale, 76 * scale, 190 * scale);
 }
 
 fn tuningSlider(label: [:0]const u8, value: *f32, min: f32, max: f32) bool {
@@ -463,6 +473,11 @@ test "diagnostic panels drag and collapse independently in logical mouse units o
 
     var fixture: DiagnosticPanelTest = .{};
     fixture.engine.debug_panels_interactive = false;
+    if (@import("builtin").mode == .debug) {
+        fixture.engine.lighting_presets = .{};
+        fixture.engine.lighting_preset_dir = .cwd();
+    }
+    fixture.engine.io = std.testing.io;
     fixture.engine.lighting_window_y = null;
     fixture.engine.color_grading_window_y = null;
     fixture.engine.active_scene = &fixture.scene;
@@ -516,10 +531,13 @@ test "diagnostic panels drag and collapse independently in logical mouse units o
     _ = fixture.frame(.{ 0, 0 }, false);
     const smooth_toon_window = fixture.frame(.{ 0, 0 }, false)[1];
     try std.testing.expect(smooth_toon_window.position[1] + smooth_toon_window.size[1] < 820);
-    const reset_center = fixture.reset_center;
-    _ = fixture.frame(reset_center, false);
-    _ = fixture.frame(reset_center, true);
-    _ = fixture.frame(reset_center, false);
+    if (smooth_toon_window.scroll_limit > 0) {
+        const wheel = [2]f32{ smooth_toon_window.position[0] + 60, smooth_toon_window.position[1] + 50 };
+        _ = fixture.frame(wheel, false);
+        zgui.io.addMouseWheelEvent(0, -24);
+        _ = fixture.frame(wheel, false);
+    }
+    fixture.click(fixture.reset_center);
     try std.testing.expectEqual(@as(f32, 0), fixture.engine.exposure_ev);
     try std.testing.expectEqual(.pbr_neutral, fixture.engine.state.tone_mapper);
     try std.testing.expectEqual(@as(f32, 1.1), fixture.scene.directional_light.?.params.intensity);

@@ -198,3 +198,52 @@ test "only the Final lighting view supplies grading to scene overlays" {
         try std.testing.expectEqual(if (view == .final) baseline.grading.flags else 0, settings.grading.flags);
     }
 }
+
+test "preset capture restores every appearance control without replacing the scene or cascades" {
+    const Engine = @import("engine.zig").Engine;
+    const Builtin = @import("lighting_preset.zig").Builtin;
+    var camera: @import("camera.zig").Camera = undefined;
+    camera.position = .{ 12, 34, 56 };
+    var scene: Scene = undefined;
+    scene.camera = &camera;
+    scene.directional_light = .init(light.default_directional_light);
+    scene.directional_light.?.cascades[1].chunk = .{ 2, 3, 4 };
+    scene.ambient_light = .{};
+
+    var engine: Engine = undefined;
+    engine.active_scene = &scene;
+    engine.state = .{};
+    engine.exposure_ev = 0;
+    engine.color_grading = .defaults;
+    try std.testing.expectEqualDeep(Builtin.natural.preset(), try engine.captureLightingPreset());
+
+    var preset = Builtin.stylized.preset();
+    preset.ssao_enabled = false;
+    preset.ssao_blur_enabled = false;
+    preset.ambient.sky_intensity = 2;
+    preset.ambient.ground_intensity = 0.8;
+    preset.diffuse.wrap = 0.39;
+    preset.grading.enabled = false;
+    preset.grading.split_toning.balance = -0.23;
+    engine.state.lighting_view = .shadow_visibility;
+    try engine.applyLightingPreset(preset);
+    try std.testing.expectEqual(.final, engine.state.lighting_view);
+    try std.testing.expectEqualDeep(preset, try engine.captureLightingPreset());
+    try std.testing.expectEqual(&scene, engine.active_scene.?);
+    try std.testing.expectEqual(@as(@TypeOf(scene.camera.position), .{ 12, 34, 56 }), scene.camera.position);
+    try std.testing.expectEqual(@as(@Vector(3, i32), .{ 2, 3, 4 }), scene.directional_light.?.cascades[1].chunk);
+
+    engine.state.lighting_view = .ambient;
+    var malformed = Builtin.cozy.preset();
+    malformed.grading.contrast = -1;
+    try std.testing.expectError(error.InvalidPreset, engine.applyLightingPreset(malformed));
+    try std.testing.expectEqual(.ambient, engine.state.lighting_view);
+    try std.testing.expectEqualDeep(preset, try engine.captureLightingPreset());
+
+    scene.directional_light = null;
+    try std.testing.expectError(error.NoSun, engine.applyLightingPreset(Builtin.natural.preset()));
+    try std.testing.expectError(error.NoSun, engine.captureLightingPreset());
+    engine.active_scene = null;
+    try std.testing.expectError(error.NoScene, engine.applyLightingPreset(Builtin.natural.preset()));
+    try std.testing.expectEqualDeep(preset.grading, engine.color_grading);
+}

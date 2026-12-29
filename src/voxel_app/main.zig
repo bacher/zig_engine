@@ -4534,6 +4534,12 @@ pub fn main(init: std.process.Init) !void {
     defer if (store) |*saved| saved.deinit();
     if (options.mode == .ephemeral) std.debug.print("Ephemeral world: changes will not be saved.\n", .{});
 
+    const lighting_preset_dir = if (debug_cursor_enabled)
+        std.Io.Dir.cwd().openDir(init.io, ".", .{}) catch null
+    else
+        null;
+    defer if (lighting_preset_dir) |directory| directory.close(init.io);
+
     // Change current working directory to where the executable is located.
     {
         const path = std.process.executableDirPathAlloc(init.io, allocator) catch ".";
@@ -4562,6 +4568,7 @@ pub fn main(init: std.process.Init) !void {
             .window_context = window_context,
             .content_dir = content_dir,
             .zgui = true,
+            .lighting_preset_dir = lighting_preset_dir,
         },
         .{
             .argument = game,
