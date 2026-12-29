@@ -260,6 +260,19 @@ pub const WorldChunk = struct {
                 break :blk .none;
             },
         };
+        self.writePrepared(allocator, local, block_type, retain_empty);
+        return .success;
+    }
+
+    /// Only the tree authority may remove living wood. It validates the entire
+    /// outgoing shape before calling this allocation-free commit.
+    pub fn removeTreeMemberPrepared(self: *WorldChunk, allocator: std.mem.Allocator, local: [3]u5) void {
+        const existing = self.content.getBlock(local);
+        std.debug.assert(existing == .living_trunk or existing == .leaves);
+        self.writePrepared(allocator, local, .none, false);
+    }
+
+    fn writePrepared(self: *WorldChunk, allocator: std.mem.Allocator, local: [3]u5, block_type: BlockType, retain_empty: bool) void {
         std.debug.assert(self.content == .blocks);
         const data = self.content.blocks;
         const was_unreachable = self.flags.is_unreachable;
@@ -282,7 +295,6 @@ pub const WorldChunk = struct {
         } else self.flags = boundary_mask.getFlags(&self.boundaries);
         // Face flags describe our blocks; reachability describes neighboring walls.
         self.flags.is_unreachable = was_unreachable;
-        return .success;
     }
 
     /// The service has committed modifications that must be preserved.

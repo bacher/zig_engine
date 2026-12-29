@@ -42,6 +42,8 @@ const gatherer_wire = @import("persistence/gatherers.zig");
 const log_pile = @import("log_pile.zig");
 const log_pile_state = @import("log_pile_state.zig");
 const log_pile_wire = @import("persistence/log_piles.zig");
+pub const tree_felling = @import("tree_felling.zig");
+const tree_ownership = @import("tree_ownership.zig");
 pub const gatherer_commands = @import("gatherer_commands.zig");
 pub const gatherer_stream = @import("gatherer_stream.zig");
 const DeadlineQueue = @import("deadline_queue.zig");
@@ -10738,6 +10740,237 @@ pub const WorldDataService = struct {
         self.lifecycle.unsaved_work = true;
     }
 
+    const FellingChunk = struct {
+        retire_tree: bool = false,
+        reveal: bool = false,
+        neighbor_face: bool = false,
+        checked_faces: std.EnumSet(Side) = .empty,
+        raw_grass_growth: usize = 0,
+        zone_grass_growth: usize = 0,
+        cover_grass: bool = false,
+        promoted: bool = false,
+
+        fn dirty(self: FellingChunk) bool {
+            return self.retire_tree or self.reveal or self.cover_grass or self.raw_grass_growth != 0 or self.zone_grass_growth != 0;
+        }
+    };
+
+    const FellingChunks = std.AutoArrayHashMapUnmanaged(ChunkId, FellingChunk);
+
+    fn fellingChunk(self: *WorldDataService, chunks: *FellingChunks, id: ChunkId) !*FellingChunk {
+        const result = try chunks.getOrPut(self.allocator, id);
+        if (!result.found_existing) result.value_ptr.* = .{};
+        return result.value_ptr;
+    }
+
+    fn fellingClaimed(self: *const WorldDataService, cell: log_pile.Cell) bool {
+        const state = &self.worker_state;
+        return state.zones.recordAt(cell) != null or state.blueprints.memberAt(cell) != null or
+            state.warehouses.claims.claimed(self.layout.size_in_blocks[0], cell) or state.workbenches.claimed(self.layout, cell) or
+            state.gathererClaims(cell) or state.log_piles.occupiedAt(cell) != null or state.log_piles.protectedSupportAt(cell) != null;
+    }
+
+    const FellingView = struct {
+        service: *WorldDataService,
+        read: *ReadContext,
+        removed: []const log_pile.Cell,
+        root: log_pile.Cell,
+        root_player_conflict: bool = false,
+
+        fn check(raw: *anyopaque, cell: log_pile.Cell, kind: log_pile.Check) !log_pile.Space {
+            const self: *FellingView = @ptrCast(@alignCast(raw));
+            const service = self.service;
+            const layout = service.layout;
+            const state = &service.worker_state;
+            if (!@import("block_coordinates.zig").isPlayableY(layout, cell[1], state.generator.playableYInset())) return .blocked;
+            if (service.fellingClaimed(cell)) return .blocked;
+            const material = (try self.read.tryRead(cell)) orelse return error.MissingData;
+            if (kind == .floor) return if (material.canSupportPallet()) .available else .blocked;
+            if (material != .none) {
+                for (self.removed) |removed| {
+                    if (std.meta.eql(cell, removed)) break;
+                } else return .blocked;
+            }
+            const collision = @import("terrain_collision.zig");
+            for (service.clients.items) |client| {
+                const id = client.registeredPlayerId() orelse continue;
+                const player = service.players.get(id) orelse continue;
+                if (!collision.overlapsBlock(.{}, player.feet, layout, cell)) continue;
+                if (cell[0] == self.root[0] and cell[1] == self.root[1]) self.root_player_conflict = true;
+                return .blocked;
+            }
+            return .available;
+        }
+    };
+
+    /// Executor-only commit for an already admitted cut. Callers own holds,
+    /// reach, inventory and work admission. Retry dependency or capture waits
+    /// with the original hit and instance so a replacement cannot be cut.
+    pub fn tryFellTree(self: *WorldDataService, target: tree_felling.Target) !log_pile_state.Change {
+        const layout = self.layout;
+        const state = &self.worker_state;
+        const allocator = self.allocator;
+        const live = state.liveAllocator(allocator);
+        try target.validate(layout);
+        var read: ReadContext = .{ .state = state, .allocator = allocator };
+        defer read.deinit();
+        const hit_coords, _ = world_module.splitBlockCoords(target.hit);
+        if (!target.matches(try read.chunkAt(hit_coords))) return error.StaleTree;
+        const root_coords, _ = world_module.splitBlockCoords(target.instance.root);
+        if (!target.matches(try read.chunkAt(root_coords))) return error.StaleTree;
+
+        var ids: [tree_ownership.max_intersecting_chunks]ChunkId = undefined;
+        const portions = tree_ownership.intersectingChunks(target.descriptor(), layout, &ids);
+        var ready = true;
+        for (portions) |id| ready = self.requireBase(id) and ready;
+        if (!ready) return error.DependencyPending;
+
+        var chunks: FellingChunks = .empty;
+        defer chunks.deinit(allocator);
+        var removed_buffer: [tree_felling.max_removed_cells]log_pile.Cell = undefined;
+        var removed = std.ArrayList(log_pile.Cell).initBuffer(&removed_buffer);
+        for (portions) |id| {
+            const coords = layout.decodeChunkId(id);
+            try tree_felling.collectChunkRemovals(target, layout, coords, try read.chunkAt(coords), &removed);
+            (try self.fellingChunk(&chunks, id)).retire_tree = true;
+        }
+        for (removed.items) |cell| if (self.fellingClaimed(cell)) return error.ConflictingClaim;
+        var view: FellingView = .{ .service = self, .read = &read, .removed = removed.items, .root = target.instance.root };
+        const pile = log_pile.planPlacement(layout.size_in_blocks, target.descriptor(), state.log_piles.next_id, .{ .context = &view, .check = FellingView.check }) catch |err| {
+            return if (err == error.BlockedRoot and view.root_player_conflict) error.PlayerInPile else err;
+        };
+
+        const GrassEdit = struct { cell: log_pile.Cell, kind: enum { grow, zone_grow, cover } };
+        var grass_buffer: [tree_felling.max_removed_cells + 2]GrassEdit = undefined;
+        var grass = std.ArrayList(GrassEdit).initBuffer(&grass_buffer);
+        for (removed.items) |cell| {
+            const coords, const local = world_module.splitBlockCoords(cell);
+            for (std.enums.values(Side)) |side| {
+                const axis = @backingInt(side);
+                if (local[axis / 2] != (if (axis % 2 == 0) @as(u5, 0) else CHUNK_SIZE - 1)) continue;
+                const neighbor = world_module.adjacentChunk(layout, coords, side) orelse continue;
+                const source = chunks.getPtr(layout.encodeChunkCoords(coords)).?;
+                if (source.checked_faces.contains(side)) continue;
+                source.checked_faces.insert(side);
+                const neighbor_id = layout.encodeChunkCoords(neighbor);
+                const change = try self.fellingChunk(&chunks, neighbor_id);
+                change.neighbor_face = true;
+                const before = try state.tryBoundariesAt(allocator, coords);
+                if (!change.reveal and @import("boundary_mask.zig").getFlags(&before).getSideSolidness(side) and
+                    (try read.chunkAt(neighbor)).flags.is_unreachable) change.reveal = true;
+            }
+            if (cell[2] == 0 or pile.occupies(layout.size_in_blocks, cell)) continue;
+            const below: log_pile.Cell = .{ cell[0], cell[1], cell[2] - 1 };
+            if (state.blueprints.memberAt(below) != null or state.pendingAbove(below)) continue;
+            if ((try read.tryRead(below) orelse return error.MissingData) != .dirt) continue;
+            const below_coords, _ = world_module.splitBlockCoords(below);
+            const edit = try self.fellingChunk(&chunks, layout.encodeChunkCoords(below_coords));
+            const zone = state.zones.cellAt(below) != null;
+            if (zone) edit.zone_grass_growth += 1 else edit.raw_grass_growth += 1;
+            grass.appendAssumeCapacity(.{ .cell = below, .kind = if (zone) .zone_grow else .grow });
+        }
+        for ([_]?log_pile.Column{
+            pile.occupiedColumn(layout.size_in_blocks, .root),
+            pile.occupiedColumn(layout.size_in_blocks, .neighbor),
+        }) |occupied| {
+            const column = occupied orelse continue;
+            const floor = column.supportCell();
+            const coords, const local = world_module.splitBlockCoords(floor);
+            const image = try read.chunkAt(coords);
+            const has_grass = image.content.getBlock(local) == .grass;
+            const has_timer = for (image.metadata.timed.events.items) |event| {
+                if (event.block == transformations.index(local) and event.kind == .grow_grass) break true;
+            } else false;
+            if (has_grass or has_timer) {
+                (try self.fellingChunk(&chunks, layout.encodeChunkCoords(coords))).cover_grass = true;
+                grass.appendAssumeCapacity(.{ .cell = floor, .kind = .cover });
+            }
+        }
+
+        var dirty_count: usize = 0;
+        var zone_grass_chunks: u32 = 0;
+        for (chunks.values()) |change| {
+            dirty_count += @intFromBool(change.dirty());
+            zone_grass_chunks += @intFromBool(change.zone_grass_growth != 0);
+        }
+        for (chunks.keys(), chunks.values()) |id, change| {
+            if (!change.dirty() or !self.source_holds.contains(id)) continue;
+            if (self.job) |job| job.prioritize(chunks.keys());
+            return error.CapturePending;
+        }
+        try state.modified_chunks.ensureUnusedCapacity(allocator, @intCast(dirty_count));
+        try state.surface_revisions.ensureUnusedCapacity(allocator, @intCast(chunks.count()));
+        try state.timed_chunks.ensureUnusedCapacity(allocator, @intCast(dirty_count));
+        try self.dirty_surfaces.ensureUnusedCapacity(allocator, @intCast(chunks.count()));
+        try state.zones.grass_chunks.ensureUnusedCapacity(live, zone_grass_chunks);
+        const surface_revision = try std.math.add(u64, state.next_surface_revision, 1);
+        errdefer for (chunks.keys(), chunks.values()) |id, change| {
+            if (change.promoted) state.modified_chunks.fetchRemove(id).?.value.deinit(live);
+        };
+        var dirty: std.ArrayList(ChunkId) = .empty;
+        defer dirty.deinit(allocator);
+        try dirty.ensureTotalCapacityPrecise(allocator, dirty_count);
+        var added_raw_grass: usize = 0;
+        for (chunks.keys(), chunks.values()) |id, *change| {
+            if (!change.dirty()) continue;
+            dirty.appendAssumeCapacity(id);
+            const coords = layout.decodeChunkId(id);
+            if (!state.modified_chunks.contains(id)) {
+                const copy = try (try read.chunkAt(coords)).tryClone(live);
+                state.modified_chunks.putAssumeCapacityNoClobber(id, copy);
+                change.promoted = true;
+            }
+            const chunk = state.modified_chunks.getPtr(id).?;
+            _ = try std.math.add(u64, chunk.chunk_revision, 1);
+            if (change.raw_grass_growth != 0) try chunk.metadata.timed.reserve(live, change.raw_grass_growth);
+            added_raw_grass += change.raw_grass_growth;
+            if (change.zone_grass_growth != 0) try state.zones.by_chunk.getPtr(@bitCast(coords)).?.timed.reserve(live, change.zone_grass_growth);
+        }
+        try self.ensureFellingSaveCapacity(dirty.items, added_raw_grass, zone_grass_chunks);
+        try state.log_piles.prepareInsert(live, pile);
+
+        // All semantic writes below are allocation-free and run in this turn.
+        for (removed.items) |cell| {
+            const coords, const local = world_module.splitBlockCoords(cell);
+            state.modified_chunks.getPtr(layout.encodeChunkCoords(coords)).?.removeTreeMemberPrepared(live, local);
+        }
+        for (grass.items) |edit| {
+            const coords, const local = world_module.splitBlockCoords(edit.cell);
+            const index = transformations.index(local);
+            const chunk = state.modified_chunks.getPtr(layout.encodeChunkCoords(coords)).?;
+            const due = state.time.terrainTick() +| transformations.transformation_delay;
+            switch (edit.kind) {
+                .grow => chunk.metadata.timed.scheduleAssumeCapacity(.{ .block = index, .kind = .grow_grass, .due_tick = due }),
+                .zone_grow => state.zones.setGrassAssumeCapacity(edit.cell, due),
+                .cover => {
+                    chunk.metadata.timed.cancel(index);
+                    if (chunk.content.getBlock(local) == .grass) chunk.changeType(local, .dirt);
+                },
+            }
+        }
+        const result = state.commitLogPile();
+        state.next_surface_revision = surface_revision;
+        for (chunks.keys(), chunks.values()) |id, change| {
+            if (change.dirty()) {
+                const chunk = state.modified_chunks.getPtr(id).?;
+                if (change.retire_tree) std.debug.assert(chunk.metadata.trees.remove(target.instance));
+                if (change.reveal) chunk.flags.is_unreachable = false;
+                chunk.chunk_revision += 1;
+                state.generated_chunks.remove(allocator, id);
+                state.refreshTimedIndex(allocator, id);
+                self.markRawTerrainPending(id);
+            }
+            state.surface_revisions.putAssumeCapacity(id, surface_revision);
+            self.publishSurfaceChange(layout.decodeChunkId(id));
+            if (change.neighbor_face) for (self.clients.items) |client| {
+                const sub = client.subscriptions.getPtr(id) orelse continue;
+                if (sub.mode == .blocks) sub.boundaries_pending = true;
+            };
+        }
+        for (removed.items) |cell| self.wakeConstructionNeighbors(cell);
+        return result;
+    }
+
     fn blueprintDependencies(self: *WorldDataService, operation: BlockOperation) Dependencies {
         var result: Dependencies = .{ .ids = undefined, .count = 0 };
         const center: rules.Cell = .{ operation.block[0], operation.block[1], operation.block[2] };
@@ -11234,7 +11467,7 @@ pub const WorldDataService = struct {
         if (required > self.limits.working_bytes) return error.WorkingCapacityExceeded;
     }
 
-    fn ensureLogPileSaveCapacity(self: *const WorldDataService) !void {
+    fn ensureLogPileSaveCapacity(self: *const WorldDataService, planned_terrain: ?CaptureTerrainBound, additional_zone_chunks: usize) !void {
         const store = self.store orelse return;
         if (!store.persistsTrees()) return error.UnsupportedVersion;
         const global = self.globalCaptureBound(self.worker_state.reserved_gatherers, 1, .admission);
@@ -11242,16 +11475,38 @@ pub const WorldDataService = struct {
         // Reserve the global snapshot alongside the existing journal and a
         // conservative terrain bound, without scanning terrain or pile records.
         const sources = @min(self.limits.manifest_entries, self.worker_state.modified_chunks.count());
-        const terrain_scratch = if (sources == 0) 0 else persistence.maximumScratchBound(true);
-        const terrain_output = if (sources == 0) 0 else store.chunkCodec().maximumRecordSize();
-        var required = try self.captureWorkingOverhead(sources, terrain_scratch);
-        required = try std.math.add(usize, required, global.retained + global.scratch + terrain_output);
+        const terrain = planned_terrain orelse CaptureTerrainBound{
+            .sources = sources,
+            .scratch = if (sources == 0) 0 else persistence.maximumScratchBound(true),
+            .output = if (sources == 0) 0 else store.chunkCodec().maximumRecordSize(),
+        };
+        if (planned_terrain != null and terrain.output > self.limits.output_bytes) return error.OutputCapacityTooSmall;
+        var required = try self.captureWorkingOverhead(terrain.sources, terrain.scratch);
+        required = try std.math.add(usize, required, global.retained + global.scratch + terrain.output);
         required = try std.math.add(usize, required, try self.blueprintJournalMemory(self.blueprint_journal_summary, self.blueprint_journal.capacity));
         required = try std.math.add(usize, required, try self.warehouseCaptureWorkingBytes());
-        if (self.worker_state.zones.revision != self.durable_zone_revision) {
-            required = try std.math.add(usize, required, try zone_wire.captureWorkingUpperBound(&self.worker_state.zones, store.limits.zones));
+        if (self.worker_state.zones.revision != self.durable_zone_revision or additional_zone_chunks != 0) {
+            required = try std.math.add(usize, required, try zone_wire.captureWorkingUpperBound(&self.worker_state.zones, store.limits.zones, additional_zone_chunks));
         }
         if (required > self.limits.working_bytes) return error.WorkingCapacityExceeded;
+    }
+
+    fn ensureFellingSaveCapacity(self: *const WorldDataService, dirty: []const ChunkId, added_raw_grass: usize, additional_zone_chunks: usize) !void {
+        const store = self.store orelse return;
+        // Most cuts need no scan of previously changed terrain. Use exact
+        // source bounds only when the conservative bound cannot admit a cut.
+        if (self.worker_state.modified_chunks.count() <= self.limits.manifest_entries and store.chunkCodec().maximumRecordSize() <= self.limits.output_bytes) {
+            if (self.ensureLogPileSaveCapacity(null, additional_zone_chunks)) |_| {
+                return;
+            } else |err| if (err != error.WorkingCapacityExceeded) return err;
+        }
+        var terrain = try self.captureTerrainBound(dirty, null);
+        if (added_raw_grass != 0) {
+            const grass_bytes = 9 + added_raw_grass * 11;
+            terrain.output += grass_bytes;
+            terrain.scratch += grass_bytes + added_raw_grass * @sizeOf(format.Timer);
+        }
+        try self.ensureLogPileSaveCapacity(terrain, additional_zone_chunks);
     }
 
     fn ensureExtractionZoneSaveCapacity(self: *const WorldDataService, bounds: extraction_zone.Bounds, cells: []const extraction_zone_state.SourceCell, touched: []const ChunkId) !void {
@@ -12174,6 +12429,13 @@ const ReadContext = struct {
 
     fn read(context: *anyopaque, block: [3]u32) ?@import("engine").voxel_chunk.BlockType {
         const self: *ReadContext = @ptrCast(@alignCast(context));
+        return self.tryRead(block) catch |err| {
+            if (err != error.DependencyPending) self.failure = err;
+            return null;
+        };
+    }
+
+    fn tryRead(self: *ReadContext, block: [3]u32) !?rules.BlockType {
         self.read_count +%= 1;
         switch (self.state.blueprints.physicalAt(block)) {
             .unknown => return null,
@@ -12182,10 +12444,7 @@ const ReadContext = struct {
         }
         if (self.state.zones.cellAt(block)) |cell| return cell.material;
         const coords, const local = world_module.splitBlockCoords(block);
-        const chunk = self.chunkAt(coords) catch |err| {
-            if (err != error.DependencyPending) self.failure = err;
-            return null;
-        };
+        const chunk = try self.chunkAt(coords);
         return chunk.content.getBlock(local);
     }
 
@@ -12451,7 +12710,7 @@ const WorkerState = struct {
     }
 
     fn prepareLogPile(self: *WorkerState, allocator: std.mem.Allocator, record: log_pile.Record) !void {
-        if (self.persistence_service) |service| try service.ensureLogPileSaveCapacity();
+        if (self.persistence_service) |service| try service.ensureLogPileSaveCapacity(null, 0);
         try self.log_piles.prepareInsert(self.liveAllocator(allocator), record);
     }
 
@@ -13170,7 +13429,7 @@ const WorkerState = struct {
         if (block[2] + 1 >= self.layout.size_in_blocks[2]) return false;
         var above = block;
         above[2] += 1;
-        return self.blueprints.targetAt(above) != null;
+        return self.blueprints.targetAt(above) != null or self.log_piles.occupiedAt(above) != null;
     }
 
     fn applyRoadPlan(self: *WorkerState, plan: @import("roads.zig").Plan, context: @import("roads.zig").Context, service: ?*WorldDataService, covered_terrain: ?ChunkId) void {
@@ -15362,12 +15621,15 @@ const PersistenceFixture = struct {
 const TreeChunkSaveTest = struct {
     const ownership = @import("tree_ownership.zig");
     const tree = ownership.Record.generated(.{ .root = .{ 0, 16, 56 }, .variant = .{ .shape_id = .broad, .quarter_turns = 0 } });
+    const target: tree_felling.Target = .{ .hit = .{ 127, 16, 61 }, .instance = tree.instance(), .variant = tree.descriptor.variant };
     const crown: ChunkCoords = .{ 3, 0, 2 };
     const air_hole = [3]u32{ 127, 17, 65 };
     const log_hole = [3]u32{ 126, 16, 64 };
     const retained_leaf = [3]u32{ 127, 16, 65 };
+    const young = ownership.Record.planted(.{ .root = .{ 16, 16, 64 }, .variant = .{ .shape_id = .young, .quarter_turns = 2 } }, 11);
+    const young_target: tree_felling.Target = .{ .hit = young.descriptor.root, .instance = young.instance(), .variant = young.descriptor.variant };
 
-    action: enum { seed, fell, check_evicted },
+    action: enum { seed, fell, check_evicted, seed_floor, seed_young, wait_for_floor, fell_young },
     result: anyerror!void = {},
 
     fn worker(service: *WorldDataService, raw: *anyopaque) void {
@@ -15389,51 +15651,80 @@ const TreeChunkSaveTest = struct {
             try std.testing.expect(!state.modified_chunks.contains(service.layout.encodeChunkCoords(crown)));
             return;
         }
+        if (self.action == .fell) {
+            const cut = try service.tryFellTree(target);
+            try std.testing.expectEqual(9, cut.record.stock);
+            try std.testing.expectEqual(5, cut.record.root_height);
+            try std.testing.expectEqual(log_pile.Direction.west, cut.record.neighbor.?);
+            const west_floor: log_pile.Cell = .{ 127, 16, 55 };
+            try std.testing.expectEqual(.dirt, readStateBlock(state, west_floor));
+            try std.testing.expectEqual(cut.record.identity, state.log_piles.protectedSupportAt(west_floor).?);
+            try std.testing.expectError(error.StaleTree, service.tryFellTree(target));
+            return;
+        }
+        if (self.action == .seed_floor) {
+            try WorkbenchTest.raw(state, young.supportCell().?, .{ .put = .dirt });
+            return;
+        }
+        if (self.action == .seed_young) return TreeFellingTest.addTree(state, young);
+        if (self.action == .wait_for_floor) {
+            const coords, _ = world_module.splitBlockCoords(young.supportCell().?);
+            const floor = service.layout.encodeChunkCoords(coords);
+            try std.testing.expect(!state.modified_chunks.contains(floor));
+            try std.testing.expectError(error.DependencyPending, service.tryFellTree(young_target));
+            try std.testing.expect(service.read_pending.contains(floor));
+            try std.testing.expectEqual(0, state.log_piles.records.count());
+            return;
+        }
+        if (self.action == .fell_young) {
+            const cut = try service.tryFellTree(young_target);
+            try std.testing.expectEqual(2, cut.record.stock);
+            try std.testing.expectEqual(null, cut.record.neighbor);
+            try std.testing.expectEqual(cut.record.identity, state.log_piles.protectedSupportAt(young.supportCell().?).?);
+            return;
+        }
         var chunk_ids: [ownership.max_intersecting_chunks]ChunkId = undefined;
         for (ownership.intersectingChunks(tree.descriptor, service.layout, &chunk_ids)) |id| {
             const coords = service.layout.decodeChunkId(id);
             var cells = ownership.intersect(tree.descriptor, service.layout, coords);
-            if (self.action == .seed) {
-                // Seed bounded generated images with a tree on the seam. Client
-                // edits, WAL capture, recovery and reload use the actual service.
-                const column = ColumnGenerator.init(&state.generator, .{ coords[0], coords[1] });
-                var chunk = try column.tryGenerateChunk(a, coords[2]);
-                errdefer chunk.deinit(a);
-                const data = try chunk.tryEnsureData(a);
-                while (cells.next()) |hit| {
-                    const x, const y, const z = hit.local;
-                    data.blocks[z][y][x] = if (hit.role == .leaf) .leaves else .living_trunk;
-                }
-                if (std.meta.eql(coords, ChunkCoords{ 3, 0, 1 })) {
-                    for (16..31) |z| data.blocks[z][16][30] = .stone;
-                    data.blocks[31][16][30] = .metal_ore;
-                }
-                if (id == tree.rootChunk(service.layout)) {
-                    const x, const y, const z = world_module.splitBlockCoords(tree.supportCell().?)[1];
-                    data.blocks[z][y][x] = .dirt;
-                }
-                chunk = .initBlocks(data);
-                try chunk.metadata.trees.tryAdd(a, tree);
-                if (!try state.generated_chunks.insert(a, id, chunk)) return error.TestCacheDisabled;
-            } else {
-                // Stage the result of felling while gameplay is gated. Every
-                // touched image is dirty, even if no leaf was left to clear.
-                try state.ensureResident(a, coords);
-                const chunk = state.modified_chunks.getPtr(id).?;
-                const data = chunk.content.blocks;
-                while (cells.next()) |hit| {
-                    const x, const y, const z = hit.local;
-                    const material = &data.blocks[z][y][x];
-                    if (hit.role == .trunk or material.* == .leaves) material.* = .none;
-                }
-                try std.testing.expect(chunk.metadata.trees.remove(tree.instance()));
-                const metadata = chunk.metadata;
-                const revision = chunk.chunk_revision + 1;
-                chunk.* = .initBlocks(data);
-                chunk.metadata = metadata;
-                chunk.chunk_revision = revision;
+            // Seed bounded generated images with a tree on the seam. Client
+            // edits, WAL capture, recovery and reload use the actual service.
+            const column = ColumnGenerator.init(&state.generator, .{ coords[0], coords[1] });
+            var chunk = try column.tryGenerateChunk(a, coords[2]);
+            errdefer chunk.deinit(a);
+            const data = try chunk.tryEnsureData(a);
+            while (cells.next()) |hit| {
+                const x, const y, const z = hit.local;
+                data.blocks[z][y][x] = if (hit.role == .leaf) .leaves else .living_trunk;
             }
+            if (std.meta.eql(coords, ChunkCoords{ 3, 0, 1 })) {
+                for (16..31) |z| data.blocks[z][16][30] = .stone;
+                data.blocks[31][16][30] = .metal_ore;
+                data.blocks[23][16][31] = .grass;
+            }
+            if (id == tree.rootChunk(service.layout)) {
+                const x, const y, const z = world_module.splitBlockCoords(tree.supportCell().?)[1];
+                data.blocks[z][y][x] = .dirt;
+            }
+            chunk = .initBlocks(data);
+            try chunk.metadata.trees.tryAdd(a, tree);
+            if (!try state.generated_chunks.insert(a, id, chunk)) return error.TestCacheDisabled;
         }
+    }
+
+    fn fallibleCut(service: *WorldDataService, action: @FieldType(@This(), "action")) !void {
+        const deadline = persistence.now(std.testing.io) + 10 * std.time.ns_per_s;
+        while (persistence.now(std.testing.io) < deadline) {
+            (TreeChunkSaveTest{ .action = action }).invoke(service) catch |err| switch (err) {
+                error.DependencyPending => {
+                    try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+            return;
+        }
+        return error.TestLoadTimeout;
     }
 
     fn subscribe(client: *Client, expected: enum { intact, edited, felled }) !u64 {
@@ -15525,9 +15816,13 @@ test "tree chunk images preserve an edited seam crown through WAL recovery evict
     const loaded = try T.subscribe(viewer, .edited);
     viewer.evictChunk(key, loaded);
     try (T{ .action = .check_evicted }).invoke(f.service);
-    _ = try T.subscribe(viewer, .edited);
-
-    try (T{ .action = .fell }).invoke(f.service);
+    const reloaded = try T.subscribe(viewer, .edited);
+    viewer.evictChunk(key, reloaded);
+    try (T{ .action = .check_evicted }).invoke(f.service);
+    try T.fallibleCut(f.service, .fell);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    try f.reopen();
+    try std.testing.expectEqual(9, try LogPileSaveTest.savedStock(f));
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
     try f.reopen();
     try (T{ .action = .seed }).invoke(f.service);
@@ -15553,6 +15848,271 @@ test "tree chunk images preserve an edited seam crown through WAL recovery evict
     defer deinitResponses(&replies);
     viewer.takeResponses(&replies);
     for (replies.items) |reply| try std.testing.expect(reply.data != .blocks);
+}
+
+test "tree felling waits for the saved floor below a young tree on a chunk face" {
+    const T = TreeChunkSaveTest;
+    const f = try PersistenceFixture.initConfigured(.{}, false, &.{}, .{}, true, true);
+    defer f.deinit();
+    try (T{ .action = .seed_floor }).invoke(f.service);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    try (T{ .action = .seed_young }).invoke(f.service);
+    try (T{ .action = .wait_for_floor }).invoke(f.service);
+    try T.fallibleCut(f.service, .fell_young);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    try f.reopen();
+    try std.testing.expectEqual(2, try LogPileSaveTest.savedStock(f));
+}
+
+const TreeFellingTest = struct {
+    const T = TreeChunkSaveTest;
+    const layout = WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } }) catch unreachable;
+    const a = std.testing.allocator;
+    const west: log_pile.Cell = .{ 127, 16, 56 };
+
+    service: WorldDataService,
+    player: Client,
+
+    fn init(self: *@This()) !void {
+        self.service = .{
+            .layout = &layout,
+            .io = std.testing.io,
+            .allocator = a,
+            .worker = undefined,
+            .worker_state = .{
+                .layout = &layout,
+                .generator = try WorldGenerator.prepare(.flat, a, &layout),
+                .log_piles = .init(layout.size_in_blocks),
+                .zones = .init(layout.size_in_blocks),
+            },
+        };
+        self.service.worker_state.persistence_service = &self.service;
+        self.player = .{ .service = &self.service, .registered_player_id = 1 };
+        errdefer self.deinit();
+        try (T{ .action = .seed }).apply(&self.service);
+    }
+
+    fn deinit(self: *@This()) void {
+        self.player.subscriptions.deinit(a);
+        self.service.players.deinit(a);
+        self.service.clients.deinit(a);
+        self.service.dirty_surfaces.deinit(a);
+        self.service.source_holds.deinit(a);
+        self.service.worker_state.deinit(a);
+    }
+
+    fn observe(self: *@This(), cell: log_pile.Cell) !void {
+        const feet = @as(@Vector(3, f64), @floatFromInt(@as(@Vector(3, u32), cell))) + @Vector(3, f64){ 0.5, 0.5, 0 } -
+            @as(@Vector(3, f64), @floatFromInt(layout.origin_chunk)) * @as(@Vector(3, f64), @splat(CHUNK_SIZE));
+        if (self.service.clients.items.len == 0) try self.service.clients.append(a, &self.player);
+        try self.service.players.put(a, 1, .{ .id = 1, .feet = feet, .yaw = 0, .pitch = 0 });
+    }
+
+    fn addTree(state: *WorkerState, record: tree_ownership.Record) !void {
+        const world_layout = state.layout;
+        const live = state.liveAllocator(a);
+        var portion_buf: [tree_ownership.max_intersecting_chunks]ChunkId = undefined;
+        for (tree_ownership.intersectingChunks(record.descriptor, world_layout, &portion_buf)) |id| {
+            const coords = world_layout.decodeChunkId(id);
+            try state.ensureResident(a, coords);
+            const chunk = state.modified_chunks.getPtr(id).?;
+            const data = try chunk.tryEnsureData(live);
+            var cells = tree_ownership.intersect(record.descriptor, world_layout, coords);
+            while (cells.next()) |part| {
+                const block = chunk.content.getBlock(part.local);
+                if (part.role == .leaf and block == .leaves) continue;
+                try std.testing.expectEqual(.none, block);
+                writePart(chunk, data, part.local, if (part.role == .leaf) .leaves else .living_trunk);
+            }
+            try chunk.metadata.trees.tryAdd(live, record);
+        }
+    }
+
+    fn writePart(chunk: *WorldChunk, data: *@import("world_chunk_data.zig").WorldChunkData, local: [3]u5, material: rules.BlockType) void {
+        const x, const y, const z = local;
+        data.blocks[z][y][x] = material;
+        chunk.solid_block_count += 1;
+        @import("boundary_mask.zig").update(&chunk.boundaries, local, material.occludesFaces());
+        chunk.refreshZoneFlags();
+    }
+
+    fn expectIntact(self: *@This()) !void {
+        const state = &self.service.worker_state;
+        try std.testing.expectEqual(0, state.modified_chunks.count());
+        try std.testing.expectEqual(0, state.surface_revisions.count());
+        try std.testing.expectEqual(0, self.service.dirty_surfaces.count());
+        try std.testing.expectEqual(0, state.log_piles.records.count());
+        try std.testing.expectEqual(1, state.log_piles.next_id);
+        try std.testing.expectEqual(null, state.log_piles.insertion);
+        var ids: [tree_ownership.max_intersecting_chunks]ChunkId = undefined;
+        for (tree_ownership.intersectingChunks(T.tree.descriptor, &layout, &ids)) |id| {
+            const chunk = state.generated_chunks.peek(id).?;
+            try std.testing.expectEqualDeep(T.tree, chunk.metadata.trees.find(T.tree.instance()).?);
+            const coords = layout.decodeChunkId(id);
+            var parts = tree_ownership.intersect(T.tree.descriptor, &layout, coords);
+            while (parts.next()) |part| {
+                const cell = absoluteCell(coords, transformations.index(part.local));
+                const expected: rules.BlockType = if (part.role == .trunk)
+                    .living_trunk
+                else if (cell[0] == 126 and cell[1] == 16 and cell[2] <= 63)
+                    (if (cell[2] == 63) .metal_ore else .stone)
+                else
+                    .leaves;
+                try std.testing.expectEqual(expected, chunk.content.getBlock(part.local));
+            }
+        }
+    }
+};
+
+test "tree felling prepares every allocation before retiring either terrain or pile identity" {
+    const F = TreeFellingTest;
+    var failures: usize = 0;
+    for (0..64) |fail_index| {
+        var f: F = undefined;
+        try f.init();
+        defer f.deinit();
+        var failing = std.testing.FailingAllocator.init(F.a, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        f.service.allocator = failing.allocator();
+        const cut = f.service.tryFellTree(F.T.target);
+        f.service.allocator = F.a;
+        if (cut) |success| {
+            try std.testing.expectEqual(9, success.record.stock);
+            try std.testing.expect(failures >= 10);
+            return;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            failures += 1;
+            try f.expectIntact();
+            const retried = try f.service.tryFellTree(F.T.target);
+            try std.testing.expectEqual(9, retried.record.stock);
+            try std.testing.expectEqual(1, retried.record.identity.lifetime);
+        }
+    }
+    return error.TestDidNotReachCommit;
+}
+
+test "tree felling preserves an intact tree when its capture is pinned or hit is stale or obstructed" {
+    const F = TreeFellingTest;
+    const T = F.T;
+    var f: F = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.service;
+    const pinned = F.layout.encodeChunkCoords(T.crown);
+    try service.source_holds.put(F.a, pinned, 1);
+    try std.testing.expectError(error.CapturePending, service.tryFellTree(T.target));
+    try f.expectIntact();
+    _ = service.source_holds.remove(pinned);
+
+    var stale = T.target;
+    stale.hit = T.tree.descriptor.root;
+    stale.variant.shape_id = .young;
+    try std.testing.expectError(error.StaleTree, service.tryFellTree(stale));
+    stale = T.target;
+    stale.instance.lifetime = 7;
+    try std.testing.expectError(error.StaleTree, service.tryFellTree(stale));
+    try f.observe(T.tree.descriptor.root);
+    try std.testing.expectError(error.PlayerInPile, service.tryFellTree(T.target));
+    try f.expectIntact();
+
+    const state = &service.worker_state;
+    const branch_coords, const branch_local = world_module.splitBlockCoords(T.target.hit);
+    const branch_id = F.layout.encodeChunkCoords(branch_coords);
+    try state.ensureResident(F.a, branch_coords);
+    state.modified_chunks.getPtr(branch_id).?.removeTreeMemberPrepared(F.a, branch_local);
+    try std.testing.expectError(error.InconsistentTree, service.tryFellTree(T.target));
+    try std.testing.expectEqual(0, state.modified_chunks.get(branch_id).?.chunk_revision);
+    try std.testing.expectEqual(0, state.log_piles.records.count());
+    const branch_chunk = state.modified_chunks.getPtr(branch_id).?;
+    F.writePart(branch_chunk, try branch_chunk.tryEnsureData(F.a), branch_local, .living_trunk);
+    try f.observe(F.west);
+    const cut = try service.tryFellTree(T.target);
+    try std.testing.expectEqual(6, cut.record.stock);
+    try std.testing.expectEqual(null, cut.record.neighbor);
+}
+
+test "tree felling uses claims and clear columns and releases shared leaves only on the last cut" {
+    const F = TreeFellingTest;
+    const T = F.T;
+    var f: F = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state;
+    const root = T.tree.descriptor.root;
+    const second = tree_ownership.Record.planted(.{
+        .root = .{ 3, 21, 56 },
+        .variant = T.tree.descriptor.variant,
+    }, 23);
+    try F.addTree(state, second);
+    try WorkbenchTest.raw(state, second.supportCell().?, .{ .put = .dirt });
+    const shared: log_pile.Cell = .{ 2, 18, 62 };
+    const gap: log_pile.Cell = .{ 2, 19, 62 };
+    try std.testing.expectEqual(.leaf, second.descriptor.roleAt(F.layout.size_in_blocks, shared[0], shared[1], shared[2]));
+    try std.testing.expectEqual(.leaf, T.tree.descriptor.roleAt(F.layout.size_in_blocks, shared[0], shared[1], shared[2]));
+    try WorkbenchTest.raw(state, gap, .remove);
+
+    // Every direction has a floor. West has a player, east a previous pile,
+    // south a quarry floor and north solid headroom within the shortest split.
+    try f.observe(F.west);
+    const east: log_pile.Cell = .{ 1, 16, 56 };
+    try WorkbenchTest.raw(state, .{ east[0], east[1], east[2] - 1 }, .{ .put = .limestone });
+    try state.prepareLogPile(F.a, .{ .identity = .{ .root = east, .lifetime = 1 }, .root_height = 2, .stock = 2 });
+    _ = state.commitLogPile();
+    const south_floor: log_pile.Cell = .{ 0, 15, 55 };
+    _ = try state.zones.register(F.a, .{ .min = south_floor, .size = .{ 1, 1, 1 } }, .{}, &.{.{ .cell = south_floor, .value = .{ .material = .dirt } }});
+    try WorkbenchTest.raw(state, .{ 0, 17, 55 }, .{ .put = .limestone });
+    try WorkbenchTest.raw(state, .{ 0, 17, 58 }, .{ .put = .planks });
+
+    // Leave a completely empty crown image with a live reference, as happens
+    // when a player trims every leaf on that side before cutting.
+    const crown_id = F.layout.encodeChunkCoords(T.crown);
+    try state.ensureResident(F.a, T.crown);
+    const crown = state.modified_chunks.getPtr(crown_id).?;
+    var own_leaves = tree_ownership.intersect(T.tree.descriptor, &F.layout, T.crown);
+    while (own_leaves.next()) |part| {
+        const cell = absoluteCell(T.crown, transformations.index(part.local));
+        if (second.descriptor.roleAt(F.layout.size_in_blocks, cell[0], cell[1], cell[2]) == .leaf) continue;
+        crown.removeTreeMemberPrepared(F.a, part.local);
+    }
+    const crown_revision = crown.chunk_revision;
+    try std.testing.expectEqual(0, crown.solid_block_count);
+
+    const exposed_floor: log_pile.Cell = .{ 3, 16, 61 };
+    try WorkbenchTest.raw(state, exposed_floor, .{ .put = .dirt });
+    const floor_coords, const floor_local = world_module.splitBlockCoords(exposed_floor);
+    const floor_id = F.layout.encodeChunkCoords(floor_coords);
+    try f.player.subscriptions.put(F.a, crown_id, .{ .id = 5, .mode = .blocks });
+    try f.player.subscriptions.put(F.a, floor_id, .{ .id = 6, .mode = .surface });
+
+    const cut = try service.tryFellTree(T.target);
+    try std.testing.expectEqual(6, cut.record.stock);
+    try std.testing.expectEqual(null, cut.record.neighbor);
+    try std.testing.expectEqual(2, cut.record.identity.lifetime);
+    try std.testing.expectEqual(2, state.log_piles.get(1).?.stock);
+    try std.testing.expectEqual(cut.record.identity, state.log_piles.protectedSupportAt(T.tree.supportCell().?).?);
+    try std.testing.expectEqual(.planks, readStateBlock(state, .{ 0, 17, 58 }));
+    try std.testing.expectEqual(.leaves, readStateBlock(state, shared));
+    try std.testing.expectEqual(.none, readStateBlock(state, gap));
+    const trimmed = state.modified_chunks.get(crown_id).?;
+    try std.testing.expectEqual(crown_revision + 1, trimmed.chunk_revision);
+    try std.testing.expectEqual(.empty, std.meta.activeTag(trimmed.content));
+    try std.testing.expectEqual(null, trimmed.metadata.trees.find(T.tree.instance()));
+    try std.testing.expect(f.player.subscriptions.get(crown_id).?.blocks_pending);
+    try std.testing.expect(f.player.subscriptions.get(crown_id).?.boundaries_pending);
+    try std.testing.expect(f.player.subscriptions.get(floor_id).?.surface_pending);
+    const floor = state.modified_chunks.get(floor_id).?;
+    try std.testing.expectEqualSlices(transformations.Event, &.{.{
+        .block = transformations.index(floor_local),
+        .kind = .grow_grass,
+        .due_tick = transformations.transformation_delay,
+    }}, floor.metadata.timed.events.items);
+
+    _ = try service.tryFellTree(.{ .hit = second.descriptor.root, .instance = second.instance(), .variant = second.descriptor.variant });
+    try std.testing.expectEqual(.none, readStateBlock(state, shared));
+    try std.testing.expectEqual(.none, readStateBlock(state, gap));
+    try std.testing.expectEqual(.none, readStateBlock(state, root));
 }
 
 const LogPileSaveTest = struct {
