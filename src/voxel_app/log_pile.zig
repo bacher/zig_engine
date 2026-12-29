@@ -3,6 +3,7 @@ const std = @import("std");
 const shapes = @import("tree_shapes.zig");
 const hash = @import("generation_hash.zig");
 const warehouse = @import("warehouse_layout.zig");
+const Bounds = @import("extraction_zone.zig").Bounds;
 
 pub const Cell = warehouse.Cell;
 pub const levels = warehouse.levels;
@@ -159,6 +160,15 @@ pub const Record = struct {
     pub fn protectsSupport(self: Record, world_size: Cell, cell: Cell) bool {
         if (self.occupiedColumn(world_size, .root)) |column| if (std.meta.eql(column.supportCell(), cell)) return true;
         if (self.occupiedColumn(world_size, .neighbor)) |column| if (std.meta.eql(column.supportCell(), cell)) return true;
+        return false;
+    }
+
+    pub fn intersectsClaims(self: Record, world_size: Cell, bounds: Bounds) bool {
+        for ([_]?Column{ self.occupiedColumn(world_size, .root), self.occupiedColumn(world_size, .neighbor) }) |occupied| {
+            const column = occupied orelse continue;
+            const claims: Bounds = .{ .min = column.supportCell(), .size = .{ 1, 1, @as(u32, column.height) + 1 } };
+            if (bounds.intersects(world_size[0], claims)) return true;
+        }
         return false;
     }
 
