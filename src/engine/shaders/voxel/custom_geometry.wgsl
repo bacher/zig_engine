@@ -2,7 +2,7 @@ struct GPU_CustomBlock {
     chunk_origin: vec3i,
     direction: u32,
     local_origin: vec3f,
-    adaptive: u32,
+    kind: u32,
     high: f32,
     low: f32,
     padding: vec2u,
@@ -10,8 +10,10 @@ struct GPU_CustomBlock {
 
 fn customVertex(instance_index: u32, vertex_index: u32) -> VoxelVertex {
     let block = custom_blocks[instance_index];
-    if (block.adaptive != 0u) {
-        var vertex = adaptiveVertex(vertex_index);
+    if (block.kind != 0u) {
+        var vertex: VoxelVertex;
+        if (block.kind == 2u) { vertex = saplingVertex(vertex_index); }
+        else { vertex = adaptiveVertex(vertex_index); }
         vertex.position = vec4f(chunkOffset(block.chunk_origin, origin_chunk) + block.local_origin + vertex.position.xyz, 1.0);
         return vertex;
     }

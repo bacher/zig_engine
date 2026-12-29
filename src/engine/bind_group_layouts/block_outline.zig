@@ -27,8 +27,8 @@ comptime {
     std.debug.assert(@sizeOf([2]GPU_Instance) == 352);
 }
 
-/// 64 application overlays plus an optional ordinary focused cell.
-pub const instance_capacity = 65;
+/// Space for a catalog tree's transition blockers and the ordinary focused cell.
+pub const instance_capacity = 257;
 pub const instance_buffer_size = instance_capacity * @sizeOf(GPU_Instance);
 
 pub const BlockOutlineBindGroupLayout = struct {

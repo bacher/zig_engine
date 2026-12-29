@@ -66,6 +66,15 @@ pub const Hit = struct {
         };
         return if (withinReachWithLimit(layout, position, block, max_reach)) block else null;
     }
+
+    pub fn plantingTarget(self: Hit, layout: *const engine.WorldLayout, position: Position) ?[3]u32 {
+        const root = self.terrainTarget(layout, position, .putting, reach) orelse return null;
+        // A blueprint ghost stands in for an already claimed planting cell.
+        // Its authority check supplies the same claim diagnostic as an edit.
+        if (self.planned) return root;
+        if (root[0] != self.block[0] or root[1] != self.block[1] or root[2] != self.block[2] + 1) return null;
+        return root;
+    }
 };
 
 /// Walk voxel boundaries in distance order within the conservative ray limit,

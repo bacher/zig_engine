@@ -149,6 +149,13 @@ const catalog: [forms.len][4]Geometry = blk: {
     break :blk result;
 };
 
+/// Upper bound for the union of young and adult checks.
+pub const max_transition_cells: usize = blk: {
+    var adult: usize = 0;
+    for (adult_shapes) |id| adult = @max(adult, catalog[@backingInt(id)][0].cells.len);
+    break :blk adult + catalog[@backingInt(ShapeId.young)][0].cells.len;
+};
+
 fn buildGeometry(id: ShapeId, form: Form, turns: u2) Geometry {
     var cells: [volume]Cell = undefined;
     var columns: [side * side]Column = undefined;

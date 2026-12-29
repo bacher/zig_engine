@@ -16,9 +16,11 @@ pub const Direction = enum(u32) {
     }
 };
 
+const Slope = struct { downhill: Direction, high: f64, low: f64 };
+
 pub const Shape = union(enum) {
     adaptive,
-    slope: struct { downhill: Direction, high: f64, low: f64 },
+    slope: Slope,
 
     pub fn gradient(self: Shape) @Vector(2, f64) {
         if (self == .adaptive) return @splat(0);
@@ -76,18 +78,33 @@ pub const Shape = union(enum) {
     }
 };
 
-pub const Draw = struct { coords: [3]u8, shape: Shape };
+pub const DrawShape = union(DrawKind) {
+    slope: Slope,
+    adaptive,
+    sapling,
 
-pub const slope_vertex_count = 36;
-/// Keep in sync with ADAPTIVE_VERTEX_COUNT in adaptive_geometry.wgsl.
-pub const adaptive_vertex_count = 198;
+    pub fn road(shape: Shape) DrawShape {
+        return switch (shape) {
+            .adaptive => .adaptive,
+            .slope => |slope| .{ .slope = slope },
+        };
+    }
+};
+
+pub const Draw = struct { coords: [3]u8, shape: DrawShape };
+
+/// Tags and vertex counts match the custom geometry shader and its sources.
+pub const DrawKind = enum(u32) { slope = 0, adaptive = 1, sapling = 2 };
+pub const vertex_counts = [3]u32{ 36, 198, 144 };
+pub const slope_vertex_count = vertex_counts[@backingInt(DrawKind.slope)];
+pub const adaptive_vertex_count = vertex_counts[@backingInt(DrawKind.adaptive)];
 
 /// 48-byte storage record; each instance describes one independent custom block.
 pub const GPU_CustomBlock = extern struct {
     chunk_origin: [3]i32,
     direction: u32,
     local_origin: [3]f32,
-    adaptive: u32,
+    kind: DrawKind,
     high: f32,
     low: f32,
     padding: [2]u32 = .{ 0, 0 },

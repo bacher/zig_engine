@@ -309,7 +309,7 @@ pub const VoxelChunk = struct {
     food_containers: std.ArrayList(FoodContainerDraw) = .empty,
 
     // Half-open instance ranges in the formed/adaptive GPU batches.
-    custom_ranges: [2]@import("../chunk_visibility.zig").InstanceRange = @splat(.{}),
+    custom_ranges: [custom_block.vertex_counts.len]@import("../chunk_visibility.zig").InstanceRange = @splat(.{}),
 
     pub fn hasGeometry(self: *const Self) bool {
         return self.gpu_residence_info != null or self.custom_blocks.items.len != 0 or self.food_containers.items.len != 0;

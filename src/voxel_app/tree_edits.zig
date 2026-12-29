@@ -37,6 +37,18 @@ pub const GrowthCheck = struct {
     masks: MaskCheck,
 };
 
+pub const InspectionTarget = union(enum) {
+    planting: shapes.WorldCell,
+    growth: struct { instance: ownership.Instance, stage: growth.Stage },
+};
+
+pub const Inspection = struct {
+    target: InspectionTarget,
+    result: union(enum) { unavailable, planting: PlantingCheck, growth: GrowthCheck } = .unavailable,
+    blockers: [shapes.max_transition_cells]Blocker = undefined,
+    blocker_count: usize = 0,
+};
+
 pub const PlantingCheck = union(enum) {
     allowed: struct { adult: shapes.Descriptor, future: MaskCheck = .{} },
     blocked: Blocker,

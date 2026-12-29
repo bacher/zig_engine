@@ -267,6 +267,8 @@ pub const OperationResult = struct {
     command: ?commands.Identity = null,
     status: OperationStatus,
     failure: ?rules.Failure = null,
+    tree_blocker: ?tree_edits.Blocker = null,
+    tree_terrain: ?tree_commands.TerrainRevision = null,
     mined_type: ?@import("engine").voxel_chunk.BlockType = null,
     mined_crate: ?food_items.CrateState = null,
     counted: bool = false,
@@ -658,6 +660,7 @@ const Request = union(enum) {
     evict_chunk: struct { client: *Client, position: ChunkId, subscription_id: u64 },
     operation: struct { client: *Client, request_id: u64, operation: BlockOperation, counted: bool = false, command: ?commands.Identity = null, target: ?construction_stream.Identity = null },
     tree_action: struct { client: *Client, request_id: u64, payload: tree_commands.Payload, counted: bool = false, command: ?commands.Identity = null },
+    inspect_tree: struct { client: *Client, target: tree_edits.InspectionTarget },
     standing_space: struct { client: *Client, request_id: u64, query: StandingSpaceRequest },
     inspect_food_wait: struct { client: *Client, request_id: u64, object: warehouse_state.Identity },
     restore_position: struct { client: *Client, request_id: u64, feet: [3]f64, body: @import("terrain_collision.zig").Body },
@@ -712,6 +715,9 @@ pub const Client = struct {
     responses: Mailbox(ResponsePackage) = .{},
     /// Value-only query replies never consume chunk packages or create subscriptions.
     space_responses: Mailbox(StandingSpaceResponse) = .{},
+    tree_inspection_mutex: Io.Mutex = .init,
+    tree_inspection_pending: bool = false,
+    tree_inspection: ?tree_edits.Inspection = null,
     food_wait_responses: Mailbox(FoodWaitResponse) = .{},
     // Owned by the worker and scoped to this client's selected object.
     food_wait_inspection: FoodWaitInspection = .{},
@@ -933,6 +939,40 @@ pub const Client = struct {
             .request_id = self.next_request_id,
             .payload = payload,
         } });
+    }
+
+    /// One advisory read per endpoint, in a separate bounded queue budget.
+    /// The caller can retry a busy endpoint on a later frame.
+    pub fn tryInspectTree(self: *Client, target: tree_edits.InspectionTarget) SubmitError!void {
+        const root = switch (target) {
+            .planting => |root| root,
+            .growth => |tree| tree.instance.root,
+        };
+        const service = self.service;
+        for (root, @as([3]u32, service.layout.size_in_blocks)) |coordinate, limit| {
+            if (coordinate >= limit) return error.InvalidCommandSession;
+        }
+        if (!self.tree_inspection_mutex.tryLock()) return error.Busy;
+        defer self.tree_inspection_mutex.unlock(service.io);
+        if (self.tree_inspection_pending) return error.Busy;
+        const queue = &service.requests;
+        if (!queue.mutex.tryLock()) return error.Busy;
+        defer queue.mutex.unlock(service.io);
+        if (queue.is_closed or service.is_shutting_down.load(.acquire)) return error.ServiceStopped;
+        if (service.outstanding_tree_inspections.load(.monotonic) >= 8) return error.Busy;
+        try queue.items.append(service.allocator, .{ .inspect_tree = .{ .client = self, .target = target } });
+        _ = service.outstanding_tree_inspections.fetchAdd(1, .acq_rel);
+        self.tree_inspection_pending = true;
+        queue.not_empty.signal(service.io);
+    }
+
+    pub fn pollTreeInspection(self: *Client) ?tree_edits.Inspection {
+        if (!self.tree_inspection_mutex.tryLock()) return null;
+        defer self.tree_inspection_mutex.unlock(self.service.io);
+        const reply = self.tree_inspection orelse return null;
+        self.tree_inspection = null;
+        self.tree_inspection_pending = false;
+        return reply;
     }
 
     pub fn tryRegisterExtractionZone(self: *Client, registration: extraction_zone_commands.Registration) !commands.Submission {
@@ -1731,6 +1771,7 @@ pub const WorldDataService = struct {
     pending: std.Deque(Pending) = .empty,
     next_intent: std.atomic.Value(u64) = .init(1),
     outstanding_operations: std.atomic.Value(usize) = .init(0),
+    outstanding_tree_inspections: std.atomic.Value(usize) = .init(0),
     outstanding_loads: std.atomic.Value(usize) = .init(0),
     simulation_paused: std.atomic.Value(bool) = .init(false),
     watchdog_worker: ?Io.Future(void) = null,
@@ -4775,6 +4816,7 @@ pub const WorldDataService = struct {
         switch (request) {
             .hand_craft => |craft| self.processHandCraft(craft),
             .tree_action => |edit| self.processTreeAction(edit),
+            .inspect_tree => |read| self.processTreeInspection(read),
             .regional_jobs_resync => |read| {
                 if (read.client.subscriptions.getPtr(read.region)) |sub| if (sub.id == read.token) {
                     sub.job_cursor.resync();
@@ -11351,6 +11393,37 @@ pub const WorldDataService = struct {
         };
     }
 
+    fn processTreeInspection(self: *WorldDataService, request: @FieldType(Request, "inspect_tree")) void {
+        defer _ = self.outstanding_tree_inspections.fetchSub(1, .release);
+        var reply: tree_edits.Inspection = .{ .target = request.target };
+        if (!self.is_shutting_down.load(.acquire)) self.inspectTree(&reply) catch {};
+        const client = request.client;
+        client.tree_inspection_mutex.lockUncancelable(self.io);
+        defer client.tree_inspection_mutex.unlock(self.io);
+        client.tree_inspection = reply;
+    }
+
+    fn inspectTree(self: *WorldDataService, reply: *tree_edits.Inspection) !void {
+        self.read_discovered = false;
+        defer self.read_discovered = false;
+        // A mask walk can append each cell at most once. This list owns no heap
+        // storage and is large enough for every pair in the versioned catalog.
+        var blockers = std.ArrayList(tree_edits.Blocker).initBuffer(&reply.blockers);
+        switch (reply.target) {
+            .planting => |root| reply.result = .{ .planting = try self.checkTreePlanting(.{ root[0], root[1], root[2] }, &blockers) },
+            .growth => |target| {
+                const active = self.worker_state.tree_growth.get(target.instance.lifetime) orelse return error.StaleTree;
+                if (!active.instance.eql(target.instance) or active.stage != target.stage) return error.StaleTree;
+                const result = if (world_clock.Time.order(self.worker_state.time, active.due) == .lt)
+                    tree_edits.GrowthCheck{ .record = active, .masks = .{} }
+                else
+                    try self.checkTreeGrowth(target.instance, &blockers);
+                reply.result = .{ .growth = result };
+            },
+        }
+        reply.blocker_count = blockers.items.len;
+    }
+
     fn treeInventory(self: *WorldDataService, actor: tree_edits.Player, before: ?u8, after: ?u8) !*format.Player {
         self.settleHandCraft(actor.id);
         const player = self.players.getPtr(actor.id) orelse return error.InventoryMismatch;
@@ -12131,9 +12204,29 @@ pub const WorldDataService = struct {
         }
     };
 
-    fn tryPlayerTreeAction(self: *WorldDataService, edit: @FieldType(Request, "tree_action")) !?rules.BlockType {
+    fn tryPlayerTreeAction(self: *WorldDataService, edit: @FieldType(Request, "tree_action"), reply: *OperationResult) !?rules.BlockType {
         const payload = edit.payload;
         if (!@import("block_targeting.zig").withinReach(self.layout, payload.viewpoint, payload.action.hit())) return error.OutOfReach;
+        if (payload.action == .plant or payload.action == .uproot) {
+            const actor = payload.player orelse return error.InventoryMismatch;
+            if (edit.client.registeredPlayerId() != actor.id) return error.InventoryMismatch;
+            const player: tree_edits.Player = .{ .id = actor.id, .inventory_revision = actor.inventory_revision };
+            switch (payload.action) {
+                .plant => |root| switch (try self.tryPlantTree(.{ root[0], root[1], root[2] }, player)) {
+                    .blocked => |blocker| {
+                        reply.tree_blocker = blocker;
+                        return error.BlockedPlanting;
+                    },
+                    .planted => {},
+                },
+                .uproot => |instance| try self.tryUprootTree(instance, player),
+                else => unreachable,
+            }
+            const root = payload.action.hit();
+            const coords, _ = world_module.splitBlockCoords(root);
+            reply.tree_terrain = .{ .root = root, .revision = self.worker_state.modified_chunks.getPtr(self.layout.encodeChunkCoords(coords)).?.chunk_revision };
+            return if (payload.action == .uproot) .sapling else null;
+        }
         const player = if (payload.player) |actor| player: {
             if (edit.client.registeredPlayerId() != actor.id) return error.InventoryMismatch;
             self.settleHandCraft(actor.id);
@@ -12142,6 +12235,7 @@ pub const WorldDataService = struct {
             break :player hand;
         } else null;
         return switch (payload.action) {
+            .plant, .uproot => unreachable,
             .fell => |target| fell: {
                 if (payload.body_position) |body| {
                     if (edit.client.registeredPlayerId() != body.player_id or !self.players.contains(body.player_id)) return error.InventoryMismatch;
@@ -12184,7 +12278,7 @@ pub const WorldDataService = struct {
         };
         const hit = edit.payload.action.hit();
         var reply: OperationResult = .{ .request_id = edit.request_id, .command = edit.command, .status = .success, .counted = edit.counted };
-        if (self.tryPlayerTreeAction(edit)) |mined| {
+        if (self.tryPlayerTreeAction(edit, &reply)) |mined| {
             reply.mined_type = mined;
         } else |err| {
             if ((err == error.DependencyPending and !self.terminal_read_failure) or err == error.CapturePending or err == error.JournalBackpressure or err == error.FoodExpiryPending) {
@@ -12196,10 +12290,10 @@ pub const WorldDataService = struct {
                 error.StaleTree, error.StalePile, error.StalePileSlot => .target_changed,
                 error.InventoryMismatch => .inventory_mismatch,
                 error.DependencyPending, error.MissingData => .missing_data,
-                error.ConflictingClaim, error.BlockedRoot, error.PlayerInPile, error.OutOfReach => .constraint_violation,
+                error.ConflictingClaim, error.BlockedRoot, error.BlockedPlanting, error.PlayerInPile, error.OutOfReach => .constraint_violation,
                 else => .resource_exhausted,
             };
-            if (reply.status == .constraint_violation) reply.failure = .{
+            if (reply.status == .constraint_violation and reply.tree_blocker == null) reply.failure = .{
                 .reason = switch (err) {
                     error.OutOfReach => .out_of_reach,
                     error.PlayerInPile => .player_overlap,
@@ -12215,6 +12309,8 @@ pub const WorldDataService = struct {
         self.completeExternal(edit.client, edit.command, .{ .tree_action = .{
             .status = reply.status,
             .failure = reply.failure,
+            .blocker = reply.tree_blocker,
+            .terrain = reply.tree_terrain,
             .mined_type = reply.mined_type,
             .player_inventory = reply.player_inventory,
         } });
@@ -19164,6 +19260,8 @@ pub const TreePlayerFixture = if (@import("builtin").is_test) struct {
     pub const tree = TreeChunkSaveTest.tree;
     pub const branch = TreeChunkSaveTest.target.hit;
     pub const young = TreeChunkSaveTest.young;
+    pub const planting_root: tree_shapes.WorldCell = .{ 0, 21, 48 };
+    pub const planting_floor: tree_shapes.WorldCell = .{ 0, 21, 47 };
 
     pub fn seed(service: *WorldDataService) !void {
         try (TreeChunkSaveTest{ .action = .seed }).invoke(service);
@@ -19176,6 +19274,35 @@ pub const TreePlayerFixture = if (@import("builtin").is_test) struct {
     pub fn seedYoung(service: *WorldDataService) !void {
         try (TreeChunkSaveTest{ .action = .seed_floor }).invoke(service);
         try (TreeChunkSaveTest{ .action = .seed_young }).invoke(service);
+    }
+
+    pub fn seedPlanting(service: *WorldDataService, player_id: u64) !tree_shapes.WorldCell {
+        const Seed = struct {
+            player_id: u64,
+            wall: anyerror!tree_shapes.WorldCell = error.TestSeedNotRun,
+
+            fn run(service_: *WorldDataService, raw: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.wall = self.seedScene(service_);
+            }
+
+            fn seedScene(self: *@This(), service_: *WorldDataService) !tree_shapes.WorldCell {
+                const state = &service_.worker_state;
+                try TreeGrowthTransactionTest.giveSapling(service_, self.player_id);
+                service_.players.getPtr(self.player_id).?.inventory_revision = 1;
+                try WorkbenchTest.raw(state, planting_floor, .remove);
+                try WorkbenchTest.raw(state, planting_floor, .{ .put = .grass });
+                const size = service_.layout.size_in_blocks;
+                const adult = tree_shapes.choosePlantedAdult(state.generator.seed(), .{ planting_root[0], planting_root[1], planting_root[2] }, size).?;
+                const wall = TreeGrowthTransactionTest.remoteLeaf(adult, size);
+                try WorkbenchTest.raw(state, wall, .{ .put = .stone });
+                return wall;
+            }
+        };
+        var seed_scene: Seed = .{ .player_id = player_id };
+        var call: QuarryWorkloadBenchmark.Call = .{ .context = &seed_scene, .run = Seed.run };
+        QuarryWorkloadBenchmark.invoke(service, &call);
+        return seed_scene.wall;
     }
 } else void;
 
@@ -19310,13 +19437,14 @@ test "the cutting endpoint's feet at completion decide clearance for the only se
         var spectator: Client = .{ .service = service };
         var forged = payload;
         forged.player = null;
-        try std.testing.expectError(error.InventoryMismatch, service.tryPlayerTreeAction(.{ .client = &spectator, .request_id = 1, .payload = forged }));
+        var reply: OperationResult = .{ .request_id = 1, .status = .success };
+        try std.testing.expectError(error.InventoryMismatch, service.tryPlayerTreeAction(.{ .client = &spectator, .request_id = 1, .payload = forged }, &reply));
         const request: @FieldType(Request, "tree_action") = .{ .client = &fixture.player, .request_id = 1, .payload = payload };
         const root_chunk = F.T.tree.rootChunk(&F.layout);
         try service.source_holds.put(F.a, root_chunk, 1);
-        try std.testing.expectError(error.CapturePending, service.tryPlayerTreeAction(request));
+        try std.testing.expectError(error.CapturePending, service.tryPlayerTreeAction(request, &reply));
         try std.testing.expect(service.source_holds.remove(root_chunk));
-        try std.testing.expectEqual(null, try service.tryPlayerTreeAction(request));
+        try std.testing.expectEqual(null, try service.tryPlayerTreeAction(request, &reply));
         try std.testing.expectEqualDeep(recorded, service.players.get(player_id).?.feet);
         const pile = service.worker_state.log_piles.get(1).?;
         try std.testing.expectEqual(if (stepping_onto_pallet) @as(u8, 6) else 9, pile.stock);

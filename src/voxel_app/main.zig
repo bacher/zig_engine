@@ -38,6 +38,7 @@ const player_module = @import("player_controller.zig");
 const PlayerController = player_module.PlayerController;
 const player_interaction = @import("player_interaction.zig");
 const tree_commands = @import("tree_commands.zig");
+const tree_tool = @import("tree_tool.zig");
 const hand_crafting = @import("hand_crafting.zig");
 const food = @import("food.zig");
 const food_coverage = @import("food_coverage.zig");
@@ -179,6 +180,8 @@ const Game = struct {
         result: world_module.EditResult,
     } = null,
     current_placement_preview: ?placement_preview.Preview = null,
+    tree_focus: ?tree_tool.Focus = null,
+    tree_inspection: tree_tool.Inspector = .{},
     block_action_error: block_messages.TimedError = .{},
     blueprint_tool: BlueprintTool = .{},
     extraction_draft: ExtractionDraft = .{},
@@ -3097,11 +3100,13 @@ const Game = struct {
                 }
                 world.acknowledgeOperationResult(result.request_id, result.status);
                 if (game.block_interaction.acknowledge(game.player_id, result)) {
-                    game.block_interaction.finishReconciliation(world.pending_operations.items);
                     game.clearBlockFocus();
                 }
                 world.last_edit_result = .{ .status = result.status, .failure = result.failure, .mined_type = result.mined_type };
-                game.showBlockEditError(world.last_edit_result.?);
+                if (result.tree_blocker) |blocker| {
+                    var buffer: [block_diagnostics.message_capacity]u8 = undefined;
+                    game.block_action_error.show(tree_tool.blockerMessage(blocker, &buffer), game.engine.time);
+                } else game.showBlockEditError(world.last_edit_result.?);
             }
         }
         for (package.responses.items) |*owned_response| {
@@ -3216,6 +3221,7 @@ const Game = struct {
                 },
             }
         }
+        game.finishBlockReconciliation();
         // Reuse only an authoritative surface certified by the final block snapshot and with
         // no outstanding local edit in any of its face dependencies.
         for (package.responses.items) |response| {
@@ -3618,11 +3624,25 @@ const Game = struct {
         for (game.tool_commands.items) |command| game.editBlockInView(command);
     }
 
-    fn treeActionAt(hit: ?block_targeting.Hit) ?tree_commands.Action {
+    fn treeActionAt(world: *const world_module.World, hit: ?block_targeting.Hit) ?tree_commands.Action {
         const target = hit orelse return null;
         if (target.log_pile) |pile| return .{ .take = .{ .pile = pile, .hit = target.block } };
         if (target.living_trunk) |tree| return .{ .fell = tree };
+        if (world.physicalBlock(target.block) == .sapling) {
+            if (world.livingTreeAt(target.block)) |tree| return .{ .uproot = tree.instance() };
+        }
         return null;
+    }
+
+    fn finishBlockReconciliation(game: *Game) void {
+        const world = &game.world.?;
+        const interaction = &game.block_interaction;
+        if (interaction.pending) |*pending| if (pending.tree_terrain) |terrain| {
+            const coords, _ = world_module.splitBlockCoords(terrain.root);
+            // An evicted replica cannot authorize another action at this root.
+            if (world.getChunk(coords) == null or world.getChunk(coords).?.chunk_revision >= terrain.revision) pending.tree_terrain = null;
+        };
+        interaction.finishReconciliation(world.pending_operations.items);
     }
 
     fn queueTreeAction(game: *Game, action: tree_commands.Action, inventory_revision: ?u64) void {
@@ -3638,16 +3658,19 @@ const Game = struct {
     fn updatePlayerBlockTool(game: *Game) void {
         const interaction = &game.block_interaction;
         const world = if (game.world) |*world| world else return;
-        interaction.finishReconciliation(world.pending_operations.items);
+        game.finishBlockReconciliation();
         const camera = game.engine.active_scene.?.camera;
         const mode = game.blockMode();
         const aim = block_targeting.castForMode(world, camera.position, camera.forwardDirection(), mode) catch null;
         const hit = game.reachableContainerHit(aim);
-        const tree_action = treeActionAt(hit);
+        const tree_action: ?tree_commands.Action = if (interaction.inventory == .sapling)
+            (if (aim) |value| (if (value.plantingTarget(world.layout, camera.position)) |root| .{ .plant = root } else null) else null)
+        else
+            treeActionAt(world, hit);
         // An existing hold owns the press until completion or cancellation.
         if (interaction.holding) |*hold| if (hold.operation == .tree) {
             const tree = hold.operation.tree;
-            if (interaction.inventory != null or tree_action == null or !std.meta.eql(tree.action, tree_action.?)) {
+            if (interaction.inventory != tree.action.expectedHand() or interaction.inventory_revision != tree.inventory_revision or tree_action == null or !std.meta.eql(tree.action, tree_action.?)) {
                 interaction.cancelHold();
                 return;
             }
@@ -3670,13 +3693,19 @@ const Game = struct {
             interaction.requested = null;
             // Observer edits may still be reconciling when returning to the player.
             if (interaction.pending != null or world.pending_operations.items.len != 0) return;
-            if (interaction.inventory == null) if (tree_action) |action| {
-                interaction.holding = .{
-                    .source = source,
-                    .operation = .{ .tree = .{ .action = action, .inventory_revision = interaction.inventory_revision } },
-                };
+            if (tree_action) |action| {
+                if (interaction.inventory == action.expectedHand()) {
+                    interaction.holding = .{
+                        .source = source,
+                        .operation = .{ .tree = .{ .action = action, .inventory_revision = interaction.inventory_revision } },
+                    };
+                    return;
+                }
+            }
+            if (interaction.inventory == .sapling) {
+                if (hit != null) game.block_action_error.show(tree_tool.aim_at_soil, game.engine.time);
                 return;
-            };
+            }
             const block = target orelse return;
             const coords, const local = world_module.splitBlockCoords(block);
             const chunk = world.getChunk(coords) orelse return;
@@ -3754,6 +3783,7 @@ const Game = struct {
     fn clearBlockFocus(game: *Game) void {
         game.placement_validation = null;
         game.current_placement_preview = null;
+        game.tree_focus = null;
         if (game.engine.active_scene) |scene| {
             scene.highlighted_block = null;
             scene.block_overlays = .{};
@@ -3764,12 +3794,17 @@ const Game = struct {
         const scene = game.engine.active_scene orelse return;
         scene.highlighted_block = null;
         scene.block_overlays = .{};
+        game.tree_focus = null;
         var preview: ?placement_preview.Preview = null;
         defer {
+            if (game.world_client) |client| game.tree_inspection.update(client, if (game.tree_focus) |focus| focus.target() else null, game.engine.real_time);
             if (preview) |current| {
                 scene.block_overlays = current.overlays(&game.world.?);
             } else {
                 game.placement_validation = null;
+            }
+            if (game.tree_focus) |focus| {
+                scene.block_overlays = focus.overlays(if (game.tree_inspection.reply) |*reply| reply else null, &game.world.?);
             }
             game.current_placement_preview = preview;
         }
@@ -3786,9 +3821,19 @@ const Game = struct {
                 return;
             }
         }
+        if (game.control_mode == .player and game.block_interaction.inventory == .sapling) {
+            game.tree_focus = if (aim.plantingTarget(world.layout, camera.position)) |root|
+                .{ .planting = root }
+            else if (game.reachableContainerHit(aim) != null)
+                .invalid_face
+            else
+                null;
+            return;
+        }
         const block = aim.terrainTarget(world.layout, camera.position, mode, block_targeting.reach) orelse return;
         if (mode == .removing) {
             scene.highlighted_block = block;
+            if (world.livingTreeAt(block)) |record| game.tree_focus = tree_tool.Focus.tree(record);
             return;
         }
         const now = game.foodTick();
@@ -5059,7 +5104,15 @@ fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque)
     const simulation_inset = if (game.world_data) |service| simulation_hud.draw(service.clockView(), !game.world_clock_ready) else 0;
     const craft_progress = game.handCraftProgress();
     const crafting_inset: f32 = if (craft_progress != null) 40 * zgui.getStyle().font_scale_dpi else 0;
-    if (game.overlay == .none and (!engine.gameplay_input_blocked or game.extraction_draft.active())) block_messages.drawAbove(game.current_placement_preview, &game.block_action_error, engine.time, simulation_inset + crafting_inset);
+    if (game.overlay == .none and (!engine.gameplay_input_blocked or game.extraction_draft.active())) {
+        var hint_buffer: [block_diagnostics.message_capacity]u8 = undefined;
+        const hint = if (game.tree_focus) |focus| focus.message(
+            if (game.tree_inspection.reply) |*reply| reply else null,
+            if (game.world_data) |service| service.presentationMilliseconds() else 0,
+            &hint_buffer,
+        ) else null;
+        block_messages.drawWithHint(game.current_placement_preview, hint, &game.block_action_error, engine.time, simulation_inset + crafting_inset);
+    }
     if (game.overlay == .none and !engine.gameplay_input_blocked) {
         if (game.extraction_draft.active()) {
             if (game.extraction_draft.aims()) drawCrosshair();
@@ -14071,6 +14124,156 @@ const PackedUpdateTest = struct {
         self.removes += 1;
     }
 };
+
+test "Game plants and recovers saplings and shows overdue growth across the seam" {
+    const T = world_data_service.TreePlayerFixture;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &layout, .flat);
+    defer service.destroy();
+    var fixture: StreamingTest = .{};
+    fixture.initWithLayout(&layout);
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const world = &game.world.?;
+    const root = T.planting_root;
+    const wall = try T.seedPlanting(service, game.player_id);
+    const client = try service.createClient();
+    game.world_client = client;
+    const view = RegionalConstructionGameTest.view(&layout, root) + Position{ 0, 0, 2 };
+    // Keep the authoritative player's body out of the planting footprint.
+    client.publishCheckpoint(.{ .id = game.player_id, .feet = .{ view[0] + 5, view[1], view[2] }, .yaw = 0, .pitch = 0 });
+    for ([_][3]u32{ root, wall }) |cell| {
+        const coords, _ = world_module.splitBlockCoords(cell);
+        const token = client.requestChunks(.{ coords[0], coords[1] }, coords[2], coords[2] + 1);
+        try fixture.subscribe(coords, token, .blocks);
+    }
+    while (!fixture.settled()) try fixture.waitAndApplyPackages();
+    game.updateHandCraft();
+    try std.testing.expectEqual(.sapling, game.heldMaterial().?);
+    fixture.camera.updateView(zmath.rotationX(math.pi / 2.0));
+
+    const Controls = struct {
+        const key: KeyParams = .{ .key = .e, .mods = .{} };
+
+        fn press(game_: *Game) void {
+            handleKeyPress(game_, key);
+            game_.updateBlockTool();
+        }
+
+        fn inspect(test_fixture: *StreamingTest) !*@import("tree_edits.zig").Inspection {
+            test_fixture.engine.real_time += 0.25;
+            for (0..5000) |_| {
+                test_fixture.game.updateBlockFocus();
+                if (test_fixture.game.tree_inspection.reply) |*reply| return reply;
+                try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+            return error.TestTreeInspectionTimeout;
+        }
+
+        fn commit(test_fixture: *StreamingTest, duration: f64) !void {
+            test_fixture.engine.frame_delta = duration;
+            test_fixture.game.updateBlockTool();
+            test_fixture.game.flushBlockOperations();
+            try test_fixture.waitForBlockReconciliation();
+            handleKeyRelease(&test_fixture.game, key);
+        }
+    };
+
+    fixture.camera.updatePosition(view + Position{ 2, 0, 0 });
+    Controls.press(game);
+    try Controls.commit(&fixture, 1);
+    try std.testing.expectEqual(.sapling, game.heldMaterial().?);
+    try std.testing.expect(std.mem.indexOf(u8, game.block_action_error.message(0).?, "soil beneath") != null);
+
+    fixture.camera.updatePosition(view);
+    const preview = (try Controls.inspect(&fixture)).result.planting.allowed;
+    try std.testing.expectEqual(root, preview.adult.root);
+    try std.testing.expectEqual(wall, preview.future.first_blocker.?.cell.?);
+    try std.testing.expect(fixture.scene.block_overlays.contains(@intCast(@as(@Vector(3, u32), wall))));
+    Controls.press(game);
+    try std.testing.expectEqual(1, game.block_interaction.holding.?.duration());
+    fixture.engine.frame_delta = 0.999;
+    game.updateBlockTool();
+    try std.testing.expect(game.block_interaction.pending == null);
+    try Controls.commit(&fixture, 0.001);
+    try std.testing.expectEqual(null, game.heldMaterial());
+    try std.testing.expectEqual(.dirt, world.physicalBlock(T.planting_floor).?);
+    const first = world.livingTreeAt(root).?;
+    try std.testing.expectEqual(.sapling, first.descriptor.variant.shape_id);
+    const root_coords, const local = world_module.splitBlockCoords(root);
+    game.rebuildDirtyChunks();
+    const pieces = fixture.upload(root_coords).chunk_surface_data.custom_blocks.items;
+    try std.testing.expectEqual(1, pieces.len);
+    try std.testing.expectEqual(.sapling, @as(@import("engine").voxel_chunk.custom_block.DrawKind, pieces[0].shape));
+    try std.testing.expectEqual([3]u8{ local[0], local[1], local[2] }, pieces[0].coords);
+
+    Controls.press(game);
+    try std.testing.expectEqual(0.5, game.block_interaction.holding.?.duration());
+    try std.testing.expectEqual(first.instance(), game.block_interaction.holding.?.operation.tree.action.uproot);
+    fixture.camera.updatePosition(view + Position{ 1, 0, 0 });
+    game.updateBlockTool();
+    fixture.camera.updatePosition(view);
+    game.updateBlockTool();
+    try std.testing.expectEqual(null, game.block_interaction.holding);
+    handleKeyRelease(game, Controls.key);
+    Controls.press(game);
+    try Controls.commit(&fixture, 0.5);
+    try std.testing.expectEqual(.sapling, game.heldMaterial().?);
+    try std.testing.expectEqual(.none, world.physicalBlock(root).?);
+
+    try service.advanceTo(.{ .milliseconds = 1 });
+    fixture.camera.updatePosition(view - Position{ @floatFromInt(layout.size_in_blocks[0]), 0, 0 });
+    try std.testing.expectEqualDeep(preview.adult, (try Controls.inspect(&fixture)).result.planting.allowed.adult);
+    Controls.press(game);
+    try Controls.commit(&fixture, 1);
+    const replanted = world.livingTreeAt(root).?;
+    try std.testing.expect(!first.instance().eql(replanted.instance()));
+    try std.testing.expectEqual(preview.adult.variant.quarter_turns, replanted.descriptor.variant.quarter_turns);
+
+    const growing = (try Controls.inspect(&fixture)).result.growth.record;
+    try std.testing.expectEqualDeep(preview.adult, growing.adultDescriptor());
+    var hint: [block_diagnostics.message_capacity]u8 = undefined;
+    try std.testing.expectEqualStrings("Sapling · 10:00 to grow", game.tree_focus.?.message(&game.tree_inspection.reply.?, service.presentationMilliseconds(), &hint));
+    try service.advanceTo(growing.due);
+    game.tree_inspection.reply = null;
+    const overdue = try Controls.inspect(&fixture);
+    try std.testing.expectEqual(wall, overdue.result.growth.masks.first_blocker.?.cell.?);
+    try std.testing.expect(fixture.scene.block_overlays.contains(@intCast(@as(@Vector(3, u32), wall))));
+    try std.testing.expectEqualStrings("Sapling · 0:00 · Terrain or a placed block is in the way.", game.tree_focus.?.message(overdue, service.presentationMilliseconds(), &hint));
+
+    // Complete a hold locally, then let a simulation transition beat its
+    // admission so the command must reject the formerly valid sapling target.
+    Controls.press(game);
+    fixture.engine.frame_delta = 0.5;
+    game.updateBlockTool();
+    try std.testing.expectEqual(replanted.instance(), game.block_interaction.pending.?.tree_action.?.action.uproot);
+    const editor = try service.createClient();
+    try std.testing.expectEqual(.success, (try StreamingTest.serviceOperation(editor, .{ .block = wall, .action = .remove })).status);
+    for (0..5000) |_| {
+        _ = game.receiveChunks();
+        if (world.physicalBlock(root) == .living_trunk) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestTreeGrowthTimeout;
+    game.flushBlockOperations();
+    try fixture.waitForBlockReconciliation();
+    try std.testing.expectEqual(.target_changed, world.last_edit_result.?.status);
+    try std.testing.expectEqual(null, game.heldMaterial());
+    game.updateBlockTool();
+    try std.testing.expectEqual(null, game.block_interaction.holding);
+    handleKeyRelease(game, Controls.key);
+    const after = (try Controls.inspect(&fixture)).result.growth;
+    try std.testing.expectEqual(.young, after.record.stage);
+    try std.testing.expectEqualStrings("Young tree · 20:00 to grow", game.tree_focus.?.message(&game.tree_inspection.reply.?, service.presentationMilliseconds(), &hint));
+    try service.advanceTo(after.record.due);
+    for (0..5000) |_| {
+        _ = game.receiveChunks();
+        if (world.livingTreeAt(root).?.descriptor.variant.shape_id != .young) break;
+        try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestTreeGrowthTimeout;
+    game.updateBlockFocus();
+    try std.testing.expectEqualDeep(preview.adult, world.livingTreeAt(root).?.descriptor);
+    try std.testing.expectEqualStrings("Adult tree", game.tree_focus.?.message(null, service.presentationMilliseconds(), &hint));
+}
 
 test "Game fells a reachable seam branch after ten seconds and takes one packed log" {
     const T = world_data_service.TreePlayerFixture;

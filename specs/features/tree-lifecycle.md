@@ -695,6 +695,18 @@ any blocker that remains. Targeting can retest the masks to show all current
 blockers. A restored waiting tree gets one attempt to rebuild its dependency.
 [Growth state](../../src/voxel_app/tree_growth.zig)
 
+The client uses a separate read-only query for the aimed planting site or
+immature tree. It keeps one inspection outstanding per endpoint, refreshes
+at most four times per real second, and drops replies more than a second
+old or for a different root, instance or stage. Countdown display uses the
+admitted world clock and the sampled deadline. Hovering an immature tree
+before its deadline only reads that tree's schedule. At and after the
+deadline the worker checks the two masks and returns their blocking cells.
+Planting performs the same mask check for the advisory preview. The player
+command independently validates the site in its commit turn. Planted
+saplings occupy one targetable cell and use the sapling item mesh in both
+block and surface views.
+
 ### API Changes
 
 The authority prepares planting capacity before spending inventory or writing
@@ -704,9 +716,12 @@ terrain, claims and player occupancy. Commit the successor with every changed
 chunk. Uprooting and felling retire immature schedules by expected lifetime
 and stage. Check physical chunks before committing any action.
 
-Use ordinary craft and placement commands with a new recipe and material. Carry an
-expected instance and stage on tree actions and an expected pile ID on take. Add preview,
-confirm, Stop/Enable and cancel intents for cutting orders. Preview and confirm
+Use ordinary crafting with a new recipe and material. The ordinary placement
+hold submits a tree action with the chosen root and the expected hand revision.
+Recovery names a specific instance and requires it to still be a sapling.
+Felling names the expected instance and shape. A take names the expected pile.
+Planting and recovery wait for the authoritative hand and root-chunk revision.
+Add preview, confirm, Stop/Enable and cancel intents for cutting orders. Preview and confirm
 carry the full box and first corner. Reuse command deduplication and
 world-session guards. Return specific conflicts for blocked growth, protected floor,
 claimed tree, stale instance and forbidden deposit. Never predict one log into the
@@ -745,13 +760,13 @@ needed to reconcile edits. Sending only descriptors over a future network is def
 - [x] T2: Emit shared tree descriptors and blocks together on demand from the column generator (AC2–AC3, AC51–AC52, AC56–AC58).
 - [ ] T3: Resolve cross-chunk membership, support checks and bounded order discovery from current chunk metadata (AC2, AC4–AC5, AC29, AC52, AC61, AC70).
 - [x] T4: Raise both save gates to 30 and generator version to 2. Validate saved chunk metadata and generator descriptors (AC25, AC27, AC54–AC56).
-- [ ] T15: Preserve leaf edits in chunk images and check surviving crowns during cleanup (AC14, AC37–AC40, AC43–AC44, AC46).
+- [x] T15: Preserve leaf edits in chunk images and check surviving crowns during cleanup (AC14, AC37–AC40, AC43–AC44, AC46).
 
 ### Phase 2 — Player loop
 
 - [x] T5: Add the sapling item, visuals, recipes, inventory codecs and warehouse handling (AC6 and the carried item for AC7).
-- [ ] T6: Implement planting, deadlines, blocked-growth feedback, wakeups and recovery (AC7–AC12, AC26, AC62–AC67, AC86, AC92–AC95).
-- [ ] T7: Commit whole-tree removal and create a withdrawal-only pile with protected floor (AC13–AC16, AC28, AC67–AC69, AC76, AC85, AC96).
+- [x] T6: Implement planting, deadlines, blocked-growth feedback, wakeups and recovery (AC7–AC12, AC26, AC62–AC67, AC86, AC92–AC95).
+- [x] T7: Commit whole-tree removal and create a withdrawal-only pile with protected floor (AC13–AC16, AC28, AC67–AC69, AC76, AC85, AC96).
 - [x] T8: Render and target packed stock, reconcile takes and retire empty piles (AC15–AC17).
 - [ ] T16: Apply 10-second player and 30-second NPC felling times while retaining placed-log timings (AC47–AC50).
 

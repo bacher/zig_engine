@@ -1642,6 +1642,28 @@ pub const World = struct {
         return .{ .hit = block, .instance = member.trunk.instance(), .variant = member.trunk.descriptor.variant };
     }
 
+    /// Resolve a visible plant or crown from its own chunk, even if its root
+    /// is outside the client's loaded blocks. Shared leaves choose one crown
+    /// in root order for inspection and retain their existing mining behavior.
+    pub fn livingTreeAt(self: *const World, block: [3]u32) ?@import("tree_ownership.zig").Record {
+        const role: @import("tree_shapes.zig").Role = switch (self.physicalBlock(block) orelse return null) {
+            .sapling => .sapling,
+            .living_trunk => .trunk,
+            .leaves => .leaf,
+            else => return null,
+        };
+        const coords, _ = splitBlockCoords(block);
+        const chunk = self.getChunk(coords) orelse return null;
+        const size = self.layout.size_in_blocks;
+        var best: ?@import("tree_ownership.zig").Record = null;
+        for (chunk.metadata.trees.entries.items) |tree| {
+            if (tree.descriptor.roleAt(size, block[0], block[1], block[2]) != role) continue;
+            if (role != .leaf) return tree;
+            if (best == null or std.mem.order(u32, &tree.descriptor.root, &best.?.descriptor.root) == .lt) best = tree;
+        }
+        return best;
+    }
+
     pub fn gathererAt(self: *const World, block: [3]u32) ?@import("gatherer_stream.zig").Snapshot {
         const coords, const local = splitBlockCoords(block);
         return self.gatherers.at(self.layout.encodeChunkCoords(coords), local);

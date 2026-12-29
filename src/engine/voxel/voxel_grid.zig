@@ -56,7 +56,6 @@ pub const VoxelGrid = struct {
     gpu_block_buffer: GPUBuffer,
     gpu_custom_block_buffer: GPUBuffer = undefined,
     custom_block_count: u32 = 0,
-    custom_slope_count: u32 = 0,
     custom_dirty: bool = false,
     custom_upload: std.ArrayList(custom.GPU_CustomBlock) = .empty,
 
@@ -164,7 +163,6 @@ pub const VoxelGrid = struct {
         }
         self.custom_dirty = self.custom_dirty or self.custom_block_count > 0;
         self.custom_block_count = 0;
-        self.custom_slope_count = 0;
         for (self.chunks_to_upload.items) |*chunk| {
             chunk.chunk_surface_data.deinit(self.allocator);
         }
@@ -439,24 +437,28 @@ pub const VoxelGrid = struct {
 
     fn prepareCustomBlocks(self: *Self) bool {
         if (!self.custom_dirty) return false;
-        var total: u32 = 0;
-        self.custom_slope_count = 0;
+        var counts: [custom.vertex_counts.len]u32 = @splat(0);
         for (self.chunks.items) |chunk| {
-            total += @intCast(chunk.custom_blocks.items.len);
-            for (chunk.custom_blocks.items) |block| self.custom_slope_count += @intFromBool(block.shape == .slope);
+            for (chunk.custom_blocks.items) |block| counts[@backingInt(@as(custom.DrawKind, block.shape))] += 1;
+        }
+        var total: u32 = 0;
+        var next: [counts.len]u32 = undefined;
+        for (counts, &next) |count, *offset| {
+            offset.* = total;
+            total += count;
         }
         self.custom_upload.resize(self.allocator, total) catch @panic("OOM");
-        var next = [2]u32{ 0, self.custom_slope_count };
         for (self.chunks.items) |*chunk| {
             const first = next;
             for (chunk.custom_blocks.items) |block| {
                 const slope = if (block.shape == .slope) block.shape.slope else null;
-                const group: usize = @intFromBool(slope == null);
+                const kind: custom.DrawKind = block.shape;
+                const group = @backingInt(kind);
                 self.custom_upload.items[next[group]] = .{
                     .chunk_origin = chunk.chunk_origin,
                     .direction = if (slope) |s| @backingInt(s.downhill) else 0,
                     .local_origin = .{ @floatFromInt(block.coords[0]), @floatFromInt(block.coords[1]), @floatFromInt(block.coords[2]) },
-                    .adaptive = @intFromBool(slope == null),
+                    .kind = kind,
                     .high = if (slope) |s| @floatCast(s.high) else 1,
                     .low = if (slope) |s| @floatCast(s.low) else 1,
                 };
@@ -487,12 +489,12 @@ pub const VoxelGrid = struct {
     pub fn drawCustomBlocks(self: *const Self, pass: anytype, visible: []const usize) u64 {
         if (self.custom_block_count == 0) return 0;
         var triangles: u64 = 0;
-        var ranges: [2]visibility.InstanceRange = @splat(.{});
+        var ranges: [custom.vertex_counts.len]visibility.InstanceRange = @splat(.{});
         for (visible) |slot| {
             const chunk = &self.chunks.items[slot];
             for (&ranges, chunk.custom_ranges) |*range, r| range.include(r.first, r.end);
         }
-        for (ranges, [_]u32{ custom.slope_vertex_count, custom.adaptive_vertex_count }) |range, vertices| {
+        for (ranges, custom.vertex_counts) |range, vertices| {
             if (range.first >= range.end) continue;
             pass.draw(vertices, range.end - range.first, 0, range.first);
             triangles += @as(u64, vertices / 3) * (range.end - range.first);
@@ -680,22 +682,19 @@ test "custom uploads group formed and unformed geometry and reset after reversio
     }
     try std.testing.expect(grid.prepareCustomBlocks());
     try std.testing.expectEqual(@as(u32, 8), grid.custom_block_count);
-    try std.testing.expectEqual(@as(u32, 4), grid.custom_slope_count);
     for (grid.custom_upload.items, 0..) |record, i| {
-        try std.testing.expectEqual(@as(u32, @intFromBool(i >= 4)), record.adaptive);
+        try std.testing.expectEqual(@as(u32, @intFromBool(i >= 4)), @backingInt(record.kind));
         const x: u32 = @intFromFloat(record.local_origin[0]);
-        try std.testing.expectEqual(record.adaptive == 0, x % 2 == 1);
-        if (record.adaptive == 0) try std.testing.expectEqual(@as(f32, 0.75), record.high);
+        try std.testing.expectEqual(record.kind == .slope, x % 2 == 1);
+        if (record.kind == .slope) try std.testing.expectEqual(@as(f32, 0.75), record.high);
     }
     for (grid.chunks.items) |*chunk| for (chunk.custom_blocks.items) |*block| {
         block.shape = .adaptive;
     };
     grid.custom_dirty = true;
     try std.testing.expect(grid.prepareCustomBlocks());
-    try std.testing.expectEqual(@as(u32, 0), grid.custom_slope_count);
     try std.testing.expectEqual(@as(u32, 8), grid.custom_block_count);
     grid.clearChunks();
-    try std.testing.expectEqual(@as(u32, 0), grid.custom_slope_count);
     try std.testing.expect(grid.prepareCustomBlocks());
     try std.testing.expectEqual(@as(u32, 0), grid.custom_block_count);
 }
@@ -833,7 +832,7 @@ test "custom-only chunks retain whole instance batches across views and swap rem
             for (grid.custom_upload.items[call.first..][0..call.count], call.first..) |record, index| {
                 const slot = (index / 3) % grid.chunks.items.len;
                 try std.testing.expectEqual(grid.chunks.items[slot].chunk_origin[1], record.chunk_origin[1]);
-                try std.testing.expectEqual(shape, record.adaptive);
+                try std.testing.expectEqual(shape, @backingInt(record.kind));
             }
         }
     }
