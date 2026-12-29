@@ -77,6 +77,9 @@ pub const BlockType = enum(u8) {
     plain_concrete = 26,
     basket = 27,
     food_crate = 28,
+    // 29 is reserved for the basket in quarry records.
+    /// Stem or woody branch belonging to a living tree.
+    living_trunk = 30,
     custom = 255,
 
     pub fn occludesFaces(self: BlockType) bool {
@@ -150,9 +153,9 @@ pub const BlockType = enum(u8) {
         };
     }
 
-    /// These fixtures have collision/occupancy but never support other blocks.
+    /// Occupied cells that cannot support other blocks.
     pub fn providesNoStructuralSupport(self: BlockType) bool {
-        return self.requiresDirectFloor();
+        return self.requiresDirectFloor() or self == .living_trunk or self == .leaves;
     }
 
     pub fn isPlaceable(self: BlockType) bool {
@@ -222,6 +225,7 @@ pub const RenderMaterial = enum(u8) {
     custom = 255,
 
     pub fn fromBlock(block: BlockType) RenderMaterial {
+        if (block == .living_trunk) return .tree_trunk;
         return @fromBackingInt(@intCast(@backingInt(block)));
     }
 };
@@ -244,6 +248,7 @@ comptime {
     std.debug.assert(@sizeOf(GPU_BlockInfo) == 4);
     std.debug.assert(@offsetOf(GPU_BlockInfo, "block_type") == 3);
     for (@typeInfo(BlockType).@"enum".field_names, @typeInfo(BlockType).@"enum".field_values) |field_name, field_value| {
+        if (field_value == @backingInt(BlockType.living_trunk)) continue;
         std.debug.assert(@backingInt(@field(RenderMaterial, field_name)) == field_value);
     }
 }

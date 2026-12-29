@@ -124,6 +124,20 @@ test "column climate changes covered soil appearance without changing saved mate
     try std.testing.expectEqual(voxel.RenderMaterial.dirt, tops[6].block_type);
 }
 
+test "living wood and an adjacent placed log share the same opaque cube appearance" {
+    const allocator = std.testing.allocator;
+    var data = @import("./world_chunk_data.zig").WorldChunkData.initEmpty();
+    data.blocks[1][1][1] = .living_trunk;
+    data.blocks[1][1][2] = .tree_trunk;
+    var surface = try tryExtractChunkSurfaceData(allocator, .{ .blocks = &data }, @splat(.{}));
+    defer surface.deinit(allocator);
+    for (std.enums.values(voxel.Side)) |side| {
+        const faces = surface.blocks_grouped_by_side[@backingInt(side)].items;
+        try std.testing.expectEqual(@as(usize, if (side == .left or side == .right) 1 else 2), faces.len);
+        for (faces) |face| try std.testing.expectEqual(voxel.RenderMaterial.tree_trunk, face.block_type);
+    }
+}
+
 test "neighbor masks cull matching faces and retain real exterior surfaces" {
     const allocator = std.testing.allocator;
     const WorldChunkData = @import("./world_chunk_data.zig").WorldChunkData;

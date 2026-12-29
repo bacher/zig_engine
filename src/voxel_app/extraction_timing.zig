@@ -1,9 +1,11 @@
-//! Source-material timing shared by manual extraction and future quarry tasks.
+//! Timing for ordinary material extraction and whole-tree felling.
 const std = @import("std");
 const BlockType = @import("engine").voxel_chunk.BlockType;
 
 pub const base_player_seconds: f64 = 3;
 pub const npc_duration_multiplier: f64 = 3;
+pub const player_felling_seconds: f64 = 10;
+pub const npc_felling_seconds: f64 = npc_duration_multiplier * player_felling_seconds;
 
 /// Timing is independent of mining eligibility and describes the source before
 /// any yield conversion. Configuring a duration does not permit its removal.
@@ -16,7 +18,7 @@ pub fn speedModifier(material: BlockType) ?f64 {
         .tree_trunk, .rebar, .country_road_solid, .country_road_adaptive, .custom, .pallet, .toolbox, .cement, .coal, .basket, .food_crate => 1,
         .limestone => 2.0 / 3.0,
         .stone, .reinforced_concrete, .plain_concrete, .metal_ore => 0.5,
-        .none, .packed_dirt, .deeprock => null,
+        .none, .packed_dirt, .deeprock, .living_trunk => null,
     };
 }
 
@@ -28,6 +30,14 @@ pub fn playerSeconds(material: BlockType) ?f64 {
 pub fn npcSeconds(material: BlockType) ?f64 {
     const player_seconds = playerSeconds(material) orelse return null;
     return npc_duration_multiplier * player_seconds;
+}
+
+test "whole-tree felling has a separate duration from ordinary material extraction" {
+    try std.testing.expectEqual(@as(f64, 10), player_felling_seconds);
+    try std.testing.expectEqual(@as(f64, 30), npc_felling_seconds);
+    try std.testing.expectEqual(null, playerSeconds(.living_trunk));
+    try std.testing.expectEqual(null, npcSeconds(.living_trunk));
+    try std.testing.expect(BlockType.living_trunk.miningPolicy() == .forbidden);
 }
 
 test "source extraction timing defines player durations and three times slower NPC work" {

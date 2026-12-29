@@ -10113,7 +10113,7 @@ test "player extraction progress and edits use source material duration" {
 }
 
 test "player extraction immediately rejects known forbidden materials and consumes the press" {
-    for ([_]voxel_chunk_module.BlockType{.deeprock}) |material| {
+    for ([_]voxel_chunk_module.BlockType{ .deeprock, .living_trunk }) |material| {
         for ([_]player_interaction.Source{ .key, .mouse }) |source| {
             var fixture: StreamingTest = .{};
             fixture.init();
@@ -10123,7 +10123,7 @@ test "player extraction immediately rejects known forbidden materials and consum
             const target = StreamingTest.toolTarget();
             const coords, const local = world_module.splitBlockCoords(target);
             const data = game.world.?.getChunk(coords).?.content.blocks;
-            // Initialize the fixture directly: runtime edits cannot create or replace deeprock.
+            // Seed terrain independently of ordinary edits.
             data.blocks[local[2]][local[1]][local[0]] = material;
             game.block_interaction.press(source);
             game.updateBlockTool();

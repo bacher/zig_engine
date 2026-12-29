@@ -20,6 +20,7 @@ pub fn movementCollision(block: engine.voxel_chunk.BlockType) MovementCollision 
         .packed_dirt,
         .crushed_stone,
         .tree_trunk,
+        .living_trunk,
         .planks,
         .toolbox,
         .cement,

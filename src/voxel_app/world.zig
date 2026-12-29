@@ -2258,6 +2258,36 @@ test "foliage removal succeeds with no item and ordinary optimistic retirement" 
     try std.testing.expectEqual(BlockType.none, world.getChunk(.{ 0, 0, 0 }).?.content.getBlock(.{ 1, 2, 3 }));
 }
 
+test "ordinary and unchecked edits preserve living wood beside an extractable placed log" {
+    const a = std.testing.allocator;
+    var world = try World.init(a, &test_layout);
+    defer world.deinit();
+    const data = try a.create(WorldChunkData);
+    data.* = WorldChunkData.initEmpty();
+    data.blocks[3][2][1] = .living_trunk;
+    data.blocks[3][2][2] = .tree_trunk;
+    try world.insertChunk(.{ 0, 0, 0 }, WorldChunk.initBlocks(data));
+
+    const living = [3]u32{ 1, 2, 3 };
+    const empty = [3]u32{ 0, 2, 3 };
+    const removal = world.tryOperation(.{ .block = living, .action = .remove });
+    try std.testing.expectEqual(OperationStatus.constraint_violation, removal.status);
+    try std.testing.expectEqual(block_rules.Reason.mining_forbidden, removal.failure.?.reason);
+    try std.testing.expectEqual(null, removal.mined_type);
+    const placement = world.tryOperation(.{ .block = empty, .action = .{ .put = .living_trunk } });
+    try std.testing.expectEqual(OperationStatus.constraint_violation, placement.status);
+    try std.testing.expectEqual(block_rules.Reason.material_not_placeable, placement.failure.?.reason);
+    world.setBlockUnchecked(living, .none);
+    world.setBlockUnchecked(empty, .living_trunk);
+    try std.testing.expectEqual(BlockType.none, world.physicalBlock(empty).?);
+    try std.testing.expectEqual(@as(usize, 0), world.pending_operations.items.len);
+
+    const log_removal = world.tryOperation(.{ .block = .{ 2, 2, 3 }, .action = .remove });
+    try std.testing.expectEqual(OperationStatus.success, log_removal.status);
+    try std.testing.expectEqual(BlockType.tree_trunk, log_removal.mined_type.?);
+    try std.testing.expectEqual(BlockType.living_trunk, world.physicalBlock(living).?);
+}
+
 test "deeprock guards low-level material changes debug writes and optimistic replay" {
     const a = std.testing.allocator;
     var world = try World.init(a, &test_layout);

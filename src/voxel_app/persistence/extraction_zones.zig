@@ -745,8 +745,8 @@ test "extraction zone current schema rejects unsupported sources and older recor
     const wire = try a.dupe(u8, canonical);
     defer a.free(wire);
     const flags_index = header_size + zone_size + chunk_header_size + 2;
-    for ([_]u8{ @backingInt(BlockType.water), @backingInt(BlockType.leaves), @backingInt(BlockType.deeprock), @backingInt(BlockType.packed_dirt), @backingInt(BlockType.food_crate) }) |material| {
-        wire[flags_index] = material;
+    for ([_]BlockType{ .water, .leaves, .deeprock, .packed_dirt, .food_crate, .living_trunk }) |material| {
+        wire[flags_index] = @backingInt(material);
         try std.testing.expectError(error.InvalidExtractionZone, validate(wire, world_size, .{}));
         try std.testing.expectError(error.InvalidExtractionZone, decodeState(a, wire, world_size, .{}));
     }
