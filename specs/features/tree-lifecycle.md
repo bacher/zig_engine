@@ -65,7 +65,9 @@ below are initial playtest choices.
 - R4: Living trunks, branches, leaves and piles cannot provide structural support.
   The player can climb and stand on tree blocks and build beside them using
   independent supports. Protect the soil under a root and the floor under occupied
-  pile columns. Reject digging, quarry claims and edits that would remove that
+  pile columns. Treat existing quarry cells as air for support, even before
+  extraction, under [extraction R19](resource-extraction-zones.md). Reject
+  digging, quarry claims and edits that would remove that
   support or take occupied cells. Reject blueprint capture of living members and
   piles with an indicated conflict. A quarry or blueprint may use otherwise legal
   empty space under a crown. Ordinary placed logs retain their support, mining,
@@ -74,7 +76,8 @@ below are initial playtest choices.
   metadata together. A naturally generated adult uses the same record format,
   shape catalog and membership rules as a tree grown from a sapling. No growth
   timer is needed for either adult. Creating or opening a world never enumerates
-  or saves the whole forest. Flat terrain generates no trees and supports planting.
+  or saves the whole forest. Flat terrain generates no trees and supports planting
+  with supplied saplings. This feature grants no starting inventory.
 - R26: Each intersecting chunk can identify the tree by its canonical root, current
   shape ID and rotation even when the root chunk is absent. Repeated generation
   of untouched chunks from the same world inputs must yield matching blocks,
@@ -97,7 +100,9 @@ below are initial playtest choices.
   shape and quarter-turn deterministically from the world seed and canonical
   root (X, Y, Z). Use the same choice for preview and planting. Filter only by
   fixed world bounds. Replanting at the same root repeats the choice, regardless
-  of player, time, nearby obstacles or visit order. Persist it through growth.
+  of player, time, nearby obstacles or visit order. If no variant fits the finite
+  Y/Z bounds, reject both preview and placement and keep the sapling. Otherwise
+  persist the selected variant through growth.
   Warn about obstacles in the future shape, but allow planting and reserve
   only the current cell. Consume one sapling and clear grass beneath it on success.
   Prevent grass regrowth while covered.
@@ -121,7 +126,9 @@ below are initial playtest choices.
   is blocked, show the reason and highlight blocking cells. Keep the current shape,
   elapsed time and chosen variant. Retry on relevant changes and advance as soon
   as the last obstruction clears, without repeating the elapsed interval.
-  Taking a planted sapling with empty hands returns one sapling and clears its timer.
+  With empty hands, use a 0.5-second extraction hold to recover one sapling
+  and clear its timer. At commit verify the expected instance and sapling stage.
+  If either has changed, cancel without granting an item or cutting the new stage.
   Replanting starts fresh. A young tree is cut under R10 and yields two logs.
 
 ### Felling and collection
@@ -136,7 +143,8 @@ below are initial playtest choices.
   retain their single-block timings of 3 seconds for players and 9 for quarry NPCs.
 - R11: A young tree leaves two logs on one pallet at the root. For an adult,
   try a 2×1 base containing the root and one cardinal neighbor. Each pallet holds
-  at most six logs. Check level floor, headroom, player clearance and claims after
+  at most six logs. Require real floor outside quarry claims under both columns.
+  Check level floor, headroom, player clearance and claims after
   removing the tree. Try every direction and every feasible split before giving
   up on storing the full yield. Never reserve future pile space or modify neighbors.
   If no second column can accommodate the overflow, felling still succeeds.
@@ -384,7 +392,7 @@ below are initial playtest choices.
 - AC53: GIVEN a tree cut, its pile emptied and another tree planted at the same root WHEN recovering the journal and later reopening the compacted base THEN only the replacement instance survives.
 - AC54: GIVEN a format 29 base, an older journal or a generator version 1 descriptor WHEN opening the world THEN the incompatible input is rejected without migration.
 - AC55: GIVEN a saved chunk with malformed tree metadata WHEN loading it THEN the loader reports an error without substituting generated trees.
-- AC56: GIVEN a flat world WHEN a player plants its first sapling and it matures THEN its adult metadata uses the same schema as a generated adult.
+- AC56: GIVEN a flat test world and a player supplied with one sapling WHEN it is planted and matures THEN its adult metadata uses the same schema as a generated adult.
 - AC57: GIVEN an allocation failure while producing tree metadata WHEN a chunk request fails THEN no partial blocks or descriptors are published and a retry produces one consistent result.
 - AC58: GIVEN an untouched forest chunk WHEN viewed, evicted, saved and requested again THEN viewing creates no persistent override and the regenerated blocks and descriptors agree.
 - AC59: GIVEN a tree whose crown reaches an unloaded chunk WHEN felled and saved before the player visits that chunk THEN its first subsequent load shows neither leaves nor a stale tree reference.
@@ -421,6 +429,11 @@ below are initial playtest choices.
 - AC89: GIVEN eligible roots on a wrapped row WHEN the player selects the opposite starting corner THEN the start order reverses and is preserved after save/reopen.
 - AC90: GIVEN an unfunded first target WHEN a later target is affordable THEN work starts there and the skipped target regains priority on the next free slot once funded.
 - AC91: GIVEN two idle piles with sufficient demand WHEN each can send again THEN each may send one log immediately and neither may burst after waiting.
+- AC92: GIVEN eligible soil too close to a finite world edge for any adult variant WHEN previewing and attempting placement THEN both reject the location and the sapling stays in hand.
+- AC93: GIVEN a sapling that grows during a 0.5-second uprooting hold WHEN the request commits THEN the young tree survives and no item is granted.
+- AC94: GIVEN a replacement sapling at the same root WHEN an old uprooting request arrives THEN the replacement and its timer remain unchanged.
+- AC95: GIVEN intact soil inside an existing quarry and free space just above it WHEN planting is attempted THEN the support is rejected and the sapling stays in hand.
+- AC96: GIVEN only one neighboring pile location with floor inside an existing quarry WHEN the adult tree is cut THEN only the six-log root column remains and the quarry keeps its claim.
 
 ## Constraints
 
@@ -669,7 +682,7 @@ Paths below are relative to [src/voxel_app](../../src/voxel_app/) unless specifi
 ### API Changes
 
 Use ordinary craft and placement commands with a new recipe and material. Carry an
-expected instance on whole-tree actions and an expected pile ID on take. Add preview,
+expected instance and stage on tree actions and an expected pile ID on take. Add preview,
 confirm, Stop/Enable and cancel intents for cutting orders. Preview and confirm
 carry the full box and first corner. Reuse command deduplication and
 world-session guards. Return specific conflicts for blocked growth, protected floor,
@@ -714,8 +727,8 @@ needed to reconcile edits. Sending only descriptors over a future network is def
 ### Phase 2 — Player loop
 
 - [ ] T5: Add the sapling item, visuals, recipes, inventory codecs and warehouse handling (AC6–AC7).
-- [ ] T6: Implement planting, deadlines, blocked-growth feedback, wakeups and recovery (AC7–AC12, AC26, AC62–AC67, AC86).
-- [ ] T7: Commit whole-tree removal and create a withdrawal-only pile with protected floor (AC13–AC16, AC28, AC67–AC69, AC76, AC85).
+- [ ] T6: Implement planting, deadlines, blocked-growth feedback, wakeups and recovery (AC7–AC12, AC26, AC62–AC67, AC86, AC92–AC95).
+- [ ] T7: Commit whole-tree removal and create a withdrawal-only pile with protected floor (AC13–AC16, AC28, AC67–AC69, AC76, AC85, AC96).
 - [ ] T8: Render and target packed stock, reconcile takes and retire empty piles (AC15–AC17).
 - [ ] T16: Apply 10-second player and 30-second NPC felling times while retaining placed-log timings (AC47–AC50).
 
@@ -731,6 +744,6 @@ needed to reconcile edits. Sending only descriptors over a future network is def
 ### Validation
 
 - [ ] T14: Update affected specs, controls, generator and save format documentation with the approved behavior.
-- [ ] T-val: Run acceptance criteria verification for AC1–AC91. Include `zig build test-generation`,
+- [ ] T-val: Run acceptance criteria verification for AC1–AC96. Include `zig build test-generation`,
   `zig build test-world test-world-service test-food-payment test-direct-workbench test-regional-observation`,
   `zig build test`, a manual frame and pile walkthrough, and the forest workload above.
