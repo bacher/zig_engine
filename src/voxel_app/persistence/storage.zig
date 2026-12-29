@@ -22,11 +22,11 @@ fn validSnapshotGlobalSize(len: usize, limits: Limits) bool {
 fn validateGlobal(allocator: std.mem.Allocator, bytes: []const u8, dimensions: [3]u32) !format.GlobalSimulation {
     const time = try format.decodeGlobal(bytes);
     const simulation = try format.globalSimulation(bytes);
-    try validateGlobalSimulation(allocator, simulation, dimensions, time);
+    try validateGlobalSimulation(allocator, simulation, dimensions, time, false);
     return simulation;
 }
 
-fn validateGlobalSimulation(allocator: std.mem.Allocator, simulation: format.GlobalSimulation, dimensions: [3]u32, time: format.WorldTime) !void {
+fn validateGlobalSimulation(allocator: std.mem.Allocator, simulation: format.GlobalSimulation, dimensions: [3]u32, time: format.WorldTime, retain_simulation: bool) !void {
     try workbench_records.validate(simulation.workbenches, dimensions, time);
     var records: format.Reader = .{ .bytes = simulation.gatherer_records };
     var previous_id: u64 = 0;
@@ -39,7 +39,12 @@ fn validateGlobalSimulation(allocator: std.mem.Allocator, simulation: format.Glo
         previous_id = record.id;
     }
     if (simulation.piles.records.len != 0) try pile_records.validate(simulation.piles, try zoneWorldSize(dimensions), time);
-    if (simulation.growth.records.len != 0) try growth_records.validate(allocator, simulation.growth, try zoneWorldSize(dimensions), time);
+    if (simulation.growth.records.len != 0) {
+        const size = try zoneWorldSize(dimensions);
+        if (retain_simulation) {
+            try growth_records.validateRows(simulation.growth, size, time);
+        } else try growth_records.validate(allocator, simulation.growth, size, time);
+    }
 }
 
 pub const Limits = struct { max_chunks: usize = 1_000_000, max_segments: usize = 128, max_players_bytes: usize = 16 * 1024 * 1024, max_tree_global_bytes: usize = 64 * 1024 * 1024, max_pending_work: usize = 4096, blueprints: blueprint_records.Limits = .{}, warehouses: warehouse_records.Limits = .{}, zones: zone_records.Limits = .{} };
@@ -436,7 +441,7 @@ pub const Store = struct {
         const snapshot = if (retain) self.global else global_snapshot;
         if (!validSnapshotGlobalSize(snapshot.len, self.limits)) return error.Capacity;
         const simulation = try format.globalSimulation(snapshot);
-        try validateGlobalSimulation(self.allocator, simulation, self.dimensions, time);
+        try validateGlobalSimulation(self.allocator, simulation, self.dimensions, time, retain);
         if (!retain) {
             const prior = try format.globalSimulation(self.global);
             if (simulation.piles.next_id < prior.piles.next_id) return error.InvalidPileLifetime;

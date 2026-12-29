@@ -86,11 +86,8 @@ const Reader = struct {
 
 pub fn validate(allocator: std.mem.Allocator, saved: Snapshot, size: shapes.WorldCell, time: format.WorldTime) !void {
     const count = saved.records.len / record_size;
+    if (count <= 1) return validateRows(saved, size, time);
     var reader = Reader.init(saved);
-    if (count <= 1) {
-        _ = try reader.next(size, time);
-        return;
-    }
     const roots = try allocator.alloc(shapes.WorldCell, count);
     defer allocator.free(roots);
     for (roots) |*root| root.* = (try reader.next(size, time)).?.instance.root;
@@ -102,6 +99,13 @@ pub fn validate(allocator: std.mem.Allocator, saved: Snapshot, size: shapes.Worl
     for (roots[1..], roots[0 .. roots.len - 1]) |root, previous| {
         if (std.mem.eql(u32, &root, &previous)) return error.DuplicateTreeRoot;
     }
+}
+
+/// A clock-only commit retains the already validated rows byte for byte,
+/// but the timestamps still have to agree with the newly supplied clock.
+pub fn validateRows(saved: Snapshot, size: shapes.WorldCell, time: format.WorldTime) !void {
+    var reader = Reader.init(saved);
+    while (try reader.next(size, time) != null) {}
 }
 
 pub fn restore(allocator: std.mem.Allocator, saved: Snapshot, size: shapes.WorldCell, time: format.WorldTime) !growth.State {
