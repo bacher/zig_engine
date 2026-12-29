@@ -183,8 +183,8 @@ pub const Records = struct {
     }
 
     /// Evaluate cleanup against the pre-edit chunk record list and actual cell.
-    /// Include every outgoing instance in the edit so only surviving crowns can
-    /// keep leaves. An absent or replaced leaf requires no edit.
+    /// Include every outgoing instance intersecting this chunk so only surviving
+    /// crowns can keep leaves. An absent or replaced leaf requires no edit.
     pub fn shouldClearLeaf(self: *const Records, layout: *const WorldLayout, cell: shapes.WorldCell, actual: ?shapes.Role, outgoing: []const Instance) bool {
         if (actual != .leaf) return false;
         var had_outgoing_crown = false;
@@ -256,7 +256,7 @@ test "tree ownership resolves a remote branch and keeps root support separate" {
     try std.testing.expect(hit.instance().eql(generated.instance()));
     try std.testing.expectEqual(test_layout.encodeChunkId(0, 0, 0), hit.rootChunk(&test_layout));
     try std.testing.expectEqual(null, remote.memberAt(&test_layout, branch, null));
-    try std.testing.expectEqual(null, remote.memberAt(&test_layout, .{ 61, 34, 34 }, .trunk));
+    try std.testing.expectEqual(null, remote.memberAt(&test_layout, .{ 61, 28, 34 }, .trunk));
 
     const sapling = Record.planted(.{ .root = .{ 0, 31, 32 }, .variant = .{ .shape_id = .sapling, .quarter_turns = 0 } }, 1);
     var owner: Records = .{};
