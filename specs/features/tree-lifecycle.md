@@ -822,11 +822,13 @@ needed to reconcile edits. Sending only descriptors over a future network is def
 - [x] T11: Register every pile for pickup and reserve warehouse space through level six (AC17, AC22, AC24, AC32–AC36, AC41–AC42, AC45).
 - [x] T17: Share one departure deadline across warehouse and direct workbench routes and reserve bench demand atomically (AC79–AC84, AC91).
 - [x] T12: Publish worker counts and persistent striped frames with resubscription and culling (AC23, AC25, AC74–AC75).
-- [ ] T13: Capture and recover changed chunks and tree metadata with growth, piles, orders and in-flight obligations (AC24–AC27, AC35, AC37, AC39, AC49, AC52–AC53, AC58–AC60, AC72, AC81, AC84, AC89).
+- [x] T13: Capture and recover changed chunks and tree metadata with growth, piles, orders and in-flight obligations (AC24–AC27, AC35, AC37, AC39, AC49, AC52–AC53, AC58–AC60, AC72, AC81, AC84, AC89).
 
 ### Validation
 
-- [ ] T14: Update affected specs, controls, generator and save format documentation with the approved behavior.
-- [ ] T-val: Run acceptance criteria verification for AC1–AC96. Include `zig build test-generation`,
+- [x] T14: Update affected specs, controls, generator and save format documentation with the approved behavior.
+- [x] T-val: Run acceptance criteria verification for AC1–AC96. Include `zig build test-generation`,
   `zig build test-world test-world-service test-food-payment test-direct-workbench test-regional-observation`,
   `zig build test`, a manual frame and pile walkthrough, and the forest workload above.
+
+[Verification evidence](../../docs/validation/tree-lifecycle.md)

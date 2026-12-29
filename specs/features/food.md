@@ -124,6 +124,7 @@ rules and their implementation phases. [Acceptance evidence](../../docs/validati
   | Warehouse supply or departure, including construction pickup | Registered footprint × six levels, excluding the clearance halo |
   | Workbench production or outbound trip | Middle plank center |
   | Mining and hauling the yield | Entire designated quarry box |
+  | Lumberjack cut or departure from a log pile | Tree or pile root under the [tree lifecycle rules](tree-lifecycle.md#requirements) |
 
   This changes payment coverage only. Keep existing freight reach, endpoint selection
   and actual travel distance for established routes.

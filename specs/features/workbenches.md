@@ -167,7 +167,7 @@ dispatch rule in the warehouse-balancing feature apply to transfers between ware
   This leaves room for every missing ingredient regardless of arrival order.
   An enabled bench requests the ingredients for one next batch. For each ingredient,
   the amount still to order is `max(0, required - present - accepted_inbound)`.
-  Promises from workbenches and warehouses count toward the same order.
+  Promises from workbenches, warehouses and log piles count toward the same order.
   Recalculate as soon as a batch consumes its inputs, even while that batch is running.
   Manual deposits may use the remaining capacity within the limits above and count
   toward the next batch.
@@ -192,7 +192,8 @@ dispatch rule in the warehouse-balancing feature apply to transfers between ware
   a courier. Publish the batch exactly once, then release the bench for another start.
   No warehouse destination is required to release a batch into its own buffer.
 - **R9. Logistics and Stop.** While enabled, the input requests ingredients from eligible
-  workbenches and warehouses. Available output can serve nearby workbenches and construction
+  workbenches and warehouses. A bench requesting logs can also receive them from
+  [log piles](tree-lifecycle.md#felling-and-collection). Available output can serve nearby workbenches and construction
   sites or ship to a warehouse. Each inbound trip carries one block from the sender's
   pickup cell to the bench's input handover cell.
   Each accepted trip covers one unit of the corresponding ingredient demand. At dispatch, debit

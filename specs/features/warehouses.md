@@ -325,6 +325,10 @@ adds timed automatic matching, durable source deadlines and pair directions, sou
 stock allocation, and shared regional cargo publication. Observation remains separate from
 resource accounting; no client is required for dispatch or handover.
 
+[Log piles](tree-lifecycle.md#felling-and-collection) can supply enabled log warehouses
+up to six logs per active pallet. Each accepted trip reserves one slot and keeps its
+promise until handover, even if the source pile empties first.
+
 - R31: Reserve an aggregate quantity of destination capacity at successful delivery
   acceptance/departure, without assigning individual cargo cells. For an N-pallet warehouse
   with A active columns, present stock C, outstanding incoming reserved quantity I,

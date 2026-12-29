@@ -22743,6 +22743,19 @@ const LogPileDispatchTest = struct {
         try invocation.result;
     }
 
+    fn waitForTerrain(service: *WorldDataService, context: anytype, comptime apply: anytype) !void {
+        const deadline = persistence.now(service.io) + 10 * std.time.ns_per_s;
+        while (persistence.now(service.io) < deadline) {
+            onWorker(service, context, apply) catch |err| {
+                if (err != error.DependencyPending) return err;
+                try Io.sleep(service.io, .fromMilliseconds(1), .awake);
+                continue;
+            };
+            return;
+        }
+        return error.TestTreeTerrainTimeout;
+    }
+
     fn wait(service: *WorldDataService) !void {
         const Check = struct {
             fn apply(_: void, worker: *WorldDataService) !void {
@@ -23292,6 +23305,306 @@ test "log pile freight resumes paid trips and a live cooldown after reopening" {
     try f.reopen();
     check.phase = .reopened_settled;
     try check.invoke(f.service);
+}
+
+test "one save cut restores blocked growth, paid felling, a partial pile and its in-flight log" {
+    const Growth = TreeGrowthTransactionTest;
+    const Cut = LumberjackTest;
+    const due: world_clock.Time = .{ .milliseconds = 10 * std.time.ms_per_min };
+    const dispatch: world_clock.Time = .{ .milliseconds = due.milliseconds + 11_700 };
+    const saved: world_clock.Time = .{ .milliseconds = due.milliseconds + 12_000 };
+    const completion: world_clock.Time = .{ .milliseconds = due.milliseconds + 30_000 };
+    const Scenario = struct {
+        const adult = Cut.adult(.{ 25, 26, 64 }, .broad);
+        const young = tree_ownership.Record.planted(.{ .root = .{ 8, 33, 65 }, .variant = .{ .shape_id = .young, .quarter_turns = 0 } }, 2);
+
+        plant: tree_ownership.Instance = undefined,
+        wall: [3]u32 = undefined,
+        payer: warehouse_state.Identity = undefined,
+        receiver: warehouse_state.Identity = undefined,
+        order: tree_cut_orders.Id = undefined,
+        paid: tree_cut_orders.PaidCut = undefined,
+        pile: log_pile.Instance = undefined,
+        trip: warehouse_haul_jobs.Schedule = undefined,
+        landed: bool = false,
+        felled: bool = false,
+
+        fn seed(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            const adult_choice = tree_shapes.choosePlantedAdult(state.generator.seed(), Growth.position, service.layout.size_in_blocks).?;
+            self.wall = Growth.remoteLeaf(adult_choice, service.layout.size_in_blocks);
+            try WorkbenchTest.raw(state, Growth.floor, .{ .put = .grass });
+            try WorkbenchTest.raw(state, self.wall, .{ .put = .stone });
+            const planting = (try service.tryPlantTree(Growth.position, .{ .id = 1, .inventory_revision = 0 })).planted;
+            self.plant = planting.instance;
+            try TreeCutDiscoveryTest.seedTree(service, adult);
+        }
+
+        fn start(self: *@This(), service: *WorldDataService) !void {
+            const plant = service.worker_state.tree_growth.at(Growth.root).?;
+            if (!plant.waiting) return error.DependencyPending;
+            try std.testing.expectEqual(due, plant.due);
+            self.payer = try LogPileHaulTest.foodWarehouse(service, .{ 30, 28, 49 });
+            self.order = try service.confirmTreeCutOrder(TreeCutDiscoveryTest.single(adult.descriptor.root), &.{adult});
+        }
+
+        fn depart(self: *@This(), service: *WorldDataService) !void {
+            service.admitPendingClock();
+            try std.testing.expectEqual(dispatch, service.worker_state.time);
+            try TreeCutDiscoveryTest.seedTree(service, young);
+            const pile = (try service.tryFellTree(.{
+                .hit = young.descriptor.root,
+                .instance = young.instance(),
+                .variant = young.descriptor.variant,
+            })).record;
+            try std.testing.expectEqual(2, pile.stock);
+            self.pile = pile.identity;
+            self.receiver = try WorkbenchFreightTest.warehouse(service, .{ 14, 36, 64 }, .tree_trunk, .normal, 5);
+            self.trip = (try service.tryStartLogPileHaul(self.pile, self.receiver)).work.log_pile_haul;
+            try std.testing.expectEqual(dispatch.milliseconds, self.trip.dispatch_ms);
+            try std.testing.expect(self.trip.arrival_ms > saved.milliseconds);
+            try std.testing.expect(self.trip.arrival_ms < completion.milliseconds);
+        }
+
+        fn check(self: *@This(), service: *WorldDataService) !void {
+            service.admitPendingClock();
+            const state = &service.worker_state;
+            const warehouses = &state.warehouses;
+            const receiver = warehouses.records.get(self.receiver.id).?;
+            const plant = state.tree_growth.at(Growth.root).?;
+            if (!state.tree_growth.parked.contains(.{ .cell = self.wall })) return error.DependencyPending;
+            try std.testing.expectEqual(self.plant, plant.instance);
+            try std.testing.expectEqual(.sapling, plant.stage);
+            try std.testing.expectEqual(due, plant.due);
+            try std.testing.expect(plant.waiting);
+            try std.testing.expectEqual(.sapling, try Growth.material(service, Growth.root));
+            try std.testing.expectEqual(.stone, try Growth.material(service, self.wall));
+            try std.testing.expectEqual(0, service.clients.items.len);
+            try std.testing.expectEqual(null, service.players.get(1).?.inventory);
+            try std.testing.expectEqual(1, service.players.get(1).?.inventory_revision);
+            const spoiled: u32 = if (self.felled) food_items.units_lost_per_tick else 0;
+            const food = warehouses.records.get(self.payer.id).?.food_stock.project(.at(state.time));
+            try std.testing.expectEqual(500 - tree_cut_orders.food_cost - self.trip.food_cost - spoiled, food.units.count());
+            try std.testing.expectEqual(2, warehouses.delivery_state.next_id);
+            const pile = state.log_piles.get(self.pile.lifetime).?;
+            try std.testing.expectEqual(self.pile, pile.identity);
+            try std.testing.expectEqual(1, pile.stock);
+            try std.testing.expectEqual(dispatch.milliseconds + 1_000, pile.next_dispatch_ms);
+
+            if (self.landed) {
+                try std.testing.expectEqual(6, receiver.stock);
+                try std.testing.expectEqual(0, receiver.incoming);
+                try std.testing.expectEqual(0, receiver.obligations);
+                try std.testing.expectEqual(1, warehouses.delivery_state.retired_count);
+            } else {
+                try std.testing.expectEqual(saved, state.time);
+                try std.testing.expectEqual(5, receiver.stock);
+                try std.testing.expectEqual(1, receiver.incoming);
+                try std.testing.expectEqual(1, receiver.obligations);
+                try std.testing.expectEqual(self.trip, warehouses.delivery_state.records.get(1).?.work.log_pile_haul);
+            }
+            if (self.felled) {
+                try std.testing.expectEqual(.none, try Growth.material(service, adult.descriptor.root));
+                try std.testing.expectEqual(null, state.cut_orders.get(self.order));
+                const result = state.log_piles.get(self.pile.lifetime + 1).?;
+                try std.testing.expectEqual(adult.descriptor.root, result.identity.root);
+                try std.testing.expectEqual(6, result.stock);
+                try std.testing.expectEqual(2, state.log_piles.records.count());
+            } else {
+                try std.testing.expectEqual(.living_trunk, try Growth.material(service, adult.descriptor.root));
+                try std.testing.expectEqual(self.paid, state.cut_orders.nextPaid().?);
+                try std.testing.expectEqual(1, state.cut_orders.get(self.order).?.remaining());
+                try std.testing.expectEqual(1, state.log_piles.records.count());
+            }
+        }
+    };
+
+    const f = try PersistenceFixture.initWithFoodMode(.{}, true, &.{.{
+        .id = 1,
+        .feet = .{ 0, 0, 0 },
+        .yaw = 0,
+        .pitch = 0,
+        .inventory = Growth.sapling,
+    }}, .{}, false);
+    defer f.deinit();
+    const T = LogPileDispatchTest;
+    var scenario: Scenario = .{};
+    try T.onWorker(f.service, &scenario, Scenario.seed);
+    try f.service.advanceTo(due);
+    try T.waitForTerrain(f.service, &scenario, Scenario.start);
+    scenario.paid = (try Cut.wait(f.service, scenario.order, 1, 0, 0)).jobs[0];
+    try std.testing.expectEqual(completion, scenario.paid.timing.deadline);
+    try f.service.advanceTo(dispatch);
+    try T.onWorker(f.service, &scenario, Scenario.depart);
+    try f.service.advanceTo(saved);
+    try T.waitForTerrain(f.service, &scenario, Scenario.check);
+    try QuarryJobAuthorityTest.save(f);
+    try f.reopen();
+    try T.waitForTerrain(f.service, &scenario, Scenario.check);
+
+    try f.service.advanceTo(.{ .milliseconds = completion.milliseconds - 1 });
+    try T.wait(f.service);
+    scenario.landed = true;
+    try T.waitForTerrain(f.service, &scenario, Scenario.check);
+    try f.service.advanceTo(completion);
+    _ = try Cut.wait(f.service, scenario.order, 0, 0, 2);
+    scenario.felled = true;
+    try T.waitForTerrain(f.service, &scenario, Scenario.check);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    try T.waitForTerrain(f.service, &scenario, Scenario.check);
+}
+
+test "cutting snapshots leave new tree lifetimes and log pile freight independent through reopen" {
+    const T = LogPileDispatchTest;
+    const Cut = LumberjackTest;
+    const Growth = TreeGrowthTransactionTest;
+    const Scenario = struct {
+        const original = Cut.adult(.{ 127, 20, 64 }, .broad);
+        const assigned = Cut.adult(.{ 127, 38, 64 }, .compact);
+        const new_root: [3]u32 = .{ 126, 29, 64 };
+        const crossed_bounds: extraction_zone.Bounds = .{ .min = original.descriptor.root, .size = .{ 1, 19, 1 } };
+        const first_corner = original.descriptor.root[0..2].*;
+
+        old_pile: log_pile.Instance = undefined,
+        receiver_id: u64 = undefined,
+        payer_id: u64 = undefined,
+        order: tree_cut_orders.Id = undefined,
+        replacement: tree_growth.Record = undefined,
+        new_plant: tree_growth.Record = undefined,
+
+        fn seed(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            try TreeCutDiscoveryTest.seedTree(service, original);
+            try TreeCutDiscoveryTest.seedTree(service, assigned);
+            try WorkbenchTest.raw(state, .{ 0, 20, 63 }, .{ .put = .dirt });
+            try WorkbenchTest.raw(state, .{ new_root[0], new_root[1], new_root[2] - 1 }, .{ .put = .dirt });
+            const order = try service.confirmTreeCutOrder(TreeCutDiscoveryTest.single(original.descriptor.root), &.{original});
+            try std.testing.expectEqual(1, state.cut_orders.get(order).?.pending);
+            const felled = try service.tryFellTree(target(original));
+            self.old_pile = felled.record.identity;
+            try std.testing.expectEqual(.east, felled.record.neighbor.?);
+            try std.testing.expectEqual(9, felled.record.stock);
+            try std.testing.expectEqual(null, state.cut_orders.get(order));
+            try std.testing.expectEqual(null, state.cut_orders.nextPaid());
+
+            self.receiver_id = (try WorkbenchFreightTest.warehouse(service, .{ 4, 19, 64 }, .tree_trunk, .normal, 5)).id;
+            const payer = try WorkbenchFreightTest.warehouse(service, .{ 4, 26, 64 }, .food_crate, .normal, 0);
+            self.payer_id = payer.id;
+            try Cut.deposit(service, payer, 100);
+        }
+
+        fn target(record: tree_ownership.Record) tree_felling.Target {
+            return .{ .hit = record.descriptor.root, .instance = record.instance(), .variant = record.descriptor.variant };
+        }
+
+        fn replant(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            const pile = state.log_piles.get(self.old_pile.lifetime).?;
+            const deliveries = &state.warehouses.delivery_state;
+            try std.testing.expectEqual(2, deliveries.next_id);
+            const in_flight = deliveries.records.get(1).?;
+            try std.testing.expectEqual(.log_pile_haul, std.meta.activeTag(in_flight.work));
+            try std.testing.expectEqual(self.old_pile.root, in_flight.work.log_pile_haul.pickup);
+            try std.testing.expectEqual(100 - in_flight.work.log_pile_haul.food_cost, state.warehouses.records.get(self.payer_id).?.food_stock.units.count());
+            try std.testing.expectEqual(8, pile.stock);
+            const crossed = try service.confirmTreeCutOrder(.{ .bounds = crossed_bounds, .first = first_corner }, &.{assigned});
+            try std.testing.expect(service.setTreeCutOrderStopped(crossed, true));
+            try std.testing.expect(service.cancelTreeCutOrder(crossed));
+            try std.testing.expectEqual(pile, state.log_piles.get(self.old_pile.lifetime).?);
+            try std.testing.expectEqualDeep(in_flight, deliveries.records.get(1).?);
+            try std.testing.expectEqual(1, state.log_piles.records.count());
+            var combined_bounds = crossed_bounds;
+            combined_bounds.min[0] = 126;
+            combined_bounds.size[0] = 2;
+            self.order = try service.confirmTreeCutOrder(.{ .bounds = combined_bounds, .first = first_corner }, &.{assigned});
+
+            for (0..pile.stock) |_| _ = try LogPileSaveTest.take(service, self.old_pile, .manual);
+            try std.testing.expectEqual(null, state.log_piles.get(self.old_pile.lifetime));
+            try Growth.giveSapling(service, 1);
+            try Growth.giveSapling(service, 2);
+            self.replacement = (try service.tryPlantTree(.{ 127, 20, 64 }, .{ .id = 1, .inventory_revision = 0 })).planted;
+            self.new_plant = (try service.tryPlantTree(.{ new_root[0], new_root[1], new_root[2] }, .{ .id = 2, .inventory_revision = 0 })).planted;
+            try std.testing.expect(!original.instance().eql(self.replacement.instance));
+        }
+
+        fn check(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            const order = state.cut_orders.get(self.order).?;
+            try std.testing.expectEqual(1, order.remaining());
+            try std.testing.expectEqual(assigned.instance(), order.targets[0].instance);
+            try std.testing.expectEqual(null, state.cut_orders.claim(self.replacement.instance));
+            try std.testing.expectEqual(null, state.cut_orders.claim(self.new_plant.instance));
+            try std.testing.expectEqual(null, state.log_piles.get(self.old_pile.lifetime));
+            var reader: ReadContext = .{ .state = state, .allocator = service.allocator };
+            defer reader.deinit();
+            var chunks: [tree_ownership.max_intersecting_chunks]ChunkId = undefined;
+            for (tree_ownership.intersectingChunks(original.descriptor, service.layout, &chunks)) |id| {
+                const chunk = try reader.chunkAt(service.layout.decodeChunkId(id));
+                try std.testing.expectEqual(null, chunk.metadata.trees.find(original.instance()));
+            }
+            const root_chunk = try reader.chunkAt(world_module.splitBlockCoords(original.descriptor.root)[0]);
+            const restored = root_chunk.metadata.trees.find(self.replacement.instance).?;
+            const expected = if (state.time.milliseconds == 0) self.replacement.current() else tree_ownership.Record.planted(self.replacement.adultDescriptor(), self.replacement.instance.lifetime);
+            try std.testing.expectEqual(expected, restored);
+        }
+
+        fn grown(self: *@This(), service: *WorldDataService) !void {
+            if (service.worker_state.tree_growth.count() != 0) return error.DependencyPending;
+            try self.check(service);
+        }
+
+        fn waitYoung(self: *@This(), service: *WorldDataService) !void {
+            const growth = &service.worker_state.tree_growth;
+            if (growth.at(self.replacement.instance.root).?.stage != .young or growth.at(new_root).?.stage != .young) return error.DependencyPending;
+        }
+
+        fn harvestNew(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            const adult = tree_ownership.Record.planted(self.new_plant.adultDescriptor(), self.new_plant.instance.lifetime);
+            _ = try service.tryFellTree(target(adult));
+            const receiver = state.warehouses.records.get(self.receiver_id).?;
+            try std.testing.expectEqual(6, receiver.stock);
+            try T.warehouseAction(service, .{ .transfer = .{
+                .identity = receiver.identity,
+                .direction = .take,
+                .material = .tree_trunk,
+                .aim_cell = receiver.geometry.origin,
+            } });
+            try Cut.deposit(service, state.warehouses.records.get(self.payer_id).?.identity, 100);
+        }
+
+        fn dispatched(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            try std.testing.expectEqual(3, state.warehouses.delivery_state.next_id);
+            try std.testing.expectEqual(1, state.warehouses.delivery_state.retired_count);
+            const cargo = state.warehouses.delivery_state.records.get(2).?;
+            try std.testing.expectEqual(new_root, cargo.work.log_pile_haul.pickup);
+            try std.testing.expectEqual(1, state.cut_orders.get(self.order).?.pending);
+        }
+    };
+    const f = try Cut.init();
+    defer f.deinit();
+    var scenario: Scenario = .{};
+    try T.onWorker(f.service, &scenario, Scenario.seed);
+    try T.wait(f.service);
+    try T.onWorker(f.service, &scenario, Scenario.replant);
+    try QuarryJobAuthorityTest.save(f);
+    try std.testing.expect(f.store.base_sequence != f.store.sequence);
+    try f.reopen();
+    try T.waitForTerrain(f.service, &scenario, Scenario.check);
+
+    try f.service.advanceTo(.{ .milliseconds = tree_growth.Stage.sapling.durationMs() });
+    try T.waitForTerrain(f.service, &scenario, Scenario.waitYoung);
+    try f.service.advanceTo(.{ .milliseconds = tree_growth.Stage.sapling.durationMs() + tree_growth.Stage.young.durationMs() });
+    try T.waitForTerrain(f.service, &scenario, Scenario.grown);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try std.testing.expectEqual(f.store.sequence, f.store.base_sequence);
+    try f.reopen();
+    try T.waitForTerrain(f.service, &scenario, Scenario.grown);
+    try T.waitForTerrain(f.service, &scenario, Scenario.harvestNew);
+    try T.wait(f.service);
+    try T.onWorker(f.service, &scenario, Scenario.dispatched);
 }
 
 test "world clock rejects invalid absolute times before idle running or paused admission and saves remain usable" {

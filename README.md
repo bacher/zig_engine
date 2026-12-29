@@ -64,7 +64,7 @@ The subsystem documents describe the current implementation, extracted from exis
 | [Simulation open questions](docs/simulation-open-questions.md) | Resolved warehouse contracts, remaining simulation decisions, and feature-specific follow-ups. |
 | [Blueprint specification](specs/features/blueprints.md) | Capture/application, isolated and composed validation, five-neighbor assembly, and the 100×100×32 workload; see [implementation validation](docs/blueprints-validation.md). |
 | [Extraction zone specification](specs/features/resource-extraction-zones.md) | Quarry designation, automatic delivery, manual mining, streaming, and persistence. |
-| [Tree lifecycle specification](specs/features/tree-lifecycle.md) | Natural trees, planting, player felling and automatic log pickup, with planned NPC cutting orders. |
+| [Tree lifecycle specification](specs/features/tree-lifecycle.md) | Natural trees, planting, player felling, one-time NPC cutting orders and automatic log pickup. [Validation](docs/validation/tree-lifecycle.md) |
 | [Warehouse specification](specs/features/warehouses.md) | Pallet-storage behavior, implementation contracts, acceptance criteria, rendering choices and remaining validation. |
 | [Food specification](specs/features/food.md) | Gatherers, perishable stock, local NPC payment and food freight. See the [acceptance evidence](docs/validation/food.md) and [workload measurements](docs/food-workloads.md). |
 | [Direct workbench deliveries](specs/features/direct-workbench-deliveries.md) | Workbench output deliveries to nearby benches and construction sites, with warehouse fallback. [Acceptance evidence](docs/validation/direct-workbench-deliveries.md) · [Workload measurements](docs/validation/direct-delivery-workloads.md) |
@@ -118,8 +118,9 @@ to recover a sapling.
 
 With empty hands, hold extraction on a living trunk for 10 seconds to fell a young or
 adult tree. The logs collect at the root and, when there is room, on one adjacent column.
-Aim at a packed log and hold extraction to take one. Placed logs take three seconds
-to extract. [Tree lifecycle](specs/features/tree-lifecycle.md)
+Aim at a packed log and hold extraction to take one. Couriers can collect from every
+pile automatically for eligible workbenches and log warehouses. Placed logs take
+three seconds to extract. [Tree lifecycle](specs/features/tree-lifecycle.md)
 
 Press Tab in ordinary player control to craft the carried block. A log makes one block of
 planks or one sapling in 10 world seconds, or one toolbox in 20. One block of planks makes
@@ -148,6 +149,10 @@ eligible count. Escape backs out of review or cancels the draft. Shift+X also li
 cutting orders with remaining trees, working lumberjacks, and food waits. Stop prevents
 new starts, Enable resumes them, and Cancel order releases unstarted targets. Paid
 cuts finish in either case. [Tree lifecycle](specs/features/tree-lifecycle.md)
+
+Confirmed quarries have yellow striped frames and cutting orders have green striped
+frames during ordinary play. Stopped work has gray stripes. Quarry bounds remain after
+exhaustion, while cutting order frames disappear when the order completes or is canceled.
 
 Warehouses use a rectangular 1–5 by 1–5 pallet base on an eligible floor, with a clear one-block
 border and five empty cells above the pallet layer. Right-click a pallet within four metres
