@@ -7,6 +7,7 @@ const WorldLayout = @import("world_layout.zig").WorldLayout;
 const BindGroupLayouts = @import("bind_group_layouts.zig").BindGroupLayouts;
 const targets = @import("pipelines/_first_pass_color_targets.zig").first_pass_color_with_normals_targets;
 const food_container = @import("food_container.zig");
+const BlockType = @import("voxel/voxel_chunk.zig").BlockType;
 
 pub const Face = extern struct { local: [3]u32, material: u32, direction: u32 };
 pub const Instance = extern struct { local: [3]u32, material: u32 };
@@ -37,7 +38,7 @@ const color_source_group = 3;
 const shadow_source_group = 2;
 const vertex_counts = [category_count]u32{ 6, model_vertex_count, packaging_vertex_count, model_vertex_count, 6, food_container.vertex_count };
 const entry_points: [category_count][*:0]const u8 = batch_names;
-pub const geometry_shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/pallet_geometry.wgsl") ++ food_container.shader ++ @embedFile("shaders/packed_geometry.wgsl");
+pub const geometry_shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/pallet_geometry.wgsl") ++ @embedFile("shaders/voxel/sapling_geometry.wgsl") ++ food_container.shader ++ @embedFile("shaders/packed_geometry.wgsl");
 pub const color_shader = std.fmt.comptimePrint("const PACKED_SOURCE_GROUP = {d}u;\n", .{color_source_group}) ++ geometry_shader ++ @embedFile("shaders/packed_vs.wgsl") ++ @embedFile("shaders/color_space.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @import("shadow_cascades.zig").sampling_shader ++ @embedFile("shaders/packed_appearance.wgsl") ++ @embedFile("shaders/gbuffer.wgsl") ++ @embedFile("shaders/packed_fs.wgsl");
 pub const shadow_shader = std.fmt.comptimePrint("const PACKED_SOURCE_GROUP = {d}u;\n", .{shadow_source_group}) ++ geometry_shader ++ @embedFile("shaders/color_space.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/packed_appearance.wgsl") ++ @embedFile("shaders/packed_shadow.wgsl");
 
@@ -214,7 +215,10 @@ pub const Renderer = struct {
     pub fn upsertSource(self: *Renderer, gctx: *zgpu.GraphicsContext, id: u64, source: Source) !void {
         if (self.sources.get(id)) |old| if (old.revision == source.revision and @reduce(.And, old.chunk == source.chunk)) return;
         for (source.faces) |face| if (face.direction >= 6) return error.InvalidPackedFace;
-        for (source.models) |model| if (model.material != 14 and model.material != 23) return error.InvalidPackedModel;
+        for (source.models) |model| switch (model.material) {
+            @backingInt(BlockType.country_road_adaptive), @backingInt(BlockType.pallet), @backingInt(BlockType.sapling) => {},
+            else => return error.InvalidPackedModel,
+        };
         for (source.containers) |container| {
             const fill = container.material >> 8;
             if (fill == 0 or fill > 10 or container.material != food_container.materialWithFill(.food_crate, @intCast(fill))) return error.InvalidPackedContainer;

@@ -274,8 +274,7 @@ pub fn encodeStateAt(a: std.mem.Allocator, state: *const model.State, limits: Li
 
 fn readMaterial(reader: *format.Reader) !model.BlockType {
     const raw = try reader.int(u8);
-    if (!format.validBlockMaterial(raw)) return error.InvalidWarehouse;
-    const material: model.BlockType = @fromBackingInt(@intCast(raw));
+    const material = std.enums.fromInt(model.BlockType, raw) orelse return error.InvalidWarehouse;
     if (!material.canStoreInWarehouse()) return error.InvalidWarehouse;
     return material;
 }
@@ -1903,7 +1902,7 @@ test "construction streamed validation checks target claims within its exact scr
 
 test "warehouse codec raw resources and workbench materials preserve stock accepted cargo and destination promises" {
     const a = std.testing.allocator;
-    for ([_]model.BlockType{ .metal_ore, .limestone, .clay, .coal, .cement, .plain_concrete, .basket }) |material| {
+    for ([_]model.BlockType{ .metal_ore, .limestone, .clay, .coal, .cement, .plain_concrete, .basket, .sapling }) |material| {
         var state = model.State.init(7, .{ 128, 128, 128 });
         defer state.deinit(a);
         const first = try state.register(a, try model.Geometry.fromMinimum(state.world_size, .{ 10, 10, 31 }, .{ 1, 1 }), material);
@@ -1953,7 +1952,7 @@ test "warehouse codec material bytes accept only supported warehouse materials" 
         const bytes = [_]u8{@intCast(raw)};
         var reader: format.Reader = .{ .bytes = &bytes };
         switch (raw) {
-            2, 5, 6, 8...14, 16...19, 23...28 => try std.testing.expectEqual(raw, @backingInt(try readMaterial(&reader))),
+            2, 5, 6, 8...14, 16...19, 23...28, 31 => try std.testing.expectEqual(raw, @backingInt(try readMaterial(&reader))),
             else => try std.testing.expectError(error.InvalidWarehouse, readMaterial(&reader)),
         }
     }

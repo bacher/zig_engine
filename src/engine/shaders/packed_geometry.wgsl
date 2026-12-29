@@ -35,6 +35,10 @@ fn modelVertex(instance: u32, index: u32) -> PackedVertex {
         vertex = palletVertex(index);
         // Center the actual 1x1x0.2 model bounds in the cargo cell.
         vertex.position = vec4f(vec3f(0.5) + (vertex.position.xyz - vec3f(0.5, 0.5, 0.1)) * 0.9, 1.0);
+    } else if item.material == SAPLING_MATERIAL {
+        vertex = saplingVertex(min(index, SAPLING_VERTEX_COUNT - 1u));
+        vertex.position.z += 0.2;
+        if index >= SAPLING_VERTEX_COUNT { vertex.position = vec4f(0.0, 0.0, 0.0, 1.0); }
     } else {
         vertex = blockVertex(min(index, ADAPTIVE_VERTEX_COUNT - 1u), 14u);
         // Shared max-vertex template: unused adaptive triangles are degenerate.

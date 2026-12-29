@@ -50,6 +50,7 @@ fn materialColor(material_and_side: vec2u, sampled: vec4f, uv: vec2f) -> vec4f {
         }
         case 27u: { return vec4f(sampled.rgb * srgbToLinear(vec3f(1.25, 0.98, 0.63)), 1.0); }
         case 28u: { return vec4f(sampled.rgb * srgbToLinear(vec3f(0.94, 0.75, 0.57)), 1.0); }
+        case 31u: { return vec4f(srgbToLinear(vec3f(0.29, 0.62, 0.19)), 1.0); }
         // The food fill is a shader appearance, outside the 8-bit block IDs.
         case 256u: { return vec4f(srgbToLinear(vec3f(0.19, 0.59, 0.14)) * srgbToLinear(vec3f(0.84 + 0.22 * sampled.r)).r, 1.0); }
         case 21u: {

@@ -139,6 +139,7 @@ dispatch rule in the warehouse-balancing feature apply to transfers between ware
   | --- | --- | ---: | ---: | ---: |
   | 1 log | 2 planks | 10 s | 30 s | 50 |
   | 1 log | 1 toolbox | 10 s | 30 s | 50 |
+  | 1 log | 1 sapling | 10 s | 30 s | 50 |
   | 1 clay | 1 cement | 10 s | 30 s | 50 |
   | 3 crushed stone + 1 cement | 4 plain concrete | 60 s | 180 s | 200 |
   | 1 block of planks | 4 pallets | 10 s | 30 s | 50 |

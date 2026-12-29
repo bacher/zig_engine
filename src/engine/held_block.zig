@@ -14,12 +14,13 @@ const food_container = @import("food_container.zig");
 const display_color = @import("display_color.zig");
 const GPU_DisplaySettings = display_color.GPU_DisplaySettings;
 
-pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/pallet_geometry.wgsl") ++ food_container.shader ++ display_color.shader ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/held_block.wgsl");
+pub const shader = @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/pallet_geometry.wgsl") ++ @embedFile("shaders/voxel/sapling_geometry.wgsl") ++ food_container.shader ++ display_color.shader ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/held_block.wgsl");
 
 pub fn vertexCount(block: BlockType) u32 {
     return switch (block) {
         .pallet => 288,
         .basket, .food_crate => food_container.vertex_count,
+        .sapling => 4 * 36,
         .country_road_adaptive, .custom => @import("voxel/custom_block.zig").adaptive_vertex_count,
         else => 36,
     };

@@ -726,7 +726,7 @@ needed to reconcile edits. Sending only descriptors over a future network is def
 
 ### Phase 2 — Player loop
 
-- [ ] T5: Add the sapling item, visuals, recipes, inventory codecs and warehouse handling (AC6–AC7).
+- [x] T5: Add the sapling item, visuals, recipes, inventory codecs and warehouse handling (AC6 and the carried item for AC7).
 - [ ] T6: Implement planting, deadlines, blocked-growth feedback, wakeups and recovery (AC7–AC12, AC26, AC62–AC67, AC86, AC92–AC95).
 - [ ] T7: Commit whole-tree removal and create a withdrawal-only pile with protected floor (AC13–AC16, AC28, AC67–AC69, AC76, AC85, AC96).
 - [x] T8: Render and target packed stock, reconcile takes and retire empty piles (AC15–AC17).

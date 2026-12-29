@@ -33,12 +33,14 @@ pause independently of rendering. [Player interaction](../../src/voxel_app/playe
   | --- | --- | ---: |
   | Log (`tree_trunk`) | Planks (`planks`) | 10 s |
   | Log (`tree_trunk`) | Toolbox | 20 s |
+  | Log (`tree_trunk`) | Sapling | 10 s |
   | Planks (`planks`) | Pallet | 10 s |
   | Planks (`planks`) | Basket | 20 s |
   | Planks (`planks`) | Toolbox | 10 s |
 
   Placing a basket on real floor registers a gatherer's hut.
-  [Gathering rules](food.md#gathering)
+  Sapling planting follows separate tree lifecycle rules.
+  [Gathering rules](food.md#gathering) · [Tree lifecycle](tree-lifecycle.md#from-log-to-adult)
 
 - R2. A fresh `Tab` press in ordinary player control opens the crafting dialog for the carried
   material. With empty hands, show the action error `You need a block in your hands to craft.`

@@ -50,6 +50,7 @@ const Case = enum {
     crate_full_side,
     crate_low_side,
     crate_low_top,
+    sapling_front,
     shadow_pallet,
     shadow_front,
     shadow_inside,
@@ -372,6 +373,11 @@ fn checkOwned(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse, real
                 source.pallets = &.{pallet_item};
                 source.containers = &.{cargo.foodCrate(.{ 0, 0, 0 }, if (case == .crate_full_side) 10 else 1)};
             },
+            .sapling_front => {
+                const sapling = cargo.Instance{ .local = .{ 0, 0, 0 }, .material = 31 };
+                source.models = &.{sapling};
+                source.packaging = &.{sapling};
+            },
             .marker, .stopped_marker => {
                 source.pallets = &.{pallet_item};
                 source.markers = &.{.{ .local = .{ 0, 0, 0 }, .material = 2, .disabled = @intFromBool(case == .stopped_marker) }};
@@ -519,6 +525,9 @@ fn depthAt(data: []const u8, case: Case, x: f32, y: f32) f32 {
     return @bitCast(data[@as(usize, @backingInt(case)) * frame_bytes + color_bytes + pixel(x, y) * 4 ..][0..4].*);
 }
 fn inspect(data: []const u8, caster_depth_scale: f32) !void {
+    const sapling = colorAt(data, .sapling_front, 0.4, 0.85);
+    try std.testing.expect(sapling[1] > sapling[0] and sapling[1] > sapling[2]);
+    try std.testing.expectEqual(background, colorAt(data, .sapling_front, 0.15, 0.85));
     const full_side = colorAt(data, .crate_full_side, 0.5, 0.65);
     try std.testing.expect(full_side[1] > @as(u16, full_side[0]) * 2 and full_side[1] > @as(u16, full_side[2]) * 2);
     try std.testing.expectEqual(background, colorAt(data, .crate_low_side, 0.5, 0.65));

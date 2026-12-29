@@ -40,6 +40,8 @@ Each saved chunk includes an explicit tree descriptor list, which can be empty. 
 generates natural trees only for requested terrain. Viewing and evicting an untouched forest
 chunk creates no persistent override. A cut saves each affected chunk, including unloaded
 crown chunks, together with its new log pile and lifetime counter.
+Saplings use item ID 31 in player inventory, workbench output and paid batches,
+warehouse stock and freight.
 [Tree lifecycle](../specs/features/tree-lifecycle.md) ·
 [Tree save records](../specs/formats/world-persistence-v1.md#metadata-semantics-and-size-bounds)
 
