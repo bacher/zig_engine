@@ -1,4 +1,4 @@
-//! Camera-independent sources for warehouse cargo, workbench buffers and pallets.
+//! Camera-independent sources for warehouse cargo, workbench buffers, log piles and pallets.
 const std = @import("std");
 const engine = @import("engine");
 const renderer = engine.packed_renderer;
@@ -11,6 +11,7 @@ const workbench_client = @import("workbench_client.zig");
 const workbench = @import("workbench_registration.zig");
 const workbench_production = @import("workbench_production.zig");
 const food_presentation = @import("food_presentation.zig");
+const log_pile = @import("log_pile.zig");
 
 pub const Geometry = struct {
     faces: std.ArrayList(renderer.Face) = .empty,
@@ -81,12 +82,30 @@ pub fn buildReferences(allocator: std.mem.Allocator, cache: *const client.Cache,
     return build(allocator, cache, references, chunk, pallet_indices, extra_pallets, filter, null);
 }
 
-pub fn buildSources(allocator: std.mem.Allocator, warehouses: *const client.Cache, workbenches: *const workbench_client.Cache, source: *const Chunk, world_layout: *const engine.WorldLayout, id: ChunkId, extra_pallets: []const u16, filter: PalletFilter) !Geometry {
-    return build(allocator, warehouses, source.references.items, world_layout.decodeChunkId(id), source.pallets, extra_pallets, filter, .{
+pub fn buildSources(allocator: std.mem.Allocator, warehouses: *const client.Cache, workbenches: *const workbench_client.Cache, source: *const Chunk, world_layout: *const engine.WorldLayout, id: ChunkId, extra_pallets: []const u16, filter: PalletFilter, piles: []const log_pile.Record) !Geometry {
+    const chunk = world_layout.decodeChunkId(id);
+    var result = try build(allocator, warehouses, source.references.items, chunk, source.pallets, extra_pallets, filter, .{
         .cache = workbenches,
         .layout = world_layout,
         .references = source.workbenches.items,
     });
+    errdefer result.deinit(allocator);
+    for (piles) |pile| {
+        result.visited_objects += 1;
+        for (0..pile.stock) |slot| {
+            result.visited_slots += 1;
+            const cell = pile.slotAt(world_layout.size_in_blocks, @intCast(slot)).?;
+            if (!inChunk(cell, chunk)) continue;
+            for (std.enums.values(voxel.Side)) |side| {
+                const adjacent = @as(@Vector(3, i64), @intCast(@as(@Vector(3, u32), cell))) + @as(@Vector(3, i64), side.getOffset());
+                if (@import("block_coordinates.zig").fromStorage(world_layout, adjacent)) |neighbor| {
+                    if (pile.occupies(world_layout.size_in_blocks, neighbor)) continue;
+                }
+                try result.faces.append(allocator, .{ .local = toLocal(cell), .material = @backingInt(voxel.BlockType.tree_trunk), .direction = @backingInt(side) });
+            }
+        }
+    }
+    return result;
 }
 
 const WorkbenchSources = struct {
@@ -503,6 +522,34 @@ test "packed auxiliary sources retain latest tokens through surface block handof
     try std.testing.expectEqual(@as(usize, 0), cache.pallet_count);
 }
 
+test "log pile faces use exact packed slots across wrap and height seams" {
+    const allocator = std.testing.allocator;
+    const world_layout = try engine.WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const warehouses: client.Cache = .{};
+    const workbenches: workbench_client.Cache = .{};
+    const source: Chunk = .{ .subscription_id = 1, .pallet_revision = 0, .pallets = &.{} };
+    var pile: log_pile.Record = .{ .identity = .{ .root = .{ 0, 16, 31 }, .lifetime = 1 }, .neighbor = .west, .root_height = 5, .stock = 7 };
+    const root_upper = world_layout.encodeChunkCoords(.{ 0, 0, 1 });
+    const west_upper = world_layout.encodeChunkCoords(.{ 3, 0, 1 });
+    var before = try buildSources(allocator, &warehouses, &workbenches, &source, &world_layout, west_upper, &.{}, .{}, &.{pile});
+    defer before.deinit(allocator);
+    try std.testing.expectEqual(4, before.faces.items.len);
+    for (before.faces.items) |face| {
+        try std.testing.expectEqual([3]u32{ 31, 16, 0 }, face.local);
+        try std.testing.expectEqual(@backingInt(voxel.BlockType.tree_trunk), face.material);
+        try std.testing.expect(voxel.Side.getOffset(@fromBackingInt(@intCast(face.direction)))[0] != 1);
+        try std.testing.expect(voxel.Side.getOffset(@fromBackingInt(@intCast(face.direction)))[2] != -1);
+    }
+    try std.testing.expectEqual(0, before.pallets.items.len + before.markers.items.len);
+    _ = try pile.take(world_layout.size_in_blocks, pile.identity, .manual);
+    var empty = try buildSources(allocator, &warehouses, &workbenches, &source, &world_layout, west_upper, &.{}, .{}, &.{pile});
+    defer empty.deinit(allocator);
+    try std.testing.expectEqual(0, empty.bytes());
+    var exposed = try buildSources(allocator, &warehouses, &workbenches, &source, &world_layout, root_upper, &.{}, .{}, &.{pile});
+    defer exposed.deinit(allocator);
+    try std.testing.expectEqual(17, exposed.faces.items.len);
+}
+
 fn allocationSource(allocator: std.mem.Allocator) !void {
     var cache: Cache = .{};
     defer cache.deinit(allocator);
@@ -573,7 +620,7 @@ test "workbench packed sources render four mixed slots and release the original 
     const expected_faces = [_]usize{ 9, 9, 0 };
     const expected_pallets = [_]usize{ 0, 0, 1 };
     for (geometry_chunks, expected_faces, expected_pallets) |id, face_count, pallet_count| {
-        var source = try buildSources(allocator, &warehouses, &workbenches, packed_cache.chunks.getPtr(id).?, &world_layout, id, &.{}, .{});
+        var source = try buildSources(allocator, &warehouses, &workbenches, packed_cache.chunks.getPtr(id).?, &world_layout, id, &.{}, .{}, &.{});
         defer source.deinit(allocator);
         try std.testing.expectEqual(face_count, source.faces.items.len);
         try std.testing.expectEqual(pallet_count, source.pallets.items.len);

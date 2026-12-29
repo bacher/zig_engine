@@ -310,6 +310,10 @@ pub const ChunkResponse = struct {
     /// A present empty slice clears the source; null carries no replacement.
     pallet_visuals: ?[]const u16 = null,
     pallet_visual_revision: u64 = 0,
+    /// Current pile projection for this subscription. A present empty slice
+    /// clears retired claims and cargo independently of the terrain revision.
+    log_piles: ?[]const log_pile.Record = null,
+    log_pile_revision: u64 = 0,
     composition: ?construction_stream.ChunkComposition = null,
     composition_budget: ?*PublicationBudget = null,
     composition_bytes: usize = 0,
@@ -331,6 +335,7 @@ pub const ChunkResponse = struct {
         owned_zone.clearGatherers(allocator);
         owned_zone.clearExtraction(allocator);
         if (self.pallet_visuals) |cells| allocator.free(cells);
+        if (self.log_piles) |piles| allocator.free(piles);
         if (self.composition) |value| {
             var owned = value;
             owned.deinit(allocator);
@@ -438,6 +443,9 @@ const Subscription = struct {
     composition_pending: bool = true,
     /// Cleared only once this token's workbench snapshot belongs to a package.
     workbench_pending: bool = true,
+    /// Initial interest or a pile transition needs a projection. Keep this
+    /// pending until the matching token's package is queued.
+    log_piles_pending: bool = true,
     gatherer_pending: bool = true,
     gatherer_seen: bool = false,
     terrain_sent: ?u64 = null,
@@ -2538,11 +2546,7 @@ pub const WorldDataService = struct {
         // that an operation reply follows its observer notifications.
         for ([_]bool{ false, true }) |with_acknowledgment| {
             clients: for (self.clients.items) |client| {
-                var has_acknowledgment = false;
-                for (client.pending.responses.items) |response| {
-                    has_acknowledgment = has_acknowledgment or response.operation != null;
-                }
-                if (has_acknowledgment != with_acknowledgment) continue;
+                if (hasQueuedOperationReply(client) != with_acknowledgment) continue;
                 // A full publication budget still sends any prepared prefix;
                 // releasing that package wakes a fresh-state retry.
                 self.prepareConstructionPublication(client) catch |err| {
@@ -2621,7 +2625,7 @@ pub const WorldDataService = struct {
                 var discoveries = client.subscriptions.iterator();
                 while (discoveries.next()) |entry| {
                     const sub = entry.value_ptr;
-                    if (!sub.composition_pending and !sub.workbench_pending) continue;
+                    if (!sub.composition_pending and !sub.workbench_pending and !sub.log_piles_pending) continue;
                     const coords = self.layout.decodeChunkId(entry.key_ptr.*);
                     var found = false;
                     for (client.pending.responses.items) |response| if (response.subscription_id == sub.id and @reduce(.And, response.coords == coords)) {
@@ -2654,10 +2658,12 @@ pub const WorldDataService = struct {
                         continue;
                     }
                     const include_workbenches = self.workbenchDiscoveryPending(client, response);
+                    const include_log_piles = self.logPileDiscoveryPending(client, response);
                     const stale_workbenches = response.workbench_refs != null and (!include_workbenches or response.workbench_revision != self.workbench_discovery_revision);
-                    if (response.composition) |old| if (old.revision != self.construction_composition_revision or stale_workbenches) self.clearResponseComposition(response);
+                    const stale_log_piles = (response.log_piles != null) != include_log_piles or (include_log_piles and response.log_pile_revision != self.worker_state.log_piles.revision);
+                    if (response.composition) |old| if (old.revision != self.construction_composition_revision or stale_workbenches or stale_log_piles) self.clearResponseComposition(response);
                     if (self.zoneDeltaKeepsDiscovery(client, response)) continue;
-                    discovery_bytes += self.discoveryBytes(response.coords, self.discoveryZoneClaims(client, response).len, include_workbenches);
+                    discovery_bytes += self.discoveryBytes(response.coords, self.discoveryZoneClaims(client, response).len, include_workbenches, include_log_piles);
                 }
                 if (self.construction_publication_budget) |budget| if (discovery_bytes > budget.limit) {
                     self.status.construction_publication_blocked = true;
@@ -2699,6 +2705,11 @@ pub const WorldDataService = struct {
         return .{ .coords = coords, .subscription_id = token, .chunk_revision = chunk.chunk_revision, .surface_revision = self.worker_state.surfaceRevision(coords), .data = .{ .blocks = .{ .chunk = chunk } } };
     }
 
+    fn hasQueuedOperationReply(client: *const Client) bool {
+        for (client.pending.responses.items) |response| if (response.operation != null) return true;
+        return false;
+    }
+
     fn publishClientPackage(self: *WorldDataService, client: *Client, package: *ResponsePackage) !void {
         package.world_session = self.world_session;
         const replies = &client.responses;
@@ -2720,6 +2731,7 @@ pub const WorldDataService = struct {
             const sub = client.subscriptions.getPtr(id) orelse continue;
             if (sub.id != response.subscription_id) continue;
             if (response.workbench_refs != null) sub.workbench_pending = false;
+            if (response.log_piles != null) sub.log_piles_pending = false;
             if (response.gatherer_refs) |refs| if (response.gatherer_revision == self.gatherer_revision) {
                 sub.gatherer_pending = false;
                 sub.gatherer_seen = refs.len != 0;
@@ -2746,7 +2758,10 @@ pub const WorldDataService = struct {
         const pending = &client.pending.responses;
         const index = for (pending.items, 0..) |response, i| {
             if (response.extraction_zone) |update| if (update == .snapshot and response.operation == null) break i;
-        } else return self.flushWorkbenchDiscoveryPrefix(client);
+        } else {
+            if (try self.flushLogPilePrefix(client)) return;
+            return self.flushWorkbenchDiscoveryPrefix(client);
+        };
         const pair = pending.orderedRemove(index);
         const id = self.layout.encodeChunkCoords(pair.coords);
         const sub = client.subscriptions.getPtr(id).?;
@@ -2765,7 +2780,7 @@ pub const WorldDataService = struct {
         response.data.blocks.neighbors = try self.worker_state.tryNeighborBoundaries(self.allocator, pair.coords);
         try self.composeResponseFor(client, response);
         try self.publishClientPackage(client, &prefix);
-        sub.blocks_pending = false;
+        sub.blocks_pending = hasQueuedOperationReply(client);
         sub.boundaries_pending = false;
         // A fresh pair supersedes earlier payloads for this subscription,
         // including a raw response staged before the ownership handoff.
@@ -2787,6 +2802,86 @@ pub const WorldDataService = struct {
         wakeConstructionPublication(self);
     }
 
+    /// A pile can span more chunks than fit in one package. Certify one chunk
+    /// against current terrain and leave command outcomes in their original order.
+    fn flushLogPilePrefix(self: *WorldDataService, client: *Client) !bool {
+        const state = &self.worker_state;
+        const pending = &client.pending.responses;
+        const coords = for (pending.items) |response| {
+            const id = self.layout.encodeChunkCoords(response.coords);
+            const sub = client.subscriptions.get(id) orelse continue;
+            if (sub.id != response.subscription_id or !sub.log_piles_pending or state.log_piles.inChunk(@bitCast(response.coords)).len == 0) continue;
+            // A zone transfer has its own terrain pairing and publication path.
+            if (sub.mode == .blocks and state.zones.revisionAt(@bitCast(response.coords)) != sub.zone_sent) continue;
+            if (self.construction_publication_budget) |budget| {
+                if (self.discoveryBytes(response.coords, self.discoveryZoneClaims(client, &response).len, sub.workbench_pending, true) > budget.limit) continue;
+            }
+            break response.coords;
+        } else return false;
+        const id = self.layout.encodeChunkCoords(coords);
+        const sub = client.subscriptions.getPtr(id).?;
+        const revision = if (state.modified_chunks.get(id)) |chunk| chunk.chunk_revision else 0;
+        const send_terrain = sub.mode == .blocks and sub.terrain_sent != revision;
+        const staged_boundaries = for (pending.items) |response| {
+            if (response.subscription_id == sub.id and @reduce(.And, response.coords == coords) and response.data == .boundaries) break true;
+        } else false;
+        const send_boundaries = sub.mode == .blocks and (send_terrain or sub.boundaries_pending or staged_boundaries);
+
+        var prefix: ResponsePackage = .{ .world_session = self.world_session };
+        defer prefix.deinit(self.allocator);
+        try prefix.responses.ensureTotalCapacityPrecise(self.allocator, 1);
+        prefix.responses.appendAssumeCapacity(.{ .coords = coords, .subscription_id = sub.id, .chunk_revision = revision, .surface_revision = state.surfaceRevision(coords), .data = .acknowledgement });
+
+        self.clearStagedExtractionPublications(client);
+        for (pending.items) |*response| self.clearResponseComposition(response);
+        const response = &prefix.responses.items[0];
+        try self.composeResponseFor(client, response);
+        // Reserve the projection before copying dependency data. A held
+        // package can postpone this chunk across several executor turns.
+        if (send_boundaries) {
+            const boundaries = try state.tryNeighborBoundaries(self.allocator, coords);
+            if (send_terrain) {
+                const terrain = try state.tryLoadTerrainAt(self.allocator, coords);
+                response.data = .{ .blocks = .{ .chunk = terrain, .neighbors = boundaries } };
+                response.chunk_revision = terrain.chunk_revision;
+            } else response.data = .{ .boundaries = boundaries };
+        }
+        try self.publishClientPackage(client, &prefix);
+        // The client can replay pending edits onto this early image. Include
+        // a current image in the package that retires their outcomes, including
+        // when an edit in another chunk changes roads here.
+        if (send_terrain) sub.blocks_pending = hasQueuedOperationReply(client);
+        if (send_boundaries) sub.boundaries_pending = false;
+        sub.composition_pending = false;
+
+        var retained: usize = 0;
+        for (pending.items) |queued| {
+            const same_chunk = queued.subscription_id == sub.id and @reduce(.And, queued.coords == coords);
+            const superseded = switch (queued.data) {
+                .acknowledgement => queued.operation == null,
+                .blocks => send_terrain,
+                .boundaries => send_boundaries,
+                .surface, .unreachable_chunk => false,
+            };
+            var remaining = queued;
+            if (same_chunk and superseded) {
+                if (queued.operation == null and queued.gatherer_refs == null) {
+                    queued.deinit(self.allocator);
+                    continue;
+                }
+                // The chunk image is already in the prefix. Keep any outcome
+                // or independently owned gatherer payload in its queue slot.
+                if (queued.data == .blocks) queued.data.blocks.chunk.deinit(self.allocator);
+                remaining.data = .acknowledgement;
+            }
+            pending.items[retained] = remaining;
+            retained += 1;
+        }
+        pending.items.len = retained;
+        wakeConstructionPublication(self);
+        return true;
+    }
+
     /// Initial terrain, surfaces, and discovery updates can each span several
     /// chunks. Under byte pressure, send one independent chunk with its discovery.
     fn flushWorkbenchDiscoveryPrefix(self: *WorldDataService, client: *Client) !void {
@@ -2795,7 +2890,9 @@ pub const WorldDataService = struct {
             if (response.operation != null or response.extraction_zone != null or response.zone_modes_only) continue;
             const id = self.layout.encodeChunkCoords(response.coords);
             const sub = client.subscriptions.get(id) orelse continue;
-            if (sub.id != response.subscription_id or !sub.workbench_pending or self.workbenchRefCount(id) == 0) continue;
+            if (sub.id != response.subscription_id) continue;
+            const workbenches = sub.workbench_pending and self.workbenchRefCount(id) != 0;
+            if (!workbenches) continue;
             switch (response.data) {
                 .acknowledgement => {},
                 .blocks => if (sub.mode != .blocks or sub.terrain_sent != null) continue,
@@ -2806,7 +2903,7 @@ pub const WorldDataService = struct {
             // Its absence of an attached zone update does not prove independence.
             if (sub.mode == .blocks and self.worker_state.zones.revisionAt(@bitCast(response.coords)) != sub.zone_sent) continue;
             if (self.construction_publication_budget) |budget| {
-                if (self.discoveryBytes(response.coords, self.discoveryZoneClaims(client, &response).len, true) > budget.limit) continue;
+                if (self.discoveryBytes(response.coords, self.discoveryZoneClaims(client, &response).len, sub.workbench_pending, sub.log_piles_pending) > budget.limit) continue;
             }
             const independent = for (pending.items, 0..) |other, j| {
                 if (i != j and other.subscription_id == sub.id and @reduce(.And, other.coords == response.coords)) break false;
@@ -2819,7 +2916,7 @@ pub const WorldDataService = struct {
         const discovery = pending.orderedRemove(index);
         const id = self.layout.encodeChunkCoords(discovery.coords);
         const sub = client.subscriptions.getPtr(id).?;
-        const initial_terrain = discovery.data == .blocks;
+        const has_terrain = discovery.data == .blocks;
         self.clearStagedExtractionPublications(client);
         for (pending.items) |*remaining| self.clearResponseComposition(remaining);
 
@@ -2831,7 +2928,7 @@ pub const WorldDataService = struct {
         }
         const response = &prefix.responses.items[0];
         self.clearResponseComposition(response);
-        if (initial_terrain) {
+        if (has_terrain) {
             const state = &self.worker_state;
             const revision = if (state.modified_chunks.get(id)) |chunk| chunk.chunk_revision else 0;
             if (response.chunk_revision != revision) {
@@ -2844,8 +2941,8 @@ pub const WorldDataService = struct {
         }
         try self.composeResponseFor(client, response);
         try self.publishClientPackage(client, &prefix);
-        if (initial_terrain) {
-            sub.blocks_pending = false;
+        if (has_terrain) {
+            sub.blocks_pending = hasQueuedOperationReply(client);
             sub.boundaries_pending = false;
         }
         sub.composition_pending = false;
@@ -2886,7 +2983,7 @@ pub const WorldDataService = struct {
             const canonical: [3]u32 = @bitCast(coords);
             if (sub.mode != .blocks) {
                 const mode_revision = state.zones.modeRevisionAt(canonical);
-                if (sub.composition_pending or sub.workbench_pending or mode_revision == sub.zone_modes_sent) continue;
+                if (sub.composition_pending or sub.workbench_pending or sub.log_piles_pending or mode_revision == sub.zone_modes_sent) continue;
                 const claims = self.zoneClaims(coords);
                 try client.pending.responses.append(self.allocator, .{ .coords = coords, .subscription_id = sub.id, .zone_modes_revision = mode_revision, .zone_modes_only = true, .data = .acknowledgement });
                 errdefer {
@@ -2958,7 +3055,7 @@ pub const WorldDataService = struct {
             // Reserve only when a complete pair can fit after earlier packages
             // release their charges. Retrying a partial pair would wake itself.
             self.clearResponseComposition(response);
-            try self.reserveExtractionResponse(response, extraction_zone_stream.snapshotBytes(&state.zones, canonical), self.discoveryBytes(coords, 0, sub.workbench_pending));
+            try self.reserveExtractionResponse(response, extraction_zone_stream.snapshotBytes(&state.zones, canonical), self.discoveryBytes(coords, 0, sub.workbench_pending, sub.log_piles_pending));
             response.extraction_zone = .{ .snapshot = try extraction_zone_stream.snapshot(self.allocator, &state.zones, canonical, id, sub.id, raw.chunk_revision) };
             response.zone_cell_changes = raw.cell_changes;
         }
@@ -3002,6 +3099,9 @@ pub const WorldDataService = struct {
         response.zone_modes_revision = 0;
         if (response.pallet_visuals) |cells| self.allocator.free(cells);
         response.pallet_visuals = null;
+        if (response.log_piles) |piles| self.allocator.free(piles);
+        response.log_piles = null;
+        response.log_pile_revision = 0;
         if (response.composition) |*old| old.deinit(self.allocator);
         if (response.composition_budget) |budget| {
             budget.releaseBytes(response.composition_bytes);
@@ -3012,10 +3112,11 @@ pub const WorldDataService = struct {
         response.composition_bytes = 0;
     }
 
-    fn discoveryBytes(self: *const WorldDataService, coords: ChunkCoords, zone_count: usize, include_workbenches: bool) usize {
+    fn discoveryBytes(self: *const WorldDataService, coords: ChunkCoords, zone_count: usize, include_workbenches: bool, include_log_piles: bool) usize {
         const id = self.layout.encodeChunkCoords(coords);
         const warehouses = self.worker_state.warehouses.claims.chunkReferences(@bitCast(coords));
         var bytes = warehouses.len * @sizeOf(warehouse_stream.Reference) + zone_count * @sizeOf(extraction_zone_state.Record) + self.palletVisualCount(id) * @sizeOf(u16);
+        if (include_log_piles) bytes += self.worker_state.log_piles.inChunk(@bitCast(coords)).len * @sizeOf(log_pile.Record);
         if (include_workbenches) bytes += self.workbenchRefCount(id) * @sizeOf(workbench_stream.Snapshot);
         for (self.worker_state.blueprints.chunkInstances(id)) |instance_id| {
             const instance = self.worker_state.blueprints.instances.get(instance_id) orelse continue;
@@ -3035,6 +3136,11 @@ pub const WorldDataService = struct {
         return sub.id == response.subscription_id and sub.workbench_pending;
     }
 
+    fn logPileDiscoveryPending(self: *const WorldDataService, client: *const Client, response: *const ChunkResponse) bool {
+        const sub = client.subscriptions.get(self.layout.encodeChunkCoords(response.coords)) orelse return false;
+        return sub.id == response.subscription_id and sub.log_piles_pending;
+    }
+
     // Claims are immutable between baselines. An edit confined to zone cells
     // cannot change terrain pallets; zone pallets can only be removed. Keep
     // the installed discovery while both sources and construction interest agree.
@@ -3044,28 +3150,31 @@ pub const WorldDataService = struct {
         if (response.data != .acknowledgement or update != .delta) return false;
         const sub = client.subscriptions.get(update.delta.chunk_id) orelse return false;
         const zone = self.worker_state.zoneChunk(response.coords) orelse return false;
-        return sub.id == response.subscription_id and !sub.composition_pending and !sub.workbench_pending and sub.zone_pallets_sent == zone.pallet_indices.items.len;
+        return sub.id == response.subscription_id and !sub.composition_pending and !sub.workbench_pending and !sub.log_piles_pending and sub.zone_pallets_sent == zone.pallet_indices.items.len;
     }
 
     fn composeResponseFor(self: *WorldDataService, client: *const Client, response: *ChunkResponse) !void {
         if (self.zoneDeltaKeepsDiscovery(client, response)) return;
-        return self.composeResponseWithClaims(response, self.discoveryZoneClaims(client, response), self.workbenchDiscoveryPending(client, response));
+        return self.composeResponseWithClaims(response, self.discoveryZoneClaims(client, response), self.workbenchDiscoveryPending(client, response), self.logPileDiscoveryPending(client, response));
     }
 
     fn composeResponse(self: *WorldDataService, response: *ChunkResponse) !void {
-        return self.composeResponseWithClaims(response, self.zoneClaims(response.coords), true);
+        return self.composeResponseWithClaims(response, self.zoneClaims(response.coords), true, true);
     }
 
-    fn composeResponseWithClaims(self: *WorldDataService, response: *ChunkResponse, zone_claims: []const extraction_zone_state.Id, include_workbenches: bool) !void {
+    fn composeResponseWithClaims(self: *WorldDataService, response: *ChunkResponse, zone_claims: []const extraction_zone_state.Id, include_workbenches: bool, include_log_piles: bool) !void {
         const id = self.layout.encodeChunkCoords(response.coords);
         // A saved edited chunk must be resident before its auxiliary source can
         // be published. Natural terrain never contains player-built pallets.
         if (!self.requireBase(id)) return error.DependencyPending;
         const pallet_revision = if (self.worker_state.modified_chunks.get(id)) |chunk| chunk.chunk_revision else 0;
+        const log_pile_revision = self.worker_state.log_piles.revision;
         const zone_count = if (response.extraction_zone_refs) |refs| refs.len else 0;
         const has_workbenches = response.workbench_refs != null;
         const workbenches_current = has_workbenches == include_workbenches and (!has_workbenches or response.workbench_revision == self.workbench_discovery_revision);
-        if (response.composition) |old| if (old.revision == self.construction_composition_revision and response.warehouse_revision == self.warehouse_discovery_revision and workbenches_current and zone_count == zone_claims.len and response.pallet_visuals != null and response.pallet_visual_revision == pallet_revision) return;
+        const has_log_piles = response.log_piles != null;
+        const log_piles_current = has_log_piles == include_log_piles and (!has_log_piles or response.log_pile_revision == log_pile_revision);
+        if (response.composition) |old| if (old.revision == self.construction_composition_revision and response.warehouse_revision == self.warehouse_discovery_revision and workbenches_current and zone_count == zone_claims.len and response.pallet_visuals != null and response.pallet_visual_revision == pallet_revision and log_piles_current) return;
         var count: usize = 0;
         for (self.worker_state.blueprints.chunkInstances(id)) |instance_id| {
             const instance = self.worker_state.blueprints.instances.get(instance_id) orelse return error.UnknownConstruction;
@@ -3074,7 +3183,8 @@ pub const WorldDataService = struct {
         const warehouse_refs = self.worker_state.warehouses.claims.chunkReferences(.{ @intCast(response.coords[0]), @intCast(response.coords[1]), @intCast(response.coords[2]) });
         const workbench_count = if (include_workbenches) self.workbenchRefCount(id) else 0;
         const pallet_count = self.palletVisualCount(id);
-        const bytes = count * @sizeOf(construction_stream.SiteRef) + warehouse_refs.len * @sizeOf(warehouse_stream.Reference) + workbench_count * @sizeOf(workbench_stream.Snapshot) + zone_claims.len * @sizeOf(extraction_zone_state.Record) + pallet_count * @sizeOf(u16);
+        const pile_ids = if (include_log_piles) self.worker_state.log_piles.inChunk(@bitCast(response.coords)) else &.{};
+        const bytes = count * @sizeOf(construction_stream.SiteRef) + warehouse_refs.len * @sizeOf(warehouse_stream.Reference) + workbench_count * @sizeOf(workbench_stream.Snapshot) + zone_claims.len * @sizeOf(extraction_zone_state.Record) + pallet_count * @sizeOf(u16) + pile_ids.len * @sizeOf(log_pile.Record);
         if (self.construction_publication_budget) |budget| try budget.reserve(bytes);
         errdefer if (self.construction_publication_budget) |budget| budget.releaseBytes(bytes);
         const composition = try self.chunkComposition(id);
@@ -3105,6 +3215,14 @@ pub const WorldDataService = struct {
             }
         }
         std.debug.assert(index == pallets.len);
+        const piles: ?[]log_pile.Record = if (include_log_piles) projections: {
+            const records = try self.allocator.alloc(log_pile.Record, pile_ids.len);
+            for (pile_ids, records) |pile_id, *projection| {
+                projection.* = self.worker_state.log_piles.get(pile_id).?;
+                projection.next_dispatch_ms = 0;
+            }
+            break :projections records;
+        } else null;
         self.clearResponseComposition(response);
         response.extraction_zone_refs = zone_refs;
         response.zone_modes_revision = self.worker_state.zones.modeRevisionAt(@bitCast(response.coords));
@@ -3114,6 +3232,8 @@ pub const WorldDataService = struct {
         response.workbench_revision = self.workbench_discovery_revision;
         response.pallet_visuals = pallets;
         response.pallet_visual_revision = pallet_revision;
+        response.log_piles = piles;
+        response.log_pile_revision = if (piles != null) log_pile_revision else 0;
         response.composition = composition;
         if (self.construction_publication_budget) |budget| {
             budget.retain();
@@ -11104,6 +11224,7 @@ pub const WorldDataService = struct {
             }
         }
         const result = state.commitLogPile();
+        self.publishLogPileChange(&result);
         self.publishWorkbenchRegistrations(&benches);
         benches.commit(&state.workbenches, live);
         state.next_surface_revision = surface_revision;
@@ -11217,6 +11338,7 @@ pub const WorldDataService = struct {
         }
 
         state.log_piles.commitTake(live, change);
+        self.publishLogPileChange(&change);
         if (grass_chunk) |id| {
             const chunk = state.modified_chunks.getPtr(id).?;
             chunk.metadata.timed.scheduleAssumeCapacity(.{ .block = grass_index, .kind = .grow_grass, .due_tick = state.time.terrainTick() +| transformations.transformation_delay });
@@ -11229,6 +11351,17 @@ pub const WorldDataService = struct {
         recipient.commit(recipient.context, .tree_trunk);
         self.lifecycle.unsaved_work = true;
         return change;
+    }
+
+    fn publishLogPileChange(self: *WorldDataService, change: *const log_pile_state.Change) void {
+        // Views use the whole split to cull packed faces across chunk edges.
+        // Refresh every old claim chunk, even an empty one after withdrawal.
+        for (change.chunks.items()) |coords| {
+            const id = self.layout.encodeChunkCoords(@bitCast(coords));
+            for (self.clients.items) |client| {
+                if (client.subscriptions.getPtr(id)) |sub| sub.log_piles_pending = true;
+            }
+        }
     }
 
     fn blueprintDependencies(self: *WorldDataService, operation: BlockOperation) Dependencies {
@@ -16711,6 +16844,352 @@ test "log pile take at the capture time stays dirty after the held save commits"
     try T.invoke(.check_dirty, f.service);
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
     try std.testing.expectEqual(9, try T.savedStock(f));
+}
+
+test "log pile publication pairs felling with terrain and replaces seam claims after withdrawals and resubscribe" {
+    const T = TreeChunkSaveTest;
+    const Test = struct {
+        const root = T.tree.descriptor.root;
+        const root_coords: ChunkCoords = .{ 0, 0, 1 };
+        const west_coords: ChunkCoords = .{ 3, 0, 1 };
+        const unrelated: ChunkCoords = .{ 2, 2, 1 };
+
+        count: u8,
+        result: anyerror!void = {},
+
+        fn withdraw(service: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            for (0..self.count) |_| {
+                _ = LogPileSaveTest.take(service, .{ .root = root, .lifetime = 1 }, .manual) catch |err| {
+                    self.result = err;
+                    return;
+                };
+            }
+        }
+
+        fn take(service: *WorldDataService, count: u8) !void {
+            var action: @This() = .{ .count = count };
+            var call: QuarryWorkloadBenchmark.Call = .{ .context = &action, .run = withdraw };
+            QuarryWorkloadBenchmark.invoke(service, &call);
+            try action.result;
+        }
+
+        fn waitFor(client: *Client, token: u64, coords: ChunkCoords, revision: u64, stock: u8, expected_data: ?std.meta.Tag(@FieldType(ChunkResponse, "data"))) !void {
+            const io = std.testing.io;
+            const a = std.testing.allocator;
+            var replies: std.ArrayList(ChunkResponse) = .empty;
+            defer replies.deinit(a);
+            var seen_surface = false;
+            var seen_projection = false;
+            const deadline = persistence.now(io) + 10 * std.time.ns_per_s;
+            while (persistence.now(io) < deadline) {
+                client.takeResponses(&replies);
+                defer {
+                    for (replies.items) |response| response.deinit(a);
+                    replies.clearRetainingCapacity();
+                }
+                for (replies.items) |response| {
+                    const matches = response.subscription_id == token and std.meta.eql(coords, response.coords);
+                    if (matches and response.data == .surface) seen_surface = true;
+                    if (response.log_pile_revision != revision or response.log_piles == null) continue;
+                    if (revision != 0) try std.testing.expect(!std.meta.eql(unrelated, response.coords));
+                    if (!matches) continue;
+                    if (expected_data) |expected| if (response.data != expected and expected != .surface) continue;
+                    const records = response.log_piles.?;
+                    try std.testing.expectEqual(@as(usize, @intFromBool(stock != 0)), records.len);
+                    if (stock != 0) {
+                        try std.testing.expectEqualDeep(log_pile.Instance{ .root = root, .lifetime = 1 }, records[0].identity);
+                        try std.testing.expectEqual(stock, records[0].stock);
+                        try std.testing.expectEqual(log_pile.Direction.west, records[0].neighbor.?);
+                        try std.testing.expectEqual(0, records[0].next_dispatch_ms);
+                    }
+                    try std.testing.expectEqual(0, response.warehouse_refs.?.len);
+                    try std.testing.expectEqual(0, response.pallet_visuals.?.len);
+                    if (response.data == .blocks) {
+                        const image = response.data.blocks.chunk;
+                        _, const local = world_module.splitBlockCoords(root);
+                        const material = image.content.getBlock(local);
+                        try std.testing.expectEqual(if (revision == 0) rules.BlockType.living_trunk else .none, material);
+                        try std.testing.expectEqual(@as(usize, @intFromBool(revision == 0)), image.metadata.trees.entries.items.len);
+                    }
+                    seen_projection = true;
+                }
+                if (seen_projection and (expected_data != .surface or seen_surface)) return;
+                try Io.sleep(io, .fromMilliseconds(1), .awake);
+            }
+            return error.TestLogPilePublicationTimeout;
+        }
+    };
+
+    const f = try PersistenceFixture.initConfigured(.{}, false, &.{}, .{}, true, true);
+    defer f.deinit();
+    try (T{ .action = .seed }).invoke(f.service);
+    const near = try f.service.createClient();
+    const far = try f.service.createClient();
+    const near_token = near.requestChunks(.{ 0, 0 }, 1, 2);
+    var far_token = far.requestChunksInMode(.{ 3, 0 }, 1, 2, .surface);
+    const unrelated_token = far.requestChunksInMode(.{ 2, 2 }, 1, 2, .surface);
+    try Test.waitFor(far, unrelated_token, Test.unrelated, 0, 0, .surface);
+    // Request a fresh surface baseline after draining the unrelated one.
+    far.evictChunk(f.layout.encodeChunkCoords(Test.west_coords), far_token);
+    far_token = far.requestChunksInMode(.{ 3, 0 }, 1, 2, .surface);
+    try Test.waitFor(far, far_token, Test.west_coords, 0, 0, .surface);
+    try Test.waitFor(near, near_token, Test.root_coords, 0, 0, .blocks);
+    try T.fallibleCut(f.service, .fell);
+    try Test.waitFor(near, near_token, Test.root_coords, 1, 9, .blocks);
+    try Test.waitFor(far, far_token, Test.west_coords, 1, 9, null);
+    try Test.take(f.service, 1);
+    try Test.waitFor(near, near_token, Test.root_coords, 2, 8, .acknowledgement);
+    try Test.waitFor(far, far_token, Test.west_coords, 2, 8, .acknowledgement);
+    far.evictChunk(f.layout.encodeChunkCoords(Test.west_coords), far_token);
+    far_token = far.requestChunksInMode(.{ 3, 0 }, 1, 2, .surface);
+    try Test.waitFor(far, far_token, Test.west_coords, 2, 8, .surface);
+    try Test.take(f.service, 3);
+    try Test.waitFor(near, near_token, Test.root_coords, 5, 5, .acknowledgement);
+    try Test.waitFor(far, far_token, Test.west_coords, 5, 0, null);
+    try Test.take(f.service, 5);
+    try Test.waitFor(near, near_token, Test.root_coords, 10, 0, .blocks);
+}
+
+test "log pile publication leaves room for terrain acknowledgements and boundaries within a one chunk budget" {
+    const T = TreeChunkSaveTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const f = try PersistenceFixture.initConfigured(.{ .construction_publication_bytes = @sizeOf(log_pile.Record) }, false, &.{}, .{}, true, true);
+    defer f.deinit();
+    try (T{ .action = .seed }).invoke(f.service);
+    const viewer = try f.service.createClient();
+    const tokens = [_]u64{ viewer.requestChunks(.{ 0, 0 }, 1, 2), viewer.requestChunks(.{ 3, 0 }, 1, 2) };
+    var replies: std.ArrayList(ChunkResponse) = .empty;
+    defer replies.deinit(a);
+    for (0..2) |revision| {
+        var received: [2]bool = @splat(false);
+        const deadline = persistence.now(io) + 10 * std.time.ns_per_s;
+        while (!(received[0] and received[1]) and persistence.now(io) < deadline) {
+            viewer.takeResponses(&replies);
+            defer {
+                for (replies.items) |response| response.deinit(a);
+                replies.clearRetainingCapacity();
+            }
+            for (replies.items) |response| {
+                if (response.data != .blocks or response.log_pile_revision != revision or response.log_piles == null) continue;
+                for (tokens, &received) |token, *seen| if (response.subscription_id == token) {
+                    try std.testing.expectEqual(revision, response.log_piles.?.len);
+                    if (revision == 1) try std.testing.expectEqual(9, response.log_piles.?[0].stock);
+                    seen.* = true;
+                };
+            }
+            try Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        try std.testing.expectEqual([2]bool{ true, true }, received);
+        if (revision == 0) try T.fallibleCut(f.service, .fell);
+    }
+
+    // The same viewer gets the operation reply for the root chunk and a
+    // boundary update for its wrapped neighbor in the same publication.
+    const request = try viewer.trySubmitOperation(.{ .block = .{ 0, 4, 40 }, .action = .remove });
+    const editor = try f.service.createClient();
+    for ([_]enum { origin, observer }{ .origin, .observer }) |kind| {
+        if (kind == .observer) {
+            // One admitted batch edits below both observed chunks. Neither
+            // updated boundary needs another copy of the installed pile.
+            _ = try editor.trySubmitOperations(&.{
+                .{ .block = .{ 8, 4, 31 }, .action = .remove },
+                .{ .block = .{ 119, 4, 31 }, .action = .remove },
+            });
+        }
+        var received: [2]bool = @splat(false);
+        const deadline = persistence.now(io) + 3 * std.time.ns_per_s;
+        while (!(received[0] and received[1]) and persistence.now(io) < deadline) {
+            viewer.takeResponses(&replies);
+            defer {
+                for (replies.items) |response| response.deinit(a);
+                replies.clearRetainingCapacity();
+            }
+            for (replies.items) |response| {
+                if (response.operation) |op| {
+                    if (kind != .origin or op.request_id != request) continue;
+                    try std.testing.expectEqual(.success, op.status);
+                    try std.testing.expectEqual(tokens[0], response.subscription_id);
+                    try std.testing.expectEqual(null, response.log_piles);
+                    received[0] = true;
+                    continue;
+                }
+                if (response.data != .boundaries) continue;
+                for (tokens, &received, 0..) |token, *seen, i| if (response.subscription_id == token and (kind == .observer or i == 1)) {
+                    try std.testing.expectEqual(null, response.log_piles);
+                    seen.* = true;
+                };
+            }
+            try Io.sleep(io, .fromMilliseconds(1), .awake);
+        }
+        try std.testing.expectEqual([2]bool{ true, true }, received);
+    }
+}
+
+test "log pile publication reconciles fresh seam projections and queued edit replies under budget pressure" {
+    const T = TreeChunkSaveTest;
+    const Check = struct {
+        const io = std.testing.io;
+        const a = std.testing.allocator;
+        const root = T.tree.descriptor.root;
+        const seam: [2]ChunkCoords = .{ .{ 0, 0, 1 }, .{ 3, 0, 1 } };
+        const replacement: rules.BlockType = .limestone;
+
+        viewer: *Client,
+        same_turn: bool = false,
+        first_chunk: ?usize = null,
+        request: ?u64 = null,
+        saw_held_edit: bool = false,
+        result: anyerror!void = {},
+
+        fn withdraw(service: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = LogPileSaveTest.take(service, .{ .root = root, .lifetime = 1 }, .manual) catch |err| {
+                self.result = err;
+                return;
+            };
+            if (self.same_turn) {
+                // Both edits need raw snapshots as well as the new projection.
+                // Keep their acknowledgements ordered across the capacity split.
+                for ([_][3]u32{ .{ 0, 5, 40 }, .{ 127, 7, 40 } }, 100..) |block, request_id| {
+                    service.processAdmitted(.{ .operation = .{ .client = self.viewer, .request_id = request_id, .operation = .{ .block = block, .action = .remove } } });
+                }
+            }
+            service.flushPackages();
+            if (!self.same_turn) {
+                // Exercise the chunk that will be selected for the early
+                // prefix, regardless of subscription map iteration order.
+                self.first_chunk = first: for (self.viewer.pending.responses.items) |response| {
+                    if (response.data != .acknowledgement or response.operation != null) continue;
+                    for (seam, 0..) |coords, i| {
+                        if (@reduce(.And, response.coords == coords)) break :first i;
+                    }
+                } else null;
+            }
+        }
+
+        fn inspectHeld(service: *WorldDataService, raw: *anyopaque) void {
+            _ = service;
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var discovery: [2]bool = @splat(false);
+            var boundary = false;
+            var operation = false;
+            for (self.viewer.pending.responses.items) |response| {
+                if (response.operation) |result| {
+                    if (self.request == result.request_id and result.status == .success) operation = true;
+                } else if (response.data == .acknowledgement) {
+                    for (seam, &discovery) |coords, *seen| if (@reduce(.And, coords == response.coords)) {
+                        seen.* = true;
+                    };
+                } else if (response.data == .boundaries and @reduce(.And, response.coords == seam[1 - self.first_chunk.?])) boundary = true;
+            }
+            self.saw_held_edit = discovery[0] and discovery[1] and operation and boundary;
+        }
+
+        fn waitFor(viewer: *Client, replica: *world_module.World, tokens: [2]u64, revision: u64, stock: u8, requests: []const u64, required_boundary: ?usize) !void {
+            var packages: std.ArrayList(ResponsePackage) = .empty;
+            defer packages.deinit(a);
+            var seen: [2]bool = @splat(false);
+            var next_request: usize = 0;
+            var saw_boundary = required_boundary == null;
+            const deadline = persistence.now(io) + 3 * std.time.ns_per_s;
+            while (persistence.now(io) < deadline) {
+                viewer.takePackages(&packages);
+                defer {
+                    for (packages.items) |*package| package.deinit(a);
+                    packages.clearRetainingCapacity();
+                }
+                for (packages.items) |*package| {
+                    for (package.responses.items) |response| if (response.log_piles) |records| {
+                        const id = replica.layout.encodeChunkCoords(response.coords);
+                        _ = try replica.installLogPiles(id, response.subscription_id.?, response.log_pile_revision, records);
+                    };
+                    // Match Game.applyPackage's acknowledgement and replay order.
+                    for (package.responses.items) |response| if (response.operation) |operation| {
+                        try std.testing.expect(next_request < requests.len);
+                        try std.testing.expectEqual(requests[next_request], operation.request_id);
+                        try std.testing.expectEqual(.success, operation.status);
+                        replica.acknowledgeOperationResult(operation.request_id, operation.status);
+                        next_request += 1;
+                    };
+                    for (package.responses.items) |*response| {
+                        if (response.log_pile_revision == revision and response.log_piles != null) {
+                            try std.testing.expectEqual(1, response.log_piles.?.len);
+                            try std.testing.expectEqual(stock, response.log_piles.?[0].stock);
+                            for (tokens, &seen, 0..) |token, *have, index| if (response.subscription_id == token) {
+                                have.* = true;
+                                if (required_boundary == index and response.data == .boundaries) saw_boundary = true;
+                            };
+                        }
+                        if (response.data == .blocks) {
+                            try replica.insertStreamedTerrain(response.coords, &response.data.blocks.chunk, response.subscription_id.?, response.chunk_revision, response.extraction_zone);
+                            response.data = .acknowledgement;
+                        }
+                    }
+                }
+                if (seen[0] and seen[1] and saw_boundary and next_request == requests.len) return;
+                try Io.sleep(io, .fromMilliseconds(1), .awake);
+            }
+            return error.TestLogPilePublicationTimeout;
+        }
+    };
+
+    const f = try PersistenceFixture.initConfigured(.{ .construction_publication_bytes = @sizeOf(log_pile.Record) }, false, &.{}, .{}, true, true);
+    defer f.deinit();
+    var replica = try world_module.World.init(Check.a, &f.layout);
+    defer replica.deinit();
+    try (T{ .action = .seed }).invoke(f.service);
+    try T.fallibleCut(f.service, .fell);
+    const viewer = try f.service.createClient();
+    const tokens = [_]u64{ viewer.requestChunks(.{ 0, 0 }, 1, 2), viewer.requestChunks(.{ 3, 0 }, 1, 2) };
+    try Check.waitFor(viewer, &replica, tokens, 1, 9, &.{}, null);
+
+    const holder = try f.service.createClient();
+    const holder_token = holder.requestChunks(.{ 0, 0 }, 1, 2);
+    var held: std.ArrayList(ChunkResponse) = .empty;
+    defer deinitResponses(&held);
+    const deadline = persistence.now(Check.io) + 3 * std.time.ns_per_s;
+    while (held.items.len == 0 and persistence.now(Check.io) < deadline) {
+        holder.takeResponses(&held);
+        if (held.items.len == 0) try Io.sleep(Check.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expectEqual(1, held.items.len);
+    try std.testing.expectEqual(@sizeOf(log_pile.Record), held.items[0].composition_bytes);
+    // The in-flight package owns the budget after the holder loses interest.
+    holder.evictChunk(f.layout.encodeChunkCoords(Check.seam[0]), holder_token);
+
+    var caught: Check = .{ .viewer = viewer };
+    var take: QuarryWorkloadBenchmark.Call = .{ .context = &caught, .run = Check.withdraw };
+    QuarryWorkloadBenchmark.invoke(f.service, &take);
+    try caught.result;
+    const first_chunk = caught.first_chunk orelse return error.TestLogPilePublicationTimeout;
+    const cell: [3]u32 = .{ if (first_chunk == 0) 0 else 127, 4, 40 };
+    const removal: BlockOperation = .{ .block = cell, .action = .remove };
+    try std.testing.expectEqual(.success, replica.tryOperation(removal).status);
+    const request = try viewer.trySubmitOperation(removal);
+    replica.pending_operations.items[0].request_id = request;
+    caught.request = request;
+    const edit_deadline = persistence.now(Check.io) + 3 * std.time.ns_per_s;
+    while (!caught.saw_held_edit and persistence.now(Check.io) < edit_deadline) {
+        var inspect: QuarryWorkloadBenchmark.Call = .{ .context = &caught, .run = Check.inspectHeld };
+        QuarryWorkloadBenchmark.invoke(f.service, &inspect);
+        if (!caught.saw_held_edit) try Io.sleep(Check.io, .fromMilliseconds(1), .awake);
+    }
+    try std.testing.expect(caught.saw_held_edit);
+    // The optimistic removal would hide this newer block if it replayed after
+    // the early image and was acknowledged without a final terrain snapshot.
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(holder, .{ .block = cell, .action = .{ .put = Check.replacement } }));
+    held.pop().?.deinit(Check.a);
+    try Check.waitFor(viewer, &replica, tokens, 2, 8, &.{request}, 1 - first_chunk);
+    try std.testing.expectEqual(0, replica.pending_operations.items.len);
+    try std.testing.expectEqual(Check.replacement, replica.physicalBlock(cell).?);
+
+    var same_turn: Check = .{ .viewer = viewer, .same_turn = true };
+    var update: QuarryWorkloadBenchmark.Call = .{ .context = &same_turn, .run = Check.withdraw };
+    QuarryWorkloadBenchmark.invoke(f.service, &update);
+    try same_turn.result;
+    try Check.waitFor(viewer, &replica, tokens, 3, 7, &.{ 100, 101 }, null);
 }
 
 test "tree support protects a cold saved root above a quarry and ordinary terrain edit" {

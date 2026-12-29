@@ -56,6 +56,8 @@ pub const Hit = struct {
     placement: ?[3]u32,
     distance: f64,
     planned: bool = false,
+    log_pile: ?@import("log_pile.zig").Instance = null,
+    living_trunk: ?@import("tree_felling.zig").Target = null,
 
     pub fn terrainTarget(self: Hit, layout: *const engine.WorldLayout, position: Position, mode: Mode, max_reach: f64) ?[3]u32 {
         const block = switch (mode) {
@@ -137,7 +139,8 @@ fn castInternal(world: *const World, position: Position, direction: Position, pl
                     else => false,
                 };
                 const workbench_occupancy = world.workbenchOccupancy(block);
-                const cargo = warehouse_cargo or workbench_occupancy == .cargo;
+                const pile = world.logPileAt(block);
+                const cargo = warehouse_cargo or workbench_occupancy == .cargo or pile != null;
                 const display_pallet = workbench_occupancy == .pallet;
                 const physical_solid = cargo or display_pallet or try world.isBlockSolid(block);
                 if (planned_targets and !physical_solid and world.blueprints.targetAt(block) != null) {
@@ -169,7 +172,7 @@ fn castInternal(world: *const World, position: Position, direction: Position, pl
                         if (hit_step) |normal| {
                             placement = coordinates.fromStorage(world.layout, cell - normal);
                         }
-                        return .{ .block = block, .placement = placement, .distance = hit_distance };
+                        return .{ .block = block, .placement = placement, .distance = hit_distance, .log_pile = pile, .living_trunk = if (cargo) null else world.livingTrunkAt(block) };
                     }
                 }
             }
