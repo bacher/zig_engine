@@ -23,6 +23,7 @@ comptime {
 const BlockType = engine.voxel_chunk.BlockType;
 pub const trunk_material: u8 = @backingInt(BlockType.living_trunk);
 pub const leaf_material: u8 = @backingInt(BlockType.leaves);
+pub const sapling_material: u8 = @backingInt(BlockType.sapling);
 
 pub fn payloadSize(count: usize) format.Error!usize {
     if (count > max_records) return error.InvalidMetadata;
@@ -76,7 +77,7 @@ pub fn decode(allocator: std.mem.Allocator, bytes: []const u8) ![]ownership.Reco
     return records;
 }
 
-pub fn validate(reader: *format.Reader, blocks: []const u8, dimensions: [3]u32, id: u32, tree_block_count: usize) format.Error!void {
+pub fn validate(reader: *format.Reader, blocks: []const u8, dimensions: [3]u32, id: u32, tree_block_count: usize, next_tree_lifetime: ?u64) format.Error!void {
     const count = try countRecords(reader);
     if (count == 0) {
         if (tree_block_count != 0) return error.InvalidMetadata;
@@ -89,6 +90,7 @@ pub fn validate(reader: *format.Reader, blocks: []const u8, dimensions: [3]u32, 
     var previous: ?ownership.Record = null;
     for (0..count) |_| {
         const record = try readRecord(reader);
+        if (next_tree_lifetime) |next| if (record.lifetime >= next) return error.InvalidMetadata;
         if (previous) |prior| if (!rootLess({}, prior, record)) return error.InvalidMetadata;
         previous = record;
         const support = record.supportCell() orelse return error.InvalidMetadata;
@@ -103,13 +105,12 @@ pub fn validate(reader: *format.Reader, blocks: []const u8, dimensions: [3]u32, 
         while (true) {
             const cell = transformations.index(hit.local);
             switch (hit.role) {
-                .trunk => {
-                    if (blocks[cell] != trunk_material or claimed.isSet(cell)) return error.InvalidMetadata;
+                .trunk, .sapling => {
+                    const expected = if (hit.role == .trunk) trunk_material else sapling_material;
+                    if (blocks[cell] != expected or claimed.isSet(cell)) return error.InvalidMetadata;
                     claimed.set(cell);
                 },
                 .leaf => if (blocks[cell] == leaf_material) claimed.set(cell),
-                // The sapling block material is introduced with planting.
-                .sapling => return error.InvalidMetadata,
             }
             hit = intersection.next() orelse break;
         }

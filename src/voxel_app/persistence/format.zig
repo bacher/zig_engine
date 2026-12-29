@@ -8,6 +8,7 @@ const gatherers = @import("gatherers.zig");
 const gatherer_state = @import("../gatherer_state.zig");
 const log_piles = @import("log_piles.zig");
 const trees = @import("trees.zig");
+const tree_growth = @import("tree_growth.zig");
 const TreeRecord = @import("../tree_ownership.zig").Record;
 pub const WorldTime = @import("../world_clock.zig").Time;
 // Version 30 requires a tree section in every saved chunk and enables log piles.
@@ -98,6 +99,7 @@ const FoodChunkContext = struct {
 const MetadataContext = struct {
     food: FoodChunkContext = .{},
     chunk_id: u32 = 0,
+    next_tree_lifetime: ?u64 = null,
 };
 pub const FoodRow = struct { cell: u16, placed: food.PlacedCrate };
 pub const food_chunk_stride = 2 + food_codec.placed_item_size;
@@ -113,10 +115,10 @@ fn validateMetadataAt(blocks: []const u8, metadata: []const u8, dimensions: [3]u
     var tree_blocks: usize = 0;
     var earliest: ?WorldTime = null;
     for (blocks) |b| {
-        if (!validBlockMaterial(b)) return error.InvalidFormat;
+        if (!validBlockMaterial(b) and b != trees.sapling_material) return error.InvalidFormat;
         if (b == 255) custom_count += 1;
         if (b == 28) crate_count += 1;
-        if (b == trees.trunk_material or b == trees.leaf_material) tree_blocks += 1;
+        if (b == trees.trunk_material or b == trees.leaf_material or b == trees.sapling_material) tree_blocks += 1;
     }
     var found_custom = false;
     var previous: u16 = 0;
@@ -181,7 +183,7 @@ fn validateMetadataAt(blocks: []const u8, metadata: []const u8, dimensions: [3]u
                 }
                 crate_count = 0;
             },
-            trees.kind => try trees.validate(&payload, blocks, dimensions, context.chunk_id, tree_blocks),
+            trees.kind => try trees.validate(&payload, blocks, dimensions, context.chunk_id, tree_blocks, context.next_tree_lifetime),
             else => unreachable,
         }
         try payload.done();
@@ -253,11 +255,19 @@ pub const ChunkCodec = struct {
     }
 
     pub fn validateAt(self: ChunkCodec, uuid: Uuid, bytes: []const u8, captured_tick: food.Tick) Error!?WorldTime {
+        return self.validateSnapshot(uuid, bytes, captured_tick, null);
+    }
+
+    pub fn validateSnapshot(self: ChunkCodec, uuid: Uuid, bytes: []const u8, captured_tick: food.Tick, next_tree_lifetime: ?u64) Error!?WorldTime {
         const parts = try chunkParts(uuid, bytes);
         try validateChunkId(parts.id, self.dimensions);
         var blocks: [cell_count]u8 = undefined;
         try expand(parts, &blocks);
-        return validateMetadataAt(&blocks, parts.metadata, self.dimensions, .{ .chunk_id = parts.id, .food = .{ .revision = parts.revision, .captured_tick = captured_tick } });
+        return validateMetadataAt(&blocks, parts.metadata, self.dimensions, .{
+            .chunk_id = parts.id,
+            .food = .{ .revision = parts.revision, .captured_tick = captured_tick },
+            .next_tree_lifetime = next_tree_lifetime,
+        });
     }
 
     pub fn decode(self: ChunkCodec, allocator: std.mem.Allocator, uuid: Uuid, bytes: []const u8) !Chunk {
@@ -342,6 +352,7 @@ pub const GlobalSimulation = struct {
     gatherer_records: []const u8 = &.{},
     next_gatherer: u64 = 1,
     piles: log_piles.Snapshot = .{},
+    growth: tree_growth.Snapshot = .{},
 };
 
 pub fn globalSimulation(bytes: []const u8) Error!GlobalSimulation {
@@ -379,6 +390,10 @@ pub fn globalSimulation(bytes: []const u8) Error!GlobalSimulation {
                         log_piles.kind => {
                             if (version != log_piles.version) return error.UnsupportedVersion;
                             simulation.piles = try log_piles.snapshot(section);
+                        },
+                        tree_growth.kind => {
+                            if (version != tree_growth.version) return error.UnsupportedVersion;
+                            simulation.growth = try tree_growth.snapshot(section);
                         },
                         else => return error.UnsupportedVersion,
                     }
@@ -956,7 +971,7 @@ test "natural materials persist as blocks while foliage and deeprock remain outs
     for ([_]u8{ 15, 20 }) |material| {
         try std.testing.expectError(error.InvalidFormat, encodePlayer(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = material }));
     }
-    for ([_]u8{ 21, 22, 29, 31, 254 }) |material| {
+    for ([_]u8{ 21, 22, 29, 254 }) |material| {
         blocks[0] = material;
         try std.testing.expectError(error.InvalidFormat, (ChunkCodec{ .dimensions = .{ 4, 4, 4 } }).encode(allocator, uuid, .{ .id = 1, .revision = 3, .is_unreachable = false, .blocks = &blocks, .metadata = &empty_metadata }));
     }
@@ -1005,7 +1020,7 @@ fn treeChunkFixture(records: []const TreeRecord) [cell_count]u8 {
                 blocks[index(cell.local)] = trees.leaf_material;
             },
             .trunk => blocks[index(cell.local)] = trees.trunk_material,
-            .sapling => unreachable,
+            .sapling => blocks[index(cell.local)] = trees.sapling_material,
         };
     }
     return blocks;
@@ -1111,7 +1126,7 @@ test "tree chunk codec rejects malformed records, geometry and living occupancy"
     blocks[branch] = 9;
     try checkInvalidTreeChunk(chunk, error.InvalidMetadata);
     blocks[branch] = trees.trunk_material;
-    for ([_]u8{ trees.trunk_material, trees.leaf_material }) |material| {
+    for ([_]u8{ trees.trunk_material, trees.leaf_material, trees.sapling_material }) |material| {
         blocks[0] = material;
         try checkInvalidTreeChunk(chunk, error.InvalidMetadata);
         blocks[0] = 0;
@@ -1137,6 +1152,44 @@ test "tree chunk codec rejects malformed records, geometry and living occupancy"
     chunk.blocks = &air;
     chunk.id = tree_test_layout.encodeChunkId(1, 1, 1);
     try checkInvalidTreeChunk(chunk, error.InvalidMetadata);
+}
+
+test "tree chunk codec accepts a planted sapling in a leaf hole and verifies its cell and soil" {
+    const a = std.testing.allocator;
+    const index = @import("../block_transformations.zig").index;
+    const sapling = TreeRecord.planted(.{ .root = .{ 63, 15, 35 }, .variant = .{ .shape_id = .sapling, .quarter_turns = 3 } }, 2);
+    const records = [_]TreeRecord{ tree_test_record, sapling };
+    const root = index(.{ 31, 15, 3 });
+    const floor = index(.{ 31, 15, 2 });
+    const hole = index(.{ 30, 15, 3 });
+    var blocks = treeChunkFixture(&records);
+    try std.testing.expectEqual(.leaf, tree_test_record.descriptor.roleAt(tree_test_layout.size_in_blocks, 63, 15, 35).?);
+    try std.testing.expectEqual(trees.sapling_material, blocks[root]);
+    try std.testing.expect(!validBlockMaterial(trees.sapling_material));
+    blocks[floor] = 2;
+    blocks[hole] = 0;
+    const metadata = try encodeMetadata(a, .{ .tree_records = &records });
+    defer a.free(metadata);
+    const view: ChunkView = .{
+        .id = tree_test_layout.encodeChunkCoords(tree_test_coords),
+        .revision = 1,
+        .is_unreachable = false,
+        .blocks = &blocks,
+        .metadata = metadata,
+    };
+    const bytes = try tree_test_codec.encode(a, tree_test_uuid, view);
+    defer a.free(bytes);
+    var decoded = try tree_test_codec.decode(a, tree_test_uuid, bytes);
+    defer decoded.deinit(a);
+    try std.testing.expectEqualSlices(u8, &blocks, decoded.blocks);
+    var restored = try tree_test_codec.decodeMetadata(a, decoded.view());
+    defer restored.deinit(a);
+    try std.testing.expectEqualDeep(&records, restored.tree_records);
+    blocks[root] = trees.leaf_material;
+    try checkInvalidTreeChunk(view, error.InvalidMetadata);
+    blocks[root] = trees.sapling_material;
+    blocks[floor] = 3;
+    try checkInvalidTreeChunk(view, error.InvalidMetadata);
 }
 
 test "tree chunk codec requires an explicit empty image" {

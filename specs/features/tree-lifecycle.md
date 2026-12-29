@@ -679,7 +679,30 @@ Paths below are relative to [src/voxel_app](../../src/voxel_app/) unless specifi
 | Cut order | ID, inclusive wrapped XYZ box, first corner, mode, ordered pending target identities and active cuts keyed by target with paid starts and deadlines. Derive the limit from X and Y and active count from jobs. |
 | Cargo | Paid delivery with durable pickup position, warehouse slot or workbench input reservation and arrival time, independent of pile lifetime. |
 
+Only immature planted trees occupy growth state. The worker reserves one
+timer slot per accepted planting, with scheduling ordered by world deadline.
+The new stage starts its full interval at the commit that writes its shape.
+Maturity, uprooting and felling release the timer. The world retains one
+monotonic next lifetime for all planted trees, including trees already retired.
+
+After testing both masks, the worker can park due growth on one observed
+blocker. Use a canonical cell for terrain or claims, a canonical body cell
+for player occupancy, and the requested chunk for missing data. The committed
+cell or claim change, body exit, or read completion must notify the matching
+dependency in the authority. A notification queues all current waiters for
+bounded processing. The next attempt tests both masks again and can park on
+any blocker that remains. Targeting can retest the masks to show all current
+blockers. A restored waiting tree gets one attempt to rebuild its dependency.
+[Growth state](../../src/voxel_app/tree_growth.zig)
+
 ### API Changes
+
+The authority prepares planting capacity before spending inventory or writing
+terrain. Commit the prepared schedule, inventory and chunk edits in the same
+worker turn. A due attempt prepares its successor only after validating the
+terrain, claims and player occupancy. Commit the successor with every changed
+chunk. Uprooting and felling retire immature schedules by expected lifetime
+and stage. Check physical chunks before committing any action.
 
 Use ordinary craft and placement commands with a new recipe and material. Carry an
 expected instance and stage on tree actions and an expected pile ID on take. Add preview,
