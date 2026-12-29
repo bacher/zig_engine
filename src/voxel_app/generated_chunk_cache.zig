@@ -30,7 +30,8 @@ pub const Cache = struct {
 
     /// Takes ownership only on true. A disabled cache returns false. On error,
     /// the input and every existing entry retain their original ownership.
-    /// Inputs must be generated values without allocated mutation metadata.
+    /// Generated tree references are owned with their chunk. Mutation metadata
+    /// belongs to the authoritative chunk store.
     pub fn insert(self: *Cache, allocator: std.mem.Allocator, id: ChunkId, chunk: WorldChunk) !bool {
         std.debug.assert(chunk.chunk_revision == 0);
         std.debug.assert(chunk.metadata.roads.capacity == 0);

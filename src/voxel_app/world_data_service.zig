@@ -13267,6 +13267,71 @@ test "rejected edits share generated chunks without making authoritative residen
     try std.testing.expectEqual(@as(usize, 0), state.surface_revisions.count());
 }
 
+test "catalog tree reads regenerate after eviction and respect authoritative overrides" {
+    const a = std.testing.allocator;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 1024, 512, 16 } });
+    var state: WorkerState = .{ .layout = &layout, .generator = try WorldGenerator.prepare(.{ .natural = .{ .seed = 12345 } }, a, &layout) };
+    defer state.deinit(a);
+    state.generator.kind.natural.tree_version = .catalog;
+    state.generated_chunks.max_entries = 1;
+    try std.testing.expectEqual(@as(u64, 0), state.generated_chunk_count);
+    try std.testing.expectEqual(@as(usize, 0), state.generated_chunks.count());
+    try std.testing.expectEqual(@as(usize, 0), state.columns.count());
+
+    const natural = state.generator.kind.natural;
+    const root_coords, const root = find: {
+        for (natural.geography.owners, 0..) |owner, i| {
+            if (owner == 0 or i % 41 != 0) continue;
+            const x: u32 = @intCast(i % natural.geography.macro_width * 128 + 64);
+            const y: u32 = @intCast(i / natural.geography.macro_width * 128 + 64);
+            if (natural.baseEnvironmentAt(x, y).vegetation != .forest) continue;
+            const column = ColumnGenerator.init(&state.generator, .{ @intCast(x / 32), @intCast(y / 32) });
+            for (column.column.natural.trees[0..column.column.natural.tree_count]) |tree| {
+                const coords, _ = world_module.splitBlockCoords(tree.root);
+                break :find .{ coords, tree.root };
+            }
+        }
+        return error.NoForestInFixture;
+    };
+    const root_id = layout.encodeChunkCoords(root_coords);
+    {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 1 });
+        var read: ReadContext = .{ .state = &state, .allocator = failing.allocator() };
+        defer read.deinit();
+        try std.testing.expectError(error.OutOfMemory, read.chunkAt(root_coords));
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        try std.testing.expectEqual(@as(u64, 0), state.generated_chunk_count);
+        try std.testing.expect(state.generated_chunks.peek(root_id) == null);
+    }
+    {
+        var read: ReadContext = .{ .state = &state, .allocator = a };
+        defer read.deinit();
+        const initial = try (try read.chunkAt(root_coords)).tryClone(a);
+        defer initial.deinit(a);
+        const record = initial.metadata.trees.rootAt(root).?;
+        try std.testing.expectEqual(@as(u64, 0), record.lifetime);
+
+        _ = try read.chunkAt(.{ 0, 0, 0 });
+        try std.testing.expect(state.generated_chunks.peek(root_id) == null);
+        const regenerated = try read.chunkAt(root_coords);
+        try std.testing.expectEqualDeep(initial.content.toData(), regenerated.content.toData());
+        try std.testing.expectEqualDeep(initial.metadata.trees.entries.items, regenerated.metadata.trees.entries.items);
+        try std.testing.expectEqual(@as(u64, 3), state.generated_chunk_count);
+        try std.testing.expectEqual(@as(usize, 0), state.modified_chunks.count());
+        try std.testing.expectEqual(@as(usize, 0), state.timed_chunks.count());
+        try std.testing.expectEqual(@as(usize, 0), state.surface_revisions.count());
+    }
+    var override = WorldChunk.initEmpty();
+    override.chunk_revision = 1;
+    try state.modified_chunks.put(a, root_id, override);
+    const restored = try state.tryLoadTerrainAt(a, root_coords);
+    defer restored.deinit(a);
+    try std.testing.expectEqual(@as(u64, 1), restored.chunk_revision);
+    try std.testing.expectEqual(@as(usize, 0), restored.metadata.trees.entries.items.len);
+    try std.testing.expect(restored.content == .empty);
+    try std.testing.expectEqual(@as(u64, 3), state.generated_chunk_count);
+}
+
 test "promotion moves cached generated data once and later reads see real edits" {
     const a = std.testing.allocator;
     var state: WorkerState = .{ .layout = &test_layout, .generator = try WorldGenerator.prepare(.flat, a, &test_layout) };

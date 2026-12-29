@@ -3,6 +3,7 @@ const BlockType = @import("engine").voxel_chunk.BlockType;
 const environment = @import("world_environment.zig");
 const hash = @import("generation_hash.zig");
 const vegetation = @import("generation_vegetation.zig");
+const shapes = @import("tree_shapes.zig");
 
 const Fixture = struct {
     layout: struct { size_in_blocks: [3]u32 = .{ 512, 512, 128 } } = .{},
@@ -25,6 +26,7 @@ const Fixture = struct {
     patches: [32]Patch = undefined,
     patch_count: usize = 0,
     sample_count: ?*usize = null,
+    tree_version: vegetation.Version = .legacy,
 
     const Patch = struct { x: u32, y: u32, value: environment.ColumnEnvironment };
 
@@ -36,6 +38,10 @@ const Fixture = struct {
             if (patch.x == canonical and patch.y == y) return patch.value;
         }
         return self.base;
+    }
+
+    pub fn treeRootHasSoil(_: *const Fixture, _: u32, _: u32, e: environment.ColumnEnvironment) bool {
+        return e.surface_cover == .soil;
     }
 
     fn set(self: *Fixture, x: i64, y: u32, value: environment.ColumnEnvironment) void {
@@ -61,7 +67,7 @@ const Fixture = struct {
 fn findTree(world: *const Fixture, height: u8) vegetation.Tree {
     for (0..16) |cy| for (0..16) |cx| {
         const tree = vegetation.eligible(world, @intCast(cx), @intCast(cy)) orelse continue;
-        if (tree.trunk_height == height) return tree;
+        if (tree.form.legacy == height) return tree;
     };
     unreachable;
 }
@@ -88,7 +94,7 @@ test "tree clearance retains downhill crowns far above local ground with bounded
             const tx = @as(i64, tree.root[0]) + @as(i64, @intCast(ox)) - 2;
             const ty: u32 = @intCast(@as(i64, tree.root[1]) + @as(i64, @intCast(oy)) - 2);
             const tz = tree.root[2] + @as(u32, @intCast(dz));
-            if (tree.blockAt(tx, ty, tz, world.layout.size_in_blocks[0]) != null) {
+            if (tree.legacyBlockAt(tx, ty, tz, world.layout.size_in_blocks[0]) != null) {
                 try std.testing.expect(tz >= world.baseEnvironmentAt(tx, ty).terrain_height);
                 try std.testing.expect(tz < world.layout.size_in_blocks[2]);
             }
@@ -109,7 +115,7 @@ test "tree crown clearance accepts touching terrain and rejects every uphill occ
             neighbor.terrain_height = tree.root[2] + height - 2;
             world.set(x, y, neighbor);
             try std.testing.expectEqualDeep(tree, vegetation.eligible(&world, tree.cell[0], tree.cell[1]).?);
-            try std.testing.expectEqual(@as(?BlockType, .leaves), tree.blockAt(x, y, neighbor.terrain_height, 512));
+            try std.testing.expectEqual(@as(?BlockType, .leaves), tree.legacyBlockAt(x, y, neighbor.terrain_height, 512));
             neighbor.terrain_height += 1;
             world.set(x, y, neighbor);
             try std.testing.expectEqual(@as(?vegetation.Tree, null), vegetation.eligible(&world, tree.cell[0], tree.cell[1]));
@@ -178,7 +184,7 @@ test "whole trees obey finite Y and vertical bounds and wrap their complete clea
             try std.testing.expectEqualDeep(tree, vegetation.eligible(&world, -64, @intCast(cy)).?);
             var seam = world;
             seam.isolate(tree);
-            const z = tree.root[2] + tree.trunk_height - 2;
+            const z = tree.root[2] + tree.form.legacy - 2;
             try std.testing.expectEqual(@as(?BlockType, .leaves), vegetation.at(&seam, -1, tree.root[1], z));
             var blocker = seam.base;
             blocker.terrain_height = z + 1;
@@ -244,4 +250,85 @@ test "tree priorities compare all eligible forms and retain a whole block horizo
         }
     }
     try std.testing.expect(accepted_count > 10 and accepted_count < count);
+}
+
+test "catalog tree clearance uses every rotated occupied column and exact headroom" {
+    var world = Fixture{ .tree_version = .catalog };
+    var variants: [shapes.adult_shapes.len][4]?vegetation.Tree = @splat(@splat(null));
+    for (0..24) |cy| for (0..24) |cx| {
+        const tree = vegetation.eligible(&world, @intCast(cx), @intCast(cy)) orelse continue;
+        const variant = tree.form.catalog;
+        variants[@backingInt(variant.shape_id) - @backingInt(shapes.adult_shapes[0])][variant.quarter_turns] = tree;
+    };
+    for (variants) |turns| for (turns) |maybe_tree| {
+        const tree = maybe_tree orelse return error.MissingTreeVariant;
+        const geometry = tree.form.catalog.geometry();
+        world = .{ .tree_version = .catalog };
+        world.isolate(tree);
+        world.layout.size_in_blocks[2] = tree.top();
+        var samples: usize = 0;
+        world.sample_count = &samples;
+        try std.testing.expectEqualDeep(tree, vegetation.eligible(&world, tree.cell[0], tree.cell[1]).?);
+        try std.testing.expectEqual(geometry.columns.len, samples);
+        world.layout.size_in_blocks[2] -= 1;
+        try std.testing.expect(vegetation.eligible(&world, tree.cell[0], tree.cell[1]) == null);
+        world.layout.size_in_blocks[2] += 1;
+
+        for (geometry.columns) |column| {
+            const dx, const dy = column.offset;
+            if (dx == 0 and dy == 0) continue;
+            const x = @as(i64, tree.root[0]) + dx;
+            const y: u32 = @intCast(@as(i64, tree.root[1]) + dy);
+            const z = tree.root[2] + @as(u32, @intCast(column.min_z));
+            const unobstructed = world;
+            var neighbor = world.base;
+            neighbor.terrain_height = z;
+            world.set(x, y, neighbor);
+            try std.testing.expectEqualDeep(tree, vegetation.eligible(&world, tree.cell[0], tree.cell[1]).?);
+            try std.testing.expectEqual(tree.blockAt(x, y, z, world.layout.size_in_blocks), vegetation.at(&world, x, y, z));
+            neighbor.terrain_height += 1;
+            world.set(x, y, neighbor);
+            try std.testing.expect(vegetation.eligible(&world, tree.cell[0], tree.cell[1]) == null);
+            neighbor.terrain_height = z;
+            for ([_]environment.ClimateId{ .desert, .frozen }) |climate| {
+                neighbor.climate = climate;
+                world.set(x, y, neighbor);
+                try std.testing.expect(vegetation.eligible(&world, tree.cell[0], tree.cell[1]) == null);
+            }
+            neighbor.climate = .temperate;
+            neighbor.water_present = true;
+            world.set(x, y, neighbor);
+            try std.testing.expect(vegetation.eligible(&world, tree.cell[0], tree.cell[1]) == null);
+            world = unobstructed;
+        }
+    };
+}
+
+test "catalog tree clearance ignores empty corners and rejects clipped finite Y bounds" {
+    var world = Fixture{ .tree_version = .catalog };
+    var wide_tree: ?vegetation.Tree = null;
+    for (0..24) |cy| {
+        const tree = vegetation.eligible(&world, 0, @intCast(cy)) orelse continue;
+        if (tree.form.catalog.geometry().bounds.max[0] == 3) {
+            wide_tree = tree;
+            break;
+        }
+    }
+    const tree = wide_tree orelse return error.MissingWideTree;
+    const x, const y, _ = tree.root;
+    world.isolate(tree);
+    var blocked = world.base;
+    blocked.terrain_height = world.layout.size_in_blocks[2];
+    blocked.climate = .frozen;
+    world.set(@as(i64, x) - 3, y + 3, blocked);
+    try std.testing.expectEqualDeep(tree, vegetation.eligible(&world, tree.cell[0], tree.cell[1]).?);
+    var clipped_count: usize = 0;
+    for (0..64) |seed| {
+        world = .{ .tree_version = .catalog, .seed = seed };
+        const h = hash.at(hash.stream(world.seed, .trees, 0), 0, 0);
+        if ((h >> 12) % 1_000_000 >= 640_000 or (h >> 3) & 7 >= 2) continue;
+        try std.testing.expect(vegetation.eligible(&world, 0, 0) == null);
+        clipped_count += 1;
+    }
+    try std.testing.expect(clipped_count > 0);
 }
