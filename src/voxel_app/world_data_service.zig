@@ -10207,14 +10207,8 @@ pub const WorldDataService = struct {
             if (delivery.work != .log_pile_haul) continue;
             const source = delivery.intent.source.id;
             const job = delivery.work.log_pile_haul;
-            const after_dispatch = std.math.add(u64, job.dispatch_ms, warehouse_haul_jobs.dispatch_interval_ms) catch return error.InvalidJobSchedule;
             if (source >= state.log_piles.next_id or job.dispatch_ms > now or
                 job.pickup[1] < inset or job.pickup[1] >= state.warehouses.world_size[1] - inset) return error.InvalidJobSchedule;
-            if (state.log_piles.get(source)) |pile| {
-                const next = pile.next_dispatch_ms;
-                if (!std.meta.eql(job.pickup, pile.identity.root) or next < after_dispatch or
-                    (next != after_dispatch and next - after_dispatch < warehouse_haul_jobs.dispatch_interval_ms)) return error.InvalidJobSchedule;
-            }
             try trips.append(self.allocator, delivery);
         }
         const Order = struct {
@@ -10225,11 +10219,28 @@ pub const WorldDataService = struct {
             }
         };
         std.mem.sortUnstable(*const Delivery, trips.items, {}, Order.less);
-        for (trips.items[0..trips.items.len -| 1], trips.items[@min(1, trips.items.len)..]) |first, second| {
-            if (first.intent.source.id != second.intent.source.id) continue;
-            const a = first.work.log_pile_haul;
-            const b = second.work.log_pile_haul;
-            if (b.dispatch_ms - a.dispatch_ms < warehouse_haul_jobs.dispatch_interval_ms or !std.meta.eql(a.pickup, b.pickup)) return error.InvalidJobSchedule;
+        const interval = warehouse_haul_jobs.dispatch_interval_ms;
+        var first: usize = 0;
+        while (first < trips.items.len) {
+            const source = trips.items[first].intent.source.id;
+            const pickup = trips.items[first].work.log_pile_haul.pickup;
+            var last = first;
+            while (last + 1 < trips.items.len and trips.items[last + 1].intent.source.id == source) : (last += 1) {
+                const previous = trips.items[last].work.log_pile_haul;
+                const following = trips.items[last + 1].work.log_pile_haul;
+                if (following.dispatch_ms - previous.dispatch_ms < interval or
+                    !std.meta.eql(following.pickup, pickup)) return error.InvalidJobSchedule;
+            }
+            const count = last - first + 1;
+            const after_last = std.math.add(u64, trips.items[last].work.log_pile_haul.dispatch_ms, interval) catch return error.InvalidJobSchedule;
+            if (state.log_piles.get(source)) |pile| {
+                if (!std.meta.eql(pickup, pile.identity.root) or pile.next_dispatch_ms < after_last) return error.InvalidJobSchedule;
+                // A later deadline proves another departure, even if that log arrived before these.
+                const later = pile.next_dispatch_ms - after_last;
+                if (later != 0 and later < interval) return error.InvalidJobSchedule;
+                if (pile.stock + count + @intFromBool(later != 0) > pile.maxInitialStock()) return error.InvalidJobSchedule;
+            } else if (count > log_pile.max_yield) return error.InvalidJobSchedule;
+            first = last + 1;
         }
     }
 
@@ -20387,6 +20398,9 @@ test "log pile authority shares cooldown and demand across bench, warehouse and 
     const warehouse = try WorkbenchFreightTest.warehouse(service, .{ 17, 34, 49 }, .tree_trunk, .normal, 4);
     const distant = try WorkbenchFreightTest.warehouse(service, .{ 64, 110, 110 }, .tree_trunk, .normal, 0);
     try std.testing.expectError(error.SourceOutOfRange, service.tryStartLogPileHaul(pile, distant));
+    const distant_bench = try WorkbenchTest.assemble(service, .{ .middle = .{ 62, 107, 104 }, .front = .north });
+    try service.trySelectWorkbenchRecipe(distant_bench, .sapling);
+    try std.testing.expectError(error.SourceOutOfRange, service.tryStartLogPileHaul(pile, service.workbenchFoodIdentity(distant_bench.id)));
     try std.testing.expectError(error.WorkbenchInputRejected, service.tryStartLogPileHaul(pile, input));
     try service.trySelectWorkbenchRecipe(bench, .pallets);
     try std.testing.expectError(error.WorkbenchInputRejected, service.tryStartLogPileHaul(pile, input));
@@ -20411,6 +20425,10 @@ test "log pile authority shares cooldown and demand across bench, warehouse and 
     try std.testing.expectEqual(LogPileSaveTest.west[0], manual.withdrawal.?.vacated_slot[0]);
     try std.testing.expectEqual(1000, manual.record.next_dispatch_ms);
     _ = try LogPileSaveTest.take(service, second, .manual);
+    const growth = &state.tree_growth;
+    const sapling = try growth.preparePlant(F.a, 0, .{ 8, 33, 65 }, state.time);
+    growth.commitPlant(sapling);
+    try std.testing.expect(try growth.park(F.a, sapling, sapling.due, .{ .cell = second.root }));
 
     state.time.milliseconds = 1000;
     // Four on hand with no unmet balancing demand. Two piles may reserve the remaining levels.
@@ -20421,6 +20439,8 @@ test "log pile authority shares cooldown and demand across bench, warehouse and 
     try std.testing.expectEqual(1000, last_log.work.log_pile_haul.dispatch_ms);
     try std.testing.expect(!state.log_piles.claims(second.root));
     try std.testing.expect(!state.log_piles.claims(.{ second.root[0], second.root[1], second.root[2] - 1 }));
+    try std.testing.expectEqual(1, growth.promoteWakeups(F.a, 1));
+    try std.testing.expectEqual(sapling.due, growth.nextDeadline().?);
     try std.testing.expectError(error.StalePile, LogPileSaveTest.take(service, second, .manual));
     try std.testing.expectError(error.WarehouseHaulTimingRequired, warehouses.handover(last_log.id));
     try std.testing.expectEqual(2, warehouses.get(warehouse).?.incoming);
@@ -20560,6 +20580,26 @@ test "log pile freight resumes paid trips and a live cooldown after reopening" {
                 live_trip.work.log_pile_haul.pickup[0] += 1;
                 try std.testing.expectError(error.InvalidJobSchedule, service.validateRestoredLogPileHauls());
                 live_trip.work.log_pile_haul = self.plans[1];
+
+                // One log on hand and two paid departures exceed a young tree's yield.
+                const restored_time = state.time;
+                defer state.time = restored_time;
+                state.time.milliseconds = 1000;
+                const pile = state.log_piles.records.getPtr(self.live_pile.lifetime).?;
+                defer pile.next_dispatch_ms = 1000;
+                pile.next_dispatch_ms = 2000;
+                try pile.validate(warehouses.world_size, state.time.milliseconds);
+                // The deadline proves a flight has already arrived even though
+                // its record could be absent. An outstanding trip still counts.
+                try std.testing.expectError(error.InvalidJobSchedule, service.validateRestoredLogPileHauls());
+                const bench_trip = warehouses.delivery_state.records.getPtr(1).?;
+                const legitimate = bench_trip.*;
+                defer bench_trip.* = legitimate;
+                bench_trip.intent.source = live_trip.intent.source;
+                bench_trip.work.log_pile_haul = try log_pile_haul.workbenchSchedule(warehouses.world_size, pile.identity.root, receiver.record.geometry, 1000);
+                try warehouses.validate(service.allocator);
+                try service.validateRestoredWorkbenchHauls();
+                try std.testing.expectError(error.InvalidJobSchedule, service.validateRestoredLogPileHauls());
             } else {
                 service.processWarehouseHaulDeadlines();
                 const completed = warehouses.records.get(self.warehouse_id).?;
