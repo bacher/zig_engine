@@ -18,6 +18,7 @@ pub const Intent = union(enum) {
     quarry_mode: @import("extraction_zone_commands.zig").SetEnabled,
     hand_craft: @import("hand_crafting.zig").Payload,
     tree_action: @import("tree_commands.zig").Payload,
+    tree_cut_order: @import("tree_cut_order_commands.zig").Payload,
 
     pub fn eql(a: Intent, b: Intent) bool {
         if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
@@ -31,6 +32,7 @@ pub const Intent = union(enum) {
             .quarry_mode => |value| std.meta.eql(value, b.quarry_mode),
             .hand_craft => |value| std.meta.eql(value, b.hand_craft),
             .tree_action => |value| std.meta.eql(value, b.tree_action),
+            .tree_cut_order => |value| std.meta.eql(value, b.tree_cut_order),
             .save => |value| value.owner == b.save.owner and std.mem.eql(u8, value.name, b.save.name) and
                 std.meta.eql(value.definition.size, b.save.definition.size) and value.definition.target_count == b.save.definition.target_count and
                 std.mem.eql(rules.BlockType, value.definition.cells, b.save.definition.cells),
@@ -69,6 +71,7 @@ pub const Outcome = union(enum) {
         mined_crate: ?@import("food.zig").CrateState = null,
     },
     tree_action: @import("tree_commands.zig").Result,
+    tree_cut_order: @import("tree_cut_order_commands.zig").Result,
     blueprint: @import("blueprint_result.zig").Result,
     warehouse: @import("warehouse_commands.zig").Result,
     workbench: @import("workbench_commands.zig").Result,

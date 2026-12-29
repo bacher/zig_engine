@@ -500,7 +500,11 @@ For any root chunk with a resident edit or saved override, use its actual root
 records instead, including planted trees at other elevations. Read changed chunks
 through the existing chunk index. Filter by the inclusive root Z limits, count
 roots once and ignore crown references. Run discovery in bounded batches and
-revalidate changes before confirming.
+revalidate the scanned chunk revisions before confirming. Keep confirmation
+in the ordered command prefix for saves. Preview can complete independently
+and reports an advisory count and worker limit. Use the quarry's selection
+size budgets and limit an order to 4,096 eligible roots. Confirmation reports
+the authoritative count and its change from the reviewed count.
 
 **Cutting direction.** Keep the first corner as well as the normalized bounds.
 Measure nonnegative horizontal offsets u and v from that corner toward the
@@ -767,7 +771,7 @@ needed to reconcile edits. Sending only descriptors over a future network is def
 
 - [x] T1: Define the versioned catalog and test rotations, offsets, clearance and yields (AC1–AC3, AC13).
 - [x] T2: Emit shared tree descriptors and blocks together on demand from the column generator (AC2–AC3, AC51–AC52, AC56–AC58).
-- [ ] T3: Resolve cross-chunk membership, support checks and bounded order discovery from current chunk metadata (AC2, AC4–AC5, AC29, AC52, AC61, AC70).
+- [x] T3: Resolve cross-chunk membership, support checks and bounded order discovery from current chunk metadata (AC2, AC4–AC5, AC29, AC52, AC61, AC70).
 - [x] T4: Raise both save gates to 30 and generator version to 2. Validate saved chunk metadata and generator descriptors (AC25, AC27, AC54–AC56).
 - [x] T15: Preserve leaf edits in chunk images and check surviving crowns during cleanup (AC14, AC37–AC40, AC43–AC44, AC46).
 
