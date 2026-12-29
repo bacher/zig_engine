@@ -836,6 +836,9 @@ pub const Client = struct {
             for (intent.tree_action.viewpoint) |coordinate| {
                 if (!std.math.isFinite(coordinate) or @abs(coordinate) >= 0x1p62) return error.InvalidCommandSession;
             }
+            if (intent.tree_action.body_position) |body| for (body.feet) |coordinate| {
+                if (!std.math.isFinite(coordinate) or @abs(coordinate) >= 0x1p62) return error.InvalidCommandSession;
+            };
             for (intent.tree_action.action.hit(), @as([3]u32, service.layout.size_in_blocks)) |coordinate, limit| {
                 if (coordinate >= limit) return error.InvalidCommandSession;
             }
@@ -4405,6 +4408,30 @@ pub const WorldDataService = struct {
         return gate;
     }
 
+    fn pileColumnFoodExpiryGate(self: *const WorldDataService, base: log_pile.Cell, height: u8) FoodExpiryGate {
+        const floor, _ = world_module.splitBlockCoords(.{ base[0], base[1], base[2] - 1 });
+        const top_z = @min(self.layout.size_in_blocks[2] - 1, base[2] + height - 1);
+        const top, _ = world_module.splitBlockCoords(.{ base[0], base[1], top_z });
+        return self.foodExpiryGateAt(self.layout.encodeChunkCoords(floor)).merge(self.foodExpiryGateAt(self.layout.encodeChunkCoords(top)));
+    }
+
+    fn fellingFoodExpiryGate(self: *const WorldDataService, target: tree_felling.Target) FoodExpiryGate {
+        if (!self.foodExpiriesRunnable() and self.parked_food_expiries.count() == 0) return .ready;
+        target.validate(self.layout) catch return .ready;
+        const root = target.instance.root;
+        if (root[2] == 0) return .ready;
+        // Include the floor and the highest possible packed slot. A due crate
+        // cannot make either a shorter split or irreversible overflow necessary.
+        const logs = target.variant.geometry().trunk_count;
+        var gate = self.pileColumnFoodExpiryGate(root, @min(log_pile.levels, logs));
+        if (logs > log_pile.levels) for (std.enums.values(log_pile.Direction)) |direction| {
+            if (gate == .failed) break;
+            const neighbor = direction.neighbor(self.layout.size_in_blocks, root) orelse continue;
+            gate = gate.merge(self.pileColumnFoodExpiryGate(neighbor, logs / 2));
+        };
+        return gate;
+    }
+
     fn foodExpiryRequestGate(self: *const WorldDataService, request: Request) FoodExpiryGate {
         if (!self.foodExpiriesRunnable() and self.parked_food_expiries.count() == 0) return .ready;
         var gate: FoodExpiryGate = .ready;
@@ -4416,6 +4443,7 @@ pub const WorldDataService = struct {
                     if (gate == .failed) break;
                 }
             },
+            .tree_action => |edit| if (edit.payload.action == .fell) return self.fellingFoodExpiryGate(edit.payload.action.fell),
             .register_extraction_zone => |edit| {
                 const bounds = edit.registration.bounds;
                 bounds.validate(self.layout.size_in_blocks, self.limits.extraction_zone_budgets) catch return .ready;
@@ -11084,6 +11112,7 @@ pub const WorldDataService = struct {
         read: *ReadContext,
         removed: *const tree_felling.Removals,
         root: log_pile.Cell,
+        body_position: ?tree_commands.Payload.BodyPosition = null,
         root_player_conflict: bool = false,
 
         fn check(raw: *anyopaque, cell: log_pile.Cell, kind: log_pile.Check) !log_pile.Space {
@@ -11100,7 +11129,11 @@ pub const WorldDataService = struct {
             for (service.clients.items) |client| {
                 const id = client.registeredPlayerId() orelse continue;
                 const player = service.players.get(id) orelse continue;
-                if (!collision.overlapsBlock(.{}, player.feet, layout, cell)) continue;
+                var feet = player.feet;
+                if (self.body_position) |body| if (body.player_id == id) {
+                    feet = body.feet;
+                };
+                if (!collision.overlapsBlock(.{}, feet, layout, cell)) continue;
                 if (cell[0] == self.root[0] and cell[1] == self.root[1]) self.root_player_conflict = true;
                 return .blocked;
             }
@@ -11112,11 +11145,20 @@ pub const WorldDataService = struct {
     /// reach, inventory and work admission. Retry dependency or capture waits
     /// with the original hit and instance so a replacement cannot be cut.
     pub fn tryFellTree(self: *WorldDataService, target: tree_felling.Target) !log_pile_state.Change {
+        return self.tryFellTreeWithBody(target, null);
+    }
+
+    fn tryFellTreeWithBody(self: *WorldDataService, target: tree_felling.Target, body_position: ?tree_commands.Payload.BodyPosition) !log_pile_state.Change {
         const layout = self.layout;
         const state = &self.worker_state;
         const allocator = self.allocator;
         const live = state.liveAllocator(allocator);
         try target.validate(layout);
+        switch (self.fellingFoodExpiryGate(target)) {
+            .ready => {},
+            .waiting => return error.FoodExpiryPending,
+            .failed => return error.MissingData,
+        }
         var read: ReadContext = .{ .state = state, .allocator = allocator };
         defer read.deinit();
         const hit_coords, _ = world_module.splitBlockCoords(target.hit);
@@ -11141,7 +11183,7 @@ pub const WorldDataService = struct {
             (try self.fellingChunk(&chunks, id)).retire_tree = true;
         }
         for (removed.keys()) |cell| if (self.treePlacementClaimed(cell)) return error.ConflictingClaim;
-        var view: FellingView = .{ .service = self, .read = &read, .removed = &removed, .root = target.instance.root };
+        var view: FellingView = .{ .service = self, .read = &read, .removed = &removed, .root = target.instance.root, .body_position = body_position };
         const pile = log_pile.planPlacement(layout.size_in_blocks, target.descriptor(), state.log_piles.next_id, .{ .context = &view, .check = FellingView.check }) catch |err| {
             return if (err == error.BlockedRoot and view.root_player_conflict) error.PlayerInPile else err;
         };
@@ -11336,7 +11378,10 @@ pub const WorldDataService = struct {
         } else null;
         return switch (payload.action) {
             .fell => |target| fell: {
-                _ = try self.tryFellTree(target);
+                if (payload.body_position) |body| {
+                    if (edit.client.registeredPlayerId() != body.player_id or !self.players.contains(body.player_id)) return error.InventoryMismatch;
+                }
+                _ = try self.tryFellTreeWithBody(target, payload.body_position);
                 break :fell null;
             },
             .take => |target| take: {
@@ -11377,7 +11422,7 @@ pub const WorldDataService = struct {
         if (self.tryPlayerTreeAction(edit)) |mined| {
             reply.mined_type = mined;
         } else |err| {
-            if ((err == error.DependencyPending and !self.terminal_read_failure) or err == error.CapturePending or err == error.JournalBackpressure) {
+            if ((err == error.DependencyPending and !self.terminal_read_failure) or err == error.CapturePending or err == error.JournalBackpressure or err == error.FoodExpiryPending) {
                 self.deferTreeAction(edit, err == error.JournalBackpressure);
                 if (err == error.JournalBackpressure) self.drainBlueprintJournal();
                 return;
@@ -11402,7 +11447,7 @@ pub const WorldDataService = struct {
         if (edit.payload.player) |actor| if (edit.client.registeredPlayerId() == actor.id) {
             if (self.players.get(actor.id)) |player| reply.player_inventory = playerInventory(player);
         };
-        self.completeExternal(edit.client, edit.command, .{ .operation = .{
+        self.completeExternal(edit.client, edit.command, .{ .tree_action = .{
             .status = reply.status,
             .failure = reply.failure,
             .mined_type = reply.mined_type,
@@ -17031,8 +17076,8 @@ test "player tree actions fence identity, stage, reach and inventory through sav
     const pickup = try client.trySubmitTreeAction(take);
     for (0..5000) |_| {
         if ((try client.tryTreeActionCommand(pickup.command, take)).outcome) |replay| {
-            try std.testing.expectEqual(.success, replay.operation.status);
-            try std.testing.expectEqual(.tree_trunk, replay.operation.player_inventory.?.material.?);
+            try std.testing.expectEqual(.success, replay.tree_action.status);
+            try std.testing.expectEqual(.tree_trunk, replay.tree_action.player_inventory.?.material.?);
             break;
         }
         try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
@@ -17050,6 +17095,108 @@ test "player tree actions fence identity, stage, reach and inventory through sav
     const reopened = try f.service.createClient();
     try std.testing.expectError(error.InvalidCommandSession, reopened.tryTreeActionCommand(pickup.command, take));
     try std.testing.expectEqual(.target_changed, (try Test.send(reopened, .{ .action = fell.action, .viewpoint = fell.viewpoint })).status);
+}
+
+test "the cutting endpoint's feet at completion decide clearance for the only second pallet" {
+    const F = TreeFellingTest;
+    const player_id = 1;
+    for ([_]bool{ false, true }) |stepping_onto_pallet| {
+        var fixture: F = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const clear: [3]u32 = .{ F.west[0], F.west[1] - 1, F.west[2] };
+        try fixture.observe(if (stepping_onto_pallet) clear else F.west);
+        const service = &fixture.service;
+        const feet = QuarryJobAuthorityTest.view(&F.layout, if (stepping_onto_pallet) F.west else clear);
+        const recorded = service.players.get(player_id).?.feet;
+        var target = F.T.target;
+        target.hit = target.instance.root;
+        const payload: tree_commands.Payload = .{
+            .action = .{ .fell = target },
+            .viewpoint = .{ feet[0], feet[1], feet[2] + 1.1 },
+            .player = .{ .id = player_id, .inventory_revision = 0 },
+            .body_position = .{ .player_id = player_id, .feet = .{ feet[0], feet[1], feet[2] - 0.5 } },
+        };
+        var spectator: Client = .{ .service = service };
+        var forged = payload;
+        forged.player = null;
+        try std.testing.expectError(error.InventoryMismatch, service.tryPlayerTreeAction(.{ .client = &spectator, .request_id = 1, .payload = forged }));
+        const request: @FieldType(Request, "tree_action") = .{ .client = &fixture.player, .request_id = 1, .payload = payload };
+        const root_chunk = F.T.tree.rootChunk(&F.layout);
+        try service.source_holds.put(F.a, root_chunk, 1);
+        try std.testing.expectError(error.CapturePending, service.tryPlayerTreeAction(request));
+        try std.testing.expect(service.source_holds.remove(root_chunk));
+        try std.testing.expectEqual(null, try service.tryPlayerTreeAction(request));
+        try std.testing.expectEqualDeep(recorded, service.players.get(player_id).?.feet);
+        const pile = service.worker_state.log_piles.get(1).?;
+        try std.testing.expectEqual(if (stepping_onto_pallet) @as(u8, 6) else 9, pile.stock);
+        try std.testing.expectEqual(if (stepping_onto_pallet) null else log_pile.Direction.west, pile.neighbor);
+    }
+}
+
+test "tree felling waits for food expiry in a candidate pallet chunk and fails closed on a terminal dependency" {
+    const T = FoodCrateTest;
+    const F = TreeFellingTest;
+    const Test = struct {
+        client: *Client,
+        terminal: bool,
+        result: anyerror!void = {},
+
+        fn invoke(service: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result = self.check(service);
+        }
+
+        fn check(self: @This(), service: *WorldDataService) !void {
+            const id = service.layout.encodeChunkCoords(world_module.splitBlockCoords(F.west)[0]);
+            const due = service.placed_food_deadlines.deadline(id).?;
+            try std.testing.expectEqual(@as(u64, 30_000), due.milliseconds);
+            service.worker_state.time = .{ .milliseconds = due.milliseconds - 1, .sub_ms_ns = std.time.ns_per_ms - 1 };
+            try std.testing.expectEqual(.ready, service.fellingFoodExpiryGate(F.T.target));
+            service.worker_state.time = due;
+            try std.testing.expectEqual(.waiting, service.fellingFoodExpiryGate(F.T.target));
+            try std.testing.expectError(error.FoodExpiryPending, service.tryFellTree(F.T.target));
+            if (self.terminal) {
+                service.blocked_dependency_error = error.ChecksumMismatch;
+                try std.testing.expect(service.parkFoodExpiry(.{ .id = id, .deadline = due }, error.ChecksumMismatch));
+                try std.testing.expectEqual(.failed, service.fellingFoodExpiryGate(F.T.target));
+            }
+            service.processRequest(.{ .tree_action = .{
+                .client = self.client,
+                .request_id = 1,
+                .payload = .{ .action = .{ .fell = F.T.target }, .viewpoint = QuarryJobAuthorityTest.view(service.layout, F.T.target.hit) },
+            } });
+            const state = &service.worker_state;
+            try std.testing.expectEqual(0, state.log_piles.records.count());
+            if (self.terminal) {
+                try std.testing.expectEqual(0, service.pending.len);
+                try std.testing.expectEqual(.missing_data, self.client.pending.responses.items[0].operation.?.status);
+                try std.testing.expectEqual(.living_trunk, readStateBlock(state, F.T.target.hit));
+            } else {
+                try std.testing.expectEqual(1, service.pending.len);
+                service.processFoodExpiries();
+                try std.testing.expectEqual(0, service.pending.len);
+                try std.testing.expectEqual(.success, self.client.pending.responses.items[0].operation.?.status);
+                const pile = state.log_piles.get(1).?;
+                try std.testing.expectEqual(9, pile.stock);
+                try std.testing.expectEqual(.west, pile.neighbor.?);
+                try std.testing.expectEqual(.none, readStateBlock(state, F.west));
+            }
+        }
+    };
+    for ([_]bool{ false, true }) |terminal| {
+        var player = T.player;
+        player.crate.?.crate.units = .init(50);
+        const f = try PersistenceFixture.initConfigured(.{}, false, &.{player}, .{}, true, true);
+        defer f.deinit();
+        try TreePlayerFixture.seed(f.service);
+        const builder = try T.connect(f);
+        try std.testing.expectEqual(.success, try PersistenceFixture.operation(builder, T.place(F.west, 4)));
+        var test_case: Test = .{ .client = try f.service.createClient(), .terminal = terminal };
+        var call: QuarryWorkloadBenchmark.Call = .{ .context = &test_case, .run = Test.invoke };
+        QuarryWorkloadBenchmark.invoke(f.service, &call);
+        try test_case.result;
+    }
 }
 
 test "log pile global snapshots restore partial and retired stock through WAL and base" {

@@ -3621,9 +3621,14 @@ const Game = struct {
 
     fn queueTreeAction(game: *Game, action: tree_commands.Action, inventory_revision: ?u64) void {
         const position = game.engine.active_scene.?.camera.position;
+        const body_position: ?tree_commands.Payload.BodyPosition = if (action == .fell) (if (game.player) |body| .{
+            .player_id = game.player_id,
+            .feet = body.position,
+        } else null) else null;
         game.block_interaction.queueTreeAction(.{
             .action = action,
             .viewpoint = .{ position[0], position[1], position[2] },
+            .body_position = body_position,
             .player = if (inventory_revision) |revision| .{ .id = game.player_id, .inventory_revision = revision } else null,
         });
         game.clearBlockFocus();
@@ -14089,6 +14094,7 @@ test "Game fells a reachable seam branch after ten seconds and takes one packed 
     try fixture.waitAndApplyPackages();
     const view = RegionalConstructionGameTest.view(&layout, branch) - Position{ @floatFromInt(layout.size_in_blocks[0]), 4, 0 };
     fixture.camera.updatePosition(view);
+    game.player = PlayerController.init(game.allocator, view - Position{ 0, 0, 1.6 });
     try std.testing.expect(!world.hasChunk(root_coords));
     try std.testing.expect(!block_targeting.withinReach(&layout, view, root));
 
@@ -14141,6 +14147,9 @@ test "Game fells a reachable seam branch after ten seconds and takes one packed 
     try std.testing.expectEqual(.living_trunk, world.physicalBlock(branch).?);
     fixture.engine.frame_delta = 0.001;
     game.updateBlockTool();
+    const cut_body = game.block_interaction.pending.?.tree_action.?.body_position.?;
+    try std.testing.expectEqualDeep(@as([3]f64, game.player.?.position), cut_body.feet);
+    try std.testing.expectEqual(game.player_id, cut_body.player_id);
     game.flushBlockOperations();
     try std.testing.expectEqual(sequence + 1, client.nextExternalCommand().sequence);
     try std.testing.expectEqual(null, game.heldMaterial());

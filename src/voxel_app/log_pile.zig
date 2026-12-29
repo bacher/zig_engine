@@ -15,7 +15,7 @@ pub const Direction = enum(u8) {
     south,
     north,
 
-    fn neighbor(self: Direction, world_size: Cell, root: Cell) ?Cell {
+    pub fn neighbor(self: Direction, world_size: Cell, root: Cell) ?Cell {
         const offset: [2]i8 = switch (self) {
             .west => .{ -1, 0 },
             .east => .{ 1, 0 },
