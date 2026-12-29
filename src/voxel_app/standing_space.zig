@@ -216,6 +216,26 @@ fn testFind(world: *const @import("world.zig").World, body: collision.Body, xy: 
     });
 }
 
+test "living wood stops movement and provides a standing surface" {
+    const a = std.testing.allocator;
+    const world = @import("world.zig");
+    var fixture = try @import("terrain_test_fixture.zig").Fixture.init();
+    defer fixture.deinit();
+    const cell = coordinates.fromWorld(fixture.world.layout, .{ 0, 0, 12 }).?;
+    const coords, const local = world.splitBlockCoords(cell);
+    const data = try a.create(@import("world_chunk_data.zig").WorldChunkData);
+    data.* = @import("world_chunk_data.zig").WorldChunkData.initEmpty();
+    data.blocks[local[2]][local[1]][local[0]] = .living_trunk;
+    try fixture.world.insertChunk(coords, world.WorldChunk.initBlocks(data));
+
+    const spawn = try testFind(&fixture.world, .{}, .{ 0.5, 0.5 });
+    try std.testing.expectEqual(Position{ 0.5, 0.5, 13 }, spawn);
+    var query: collision.Query = .{ .world = &fixture.world, .body = .{} };
+    const landing = query.moveAxis(spawn + Position{ 0, 0, 1 }, 2, -2);
+    try std.testing.expect(landing.collided);
+    try std.testing.expectEqual(spawn, landing.position);
+}
+
 test "spawn follows added and removed blocks and starts standing without a fall" {
     var fixture = try @import("terrain_test_fixture.zig").Fixture.init();
     defer fixture.deinit();

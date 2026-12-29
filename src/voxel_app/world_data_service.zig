@@ -18259,7 +18259,7 @@ test "extraction handoff finishes construction soil initialization at the queued
 
 test "extraction material rejection leaves queued soil work and wrapped source ownership unchanged" {
     const a = std.testing.allocator;
-    for ([_]rules.BlockType{ .leaves, .water }) |material| for ([_]bool{ false, true }) |initializing| {
+    for ([_]rules.BlockType{ .living_trunk, .leaves, .water }) |material| for ([_]bool{ false, true }) |initializing| {
         var fixture: BlueprintSaveFixture = undefined;
         try fixture.init();
         defer fixture.deinit();
@@ -18284,7 +18284,7 @@ test "extraction material rejection leaves queued soil work and wrapped source o
         }
         soil.chunk_revision = 7;
         const obstacle = state.modified_chunks.getPtr(blocked_id).?;
-        obstacle.changeType(blocked_local, material);
+        obstacle.content.blocks.blocks[blocked_local[2]][blocked_local[1]][blocked_local[0]] = material;
         obstacle.metadata.markConstructed(a, transformations.index(blocked_local));
         obstacle.chunk_revision = 9;
         service.players.getPtr(1).?.inventory = @backingInt(rules.BlockType.coal);

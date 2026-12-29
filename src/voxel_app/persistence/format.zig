@@ -880,7 +880,7 @@ test "natural materials persist as blocks while foliage and deeprock remain outs
     for ([_]u8{ 15, 20 }) |material| {
         try std.testing.expectError(error.InvalidFormat, encodePlayer(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = material }));
     }
-    for ([_]u8{ 21, 22, 254 }) |material| {
+    for ([_]u8{ 21, 22, 30, 254 }) |material| {
         blocks[0] = material;
         try std.testing.expectError(error.InvalidFormat, encodeChunk(allocator, uuid, .{ .id = 1, .revision = 3, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} }));
     }

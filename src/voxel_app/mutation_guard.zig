@@ -1,4 +1,4 @@
-//! Shared immutable-floor validation. Callers validate the whole write set before
+//! Shared terrain mutation guards. Callers validate the whole write set before
 //! publishing blocks, metadata, inventory, or revisions.
 const rules = @import("block_rules.zig");
 const BlockType = rules.BlockType;
@@ -14,10 +14,10 @@ pub const CanonicalFloor = struct {
 
 pub const Write = struct { block: [3]u32, material: BlockType };
 
-/// Generation/restoration write original storage directly; runtime mutation may
-/// neither change existing deeprock nor introduce it at another coordinate.
+/// Ordinary terrain edits preserve immutable floor and living tree cells.
 pub fn allowsMaterialChange(existing: BlockType, replacement: BlockType) bool {
-    return existing != .deeprock and replacement != .deeprock;
+    return existing != .deeprock and replacement != .deeprock and
+        existing != .living_trunk and replacement != .living_trunk;
 }
 
 pub fn validateWrites(reader: rules.Reader, writes: []const Write) ?rules.Failure {
@@ -25,6 +25,8 @@ pub fn validateWrites(reader: rules.Reader, writes: []const Write) ?rules.Failur
         const cell: rules.Cell = .{ write.block[0], write.block[1], write.block[2] };
         if (write.material == .deeprock or reader.isImmutable(cell))
             return .{ .reason = .immutable_cell, .subject = cell };
+        if (write.material == .living_trunk)
+            return .{ .reason = .material_not_placeable, .subject = cell };
         if (reader.mutation_allowed) |check| if (check(reader.context, write.block, write.material)) |failure| return failure;
     }
     return null;

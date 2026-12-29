@@ -7,6 +7,7 @@ const camera_depth = @import("camera_depth.zig");
 const zmath = @import("zmath");
 const utils = @import("utils.zig");
 const BlockType = @import("voxel/voxel_chunk.zig").BlockType;
+const RenderMaterial = @import("voxel/voxel_chunk.zig").RenderMaterial;
 const Pipeline = @import("pipeline.zig").Pipeline;
 const BindGroup = @import("bind_group.zig").BindGroup;
 const food_container = @import("food_container.zig");
@@ -39,7 +40,7 @@ pub const GPU_Uniform = extern struct {
         return .{
             .clip_from_block = GPU_Mat.init(utils.matMul(projection, view)),
             .view_from_block = GPU_Mat.init(view),
-            .material = .{ @backingInt(block), fill_level },
+            .material = .{ @backingInt(RenderMaterial.fromBlock(block)), fill_level },
         };
     }
 };

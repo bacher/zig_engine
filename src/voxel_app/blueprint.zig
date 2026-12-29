@@ -467,7 +467,7 @@ test "raw shape and unsupported contents reject before empty layers could rescue
     const budget = try compile(std.testing.allocator, .{ .size = .{ 100, 100, 32 }, .cells = &.{} }, .{ .horizontal_limit = 32767, .max_cells = 319999 });
     try std.testing.expectEqual(DiagnosticCode.budget_exceeded, budget.invalid.code);
     try std.testing.expectEqual(DiagnosticCode.empty, (try compileTest(.{ 1, 1, 1 }, &.{.none})).invalid.code);
-    for ([_]BlockType{ .leaves, .metal_ore, .limestone, .coal, .clay, .deeprock, .water, .snow, .country_road_adaptive, .custom, .packed_dirt, .pallet, .cement, .food_crate }) |material| {
+    for ([_]BlockType{ .living_trunk, .leaves, .metal_ore, .limestone, .coal, .clay, .deeprock, .water, .snow, .country_road_adaptive, .custom, .packed_dirt, .pallet, .cement, .food_crate }) |material| {
         const result = try compileTest(.{ 1, 1, 1 }, &.{material});
         try std.testing.expectEqual(DiagnosticCode.invalid_contents, result.invalid.code);
         try std.testing.expectEqualDeep(LocalCell{ 0, 0, 0 }, result.invalid.highlights[0]);
@@ -669,11 +669,11 @@ test "fulfillment uses at most five physical reads and shared directed material 
     // Unknown XY data does not veto a later known eligible XY route.
     try std.testing.expect(checkFulfillment(reader, .{ 10, 10, 10 }, .reinforced_concrete));
     try std.testing.expectEqual(@as(usize, 5), physical.reads);
-    for ([_]BlockType{ .pallet, .toolbox, .cement, .basket, .food_crate }) |floor_cargo| {
-        physical.below = floor_cargo;
-        physical.neighbors = @splat(floor_cargo);
+    for ([_]BlockType{ .pallet, .toolbox, .cement, .basket, .food_crate, .living_trunk, .leaves }) |unsupported| {
+        physical.below = unsupported;
+        physical.neighbors = @splat(unsupported);
         try std.testing.expect(!checkFulfillment(reader, .{ 10, 10, 10 }, .planks));
-        try std.testing.expect(!eligibleHorizontalSupport(floor_cargo, floor_cargo));
+        try std.testing.expect(!eligibleHorizontalSupport(unsupported, unsupported));
         physical.neighbors[0] = .planks;
         try std.testing.expect(checkFulfillment(reader, .{ 10, 10, 10 }, .planks));
     }

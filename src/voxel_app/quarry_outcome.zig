@@ -27,6 +27,7 @@ test "quarry outcomes retain mining conversions and source material duration" {
     const Case = struct { source: BlockType, material: BlockType };
     for ([_]Case{
         .{ .source = .stone, .material = .crushed_stone },
+        .{ .source = .tree_trunk, .material = .tree_trunk },
         .{ .source = .grass, .material = .dirt },
         .{ .source = .custom, .material = .country_road_adaptive },
         .{ .source = .metal_ore, .material = .metal_ore },
@@ -43,8 +44,8 @@ test "quarry outcomes retain mining conversions and source material duration" {
     }
 }
 
-test "quarry outcomes reject no-item clearing non-cargo yields and immutable sources" {
-    for ([_]BlockType{ .leaves, .water, .deeprock, .packed_dirt, .none, .food_crate }) |source| {
+test "quarry outcomes reject living wood, no-item clearing, non-cargo yields, and immutable sources" {
+    for ([_]BlockType{ .living_trunk, .leaves, .water, .deeprock, .packed_dirt, .none, .food_crate }) |source| {
         try std.testing.expectEqual(null, forSource(source));
     }
 }

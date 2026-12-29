@@ -164,7 +164,7 @@ pub const Reader = struct {
 
 /// Road support is independent of full-cube collision.
 pub fn supportsRoad(material: BlockType) bool {
-    return material != .none and !material.providesNoStructuralSupport() and material != .sand and material != .leaves and material != .packed_dirt;
+    return material != .none and !material.providesNoStructuralSupport() and material != .sand and material != .packed_dirt;
 }
 
 /// Ordinary stone needs a complete platform; other geological foundations
@@ -2026,7 +2026,7 @@ test "sand retains a wrapped nine-cell footprint and rejects nonstructural suppo
     defer fixture.deinit();
     const cell: Cell = .{ 0, 12, 4 };
     const corner: Cell = .{ fixture.layout.size_in_blocks[0] - 1, 11, 3 };
-    for ([_]BlockType{ .none, .water, .snow, .leaves }) |unsupported| {
+    for ([_]BlockType{ .none, .water, .snow, .leaves, .living_trunk }) |unsupported| {
         try fixture.raw(corner, unsupported);
         const rejected = fixture.check(cell, .sand).?;
         try std.testing.expectEqual(Reason.sand_footprint, rejected.reason);
@@ -2066,13 +2066,13 @@ test "road geometry does not change structural support or material families" {
     }
 }
 
-test "sand and leaves cannot directly support construction or either road" {
+test "sand, leaves, and living wood cannot directly support construction or either road" {
     var fixture: Fixture = .{};
     defer fixture.deinit();
     const cell: Cell = .{ 12, 12, 5 };
-    for ([_]BlockType{ .sand, .leaves }) |support| {
+    for ([_]BlockType{ .sand, .leaves, .living_trunk }) |support| {
         try fixture.raw(cell - Cell{ 0, 0, 1 }, support);
-        for ([_]BlockType{ .tree_trunk, .planks, .crushed_stone, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive }) |material| {
+        for ([_]BlockType{ .tree_trunk, .planks, .crushed_stone, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet, .toolbox }) |material| {
             try std.testing.expect(fixture.check(cell, material) != null);
         }
     }
