@@ -1,7 +1,8 @@
-//! Sparse per-chunk construction and scheduled transformation state.
+//! Sparse per-chunk state alongside the block image.
 const std = @import("std");
 const transformations = @import("block_transformations.zig");
 const food = @import("food.zig");
+const tree_ownership = @import("tree_ownership.zig");
 pub const BlockIndex = transformations.BlockIndex;
 
 pub const Metadata = struct {
@@ -11,12 +12,14 @@ pub const Metadata = struct {
     /// remains mineable without applying building rules to natural cliffs and hills.
     constructed: std.ArrayList(BlockIndex) = .empty,
     food_crates: std.AutoArrayHashMapUnmanaged(BlockIndex, food.PlacedCrate) = .empty,
+    trees: tree_ownership.Records = .{},
 
     pub fn deinit(self: *Metadata, allocator: std.mem.Allocator) void {
         self.roads.deinit(allocator);
         self.timed.deinit(allocator);
         self.constructed.deinit(allocator);
         self.food_crates.deinit(allocator);
+        self.trees.deinit(allocator);
     }
 
     pub fn tryClone(self: Metadata, allocator: std.mem.Allocator) !Metadata {
@@ -26,6 +29,7 @@ pub const Metadata = struct {
         try copy.roads.appendSlice(allocator, self.roads.items);
         try copy.constructed.appendSlice(allocator, self.constructed.items);
         copy.food_crates = try self.food_crates.clone(allocator);
+        copy.trees = try self.trees.tryClone(allocator);
         return copy;
     }
 
@@ -84,6 +88,10 @@ pub const Metadata = struct {
     }
 };
 
+test {
+    _ = tree_ownership;
+}
+
 fn exerciseFallibleMetadata(a: std.mem.Allocator) !void {
     var source: Metadata = .{};
     defer source.deinit(a);
@@ -91,13 +99,24 @@ fn exerciseFallibleMetadata(a: std.mem.Allocator) !void {
     source.roads.appendAssumeCapacity(.{ .index = 4 });
     source.markConstructedAssumeCapacity(4);
     source.timed.scheduleAssumeCapacity(.{ .block = 4, .kind = .grow_grass, .due_tick = 44 });
+    const tree = tree_ownership.Record.generated(.{
+        .root = .{ 5, 5, 5 },
+        .variant = .{ .shape_id = .compact, .quarter_turns = 0 },
+    });
+    try source.trees.tryAdd(a, tree);
     var copy = try source.tryClone(a);
     defer copy.deinit(a);
     try copy.tryMarkConstructed(a, 5);
     try std.testing.expectEqual(@as(usize, 1), source.constructed.items.len);
     try std.testing.expectEqual(@as(usize, 2), copy.constructed.items.len);
     try std.testing.expectEqual(@as(u64, 44), copy.timed.events.items[0].due_tick);
+    const leaf = transformations.index(.{ 6, 5, 9 });
+    copy.remove(leaf);
+    try std.testing.expectEqualDeep(tree, copy.trees.find(tree.instance()).?);
+    try std.testing.expect(copy.trees.remove(tree.instance()));
+    try std.testing.expectEqual(null, copy.trees.find(tree.instance()));
+    try std.testing.expectEqualDeep(tree, source.trees.find(tree.instance()).?);
 }
-test "fallible metadata preparation and cloning clean up all allocation failures" {
+test "fallible metadata preparation and cloning with tree records clean up all allocation failures" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, exerciseFallibleMetadata, .{});
 }

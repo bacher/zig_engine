@@ -2842,6 +2842,7 @@ test {
     _ = roads;
     _ = block_rules;
     _ = @import("timer_kernel.zig");
+    _ = @import("chunk_metadata.zig");
 }
 
 fn exerciseOptimisticAdmission(allocator: std.mem.Allocator) !void {
