@@ -1,4 +1,4 @@
-/// SplitMix64 finalizer, pinned to generator 2/version 1. Wrapping arithmetic
+/// SplitMix64 finalizer, pinned to generator ID 2. Wrapping arithmetic
 /// and explicit unsigned coordinate encoding make streams platform independent.
 pub fn mix(input: u64) u64 {
     var z = input +% 0x9e3779b97f4a7c15;

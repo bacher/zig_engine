@@ -10,20 +10,19 @@ const log_piles = @import("log_piles.zig");
 const trees = @import("trees.zig");
 const TreeRecord = @import("../tree_ownership.zig").Record;
 pub const WorldTime = @import("../world_clock.zig").Time;
-// Version 29 adds workbench-sourced construction cargo to the ledger.
-// Readable versions 16–18 default absent normal pairs to idle.
-pub const food_freight_version: u32 = 27;
-pub const direct_workbench_freight_version: u32 = 28;
-pub const workbench_construction_version: u32 = 29;
-pub const tree_metadata_version: u32 = 30;
-pub const current_write_version: u32 = workbench_construction_version;
-pub const minimum_readable_version: u32 = 16;
+// Version 30 requires a tree section in every saved chunk and enables log piles.
+pub const current_write_version: u32 = 30;
+pub const minimum_readable_version: u32 = 30;
+
+pub fn supportsVersion(version: u32) bool {
+    return minimum_readable_version <= version and version <= current_write_version;
+}
 pub const Uuid = [16]u8;
 pub const Digest = [32]u8;
 pub const cell_count = 32768;
-pub const maximum_metadata_size = cell_count * (23 + 2 + 11) + 4 * 9;
-pub const maximum_chunk_size = 58 + cell_count + maximum_metadata_size;
 pub const chunk_section_header_size = 9;
+pub const maximum_metadata_size = cell_count * (23 + 2 + 11) + 5 * chunk_section_header_size + trees.max_payload_size;
+pub const max_chunk_record_bytes = 58 + cell_count + maximum_metadata_size;
 pub const Error = error{ InvalidFormat, UnsupportedVersion, UnsupportedGenerator, UnsupportedCodec, InvalidMetadata, InvalidDescriptor, ChecksumMismatch, Overflow };
 pub const Reader = struct {
     bytes: []const u8,
@@ -86,7 +85,7 @@ pub const Chunk = struct {
 /// Wire material IDs are independent of the runtime enum's native representation.
 pub fn validBlockMaterial(material: u8) bool {
     return switch (material) {
-        0...6, 8...20, 23...28, 255 => true,
+        0...6, 8...20, 23...28, trees.trunk_material, 255 => true,
         else => false,
     };
 }
@@ -98,31 +97,26 @@ const FoodChunkContext = struct {
 };
 const MetadataContext = struct {
     food: FoodChunkContext = .{},
-    tree_chunk: ?u32 = null,
+    chunk_id: u32 = 0,
 };
 pub const FoodRow = struct { cell: u16, placed: food.PlacedCrate };
 pub const food_chunk_stride = 2 + food_codec.placed_item_size;
 
-pub fn validateMetadata(blocks: []const u8, metadata: []const u8, dimensions: [3]u32) Error!void {
+fn validateMetadata(blocks: []const u8, metadata: []const u8, dimensions: [3]u32) Error!void {
     _ = try validateMetadataAt(blocks, metadata, dimensions, .{});
 }
 
-fn maximumMetadataSize(tree_records: bool) usize {
-    const tree_bytes: usize = if (tree_records) chunk_section_header_size + trees.max_payload_size else 0;
-    return maximum_metadata_size + tree_bytes;
-}
-
 fn validateMetadataAt(blocks: []const u8, metadata: []const u8, dimensions: [3]u32, context: MetadataContext) Error!?WorldTime {
-    if (blocks.len != cell_count or metadata.len > maximumMetadataSize(context.tree_chunk != null)) return error.InvalidMetadata;
+    if (blocks.len != cell_count or metadata.len > maximum_metadata_size) return error.InvalidMetadata;
     var custom_count: usize = 0;
     var crate_count: usize = 0;
     var tree_blocks: usize = 0;
     var earliest: ?WorldTime = null;
     for (blocks) |b| {
-        if (!validBlockMaterial(b) and !(context.tree_chunk != null and b == trees.trunk_material)) return error.InvalidFormat;
+        if (!validBlockMaterial(b)) return error.InvalidFormat;
         if (b == 255) custom_count += 1;
         if (b == 28) crate_count += 1;
-        if (context.tree_chunk != null and (b == trees.trunk_material or b == trees.leaf_material)) tree_blocks += 1;
+        if (b == trees.trunk_material or b == trees.leaf_material) tree_blocks += 1;
     }
     var found_custom = false;
     var previous: u16 = 0;
@@ -187,21 +181,18 @@ fn validateMetadataAt(blocks: []const u8, metadata: []const u8, dimensions: [3]u
                 }
                 crate_count = 0;
             },
-            trees.kind => {
-                const id = context.tree_chunk orelse return error.InvalidMetadata;
-                try trees.validate(&payload, blocks, dimensions, id, tree_blocks);
-            },
+            trees.kind => try trees.validate(&payload, blocks, dimensions, context.chunk_id, tree_blocks),
             else => unreachable,
         }
         try payload.done();
     }
-    if ((custom_count != 0 and !found_custom) or crate_count != 0 or (context.tree_chunk != null and previous != trees.kind)) return error.InvalidMetadata;
+    if ((custom_count != 0 and !found_custom) or crate_count != 0 or previous != trees.kind) return error.InvalidMetadata;
     return earliest;
 }
 
 const ChunkParts = struct { id: u32, revision: u64, flags: u8, codec: u8, payload: []const u8, metadata: []const u8 };
-fn chunkParts(uuid: Uuid, bytes: []const u8, codec: ChunkCodec) Error!ChunkParts {
-    if (bytes.len < 58 or bytes.len > codec.maximumRecordSize()) return error.InvalidFormat;
+fn chunkParts(uuid: Uuid, bytes: []const u8) Error!ChunkParts {
+    if (bytes.len < 58 or bytes.len > max_chunk_record_bytes) return error.InvalidFormat;
     var r: Reader = .{ .bytes = bytes };
     if (try r.int(u32) != bytes.len) return error.InvalidFormat;
     const id = try r.int(u32);
@@ -214,7 +205,7 @@ fn chunkParts(uuid: Uuid, bytes: []const u8, codec: ChunkCodec) Error!ChunkParts
     if (length > cell_count) return error.InvalidFormat;
     const payload = try r.take(length);
     const metadata_len = try r.int(u32);
-    if (metadata_len > maximumMetadataSize(codec.tree_records)) return error.InvalidMetadata;
+    if (metadata_len > maximum_metadata_size) return error.InvalidMetadata;
     const metadata = try r.take(metadata_len);
     const checksum = try r.take(32);
     try r.done();
@@ -253,64 +244,42 @@ pub fn validateChunkRecordAt(uuid: Uuid, bytes: []const u8, dimensions: [3]u32, 
 pub fn decodeChunk(allocator: std.mem.Allocator, uuid: Uuid, bytes: []const u8, dimensions: [3]u32) !Chunk {
     return (ChunkCodec{ .dimensions = dimensions }).decode(allocator, uuid, bytes);
 }
-pub fn encodeChunk(allocator: std.mem.Allocator, uuid: Uuid, chunk: ChunkView) ![]u8 {
-    // Endpoint bounds are validated against the saved layout at the container boundary.
-    return (ChunkCodec{ .dimensions = .{ 134217728, 134217728, 134217728 } }).encode(allocator, uuid, chunk);
-}
-
-/// The enclosing save version selects the schema. A tree section is required
-/// in every changed image at version 30, even when its record count is zero.
+/// Every changed chunk carries the local tree descriptors, even when empty.
 pub const ChunkCodec = struct {
     dimensions: [3]u32,
-    tree_records: bool = false,
-
-    pub fn forVersion(dimensions: [3]u32, version: u32) ChunkCodec {
-        return .{ .dimensions = dimensions, .tree_records = version >= tree_metadata_version };
-    }
-
-    pub fn maximumRecordSize(self: ChunkCodec) usize {
-        return 58 + cell_count + maximumMetadataSize(self.tree_records);
-    }
-
-    fn context(self: ChunkCodec, id: u32, revision: u64, captured_tick: food.Tick) MetadataContext {
-        return .{
-            .food = .{ .revision = revision, .captured_tick = captured_tick },
-            .tree_chunk = if (self.tree_records) id else null,
-        };
-    }
 
     pub fn validate(self: ChunkCodec, uuid: Uuid, bytes: []const u8) Error!void {
         _ = try self.validateAt(uuid, bytes, max_food_tick);
     }
 
     pub fn validateAt(self: ChunkCodec, uuid: Uuid, bytes: []const u8, captured_tick: food.Tick) Error!?WorldTime {
-        const parts = try chunkParts(uuid, bytes, self);
+        const parts = try chunkParts(uuid, bytes);
         try validateChunkId(parts.id, self.dimensions);
         var blocks: [cell_count]u8 = undefined;
         try expand(parts, &blocks);
-        return validateMetadataAt(&blocks, parts.metadata, self.dimensions, self.context(parts.id, parts.revision, captured_tick));
+        return validateMetadataAt(&blocks, parts.metadata, self.dimensions, .{ .chunk_id = parts.id, .food = .{ .revision = parts.revision, .captured_tick = captured_tick } });
     }
 
     pub fn decode(self: ChunkCodec, allocator: std.mem.Allocator, uuid: Uuid, bytes: []const u8) !Chunk {
-        const parts = try chunkParts(uuid, bytes, self);
+        const parts = try chunkParts(uuid, bytes);
         try validateChunkId(parts.id, self.dimensions);
         const blocks = try allocator.alloc(u8, cell_count);
         errdefer allocator.free(blocks);
         try expand(parts, blocks);
-        _ = try validateMetadataAt(blocks, parts.metadata, self.dimensions, self.context(parts.id, parts.revision, max_food_tick));
+        _ = try validateMetadataAt(blocks, parts.metadata, self.dimensions, .{ .chunk_id = parts.id, .food = .{ .revision = parts.revision } });
         const metadata = try allocator.dupe(u8, parts.metadata);
         return .{ .id = parts.id, .revision = parts.revision, .is_unreachable = parts.flags == 1, .blocks = blocks, .metadata = metadata };
     }
 
     pub fn decodeMetadata(self: ChunkCodec, allocator: std.mem.Allocator, chunk: ChunkView) !Metadata {
-        if (self.tree_records) try validateChunkId(chunk.id, self.dimensions);
-        _ = try validateMetadataAt(chunk.blocks, chunk.metadata, self.dimensions, self.context(chunk.id, chunk.revision, max_food_tick));
+        try validateChunkId(chunk.id, self.dimensions);
+        _ = try validateMetadataAt(chunk.blocks, chunk.metadata, self.dimensions, .{ .chunk_id = chunk.id, .food = .{ .revision = chunk.revision } });
         return importMetadata(allocator, chunk.blocks, chunk.metadata);
     }
 
     pub fn encode(self: ChunkCodec, allocator: std.mem.Allocator, uuid: Uuid, chunk: ChunkView) ![]u8 {
-        if (self.tree_records) try validateChunkId(chunk.id, self.dimensions);
-        _ = try validateMetadataAt(chunk.blocks, chunk.metadata, self.dimensions, self.context(chunk.id, chunk.revision, max_food_tick));
+        try validateChunkId(chunk.id, self.dimensions);
+        _ = try validateMetadataAt(chunk.blocks, chunk.metadata, self.dimensions, .{ .chunk_id = chunk.id, .food = .{ .revision = chunk.revision } });
         return encodeChunkPayload(allocator, uuid, chunk);
     }
 };
@@ -373,7 +342,6 @@ pub const GlobalSimulation = struct {
     gatherer_records: []const u8 = &.{},
     next_gatherer: u64 = 1,
     piles: log_piles.Snapshot = .{},
-    tree_sections: bool = false,
 };
 
 pub fn globalSimulation(bytes: []const u8) Error!GlobalSimulation {
@@ -400,7 +368,6 @@ pub fn globalSimulation(bytes: []const u8) Error!GlobalSimulation {
             var simulation: GlobalSimulation = .{ .workbenches = bench_payload, .gatherer_records = gatherer_records, .next_gatherer = next_gatherer };
             if (schema == global_tree_version) {
                 if (reader.pos == payload.len) return error.InvalidFormat;
-                simulation.tree_sections = true;
                 var previous_kind: u8 = 0;
                 while (reader.pos != payload.len) {
                     const kind = try reader.int(u8);
@@ -620,8 +587,8 @@ pub fn validatePlayersAt(bytes: []const u8, count: u64, captured_tick: food.Tick
     try r.done();
 }
 
-pub const generator_id: u16 = 2;
-pub const generator_version: u32 = 1;
+pub const generator_id = generation_settings.generator_id;
+pub const generator_version = generation_settings.generator_version;
 pub const maximum_descriptor_size: usize = 4096;
 pub const descriptor_fixed_size: usize = 41;
 pub const Profile = enum(u8) { natural = 0, flat = 1 };
@@ -749,7 +716,7 @@ pub const MetadataView = struct {
     timers: []const Timer = &.{},
     food_crates: []const FoodRow = &.{},
     food_context: FoodChunkContext = .{},
-    tree_records: ?[]const TreeRecord = null,
+    tree_records: []const TreeRecord = &.{},
 };
 pub fn encodeMetadata(allocator: std.mem.Allocator, view: MetadataView) ![]u8 {
     if (view.roads.len > cell_count or view.construction.len > cell_count or view.timers.len > cell_count or view.food_crates.len > cell_count) return error.InvalidMetadata;
@@ -771,11 +738,11 @@ pub fn encodeMetadata(allocator: std.mem.Allocator, view: MetadataView) ![]u8 {
         seen[timer.cell] = true;
     }
     const crate_bytes = view.food_crates.len * food_chunk_stride;
-    const tree_bytes = if (view.tree_records) |records| try trees.payloadSize(records.len) else 0;
+    const tree_bytes = try trees.payloadSize(view.tree_records.len);
     const size = roads_len + view.construction.len * 2 + view.timers.len * 11 + crate_bytes +
         @as(usize, if (roads_len > 0) 9 else 0) + @as(usize, if (view.construction.len > 0) 9 else 0) +
         @as(usize, if (view.timers.len > 0) 9 else 0) + @as(usize, if (crate_bytes > 0) 9 else 0) +
-        @as(usize, if (tree_bytes > 0) chunk_section_header_size + tree_bytes else 0);
+        chunk_section_header_size + tree_bytes;
     const out = try allocator.alloc(u8, size);
     errdefer allocator.free(out);
     var p: usize = 0;
@@ -815,10 +782,8 @@ pub fn encodeMetadata(allocator: std.mem.Allocator, view: MetadataView) ![]u8 {
             previous_cell = row.cell;
         }
     }
-    if (view.tree_records) |records| {
-        sectionHeader(out, &p, trees.kind, tree_bytes);
-        try trees.write(allocator, out, &p, records);
-    }
+    sectionHeader(out, &p, trees.kind, tree_bytes);
+    try trees.write(allocator, out, &p, view.tree_records);
     std.debug.assert(p == out.len);
     return out;
 }
@@ -829,6 +794,15 @@ fn sectionHeader(out: []u8, p: *usize, kind: u16, size: usize) void {
     put(u32, out, p, @intCast(size));
 }
 
+pub const empty_metadata = blk: {
+    var bytes: [chunk_section_header_size + trees.header_size]u8 = undefined;
+    var pos: usize = 0;
+    sectionHeader(&bytes, &pos, trees.kind, trees.header_size);
+    put(u16, &bytes, &pos, @import("../tree_shapes.zig").version);
+    put(u16, &bytes, &pos, 0);
+    break :blk bytes;
+};
+
 test "chunk codecs roundtrip air, deferred trailing air, raw fallback and corruption" {
     const a = std.testing.allocator;
     const uuid = @as([16]u8, @splat(7));
@@ -837,7 +811,7 @@ test "chunk codecs roundtrip air, deferred trailing air, raw fallback and corrup
     for (scenarios) |n| {
         @memset(&blocks, 0);
         for (0..n) |i| blocks[i] = @intCast(i % 2 + 1);
-        const bytes = try encodeChunk(a, uuid, .{ .id = 0xffffffff, .revision = 0xffffffffffffffff, .is_unreachable = true, .blocks = &blocks, .metadata = &.{} });
+        const bytes = try (ChunkCodec{ .dimensions = .{ 32768, 32768, 4 } }).encode(a, uuid, .{ .id = 0xffffffff, .revision = 0xffffffffffffffff, .is_unreachable = true, .blocks = &blocks, .metadata = &empty_metadata });
         defer a.free(bytes);
         try std.testing.expectEqual(@as(u8, if (n == cell_count) 0 else 1), bytes[17]);
         var decoded = try decodeChunk(a, uuid, bytes, .{ 32768, 32768, 4 });
@@ -927,7 +901,7 @@ test "generator descriptors reject legacy unsupported and malformed profile payl
         try std.testing.expectError(error.UnsupportedGenerator, validateDescriptor(descriptor));
     }
     descriptor.generator_id = generator_id;
-    for ([_]u32{ 0, 2, std.math.maxInt(u32) }) |version| {
+    for ([_]u32{ 0, 1, 3, std.math.maxInt(u32) }) |version| {
         descriptor.generator_version = version;
         try std.testing.expectError(error.UnsupportedVersion, validateDescriptor(descriptor));
     }
@@ -939,7 +913,7 @@ test "generator descriptors reject legacy unsupported and malformed profile payl
         try std.testing.expectError(error.UnsupportedGenerator, decodeDescriptor(bytes));
     }
     bytes[19] = generator_id;
-    bytes[21] = 2;
+    bytes[21] = 1;
     try std.testing.expectError(error.UnsupportedVersion, decodeDescriptor(bytes));
     bytes[21] = generator_version;
     bytes[37] = 255;
@@ -973,8 +947,8 @@ test "natural materials persist as blocks while foliage and deeprock remain outs
     const allocator = std.testing.allocator;
     const uuid = @as([16]u8, @splat(42));
     var blocks = @as([cell_count]u8, @splat(0));
-    for (15..21) |material| blocks[material] = @intCast(material);
-    const encoded = try encodeChunk(allocator, uuid, .{ .id = 1, .revision = 3, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
+    for (16..21) |material| blocks[material] = @intCast(material);
+    const encoded = try (ChunkCodec{ .dimensions = .{ 4, 4, 4 } }).encode(allocator, uuid, .{ .id = 1, .revision = 3, .is_unreachable = false, .blocks = &blocks, .metadata = &empty_metadata });
     defer allocator.free(encoded);
     var restored = try decodeChunk(allocator, uuid, encoded, .{ 4, 4, 4 });
     defer restored.deinit(allocator);
@@ -982,9 +956,9 @@ test "natural materials persist as blocks while foliage and deeprock remain outs
     for ([_]u8{ 15, 20 }) |material| {
         try std.testing.expectError(error.InvalidFormat, encodePlayer(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = material }));
     }
-    for ([_]u8{ 21, 22, 30, 254 }) |material| {
+    for ([_]u8{ 21, 22, 29, 254 }) |material| {
         blocks[0] = material;
-        try std.testing.expectError(error.InvalidFormat, encodeChunk(allocator, uuid, .{ .id = 1, .revision = 3, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} }));
+        try std.testing.expectError(error.InvalidFormat, (ChunkCodec{ .dimensions = .{ 4, 4, 4 } }).encode(allocator, uuid, .{ .id = 1, .revision = 3, .is_unreachable = false, .blocks = &blocks, .metadata = &empty_metadata }));
     }
     encoded[22] = 22;
     resealChunk(uuid, encoded);
@@ -997,7 +971,7 @@ fn allocationScenario(a: std.mem.Allocator) !void {
     blocks[0] = 255;
     const metadata = try encodeMetadata(a, .{ .roads = &.{.{}} });
     defer a.free(metadata);
-    const bytes = try encodeChunk(a, @as([16]u8, @splat(0)), .{ .id = 0, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
+    const bytes = try (ChunkCodec{ .dimensions = .{ 2, 2, 2 } }).encode(a, @as([16]u8, @splat(0)), .{ .id = 0, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
     defer a.free(bytes);
     var decoded = try decodeChunk(a, @as([16]u8, @splat(0)), bytes, .{ 1, 1, 1 });
     defer decoded.deinit(a);
@@ -1010,7 +984,7 @@ test "all codec allocation failures release owned buffers" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, allocationScenario, .{});
 }
 
-const tree_test_codec: ChunkCodec = .forVersion(.{ 2, 2, 2 }, tree_metadata_version);
+const tree_test_codec: ChunkCodec = .{ .dimensions = .{ 2, 2, 2 } };
 const tree_test_uuid: Uuid = @splat(31);
 const tree_test_layout = @import("engine").WorldLayout.init(.{ .size_in_chunks = tree_test_codec.dimensions }) catch unreachable;
 const tree_test_coords: @import("engine").ChunkCoords = .{ 1, 0, 1 };
@@ -1165,62 +1139,18 @@ test "tree chunk codec rejects malformed records, geometry and living occupancy"
     try checkInvalidTreeChunk(chunk, error.InvalidMetadata);
 }
 
-test "tree chunk codec requires bare soil beneath a root when its support is local" {
-    const allocator = std.testing.allocator;
-    const BlockType = @import("engine").voxel_chunk.BlockType;
-    const index = @import("../block_transformations.zig").index;
-    const record = TreeRecord.planted(.{
-        .root = .{ 40, 16, 35 },
-        .variant = .{ .shape_id = .compact, .quarter_turns = 0 },
-    }, 83);
-    var blocks = treeChunkFixture(&.{record});
-    const root_index = index(.{ 8, 16, 3 });
-    const support_index = index(.{ 8, 16, 2 });
-    try std.testing.expectEqual(trees.trunk_material, blocks[root_index]);
-    const metadata = try encodeMetadata(allocator, .{ .tree_records = &.{record} });
-    defer allocator.free(metadata);
-    const chunk: ChunkView = .{
-        .id = tree_test_layout.encodeChunkCoords(tree_test_coords),
-        .revision = 2,
-        .is_unreachable = false,
-        .blocks = &blocks,
-        .metadata = metadata,
-    };
-    blocks[support_index] = @backingInt(BlockType.dirt);
-    const bytes = try tree_test_codec.encode(allocator, tree_test_uuid, chunk);
-    defer allocator.free(bytes);
-    try tree_test_codec.validate(tree_test_uuid, bytes);
-    for ([_]BlockType{ .none, .stone, .tree_trunk, .grass }) |material| {
-        blocks[support_index] = @backingInt(material);
-        try checkInvalidTreeChunk(chunk, error.InvalidMetadata);
-    }
-
-    // A stem at local Z zero has no support cell in this image.
-    var boundary = record;
-    boundary.descriptor.root[2] = 32;
-    const boundary_blocks = treeChunkFixture(&.{boundary});
-    const boundary_metadata = try encodeMetadata(allocator, .{ .tree_records = &.{boundary} });
-    defer allocator.free(boundary_metadata);
-    var boundary_chunk = chunk;
-    boundary_chunk.blocks = &boundary_blocks;
-    boundary_chunk.metadata = boundary_metadata;
-    const boundary_bytes = try tree_test_codec.encode(allocator, tree_test_uuid, boundary_chunk);
-    defer allocator.free(boundary_bytes);
-    try tree_test_codec.validate(tree_test_uuid, boundary_bytes);
-}
-
-test "tree chunk codec requires an explicit empty image and preserves format 29 rules" {
+test "tree chunk codec requires an explicit empty image" {
     const allocator = std.testing.allocator;
     var blocks: [cell_count]u8 = @splat(0);
     var chunk: ChunkView = .{ .id = 0, .revision = 3, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} };
     try checkInvalidTreeChunk(chunk, error.InvalidMetadata);
-    const empty = try encodeMetadata(allocator, .{ .tree_records = &.{} });
+    const empty = try encodeMetadata(allocator, .{});
     defer allocator.free(empty);
+    try std.testing.expectEqualSlices(u8, &empty_metadata, empty);
     chunk.metadata = empty;
-    try std.testing.expectError(error.InvalidMetadata, encodeChunk(allocator, tree_test_uuid, chunk));
     const record = try tree_test_codec.encode(allocator, tree_test_uuid, chunk);
     defer allocator.free(record);
-    try std.testing.expectError(error.InvalidMetadata, validateChunkRecord(tree_test_uuid, record, tree_test_codec.dimensions));
+    try validateChunkRecord(tree_test_uuid, record, tree_test_codec.dimensions);
     var decoded = try tree_test_codec.decode(allocator, tree_test_uuid, record);
     defer decoded.deinit(allocator);
     var metadata = try tree_test_codec.decodeMetadata(allocator, decoded.view());
@@ -1229,8 +1159,7 @@ test "tree chunk codec requires an explicit empty image and preserves format 29 
     blocks[0] = trees.leaf_material;
     try checkInvalidTreeChunk(chunk, error.InvalidMetadata);
     blocks[0] = trees.trunk_material;
-    chunk.metadata = &.{};
-    try std.testing.expectError(error.InvalidFormat, encodeChunk(allocator, tree_test_uuid, chunk));
+    try checkInvalidTreeChunk(chunk, error.InvalidMetadata);
 }
 
 test "tree chunk codec retains a descriptor when every local crown cell was trimmed" {
@@ -1271,7 +1200,7 @@ pub const Metadata = struct {
         self.* = undefined;
     }
 };
-pub fn decodeMetadata(allocator: std.mem.Allocator, blocks: []const u8, bytes: []const u8, dimensions: [3]u32) !Metadata {
+fn decodeMetadata(allocator: std.mem.Allocator, blocks: []const u8, bytes: []const u8, dimensions: [3]u32) !Metadata {
     try validateMetadata(blocks, bytes, dimensions);
     return importMetadata(allocator, blocks, bytes);
 }
@@ -1332,7 +1261,7 @@ fn importMetadata(allocator: std.mem.Allocator, blocks: []const u8, bytes: []con
         .cell = try r.int(u16),
         .placed = food_codec.readPlacedItem(&r, max_food_tick, std.math.maxInt(u64)) catch return error.InvalidMetadata,
     };
-    const tree_records: []TreeRecord = if (tree_bytes.len != 0) try trees.decode(allocator, tree_bytes) else &.{};
+    const tree_records = try trees.decode(allocator, tree_bytes);
     return .{ .roads = roads, .construction = construction, .timers = timers, .food_crates = food_crates, .tree_records = tree_records };
 }
 
@@ -1340,13 +1269,13 @@ test "exact air record framing and hash domain binds world identity" {
     const a = std.testing.allocator;
     const uuid = @as([16]u8, @splat(0));
     const blocks = @as([cell_count]u8, @splat(0));
-    const record = try encodeChunk(a, uuid, .{ .id = 0x78563412, .revision = 0x0807060504030201, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
+    const record = try (ChunkCodec{ .dimensions = .{ 32768, 32768, 4 } }).encode(a, uuid, .{ .id = 0x78563412, .revision = 0x0807060504030201, .is_unreachable = false, .blocks = &blocks, .metadata = &empty_metadata });
     defer a.free(record);
-    try std.testing.expectEqual(@as(usize, 58), record.len);
-    try std.testing.expectEqualSlices(u8, &.{ 58, 0, 0, 0, 0x12, 0x34, 0x56, 0x78, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0 }, record[0..26]);
+    try std.testing.expectEqual(@as(usize, 71), record.len);
+    try std.testing.expectEqualSlices(u8, &.{ 71, 0, 0, 0, 0x12, 0x34, 0x56, 0x78, 1, 2, 3, 4, 5, 6, 7, 8, 0, 1, 0, 0, 0, 0, 13, 0, 0, 0 }, record[0..26]);
     try std.testing.expectError(error.ChecksumMismatch, validateChunkRecord(@as([16]u8, @splat(1)), record, .{ 512, 256, 8 }));
-    const wrong = hash("ZGW-CHUNK-1", &.{ &uuid, record[0..26] });
-    try std.testing.expect(!std.mem.eql(u8, &wrong, record[26..]));
+    const wrong = hash("ZGW-CHUNK-1", &.{ &uuid, record[0..39] });
+    try std.testing.expect(!std.mem.eql(u8, &wrong, record[39..]));
 }
 test "metadata sections reject unknown flags schemas duplicates and truncation" {
     var blocks = @as([cell_count]u8, @splat(0));
@@ -1380,7 +1309,7 @@ test "structurally invalid RLE is rejected even with matching checksum" {
     const uuid = @as([16]u8, @splat(0));
     var blocks = @as([cell_count]u8, @splat(0));
     blocks[0] = 1;
-    const bytes = try encodeChunk(a, uuid, .{ .id = 0, .revision = 0, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
+    const bytes = try (ChunkCodec{ .dimensions = .{ 2, 2, 2 } }).encode(a, uuid, .{ .id = 0, .revision = 0, .is_unreachable = false, .blocks = &blocks, .metadata = &empty_metadata });
     defer a.free(bytes);
     bytes[23] = 0;
     resealChunk(uuid, bytes);
@@ -1439,8 +1368,6 @@ test "all metadata sections may reach independent bounds and full wire record ca
     metadata[11] = 64;
     try std.testing.expectError(error.InvalidMetadata, validateMetadata(&blocks, metadata, .{ 2, 2, 2 }));
 }
-
-pub const max_chunk_record_bytes = maximum_chunk_size;
 
 test "inventory schema roundtrips all carried materials and migrates legacy empty players" {
     for ([_]?u8{ null, 2, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 23, 24, 25, 26, 27 }) |material| {
@@ -1521,9 +1448,9 @@ test "food crate container schemas enforce material, amount, cut and placement l
     const metadata = try encodeMetadata(allocator, .{ .food_crates = &.{row} });
     defer allocator.free(metadata);
     var chunk: ChunkView = .{ .id = 0, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = metadata };
-    try std.testing.expectError(error.InvalidMetadata, encodeChunk(allocator, uuid, chunk));
+    try std.testing.expectError(error.InvalidMetadata, (ChunkCodec{ .dimensions = dimensions }).encode(allocator, uuid, chunk));
     chunk.revision = 2;
-    const encoded = try encodeChunk(allocator, uuid, chunk);
+    const encoded = try (ChunkCodec{ .dimensions = dimensions }).encode(allocator, uuid, chunk);
     defer allocator.free(encoded);
     try std.testing.expectError(error.InvalidMetadata, validateChunkRecordAt(uuid, encoded, dimensions, .zero));
     try std.testing.expectEqualDeep(item.expiry(), try validateChunkRecordAt(uuid, encoded, dimensions, tick));
@@ -1531,10 +1458,10 @@ test "food crate container schemas enforce material, amount, cut and placement l
     defer decoded.deinit(allocator);
     try std.testing.expectEqualDeep(row, decoded.food_crates[0]);
     blocks[20] = 27;
-    try std.testing.expectError(error.InvalidMetadata, encodeChunk(allocator, uuid, chunk));
+    try std.testing.expectError(error.InvalidMetadata, (ChunkCodec{ .dimensions = dimensions }).encode(allocator, uuid, chunk));
     blocks[20] = 28;
-    chunk.metadata = &.{};
-    try std.testing.expectError(error.InvalidMetadata, encodeChunk(allocator, uuid, chunk));
+    chunk.metadata = &empty_metadata;
+    try std.testing.expectError(error.InvalidMetadata, (ChunkCodec{ .dimensions = dimensions }).encode(allocator, uuid, chunk));
 }
 
 test "hand craft player wire preserves exact schedules rejects malformed fields and reads mixed legacy records" {

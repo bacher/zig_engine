@@ -22,9 +22,6 @@ pub const NaturalWorld = struct {
     first_start: [3]u32,
     report: PreparationReport,
     deposits: Deposits = undefined,
-    // Switch at the generator/save version change. Tests and generation
-    // measurements can exercise the catalog before that change is active.
-    tree_version: vegetation.Version = .legacy,
 
     pub fn init(allocator: std.mem.Allocator, layout: *const WorldLayout, seed: u64, settings: NaturalSettings, report: *PreparationReport) preparation.PrepareError!NaturalWorld {
         return initWithOptions(allocator, layout, seed, settings, report, .{});
@@ -502,23 +499,36 @@ test "trees retain complete nonintersecting shapes and climate clearance" {
             meadow_trees += column.tree_count;
         }
         for (column.trees[0..column.tree_count], 0..) |tree, index| {
-            try std.testing.expect(tree.form.legacy == 4 or tree.form.legacy == 5);
             try std.testing.expectEqualDeep(tree, vegetation.eligible(&world, tree.cell[0] - layout.size_in_blocks[0] / 8, tree.cell[1]).?);
             try std.testing.expect(vegetation.accepted(&world, tree));
-            for (column.trees[index + 1 .. column.tree_count]) |other| try std.testing.expect(@abs(hash.distanceX(tree.root[0], other.root[0], layout.size_in_blocks[0])) > 5 or @abs(@as(i64, tree.root[1]) - other.root[1]) > 5);
-            for (0..5) |oy| for (0..5) |ox| {
-                const tx = @as(i64, tree.root[0]) + @as(i64, @intCast(ox)) - 2;
-                const ty: u32 = @intCast(@as(i64, tree.root[1]) + @as(i64, @intCast(oy)) - 2);
+            const geometry = tree.variant.geometry();
+            for (column.trees[index + 1 .. column.tree_count]) |other| {
+                const dx = hash.distanceX(other.root[0], tree.root[0], layout.size_in_blocks[0]);
+                const dy = @as(i64, other.root[1]) - tree.root[1];
+                const bounds = geometry.bounds;
+                const other_bounds = other.variant.geometry().bounds;
+                try std.testing.expect(
+                    dx + other_bounds.min[0] > @as(i64, bounds.max[0]) + 1 or
+                        dx + other_bounds.max[0] < @as(i64, bounds.min[0]) - 1 or
+                        dy + other_bounds.min[1] > @as(i64, bounds.max[1]) + 1 or
+                        dy + other_bounds.max[1] < @as(i64, bounds.min[1]) - 1,
+                );
+            }
+            for (geometry.columns) |occupied| {
+                const tx = @as(i64, tree.root[0]) + occupied.offset[0];
+                const ty: u32 = @intCast(@as(i64, tree.root[1]) + occupied.offset[1]);
                 const under = world.baseEnvironmentAt(tx, ty);
                 try std.testing.expect(under.climate != .frozen and under.climate != .desert and !under.water_present);
-                const bottom = tree.root[2] + if (ox == 2 and oy == 2) @as(u32, 0) else tree.form.legacy - 2;
-                try std.testing.expect(under.terrain_height <= bottom);
-            };
-            if (!complete_tree_seen or !boundary_tree_seen or (!vertical_tree_seen and tree.root[2] % 32 + tree.form.legacy + 2 > 32)) {
+                try std.testing.expect(under.terrain_height <= tree.root[2] + @as(u32, @intCast(occupied.min_z)));
+            }
+            const crosses_z = tree.root[2] / 32 != (tree.top() - 1) / 32;
+            var touched: [tree_ownership.max_intersecting_chunks]u32 = undefined;
+            const crosses_chunk = tree_ownership.intersectingChunks(tree.descriptor(), &layout, &touched).len > 1;
+            if (!complete_tree_seen or (!boundary_tree_seen and crosses_chunk) or (!vertical_tree_seen and crosses_z)) {
                 try expectTreeReassembly(&world, tree);
                 complete_tree_seen = true;
-                if (tree.root[0] % 32 < 2 or tree.root[0] % 32 > 29 or tree.root[1] % 32 < 2 or tree.root[1] % 32 > 29 or tree.root[2] % 32 + tree.form.legacy + 2 > 32) boundary_tree_seen = true;
-                if (tree.root[2] % 32 + tree.form.legacy + 2 > 32) vertical_tree_seen = true;
+                boundary_tree_seen = boundary_tree_seen or crosses_chunk;
+                vertical_tree_seen = vertical_tree_seen or crosses_z;
             }
         }
         if (forest_sites >= 20 and meadow_sites >= 20 and boundary_tree_seen and vertical_tree_seen) break;
@@ -557,11 +567,10 @@ test "whole trees reconstruct across the X seam on protected mainland" {
     for (0..layout.size_in_blocks[1] / 8) |cell_y| {
         for ([_]i64{ 0, layout.size_in_blocks[0] / 8 - 1 }) |cell_x| {
             const tree = vegetation.eligible(&world, cell_x, @intCast(cell_y)) orelse continue;
-            if (tree.root[0] >= 2 and tree.root[0] < layout.size_in_blocks[0] - 2) continue;
+            const bounds = tree.variant.geometry().bounds;
+            if (@as(i64, tree.root[0]) + bounds.min[0] >= 0 and @as(i64, tree.root[0]) + bounds.max[0] < layout.size_in_blocks[0]) continue;
             if (!vegetation.accepted(&world, tree)) continue;
             try std.testing.expectEqualDeep(tree, vegetation.eligible(&world, tree.cell[0] - layout.size_in_blocks[0] / 8, tree.cell[1]).?);
-            const across: i64 = if (tree.root[0] < 2) -1 else layout.size_in_blocks[0];
-            try std.testing.expect(tree.legacyBlockAt(across, tree.root[1], tree.root[2] + tree.form.legacy - 1, layout.size_in_blocks[0]) != null);
             try expectTreeReassembly(&world, tree);
             seam_seen = true;
             break;
@@ -641,31 +650,15 @@ pub const NaturalColumn = struct {
         const chunk_y = @as(i64, self.coords[1]) * 32;
         const chunk_z_base = @as(i64, chunk_z) * 32;
         for (self.trees[0..self.tree_count]) |tree| {
-            switch (tree.form) {
-                .legacy => for (0..8) |dz| {
-                    for (0..5) |dy| for (0..5) |dx| {
-                        const x = @as(i64, tree.root[0]) + @as(i64, @intCast(dx)) - 2;
-                        const y: u32 = @intCast(@as(i64, tree.root[1]) + @as(i64, @intCast(dy)) - 2);
-                        const z = tree.root[2] + @as(u32, @intCast(dz));
-                        const block = tree.legacyBlockAt(x, y, z, width) orelse continue;
-                        const lx = hash.distanceX(x, chunk_x, width);
-                        const ly = @as(i64, y) - chunk_y;
-                        const lz = @as(i64, z) - chunk_z_base;
-                        if (lx >= 0 and lx < 32 and ly >= 0 and ly < 32 and lz >= 0 and lz < 32) data.blocks[@intCast(lz)][@intCast(ly)][@intCast(lx)] = block;
-                    };
-                },
-                .catalog => |variant| {
-                    const descriptor: @import("tree_shapes.zig").Descriptor = .{ .root = tree.root, .variant = variant };
-                    var intersection = tree_ownership.intersect(descriptor, self.world.layout, coords);
-                    if (intersection.next()) |first| {
-                        records.tryAdd(allocator, .generated(descriptor)) catch |err| switch (err) {
-                            error.OutOfMemory => return error.OutOfMemory,
-                            error.DuplicateTreeRoot => unreachable,
-                        };
-                        writeCatalogCell(data, first);
-                        while (intersection.next()) |cell| writeCatalogCell(data, cell);
-                    }
-                },
+            const descriptor = tree.descriptor();
+            var intersection = tree_ownership.intersect(descriptor, self.world.layout, coords);
+            if (intersection.next()) |first| {
+                records.tryAdd(allocator, .generated(descriptor)) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.DuplicateTreeRoot => unreachable,
+                };
+                writeTreeCell(data, first);
+                while (intersection.next()) |cell| writeTreeCell(data, cell);
             }
             const lx = hash.distanceX(tree.root[0], chunk_x, width);
             const ly = @as(i64, tree.root[1]) - chunk_y;
@@ -674,10 +667,10 @@ pub const NaturalColumn = struct {
         }
     }
 
-    fn writeCatalogCell(data: *WorldChunkData, cell: tree_ownership.ChunkCell) void {
+    fn writeTreeCell(data: *WorldChunkData, cell: tree_ownership.ChunkCell) void {
         const x, const y, const z = cell.local;
         std.debug.assert(data.blocks[z][y][x] == .none);
-        data.blocks[z][y][x] = vegetation.catalogBlock(cell.role);
+        data.blocks[z][y][x] = vegetation.blockForRole(cell.role);
     }
 };
 
@@ -685,11 +678,11 @@ fn expectTreeReassembly(world: *const NaturalWorld, tree: vegetation.Tree) !void
     var cached_coords: [8][3]u32 = undefined;
     var cached_data: [8]WorldChunkData = undefined;
     var count: usize = 0;
-    for (0..8) |dz| for (0..5) |oy| for (0..5) |ox| {
-        const tx = @as(i64, tree.root[0]) + @as(i64, @intCast(ox)) - 2;
-        const ty: u32 = @intCast(@as(i64, tree.root[1]) + @as(i64, @intCast(oy)) - 2);
-        const tz = tree.root[2] + @as(u32, @intCast(dz));
-        const expected = tree.legacyBlockAt(tx, ty, tz, world.layout.size_in_blocks[0]) orelse continue;
+    for (tree.variant.geometry().cells) |cell| {
+        const tx = @as(i64, tree.root[0]) + cell.offset[0];
+        const ty: u32 = @intCast(@as(i64, tree.root[1]) + cell.offset[1]);
+        const tz = tree.root[2] + @as(u32, @intCast(cell.offset[2]));
+        const expected = vegetation.blockForRole(cell.role);
         const canonical_x = hash.wrappedX(tx, world.layout.size_in_blocks[0]);
         const coords = [3]u32{ canonical_x / 32, ty / 32, tz / 32 };
         var index: usize = 0;
@@ -703,5 +696,5 @@ fn expectTreeReassembly(world: *const NaturalWorld, tree: vegetation.Tree) !void
             count += 1;
         }
         try std.testing.expectEqual(expected, cached_data[index].blocks[tz % 32][ty % 32][canonical_x % 32]);
-    };
+    }
 }

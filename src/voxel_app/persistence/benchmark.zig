@@ -275,7 +275,7 @@ pub fn run(a: std.mem.Allocator, io: std.Io, config: Config) !Report {
         defer decoded.deinit(a);
         if (decoded.revision != config.cycles or decoded.is_unreachable or !std.mem.eql(u8, decoded.blocks, &blocks[i])) return error.OracleMismatch;
         if (config.workload == .heavy) {
-            var meta = try format.decodeMetadata(a, decoded.blocks, decoded.metadata, store.dimensions);
+            var meta = try store.chunkCodec().decodeMetadata(a, decoded.view());
             defer meta.deinit(a);
             if (meta.roads.len != 32768 or meta.construction.len != 32768 or meta.timers.len != 32768) return error.OracleMismatch;
             for (0..32768) |cell| {

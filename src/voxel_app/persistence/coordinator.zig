@@ -89,10 +89,10 @@ pub const Source = struct {
     events: []const transformations.Event,
     crate_cells: []const transformations.BlockIndex = &.{},
     crates: []const food.PlacedCrate = &.{},
-    tree_records: ?[]const TreeRecord = null,
+    tree_records: []const TreeRecord = &.{},
     retained_bytes: ?usize = null,
 
-    pub fn freeze(id: u32, epoch: u64, chunk: *const world.WorldChunk, persist_trees: bool) Source {
+    pub fn freeze(id: u32, epoch: u64, chunk: *const world.WorldChunk) Source {
         const crates = &chunk.metadata.food_crates;
         const trees = &chunk.metadata.trees.entries;
         return .{
@@ -106,7 +106,7 @@ pub const Source = struct {
             .events = chunk.metadata.timed.events.items,
             .crate_cells = crates.keys(),
             .crates = crates.values(),
-            .tree_records = if (persist_trees or trees.items.len != 0) trees.items else null,
+            .tree_records = trees.items,
             .retained_bytes = (if (chunk.content == .blocks) @as(usize, 32768) else 0) +
                 chunk.metadata.roads.capacity * @sizeOf(Road) +
                 chunk.metadata.constructed.capacity * @sizeOf(transformations.BlockIndex) +
@@ -119,11 +119,7 @@ pub const Source = struct {
         return self.retained_bytes orelse ((if (self.blocks != null) @as(usize, 32768) else 0) + self.roads.len * @sizeOf(Road) +
             self.constructed.len * @sizeOf(transformations.BlockIndex) + self.events.len * @sizeOf(transformations.Event) +
             self.crates.len * (@sizeOf(transformations.BlockIndex) + @sizeOf(food.PlacedCrate)) +
-            self.treeRecordCount() * @sizeOf(TreeRecord));
-    }
-
-    fn treeRecordCount(self: Source) usize {
-        return if (self.tree_records) |records| records.len else 0;
+            self.tree_records.len * @sizeOf(TreeRecord));
     }
 };
 pub const Event = union(enum) {
@@ -535,7 +531,7 @@ fn metadataBound(source: Source) !usize {
     if (source.constructed.len != 0) size += 9 + source.constructed.len * 2;
     if (source.events.len != 0) size += 9 + source.events.len * 11;
     if (source.crates.len != 0) size += 9 + source.crates.len * format.food_chunk_stride;
-    if (source.tree_records) |records| size += format.chunk_section_header_size + try tree_wire.payloadSize(records.len);
+    size += format.chunk_section_header_size + try tree_wire.payloadSize(source.tree_records.len);
     return size;
 }
 pub fn outputBound(source: Source) !usize {
@@ -544,7 +540,7 @@ pub fn outputBound(source: Source) !usize {
 pub fn scratchBound(source: Source) !usize {
     // Temporary encoded metadata overlaps the final record. RLE uses a bounded
     // stack buffer; allocator/stack overhead remains outside process-RAM claims.
-    const tree_count = source.treeRecordCount();
+    const tree_count = source.tree_records.len;
     const sort_bytes = if (tree_count > 1) tree_count * @sizeOf(TreeRecord) else 0;
     return try metadataBound(source) + source.roads.len * (@sizeOf(Road) + @sizeOf(format.CustomRoad)) +
         source.constructed.len * @sizeOf(u16) + source.events.len * @sizeOf(format.Timer) +
@@ -552,12 +548,8 @@ pub fn scratchBound(source: Source) !usize {
 }
 
 /// Admission can reserve a legal source's scratch without scanning chunk data.
-pub fn maximumScratchBound(persist_trees: bool) usize {
-    const tree_bytes: usize = if (persist_trees)
-        format.chunk_section_header_size + tree_wire.max_payload_size + tree_wire.max_records * @sizeOf(TreeRecord)
-    else
-        0;
-    return format.maximum_metadata_size + format.cell_count * (@max(@sizeOf(Road) + @sizeOf(format.CustomRoad), @sizeOf(format.FoodRow)) + @sizeOf(u16) + @sizeOf(format.Timer)) + tree_bytes;
+pub fn maximumScratchBound() usize {
+    return format.maximum_metadata_size + format.cell_count * (@max(@sizeOf(Road) + @sizeOf(format.CustomRoad), @sizeOf(format.FoodRow)) + @sizeOf(u16) + @sizeOf(format.Timer)) + tree_wire.max_records * @sizeOf(TreeRecord);
 }
 
 test "job reserves blueprint preparation before allocating or starting workers" {
@@ -570,7 +562,8 @@ test "job reserves blueprint preparation before allocating or starting workers" 
     store.limits = .{};
     var store_mutex: Io.Mutex = .init;
     var sources = [_]Source{.{ .id = 0, .revision = 1, .epoch = 1, .is_unreachable = false, .blocks = null, .roads = &.{}, .constructed = &.{}, .events = &.{} }};
-    const baseline = 64 + @sizeOf(Source) + 2 + @sizeOf([]u8) + changes.len + @sizeOf(Job);
+    const output_bytes = try outputBound(sources[0]);
+    const baseline = output_bytes + @sizeOf(Source) + 2 + @sizeOf([]u8) + changes.len + @sizeOf(Job) + try scratchBound(sources[0]);
     for ([_]?blueprints.PrepareSummary{ exact, null }) |supplied| {
         var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
         var job: Job = .{
@@ -578,7 +571,7 @@ test "job reserves blueprint preparation before allocating or starting workers" 
             .io = std.testing.io,
             .store = &store,
             .store_mutex = &store_mutex,
-            .limits = .{ .output_bytes = 64, .working_bytes = baseline },
+            .limits = .{ .output_bytes = output_bytes, .working_bytes = baseline },
             .notify = .{ .context = &store, .send = struct {
                 fn send(_: *anyopaque, _: Event) void {
                     unreachable;

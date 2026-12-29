@@ -8,7 +8,6 @@ const world = @import("world.zig");
 const glue = @import("world_engine_glue.zig");
 const diagnostics = @import("generation_diagnostics.zig");
 const shapes = @import("tree_shapes.zig");
-const vegetation = @import("generation_vegetation.zig");
 const Column = generation.ColumnGenerator;
 const Coords = @Vector(2, i32);
 
@@ -156,7 +155,7 @@ fn representativeSites(prepared: *const generation.PreparedWorldGenerator) ![Sit
         }
         if (e.vegetation == .forest and i % 17 == 0) {
             const column = Column.init(prepared, .{ @intCast(center[0] / 32), @intCast(center[1] / 32) });
-            const tree_count = if (@hasField(@TypeOf(column.column.natural), "tree_count")) column.column.natural.tree_count else 0;
+            const tree_count = column.column.natural.tree_count;
             if (tree_count > maximum_trees) {
                 maximum_trees = tree_count;
                 sites.getPtr(.dense_forest).block = center;
@@ -291,64 +290,56 @@ pub fn snapshot(a: std.mem.Allocator, column: *const Column, z: i32, include_sur
     return result;
 }
 
-fn compareForest(io: std.Io, a: std.mem.Allocator, prepared: *const generation.PreparedWorldGenerator, site: Site) !void {
+fn measureForest(io: std.Io, a: std.mem.Allocator, prepared: *const generation.PreparedWorldGenerator, site: Site) !void {
     const center_x: i32 = @intCast(site.block[0] / 32);
     const center_y: i32 = @intCast(site.block[1] / 32);
     const chunks = prepared.layout.size_in_chunks;
-    const natural = prepared.kind.natural;
-    const previous = natural.tree_version;
-    defer natural.tree_version = previous;
-    for ([_]vegetation.Version{ .legacy, .catalog }) |version| {
-        natural.tree_version = version;
-        var roots: usize = 0;
-        var shape_turn_counts: [shapes.adult_shapes.len][4]usize = @splat(@splat(0));
-        var column_ns: u64 = 0;
-        var snapshot_ns: u64 = 0;
-        var faces: usize = 0;
-        var peak_face_bytes: usize = 0;
-        var references: usize = 0;
-        var reference_bytes: usize = 0;
-        var peak_reference_bytes: usize = 0;
-        var chunk_count: usize = 0;
-        for (0..4) |row| for (0..4) |column_offset| {
-            const coords: Coords = .{
-                @mod(center_x - 1 + @as(i32, @intCast(column_offset)), chunks[0]),
-                std.math.clamp(center_y - 1, 0, chunks[1] - 4) + @as(i32, @intCast(row)),
-            };
-            const begin = std.Io.Clock.awake.now(io);
-            const column = Column.init(prepared, coords);
-            column_ns += elapsed(io, begin);
-            const terrain = &column.column.natural;
-            for (terrain.trees[0..terrain.tree_count]) |tree| {
-                if (tree.root[0] / 32 != coords[0] or tree.root[1] / 32 != coords[1]) continue;
-                roots += 1;
-                if (tree.form == .catalog) {
-                    const variant = tree.form.catalog;
-                    shape_turn_counts[@backingInt(variant.shape_id) - @backingInt(shapes.adult_shapes[0])][variant.quarter_turns] += 1;
-                }
-            }
-            // Use the same band for both versions, based on terrain and catalog headroom.
-            var highest: u32 = 0;
-            for (terrain.environments) |columns| for (columns) |e| {
-                highest = @max(highest, e.terrain_height, e.sea_level);
-            };
-            const top = @min(prepared.layout.size_in_blocks[2], highest + shapes.max_height);
-            const snapshot_start = std.Io.Clock.awake.now(io);
-            for ((terrain.minimum_height -| 1) / 32..(top - 1) / 32 + 1) |z| {
-                const sample = try snapshot(a, &column, @intCast(z), true);
-                faces += sample.faces;
-                peak_face_bytes = @max(peak_face_bytes, sample.surface_bytes);
-                references += sample.tree_references;
-                reference_bytes += sample.tree_metadata_bytes;
-                peak_reference_bytes = @max(peak_reference_bytes, sample.tree_metadata_bytes);
-                chunk_count += 1;
-            }
-            snapshot_ns += elapsed(io, snapshot_start);
+    var roots: usize = 0;
+    var shape_turn_counts: [shapes.adult_shapes.len][4]usize = @splat(@splat(0));
+    var column_ns: u64 = 0;
+    var snapshot_ns: u64 = 0;
+    var faces: usize = 0;
+    var peak_face_bytes: usize = 0;
+    var references: usize = 0;
+    var reference_bytes: usize = 0;
+    var peak_reference_bytes: usize = 0;
+    var chunk_count: usize = 0;
+    for (0..4) |row| for (0..4) |column_offset| {
+        const coords: Coords = .{
+            @mod(center_x - 1 + @as(i32, @intCast(column_offset)), chunks[0]),
+            std.math.clamp(center_y - 1, 0, chunks[1] - 4) + @as(i32, @intCast(row)),
         };
-        std.debug.print("forest_comparison={s} xy_columns=16 chunks={d} roots={d} column_ms={d:.3} snapshot_ms={d:.3} faces={d} peak_face_bytes={d} tree_references={d} tree_metadata_bytes={d} peak_chunk_tree_metadata_bytes={d}\n", .{ @tagName(version), chunk_count, roots, @as(f64, @floatFromInt(column_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(snapshot_ns)) / std.time.ns_per_ms, faces, peak_face_bytes, references, reference_bytes, peak_reference_bytes });
-        if (version == .catalog) for (shapes.adult_shapes, shape_turn_counts) |shape_id, counts| {
-            std.debug.print("forest_shape={s} rotation_counts={any}\n", .{ @tagName(shape_id), counts });
+        const begin = std.Io.Clock.awake.now(io);
+        const column = Column.init(prepared, coords);
+        column_ns += elapsed(io, begin);
+        const terrain = &column.column.natural;
+        for (terrain.trees[0..terrain.tree_count]) |tree| {
+            if (tree.root[0] / 32 != coords[0] or tree.root[1] / 32 != coords[1]) continue;
+            roots += 1;
+            const variant = tree.variant;
+            shape_turn_counts[@backingInt(variant.shape_id) - @backingInt(shapes.adult_shapes[0])][variant.quarter_turns] += 1;
+        }
+        // Include the terrain surface and full catalog height.
+        var highest: u32 = 0;
+        for (terrain.environments) |columns| for (columns) |e| {
+            highest = @max(highest, e.terrain_height, e.sea_level);
         };
+        const top = @min(prepared.layout.size_in_blocks[2], highest + shapes.max_height);
+        const snapshot_start = std.Io.Clock.awake.now(io);
+        for ((terrain.minimum_height -| 1) / 32..(top - 1) / 32 + 1) |z| {
+            const sample = try snapshot(a, &column, @intCast(z), true);
+            faces += sample.faces;
+            peak_face_bytes = @max(peak_face_bytes, sample.surface_bytes);
+            references += sample.tree_references;
+            reference_bytes += sample.tree_metadata_bytes;
+            peak_reference_bytes = @max(peak_reference_bytes, sample.tree_metadata_bytes);
+            chunk_count += 1;
+        }
+        snapshot_ns += elapsed(io, snapshot_start);
+    };
+    std.debug.print("forest_generator_version={d} xy_columns=16 chunks={d} roots={d} column_ms={d:.3} snapshot_ms={d:.3} faces={d} peak_face_bytes={d} tree_references={d} tree_metadata_bytes={d} peak_chunk_tree_metadata_bytes={d}\n", .{ prepared.kind.natural.report.generator_version, chunk_count, roots, @as(f64, @floatFromInt(column_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(snapshot_ns)) / std.time.ns_per_ms, faces, peak_face_bytes, references, reference_bytes, peak_reference_bytes });
+    for (shapes.adult_shapes, shape_turn_counts) |shape_id, counts| {
+        std.debug.print("forest_shape={s} rotation_counts={any}\n", .{ @tagName(shape_id), counts });
     }
 }
 
@@ -397,7 +388,7 @@ fn run(init: std.process.Init, seed: u64, rounds: usize, beaches: bool, dimensio
     const z: i32 = @intCast(start[2] / 32);
     const samples = try a.alloc(u64, rounds);
     defer a.free(samples);
-    std.debug.print("identity=2/1 profile=natural seed={d} beaches={any} mode={s} target={s}-{s} preparation_ms={d:.3} peak_owned_bytes={d} attempts={d} selected={any} references={d} max_bin={d}\n", .{ seed, beaches, @tagName(@import("builtin").mode), @tagName(@import("builtin").target.cpu.arch), @tagName(@import("builtin").target.os.tag), @as(f64, @floatFromInt(prep_ns)) / std.time.ns_per_ms, report.peak_owned_bytes, report.attempts_started, report.selected_attempt, report.feature_references, report.max_bin_occupancy });
+    std.debug.print("identity={d}/{d} profile=natural seed={d} beaches={any} mode={s} target={s}-{s} preparation_ms={d:.3} peak_owned_bytes={d} attempts={d} selected={any} references={d} max_bin={d}\n", .{ report.generator_id, report.generator_version, seed, beaches, @tagName(@import("builtin").mode), @tagName(@import("builtin").target.cpu.arch), @tagName(@import("builtin").target.os.tag), @as(f64, @floatFromInt(prep_ns)) / std.time.ns_per_ms, report.peak_owned_bytes, report.attempts_started, report.selected_attempt, report.feature_references, report.max_bin_occupancy });
     const cached = Column.init(&prepared, coords);
     var result = try snapshot(a, &cached, z, false);
     for (samples) |*sample| {
@@ -415,7 +406,7 @@ fn run(init: std.process.Init, seed: u64, rounds: usize, beaches: bool, dimensio
     }
     printSamples("cached_column_vertical_chunks", samples, @intCast(layout.size_in_chunks[2]));
     const representative_sites = try representativeSites(&prepared);
-    try compareForest(init.io, a, &prepared, representative_sites[@backingInt(SiteId.dense_forest)]);
+    try measureForest(init.io, a, &prepared, representative_sites[@backingInt(SiteId.dense_forest)]);
     var representative_digests: [representative_sites.len][32]u8 = undefined;
     for (representative_sites, 0..) |site, index| {
         try isolatedWorkload(init, a, &prepared, site, rounds, samples);

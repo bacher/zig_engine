@@ -530,17 +530,19 @@ mechanisms without overriding those contracts.
 - R53: Use the confirmed chunk-record, metadata-section, codec-ID, and checksum-domain
   layouts in the [format contract](../formats/world-persistence-v1.md) without native padding. Block codecs are u8 numbers: raw 0, standard RLE 1;
   reject reserved/unknown values 2-255 at per-record dispatch. Persist chunk revisions as
-  u64 and historical `is_unreachable` as persistent flag bit 0. Initial metadata sections
-  use schema version 1, required flag bit 0, and tags 1 custom blocks, 2 construction
-  markers, 3 pending transformations. Emit nonempty sections once in ascending tag order;
-  absence means an empty collection, subject to custom-cell correspondence requirements.
+  u64 and historical `is_unreachable` as persistent flag bit 0. Chunk metadata sections
+  use schema version 1 and required flag bit 0. Emit tags 1–4 for nonempty custom
+  blocks, construction markers, transformations and food crates respectively. Format
+  30 requires tag 5 for the tree descriptor list, including an empty list. Emit each
+  section once in ascending tag order.
 - R54: Use the schema-1 [metadata layouts and byte limits](../formats/world-persistence-v1.md#metadata-semantics-and-size-bounds): 2-byte construction
   markers, 11-byte pending transformations, and 2-byte unformed or 23-byte formed adaptive
   road records. Section payload maxima are respectively 65,536, 360,448, and 753,664 bytes.
   Including three 9-byte section headers, the initial combined metadata bound is 1,179,675
-  bytes. These are conservative serialized limits, not allocation sizes or expected usage.
-  Empty metadata occupies zero payload bytes. Derive version-specific bounds again when
-  supported custom types or schemas change; validate framing/counts before allocation.
+  bytes for those three sections. Format 30 also includes the food crate and tree
+  section bounds from the binary contract. A chunk with entirely empty collections
+  carries the 13-byte empty tree section. Validate framing and counts before allocating
+  storage for actual entries.
 - R55: Distinguish an incomplete final WAL append from committed corruption or missing
   committed dependencies. Routine recovery may discard a clearly incomplete append after
   the last validated commit when no retained successor depends on it. Complete framed
@@ -1392,11 +1394,11 @@ mechanisms without overriding those contracts.
 - AC86: GIVEN raw and standard RLE chunk fixtures WHEN encoded THEN codec IDs are respectively
   u8 0 and 1, the record follows the confirmed field order with 58 bytes of fixed overhead,
   and its length includes the 32-byte checksum. Unknown codecs fail at per-record dispatch.
-- AC87: GIVEN empty and nonempty metadata collections WHEN serialized THEN empty sections
-  are absent and nonempty sections appear once in ascending type order with the specified
-  9-byte headers, schema version 1, and required bit. Reject duplicate/out-of-order sections
-  and missing custom metadata for custom cells; section lengths exactly fill the enclosing
-  metadata payload without a terminator or section count.
+- AC87: GIVEN empty and nonempty metadata collections WHEN serialized THEN nonempty
+  sections and the required tree section appear once in ascending type order with
+  9-byte headers, schema version 1 and required bit. Reject duplicate or out-of-order
+  sections, missing custom metadata for custom cells, and missing tree metadata.
+  Section lengths fill the enclosing metadata payload exactly.
 - AC88: GIVEN a chunk-record checksum fixture WHEN hashing THEN input is the exact chunk
   domain bytes including one trailing zero, the container's 16-byte world UUID, and every
   record byte before the footer. Changing identity, revision, flags, lengths, codec, blocks,

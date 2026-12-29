@@ -1,4 +1,5 @@
-const NaturalSettings = @import("generation_settings.zig").NaturalSettings;
+const generation_settings = @import("generation_settings.zig");
+const NaturalSettings = generation_settings.NaturalSettings;
 const Geography = @import("generation_geography.zig").Geography;
 
 pub const FailureCategory = enum { none, unsupported_generator, invalid_configuration, candidate_rejected, preparation_aborted, seed_rejected };
@@ -6,8 +7,8 @@ pub const FailureReason = enum { none, invalid_layout, invalid_climate_widths, i
 pub const PreparationStage = enum { preflight, geography, deposits, first_start, vegetation, complete };
 pub const RejectionDetail = struct { reason: FailureReason = .none, stage: PreparationStage = .preflight, observed: u64 = 0, limit: u64 = 0 };
 pub const PreparationReport = struct {
-    generator_id: u32 = 2,
-    generator_version: u32 = 1,
+    generator_id: u32 = generation_settings.generator_id,
+    generator_version: u32 = generation_settings.generator_version,
     profile: enum { natural, flat, legacy_terrain } = .natural,
     seed: u64 = 0,
     category: FailureCategory = .none,

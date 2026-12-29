@@ -34,7 +34,6 @@ const SeamForest = struct {
             .first_start = .{ 256, 640, 48 },
             .report = .{ .selected_attempt = 0 },
             .deposits = .{ .width = 2048, .height = 2048 },
-            .tree_version = .catalog,
         };
         self.world.geography.core_seeds[0] = .{ 1, 8 };
         try self.world.geography.prepareCoast(allocator);
@@ -51,7 +50,7 @@ const SeamForest = struct {
     fn spanningTree(self: *const SeamForest) !vegetation.Tree {
         for (0..layout.size_in_blocks[1] / 8) |cy| for ([_]i64{ 0, layout.size_in_blocks[0] / 8 - 1 }) |cx| {
             const tree = vegetation.eligible(&self.world, cx, @intCast(cy)) orelse continue;
-            const bounds = tree.form.catalog.geometry().bounds;
+            const bounds = tree.variant.geometry().bounds;
             const x, const y, const z = tree.root;
             const crosses_seam = @as(i64, x) + bounds.min[0] < 0 or @as(i64, x) + bounds.max[0] >= layout.size_in_blocks[0];
             if (!crosses_seam or z / 32 == (tree.top() - 1) / 32 or
@@ -80,7 +79,7 @@ fn expectExactTreeCells(chunk: WorldChunk, id: ChunkId) !void {
             const index = @import("block_transformations.zig").index(cell.local);
             try std.testing.expect(!seen.isSet(index));
             seen.set(index);
-            try std.testing.expectEqual(vegetation.catalogBlock(cell.role), chunk.content.getBlock(cell.local));
+            try std.testing.expectEqual(vegetation.blockForRole(cell.role), chunk.content.getBlock(cell.local));
         }
     }
     const data = chunk.content.toData();
@@ -98,7 +97,7 @@ test "catalog forest chunks agree across XYZ and the X seam when a crown is gene
     defer forest.deinit();
     const prepared = forest.prepared();
     const tree = try forest.spanningTree();
-    const record = ownership.Record.generated(.{ .root = tree.root, .variant = tree.form.catalog });
+    const record = ownership.Record.generated(tree.descriptor());
     const root_id = record.rootChunk(&layout);
     var chunk_ids: [ownership.max_intersecting_chunks]ChunkId = undefined;
     const ids = ownership.intersectingChunks(record.descriptor, &layout, &chunk_ids);
@@ -146,7 +145,7 @@ test "catalog chunk failure during metadata allocation frees blocks and allows t
     defer forest.deinit();
     const prepared = forest.prepared();
     const tree = try forest.spanningTree();
-    const record = ownership.Record.generated(.{ .root = tree.root, .variant = tree.form.catalog });
+    const record = ownership.Record.generated(tree.descriptor());
     var buffer: [ownership.max_intersecting_chunks]ChunkId = undefined;
     const ids = ownership.intersectingChunks(record.descriptor, &layout, &buffer);
     const x, const y, const z = layout.decodeChunkId(ids[ids.len - 1]);
@@ -170,7 +169,7 @@ test "catalog generator clears support grass and rejects exposed deposits at the
     defer forest.deinit();
     const prepared = forest.prepared();
     const tree = try forest.spanningTree();
-    const record = ownership.Record.generated(.{ .root = tree.root, .variant = tree.form.catalog });
+    const record = ownership.Record.generated(tree.descriptor());
     const x, const y, const z = record.supportCell().?;
     const coords = layout.encodeChunkId(x / 32, y / 32, z / 32);
     const local = [3]u5{ @truncate(x), @truncate(y), @truncate(z) };
@@ -213,7 +212,7 @@ test "catalog root at a vertical chunk boundary clears grass without a support-o
     try std.testing.expectEqual(@as(u32, 0), tree.root[2] % 32);
 
     const prepared = forest.prepared();
-    const record = ownership.Record.generated(.{ .root = tree.root, .variant = tree.form.catalog });
+    const record = ownership.Record.generated(tree.descriptor());
     const x, const y, const z = record.supportCell().?;
     const support = try generate(&prepared, allocator, layout.encodeChunkId(x / 32, y / 32, z / 32));
     defer support.deinit(allocator);

@@ -33,11 +33,10 @@ The six solid-face flags describe whether every block of one of the chunk's own 
 
 ## Terrain generation
 
-Playable generator ID 2/version 1 has seeded `natural` and `flat` profiles. The voxel app
-uses natural seed 12345 by default. Old generator IDs 0 and 1 are rejected on reopen;
-`.terrain` remains an isolated fixture for the existing noise regressions.
-ID 2/version 1 is still unfrozen in the current implementation PR; compatibility
-with worlds from intermediate builds of this design is not required.
+Playable generator ID 2/version 2 has seeded `natural` and `flat` profiles. The voxel app
+uses natural seed 12345 by default. Both profiles require save format 30. Natural trees
+use the versioned shape catalog and are generated with their chunk-local descriptors on
+demand. Flat terrain generates no trees. [Tree lifecycle](../specs/features/tree-lifecycle.md)
 
 `WorldDataService.create` prepares immutable world data before starting workers. Preparation
 validates configuration, builds a bounded coarse continental map and feature data, selects a
