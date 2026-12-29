@@ -227,6 +227,7 @@ pub const State = struct {
 
     /// A failed allocation leaves the due event ready. Register a dependency
     /// in the same worker turn as the failed growth check.
+    /// Only a terrain, claim or body conflict marks the persisted wait.
     pub fn park(self: *State, allocator: std.mem.Allocator, expected: Record, now: Time, dependency: Dependency) !bool {
         const entry = try self.matchDue(expected, now);
         const group = self.parked.get(dependency) orelse blk: {
