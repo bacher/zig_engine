@@ -46,6 +46,7 @@ pub const State = struct {
     /// One key per live column. Height is derived from the owning record.
     by_support: std.AutoHashMapUnmanaged(pile.Cell, Id) = .empty,
     next_id: Id = 1,
+    revision: u64 = 0,
     insertion: ?Insertion = null,
 
     pub fn init(world_size: pile.Cell) State {
@@ -114,6 +115,7 @@ pub const State = struct {
         }
         for (pending.chunks.items()) |chunk| self.by_chunk.getPtr(chunk).?.appendAssumeCapacity(id);
         self.next_id = id + 1;
+        self.revision +%= 1;
         self.insertion = null;
         return .{ .record = pending.record, .chunks = pending.chunks };
     }
@@ -184,6 +186,7 @@ pub const State = struct {
             const removed = self.records.remove(expected.lifetime);
             std.debug.assert(removed);
         }
+        self.revision +%= 1;
         return .{ .record = changed, .chunks = before, .withdrawal = withdrawal };
     }
 

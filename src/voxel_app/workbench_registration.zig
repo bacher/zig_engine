@@ -422,6 +422,7 @@ pub fn matches(layout: *const WorldLayout, geometry: Geometry, view: View) !bool
 pub const Plan = struct {
     additions: State = .{},
     removals: std.AutoHashMapUnmanaged(Id, *Entry) = .empty,
+    record_limit: usize = max_entries,
 
     pub fn deinit(self: *Plan, allocator: std.mem.Allocator) void {
         self.additions.deinit(allocator);
@@ -461,7 +462,7 @@ pub const Plan = struct {
         }
         self.additions.max_id = state.max_id;
         const count_after_removals = state.records.count() - self.removals.count();
-        const available = @min(state.record_limit, max_entries) -| count_after_removals;
+        const available = @min(state.record_limit, max_entries, self.record_limit) -| count_after_removals;
         for (offers.items) |offer| {
             // An exhausted registry leaves the remaining patterns as ordinary
             // terrain. This never prevents a completed site from handing back.
