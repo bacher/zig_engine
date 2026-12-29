@@ -215,6 +215,21 @@ pub fn changesMemoryBound(state: *const model.State) !usize {
     return changesMemoryBoundCounts(state.records.items.len, state.records.items.len - state.durable_record_count, state.by_chunk.count(), state.dirty_chunks.items.len, changedModeCount(state));
 }
 
+/// Bound pending zone capture from counters when admitting another domain's
+/// changes. The exact capture preflight still sizes each dirty image.
+pub fn captureWorkingUpperBound(state: *const model.State, limits: Limits) !usize {
+    const records = state.records.items.len;
+    const appended = records - state.durable_record_count;
+    const chunks = state.dirty_chunks.items.len;
+    const modes = state.dirty_modes.items.len;
+    const counts = state.material_counts;
+    const material_bytes = counts.occupied *| 3 +| counts.earth *| 8 +| counts.adaptive_road *| 21;
+    const cell_bytes = @min(material_bytes, chunks *| format.cell_count *| 24);
+    const encoded = changes_header_size +| appended *| zone_size +| chunks *| chunk_header_size +| modes *| mode_size +| cell_bytes;
+    const overhead = try changesMemoryBoundCounts(records, appended, state.by_chunk.count(), chunks, modes);
+    return std.math.add(usize, try std.math.mul(usize, 2, @min(encoded, limits.max_changes_bytes)), overhead);
+}
+
 pub const Capture = struct {
     bytes: []u8,
     versions: []model.State.ChunkVersion,

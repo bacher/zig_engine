@@ -66,6 +66,10 @@ pub fn sizeUpperBound(state: *const workbench.State) usize {
     return if (state.max_id == 0) 0 else header_size + state.records.count() * max_record_size;
 }
 
+pub fn recordLimitForBytes(bytes: usize) usize {
+    return @min(workbench.max_entries, (bytes -| header_size) / max_record_size);
+}
+
 fn putBuffer(out: []u8, pos: *usize, buffer: production.Buffer) void {
     const materials: [buffer_size]BlockType = buffer.materials;
     for (materials) |material| format.put(u8, out, pos, @backingInt(material));

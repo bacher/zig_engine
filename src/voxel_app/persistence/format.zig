@@ -6,6 +6,7 @@ const food = @import("../food.zig");
 const food_codec = @import("food.zig");
 const gatherers = @import("gatherers.zig");
 const gatherer_state = @import("../gatherer_state.zig");
+const log_piles = @import("log_piles.zig");
 const trees = @import("trees.zig");
 const TreeRecord = @import("../tree_ownership.zig").Record;
 pub const WorldTime = @import("../world_clock.zig").Time;
@@ -357,7 +358,9 @@ fn encodeChunkPayload(allocator: std.mem.Allocator, uuid: Uuid, chunk: ChunkView
 pub const global_size = 14;
 pub const global_workbench_version = workbenches.global_version;
 pub const global_gatherer_version = 6;
+pub const global_tree_version = 7;
 pub const gatherer_header_size = 4 + 8 + 4;
+pub const global_section_header_size = 1 + 2 + 4;
 pub fn validGlobalSize(len: usize) bool {
     if (len < global_size) return false;
     const payload = len - global_size;
@@ -369,11 +372,14 @@ pub const GlobalSimulation = struct {
     workbenches: []const u8 = &.{},
     gatherer_records: []const u8 = &.{},
     next_gatherer: u64 = 1,
+    piles: log_piles.Snapshot = .{},
+    tree_sections: bool = false,
 };
 
 pub fn globalSimulation(bytes: []const u8) Error!GlobalSimulation {
-    if (!validGlobalSize(bytes.len)) return error.InvalidFormat;
+    if (bytes.len < global_size or bytes.len > std.math.maxInt(u32)) return error.InvalidFormat;
     const schema = std.mem.readInt(u16, bytes[0..2], .little);
+    if (schema != global_tree_version and !validGlobalSize(bytes.len)) return error.InvalidFormat;
     const payload = bytes[global_size..];
     return switch (schema) {
         2 => if (payload.len == 0) .{} else error.InvalidFormat,
@@ -382,7 +388,7 @@ pub fn globalSimulation(bytes: []const u8) Error!GlobalSimulation {
             if (reader.schema != schema) return error.InvalidFormat;
             break :blk .{ .workbenches = payload };
         },
-        global_gatherer_version => blk: {
+        global_gatherer_version, global_tree_version => blk: {
             var reader: Reader = .{ .bytes = payload };
             const workbench_bytes = try reader.int(u32);
             const next_gatherer = try reader.int(u64);
@@ -391,8 +397,28 @@ pub fn globalSimulation(bytes: []const u8) Error!GlobalSimulation {
             const bench_payload = try reader.take(workbench_bytes);
             _ = workbenches.Reader.init(bench_payload) catch return error.InvalidFormat;
             const gatherer_records = try reader.take(@as(usize, count) * gatherers.record_size);
-            try reader.done();
-            break :blk .{ .workbenches = bench_payload, .gatherer_records = gatherer_records, .next_gatherer = next_gatherer };
+            var simulation: GlobalSimulation = .{ .workbenches = bench_payload, .gatherer_records = gatherer_records, .next_gatherer = next_gatherer };
+            if (schema == global_tree_version) {
+                if (reader.pos == payload.len) return error.InvalidFormat;
+                simulation.tree_sections = true;
+                var previous_kind: u8 = 0;
+                while (reader.pos != payload.len) {
+                    const kind = try reader.int(u8);
+                    const version = try reader.int(u16);
+                    const len = try reader.int(u32);
+                    if (kind <= previous_kind) return error.InvalidFormat;
+                    const section = try reader.take(len);
+                    switch (kind) {
+                        log_piles.kind => {
+                            if (version != log_piles.version) return error.UnsupportedVersion;
+                            simulation.piles = try log_piles.snapshot(section);
+                        },
+                        else => return error.UnsupportedVersion,
+                    }
+                    previous_kind = kind;
+                }
+            } else try reader.done();
+            break :blk simulation;
         },
         else => error.UnsupportedVersion,
     };
