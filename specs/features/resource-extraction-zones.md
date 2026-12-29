@@ -722,7 +722,7 @@ confirmed zone remain outside this specification.
   integration; provide the NPC 3× duration for later simulation integration (R16, manual portion of AC25).
 - [x] T6. Enable the four same-type manual mining yields with inventory use/transfer, warehouse
   material eligibility, and coherent persistence (R15–R17, AC23). This landed in format 9/schema 1
-  with the explicit material-value extension; current saves require format 16. Automatic matching is implemented; regional task publication implements T7/AC24.
+  with the explicit material-value extension. Automatic matching is implemented and regional task publication implements T7/AC24. [Current save compatibility](../../docs/persistence.md#current-version-gates)
 - [x] T7. Implement the agreed automatic quarry-to-warehouse prototype with save/recovery
   during both phases and client task-state publication, before adding NPC visualization.
   [Implementation, gameplay checklist and validation](../../docs/validation/regional-quarry-jobs.md).
