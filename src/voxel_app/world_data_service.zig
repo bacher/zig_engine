@@ -5218,7 +5218,7 @@ pub const WorldDataService = struct {
                 entry.arrival_eligible_since = self.worker_state.time;
             }
             self.workbenchDiscoveryChanged(entry.record.geometry);
-            if (enabled and entry.record.production.canReserveInbound(true, .tree_trunk)) self.wakeLogPilesNearWorkbench(entry.record.geometry);
+            if (entry.record.production.canReserveInbound(true, .tree_trunk)) self.wakeLogPilesNearWorkbench(entry.record.geometry);
             self.workbench_freight.benchAvailabilityChanged(entry, entry.record.production.output.items());
             self.notifyDirectWorkbenchChanged(entry);
             self.lifecycle.unsaved_work = true;
@@ -5230,7 +5230,9 @@ pub const WorldDataService = struct {
     fn tryUnregisterWorkbench(self: *WorldDataService, identity: workbench.Identity) !void {
         const entry = try self.activeWorkbench(identity);
         const configured = entry.record.production.recipe != null;
+        const was_log_receiver = entry.record.production.canReserveInbound(true, .tree_trunk);
         try self.worker_state.workbenches.unregister(self.world_session, identity);
+        if (was_log_receiver) self.wakeLogPilesNearWorkbench(entry.record.geometry);
         self.forgetFoodObject(self.workbenchFoodIdentity(identity.id));
         self.workbench_freight.remove(self.worker_state.liveAllocator(self.allocator), entry);
         self.removeDirectWorkbenchRetry(entry);
@@ -8627,7 +8629,13 @@ pub const WorldDataService = struct {
                 (record.demand() != 0) != (route.priority == .target)
             else
                 false;
-            if (tier_changed or (best != null) != self.canPayAt(.point(pile.root), route.food)) {
+            // All offers use the same payer location. If the lowest unfunded
+            // fare is now payable, repeat selection across all destination tiers.
+            const funding_changed = if (best != null and entry.search.?.unfunded != null)
+                self.canPayAt(.point(pile.root), entry.search.?.unfunded.?.food)
+            else
+                false;
+            if (tier_changed or funding_changed or (best != null) != self.canPayAt(.point(pile.root), route.food)) {
                 entry.search = null;
                 schedule.enqueue(entry);
                 continue;
@@ -8655,7 +8663,7 @@ pub const WorldDataService = struct {
         const schedule = &self.log_pile_dispatch;
         switch (err) {
             error.FoodTurnPending, error.InsufficientFood => return,
-            error.WorkbenchInputRejected, error.UnknownWorkbench, error.MissingWarehouse, error.Stopped, error.InvalidMaterial, error.CapacityExceeded => {
+            error.WorkbenchInputRejected, error.InvalidWorkbenchJob, error.MissingWarehouse, error.Stopped, error.InvalidMaterial, error.CapacityExceeded => {
                 entry.search = null;
                 schedule.enqueue(entry);
                 return;
@@ -21015,6 +21023,81 @@ test "automatic log pile pickup prefers a log deficit before using nearer overfl
         try service.advanceTo(.{ .milliseconds = index * 1000 });
         try T.wait(service);
         scenario.expected = index + 1;
+        try T.onWorker(service, &scenario, Scenario.check);
+    }
+}
+
+test "automatic log pile picks a current receiver after food and capacity waits" {
+    const T = LogPileDispatchTest;
+    const Scenario = struct {
+        change: enum { bench_removed, food_replenished },
+        pile: log_pile.Instance = undefined,
+        bench: workbench.Identity = undefined,
+        stockroom: warehouse_state.Identity = undefined,
+        payer: warehouse_state.Identity = undefined,
+        delivery_limit: usize = undefined,
+
+        fn seed(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            self.pile = try LogPileHaulTest.smallPile(service, .{ 12, 12, 64 });
+            self.bench = try WorkbenchTest.assemble(service, .{ .middle = .{ 50, 38, 64 }, .front = .north });
+            try service.trySelectWorkbenchRecipe(self.bench, .sapling);
+            self.stockroom = try WorkbenchFreightTest.warehouse(service, .{ 16, 18, 64 }, .tree_trunk, .requesting, 0);
+            self.payer = try LogPileHaulTest.foodWarehouse(service, .{ 15, 25, 64 });
+            switch (self.change) {
+                .bench_removed => {
+                    // Keep the mode changes in the same authority turn as the
+                    // paid offer so they run before the next admission pass.
+                    service.processAutomaticScheduling();
+                    try std.testing.expectEqual(service.logPileWork(self.pile), service.food_admitted.?);
+                    try std.testing.expectEqual(1, state.warehouses.delivery_state.next_id);
+                    try service.trySetWorkbenchEnabled(self.bench, false);
+                    try service.tryUnregisterWorkbench(self.bench);
+                },
+                .food_replenished => {
+                    const receiver = state.warehouses.get(self.stockroom).?;
+                    const fee = (try log_pile_haul.warehouseSchedule(state.warehouses.world_size, self.pile.root, receiver.geometry, 0)).food_cost;
+                    try DirectDeliveryWorkloadBenchmark.replenish(service, self.payer, @intCast(fee));
+                    self.delivery_limit = state.warehouses.delivery_state.record_limit;
+                    state.warehouses.delivery_state.record_limit = 0;
+                },
+            }
+        }
+
+        fn makeRoom(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            try std.testing.expectEqual(1, state.warehouses.delivery_state.next_id);
+            const search = service.log_pile_dispatch.entries.get(self.pile.lifetime).?.search.?;
+            try std.testing.expectEqual(self.stockroom, search.best.?.destination);
+            try std.testing.expectEqual(service.workbenchFoodIdentity(self.bench.id), search.unfunded.?.destination);
+            try DirectDeliveryWorkloadBenchmark.replenish(service, self.payer, 500);
+            state.warehouses.delivery_state.record_limit = self.delivery_limit;
+            service.notifyDeliveryCapacity();
+        }
+
+        fn check(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            try std.testing.expectEqual(2, state.warehouses.delivery_state.next_id);
+            const trip = state.warehouses.delivery_state.records.get(1).?;
+            const destination = switch (self.change) {
+                .bench_removed => self.stockroom,
+                .food_replenished => service.workbenchFoodIdentity(self.bench.id),
+            };
+            try std.testing.expectEqual(destination, trip.intent.destination);
+            try std.testing.expectEqual(1, state.log_piles.get(self.pile.lifetime).?.stock);
+            try std.testing.expectEqual(500 - trip.work.log_pile_haul.food_cost, state.warehouses.get(self.payer).?.food_stock.units.count());
+        }
+    };
+    for (std.enums.values(@FieldType(Scenario, "change"))) |change| {
+        const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &TreeFellingTest.layout, .flat);
+        defer service.destroy();
+        var scenario: Scenario = .{ .change = change };
+        try T.onWorker(service, &scenario, Scenario.seed);
+        try T.wait(service);
+        if (change == .food_replenished) {
+            try T.onWorker(service, &scenario, Scenario.makeRoom);
+            try T.wait(service);
+        }
         try T.onWorker(service, &scenario, Scenario.check);
     }
 }

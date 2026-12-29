@@ -322,3 +322,23 @@ pub const State = struct {
         list.remove(node);
     }
 };
+
+test "log pile waiters rejoin behind the current capacity wake" {
+    const allocator = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(allocator);
+    try state.add(allocator, .{ .identity = .{ .root = .{ 1, 1, 1 }, .lifetime = 1 }, .root_height = 2, .stock = 2 }, 0);
+    try state.add(allocator, .{ .identity = .{ .root = .{ 2, 1, 1 }, .lifetime = 2 }, .root_height = 2, .stock = 2 }, 0);
+    state.waitForCapacity(state.pop(allocator, 0).?);
+    state.waitForCapacity(state.pop(allocator, 0).?);
+    try std.testing.expect(!state.ready(0));
+
+    state.wakeCapacity();
+    for (1..3) |id| {
+        try std.testing.expectEqual(null, state.pop(allocator, 0)); // promote
+        const entry = state.pop(allocator, 0).?;
+        try std.testing.expectEqual(id, entry.identity.lifetime);
+        state.waitForCapacity(entry);
+    }
+    try std.testing.expect(!state.ready(0));
+}
