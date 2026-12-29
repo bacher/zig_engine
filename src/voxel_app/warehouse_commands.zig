@@ -4,6 +4,7 @@ const state = @import("warehouse_state.zig");
 const rules = @import("block_rules.zig");
 const identity = @import("construction_state.zig");
 pub const Identity = identity.Identity;
+pub const transfer_seconds: f64 = 0.1;
 pub const Actor = struct {
     /// Null denotes an observer stock edit; player transfers use the authoritative slot.
     player_id: ?u64 = null,

@@ -37,6 +37,7 @@ const ChunkResponse = world_data_service.ChunkResponse;
 const player_module = @import("player_controller.zig");
 const PlayerController = player_module.PlayerController;
 const player_interaction = @import("player_interaction.zig");
+const tree_commands = @import("tree_commands.zig");
 const hand_crafting = @import("hand_crafting.zig");
 const food = @import("food.zig");
 const food_coverage = @import("food_coverage.zig");
@@ -395,6 +396,9 @@ const Game = struct {
     fn acceptHandCraftState(game: *Game, state: hand_crafting.State) void {
         const client = game.world_client orelse return;
         if (state.world_session != client.service.world_session or state.player_id != game.player_id or state.inventory_revision < game.block_interaction.inventory_revision) return;
+        // Publish a tree action's inventory with its chunk reply, even if
+        // the general player state arrives first.
+        if (game.block_interaction.pending) |pending| if (pending.tree_action != null) return;
         if (game.hand_craft_state) |previous| {
             if (previous.world_session == state.world_session and previous.revision >= state.revision) return;
         }
@@ -2727,6 +2731,9 @@ const Game = struct {
             for (game.world.?.pending_operations.items) |pending| {
                 if (pending.request_id == null) return;
             }
+            if (game.block_interaction.pending) |pending| {
+                if (pending.tree_action != null and pending.request_id == null) return;
+            }
             game.checkpoint();
             game.exit_intent = service.requestSave(true);
         }
@@ -2891,18 +2898,30 @@ const Game = struct {
     /// Submit commands in optimistic edit order; no chunk data crosses in this direction.
     fn flushBlockOperations(game: *Game) void {
         const world = &game.world.?;
+        const client = game.world_client orelse return;
         for (world.pending_operations.items) |*pending| {
             if (pending.request_id == null) {
-                pending.request_id = game.world_client.?.trySubmitOperation(pending.operation) catch {
+                pending.request_id = client.trySubmitOperation(pending.operation) catch {
                     // Preserve the original optimistic order and retry admission
                     // after completions free capacity. No identity was assigned.
-                    break;
+                    return;
                 };
                 if (pending.operation.player != null) {
                     game.block_interaction.markSubmitted(pending.request_id.?);
                 }
             }
         }
+        const pending = game.block_interaction.pending orelse return;
+        if (pending.request_id != null) return;
+        var action = pending.tree_action orelse return;
+        // Movement continues while admission is busy. Refresh only the body
+        // witness, then freeze it with the original aimed hit on admission.
+        if (action.action == .fell) if (game.player) |body| {
+            action.body_position = .{ .player_id = game.player_id, .feet = body.position };
+        };
+        const submission = client.trySubmitTreeAction(action) catch return;
+        game.block_interaction.pending.?.tree_action = action;
+        game.block_interaction.markSubmitted(submission.request_id);
     }
 
     /// A package is consumed in full before any surface rebuild or GPU upload. Retire all
@@ -3599,6 +3618,23 @@ const Game = struct {
         for (game.tool_commands.items) |command| game.editBlockInView(command);
     }
 
+    fn treeActionAt(hit: ?block_targeting.Hit) ?tree_commands.Action {
+        const target = hit orelse return null;
+        if (target.log_pile) |pile| return .{ .take = .{ .pile = pile, .hit = target.block } };
+        if (target.living_trunk) |tree| return .{ .fell = tree };
+        return null;
+    }
+
+    fn queueTreeAction(game: *Game, action: tree_commands.Action, inventory_revision: ?u64) void {
+        const position = game.engine.active_scene.?.camera.position;
+        game.block_interaction.queueTreeAction(.{
+            .action = action,
+            .viewpoint = .{ position[0], position[1], position[2] },
+            .player = if (inventory_revision) |revision| .{ .id = game.player_id, .inventory_revision = revision } else null,
+        });
+        game.clearBlockFocus();
+    }
+
     fn updatePlayerBlockTool(game: *Game) void {
         const interaction = &game.block_interaction;
         const world = if (game.world) |*world| world else return;
@@ -3607,20 +3643,40 @@ const Game = struct {
         const mode = game.blockMode();
         const aim = block_targeting.castForMode(world, camera.position, camera.forwardDirection(), mode) catch null;
         const hit = game.reachableContainerHit(aim);
+        const tree_action = treeActionAt(hit);
         // An existing hold owns the press until completion or cancellation.
+        if (interaction.holding) |*hold| if (hold.operation == .tree) {
+            const tree = hold.operation.tree;
+            if (interaction.inventory != null or tree_action == null or !std.meta.eql(tree.action, tree_action.?)) {
+                interaction.cancelHold();
+                return;
+            }
+            if (hold.advance(game.engine.frame_delta)) game.queueTreeAction(tree.action, tree.inventory_revision);
+            return;
+        };
         if (game.warehouse_tool.hold != null and game.updatePlayerWarehouseTool(hit)) return;
         if (game.updatePlayerWorkbenchTool(hit) or game.updatePlayerWarehouseTool(hit)) return;
         if (game.updatePlayerGathererTool(hit)) return;
-        const target = if (aim) |value| value.terrainTarget(world.layout, camera.position, mode, block_targeting.reach) else null;
-        if (target) |block| if (world.logPileAt(block) != null) {
-            interaction.requested = null;
+        if (tree_action != null and tree_action.? == .take and interaction.inventory != null) {
             interaction.cancelHold();
             return;
-        };
+        }
+        const target = if (aim) |value| value.terrainTarget(world.layout, camera.position, mode, block_targeting.reach) else null;
+        if (interaction.inventory != null and target != null and world.logPileAt(target.?) != null) {
+            interaction.cancelHold();
+            return;
+        }
         if (interaction.requested) |source| {
             interaction.requested = null;
             // Observer edits may still be reconciling when returning to the player.
             if (interaction.pending != null or world.pending_operations.items.len != 0) return;
+            if (interaction.inventory == null) if (tree_action) |action| {
+                interaction.holding = .{
+                    .source = source,
+                    .operation = .{ .tree = .{ .action = action, .inventory_revision = interaction.inventory_revision } },
+                };
+                return;
+            };
             const block = target orelse return;
             const coords, const local = world_module.splitBlockCoords(block);
             const chunk = world.getChunk(coords) orelse return;
@@ -3636,44 +3692,42 @@ const Game = struct {
             }
             interaction.holding = .{
                 .source = source,
-                .operation = .{
+                .operation = .{ .terrain = .{
                     .block = block,
                     .action = if (interaction.inventory) |material| .{ .put = material } else .remove,
                     .blueprint = if (interaction.inventory != null) (if (world.blueprints.targetAt(block)) |planned_target| .{ .instance_id = planned_target.instance_id, .cell_index = planned_target.cell_index } else null) else null,
                     .player = .{ .id = game.player_id, .expected_sequence = chunk.cell_changes.sequence, .inventory_revision = interaction.inventory_revision },
-                },
+                } },
                 .material = physical,
             };
             // The press happened during this frame; its preceding delta is not work.
             return;
         }
         const hold = if (interaction.holding) |*hold| hold else return;
-        if (target == null or !std.meta.eql(target.?, hold.operation.block)) {
+        var operation = hold.operation.terrain;
+        if (target == null or !std.meta.eql(target.?, operation.block)) {
             interaction.cancelHold();
             return;
         }
-        const coords, const local = world_module.splitBlockCoords(hold.operation.block);
+        const coords, const local = world_module.splitBlockCoords(operation.block);
         const chunk = world.getChunk(coords) orelse {
             interaction.cancelHold();
             return;
         };
-        const held_cell = hold.operation.block;
+        const held_cell = operation.block;
         const physical = world.reader().get(.{ held_cell[0], held_cell[1], held_cell[2] });
-        if (!chunk.cell_changes.unchangedSince(transformations.index(local), hold.operation.player.?.expected_sequence) or physical == null or physical.? != hold.material) {
+        if (!chunk.cell_changes.unchangedSince(transformations.index(local), operation.player.?.expected_sequence) or physical == null or physical.? != hold.material) {
             interaction.cancelHold();
             return;
         }
-        if (hold.operation.action == .put) if (game.player) |*player| {
-            if (terrain_collision.overlapsBlock(player.body, player.position, game.layout(), hold.operation.block)) {
+        if (operation.action == .put) if (game.player) |*player| {
+            if (terrain_collision.overlapsBlock(player.body, player.position, game.layout(), operation.block)) {
                 interaction.cancelHold();
                 return;
             }
         };
-        const elapsed = game.engine.frame_delta;
-        if (std.math.isFinite(elapsed) and elapsed > 0) hold.elapsed += elapsed;
-        if (hold.elapsed < hold.duration()) return;
+        if (!hold.advance(game.engine.frame_delta)) return;
 
-        var operation = hold.operation;
         if (operation.action == .put and operation.action.put == .food_crate) {
             operation.crate = game.heldFood(game.foodTick()) orelse {
                 interaction.cancelHold();
@@ -3727,7 +3781,7 @@ const Game = struct {
         const aim = (block_targeting.castForMode(world, camera.position, camera.forwardDirection(), mode) catch return) orelse return;
         if (game.reachableContainerHit(aim)) |hit| {
             const warehouse = world.warehouseOccupancy(hit.block);
-            if (world.workbenchOccupancy(hit.block).target() != null or warehouse == .cargo or warehouse == .member) {
+            if (hit.log_pile != null or world.workbenchOccupancy(hit.block).target() != null or warehouse == .cargo or warehouse == .member) {
                 scene.highlighted_block = hit.block;
                 return;
             }
@@ -3778,6 +3832,9 @@ const Game = struct {
 
     fn editBlockInView(game: *Game, action: BlockAction) void {
         const world = if (game.world) |*world| world else return;
+        if (game.block_interaction.pending) |pending| {
+            if (pending.tree_action != null and pending.request_id == null) return;
+        }
         world.last_edit_result = null;
         const camera = game.engine.active_scene.?.camera;
         const mode: block_targeting.Mode = if (action == .place) .putting else .removing;
@@ -3786,6 +3843,14 @@ const Game = struct {
             return;
         }) orelse return;
         if (game.reachableContainerHit(aim)) |hit| {
+            if (hit.log_pile != null) return;
+            if (action == .remove) if (hit.living_trunk) |tree| {
+                if (game.block_interaction.pending == null and game.world_client != null) {
+                    game.queueTreeAction(.{ .fell = tree }, null);
+                    game.flushBlockOperations();
+                }
+                return;
+            };
             if (game.workbenchTarget(hit)) |target| {
                 const transfer = game.previewWorkbenchTransfer(target, if (action == .place) action.place else null) orelse return;
                 game.submitWorkbenchTransfer(transfer, null);
@@ -7289,7 +7354,7 @@ test "hand crafting completion clears an obsolete real E placement hold until a 
     fixture.engine.frame_delta = 0.75;
     game.updateBlockTool();
     try std.testing.expect(game.block_interaction.holding != null);
-    const target = game.block_interaction.holding.?.operation.block;
+    const target = game.block_interaction.holding.?.operation.terrain.block;
     const previous = game.world.?.physicalBlock(target).?;
     try service.advanceTo(game.hand_craft_state.?.craft.?.deadline);
     try HandCraftUITest.settle(game, false);
@@ -7302,7 +7367,7 @@ test "hand crafting completion clears an obsolete real E placement hold until a 
     fixture.engine.frame_delta = 0;
     handleKeyPress(game, .{ .key = .e, .mods = .{} });
     game.updateBlockTool();
-    try std.testing.expectEqual(voxel_chunk_module.BlockType.planks, game.block_interaction.holding.?.operation.action.put);
+    try std.testing.expectEqual(voxel_chunk_module.BlockType.planks, game.block_interaction.holding.?.operation.terrain.action.put);
 }
 
 test "hand crafting recipes and messages wrap within small dialog click bounds at both DPIs" {
@@ -7545,7 +7610,7 @@ test "Q excursions start at player eyes and return to the frozen player position
     game.player.?.pitch = 0.2;
     game.player.?.auto_climb = true;
     game.block_interaction.inventory = .sand;
-    game.block_interaction.holding = .{ .source = .key, .operation = .{ .block = .{ 0, 0, 0 }, .action = .{ .put = .sand } }, .material = .none, .elapsed = 0.5 };
+    game.block_interaction.holding = .{ .source = .key, .operation = .{ .terrain = .{ .block = .{ 0, 0, 0 }, .action = .{ .put = .sand } } }, .elapsed = 0.5 };
     game.toggleControlMode();
     try std.testing.expectEqual(null, game.block_interaction.holding);
     try std.testing.expectEqual(voxel_chunk_module.BlockType.sand, game.block_interaction.inventory.?);
@@ -11801,7 +11866,7 @@ test "pending blueprint cell in front of a workbench wins placement in both cont
         if (is_player) {
             try std.testing.expectEqual(null, game.workbench_tool.hold);
             const hold = game.block_interaction.holding orelse return error.BlueprintPlacementHoldMissing;
-            try std.testing.expectEqual(planned_cell, hold.operation.block);
+            try std.testing.expectEqual(planned_cell, hold.operation.terrain.block);
             fixture.engine.frame_delta = player_interaction.placement_seconds;
             game.updateBlockTool();
             try std.testing.expectEqual(null, game.heldMaterial());
@@ -14006,6 +14071,245 @@ const PackedUpdateTest = struct {
     }
 };
 
+test "Game fells a reachable seam branch after ten seconds and takes one packed log" {
+    const T = world_data_service.TreePlayerFixture;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &layout, .flat);
+    defer service.destroy();
+    try T.seed(service);
+    var fixture: StreamingTest = .{};
+    fixture.initWithLayout(&layout);
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const world = &game.world.?;
+    const client = try service.createClient();
+    game.world_client = client;
+    client.publishCheckpoint(.{ .id = game.player_id, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+
+    const root = T.tree.descriptor.root;
+    const branch = T.branch;
+    const branch_coords, _ = world_module.splitBlockCoords(branch);
+    const root_coords, _ = world_module.splitBlockCoords(root);
+    const token = client.requestChunks(.{ branch_coords[0], branch_coords[1] }, branch_coords[2], branch_coords[2] + 1);
+    try fixture.subscribe(branch_coords, token, .blocks);
+    try fixture.waitAndApplyPackages();
+    const view = RegionalConstructionGameTest.view(&layout, branch) - Position{ @floatFromInt(layout.size_in_blocks[0]), 4, 0 };
+    fixture.camera.updatePosition(view);
+    game.player = PlayerController.init(game.allocator, view - Position{ 0, 0, 1.6 });
+    try std.testing.expect(!world.hasChunk(root_coords));
+    try std.testing.expect(!block_targeting.withinReach(&layout, view, root));
+
+    const extract_key: KeyParams = .{ .key = .e, .mods = .{} };
+    const left_mouse: MouseButtonParams = .{ .button = .left, .mods = .{} };
+    for (14..16) |y| {
+        const leaf: [3]u32 = .{ branch[0], @intCast(y), branch[2] };
+        try std.testing.expectEqualDeep(leaf, game.blockHitInReach().?.block);
+        handleKeyPress(game, extract_key);
+        game.updateBlockTool();
+        try std.testing.expectEqual(0.5, game.block_interaction.holding.?.duration());
+        fixture.engine.frame_delta = 0.5;
+        game.updateBlockTool();
+        game.flushBlockOperations();
+        try fixture.waitForBlockReconciliation();
+        handleKeyRelease(game, extract_key);
+        try std.testing.expectEqual(.none, world.physicalBlock(leaf).?);
+        try std.testing.expectEqual(null, game.heldMaterial());
+        try std.testing.expect(world.getChunk(branch_coords).?.metadata.trees.find(T.tree.instance()) != null);
+    }
+    try std.testing.expectEqualDeep(branch, game.blockHitInReach().?.living_trunk.?.hit);
+    const sequence = client.nextExternalCommand().sequence;
+
+    handleMouseButtonPress(game, left_mouse);
+    game.updateBlockTool();
+    fixture.engine.frame_delta = 5;
+    game.updateBlockTool();
+    try std.testing.expectEqual(0.5, game.block_interaction.holding.?.progress());
+    fixture.camera.updatePosition(view - Position{ 5, 0, 0 });
+    game.updateBlockTool();
+    try std.testing.expectEqual(null, game.block_interaction.holding);
+    fixture.camera.updatePosition(view);
+    game.updateBlockTool();
+    try std.testing.expectEqual(null, game.block_interaction.holding);
+    handleMouseButtonRelease(game, left_mouse);
+    try std.testing.expectEqual(sequence, client.nextExternalCommand().sequence);
+
+    handleMouseButtonPress(game, left_mouse);
+    game.updateBlockTool();
+    fixture.engine.paused = true;
+    fixture.engine.frame_delta = 10;
+    game.updateGameplay(false);
+    try std.testing.expectEqual(0, game.block_interaction.holding.?.elapsed);
+    fixture.engine.paused = false;
+    fixture.engine.frame_delta = 9.999;
+    game.updateBlockTool();
+    game.flushBlockOperations();
+    try std.testing.expectEqual(sequence, client.nextExternalCommand().sequence);
+    try std.testing.expect(game.block_interaction.holding.?.progress() < 1);
+    try std.testing.expectEqual(.living_trunk, world.physicalBlock(branch).?);
+    fixture.engine.frame_delta = 0.001;
+    game.updateBlockTool();
+    game.flushBlockOperations();
+    const cut_body = game.block_interaction.pending.?.tree_action.?.body_position.?;
+    try std.testing.expectEqualDeep(@as([3]f64, game.player.?.position), cut_body.feet);
+    try std.testing.expectEqual(game.player_id, cut_body.player_id);
+    try std.testing.expectEqual(sequence + 1, client.nextExternalCommand().sequence);
+    try std.testing.expectEqual(null, game.heldMaterial());
+    try std.testing.expectEqual(.living_trunk, world.physicalBlock(branch).?);
+    try std.testing.expectEqual(0, world.pending_operations.items.len);
+    game.updateBlockTool();
+    game.flushBlockOperations();
+    try std.testing.expectEqual(sequence + 1, client.nextExternalCommand().sequence);
+    try fixture.waitForBlockReconciliation();
+    try std.testing.expectEqual(.none, world.physicalBlock(branch).?);
+    try std.testing.expectEqual(null, world.getChunk(branch_coords).?.metadata.trees.find(T.tree.instance()));
+    try std.testing.expectEqual(null, game.heldMaterial());
+    handleMouseButtonRelease(game, left_mouse);
+
+    const root_token = client.requestChunks(.{ root_coords[0], root_coords[1] }, root_coords[2], root_coords[2] + 1);
+    try fixture.subscribe(root_coords, root_token, .blocks);
+    try fixture.waitAndApplyPackages();
+    const pile = world.logPilesInChunk(layout.encodeChunkCoords(root_coords))[0];
+    try std.testing.expectEqual(9, pile.stock);
+    const west = pile.occupiedColumn(layout.size_in_blocks, .neighbor).?.base;
+    const take_view = RegionalConstructionGameTest.view(&layout, west) - Position{ 0, 2, 0 };
+    fixture.camera.updatePosition(take_view);
+    try std.testing.expectEqual(pile.identity, game.blockHitInReach().?.log_pile.?);
+    const take_sequence = client.nextExternalCommand().sequence;
+    handleKeyPress(game, extract_key);
+    game.updateBlockTool();
+    try std.testing.expectEqual(warehouse_tool_module.transfer_seconds, game.block_interaction.holding.?.duration());
+    fixture.engine.frame_delta = warehouse_tool_module.transfer_seconds / 2;
+    game.updateBlockTool();
+    game.flushBlockOperations();
+    try std.testing.expectEqual(take_sequence, client.nextExternalCommand().sequence);
+    game.updateBlockTool();
+    game.flushBlockOperations();
+    try std.testing.expectEqual(take_sequence + 1, client.nextExternalCommand().sequence);
+    try std.testing.expectEqual(null, game.heldMaterial());
+    try std.testing.expectEqual(9, world.logPilesInChunk(layout.encodeChunkCoords(root_coords))[0].stock);
+    try fixture.waitForBlockReconciliation();
+    try std.testing.expectEqual(.tree_trunk, game.heldMaterial().?);
+    try std.testing.expectEqual(8, world.logPilesInChunk(layout.encodeChunkCoords(root_coords))[0].stock);
+    try std.testing.expectEqual(null, world.logPileAt(.{ west[0], west[1], west[2] + 3 }));
+    handleKeyRelease(game, extract_key);
+    handleMouseButtonPress(game, left_mouse);
+    game.updateBlockTool();
+    game.updateBlockTool();
+    game.flushBlockOperations();
+    try std.testing.expectEqual(take_sequence + 1, client.nextExternalCommand().sequence);
+    try std.testing.expectEqual(.tree_trunk, game.heldMaterial().?);
+    try std.testing.expectEqual(8, world.logPilesInChunk(layout.encodeChunkCoords(root_coords))[0].stock);
+}
+
+test "Game refreshes cut clearance when the player steps onto the only spare pallet while admission is busy" {
+    const T = world_data_service.TreePlayerFixture;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const service = try T.createWithOneCommandSlot(&layout);
+    defer service.destroy();
+    try T.seed(service);
+    var fixture: StreamingTest = .{};
+    fixture.initWithLayout(&layout);
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const client = try service.createClient();
+    game.world_client = client;
+
+    const root = T.tree.descriptor.root;
+    const coords, _ = world_module.splitBlockCoords(root);
+    const viewpoint = RegionalConstructionGameTest.view(&layout, root) - Position{ 0, 2, 0 };
+    fixture.camera.updatePosition(viewpoint);
+    game.player = PlayerController.init(game.allocator, viewpoint - Position{ 0, 0, 1.6 });
+    game.checkpoint();
+    const token = client.requestChunks(.{ coords[0], coords[1] }, coords[2], coords[2] + 1);
+    try fixture.subscribe(coords, token, .blocks);
+    try fixture.waitAndApplyPackages();
+    try std.testing.expectEqualDeep(root, game.blockHitInReach().?.living_trunk.?.hit);
+
+    // Retain the only command slot until the other client consumes its reply.
+    const blocker = try service.createClient();
+    const blocked_by = try blocker.trySubmitOperation(.{ .block = .{ 12, 12, 90 }, .action = .remove });
+    handleKeyPress(game, .{ .key = .e, .mods = .{} });
+    game.updateBlockTool();
+    fixture.engine.frame_delta = @import("extraction_timing.zig").player_felling_seconds;
+    game.updateBlockTool();
+    game.flushBlockOperations();
+    try std.testing.expectEqual(null, game.block_interaction.pending.?.request_id);
+
+    // The checkpoint can advance while this completed cut is still local.
+    const west: [3]u32 = .{ layout.size_in_blocks[0] - 1, root[1], root[2] };
+    const feet = RegionalConstructionGameTest.view(&layout, west) - Position{ 0, 0, 0.5 };
+    game.player.?.position = feet;
+    fixture.camera.updatePosition(.{ 0, 0, 100 });
+    game.checkpoint();
+    var replies: std.ArrayList(ChunkResponse) = .empty;
+    defer replies.deinit(std.testing.allocator);
+    for (0..5000) |_| {
+        blocker.takeResponses(&replies);
+        defer {
+            for (replies.items) |response| response.deinit(std.testing.allocator);
+            replies.clearRetainingCapacity();
+        }
+        for (replies.items) |response| {
+            if (response.operation) |result| {
+                if (result.request_id == blocked_by) break;
+            }
+        } else {
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            continue;
+        }
+        break;
+    } else return error.TestBlockReconciliationTimeout;
+
+    game.flushBlockOperations();
+    try std.testing.expect(game.block_interaction.pending.?.request_id != null);
+    const admitted = game.block_interaction.pending.?.tree_action.?;
+    try std.testing.expectEqualDeep(@as([3]f64, feet), admitted.body_position.?.feet);
+    try std.testing.expectEqualDeep(@as([3]f64, viewpoint), admitted.viewpoint);
+    try std.testing.expectEqualDeep(root, admitted.action.fell.hit);
+    try fixture.waitForBlockReconciliation();
+    const world = &game.world.?;
+    try std.testing.expectEqual(.none, world.physicalBlock(root).?);
+    const pile = world.logPilesInChunk(layout.encodeChunkCoords(coords))[0];
+    try std.testing.expectEqual(6, pile.stock);
+    try std.testing.expectEqual(null, pile.neighbor);
+    try std.testing.expectEqual(null, game.heldMaterial());
+}
+
+test "Game spectator shortcut fells a young tree without a hold or inventory transfer" {
+    const T = world_data_service.TreePlayerFixture;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &layout, .flat);
+    defer service.destroy();
+    try T.seedYoung(service);
+    var fixture: StreamingTest = .{};
+    fixture.initWithLayout(&layout);
+    defer fixture.deinit();
+    const game = &fixture.game;
+    game.control_mode = .spectator;
+    const client = try service.createClient();
+    game.world_client = client;
+    const root = T.young.descriptor.root;
+    const coords, _ = world_module.splitBlockCoords(root);
+    const token = client.requestChunks(.{ coords[0], coords[1] }, coords[2], coords[2] + 1);
+    try fixture.subscribe(coords, token, .blocks);
+    try fixture.waitAndApplyPackages();
+    fixture.camera.updatePosition(RegionalConstructionGameTest.view(&layout, root) - Position{ 0, 2, 0 });
+    try std.testing.expectEqual(T.young.instance(), game.blockHitInReach().?.living_trunk.?.instance);
+    const sequence = client.nextExternalCommand().sequence;
+    handleKeyPress(game, .{ .key = .x, .mods = .{} });
+    game.updateBlockTool();
+    try std.testing.expectEqual(null, game.block_interaction.holding);
+    try std.testing.expectEqual(sequence + 1, client.nextExternalCommand().sequence);
+    try fixture.waitForBlockReconciliation();
+    const world = &game.world.?;
+    try std.testing.expectEqual(.none, world.physicalBlock(root).?);
+    try std.testing.expectEqual(2, world.logPilesInChunk(layout.encodeChunkCoords(coords))[0].stock);
+    try std.testing.expectEqual(null, game.block_interaction.inventory);
+    handleKeyPress(game, .{ .key = .x, .mods = .{} });
+    game.updateBlockTool();
+    try std.testing.expectEqual(sequence + 1, client.nextExternalCommand().sequence);
+}
+
 test "log pile Game updates pick collide and clear stock and floors across wrapped chunks" {
     const Pile = @import("log_pile.zig");
     const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
@@ -14081,7 +14385,8 @@ test "log pile Game updates pick collide and clear stock and floors across wrapp
     game.control_mode = .player;
     game.block_interaction.press(.mouse);
     game.updatePlayerBlockTool();
-    try std.testing.expect(game.block_interaction.holding == null);
+    try std.testing.expectEqual(full.identity, game.block_interaction.holding.?.operation.tree.action.take.pile);
+    game.block_interaction.release(.mouse);
     try std.testing.expect(game.block_interaction.inventory == null);
     try std.testing.expectEqual(0, world.pending_operations.items.len);
 

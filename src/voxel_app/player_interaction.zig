@@ -5,6 +5,7 @@ const OperationResult = @import("world_data_service.zig").OperationResult;
 const BlockType = @import("engine").voxel_chunk.BlockType;
 const extraction_timing = @import("extraction_timing.zig");
 const food = @import("food.zig");
+const tree_commands = @import("tree_commands.zig");
 
 pub const placement_seconds: f64 = 1;
 pub const Source = enum { key, mouse };
@@ -14,28 +15,46 @@ pub const Interaction = struct {
     crate: ?food.CrateState = null,
     inventory_revision: u64 = 0,
     holding: ?Hold = null,
-    pending: ?struct { request_id: ?u64 = null, resolved: bool = false } = null,
+    pending: ?struct {
+        request_id: ?u64 = null,
+        resolved: bool = false,
+        tree_action: ?tree_commands.Payload = null,
+    } = null,
     requested: ?Source = null,
     key_down: bool = false,
     mouse_down: bool = false,
 
     pub const Hold = struct {
         source: Source,
-        operation: world.BlockOperation,
-        material: BlockType,
+        operation: union(enum) {
+            terrain: world.BlockOperation,
+            tree: struct { action: tree_commands.Action, inventory_revision: u64 },
+        },
+        material: BlockType = .none,
         elapsed: f64 = 0,
 
         pub fn duration(self: Hold) f64 {
-            return switch (self.operation.action) {
-                // Keep a positive fallback for unconfigured sources. Normal input
-                // rejects forbidden materials before creating a hold; timing grants no capability.
-                .remove => extraction_timing.playerSeconds(self.material) orelse extraction_timing.base_player_seconds,
-                .put => placement_seconds,
+            return switch (self.operation) {
+                .terrain => |operation| switch (operation.action) {
+                    // Keep a positive fallback for unconfigured sources. Normal input
+                    // rejects forbidden materials before creating a hold; timing grants no capability.
+                    .remove => extraction_timing.playerSeconds(self.material) orelse extraction_timing.base_player_seconds,
+                    .put => placement_seconds,
+                },
+                .tree => |tree| switch (tree.action) {
+                    .fell => extraction_timing.player_felling_seconds,
+                    .take => @import("warehouse_commands.zig").transfer_seconds,
+                },
             };
         }
 
         pub fn progress(self: Hold) f64 {
             return std.math.clamp(self.elapsed / self.duration(), 0, 1);
+        }
+
+        pub fn advance(self: *Hold, delta: f64) bool {
+            if (std.math.isFinite(delta) and delta > 0) self.elapsed += delta;
+            return self.elapsed >= self.duration();
         }
     };
 
@@ -64,14 +83,14 @@ pub const Interaction = struct {
     /// Finish a local placement or extraction attempt.
     pub fn completePrediction(self: *Interaction, result: world.EditResult) void {
         std.debug.assert(self.pending == null);
-        const hold = self.holding.?;
+        const action = self.holding.?.operation.terrain.action;
         self.holding = null;
         if (result.status != .success) return;
-        self.inventory = switch (hold.operation.action) {
+        self.inventory = switch (action) {
             .remove => result.mined_type,
             .put => null,
         };
-        self.crate = if (hold.operation.action == .remove) result.mined_crate else null;
+        self.crate = if (action == .remove) result.mined_crate else null;
         self.pending = .{};
     }
 
@@ -80,6 +99,12 @@ pub const Interaction = struct {
         const pending = &self.pending.?;
         std.debug.assert(pending.request_id == null and !pending.resolved);
         pending.request_id = request_id;
+    }
+
+    pub fn queueTreeAction(self: *Interaction, payload: tree_commands.Payload) void {
+        std.debug.assert(self.pending == null);
+        self.holding = null;
+        self.pending = .{ .tree_action = payload };
     }
 
     /// Authoritative item generations also fence late replies and same-material ABA.
@@ -130,13 +155,13 @@ pub const Interaction = struct {
 test "placement and forbidden source holds keep positive durations and bounded progress" {
     var hold: Interaction.Hold = .{
         .source = .key,
-        .operation = .{ .block = .{ 0, 0, 0 }, .action = .{ .put = .sand } },
+        .operation = .{ .terrain = .{ .block = .{ 0, 0, 0 }, .action = .{ .put = .sand } } },
         .material = .stone,
         .elapsed = 0.5,
     };
     try std.testing.expectEqual(@as(f64, 1), hold.duration());
     try std.testing.expectEqual(@as(f64, 0.5), hold.progress());
-    hold.operation.action = .remove;
+    hold.operation.terrain.action = .remove;
     hold.material = .deeprock;
     hold.elapsed = 0;
     try std.testing.expectEqual(@as(f64, 3), hold.duration());
@@ -149,7 +174,7 @@ test "release cancels even between frames and switching controls cannot extend a
     var interaction: Interaction = .{};
     interaction.press(.key);
     try std.testing.expectEqual(Source.key, interaction.requested.?);
-    interaction.holding = .{ .source = .key, .operation = .{ .block = .{ 0, 0, 0 }, .action = .remove }, .material = .stone, .elapsed = 5.9 };
+    interaction.holding = .{ .source = .key, .operation = .{ .terrain = .{ .block = .{ 0, 0, 0 }, .action = .remove } }, .material = .stone, .elapsed = 5.9 };
     interaction.requested = null;
     interaction.press(.mouse);
     interaction.release(.key);
@@ -197,7 +222,7 @@ test "completing a local attempt predicts inventory only when the terrain edit s
                 .key_down = true,
                 .holding = .{
                     .source = .key,
-                    .operation = .{ .block = .{ 1, 2, 3 }, .action = if (placing) .{ .put = .sand } else .remove },
+                    .operation = .{ .terrain = .{ .block = .{ 1, 2, 3 }, .action = if (placing) .{ .put = .sand } else .remove } },
                     .material = if (placing) .none else .stone,
                 },
             };
@@ -215,7 +240,7 @@ test "completing a local attempt predicts inventory only when the terrain edit s
 
 test "prediction survives admission retries and unrelated acknowledgements" {
     var interaction: Interaction = .{
-        .holding = .{ .source = .key, .operation = .{ .block = .{ 1, 2, 3 }, .action = .remove }, .material = .stone },
+        .holding = .{ .source = .key, .operation = .{ .terrain = .{ .block = .{ 1, 2, 3 }, .action = .remove } }, .material = .stone },
     };
     interaction.completePrediction(.{ .status = .success, .mined_type = .crushed_stone });
     for (0..3) |attempt| {
@@ -243,7 +268,7 @@ test "accepted and rejected transfers wait for terrain reconciliation and a fres
             const operation: world.BlockOperation = .{ .block = .{ 1, 2, 3 }, .action = if (placing) .{ .put = .sand } else .remove };
             var interaction: Interaction = .{
                 .inventory = before,
-                .holding = .{ .source = .key, .operation = operation, .material = if (placing) .none else .stone },
+                .holding = .{ .source = .key, .operation = .{ .terrain = operation }, .material = if (placing) .none else .stone },
             };
             interaction.completePrediction(.{ .status = .success, .mined_type = if (placing) null else .crushed_stone });
             const authoritative = if (accepted) interaction.inventory else before;
@@ -288,7 +313,7 @@ test "acknowledgements without this player's inventory preserve the predicted sl
 
 test "no-item foliage removal predicts and acknowledges an empty inventory" {
     var interaction: Interaction = .{
-        .holding = .{ .source = .key, .operation = .{ .block = .{ 1, 2, 3 }, .action = .remove }, .material = .leaves },
+        .holding = .{ .source = .key, .operation = .{ .terrain = .{ .block = .{ 1, 2, 3 }, .action = .remove } }, .material = .leaves },
     };
     interaction.completePrediction(.{ .status = .success });
     try std.testing.expectEqual(@as(?BlockType, null), interaction.inventory);
@@ -306,7 +331,10 @@ test "hand craft observed completion discards the obsolete hold and late terrain
     var carried: Interaction = .{ .inventory = .tree_trunk, .inventory_revision = 7 };
     carried.press(.mouse);
     carried.requested = null;
-    carried.holding = .{ .source = .mouse, .operation = .{ .block = .{ 1, 1, 1 }, .action = .{ .put = .tree_trunk }, .player = .{ .id = 1, .expected_sequence = 0, .inventory_revision = 7 } }, .material = .none };
+    carried.holding = .{
+        .source = .mouse,
+        .operation = .{ .terrain = .{ .block = .{ 1, 1, 1 }, .action = .{ .put = .tree_trunk }, .player = .{ .id = 1, .expected_sequence = 0, .inventory_revision = 7 } } },
+    };
     carried.observeInventory(.{ .player_id = 1, .material = .planks, .revision = 8 });
     try std.testing.expectEqual(null, carried.holding);
     carried.press(.key);

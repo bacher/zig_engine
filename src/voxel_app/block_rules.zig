@@ -49,6 +49,8 @@ pub const Reason = enum {
     earth_missing_center,
     earth_split_gaps,
     gatherer_claim,
+    out_of_reach,
+    player_overlap,
 };
 
 /// Target-relative coordinates remain continuous across the wrapped x seam.
