@@ -102,6 +102,56 @@ test "sun azimuth round trips at both slider endpoints" {
     }
 }
 
+test "directional diffuse upload clamps runtime settings and keeps toon transitions ordered" {
+    const GPU_FinalPassUniform = @import("bind_group_layouts/final_pass.zig").GPU_FinalPassUniform;
+    const view = @import("zmath").identity();
+    var uniform: GPU_FinalPassUniform = .{};
+    var sun = light.default_directional_light;
+    uniform.setLighting(view, sun, .{});
+    try std.testing.expectEqual(.lambert, uniform.diffuse.model);
+
+    sun.diffuse = .{
+        .model = .smooth_toon,
+        .strength = -0.4,
+        .wrap = 2,
+        .lower_threshold = 0.7,
+        .upper_threshold = 0.1,
+        .softness = 1,
+    };
+    uniform.setLighting(view, sun, .{});
+    try std.testing.expectEqual(.smooth_toon, uniform.diffuse.model);
+    try std.testing.expectEqual(.three, uniform.diffuse.bands);
+    try std.testing.expectEqual(@as(f32, 0), uniform.diffuse.strength);
+    try std.testing.expectEqual(@as(f32, 1), uniform.diffuse.wrap);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.7), uniform.diffuse.lower_threshold, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.71), uniform.diffuse.upper_threshold, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.005), uniform.diffuse.softness, 1e-6);
+
+    sun.diffuse.bands = .two;
+    sun.diffuse.lower_threshold = 1.5;
+    uniform.setLighting(view, sun, .{});
+    try std.testing.expectEqual(.two, uniform.diffuse.bands);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.99), uniform.diffuse.lower_threshold, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.01), uniform.diffuse.softness, 1e-6);
+
+    sun.diffuse = .{
+        .model = .wrap,
+        .strength = std.math.nan(f32),
+        .wrap = std.math.inf(f32),
+        .lower_threshold = -std.math.inf(f32),
+        .upper_threshold = std.math.nan(f32),
+        .softness = std.math.inf(f32),
+    };
+    uniform.setLighting(view, sun, .{});
+    const defaults = light.DirectionalDiffuse.defaults;
+    try std.testing.expectEqual(.wrap, uniform.diffuse.model);
+    try std.testing.expectEqual(defaults.strength, uniform.diffuse.strength);
+    try std.testing.expectEqual(defaults.wrap, uniform.diffuse.wrap);
+    try std.testing.expectEqual(defaults.lower_threshold, uniform.diffuse.lower_threshold);
+    try std.testing.expectEqual(defaults.upper_threshold, uniform.diffuse.upper_threshold);
+    try std.testing.expectEqual(defaults.softness, uniform.diffuse.softness);
+}
+
 test "reset lighting restores defaults and keeps the configured cascade slots" {
     const Engine = @import("engine.zig").Engine;
     var scene: Scene = undefined;
@@ -109,6 +159,7 @@ test "reset lighting restores defaults and keeps the configured cascade slots" {
         .direction = .{ 1, 0, -1, 0 },
         .color = .{ 0.4, 0.5, 0.6, 1 },
         .intensity = 4,
+        .diffuse = .{ .model = .smooth_toon, .strength = 0.5, .bands = .two, .lower_threshold = 0.2, .softness = 0.1 },
     });
     scene.directional_light.?.cascades[1].chunk = .{ 2, 3, 4 };
     scene.ambient_light = .{ .sky = .{ 1, 0, 1 }, .sky_intensity = 3, .ground = .{ 1, 1, 0 }, .ground_intensity = 0 };

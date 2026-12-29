@@ -1,3 +1,13 @@
+struct DirectionalDiffuse {
+    model: u32,
+    strength: f32,
+    wrap: f32,
+    bands: u32,
+    lower_threshold: f32,
+    upper_threshold: f32,
+    softness: f32,
+}
+
 struct FinalPassUniform {
     to_sun: vec3f,
     sun_intensity: f32,
@@ -8,6 +18,7 @@ struct FinalPassUniform {
     ambient_sky: vec3f,
     ssao_strength: f32,
     ambient_ground: vec3f,
+    @align(16) diffuse: DirectionalDiffuse,
 }
 
 @group(0) @binding(0) var color_texture: texture_2d<f32>;
@@ -29,6 +40,14 @@ const VIEW_DIRECT = 5u;
 const VIEW_AMBIENT = 6u;
 const TONE_MAPPER_SHIFT = 5u;
 const TONE_MAPPER_MASK = 0x3u;
+
+// DiffuseModel and ToonBands in light.zig.
+const DIFFUSE_LAMBERT = 0u;
+const DIFFUSE_HALF_LAMBERT = 1u;
+const DIFFUSE_WRAP = 2u;
+const DIFFUSE_TOON = 3u;
+const DIFFUSE_SMOOTH_TOON = 4u;
+const TOON_THREE_BANDS = 3u;
 
 fn sampleAmbientOcclusion(uv: vec2f) -> f32 {
     if (uniforms.settings & SSAO_BLUR_ENABLED_MASK) == 0u {
@@ -58,8 +77,47 @@ fn hemisphericIrradiance(normal: vec3f) -> vec3f {
     return mix(uniforms.ambient_ground, uniforms.ambient_sky, hemisphere_weight);
 }
 
+fn toonBand(angle: f32, threshold: f32, softness: f32) -> f32 {
+    let lower = threshold - softness;
+    let upper = threshold + softness;
+    // A small positive softness can round both edges to the threshold.
+    if lower < upper {
+        return smoothstep(lower, upper, angle);
+    }
+    return step(threshold, angle);
+}
+
+fn directionalDiffuse(angle: f32, settings: DirectionalDiffuse) -> f32 {
+    let lambert = max(angle, 0.0);
+    if settings.model == DIFFUSE_LAMBERT || settings.strength == 0.0 {
+        return lambert;
+    }
+
+    var response = lambert;
+    switch settings.model {
+        case DIFFUSE_HALF_LAMBERT: {
+            let remapped = clamp(angle * 0.5 + 0.5, 0.0, 1.0);
+            response = remapped * remapped;
+        }
+        case DIFFUSE_WRAP: {
+            response = clamp((angle + settings.wrap) / (1.0 + settings.wrap), 0.0, 1.0);
+        }
+        case DIFFUSE_TOON, DIFFUSE_SMOOTH_TOON: {
+            let softness = select(0.0, settings.softness, settings.model == DIFFUSE_SMOOTH_TOON);
+            let lower = toonBand(lambert, settings.lower_threshold, softness);
+            response = lower;
+            if settings.bands == TOON_THREE_BANDS {
+                let upper = toonBand(lambert, settings.upper_threshold, softness);
+                response = 0.5 * (lower + upper);
+            }
+        }
+        default: {}
+    }
+    return mix(lambert, response, settings.strength);
+}
+
 fn sunIrradiance(normal: vec3f, visibility: f32) -> vec3f {
-    let diffuse = max(dot(normal, uniforms.to_sun), 0.0);
+    let diffuse = directionalDiffuse(dot(normal, uniforms.to_sun), uniforms.diffuse);
     return uniforms.sun_color * (diffuse * uniforms.sun_intensity * visibility);
 }
 

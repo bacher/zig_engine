@@ -6,6 +6,29 @@ const GPU_PostEffectShaderRuntimeSettings = @import("./_types.zig").GPU_PostEffe
 const light = @import("../light.zig");
 const utils = @import("../utils.zig");
 
+const GPU_DirectionalDiffuse = extern struct {
+    model: light.DiffuseModel = .lambert,
+    strength: f32 = 0,
+    wrap: f32 = 0,
+    bands: light.ToonBands = .two,
+    lower_threshold: f32 = 0,
+    upper_threshold: f32 = 0,
+    softness: f32 = 0,
+
+    fn init(input: light.DirectionalDiffuse) GPU_DirectionalDiffuse {
+        const settings = input.clamped();
+        return .{
+            .model = settings.model,
+            .strength = settings.strength,
+            .wrap = settings.wrap,
+            .bands = settings.bands,
+            .lower_threshold = settings.lower_threshold,
+            .upper_threshold = settings.upper_threshold,
+            .softness = settings.transitionHalfWidth(),
+        };
+    }
+};
+
 pub const GPU_FinalPassUniform = extern struct {
     to_sun: [3]f32 align(16) = .{ 0, 0, 1 },
     sun_intensity: f32 = 0,
@@ -17,6 +40,7 @@ pub const GPU_FinalPassUniform = extern struct {
     ssao_strength: f32 = 1,
     ambient_ground: [3]f32 align(16) = @splat(0),
     _ground_pad: f32 = 0,
+    diffuse: GPU_DirectionalDiffuse align(16) = .{},
 
     pub fn setLighting(
         self: *GPU_FinalPassUniform,
@@ -33,16 +57,19 @@ pub const GPU_FinalPassUniform = extern struct {
         self.world_up = .{ up[0], up[1], up[2] };
         self.sun_color = sun.color[0..3].*;
         self.sun_intensity = sun.intensity;
+        self.diffuse = .init(sun.diffuse);
         for (&self.ambient_sky, ambient.sky) |*result, color| result.* = color * ambient.sky_intensity;
         for (&self.ambient_ground, ambient.ground) |*result, color| result.* = color * ambient.ground_intensity;
     }
 };
 
 comptime {
-    if (@sizeOf(GPU_FinalPassUniform) != 80 or @alignOf(GPU_FinalPassUniform) != 16)
+    if (@sizeOf(GPU_FinalPassUniform) != 112 or @alignOf(GPU_FinalPassUniform) != 16)
         @compileError("Final pass uniform does not match its WGSL layout");
     if (@offsetOf(GPU_FinalPassUniform, "ssao_strength") != 60)
         @compileError("SSAO strength does not match its WGSL offset");
+    if (@offsetOf(GPU_FinalPassUniform, "diffuse") != 80 or @sizeOf(GPU_DirectionalDiffuse) != 28)
+        @compileError("Directional diffuse parameters do not match their WGSL layout");
 }
 
 pub const FinalPassBindGroupLayout = struct {

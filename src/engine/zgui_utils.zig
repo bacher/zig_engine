@@ -7,6 +7,7 @@ const wgpu = zgpu.wgpu;
 const Engine = @import("./engine.zig").Engine;
 const Scene = @import("scene.zig").Scene;
 const SunAngles = @import("light.zig").SunAngles;
+const DirectionalDiffuse = @import("light.zig").DirectionalDiffuse;
 
 pub const DpiScaling = struct {
     base_style: zgui.Style,
@@ -131,7 +132,7 @@ fn beginDiagnosticWindow(panel: DiagnosticPanel, engine: *Engine) bool {
         zgui.setNextWindowCollapsed(.{ .collapsed = true, .cond = .once });
         // Bound the panel on short viewports so its controls can scroll.
         const available = screen[1] - (engine.lighting_window_y orelse position[1]) - margin;
-        if (available < 560 * scale) {
+        if (available < 670 * scale) {
             zgui.setNextWindowSize(.{ .w = 0, .h = @max(60 * scale, available) });
         }
     }
@@ -230,6 +231,7 @@ fn drawLightingControls(engine: *Engine, scene: *Scene) void {
         if (azimuth_changed or elevation_changed) sun.params.direction = angles.direction();
         editLinearColor("Sun color", sun.params.color[0..3]);
         _ = tuningSlider("Sun intensity", &sun.params.intensity, 0, 8);
+        drawDirectionalDiffuseControls(&sun.params.diffuse, engine.debug_panels_interactive);
     }
 
     zgui.separatorText("Hemisphere");
@@ -263,6 +265,40 @@ fn drawLightingControls(engine: *Engine, scene: *Scene) void {
         .ambient = "Ambient lighting",
     }), engine.debug_panels_interactive);
     if (zgui.button("Reset lighting defaults", .{})) engine.resetLighting();
+}
+
+fn drawDirectionalDiffuseControls(settings: *DirectionalDiffuse, interactive: bool) void {
+    const initial = settings.clamped();
+    var diffuse = initial;
+    diagnosticCombo("Diffuse model", &diffuse.model, .init(.{
+        .lambert = "Lambert",
+        .half_lambert = "Half-Lambert",
+        .wrap = "Wrap",
+        .toon = "Toon",
+        .smooth_toon = "Smooth Toon",
+    }), interactive);
+    if (diffuse.model != .lambert) {
+        _ = tuningSlider("Model strength", &diffuse.strength, 0, 1);
+        zgui.setItemTooltip("0 gives Lambert, 1 gives the full selected response.", .{});
+    }
+    switch (diffuse.model) {
+        .wrap => _ = tuningSlider("Wrap amount", &diffuse.wrap, 0, DirectionalDiffuse.max_wrap),
+        .toon, .smooth_toon => {
+            diagnosticCombo("Toon bands", &diffuse.bands, .init(.{ .two = "2", .three = "3" }), interactive);
+            diffuse = diffuse.clamped();
+            const max_lower = if (diffuse.bands == .three) diffuse.upper_threshold - DirectionalDiffuse.min_band_gap else DirectionalDiffuse.max_threshold;
+            _ = tuningSlider("First threshold", &diffuse.lower_threshold, DirectionalDiffuse.min_threshold, max_lower);
+            if (diffuse.bands == .three) {
+                _ = tuningSlider("Second threshold", &diffuse.upper_threshold, diffuse.lower_threshold + DirectionalDiffuse.min_band_gap, DirectionalDiffuse.max_threshold);
+            }
+            if (diffuse.model == .smooth_toon) {
+                _ = tuningSlider("Band softness", &diffuse.softness, 0, DirectionalDiffuse.max_softness);
+                zgui.setItemTooltip("Transition half-width. Nearby bands limit the effective width.", .{});
+            }
+        },
+        else => {},
+    }
+    if (!std.meta.eql(initial, diffuse)) settings.* = diffuse.clamped();
 }
 
 fn tuningSlider(label: [:0]const u8, value: *f32, min: f32, max: f32) bool {
@@ -402,6 +438,10 @@ test "diagnostic panels drag and collapse independently in logical mouse units o
     fixture.engine.exposure_ev = 2;
     fixture.engine.state.tone_mapper = .agx;
     fixture.scene.directional_light.?.params.intensity = 4;
+    fixture.scene.directional_light.?.params.diffuse = .{ .model = .smooth_toon, .strength = 0.25, .softness = 0.18 };
+    _ = fixture.frame(.{ 0, 0 }, false);
+    const smooth_toon_window = fixture.frame(.{ 0, 0 }, false)[1];
+    try std.testing.expect(smooth_toon_window.position[1] + smooth_toon_window.size[1] < 820);
     const reset_center = fixture.reset_center;
     _ = fixture.frame(reset_center, false);
     _ = fixture.frame(reset_center, true);
@@ -409,6 +449,7 @@ test "diagnostic panels drag and collapse independently in logical mouse units o
     try std.testing.expectEqual(@as(f32, 0), fixture.engine.exposure_ev);
     try std.testing.expectEqual(.pbr_neutral, fixture.engine.state.tone_mapper);
     try std.testing.expectEqual(@as(f32, 1.1), fixture.scene.directional_light.?.params.intensity);
+    try std.testing.expectEqualDeep(DirectionalDiffuse.defaults, fixture.scene.directional_light.?.params.diffuse);
 
     zgui.io.setDisplaySize(1280, 320);
     _ = fixture.frame(.{ 0, 0 }, false);
