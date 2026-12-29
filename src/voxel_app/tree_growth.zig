@@ -85,7 +85,11 @@ pub const Dependency = union(enum) {
     food_expiry: shapes.WorldCell,
     blueprint: u64,
     capture: ChunkId,
+    read_pressure,
 };
+
+pub const ReadRetry = struct { id: ChunkId, failure: anyerror, at: i96 };
+pub const ReadWaiter = struct { tree: Record, working_set: u32 };
 
 const FailedRead = struct {
     reason: anyerror,
@@ -259,7 +263,7 @@ pub const State = struct {
         group.first = id;
         self.deadlines.remove(id);
         switch (dependency) {
-            .chunk, .food_expiry, .capture => return false,
+            .chunk, .food_expiry, .capture, .read_pressure => return false,
             else => {},
         }
         if (entry.record.waiting) return false;
@@ -282,15 +286,26 @@ pub const State = struct {
         self.records.getPtr(id).?.read_working_set = working_set;
     }
 
-    pub fn waitingForChunk(self: *const State, id: ChunkId) ?struct { tree: Record, working_set: u32 } {
+    pub fn waitingForChunk(self: *const State, id: ChunkId) ?ReadWaiter {
         const group = self.parked.get(.{ .chunk = id }) orelse return null;
-        const entry = self.records.getPtr(group.first).?;
+        return self.waitingTree(group.first);
+    }
+
+    pub fn waitingTree(self: *const State, tree: Id) ?ReadWaiter {
+        _ = self.waitingChunk(tree) orelse return null;
+        const entry = self.records.getPtr(tree).?;
         return .{ .tree = entry.record, .working_set = entry.read_working_set };
     }
 
     pub fn chunkFailure(self: *const State, id: ChunkId) ?anyerror {
         const group = self.parked.get(.{ .chunk = id }) orelse return null;
         return if (group.failed_read) |failure| failure.reason else null;
+    }
+
+    pub fn waitingChunk(self: *const State, tree: Id) ?ChunkId {
+        const entry = self.records.getPtr(tree) orelse return null;
+        const group = (entry.link orelse return null).group orelse return null;
+        return if (!group.pending and group.dependency == .chunk) group.dependency.chunk else null;
     }
 
     /// All waiters share a cooldown measured from the failed read completion.
@@ -305,8 +320,18 @@ pub const State = struct {
         list.append(&group.wake);
     }
 
-    pub fn nextReadRetry(self: *const State) ?struct { id: ChunkId, failure: anyerror, at: i96 } {
+    pub fn nextReadRetry(self: *const State) ?ReadRetry {
         const group: *const Group = @alignCast(@fieldParentPtr("wake", self.read_retries.first orelse return null));
+        return readRetry(group);
+    }
+
+    pub fn readRetryFor(self: *const State, tree: Id) ?ReadRetry {
+        const group = self.parked.get(.{ .chunk = self.waitingChunk(tree) orelse return null }).?;
+        if (group.failed_read) |failure| if (failure.retry_at != null) return readRetry(group);
+        return null;
+    }
+
+    fn readRetry(group: *const Group) ReadRetry {
         const failure = group.failed_read.?;
         return .{ .id = group.dependency.chunk, .failure = failure.reason, .at = failure.retry_at.? };
     }
