@@ -272,6 +272,20 @@ pub const Scheduler = struct {
         self.configured -= 1;
     }
 
+    /// One local receiver examination for a point source. A removal can move
+    /// another entry behind the cursor, so restart that bucket on revision.
+    pub fn pointReceiver(self: *const Scheduler, key: Cell, position: *usize, revision: *u64) ?*const Entry {
+        const row = self.buckets.getPtr(key) orelse return null;
+        if (row.revision != revision.*) {
+            revision.* = row.revision;
+            position.* = 0;
+        }
+        if (position.* >= row.entries.items.len) return null;
+        const entry = row.entries.items[position.*];
+        position.* += 1;
+        return entry;
+    }
+
     fn entries(self: *const Scheduler, key: Cell) []*Entry {
         return if (self.buckets.get(key)) |row| row.entries.items else &.{};
     }

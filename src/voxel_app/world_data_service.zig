@@ -42,6 +42,7 @@ const gatherer_wire = @import("persistence/gatherers.zig");
 const log_pile = @import("log_pile.zig");
 const log_pile_haul = @import("log_pile_haul.zig");
 const log_pile_state = @import("log_pile_state.zig");
+const log_pile_scheduler = @import("log_pile_scheduler.zig");
 const log_pile_wire = @import("persistence/log_piles.zig");
 pub const tree_growth = @import("tree_growth.zig");
 const tree_growth_wire = @import("persistence/tree_growth.zig");
@@ -1647,6 +1648,10 @@ pub const WorldDataService = struct {
     construction_opportunities: construction_scheduler.Scheduler = .{},
     warehouse_haul_opportunities: warehouse_haul_scheduler.Scheduler = .{},
     stock_turns: warehouse_stock_turns.State = .{},
+    log_pile_dispatch_enabled: bool = false,
+    log_pile_dispatch: log_pile_scheduler.State = .{},
+    log_pile_retry_deadline: ?i96 = null,
+    processing_log_pile: bool = false,
     food_availability: food_availability.State = .{},
     food_turns: food_turns.State = .{},
     food_admitted: ?FoodWork = null,
@@ -1890,6 +1895,7 @@ pub const WorldDataService = struct {
             .clock_presentation_rate = .init(if (clock_mode == .realtime) 1000 else 0),
             .starts_paused = .init(clock_mode == .realtime),
             .quarry_scheduling = quarry_scheduling,
+            .log_pile_dispatch_enabled = quarry_scheduling == .automatic,
         };
         try io.randomSecure(std.mem.asBytes(&self.world_session));
         if (self.world_session == 0) self.world_session = 1;
@@ -1916,6 +1922,7 @@ pub const WorldDataService = struct {
         errdefer self.worker_state.workbenches.deinit(self.worker_state.liveAllocator(allocator));
         errdefer self.worker_state.gatherers.deinit(self.worker_state.liveAllocator(allocator));
         errdefer self.worker_state.log_piles.deinit(self.worker_state.liveAllocator(allocator));
+        errdefer self.log_pile_dispatch.deinit(self.worker_state.liveAllocator(allocator));
         errdefer self.worker_state.tree_growth.deinit(self.worker_state.liveAllocator(allocator));
         errdefer self.worker_state.workbench_schedule.deinit(self.worker_state.liveAllocator(allocator));
         errdefer self.workbench_freight.deinit(self.worker_state.liveAllocator(allocator));
@@ -2021,6 +2028,10 @@ pub const WorldDataService = struct {
         errdefer self.construction_opportunities.deinit(allocator);
         errdefer self.warehouse_haul_opportunities.deinit(allocator);
         errdefer self.stock_turns.deinit(allocator);
+        if (self.log_pile_dispatch_enabled) {
+            var piles = self.worker_state.log_piles.records.valueIterator();
+            while (piles.next()) |record| try self.log_pile_dispatch.add(self.worker_state.liveAllocator(allocator), record.*, self.initial_time.milliseconds);
+        }
         // Start idle background consumers first. If worker startup fails, join
         // every started task before errdefer frees the service and saved catalog.
         if (store != null) self.reader = try io.concurrent(runReader, .{self});
@@ -2126,6 +2137,7 @@ pub const WorldDataService = struct {
         if (self.warehouse_haul_scheduling_retry_deadline) |retry| next = if (next) |at| @min(at, retry) else retry;
         if (self.workbench_freight_retry_deadline) |retry| next = if (next) |at| @min(at, retry) else retry;
         if (self.direct_workbench_retry_deadline) |retry| next = if (next) |at| @min(at, retry) else retry;
+        if (self.log_pile_retry_deadline) |retry| next = if (next) |at| @min(at, retry) else retry;
         if (self.workbench_payment_retry_deadline) |retry| next = if (next) |at| @min(at, retry) else retry;
         if (self.food_freight_index_retry) |retry| next = if (next) |at| @min(at, retry) else retry;
         for (self.clients.items) |client| {
@@ -2381,10 +2393,13 @@ pub const WorldDataService = struct {
         if (self.food_freight_schedule.nextDeadline()) |deadline| {
             next_due = if (next_due) |at| @min(at, deadline.milliseconds) else deadline.milliseconds;
         }
+        if (self.log_pile_dispatch.nextDeadline()) |deadline| {
+            next_due = if (next_due) |at| @min(at, deadline) else deadline;
+        }
         var feedback: world_clock.Feedback = .{
             .sampled_ns = self.clock_feedback_published.sampled_ns,
             .next_due_ms = next_due,
-            .admission_ready = freight_admission_ready or workbench_ready != null or self.workbenchFreightSchedulingReady() or self.directWorkbenchSchedulingReady() or self.foodSchedulingReady(),
+            .admission_ready = freight_admission_ready or workbench_ready != null or self.workbenchFreightSchedulingReady() or self.directWorkbenchSchedulingReady() or self.foodSchedulingReady() or self.logPileSchedulingReady(),
             .oldest_admission_ns = oldest_ns,
             .excluded = self.source_holds.count() != 0 or self.lifecycle.finalPolicy() or self.shutdown_started,
         };
@@ -2515,6 +2530,7 @@ pub const WorldDataService = struct {
         self.direct_workbench.deinit(self.worker_state.liveAllocator(self.allocator));
         self.direct_workbench_shortfalls.deinit(self.worker_state.liveAllocator(self.allocator));
         self.food_freight_schedule.deinit(self.worker_state.liveAllocator(self.allocator));
+        self.log_pile_dispatch.deinit(self.worker_state.liveAllocator(self.allocator));
         self.worker_state.deinit(self.allocator);
         self.quarry_opportunities.deinit(self.allocator);
         self.construction_opportunities.deinit(self.allocator);
@@ -2564,7 +2580,7 @@ pub const WorldDataService = struct {
                 // ending, including registration and terminal read completions.
                 self.requests.takeAll(self.io, &batch);
                 if (batch.items.len == 0) break;
-            } else if (self.async_progress or self.captureDeadlinesReady() or self.foodExpiriesRunnable() or self.treeGrowthReady() or self.workbenchDeadlinesReady() or self.constructionJobDeadlinesReady() or self.warehouseHaulDeadlinesReady() or self.quarryDeadlinesReady() or self.quarrySchedulingReady() or self.constructionSchedulingReady() or self.warehouseHaulSchedulingReady() or self.workbenchSchedulingReady() or self.workbenchFreightSchedulingReady() or self.directWorkbenchSchedulingReady() or self.foodSchedulingReady() or self.foodFreightSchedulingReady() or self.warehouse_command_waiting_for_food or (self.blueprint_task != null and self.blueprint_task.?.future == null and !self.blueprint_task.?.waiting_for_data and !self.blueprint_task.?.waiting_for_journal and !self.blueprint_task.?.waiting_for_capture) or (self.blueprint_road_queue.count != 0 and !self.blueprint_road_waiting) or ((self.construction_work.items.len != 0 or self.construction_grass.items.len != 0) and !self.construction_waiting) or (self.next_surface_load < self.surface_loads.items.len and !self.is_shutting_down.load(.monotonic))) {
+            } else if (self.async_progress or self.captureDeadlinesReady() or self.foodExpiriesRunnable() or self.treeGrowthReady() or self.workbenchDeadlinesReady() or self.constructionJobDeadlinesReady() or self.warehouseHaulDeadlinesReady() or self.quarryDeadlinesReady() or self.quarrySchedulingReady() or self.constructionSchedulingReady() or self.warehouseHaulSchedulingReady() or self.workbenchSchedulingReady() or self.workbenchFreightSchedulingReady() or self.directWorkbenchSchedulingReady() or self.foodSchedulingReady() or self.foodFreightSchedulingReady() or self.logPileSchedulingReady() or self.warehouse_command_waiting_for_food or (self.blueprint_task != null and self.blueprint_task.?.future == null and !self.blueprint_task.?.waiting_for_data and !self.blueprint_task.?.waiting_for_journal and !self.blueprint_task.?.waiting_for_capture) or (self.blueprint_road_queue.count != 0 and !self.blueprint_road_waiting) or ((self.construction_work.items.len != 0 or self.construction_grass.items.len != 0) and !self.construction_waiting) or (self.next_surface_load < self.surface_loads.items.len and !self.is_shutting_down.load(.monotonic))) {
                 self.requests.takeAll(self.io, &batch);
             } else if (!self.waitForWork(&batch)) break;
             const workload_turn = if (@import("builtin").is_test and self.test_direct_workload != null) Io.Clock.awake.now(self.io).nanoseconds else 0;
@@ -4319,7 +4335,7 @@ pub const WorldDataService = struct {
             .workbench_inbound, .workbench_outbound => self.workbench_freight.wakeFood(work.object, self.worker_state.time),
             .workbench_direct => self.direct_workbench.wakeFood(work.object),
             .food_freight => self.food_freight_schedule.wakeFood(work.object),
-            .log_pile_haul => {}, // The pile matcher owns departure wakes.
+            .log_pile_haul => self.log_pile_dispatch.wakeFood(work.object.id, self.foodPermission(work)),
         }
     }
 
@@ -4345,7 +4361,7 @@ pub const WorldDataService = struct {
                 },
                 .workbench_direct => self.direct_workbench.foodTurnRunnable(work.object),
                 .food_freight => self.food_freight_schedule.foodTurnRunnable(work.object),
-                .log_pile_haul => false,
+                .log_pile_haul => self.log_pile_dispatch.foodRunnable(work.object.id),
             };
             if (ready) return;
             self.yieldFoodPermission(work);
@@ -4928,6 +4944,7 @@ pub const WorldDataService = struct {
                     self.read_failed.put(self.allocator, loaded.id, err) catch {};
                     if (owner == null or owner == .other) self.noteDeferredWorkFailure(err);
                 };
+                self.log_pile_dispatch.wakeRead(loaded.id);
                 const growth = &self.worker_state.tree_growth;
                 if (self.read_failed.get(loaded.id)) |reason| {
                     self.recordTreeReadFailure(loaded.id, reason, true);
@@ -5201,6 +5218,7 @@ pub const WorldDataService = struct {
                 entry.arrival_eligible_since = self.worker_state.time;
             }
             self.workbenchDiscoveryChanged(entry.record.geometry);
+            if (entry.record.production.canReserveInbound(true, .tree_trunk)) self.wakeLogPilesNearWorkbench(entry.record.geometry);
             self.workbench_freight.benchAvailabilityChanged(entry, entry.record.production.output.items());
             self.notifyDirectWorkbenchChanged(entry);
             self.lifecycle.unsaved_work = true;
@@ -5212,7 +5230,9 @@ pub const WorldDataService = struct {
     fn tryUnregisterWorkbench(self: *WorldDataService, identity: workbench.Identity) !void {
         const entry = try self.activeWorkbench(identity);
         const configured = entry.record.production.recipe != null;
+        const was_log_receiver = entry.record.production.canReserveInbound(true, .tree_trunk);
         try self.worker_state.workbenches.unregister(self.world_session, identity);
+        if (was_log_receiver) self.wakeLogPilesNearWorkbench(entry.record.geometry);
         self.forgetFoodObject(self.workbenchFoodIdentity(identity.id));
         self.workbench_freight.remove(self.worker_state.liveAllocator(self.allocator), entry);
         self.removeDirectWorkbenchRetry(entry);
@@ -5226,6 +5246,7 @@ pub const WorldDataService = struct {
             };
         }
         self.workbenchDiscoveryChanged(entry.record.geometry);
+        self.log_pile_dispatch.wakeCapacity();
         self.lifecycle.unsaved_work = true;
     }
 
@@ -5286,6 +5307,10 @@ pub const WorldDataService = struct {
         if (before) |deadline| if (after) |remaining| std.debug.assert(world_clock.Time.order(deadline, remaining) == .eq);
         if (before != null and after == null) schedule.removeDeadline(entry);
         if (entry.record.production.batch != null and next.batch == null) entry.arrival_eligible_since = self.worker_state.time;
+        const enabled = entry.record.phase == .enabled;
+        if (next.canReserveInbound(enabled, .tree_trunk) and !entry.record.production.canReserveInbound(enabled, .tree_trunk)) {
+            self.wakeLogPilesNearWorkbench(entry.record.geometry);
+        }
         self.workbench_freight.outputChanged(entry, &next);
         entry.record.production = next;
         self.notifyDirectWorkbenchChanged(entry);
@@ -6556,6 +6581,13 @@ pub const WorldDataService = struct {
     /// Coalesced retained-opportunity wakes. Every authority inventory or
     /// configuration transition publishes here; no matcher scans on mutation.
     fn notifyWarehouseChanged(self: *WorldDataService, record: warehouse_state.Record) void {
+        if (record.enabled and record.material == .tree_trunk and record.canAdd(1)) {
+            self.log_pile_dispatch.notifyDestination(self.layout.size_in_blocks, supply_geometry.warehouseCenter(self.layout.size_in_blocks[0], record.geometry));
+        }
+        self.notifyWarehouseWorkChanged(record);
+    }
+
+    fn notifyWarehouseWorkChanged(self: *WorldDataService, record: warehouse_state.Record) void {
         if (record.material == .food_crate) {
             if (!record.enabled or record.role == .requesting) self.forgetFoodWork(.{ .object = record.identity, .kind = .food_freight });
             self.warehouseFreightChanged(null, record);
@@ -6590,6 +6622,7 @@ pub const WorldDataService = struct {
     }
 
     fn notifyDeliveryCapacity(self: *WorldDataService) void {
+        self.log_pile_dispatch.wakeCapacity();
         self.quarry_opportunities.wakeWaiters(.capacity);
         self.construction_opportunities.wakeCapacity();
         self.warehouse_haul_opportunities.wakeCapacity();
@@ -7707,7 +7740,10 @@ pub const WorldDataService = struct {
             self.lifecycle.unsaved_work = true;
             if (delivery) |accepted| for ([_]warehouse_state.Identity{ accepted.intent.source, accepted.intent.destination }) |identity| {
                 if (state.get(identity)) |record| {
-                    self.notifyWarehouseChanged(record);
+                    if (accepted.work == .log_pile_haul) {
+                        // This handover converts one incoming slot to stock.
+                        self.notifyWarehouseWorkChanged(record);
+                    } else self.notifyWarehouseChanged(record);
                 }
             };
             if (state.delivery_state.records.count() < retained) {
@@ -8448,8 +8484,9 @@ pub const WorldDataService = struct {
             self.workbenchFreightSchedulingReady(),
             self.foodFreightSchedulingReady(),
             self.directWorkbenchSchedulingReady(),
+            self.logPileSchedulingReady(),
         };
-        const ready = classes[0..if (classes[6]) 7 else if (classes[5]) 6 else if (classes[4]) 5 else if (classes[3]) 4 else 3];
+        const ready = classes[0..if (classes[7]) 8 else if (classes[6]) 7 else if (classes[5]) 6 else if (classes[4]) 5 else if (classes[3]) 4 else 3];
         var remaining: usize = 0;
         for (ready) |value| remaining += @intFromBool(value);
         var examinations: usize = 256;
@@ -8471,10 +8508,198 @@ pub const WorldDataService = struct {
                 4 => self.processWorkbenchFreightScheduling(budget),
                 5 => self.processFoodFreightScheduling(budget),
                 6 => self.processDirectWorkbenchScheduling(budget),
+                7 => self.processLogPileScheduling(budget),
                 else => unreachable,
             }
         }
         self.finishFoodSchedulingPass(previous_food_admission);
+    }
+
+    fn logPileWork(self: *const WorldDataService, pile: log_pile.Instance) FoodWork {
+        return .{ .object = .{ .world_session = self.world_session, .kind = .log_pile, .id = pile.lifetime, .lifetime = pile.lifetime }, .kind = .log_pile_haul };
+    }
+
+    fn prepareNewLogPile(self: *WorldDataService, record: log_pile.Record) !void {
+        const state = &self.worker_state;
+        const live = state.liveAllocator(self.allocator);
+        try state.log_piles.prepareInsert(live, record);
+        errdefer state.log_piles.cancelInsert(live);
+        if (self.log_pile_dispatch_enabled) try self.log_pile_dispatch.add(live, record, state.time.milliseconds);
+    }
+
+    fn wakeLogPilesNearWorkbench(self: *WorldDataService, geometry: workbench.Geometry) void {
+        self.log_pile_dispatch.notifyDestination(self.layout.size_in_blocks, supply_geometry.cellCenter(geometry.middle));
+    }
+
+    fn logPileSchedulingReady(self: *const WorldDataService) bool {
+        if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| if (capacity.starts_left == 0) return false;
+        return self.log_pile_dispatch_enabled and !self.starts_paused.load(.acquire) and
+            !self.is_shutting_down.load(.acquire) and !self.lifecycle.finalPolicy() and self.blueprint_task == null and
+            self.source_holds.count() == 0 and self.log_pile_dispatch.ready(self.worker_state.time.milliseconds);
+    }
+
+    /// A local scan examines one configured bench or warehouse per step. Only
+    /// the selected destination reaches payment or reserves cargo.
+    fn stepLogPileSearch(self: *WorldDataService, entry: *log_pile_scheduler.Entry) void {
+        const search = &entry.search.?;
+        const state = &self.worker_state.warehouses;
+        const world = state.world_size;
+        const root = entry.identity.root;
+        if (search.bucket_index < search.area.len()) {
+            const bucket = search.area.at(search.bucket_index);
+            const receiver = self.workbench_freight.pointReceiver(bucket, &search.member_index, &search.member_revision) orelse {
+                search.bucket_index += 1;
+                search.member_index = 0;
+                return;
+            };
+            const record = &receiver.record;
+            if (!record.production.canReserveInbound(record.phase == .enabled, .tree_trunk)) return;
+            const trip = log_pile_haul.workbenchSchedule(world, root, record.geometry, 0) catch return;
+            search.consider(.{
+                .destination = self.workbenchFoodIdentity(record.id),
+                .food = trip.food_cost,
+                .priority = .bench,
+                // Order IDs strictly after the last winner, then wrap.
+                .order = (record.id -% entry.last_bench) -% 1,
+            }, self.canPayAt(.point(root), trip.food_cost));
+            return;
+        }
+        if (search.best) |route| if (route.priority == .bench) {
+            search.matched = true;
+            return;
+        };
+        const reach = supply_geometry.Range.init(world[0], .{ .min = root, .size = @splat(1) });
+        if (search.storage == null) {
+            const radius: u128 = @intCast(reach.search_radius);
+            search.storage = state.balance_topology.queryCenters(reach.center, radius * radius);
+        }
+        switch (search.storage.?.step()) {
+            .done => search.matched = true,
+            .skipped => {},
+            .invalidated => entry.search = null,
+            .found => |candidate| {
+                const record = state.get(candidate.identity) orelse return;
+                if (!record.enabled or record.material != .tree_trunk or !record.canAdd(1)) return;
+                const trip = log_pile_haul.warehouseSchedule(world, root, record.geometry, 0) catch return;
+                search.consider(.{
+                    .destination = record.identity,
+                    .food = trip.food_cost,
+                    .priority = if (record.demand() != 0) .target else .spare,
+                    .order = supply_geometry.distanceSquared(world[0], reach.center, supply_geometry.warehouseCenter(world[0], record.geometry)),
+                }, self.canPayAt(.point(root), trip.food_cost));
+            },
+        }
+    }
+
+    fn processLogPileScheduling(self: *WorldDataService, budget: quarry_scheduler.Budget) void {
+        if (budget.starts == 0 or !self.logPileSchedulingReady()) return;
+        const schedule = &self.log_pile_dispatch;
+        const live = self.worker_state.liveAllocator(self.allocator);
+        const previous_deferred = self.processing_deferred_work;
+        self.processing_deferred_work = true;
+        defer self.processing_deferred_work = previous_deferred;
+        defer self.read_discovered = false;
+        self.processing_log_pile = true;
+        defer self.processing_log_pile = false;
+
+        var starts: usize = 0;
+        for (0..budget.examinations) |_| {
+            if (starts >= budget.starts or !self.logPileSchedulingReady()) break;
+            const entry = schedule.pop(live, self.worker_state.time.milliseconds) orelse continue;
+            const pile = entry.identity;
+            const work = self.logPileWork(pile);
+            if (entry.search == null) entry.reset(self.layout.size_in_blocks);
+            if (!entry.search.?.matched) {
+                self.stepLogPileSearch(entry);
+                schedule.enqueue(entry);
+                continue;
+            }
+            if (!entry.searchCurrent()) {
+                entry.search = null;
+                schedule.enqueue(entry);
+                continue;
+            }
+            const best = entry.search.?.best;
+            const route = best orelse entry.search.?.unfunded orelse {
+                self.forgetFoodWork(work);
+                continue;
+            };
+            self.admitPendingClock();
+            const tier_changed = if (self.worker_state.warehouses.get(route.destination)) |record|
+                (record.demand() != 0) != (route.priority == .target)
+            else
+                false;
+            // All offers use the same payer location. If the lowest unfunded
+            // fare is now payable, repeat selection across all destination tiers.
+            const funding_changed = if (best != null and entry.search.?.unfunded != null)
+                self.canPayAt(.point(pile.root), entry.search.?.unfunded.?.food)
+            else
+                false;
+            if (tier_changed or funding_changed or (best != null) != self.canPayAt(.point(pile.root), route.food)) {
+                entry.search = null;
+                schedule.enqueue(entry);
+                continue;
+            }
+            self.read_discovered = false;
+            self.blocked_dependency_error = null;
+            self.blocked_dependency_id = null;
+            self.terminal_read_failure = false;
+            _ = self.tryStartLogPileHaul(pile, route.destination) catch |err| {
+                self.deferLogPileStart(entry, work, err);
+                continue;
+            };
+            if (route.destination.kind == .workbench) if (schedule.entries.get(pile.lifetime)) |remaining| {
+                remaining.last_bench = route.destination.id;
+            };
+            starts += 1;
+            if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
+                capacity.starts_left -= 1;
+            };
+            self.clearDeferredWorkFailure();
+        }
+    }
+
+    fn deferLogPileStart(self: *WorldDataService, entry: *log_pile_scheduler.Entry, work: FoodWork, err: anyerror) void {
+        const schedule = &self.log_pile_dispatch;
+        switch (err) {
+            error.FoodTurnPending, error.InsufficientFood => return,
+            error.WorkbenchInputRejected, error.InvalidWorkbenchJob, error.MissingWarehouse, error.Stopped, error.InvalidMaterial, error.CapacityExceeded => {
+                entry.search = null;
+                schedule.enqueue(entry);
+                return;
+            },
+            else => {},
+        }
+        self.yieldFoodPermission(work);
+        switch (err) {
+            error.Busy, error.Capacity, error.WorkingCapacityExceeded, error.ManifestCapacityExceeded => schedule.waitForCapacity(entry),
+            error.DependencyPending, error.MissingData => {
+                if (self.blocked_dependency_id) |id| {
+                    if (self.read_pending.contains(id)) {
+                        schedule.waitForRead(self.worker_state.liveAllocator(self.allocator), entry, id) catch |failure| {
+                            self.retryLogPileStart(entry, failure);
+                        };
+                        return;
+                    }
+                    if (self.read_failed.get(id)) |failure| {
+                        if (!isRetryableReadFailure(failure)) {
+                            self.noteDeferredWorkFailure(failure);
+                            return;
+                        }
+                    }
+                }
+                self.retryLogPileStart(entry, self.blocked_dependency_error orelse err);
+            },
+            error.CapturePending => schedule.enqueue(entry),
+            else => self.retryLogPileStart(entry, err),
+        }
+    }
+
+    fn retryLogPileStart(self: *WorldDataService, entry: *log_pile_scheduler.Entry, err: anyerror) void {
+        self.log_pile_dispatch.retryLater(entry);
+        if (self.log_pile_retry_deadline == null) self.log_pile_retry_deadline = persistence.now(self.io) + 100 * std.time.ns_per_ms;
+        if (err != error.DependencyPending) self.noteDeferredWorkFailure(err);
+        self.scheduleWatchdog();
     }
 
     fn warehouseHaulSchedulingReady(self: *const WorldDataService) bool {
@@ -12203,7 +12428,7 @@ pub const WorldDataService = struct {
         defer benches.deinit(live);
         const added_workbenches = benches.additions.records.count() -| benches.removals.count();
         try self.ensurePileTransitionSaveCapacity(dirty.items, added_raw_grass, zone_grass_chunks, added_workbenches, save_delta);
-        try state.log_piles.prepareInsert(live, pile);
+        try self.prepareNewLogPile(pile);
 
         // All semantic writes below are allocation-free and run in this turn.
         for (removed.keys()) |cell| {
@@ -12313,7 +12538,9 @@ pub const WorldDataService = struct {
             if (recipient.input) |input| {
                 self.commitWorkbenchProduction(input.entry, input.next);
             } else {
-                self.notifyWarehouseChanged(warehouses.get(delivery.intent.destination).?);
+                // Reserving this slot can close an offer. It opens no space
+                // for another pile, so leave local searches running.
+                self.notifyWarehouseWorkChanged(warehouses.get(delivery.intent.destination).?);
             }
             self.observeDelivery(delivery);
         }
@@ -12335,9 +12562,8 @@ pub const WorldDataService = struct {
             next = entry.record.production;
             if (!next.reserveInbound(entry.record.phase == .enabled, .tree_trunk)) return error.WorkbenchInputRejected;
         }
-        const source: warehouse_state.Identity = .{ .world_session = self.world_session, .kind = .log_pile, .id = pile.lifetime, .lifetime = pile.lifetime };
-        const delivery = try state.warehouses.prepareLogPileHaulDelivery(self.allocator, source, pile.root, destination, if (receiver) |entry| entry.record.geometry else null, now);
-        const work: FoodWork = .{ .object = source, .kind = .log_pile_haul };
+        const work = self.logPileWork(pile);
+        const delivery = try state.warehouses.prepareLogPileHaulDelivery(self.allocator, work.object, pile.root, destination, if (receiver) |entry| entry.record.geometry else null, now);
         var payment = try self.prepareWorkerPayment(work, .point(pile.root), .{ .delivery = delivery.work.log_pile_haul.food_cost }, .{ .log_pile_haul = destination }, 1);
         defer payment.deinit(self.allocator);
         var recipient: LogHaulRecipient = .{
@@ -12546,6 +12772,7 @@ pub const WorldDataService = struct {
         }
 
         state.log_piles.commitTake(live, change);
+        self.log_pile_dispatch.stockChanged(live, change.record, state.time.milliseconds);
         self.publishLogPileChange(&change);
         if (grass_chunk) |id| {
             const chunk = state.modified_chunks.getPtr(id).?;
@@ -12558,9 +12785,7 @@ pub const WorldDataService = struct {
         benches.commit(&state.workbenches, live);
         recipient.commit(recipient.context, .tree_trunk);
         if (withdrawal.retired) {
-            const id = change.record.identity.lifetime;
-            const source: warehouse_state.Identity = .{ .world_session = self.world_session, .kind = .log_pile, .id = id, .lifetime = id };
-            self.forgetFoodWork(.{ .object = source, .kind = .log_pile_haul });
+            self.forgetFoodWork(self.logPileWork(change.record.identity));
         }
         self.lifecycle.unsaved_work = true;
     }
@@ -13389,6 +13614,7 @@ pub const WorldDataService = struct {
                 self.status.durable_sequence = job.sequence;
                 self.status.sequence = job.sequence;
                 self.status.wal_committed_ns = committed_at;
+                self.log_pile_dispatch.wakeCapacity();
                 if (self.captured_warehouse_revision) |revision| self.durable_warehouse_revision = revision;
                 self.captured_warehouse_revision = null;
                 if (self.captured_zone_revision) |revision| {
@@ -13537,6 +13763,12 @@ pub const WorldDataService = struct {
         if (self.workbench_freight_retry_deadline) |retry| if (at >= retry) {
             self.workbench_freight_retry_deadline = null;
             self.workbench_freight.retryFailures();
+            self.async_progress = true;
+        };
+        if (self.log_pile_retry_deadline) |retry| if (at >= retry) {
+            self.log_pile_retry_deadline = null;
+            self.retryReadFailures();
+            self.log_pile_dispatch.wakeRetries();
             self.async_progress = true;
         };
         if (self.direct_workbench_retry_deadline) |retry| if (at >= retry) {
@@ -13708,6 +13940,7 @@ pub const WorldDataService = struct {
             .other;
         const advisory = owner == .tree_inspection;
         if (!advisory) self.read_discovered = true;
+        if (self.processing_log_pile and self.blocked_dependency_id == null) self.blocked_dependency_id = id;
         if (!advisory) if (self.processing_tree_growth) |tree| if (self.tree_growth_pressure_owner) |pressure| {
             if (pressure.tree != tree) {
                 self.blocked_dependency_error = error.TreeGrowthReadPressure;
@@ -14502,8 +14735,10 @@ const WorkerState = struct {
     }
 
     fn prepareLogPile(self: *WorkerState, allocator: std.mem.Allocator, record: log_pile.Record) !void {
-        if (self.persistence_service) |service| try service.ensureTreeSaveCapacity(null, 0, 0, .{ .piles = 1 });
-        try self.log_piles.prepareInsert(self.liveAllocator(allocator), record);
+        if (self.persistence_service) |service| {
+            try service.ensureTreeSaveCapacity(null, 0, 0, .{ .piles = 1 });
+            try service.prepareNewLogPile(record);
+        } else try self.log_piles.prepareInsert(self.liveAllocator(allocator), record);
     }
 
     fn commitLogPile(self: *WorkerState) log_pile_state.Change {
@@ -20493,6 +20728,435 @@ test "log pile authority preserves manual winner and rolls back a failed departu
     try std.testing.expectError(error.StalePile, service.tryStartLogPileHaul(pile, warehouse));
     try std.testing.expectEqual(100, state.workbench_food.limited);
     try std.testing.expectEqual(1, state.warehouses.delivery_state.next_id);
+}
+
+const LogPileDispatchTest = struct {
+    fn onWorker(service: *WorldDataService, context: anytype, comptime apply: anytype) !void {
+        var invocation: struct { context: @TypeOf(context), result: anyerror!void = {} } = .{ .context = context };
+        const Worker = struct {
+            fn run(worker: *WorldDataService, raw: *anyopaque) void {
+                const call: *@TypeOf(invocation) = @ptrCast(@alignCast(raw));
+                call.result = apply(call.context, worker);
+            }
+        };
+        var call: QuarryWorkloadBenchmark.Call = .{ .context = &invocation, .run = Worker.run };
+        QuarryWorkloadBenchmark.invoke(service, &call);
+        try invocation.result;
+    }
+
+    fn wait(service: *WorldDataService) !void {
+        const Check = struct {
+            fn apply(_: void, worker: *WorldDataService) !void {
+                worker.admitPendingClock();
+                if (worker.logPileSchedulingReady() or worker.foodSchedulingReady() or worker.warehouseHaulDeadlinesReady() or
+                    worker.read_pending.count() != 0 or worker.source_holds.count() != 0) return error.Pending;
+                try std.testing.expectEqual(0, worker.clients.items.len);
+            }
+        };
+        for (0..1024) |_| {
+            onWorker(service, {}, Check.apply) catch |err| {
+                if (err == error.Pending) continue;
+                return err;
+            };
+            return;
+        }
+        return error.LogPileDispatchDidNotSettle;
+    }
+
+    fn warehouseAction(service: *WorldDataService, action: warehouse_commands.Action) !void {
+        var client: Client = .{ .service = service };
+        _ = try service.tryWarehouseAction(.{
+            .client = &client,
+            .request_id = 1,
+            .payload = .{ .actor = .{ .viewpoint = @splat(0) }, .action = action },
+        }, null);
+    }
+};
+
+test "automatic log pile pickup without observers wakes on food and restored warehouse capacity" {
+    const T = LogPileDispatchTest;
+    const f = try PersistenceFixture.initWithFoodMode(.{}, true, &.{}, .{}, false);
+    defer f.deinit();
+    const Scenario = struct {
+        first: log_pile.Instance = undefined,
+        final: log_pile.Instance = undefined,
+        store_id: u64 = undefined,
+        payer: warehouse_state.Identity = undefined,
+        arrival: u64 = 0,
+        balance: u32 = 0,
+
+        fn seed(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            const tree = TreeChunkSaveTest.young;
+            try WorkbenchTest.raw(state, tree.supportCell().?, .{ .put = .dirt });
+            try TreeFellingTest.addTree(state, tree);
+            self.store_id = (try WorkbenchFreightTest.warehouse(service, .{ 24, 20, 64 }, .tree_trunk, .normal, 4)).id;
+            self.first = (try service.tryFellTree(TreeChunkSaveTest.young_target)).record.identity;
+            self.final = try LogPileHaulTest.smallPile(service, .{ 22, 17, 64 });
+            _ = try LogPileSaveTest.take(service, self.final, .manual);
+        }
+
+        fn feed(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            try std.testing.expectEqual(1, state.warehouses.delivery_state.next_id);
+            try std.testing.expectEqual(2, state.log_piles.get(self.first.lifetime).?.stock);
+            try std.testing.expectEqual(1, state.log_piles.get(self.final.lifetime).?.stock);
+            try std.testing.expectEqual(2, service.food_availability.watchers.count());
+            self.payer = try LogPileHaulTest.foodWarehouse(service, .{ 20, 30, 64 });
+        }
+
+        fn dispatched(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            try std.testing.expectEqual(3, state.warehouses.delivery_state.next_id);
+            try std.testing.expectEqual(0, service.food_availability.watchers.count());
+            try std.testing.expectEqual(4, state.warehouses.records.get(self.store_id).?.stock);
+            try std.testing.expectEqual(2, state.warehouses.records.get(self.store_id).?.incoming);
+            const first = state.log_piles.get(self.first.lifetime).?;
+            try std.testing.expectEqual(1, first.stock);
+            try std.testing.expectEqual(1000, first.next_dispatch_ms);
+            try std.testing.expectEqual(null, state.log_piles.get(self.final.lifetime));
+            try std.testing.expect(!state.log_piles.claims(self.final.root));
+            try std.testing.expectError(error.StalePile, LogPileSaveTest.take(service, self.final, .manual));
+            var spent: u64 = 0;
+            for (1..3) |id| {
+                const trip = state.warehouses.delivery_state.records.get(id).?.work.log_pile_haul;
+                try std.testing.expectEqual(0, trip.dispatch_ms);
+                self.arrival = @max(self.arrival, trip.arrival_ms);
+                spent += trip.food_cost;
+            }
+            self.balance = @intCast(500 - spent);
+            try std.testing.expectEqual(self.balance, state.warehouses.get(self.payer).?.food_stock.units.count());
+        }
+
+        fn cooling(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            try std.testing.expectEqual(3, state.warehouses.delivery_state.next_id);
+            try std.testing.expectEqual(1, state.log_piles.get(self.first.lifetime).?.stock);
+            try std.testing.expectEqual(1000, state.log_piles.get(self.first.lifetime).?.next_dispatch_ms);
+            try std.testing.expectEqual(self.balance, state.warehouses.records.get(self.payer.id).?.food_stock.units.count());
+        }
+
+        fn freeSlot(self: *@This(), service: *WorldDataService) !void {
+            try self.cooling(service);
+            const record = service.worker_state.warehouses.records.get(self.store_id).?;
+            try std.testing.expectEqual(6, record.stock);
+            try std.testing.expectEqual(0, record.incoming);
+            try T.warehouseAction(service, .{ .transfer = .{
+                .identity = record.identity,
+                .direction = .take,
+                .material = .tree_trunk,
+                .aim_cell = record.geometry.origin,
+            } });
+        }
+
+        fn refilled(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            const record = state.warehouses.records.get(self.store_id).?;
+            try std.testing.expectEqual(null, state.log_piles.get(self.first.lifetime));
+            try std.testing.expectEqual(5, record.stock);
+            try std.testing.expectEqual(1, record.incoming);
+            const trip = state.warehouses.delivery_state.records.get(3).?.work.log_pile_haul;
+            try std.testing.expectEqual(self.arrival, trip.dispatch_ms);
+            try std.testing.expectEqual(self.balance - trip.food_cost, state.warehouses.records.get(self.payer.id).?.food_stock.units.count());
+        }
+    };
+    var scenario: Scenario = .{};
+    try T.onWorker(f.service, &scenario, Scenario.seed);
+    try T.wait(f.service);
+    try T.onWorker(f.service, &scenario, Scenario.feed);
+    try T.wait(f.service);
+    try T.onWorker(f.service, &scenario, Scenario.dispatched);
+    try f.service.advanceTo(.{ .milliseconds = 300 });
+    try QuarryJobAuthorityTest.save(f);
+    try f.reopen();
+    try T.onWorker(f.service, &scenario, Scenario.cooling);
+    f.service.setClockPaused(true);
+    try f.service.advanceTo(.{ .milliseconds = 1000 });
+    try T.onWorker(f.service, &scenario, Scenario.cooling);
+    f.service.setClockPaused(false);
+    try f.service.advanceTo(.{ .milliseconds = 999 });
+    try T.wait(f.service);
+    try T.onWorker(f.service, &scenario, Scenario.cooling);
+    try f.service.advanceTo(.{ .milliseconds = scenario.arrival });
+    try T.wait(f.service);
+    try T.onWorker(f.service, &scenario, Scenario.freeSlot);
+    try T.wait(f.service);
+    try T.onWorker(f.service, &scenario, Scenario.refilled);
+}
+
+test "automatic log pile matching falls back from unfunded benches and shares one split cooldown" {
+    const T = LogPileDispatchTest;
+    const f = try PersistenceFixture.initWithFoodMode(.{}, true, &.{}, .{}, false);
+    defer f.deinit();
+    const Scenario = struct {
+        pile: log_pile.Instance = undefined,
+        first: workbench.Identity = undefined,
+        second: workbench.Identity = undefined,
+        no_log: workbench.Identity = undefined,
+        warehouse: warehouse_state.Identity = undefined,
+        payer: warehouse_state.Identity = undefined,
+
+        fn seed(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            self.first = try WorkbenchTest.assemble(service, .{ .middle = .{ 39, 64, 49 }, .front = .north });
+            self.second = try WorkbenchTest.assemble(service, .{ .middle = .{ 50, 60, 49 }, .front = .north });
+            self.no_log = try WorkbenchTest.assemble(service, .{ .middle = .{ 5, 41, 64 }, .front = .north });
+            try service.trySelectWorkbenchRecipe(self.first, .sapling);
+            try service.trySelectWorkbenchRecipe(self.second, .sapling);
+            try service.trySelectWorkbenchRecipe(self.no_log, .plain_concrete);
+            try service.trySetWorkbenchEnabled(self.first, false);
+            try service.trySetWorkbenchEnabled(self.second, false);
+            self.pile = .{ .root = .{ 0, 30, 64 }, .lifetime = state.log_piles.next_id };
+            const record: log_pile.Record = .{ .identity = self.pile, .neighbor = .west, .root_height = 5, .stock = 10 };
+            try LogPileSaveTest.create(state, service.allocator, record);
+            self.payer = try LogPileHaulTest.foodWarehouse(service, .{ 4, 34, 49 });
+        }
+
+        fn fundWarehouseOnly(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            try std.testing.expectEqual(1, state.warehouses.delivery_state.next_id);
+            try service.trySetWorkbenchEnabled(self.first, true);
+            try service.trySetWorkbenchEnabled(self.second, true);
+            self.warehouse = try WorkbenchFreightTest.warehouse(service, .{ 4, 31, 64 }, .tree_trunk, .normal, 4);
+            const store = state.warehouses.get(self.warehouse).?;
+            const fee = (try log_pile_haul.warehouseSchedule(state.warehouses.world_size, self.pile.root, store.geometry, 0)).food_cost;
+            try DirectDeliveryWorkloadBenchmark.replenish(service, self.payer, @intCast(fee));
+            service.notifyWarehouseChanged(store);
+        }
+
+        fn assertTrip(self: *@This(), service: *WorldDataService, id: u64, dispatch: u64, target: warehouse_state.Identity) !void {
+            const state = &service.worker_state;
+            try std.testing.expectEqual(id + 1, state.warehouses.delivery_state.next_id);
+            const trip = state.warehouses.delivery_state.records.get(id).?;
+            try std.testing.expectEqual(self.pile.lifetime, trip.intent.source.id);
+            try std.testing.expectEqual(target, trip.intent.destination);
+            try std.testing.expectEqual(dispatch, trip.work.log_pile_haul.dispatch_ms);
+            try std.testing.expectEqual(dispatch + 1000, state.log_piles.get(self.pile.lifetime).?.next_dispatch_ms);
+        }
+
+        fn midCooldown(self: *@This(), service: *WorldDataService) !void {
+            try self.assertTrip(service, 1, 0, self.warehouse);
+            try std.testing.expectEqual(0, service.worker_state.warehouses.get(self.payer).?.food_stock.units.count());
+            try T.warehouseAction(service, .{ .stop = self.warehouse });
+            try DirectDeliveryWorkloadBenchmark.replenish(service, self.payer, 500);
+            const taken = try LogPileSaveTest.take(service, self.pile, .manual);
+            try std.testing.expectEqual(1000, taken.record.next_dispatch_ms);
+            try std.testing.expectEqual(8, taken.record.stock);
+        }
+
+        fn cooling(self: *@This(), service: *WorldDataService) !void {
+            try self.assertTrip(service, 1, 0, self.warehouse);
+            try std.testing.expectEqual(500, service.worker_state.warehouses.get(self.payer).?.food_stock.units.count());
+        }
+
+        fn firstBench(self: *@This(), service: *WorldDataService) !void {
+            const target = service.workbenchFoodIdentity(self.first.id);
+            try self.assertTrip(service, 2, 1000, target);
+            const receiver = try service.workbenchFreightEntry(target);
+            try std.testing.expectEqual(1, receiver.record.production.inbound.count(.tree_trunk));
+            try std.testing.expectEqual(0, receiver.record.production.demand(true, .tree_trunk));
+        }
+
+        fn secondBench(self: *@This(), service: *WorldDataService) !void {
+            const target = service.workbenchFoodIdentity(self.second.id);
+            try self.assertTrip(service, 3, 2000, target);
+        }
+    };
+    var scenario: Scenario = .{};
+    try T.onWorker(f.service, &scenario, Scenario.seed);
+    try T.wait(f.service);
+    try T.onWorker(f.service, &scenario, Scenario.fundWarehouseOnly);
+    try T.wait(f.service);
+    try f.service.advanceTo(.{ .milliseconds = 500 });
+    try T.onWorker(f.service, &scenario, Scenario.midCooldown);
+    try T.wait(f.service);
+    try T.onWorker(f.service, &scenario, Scenario.cooling);
+    try f.service.advanceTo(.{ .milliseconds = 1000 });
+    try T.wait(f.service);
+    try T.onWorker(f.service, &scenario, Scenario.firstBench);
+    try f.service.advanceTo(.{ .milliseconds = 2000 });
+    try T.wait(f.service);
+    try T.onWorker(f.service, &scenario, Scenario.secondBench);
+}
+
+test "automatic log pile pickup prefers a log deficit before using nearer overflow space" {
+    const T = LogPileDispatchTest;
+    const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &TreeFellingTest.layout, .flat);
+    defer service.destroy();
+    const Scenario = struct {
+        pile: log_pile.Instance = undefined,
+        near: warehouse_state.Identity = undefined,
+        low: warehouse_state.Identity = undefined,
+        expected: u64 = 1,
+
+        fn seed(self: *@This(), worker: *WorldDataService) !void {
+            const state = &worker.worker_state;
+            self.pile = LogPileSaveTest.first;
+            try LogPileSaveTest.create(state, worker.allocator, .{
+                .identity = self.pile,
+                .neighbor = .west,
+                .root_height = 5,
+                .stock = 10,
+            });
+            for (0..6) |_| _ = try LogPileSaveTest.take(worker, self.pile, .manual);
+            self.near = try WorkbenchFreightTest.warehouse(worker, .{ 8, 29, 64 }, .tree_trunk, .requesting, 4);
+            self.low = try WorkbenchFreightTest.warehouse(worker, .{ 20, 31, 64 }, .tree_trunk, .requesting, 3);
+            _ = try LogPileHaulTest.foodWarehouse(worker, .{ 4, 34, 64 });
+        }
+
+        fn check(self: *@This(), worker: *WorldDataService) !void {
+            const state = &worker.worker_state;
+            try std.testing.expectEqual(self.expected + 1, state.warehouses.delivery_state.next_id);
+            const trip = state.warehouses.delivery_state.records.get(self.expected).?;
+            try std.testing.expectEqual((self.expected - 1) * 1000, trip.work.log_pile_haul.dispatch_ms);
+            try std.testing.expectEqual(if (self.expected == 1 or self.expected == 4) self.low else self.near, trip.intent.destination);
+            if (self.expected == 4) {
+                try std.testing.expectEqual(null, state.log_piles.get(self.pile.lifetime));
+                try std.testing.expectEqual(2, state.warehouses.get(self.near).?.incoming);
+                try std.testing.expectEqual(2, state.warehouses.get(self.low).?.incoming);
+            }
+        }
+    };
+    var scenario: Scenario = .{};
+    try T.onWorker(service, &scenario, Scenario.seed);
+    for (0..4) |index| {
+        try service.advanceTo(.{ .milliseconds = index * 1000 });
+        try T.wait(service);
+        scenario.expected = index + 1;
+        try T.onWorker(service, &scenario, Scenario.check);
+    }
+}
+
+test "automatic log pile picks a current receiver after food and capacity waits" {
+    const T = LogPileDispatchTest;
+    const Scenario = struct {
+        change: enum { bench_removed, food_replenished },
+        pile: log_pile.Instance = undefined,
+        bench: workbench.Identity = undefined,
+        stockroom: warehouse_state.Identity = undefined,
+        payer: warehouse_state.Identity = undefined,
+        delivery_limit: usize = undefined,
+
+        fn seed(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            self.pile = try LogPileHaulTest.smallPile(service, .{ 12, 12, 64 });
+            self.bench = try WorkbenchTest.assemble(service, .{ .middle = .{ 50, 38, 64 }, .front = .north });
+            try service.trySelectWorkbenchRecipe(self.bench, .sapling);
+            self.stockroom = try WorkbenchFreightTest.warehouse(service, .{ 16, 18, 64 }, .tree_trunk, .requesting, 0);
+            self.payer = try LogPileHaulTest.foodWarehouse(service, .{ 15, 25, 64 });
+            switch (self.change) {
+                .bench_removed => {
+                    // Keep the mode changes in the same authority turn as the
+                    // paid offer so they run before the next admission pass.
+                    service.processAutomaticScheduling();
+                    try std.testing.expectEqual(service.logPileWork(self.pile), service.food_admitted.?);
+                    try std.testing.expectEqual(1, state.warehouses.delivery_state.next_id);
+                    try service.trySetWorkbenchEnabled(self.bench, false);
+                    try service.tryUnregisterWorkbench(self.bench);
+                },
+                .food_replenished => {
+                    const receiver = state.warehouses.get(self.stockroom).?;
+                    const fee = (try log_pile_haul.warehouseSchedule(state.warehouses.world_size, self.pile.root, receiver.geometry, 0)).food_cost;
+                    try DirectDeliveryWorkloadBenchmark.replenish(service, self.payer, @intCast(fee));
+                    self.delivery_limit = state.warehouses.delivery_state.record_limit;
+                    state.warehouses.delivery_state.record_limit = 0;
+                },
+            }
+        }
+
+        fn makeRoom(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            try std.testing.expectEqual(1, state.warehouses.delivery_state.next_id);
+            const search = service.log_pile_dispatch.entries.get(self.pile.lifetime).?.search.?;
+            try std.testing.expectEqual(self.stockroom, search.best.?.destination);
+            try std.testing.expectEqual(service.workbenchFoodIdentity(self.bench.id), search.unfunded.?.destination);
+            try DirectDeliveryWorkloadBenchmark.replenish(service, self.payer, 500);
+            state.warehouses.delivery_state.record_limit = self.delivery_limit;
+            service.notifyDeliveryCapacity();
+        }
+
+        fn check(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            try std.testing.expectEqual(2, state.warehouses.delivery_state.next_id);
+            const trip = state.warehouses.delivery_state.records.get(1).?;
+            const destination = switch (self.change) {
+                .bench_removed => self.stockroom,
+                .food_replenished => service.workbenchFoodIdentity(self.bench.id),
+            };
+            try std.testing.expectEqual(destination, trip.intent.destination);
+            try std.testing.expectEqual(1, state.log_piles.get(self.pile.lifetime).?.stock);
+            try std.testing.expectEqual(500 - trip.work.log_pile_haul.food_cost, state.warehouses.get(self.payer).?.food_stock.units.count());
+        }
+    };
+    for (std.enums.values(@FieldType(Scenario, "change"))) |change| {
+        const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &TreeFellingTest.layout, .flat);
+        defer service.destroy();
+        var scenario: Scenario = .{ .change = change };
+        try T.onWorker(service, &scenario, Scenario.seed);
+        try T.wait(service);
+        if (change == .food_replenished) {
+            try T.onWorker(service, &scenario, Scenario.makeRoom);
+            try T.wait(service);
+        }
+        try T.onWorker(service, &scenario, Scenario.check);
+    }
+}
+
+test "automatic log pile last log remains assigned to a stopped bench across reopen" {
+    const T = LogPileDispatchTest;
+    const f = try PersistenceFixture.initWithFoodMode(.{}, true, &.{}, .{}, false);
+    defer f.deinit();
+    const Scenario = struct {
+        pile: log_pile.Instance = undefined,
+        bench: workbench.Id = undefined,
+        payer: u64 = undefined,
+        arrival: u64 = 0,
+        paid: u32 = 0,
+
+        fn seed(self: *@This(), service: *WorldDataService) !void {
+            self.pile = try LogPileHaulTest.smallPile(service, .{ 12, 12, 64 });
+            _ = try LogPileSaveTest.take(service, self.pile, .manual);
+            const bench = try WorkbenchTest.assemble(service, .{ .middle = .{ 23, 18, 64 }, .front = .north });
+            self.bench = bench.id;
+            try service.trySelectWorkbenchRecipe(bench, .sapling);
+            self.payer = (try LogPileHaulTest.foodWarehouse(service, .{ 17, 30, 64 })).id;
+        }
+
+        fn stop(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            try std.testing.expectEqual(null, state.log_piles.get(self.pile.lifetime));
+            try std.testing.expectEqual(2, state.warehouses.delivery_state.next_id);
+            const delivery = state.warehouses.delivery_state.records.get(1).?;
+            try std.testing.expectEqual(service.workbenchFoodIdentity(self.bench), delivery.intent.destination);
+            const trip = delivery.work.log_pile_haul;
+            self.arrival = trip.arrival_ms;
+            self.paid = @intCast(500 - trip.food_cost);
+            try service.trySetWorkbenchEnabled(.{ .world_session = service.world_session, .id = self.bench }, false);
+        }
+
+        fn check(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            const entry = try service.workbenchFreightEntry(service.workbenchFoodIdentity(self.bench));
+            const arrived = state.time.milliseconds >= self.arrival;
+            try std.testing.expectEqual(null, state.log_piles.get(self.pile.lifetime));
+            try std.testing.expectEqual(2, state.warehouses.delivery_state.next_id);
+            try std.testing.expectEqual(.stopped, entry.record.phase);
+            try std.testing.expectEqual(if (arrived) @as(u8, 1) else 0, entry.record.production.input.count(.tree_trunk));
+            try std.testing.expectEqual(if (arrived) @as(u8, 0) else 1, entry.record.production.inbound.count(.tree_trunk));
+            try std.testing.expectEqual(self.paid, state.warehouses.records.get(self.payer).?.food_stock.units.count());
+        }
+    };
+    var scenario: Scenario = .{};
+    try T.onWorker(f.service, &scenario, Scenario.seed);
+    try T.wait(f.service);
+    try T.onWorker(f.service, &scenario, Scenario.stop);
+    try f.service.advanceTo(.{ .milliseconds = 300 });
+    try QuarryJobAuthorityTest.save(f);
+    try f.reopen();
+    try T.onWorker(f.service, &scenario, Scenario.check);
+    try f.service.advanceTo(.{ .milliseconds = scenario.arrival });
+    try T.wait(f.service);
+    try T.onWorker(f.service, &scenario, Scenario.check);
 }
 
 test "log pile freight resumes paid trips and a live cooldown after reopening" {
