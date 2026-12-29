@@ -7,9 +7,21 @@ const deliveries = @import("warehouse_deliveries.zig");
 const food = @import("food.zig");
 const warehouse_layout = @import("warehouse_layout.zig");
 const supply_geometry = @import("supply_geometry.zig");
+const cuts = @import("tree_cut_orders.zig");
+const Time = @import("world_clock.zig").Time;
 pub const RegionId = @import("consts.zig").ChunkId;
 pub const ObjectIdentity = deliveries.Identity;
-pub const Identity = struct { world_session: u64, id: u64 };
+pub const Identity = struct {
+    world_session: u64,
+    id: u64,
+    kind: enum(u2) { delivery, cut_order, lumberjack } = .delivery,
+
+    pub fn key(self: Identity) Key {
+        return (@as(Key, @backingInt(self.kind)) << 64) | self.id;
+    }
+};
+/// Page and authority indexes already belong to a single world session.
+pub const Key = u66;
 /// Extraction/haul progress is committed by quarry authority. Construction and
 /// timed hauls stay accepted until authority commits their final handover.
 pub const Status = enum(u8) { extracting, hauling, accepted, completed, cancelled };
@@ -52,6 +64,33 @@ pub const Haul = struct {
     dispatch_ms: u64,
     arrival_ms: u64,
 };
+pub const CutOrder = struct {
+    bounds: zones.Bounds,
+    remaining: u16,
+    working: u16,
+    limit: u64,
+    /// Pending roots that failed their last local food check and still await a wake.
+    waiting_for_food: u16,
+    stopped: bool,
+    /// Orders can change in either direction and appear in several regional pages.
+    revision: u64 = 0,
+};
+
+pub const Lumberjack = struct {
+    order: cuts.Id,
+    root: zones.Cell,
+    start: Time,
+    deadline: Time,
+
+    /// Reaching one only means the paid deadline has elapsed.
+    pub fn progressAt(self: Lumberjack, time: Time) f32 {
+        if (Time.order(time, self.start) != .gt) return 0;
+        if (Time.order(time, self.deadline) != .lt) return 1;
+        const elapsed_ns = @as(i64, @intCast(time.milliseconds - self.start.milliseconds)) * std.time.ns_per_ms +
+            @as(i64, time.sub_ms_ns) - self.start.sub_ms_ns;
+        return @as(f32, @floatFromInt(elapsed_ns)) / @as(f32, @floatFromInt(cuts.duration_ms * std.time.ns_per_ms));
+    }
+};
 pub const Record = struct {
     identity: Identity,
     material: deliveries.BlockType,
@@ -59,7 +98,7 @@ pub const Record = struct {
     /// Food freight carries departing units. Other records carry blocks.
     cargo: u16,
     status: Status,
-    work: union(enum) { quarry: Quarry, construction: Construction, warehouse_haul: Haul, workbench_haul: Haul, food_haul: Haul, direct_workbench_haul: Haul, log_pile_haul: Haul },
+    work: union(enum) { quarry: Quarry, construction: Construction, warehouse_haul: Haul, workbench_haul: Haul, food_haul: Haul, direct_workbench_haul: Haul, log_pile_haul: Haul, cut_order: CutOrder, lumberjack: Lumberjack },
 
     pub fn fromQuarry(delivery: deliveries.Delivery, bounds: zones.Bounds, geometry: warehouse_layout.Geometry) Record {
         const job = delivery.work.quarry;
@@ -133,6 +172,40 @@ pub const Record = struct {
         };
     }
 
+    pub fn fromCutOrder(world_session: u64, order: cuts.Order) Record {
+        return .{
+            .identity = .{ .world_session = world_session, .id = order.id, .kind = .cut_order },
+            .material = .none,
+            .quantity = 0,
+            .cargo = 0,
+            .status = .accepted,
+            .work = .{ .cut_order = .{
+                .bounds = order.selection.bounds,
+                .remaining = @intCast(order.remaining()),
+                .working = @intCast(order.active),
+                .limit = order.limit,
+                .waiting_for_food = @intCast(order.food_waiters),
+                .stopped = order.mode == .stopped,
+            } },
+        };
+    }
+
+    pub fn fromLumberjack(world_session: u64, paid: cuts.PaidCut) Record {
+        return .{
+            .identity = .{ .world_session = world_session, .id = paid.ref.deadlineId(), .kind = .lumberjack },
+            .material = .none,
+            .quantity = 0,
+            .cargo = 0,
+            .status = .accepted,
+            .work = .{ .lumberjack = .{
+                .order = paid.ref.order,
+                .root = paid.instance.root,
+                .start = paid.timing.start,
+                .deadline = paid.timing.deadline,
+            } },
+        };
+    }
+
     pub fn terminal(self: Record) bool {
         return self.status == .completed or self.status == .cancelled;
     }
@@ -141,6 +214,8 @@ pub const Record = struct {
         return switch (self.work) {
             .quarry => |job| .{ job.source_cell, job.endpoint },
             .construction => |job| .{ job.pickup, job.target },
+            .lumberjack => |job| .{ job.root, job.root },
+            .cut_order => unreachable,
             .warehouse_haul, .workbench_haul, .food_haul, .direct_workbench_haul, .log_pile_haul => |job| .{ job.pickup, job.dropoff },
         };
     }
@@ -161,13 +236,29 @@ pub const Record = struct {
             .accepted => switch (self.work) {
                 .construction => |job| if (milliseconds < job.arrival_ms) .traveling else if (milliseconds < job.finish_ms) .mounting else .awaiting_authority,
                 .warehouse_haul, .workbench_haul, .food_haul, .direct_workbench_haul, .log_pile_haul => |job| if (milliseconds < job.arrival_ms) .traveling else .awaiting_authority,
-                .quarry => unreachable,
+                .lumberjack => |worker| if (milliseconds < worker.deadline.milliseconds or
+                    (milliseconds == worker.deadline.milliseconds and worker.deadline.sub_ms_ns != 0)) .extracting else .awaiting_authority,
+                .cut_order, .quarry => unreachable,
             },
         };
     }
 
     pub fn matchesSession(self: Record, session: u64) bool {
-        if (session == 0 or self.identity.world_session != session or self.identity.id == 0 or self.quantity != 1) return false;
+        if (session == 0 or self.identity.world_session != session or self.identity.id == 0) return false;
+        switch (self.work) {
+            .cut_order => |order| return self.identity.kind == .cut_order and self.material == .none and self.cargo == 0 and self.quantity == 0 and
+                (self.status == .accepted or self.terminal()) and order.revision != 0 and order.working <= order.remaining and
+                order.remaining <= cuts.max_targets and order.waiting_for_food <= order.remaining - order.working and
+                order.limit >= @max(1, order.working) and order.bounds.size[0] != 0 and order.bounds.size[1] != 0 and order.bounds.size[2] != 0,
+            .lumberjack => |worker| {
+                const timing: cuts.Timing = .{ .start = worker.start, .deadline = worker.deadline };
+                timing.validate(worker.start) catch return false;
+                return self.identity.kind == .lumberjack and self.material == .none and self.cargo == 0 and self.quantity == 0 and
+                    (self.status == .accepted or self.status == .completed) and worker.order != 0 and
+                    cuts.Ref.fromDeadlineId(self.identity.id).order == worker.order;
+            },
+            else => if (self.identity.kind != .delivery or self.quantity != 1) return false,
+        }
         if (self.work == .food_haul) {
             if (self.material != .food_crate) return false;
             if (self.terminal()) {
@@ -175,6 +266,7 @@ pub const Record = struct {
             } else if (self.cargo == 0 or self.cargo > food.units_per_crate or self.foodAt(.{ .milliseconds = self.work.food_haul.arrival_ms }) == null) return false;
         } else if (!self.material.canStoreAsWarehouseBlock() or self.cargo != (if (self.terminal()) @as(u16, 0) else self.quantity)) return false;
         return switch (self.work) {
+            .cut_order, .lumberjack => unreachable,
             .quarry => |job| job.quarry.world_session == session and job.destination.world_session == session and
                 job.quarry.kind == .quarry and job.destination.kind == .warehouse and
                 (self.status == .extracting or self.status == .hauling or self.status == .completed),
@@ -322,7 +414,7 @@ const Logged = struct { revision: u64, page: u32, page_revision: u64, change: Ch
 pub const Page = struct {
     revision: u64 = 0,
     /// Lightweight references into Index.jobs; the DTO is retained once per job.
-    records: std.ArrayList(u64) = .empty,
+    records: std.ArrayList(Key) = .empty,
     next_free: ?u32 = null,
 };
 pub const Region = struct {
@@ -363,7 +455,7 @@ pub const Region = struct {
         if (page.records.items.len == page.records.capacity) {
             try page.records.ensureTotalCapacityPrecise(a, @min(page_size, @max(8, page.records.capacity * 2)));
         }
-        page.records.appendAssumeCapacity(value.identity.id);
+        page.records.appendAssumeCapacity(value.identity.key());
         self.record_count += 1;
         if (page.records.items.len == page_size) {
             self.free_page = page.next_free;
@@ -374,11 +466,11 @@ pub const Region = struct {
     }
 
     fn replace(self: *Region, a: std.mem.Allocator, slot: u32, value: Record) !void {
-        std.debug.assert(std.mem.indexOfScalar(u64, self.pages.items[slot].records.items, value.identity.id) != null);
+        std.debug.assert(std.mem.indexOfScalar(Key, self.pages.items[slot].records.items, value.identity.key()) != null);
         try self.change(a, slot, .{ .phase = value });
     }
 
-    fn remove(self: *Region, a: std.mem.Allocator, slot: u32, id: u64, value: Change) !void {
+    fn remove(self: *Region, a: std.mem.Allocator, slot: u32, id: Key, value: Change) !void {
         const page = &self.pages.items[slot];
         for (page.records.items, 0..) |record, i| if (record == id) {
             if (page.records.items.len == page_size) {
@@ -404,7 +496,7 @@ pub const Index = struct {
     epoch: u64 = 1,
     cut: u64 = 0,
     valid: bool = true,
-    jobs: std.AutoHashMapUnmanaged(u64, Entry) = .empty,
+    jobs: std.AutoHashMapUnmanaged(Key, Entry) = .empty,
     regions: std.AutoHashMapUnmanaged(RegionId, Region) = .empty,
 
     pub fn deinit(self: *Index, a: std.mem.Allocator) void {
@@ -473,13 +565,9 @@ pub const Index = struct {
         if (!self.valid) return;
         errdefer self.invalidate(a);
         const route = try value.flight(world.size_in_blocks);
-        if (self.jobs.getPtr(value.identity.id)) |entry| {
+        if (self.jobs.getPtr(value.identity.key())) |entry| {
             if (entry.flight_memberships and std.meta.eql(entry.record.endpoints(), value.endpoints())) {
-                self.cut += 1;
-                for (entry.regions) |item| try self.regions.getPtr(item.region).?.replace(a, item.page, value);
-                // Pages hold IDs, including unwatched transit regions; a late
-                // baseline resolves this latest phase from the single record.
-                entry.record = value;
+                try self.replace(a, entry, value);
                 return;
             }
         }
@@ -493,6 +581,35 @@ pub const Index = struct {
         try self.install(a, value, copied, true);
     }
 
+    /// One membership per box chunk, independent of any pending or paid root.
+    pub fn upsertCutOrder(self: *Index, a: std.mem.Allocator, world: *const layout_module.WorldLayout, record: Record) !void {
+        if (!self.valid) return;
+        errdefer self.invalidate(a);
+        var value = record;
+        value.work.cut_order.revision = self.cut + 1;
+        if (self.jobs.getPtr(value.identity.key())) |entry| {
+            const previous = entry.record.work.cut_order;
+            std.debug.assert(std.meta.eql(previous.bounds, value.work.cut_order.bounds));
+            value.work.cut_order.revision = previous.revision;
+            if (std.meta.eql(previous, value.work.cut_order)) return;
+            value.work.cut_order.revision = self.cut + 1;
+            try self.replace(a, entry, value);
+            return;
+        }
+        var chunks = value.work.cut_order.bounds.chunks(world.size_in_blocks);
+        const x, const y, const z = chunks.counts;
+        const memberships = try a.alloc(Membership, @as(usize, x) * y * z);
+        errdefer a.free(memberships);
+        for (memberships) |*item| item.* = .{ .region = world.encodeChunkCoords(@intCast(@as(@Vector(3, u32), chunks.next().?))), .page = undefined };
+        try self.install(a, value, memberships, false);
+    }
+
+    fn replace(self: *Index, a: std.mem.Allocator, entry: *Entry, value: Record) !void {
+        self.cut += 1;
+        for (entry.regions) |item| try self.regions.getPtr(item.region).?.replace(a, item.page, value);
+        entry.record = value;
+    }
+
     fn membershipLess(_: void, lhs: Membership, rhs: Membership) bool {
         return lhs.region < rhs.region;
     }
@@ -503,14 +620,14 @@ pub const Index = struct {
         std.mem.sort(Membership, copied, {}, membershipLess);
         for (copied, 0..) |item, i| if (i != 0 and copied[i - 1].region == item.region) return error.DuplicateJobRegion;
         self.cut += 1;
-        const old = self.jobs.get(value.identity.id);
+        const old = self.jobs.get(value.identity.key());
         if (old == null) try self.jobs.ensureUnusedCapacity(a, 1);
         const previous: []const Membership = if (old) |entry| entry.regions else &.{};
         var before: usize = 0;
         for (copied) |*item| {
             while (before < previous.len and previous[before].region < item.region) : (before += 1) {
                 const departed = previous[before];
-                try self.regions.getPtr(departed.region).?.remove(a, departed.page, value.identity.id, .{ .left = value.identity });
+                try self.regions.getPtr(departed.region).?.remove(a, departed.page, value.identity.key(), .{ .left = value.identity });
                 self.prune(a, departed.region);
             }
             const region = try self.ensureRegion(a, item.region);
@@ -522,20 +639,29 @@ pub const Index = struct {
             } else try region.add(a, value, old == null);
         }
         for (previous[before..]) |item| {
-            try self.regions.getPtr(item.region).?.remove(a, item.page, value.identity.id, .{ .left = value.identity });
+            try self.regions.getPtr(item.region).?.remove(a, item.page, value.identity.key(), .{ .left = value.identity });
             self.prune(a, item.region);
         }
-        self.jobs.putAssumeCapacity(value.identity.id, .{ .record = value, .regions = copied, .flight_memberships = flight_memberships });
+        self.jobs.putAssumeCapacity(value.identity.key(), .{ .record = value, .regions = copied, .flight_memberships = flight_memberships });
         if (old) |entry| a.free(entry.regions);
     }
 
     /// Handover is already committed when this disposable projection runs.
-    pub fn complete(self: *Index, a: std.mem.Allocator, id: u64) !void {
+    pub fn complete(self: *Index, a: std.mem.Allocator, id: Key) !void {
+        try self.finish(a, id, .completed);
+    }
+
+    pub fn cancelCutOrder(self: *Index, a: std.mem.Allocator, identity: Identity) !void {
+        std.debug.assert(identity.kind == .cut_order);
+        try self.finish(a, identity.key(), .cancelled);
+    }
+
+    fn finish(self: *Index, a: std.mem.Allocator, id: Key, status: Status) !void {
         if (!self.valid) return;
         const entry = self.jobs.get(id) orelse return;
         std.debug.assert(entry.record.work != .construction);
         var value = entry.record;
-        value.status = .completed;
+        value.status = status;
         value.cargo = 0;
         try self.retire(a, id, value);
     }
@@ -558,7 +684,7 @@ pub const Index = struct {
         try self.retire(a, id, value);
     }
 
-    fn retire(self: *Index, a: std.mem.Allocator, id: u64, value: Record) !void {
+    fn retire(self: *Index, a: std.mem.Allocator, id: Key, value: Record) !void {
         errdefer self.invalidate(a);
         const entry = self.jobs.get(id).?;
         self.cut += 1;
@@ -613,7 +739,7 @@ pub const Index = struct {
                 switch (logged.change) {
                     .accepted, .phase => |record| {
                         active_checks += 1;
-                        const active = self.jobs.getPtr(record.identity.id);
+                        const active = self.jobs.getPtr(record.identity.key());
                         // Envelopes formed after terminal-floor advancement
                         // must not launder an old active history payload through
                         // their newer construction cut. IDs never reopen after
@@ -639,7 +765,7 @@ pub const Index = struct {
             result.page = cursor.next_page;
             const page: ?*const Page = if (region != null and result.page < region.?.pages.items.len) &region.?.pages.items[result.page] else null;
             result.page_revision = if (page) |value| value.revision else 0;
-            const references: []const u64 = if (page) |value| value.records.items else &.{};
+            const references: []const Key = if (page) |value| value.records.items else &.{};
             const records = try a.alloc(Record, references.len);
             for (references, records) |id, *value| value.* = self.jobs.getPtr(id).?.record;
             result.data = .{ .baseline = records };

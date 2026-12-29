@@ -680,6 +680,26 @@ independently of active workers. Use the same bounds for preview, validation,
 management reach and persistent striped frames. Reserve drawing capacity for
 the active draft and batch confirmed boxes separately with R20 colors.
 
+The regional job stream publishes cutting-order summaries in every chunk the
+confirmed box intersects. Paid lumberjacks have separate identities and attach
+to their root chunks. Both use the existing paged baseline, bounded history,
+single observer package lease and resync protocol. One summary per order is
+visible in the client cache even when several subscribed chunks reference it.
+The summary carries the original bounds, remaining targets, paid worker
+count, area limit, stopped state and count of pending roots still waiting
+after a failed local food check. A food wake makes those roots eligible to
+retry. The executor coalesces wakes within a publication turn. Reopening
+restores paid schedules, bounds and mode. The scheduler rediscovers food
+waits on its next attempts.
+
+Confirmed quarry boxes use permanent claim metadata, including exhausted
+claims. The world overlay culls confirmed frames against the nearest periodic
+image of the whole box and batches their occluded rails separately from the
+draft. A small marker and gauge visualize each paid lumberjack at its root
+using the common simulation clock. A full gauge stays visible until the
+authority commits completion. Cancellation retires the box immediately from
+authority while any paid lumberjack remains observable until completion.
+
 ### Affected Components
 
 Paths below are relative to [src/voxel_app](../../src/voxel_app/) unless specified.
@@ -801,7 +821,7 @@ needed to reconcile edits. Sending only descriptors over a future network is def
 - [x] T10: Schedule cuts from the first corner with the area cap, 150-food starts, Stop/Enable and cancellation (AC20–AC22, AC31, AC71–AC73, AC76–AC78, AC89–AC90).
 - [x] T11: Register every pile for pickup and reserve warehouse space through level six (AC17, AC22, AC24, AC32–AC36, AC41–AC42, AC45).
 - [x] T17: Share one departure deadline across warehouse and direct workbench routes and reserve bench demand atomically (AC79–AC84, AC91).
-- [ ] T12: Publish worker counts and persistent striped frames with resubscription and culling (AC23, AC25, AC74–AC75).
+- [x] T12: Publish worker counts and persistent striped frames with resubscription and culling (AC23, AC25, AC74–AC75).
 - [ ] T13: Capture and recover changed chunks and tree metadata with growth, piles, orders and in-flight obligations (AC24–AC27, AC35, AC37, AC39, AC49, AC52–AC53, AC58–AC60, AC72, AC81, AC84, AC89).
 
 ### Validation

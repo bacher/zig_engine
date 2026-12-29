@@ -11,7 +11,7 @@ const side = 128;
 const pixel_count = side * side;
 const image_bytes = pixel_count * 4;
 const background: [4]u8 = .{ 32, 64, 96, 255 };
-const Case = enum { visible, visible_selected, hidden, hidden_selected, hidden_reference, coverage_hidden, coverage_unselected };
+const Case = enum { visible, visible_selected, hidden, hidden_selected, hidden_reference, coverage_hidden, coverage_unselected, work_visible, work_hidden };
 const cases = std.enums.values(Case);
 const Image = struct { pixels: []const [4]u8, depths: []const f32 };
 
@@ -76,6 +76,18 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse) !void
     const seam: i64 = if (wrapped) 512 else 256;
     const coverage = try blueprint.appendCoverageFrame(&instances, allocator, &coverage_camera, .{ seam - 4, 257, 257 }, .{ seam + 6, 261, 261 });
 
+    var work_camera = camera;
+    work_camera.clip_from_world_chunked[0][0] = 0.15;
+    work_camera.clip_from_world_chunked[1][1] = 0.43;
+    work_camera.clip_from_world_chunked[3] = .{ -0.90, -0.82, 0.25, 1 };
+    const work_start: u32 = @intCast(instances.items.len);
+    for ([_]blueprint.FrameStyle{ .yellow, .green, .gray, .draft }, 0..) |style, i| {
+        try blueprint.appendStyledFrame(&instances, allocator, &work_camera, .{ 128 + @as(i64, @intCast(i)) * 3, 128, 128 }, .{ 1, 2, 1 }, style);
+    }
+    const work_frustum = @import("frustum.zig").Frustum.init(work_camera.clip_from_world_chunked);
+    try blueprint.appendLumberjack(&instances, allocator, &work_camera, &work_frustum, .{ 136, 131, 128 }, 0.5, 64);
+    try std.testing.expectEqual(4 * blueprint.frame_instance_count + blueprint.lumberjack_max_instances, instances.items.len - work_start);
+
     const extent = wgpu.Extent3D{ .width = side, .height = side, .depth_or_array_layers = 1 };
     const color = device.createTexture(.{ .size = extent, .format = .rgba8_unorm, .usage = .{ .render_attachment = true, .copy_src = true } });
     defer color.release();
@@ -95,15 +107,21 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse) !void
             .color_attachments = &attachments,
             .color_attachment_count = attachments.len,
             .depth_stencil_attachment = &.{ .view = depth_view, .depth_load_op = .clear, .depth_store_op = .store, .depth_clear_value = switch (case) {
-                .visible, .visible_selected => 0,
+                .visible, .visible_selected, .work_visible => 0,
                 else => 0.75,
             } },
         });
         defer pass.release();
         switch (case) {
             .coverage_hidden, .coverage_unselected => {
-                const rails = instances.items[coverage.start..];
+                const rails = instances.items[coverage.start..work_start];
                 try renderer.drawWithFrame(gctx, pass, atlas_binding, &coverage_camera, rails, if (case == .coverage_hidden) .{ .start = 0, .count = coverage.count } else null, allocator, null);
+            },
+            .work_visible, .work_hidden => {
+                const work = instances.items[work_start..];
+                const confirmed = blueprint.FrameDraw{ .start = 0, .count = 3 * blueprint.frame_instance_count };
+                const draft = blueprint.FrameDraw{ .start = confirmed.count, .count = blueprint.frame_instance_count };
+                try renderer.drawWithFrames(gctx, pass, atlas_binding, &work_camera, work, &.{ confirmed, draft }, allocator, null);
             },
             else => {
                 const normal = instances.items[0..coverage.start];
@@ -174,6 +192,38 @@ fn checkDraw(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapResponse) !void
     try std.testing.expect(visible_count > 100);
     try std.testing.expect(ghost_count > 20 and ghost_count < pixel_count / 10);
     try std.testing.expect(quarter_blend_count > 5);
+
+    const work_visible = images[@backingInt(Case.work_visible)];
+    const work_hidden = images[@backingInt(Case.work_hidden)];
+    var paint_pixels: [4]usize = @splat(0);
+    var black_stripes: [4]usize = @splat(0);
+    var ghost_pixels: [4]usize = @splat(0);
+    var gauge_pixels: usize = 0;
+    for (work_visible.pixels, work_hidden.pixels, work_hidden.depths, 0..) |pixel, ghost, hidden_depth, index| {
+        try std.testing.expectEqual(@as(f32, 0.75), hidden_depth);
+        const x = index % side;
+        const y = index / side;
+        if (y < 46) {
+            if (pixel[1] > 180 and pixel[2] > 235) gauge_pixels += 1;
+            try std.testing.expectEqual(background, ghost);
+            continue;
+        }
+        const region: usize = if (x < 29) 0 else if (x < 58) 1 else if (x < 86) 2 else 3;
+        if (!std.meta.eql(ghost, background)) ghost_pixels[region] += 1;
+        if (pixel[0] < 20 and pixel[1] < 20 and pixel[2] < 20) black_stripes[region] += 1;
+        const paint = switch (region) {
+            0 => pixel[0] > 120 and pixel[1] > 100 and pixel[2] < 45,
+            1 => pixel[1] > 115 and pixel[0] < pixel[1] / 2 and pixel[2] < 50,
+            2 => pixel[0] > 55 and pixel[0] == pixel[1] and pixel[1] == pixel[2],
+            3 => pixel[1] > 80 and pixel[2] > 120 and pixel[0] < pixel[2] / 2,
+            else => unreachable,
+        };
+        if (paint) paint_pixels[region] += 1;
+    }
+    for (paint_pixels, black_stripes, ghost_pixels) |paint, dark, ghost| {
+        try std.testing.expect(paint > 5 and dark > 5 and ghost > 5);
+    }
+    try std.testing.expect(gauge_pixels > 5);
 
     const coverage_hidden = images[@backingInt(Case.coverage_hidden)];
     const coverage_unselected = images[@backingInt(Case.coverage_unselected)];
@@ -316,6 +366,11 @@ fn checkCachedMiniatures(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRes
         try renderer.replaceMiniatureChunk(gctx, @intCast(index), .{ @intCast(index), 4, 4 }, 1000, dense[0..count]);
     }
     try std.testing.expectEqual(@as(u32, blueprint.capacity), renderer.miniatureCacheStats().cached_instances);
+    var dense_ids: [dense_chunk_count]blueprint.ChunkId = undefined;
+    for (&dense_ids, 0..) |*id, i| id.* = @intCast(i);
+    const fitted = renderer.fitMiniatureChunks(&dense_ids, blueprint.capacity - blueprint.frame_instance_count);
+    try std.testing.expectEqual(dense_chunk_count - 1, fitted.len);
+    for (fitted, 0..) |id, expected| try std.testing.expectEqual(expected, id);
     try std.testing.expectError(error.MiniatureCapacityExceeded, renderer.replaceMiniatureChunk(gctx, dense_chunk_count, .{ 0, 0, 0 }, 1000, &original));
     const last_count = blueprint.capacity - (dense_chunk_count - 1) * chunk_volume;
     try std.testing.expectError(error.MiniatureCapacityExceeded, renderer.replaceMiniatureChunk(gctx, dense_chunk_count - 1, .{ dense_chunk_count - 1, 4, 4 }, 1001, dense));

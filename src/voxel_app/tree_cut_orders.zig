@@ -118,11 +118,11 @@ pub const Ref = struct {
     order: Id,
     rank: Rank,
 
-    fn deadlineId(self: Ref) u64 {
+    pub fn deadlineId(self: Ref) u64 {
         return (self.order << @bitSizeOf(Rank)) | @as(u64, self.rank);
     }
 
-    fn fromDeadlineId(value: u64) Ref {
+    pub fn fromDeadlineId(value: u64) Ref {
         return .{ .order = value >> @bitSizeOf(Rank), .rank = @truncate(value) };
     }
 };
@@ -378,13 +378,14 @@ pub const State = struct {
         order.ready_targets.unset(ref.rank);
     }
 
-    pub fn foodChanged(self: *State, ref: Ref) void {
-        const order = self.orders.getPtr(ref.order) orelse return;
+    pub fn foodChanged(self: *State, ref: Ref) bool {
+        const order = self.orders.getPtr(ref.order) orelse return false;
         const target = &order.targets[ref.rank];
-        if (!target.waiting_for_food) return;
+        if (!target.waiting_for_food) return false;
         target.waiting_for_food = false;
         order.food_waiters -= 1;
         order.ready_targets.set(ref.rank);
+        return true;
     }
 
     pub fn fixtureFoodChanged(self: *State) void {
@@ -392,7 +393,7 @@ pub const State = struct {
         while (orders.next()) |order| {
             if (order.food_waiters == 0) continue;
             for (order.targets, 0..) |target, rank| {
-                if (target.waiting_for_food) self.foodChanged(.{ .order = order.id, .rank = @intCast(rank) });
+                if (target.waiting_for_food) _ = self.foodChanged(.{ .order = order.id, .rank = @intCast(rank) });
             }
             self.enqueueStart(order.id);
         }

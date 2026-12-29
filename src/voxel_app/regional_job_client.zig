@@ -7,6 +7,11 @@ pub const Entry = struct {
     references: usize = 0,
     first_seen: FirstSeen,
     observed_at: ?stream.TimeReference,
+
+    /// A terminal entry can retain page references while other interests catch up.
+    pub fn activeCutOrder(self: *const Entry) ?stream.CutOrder {
+        return if (self.record.work == .cut_order and !self.record.terminal()) self.record.work.cut_order else null;
+    }
 };
 pub const Departure = struct {
     identity: stream.Identity,
@@ -17,7 +22,7 @@ pub const Page = struct {
     epoch: u64 = 0,
     revision: ?u64 = null,
     fence_revision: u64 = 0,
-    records: std.AutoHashMapUnmanaged(u64, stream.Record) = .empty,
+    records: std.AutoHashMapUnmanaged(stream.Key, stream.Record) = .empty,
 };
 pub const Region = struct {
     token: u64,
@@ -303,7 +308,7 @@ pub const Cache = struct {
             self.cleanup(a, region);
             return false;
         }
-        var replacement: std.AutoHashMapUnmanaged(u64, stream.Record) = .empty;
+        var replacement: std.AutoHashMapUnmanaged(stream.Key, stream.Record) = .empty;
         errdefer replacement.deinit(a);
         var terminal_count: u32 = 0;
         if (!duplicate_page) {
@@ -313,9 +318,9 @@ pub const Cache = struct {
                 self.last_work.records += update.data.baseline.len;
                 try replacement.ensureTotalCapacity(a, @intCast(update.data.baseline.len));
                 for (update.data.baseline) |record| {
-                    if (!self.matches(record) or record.terminal() or replacement.contains(record.identity.id)) return error.InvalidJobRecord;
+                    if (!self.matches(record) or record.terminal() or replacement.contains(record.identity.key())) return error.InvalidJobRecord;
                     if (self.terminals.contains(record.identity)) continue;
-                    replacement.putAssumeCapacity(record.identity.id, record);
+                    replacement.putAssumeCapacity(record.identity.key(), record);
                 }
             } else {
                 if (update.data.changes.values.len > stream.history_limit) return error.InvalidJobRecord;
@@ -325,20 +330,20 @@ pub const Cache = struct {
                     .accepted, .phase => |record| {
                         if (!self.matches(record) or record.terminal()) return error.InvalidJobRecord;
                         if (self.terminals.contains(record.identity)) {
-                            _ = replacement.remove(record.identity.id);
+                            _ = replacement.remove(record.identity.key());
                             continue;
                         }
-                        try replacement.put(a, record.identity.id, record);
+                        try replacement.put(a, record.identity.key(), record);
                     },
                     .completed, .cancelled => |event| {
                         const record = event.record;
                         if (!self.matches(record) or !record.terminal() or ((change == .cancelled) != (record.status == .cancelled)) or record.cargo != 0 or event.cut == 0 or event.cut > update.cut) return error.InvalidJobRecord;
                         terminal_count += 1;
-                        _ = replacement.remove(record.identity.id);
+                        _ = replacement.remove(record.identity.key());
                     },
                     .left => |identity| {
                         if (identity.world_session != self.world_session) return error.InvalidJobRecord;
-                        _ = replacement.remove(identity.id);
+                        _ = replacement.remove(identity.key());
                     },
                     .superseded => {},
                 };
@@ -357,7 +362,7 @@ pub const Cache = struct {
             };
             self.last_work.records += page.records.count() + replacement.count();
             var old_records = page.records.valueIterator();
-            while (old_records.next()) |record| if (!replacement.contains(record.identity.id)) self.release(record.*, if (update.data == .baseline) .resync else .left_interest);
+            while (old_records.next()) |record| if (!replacement.contains(record.identity.key())) self.release(record.*, if (update.data == .baseline) .resync else .left_interest);
             var new_records = replacement.valueIterator();
             while (new_records.next()) |record| {
                 const found = self.jobs.getOrPutAssumeCapacity(record.identity);
@@ -366,8 +371,12 @@ pub const Cache = struct {
                     .first_seen = self.firstSeen(update, record.identity),
                     .observed_at = self.time_reference,
                 };
-                if (!page.records.contains(record.identity.id)) found.value_ptr.references += 1;
-                if (@backingInt(record.status) >= @backingInt(found.value_ptr.record.status)) found.value_ptr.record = record.*;
+                if (!page.records.contains(record.identity.key())) found.value_ptr.references += 1;
+                const previous = found.value_ptr.record;
+                if (previous.terminal()) continue;
+                if (record.work == .cut_order) {
+                    if (record.work.cut_order.revision >= previous.work.cut_order.revision) found.value_ptr.record = record.*;
+                } else if (@backingInt(record.status) >= @backingInt(previous.status)) found.value_ptr.record = record.*;
             }
             page.records.deinit(a);
             page.* = .{ .epoch = update.epoch, .revision = update.page_revision, .fence_revision = update.page_revision, .records = replacement };
@@ -437,6 +446,67 @@ fn applyCurrent(cache: *Cache, index: *const stream.Index, key: stream.RegionId)
         if (!index.dirty(key, cursor) and cache.regions.get(key).?.cleanup_next == cache.regions.get(key).?.cleanup_end) return;
     }
     return error.TestPublicationDidNotConverge;
+}
+
+test "cutting order replica keeps the newest count across regional memberships and delivery IDs" {
+    const a = std.testing.allocator;
+    const world = try @import("engine").WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const west = world.encodeChunkCoords(.{ 3, 0, 1 });
+    const east = world.encodeChunkCoords(.{ 0, 0, 1 });
+    var index: stream.Index = .{};
+    defer index.deinit(a);
+    var cache: Cache = .{};
+    defer cache.deinit(a);
+    _ = cache.acceptSession(7);
+    for ([_]stream.RegionId{ west, east }) |key| {
+        try index.watch(a, key);
+        try cache.subscribe(a, key, 1);
+        try applyCurrent(&cache, &index, key);
+    }
+    const delivery = testRecord(1);
+    try index.upsert(a, delivery, &.{west});
+    const bounds: @FieldType(stream.CutOrder, "bounds") = .{ .min = .{ 127, 4, 32 }, .size = .{ 2, 1, 1 } };
+    var order = stream.Record.fromCutOrder(7, .{
+        .id = delivery.identity.id,
+        .selection = .{ .bounds = bounds, .first = .{ 127, 4 } },
+        .targets = &.{},
+        .pending = 1,
+        .limit = 1,
+    });
+    try index.upsertCutOrder(a, &world, order);
+    const old = try index.publication(a, west, 1, testCursor(cache.regions.get(west).?));
+    defer old.deinit(a);
+    order.work.cut_order.stopped = true;
+    order.work.cut_order.waiting_for_food = 1;
+    try index.upsertCutOrder(a, &world, order);
+    try applyCurrent(&cache, &index, east);
+    _ = try cache.apply(a, old);
+    try std.testing.expectEqual(@as(u32, 2), cache.jobs.count());
+    try std.testing.expectEqual(delivery, cache.jobs.get(delivery.identity).?.record);
+    const latest = cache.jobs.get(order.identity).?;
+    try std.testing.expectEqual(@as(usize, 2), latest.references);
+    try std.testing.expect(latest.record.work.cut_order.stopped);
+    try std.testing.expectEqual(1, latest.record.work.cut_order.waiting_for_food);
+    try applyCurrent(&cache, &index, west);
+    var hauling = delivery;
+    hauling.status = .hauling;
+    try index.upsert(a, hauling, &.{west});
+    // This delta clones an active cut-order row at the same revision as the
+    // upcoming terminal record, even though its only change is to the delivery.
+    const unrelated = try index.publication(a, west, 1, testCursor(cache.regions.get(west).?));
+    defer unrelated.deinit(a);
+    try index.cancelCutOrder(a, order.identity);
+    try applyCurrent(&cache, &index, east);
+    const terminal = cache.jobs.get(order.identity).?;
+    try std.testing.expectEqual(.cancelled, terminal.record.status);
+    try std.testing.expectEqual(@as(usize, 1), terminal.references);
+    try std.testing.expectEqual(null, terminal.activeCutOrder());
+    try std.testing.expect(try cache.apply(a, unrelated));
+    try std.testing.expectEqual(.cancelled, cache.jobs.get(order.identity).?.record.status);
+    try std.testing.expectEqual(hauling, cache.jobs.get(delivery.identity).?.record);
+    try applyCurrent(&cache, &index, west);
+    try std.testing.expect(!cache.jobs.contains(order.identity));
+    try std.testing.expect(cache.jobs.contains(delivery.identity));
 }
 
 test "regional quarry arbitrary memberships deduplicate, move locally and distinguish last interest from completion" {
@@ -1679,7 +1749,7 @@ test "cargo transit regional flight references deduplicate both job kinds and re
                 job.pickup = .{ 0, 8, 40 };
                 job.target = .{ 112, 72, 64 };
             },
-            .warehouse_haul, .workbench_haul, .food_haul, .direct_workbench_haul, .log_pile_haul => unreachable,
+            .warehouse_haul, .workbench_haul, .food_haul, .direct_workbench_haul, .log_pile_haul, .cut_order, .lumberjack => unreachable,
         }
         var keys: std.ArrayList(stream.RegionId) = .empty;
         defer keys.deinit(a);

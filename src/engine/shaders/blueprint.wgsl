@@ -85,7 +85,11 @@ fn surfaceLight(normal: vec3f) -> f32 {
 }
 fn frameColor(input: Vertex) -> vec3f {
     let stripe = fract((input.stripe_position.x + input.stripe_position.y + input.stripe_position.z) * 3.0);
-    let color = select(vec3f(0.025), vec3f(1, 0.82, 0.02), stripe < 0.5);
+    var paint = vec3f(1, 0.82, 0.02);
+    if input.mode == 3u { paint = vec3f(0.28, 0.87, 0.10); }
+    if input.mode == 4u { paint = vec3f(0.68); }
+    if input.mode == 5u { paint = vec3f(0.38, 0.65, 1.0); }
+    let color = select(vec3f(0.025), paint, stripe < 0.5);
     return linearToSrgb(srgbToLinear(color) * surfaceLight(input.normal));
 }
 @fragment fn fs_occluded(input: Vertex) -> @location(0) vec4f {
@@ -94,8 +98,12 @@ fn frameColor(input: Vertex) -> vec3f {
 @fragment fn fs(input: Vertex) -> @location(0) vec4f {
     let sampled = textureSample(atlas, atlas_sampler, input.uv);
     let light = surfaceLight(input.normal);
-    if input.mode == 1u { return vec4f(frameColor(input), 1); }
+    if input.mode == 1u || (input.mode >= 3u && input.mode <= 5u) { return vec4f(frameColor(input), 1); }
     if input.mode == 2u { return vec4f(1, 0.08, 0.06, 1); }
+    if input.mode == 6u { return vec4f(vec3f(0.31, 0.47, 0.95) * light, 1); }
+    if input.mode == 7u { return vec4f(vec3f(1.0, 0.88, 0.67) * light, 1); }
+    if input.mode == 8u { return vec4f(vec3f(0.05, 0.08, 0.16), 1); }
+    if input.mode == 9u { return vec4f(0.32, 0.84, 1.0, 1); }
     let color = materialColor(input.material_side, sampled, input.uv);
     if color.a < 0.25 { discard; }
     return vec4f(linearToSrgb(color.rgb * light), 1);
