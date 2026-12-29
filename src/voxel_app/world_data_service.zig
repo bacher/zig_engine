@@ -13196,11 +13196,17 @@ pub const WorldDataService = struct {
         const result = state.commitLogPile();
         if (paid) |job| {
             state.cut_orders.finishPaid(live, job, state.time) catch unreachable;
-        } else if (cut_claim) |ref| {
+        } else if (cut_claim != null) {
             _ = state.cut_orders.resolveManual(live, target.instance) catch unreachable;
+        }
+        if (cut_claim) |ref| {
             const work = self.treeCutWork(ref.order);
-            self.food_availability.removeAt(live, work, .point(target.instance.root));
-            if (state.cut_orders.get(ref.order) == null) self.forgetFoodWork(work);
+            const order = state.cut_orders.get(ref.order);
+            if (order == null or order.?.pending == 0) {
+                self.forgetFoodWork(work);
+            } else if (paid == null) {
+                self.food_availability.removeAt(live, work, .point(target.instance.root));
+            }
         }
         if (retires_growth) {
             const retired = state.retireTreeGrowth(allocator, target.instance, .young);
@@ -19566,6 +19572,7 @@ const LumberjackTest = struct {
         pending: usize = 0,
         active: usize = 0,
         food_waiters: usize = 0,
+        food_turn_tracked: bool = false,
         jobs: [51]tree_cut_orders.PaidCut = undefined,
         stock: u32 = 0,
         piles: u32,
@@ -19653,6 +19660,7 @@ const LumberjackTest = struct {
             .deposit => |input| try deposit(service, state.warehouses.records.get(input.id).?.identity, input.stock),
             .sample => |query| {
                 if (state.warehouses.records.get(query.payer)) |payer| sample.stock = LocalWorkerFoodTest.stock(service, payer.identity);
+                sample.food_turn_tracked = service.food_turns.isOffered(service.treeCutWork(query.order).object);
                 if (service.treeCutOrder(query.order)) |order| {
                     sample.pending = order.pending;
                     sample.active = order.active;
@@ -19785,6 +19793,31 @@ test "lumberjack orders rotate when three cuts can be paid across two orders" {
     _ = try (T{ .action = .{ .deposit = .{ .id = 1, .stock = 450 } } }).invoke(f.service);
     try std.testing.expectEqual(0, (try T.wait(f.service, first, 2, 1, 0)).stock);
     _ = try T.wait(f.service, second, 1, 2, 0);
+}
+
+test "lumberjack food turn retires when a manual cut resolves the last unfunded target" {
+    const T = LumberjackTest;
+    const f = try T.init();
+    defer f.deinit();
+    const first = T.adult(.{ 25, 20, 80 }, .compact);
+    const second = T.adult(.{ 25, 20, 96 }, .compact);
+    _ = try (T{ .action = .{ .seed = &.{ first, second } } }).invoke(f.service);
+    _ = try (T{ .action = .{ .warehouse = .{ .cell = .{ 30, 25, 96 }, .stock = 150 } } }).invoke(f.service);
+    const client = try f.service.createClient();
+    const selection: tree_cut_orders.Selection = .{ .bounds = .{ .min = first.descriptor.root, .size = .{ 3, 5, 17 } }, .first = .{ 25, 20 } };
+    const id = try T.confirm(client, selection, 2);
+    const waiting = try T.wait(f.service, id, 1, 1, 0);
+    try std.testing.expectEqual(first.instance(), waiting.jobs[0].instance);
+    try std.testing.expect(waiting.food_turn_tracked);
+
+    _ = try (T{ .action = .{ .fell = second } }).invoke(f.service);
+    const paid_only = try T.wait(f.service, id, 1, 0, 1);
+    try std.testing.expectEqual(0, paid_only.pending);
+    try std.testing.expect(!paid_only.food_turn_tracked);
+    try f.service.advanceTo(waiting.jobs[0].timing.deadline);
+    const retired = try T.wait(f.service, id, 0, 0, 2);
+    try std.testing.expect(!retired.food_turn_tracked);
+    try std.testing.expectEqual(0, retired.stock);
 }
 
 test "lumberjack concurrency reaches each exact area limit and six paid jobs restore with one debit each" {
