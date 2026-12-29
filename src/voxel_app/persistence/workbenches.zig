@@ -332,8 +332,8 @@ fn blockedTestRecord() workbench.Record {
 }
 
 test "workbench recipe IDs preserve their persisted bytes" {
-    const recipes = [_]production.RecipeId{ .planks, .toolbox, .cement, .plain_concrete, .pallets, .basket, .toolbox_from_planks };
-    const stored_ids = [_]u8{ 0, 1, 2, 3, 4, 5, 6 };
+    const recipes = [_]production.RecipeId{ .planks, .toolbox, .cement, .plain_concrete, .pallets, .basket, .toolbox_from_planks, .sapling };
+    const stored_ids = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7 };
     for (recipes, stored_ids) |recipe, id| {
         var encoded: [production_size]u8 = undefined;
         var pos: usize = 0;

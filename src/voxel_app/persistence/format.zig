@@ -1465,10 +1465,11 @@ test "food crate container schemas enforce material, amount, cut and placement l
 }
 
 test "hand craft player wire preserves exact schedules rejects malformed fields and reads mixed legacy records" {
+    const recipe_offset = 69;
     const player: Player = .{ .id = 1, .feet = .{ 1, 2, 3 }, .yaw = 1, .pitch = 0, .inventory = 9, .inventory_revision = 7, .craft_generation = 4, .craft = .{ .generation = 4, .input_revision = 7, .recipe = .toolbox, .started = .{ .milliseconds = 123, .sub_ms_ns = 999_999 }, .deadline = .{ .milliseconds = 20_123, .sub_ms_ns = 999_999 } } };
     const encoded = try encodePlayer(player);
     try std.testing.expectEqualDeep(player, try decodePlayer(&encoded));
-    for ([_]usize{ 69, 70, 94 }) |offset| {
+    for ([_]usize{ recipe_offset, 70, 94 }) |offset| {
         var invalid = encoded;
         invalid[offset] ^= 0x80;
         try std.testing.expectError(error.InvalidFormat, decodePlayer(&invalid));
@@ -1492,4 +1493,11 @@ test "hand craft player wire preserves exact schedules rejects malformed fields 
     try std.testing.expectEqualDeep(player, try readPlayer(&reader));
     try std.testing.expectEqualDeep(restored_legacy, try readPlayer(&reader));
     try reader.done();
+
+    var sapling = player;
+    sapling.craft.?.recipe = .sapling;
+    sapling.craft.?.deadline.milliseconds = 10_123;
+    const sapling_encoded = try encodePlayer(sapling);
+    try std.testing.expectEqual(@as(u8, 6), sapling_encoded[recipe_offset]);
+    try std.testing.expectEqualDeep(sapling, try decodePlayer(&sapling_encoded));
 }
