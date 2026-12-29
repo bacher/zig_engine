@@ -12,6 +12,7 @@ const WORLD_SIZE = test_layout.size_in_chunks;
 const environment = @import("world_environment.zig");
 const generation_hash = @import("generation_hash.zig");
 const natural_generator = @import("natural_generator.zig");
+const vegetation = @import("generation_vegetation.zig");
 pub const NaturalSettings = @import("generation_settings.zig").NaturalSettings;
 pub const PreparationReport = @import("generation_preparation.zig").PreparationReport;
 pub const PrepareOptions = @import("generation_preparation.zig").PrepareOptions;
@@ -114,6 +115,15 @@ pub const PreparedWorldGenerator = struct {
 
     pub fn seed(self: *const PreparedWorldGenerator) u64 {
         return self.seed_value;
+    }
+
+    /// The same bounded candidates used by the column writer, including
+    /// neighboring trees whose crowns can enter the column.
+    pub fn collectColumnTrees(self: *const PreparedWorldGenerator, coords: @Vector(2, i32), out: *[64]vegetation.Tree) usize {
+        return switch (self.kind) {
+            .natural => |natural| vegetation.collect(natural, coords, out),
+            else => 0,
+        };
     }
     pub fn profile(self: *const PreparedWorldGenerator) Profile {
         return switch (self.kind) {

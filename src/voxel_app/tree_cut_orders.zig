@@ -209,6 +209,13 @@ pub const State = struct {
         return if (target.instance.eql(instance)) ref else null;
     }
 
+    pub fn eligible(self: *const State, selection: Selection, record: ownership.Record) bool {
+        return switch (record.descriptor.variant.shape_id) {
+            .sapling, .young => false,
+            else => selection.bounds.contains(self.world_size[0], record.descriptor.root) and !self.roots.contains(record.descriptor.root),
+        };
+    }
+
     /// Candidates come from the authoritative discovery pass. Confirm in the
     /// same executor turn as its final terrain revalidation.
     pub fn prepareConfirmation(self: *const State, allocator: std.mem.Allocator, selection: Selection, budgets: extraction.Budgets, discovered: []const ownership.Record, next_tree_id: u64) !Order {
@@ -217,12 +224,8 @@ pub const State = struct {
         var targets: std.ArrayList(Target) = .empty;
         defer targets.deinit(allocator);
         for (discovered) |record| {
-            switch (record.descriptor.variant.shape_id) {
-                .sapling, .young => continue,
-                else => {},
-            }
+            if (!self.eligible(selection, record)) continue;
             const instance = record.instance();
-            if (!selection.bounds.contains(self.world_size[0], instance.root) or self.roots.contains(instance.root)) continue;
             if (instance.lifetime >= next_tree_id or instance.root[2] == 0) return error.InvalidCutTarget;
             if (targets.items.len == max_targets) return error.TooManyCutTargets;
             try targets.append(allocator, .{ .instance = instance });
