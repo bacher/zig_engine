@@ -329,10 +329,10 @@ below are initial playtest choices.
   the supply point. Rotate among eligible benches. A blocked or unfunded offer
   cannot prevent an affordable warehouse trip.
 - Q13: How does the player specify height?
-  A13: On ground, the first layer is the cell immediately above the
-  clicked surface. On a living tree use its root Z. After fixing XY, vertical
-  mouse movement extends the opposite face above or below that layer. A third
-  click fixes the height. A one-layer box is valid. No automatic extension to
+  A13: The first corner keeps the clicked XY. On ground, the first layer is
+  immediately above the clicked surface. On a living tree use its root Z.
+  After fixing XY, vertical mouse movement extends the opposite face above or
+  below that layer. A third click fixes the height. A one-layer box is valid. No automatic extension to
   the full height of the world.
 
 ## Acceptance Criteria

@@ -138,10 +138,11 @@ In debug spectator mode, Tab switches between removing (the initial mode) and pu
 
 Press X in player mode and choose **Quarry** to designate an extraction zone. Click a surface block and the opposite corner of the footprint. Move the mouse down to dig deeper or up to select fewer layers, then click to fix the depth. Keep walking and jumping while selecting; mouse look resumes once the depth is fixed. Press Enter to review the quarry and confirm its bounds. The confirmation dialog releases the cursor and blocks movement and look. Every occupied block must have a mining yield that warehouses support; a box containing leaves, water, or immutable deeprock is rejected in full. Registration also rejects a box whose removal would undermine affected outside or surviving internal constructions or accepted blueprint targets, accounting for existing quarries and every permitted top-down order. No existing warehouse is required. Confirming permanently reserves the entire box against placement, even after it is empty. Certified mining in the highest occupied layer skips outside structural searches. A manual lower-layer removal separately proves immediate safety and all remaining top-down orders. New quarries are enabled. Press Shift+X to manage discovered quarries within 30 m of their permanent bounds, including empty ones. Stop closes new automatic starts while accepted extraction and delivery finish; Enable reopens admission. Manual mining and permanent placement protection remain in force. An enabled quarry automatically extracts its current top layer when a nearby enabled warehouse needs the yielded material and has room; accepted jobs finish extraction and haul on the common clock. [Extraction zone specification](specs/features/resource-extraction-zones.md)
 
-Choose **Cut trees** from X to assign a one-time lumberjack order. Click the ground to
-start one layer above it, or click a living tree to start at its root. Click the opposite
-XY corner, move the mouse up or down to extend the box above or below the first layer,
-and click again to fix the height, even for a single layer. Press Enter to review the
+Choose **Cut trees** from X to assign a one-time lumberjack order. Your first click
+sets the XY corner. Click the ground to start one layer above it, or click a living
+tree to start at its root height. Click the opposite XY corner, then move the mouse
+up or down to extend the box above or below the first layer. Click again to fix the
+height, even for a single layer. Press Enter to review the
 box, the count of eligible adult roots, and the worker limit. Confirm to use the current
 eligible count. Escape backs out of review or cancels the draft. Shift+X also lists nearby
 cutting orders with remaining trees, working lumberjacks, and food waits. Stop prevents
