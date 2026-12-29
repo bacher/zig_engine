@@ -732,7 +732,6 @@ pub const Client = struct {
     tree_cut_preview_mutex: Io.Mutex = .init,
     tree_cut_preview_pending: bool = false,
     tree_cut_preview: ?tree_cut_order_commands.Review = null,
-    tree_cut_order_results: Mailbox(tree_cut_order_commands.Result) = .{},
     food_wait_responses: Mailbox(FoodWaitResponse) = .{},
     // Owned by the worker and scoped to this client's selected object.
     food_wait_inspection: FoodWaitInspection = .{},
@@ -1040,11 +1039,23 @@ pub const Client = struct {
         } });
     }
 
-    pub fn takeTreeCutOrderResults(self: *Client, out: *std.ArrayList(tree_cut_order_commands.Result)) void {
-        self.tree_cut_order_results.takeAll(self.service.io, out);
-        for (out.items) |result| if (result.command) |identity| {
-            _ = self.acknowledgeExternalCommand(identity);
+    /// Collect and acknowledge completed commands in one step. The ledger
+    /// also serves retries, so explicit acknowledgments retire the same copy.
+    pub fn takeTreeCutOrderResults(self: *Client, out: *std.ArrayList(tree_cut_order_commands.Result)) !void {
+        std.debug.assert(out.items.len == 0);
+        const service = self.service;
+        service.requests.mutex.lockUncancelable(service.io);
+        defer service.requests.mutex.unlock(service.io);
+        const ledger = &self.command_ledger;
+        var count: usize = 0;
+        for (ledger.records.items) |record| {
+            if (!record.acknowledged and record.outcome != null and record.outcome.? == .tree_cut_order) count += 1;
+        }
+        try out.ensureUnusedCapacity(service.allocator, count);
+        for (ledger.records.items) |record| if (!record.acknowledged) {
+            if (record.outcome) |outcome| if (outcome == .tree_cut_order) out.appendAssumeCapacity(outcome.tree_cut_order);
         };
+        for (out.items) |result| _ = ledger.acknowledge(service.allocator, &service.command_budget, result.command.?.sequence);
     }
 
     pub fn tryRegisterExtractionZone(self: *Client, registration: extraction_zone_commands.Registration) !commands.Submission {
@@ -1659,7 +1670,6 @@ pub const WorldDataService = struct {
     /// Worker-owned; avoid taking the external-command lock on simulation-only turns.
     external_blueprint_delivery_pending: bool = false,
     extraction_zone_delivery_pending: bool = false,
-    tree_cut_order_delivery_pending: bool = false,
     command_budget: commands.Budget = .{},
     next_client_session: u64 = 1,
     layout: *const WorldLayout,
@@ -1847,6 +1857,7 @@ pub const WorldDataService = struct {
     tree_cut_confirmation: ?TreeCutDiscovery = null,
     tree_cut_previews: [tree_cut_preview_slots]?TreeCutPreview = @splat(null),
     tree_cut_preview_cursor: usize = 0,
+    tree_cut_read_holds: usize = 0,
     non_quarry_work_error_name: ?[]const u8 = null,
     deferred_work_log: DeferredWorkLog = .{},
     /// Retained mutations stay FIFO without shifting request payloads on drain/retry.
@@ -2559,7 +2570,6 @@ pub const WorldDataService = struct {
             client.gatherer_results.deinit(self.allocator);
             client.craft_results.deinit(self.allocator);
             client.extraction_zone_results.deinit(self.allocator);
-            client.tree_cut_order_results.deinit(self.allocator);
             client.warehouse_subscriptions.deinit(self.allocator);
             client.blueprint_save_keys.deinit(self.allocator);
             client.subscriptions.deinit(self.allocator);
@@ -2913,7 +2923,6 @@ pub const WorldDataService = struct {
             }
         }
         self.flushExtractionZoneOutcomes();
-        self.flushTreeCutOrderOutcomes();
     }
 
     fn blockResponse(self: *WorldDataService, coords: ChunkCoords, token: ?u64, chunk: WorldChunk) ChunkResponse {
@@ -11910,14 +11919,23 @@ pub const WorldDataService = struct {
             self.count += 1;
         }
 
-        fn readCompleted(self: *TreeCutDiscovery, service: *const WorldDataService, id: ChunkId, failure: ?anyerror, scan_owned: bool) void {
+        fn readCompleted(self: *TreeCutDiscovery, service: *WorldDataService, id: ChunkId, failure: ?anyerror, scan_owned: bool) void {
             const waiting = self.waiting_chunk orelse return;
             if (waiting != id and service.read_pending.contains(waiting)) return;
             self.waiting_chunk = null;
             if (waiting != id) return;
             if (failure) |err| {
                 if (!service.worker_state.modified_chunks.contains(id)) self.status = treeCutOrderStatus(err);
-            } else if (scan_owned) self.loaded_chunk = id;
+            } else if (scan_owned) {
+                self.loaded_chunk = id;
+                service.tree_cut_read_holds += 1;
+            }
+        }
+
+        fn releaseRead(self: *TreeCutDiscovery, service: *WorldDataService) void {
+            if (self.loaded_chunk == null) return;
+            self.loaded_chunk = null;
+            service.tree_cut_read_holds -= 1;
         }
 
         fn current(self: *const TreeCutDiscovery, service: *const WorldDataService) bool {
@@ -11969,7 +11987,7 @@ pub const WorldDataService = struct {
         const coords = scan.coordsAt(scan.cursor);
         const id = self.layout.encodeChunkCoords(coords);
         defer if (scan.loaded_chunk == id) {
-            scan.loaded_chunk = null;
+            scan.releaseRead(self);
             self.releaseTreeCutRead(id);
         };
         const revision = self.treeCutChunkRevision(id);
@@ -12041,15 +12059,20 @@ pub const WorldDataService = struct {
     }
 
     fn releaseTreeCutRead(self: *WorldDataService, id: ChunkId) void {
-        // An advisory read through a forest should not retain its complete
-        // saved terrain images. Keep the image if another consumer needs it.
-        const own_command: usize = @intFromBool(self.tree_cut_confirmation != null);
-        if (self.pending.len > own_command or self.waiting_reads.items.len != 0 or self.blueprint_task != null) return;
+        // Other consumers can adopt the image through requireBase. Scans
+        // sharing this read release it after the last one copies the metadata.
         if (self.tree_cut_confirmation) |*scan| if (scan.loaded_chunk == id) return;
         for (&self.tree_cut_previews) |*slot| if (slot.*) |*preview| {
             if (preview.scan.loaded_chunk == id) return;
         };
         self.evictChunkIfEligible(id);
+    }
+
+    fn adoptTreeCutRead(self: *WorldDataService, id: ChunkId) void {
+        if (self.tree_cut_confirmation) |*scan| if (scan.loaded_chunk == id) scan.releaseRead(self);
+        for (&self.tree_cut_previews) |*slot| if (slot.*) |*preview| {
+            if (preview.scan.loaded_chunk == id) preview.scan.releaseRead(self);
+        };
     }
 
     fn advanceTreeCutDiscovery(self: *WorldDataService) void {
@@ -12087,10 +12110,12 @@ pub const WorldDataService = struct {
     fn stopTreeCutDiscovery(self: *WorldDataService) void {
         for (&self.tree_cut_previews) |*slot| if (slot.*) |*preview| {
             self.finishTreeCutPreview(preview.client, .{ .selection = preview.scan.selection, .status = .service_stopped });
+            preview.scan.releaseRead(self);
             preview.scan.deinit(self.allocator);
             slot.* = null;
         };
         if (self.tree_cut_confirmation) |*scan| {
+            scan.releaseRead(self);
             scan.deinit(self.allocator);
             self.tree_cut_confirmation = null;
             const pending = self.pending.popFront().?;
@@ -12154,7 +12179,6 @@ pub const WorldDataService = struct {
             },
         }
         self.completeExternal(request.client, request.command, .{ .tree_cut_order = reply });
-        self.tree_cut_order_delivery_pending = true;
         request.client.resolved_request = request.request_id;
         if (request.counted) _ = self.outstanding_operations.fetchSub(1, .release);
         self.applyEligibleCheckpoint(request.client);
@@ -12184,24 +12208,6 @@ pub const WorldDataService = struct {
                 _ = self.cancelTreeCutOrder(payload.id);
                 break :mode .canceled;
             },
-        };
-    }
-
-    fn flushTreeCutOrderOutcomes(self: *WorldDataService) void {
-        if (!self.tree_cut_order_delivery_pending) return;
-        self.tree_cut_order_delivery_pending = false;
-        self.requests.mutex.lockUncancelable(self.io);
-        defer self.requests.mutex.unlock(self.io);
-        for (self.clients.items) |client| for (client.command_ledger.records.items) |*record| {
-            if (record.delivered) continue;
-            const outcome = record.outcome orelse continue;
-            if (outcome != .tree_cut_order) continue;
-            client.tree_cut_order_results.tryPush(self.io, self.allocator, outcome.tree_cut_order) catch |err| {
-                self.tree_cut_order_delivery_pending = true;
-                self.retryConstructionAfterFailure(err);
-                continue;
-            };
-            record.delivered = true;
         };
     }
 
@@ -13555,7 +13561,7 @@ pub const WorldDataService = struct {
         // The action's transaction discovers its actual write set, and
         // prioritizes any of those chunks still borrowed by a save.
         if (request == .tree_action) return self.blueprint_task == null and (self.source_holds.count() == 0 or !self.lifecycle.overdue);
-        if (request == .operation or request == .blueprint_save or request == .blueprint_apply or request == .warehouse or request == .workbench or request == .gatherer or request == .register_extraction_zone or request == .hand_craft or request == .register_player) {
+        if (request == .operation or request == .blueprint_save or request == .blueprint_apply or request == .warehouse or request == .workbench or request == .gatherer or request == .register_extraction_zone or request == .hand_craft or request == .register_player or request == .tree_cut_order) {
             if (self.blueprint_task != null) return false;
         }
         if (request != .operation) return true;
@@ -14496,7 +14502,10 @@ pub const WorldDataService = struct {
     const DeferredReadOwner = enum { other, quarry, construction_admission, tree_growth, tree_inspection, tree_cut_discovery };
 
     fn requireBase(self: *WorldDataService, id: u32) bool {
-        if (self.worker_state.modified_chunks.contains(id)) return true;
+        if (self.worker_state.modified_chunks.contains(id)) {
+            if (self.tree_cut_read_holds != 0 and !self.processing_tree_cut_discovery) self.adoptTreeCutRead(id);
+            return true;
+        }
         const catalog = if (self.catalog) |*value| value else return true;
         if (catalog.revision(id) == null) return true;
         const owner: DeferredReadOwner = if (self.processing_tree_inspection)
@@ -19030,6 +19039,75 @@ test "tree cut order discovery rejects the first eligible root past its target b
     try std.testing.expectEqual(.success, admitted.status);
     try std.testing.expectEqual(1, admitted.order_id.?);
     try std.testing.expectEqual(tree_cut_orders.max_targets, admitted.eligible.?);
+}
+
+test "tree cut order discovery evicts cold images even with management queued behind confirmation" {
+    const T = TreeCutDiscoveryTest;
+    const io = std.testing.io;
+    const f = try PersistenceFixture.init(.{});
+    var stopped = false;
+    defer if (stopped) f.deinitStopped() else f.deinit();
+    try (T.FixtureCall{ .check = .seed }).invoke(f.service);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    f.service.destroy();
+    stopped = true;
+    var gate: ServiceWriteGate = .{ .operation = .read, .armed = .init(false) };
+    var faults: storage.io.Faults = .{ .enabled = false, .context = &gate, .hook = ServiceWriteGate.hook };
+    f.store.setFaults(&faults);
+    f.service = try WorldDataService.createPersistentManualFixture(io, T.a, &f.layout, .flat, &f.store, .{});
+    stopped = false;
+    defer gate.released.set(io);
+    const client = try f.service.createClient();
+    gate.armed.store(true, .release);
+    const bounds = try tree_cut_orders.Selection.fromCorners(f.layout.size_in_blocks, .{ 7, 25, 96 }, .{ 127, 20, 60 });
+    const confirmation: tree_cut_order_commands.Payload = .{ .confirm = .{ .selection = bounds, .reviewed_count = 3 } };
+    const submitted = try client.tryTreeCutOrder(confirmation);
+    try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+    const management: tree_cut_order_commands.Payload = .{ .manage = .{
+        .action = .stop,
+        .world_session = f.service.world_session,
+        .id = 1,
+        .viewpoint = QuarryJobAuthorityTest.view(&f.layout, .{ 0, 20, 96 }),
+    } };
+    const queued = try client.tryTreeCutOrder(management);
+    const deadline = persistence.now(io) + 5 * std.time.ns_per_s;
+    while (f.service.persistenceStatus().pending_commands < 2) {
+        if (persistence.now(io) >= deadline) return error.TestCutOrderTimeout;
+        try Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+    gate.released.set(io);
+    try std.testing.expectEqual(1, (try T.wait(client, submitted, confirmation)).order_id.?);
+    try std.testing.expectEqual(.stopped, (try T.wait(client, queued, management)).mode.?);
+    try (T.FixtureCall{ .check = .cold }).invoke(f.service);
+}
+
+test "tree cut order results share a single bounded copy across polling replay and session rotation" {
+    const T = TreeCutDiscoveryTest;
+    const service = try WorldDataService.createConfigured(std.testing.io, T.a, &T.layout, .flat, null, .{ .pending_commands = 1 }, .controlled, .manual_fixture, false);
+    defer service.destroy();
+    const client = try service.createClient();
+    const payload: tree_cut_order_commands.Payload = .{ .manage = .{
+        .action = .cancel,
+        .world_session = service.world_session,
+        .id = 1,
+        .viewpoint = .{ 0, 0, 0 },
+    } };
+    for (0..16) |_| {
+        const submitted = try client.tryTreeCutOrder(payload);
+        try std.testing.expectEqual(.invalid_order, (try T.wait(client, submitted, payload)).status);
+        try std.testing.expect(client.acknowledgeExternalCommand(submitted.command));
+    }
+    const new_session = try client.rotateExternalSession();
+    try std.testing.expect(client.acknowledgeExternalResync(new_session));
+    var results: std.ArrayList(tree_cut_order_commands.Result) = .empty;
+    defer results.deinit(T.a);
+    try client.takeTreeCutOrderResults(&results);
+    try std.testing.expectEqual(0, results.items.len);
+    const submitted = try client.tryTreeCutOrder(payload);
+    const reply = try T.wait(client, submitted, payload);
+    try client.takeTreeCutOrderResults(&results);
+    try std.testing.expectEqualDeep(@as([]const tree_cut_order_commands.Result, &.{reply}), results.items);
+    try std.testing.expectError(error.StaleCommand, client.tryTreeCutOrderCommand(submitted.command, payload));
 }
 
 test "tree cut order cold preview leaves other reads and saves runnable and drains at shutdown" {
@@ -43377,6 +43455,47 @@ test "hand craft queued after a prepared Apply cannot consume its save fence on 
     try f.waitSave(100);
     try std.testing.expectEqual(@as(u32, 1), f.store.blueprints.instances.count());
     try std.testing.expectEqual(null, (try format.decodePlayer(f.store.players)).craft);
+}
+
+test "tree cut order management queued after a prepared Apply cannot consume its save fence" {
+    const T = TreeCutDiscoveryTest;
+    var f: PreparedBlueprintDrainTest = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.fixture.service;
+    const client = &f.fixture.client;
+    const state = &service.worker_state;
+    f.store.limits.blueprints.max_operations = 10;
+    state.cut_orders = .init(service.layout.size_in_blocks);
+    const root: [3]u32 = .{ 40, 40, service.layout.size_in_blocks[2] / 2 + 10 };
+    const tree = tree_ownership.Record.generated(.{ .root = root, .variant = .{ .shape_id = .compact, .quarter_turns = 0 } });
+    try T.seedTree(service, tree);
+    const id = try service.confirmTreeCutOrder(T.single(root), &.{tree});
+    const task = try f.prepare();
+    service.requestSaveTransition(100, true);
+    client.next_request_id = 3;
+    const submitted = try client.tryTreeCutOrder(.{ .manage = .{
+        .world_session = service.world_session,
+        .id = id,
+        .action = .stop,
+        .viewpoint = QuarryJobAuthorityTest.view(service.layout, root),
+    } });
+    service.processRequest(service.requests.items.pop().?);
+    try std.testing.expectEqual(1, service.pending.len);
+    service.retryPending();
+    try std.testing.expectEqual(1, service.lifecycle.queued.?.fence_remaining);
+    try std.testing.expectEqual(1, client.resolved_request);
+    try std.testing.expectEqual(.enabled, state.cut_orders.get(id).?.mode);
+
+    service.finishBlueprintApplication(task);
+    try std.testing.expectEqual(.stopped, state.cut_orders.get(id).?.mode);
+    try std.testing.expectEqual(submitted.request_id, client.resolved_request);
+    try f.waitSave(100);
+    try std.testing.expectEqual(@as(u32, 1), f.store.blueprints.instances.count());
+    const saved = try format.globalSimulation(f.store.global);
+    var cuts = try cut_order_wire.restore(T.a, saved.cuts, service.layout.size_in_blocks, .{}, .{}, saved.growth.next_id);
+    defer cuts.deinit(T.a);
+    try std.testing.expectEqual(.enabled, cuts.get(id).?.mode);
 }
 
 test "hand craft non-ledger outbox allocation failure retries in a paused world without unrelated work" {
