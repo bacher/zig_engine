@@ -17,12 +17,18 @@ pub fn label(view: clock.View, starting: bool, buffer: []u8) []const u8 {
     };
 }
 
-/// Returns the occupied bottom lane height so placement hints remain above it.
+pub const Placement = struct {
+    height: f32,
+    top: f32,
+    right: f32,
+};
+
+/// Returns the chip placement so other HUD elements can clear it.
 /// The persistent warning itself announces one episode; no timed notification or
 /// render-owned edge detector can re-announce a probe, pause or missed frame.
-pub fn draw(view: clock.View, starting: bool) f32 {
+pub fn draw(view: clock.View, starting: bool) ?Placement {
     const screen = zgui.io.getDisplaySize();
-    if (screen[0] <= 0 or screen[1] <= 0) return 0;
+    if (screen[0] <= 0 or screen[1] <= 0) return null;
     const scale = zgui.getStyle().font_scale_dpi;
     const margin = @min(16 * scale, screen[0] * 0.05);
     const padding: [2]f32 = .{ 10 * scale, 8 * scale };
@@ -68,7 +74,7 @@ pub fn draw(view: clock.View, starting: bool) f32 {
         zgui.textUnformattedColored(text_color, message);
         if (show_warning) zgui.textUnformattedColored(warning_color, warning);
     }
-    return height;
+    return .{ .height = height, .top = screen[1] - margin - height, .right = margin + width };
 }
 
 test "simulation HUD uses measured speed and simple lifecycle labels" {

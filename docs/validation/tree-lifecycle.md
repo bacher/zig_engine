@@ -151,6 +151,12 @@ The HUD regression also verifies that the work shortcut yields to placement and
 tree feedback, that the held-food chip stays below placement feedback, and that
 explicit work status remains visible. [Narrow-screen feedback][targeting-hud]
 
+At 360×240 with empty hands, the full shortcut and the simulation warmup label
+fit in separate lanes. The narrow-screen regression also exercises scaled
+viewports, held food during the overload warning, and crafting. The shortcut
+yields during crafting and when a short viewport leaves insufficient room below
+the crosshair. [Simulation and shortcut layout][simulation-shortcut]
+
 ## Automated suites
 
 ```sh
@@ -158,7 +164,8 @@ zig build -j3 install test test-generation test-world test-world-service test-fo
 ```
 
 The initial integration run succeeded at all 119 steps, with 13,353 tests passed
-and 36 skipped. The follow-up HUD regression passed 14 tests in its filtered run.
+and 36 skipped. The follow-up shortcut regressions passed 15 tests in their filtered
+run.
 
 The Metal GPU suite passed 178 tests and skipped two. Capture, warehouse, warehouse
 client, warehouse haul scheduling and packed geometry suites passed 2,503 tests
@@ -174,25 +181,26 @@ and skipped five.
 [npc-bench]: ../../src/voxel_app/world_data_service.zig#L47211
 [growth]: ../../src/voxel_app/world_data_service.zig#L20742
 [cold-growth]: ../../src/voxel_app/world_data_service.zig#L21236
-[game-fell]: ../../src/voxel_app/main.zig#L14785
-[game-overflow]: ../../src/voxel_app/main.zig#L14915
-[game-plant]: ../../src/voxel_app/main.zig#L14635
+[game-fell]: ../../src/voxel_app/main.zig#L14812
+[game-overflow]: ../../src/voxel_app/main.zig#L14942
+[game-plant]: ../../src/voxel_app/main.zig#L14662
 [timing]: ../../src/voxel_app/extraction_timing.zig#L35
 [pile]: ../../src/voxel_app/log_pile_tests.zig
 [ledge]: ../../src/voxel_app/world_data_service.zig#L19751
 [quarry-floor]: ../../src/voxel_app/world_data_service.zig#L19017
 [withdrawal]: ../../src/voxel_app/world_data_service.zig#L22520
 [depart]: ../../src/voxel_app/world_data_service.zig#L22701
-[menu]: ../../src/voxel_app/main.zig#L15952
+[menu]: ../../src/voxel_app/main.zig#L16072
 [discovery]: ../../src/voxel_app/world_data_service.zig#L19149
 [snapshot-race]: ../../src/voxel_app/world_data_service.zig#L19228
 [pickup]: ../../src/voxel_app/world_data_service.zig#L22788
-[frames]: ../../src/voxel_app/main.zig#L11744
+[frames]: ../../src/voxel_app/main.zig#L11771
 [regional]: ../../src/voxel_app/world_data_service.zig#L19956
 [quarry-resubscribe]: ../../src/voxel_app/world_data_service.zig#L37440
 [independent]: ../../src/voxel_app/world_data_service.zig#L23458
-[hud]: ../../src/voxel_app/main.zig#L15820
-[targeting-hud]: ../../src/voxel_app/main.zig#L15880
+[hud]: ../../src/voxel_app/main.zig#L15847
+[targeting-hud]: ../../src/voxel_app/main.zig#L15907
+[simulation-shortcut]: ../../src/voxel_app/main.zig#L15983
 [combined]: ../../src/voxel_app/world_data_service.zig#L23310
 [natural-save]: ../../src/voxel_app/world_data_service.zig#L18834
 [pruned]: ../../src/voxel_app/world_data_service.zig#L18920

@@ -2274,23 +2274,33 @@ const Game = struct {
         if (zgui.button("Cut trees", .{})) game.selectExtractionTool(.cut_trees);
     }
 
-    fn drawExtractionUI(game: *Game, blueprint_status_bottom: ?f32, held_food_top: ?f32, targeting_feedback: bool) void {
+    fn drawExtractionUI(game: *Game, blueprint_status_bottom: ?f32, simulation: ?simulation_hud.Placement, held_food_top: ?f32, hide_shortcut: bool) void {
         const draft = &game.extraction_draft;
         const cutting = draft.kind == .cut_trees;
         const pending = if (cutting) game.cut_pending != null else game.extraction_pending != null;
         const creating_cut = if (game.cut_pending) |cut| cut.generation != null else false;
         const status = if (game.engine.real_time < game.extraction_status_until) game.extraction_status else null;
         const creating_quarry = game.extraction_pending != null;
-        const hint = !targeting_feedback and blueprint_status_bottom == null and status == null and !creating_cut and !creating_quarry and
+        const hint = !hide_shortcut and blueprint_status_bottom == null and status == null and !creating_cut and !creating_quarry and
             game.world_client != null and game.canOpenWorkTools();
         if (!draft.active() and !creating_quarry and !creating_cut and status == null and !hint) return;
 
         const screen = zgui.io.getDisplaySize();
         const style = zgui.getStyle();
+        const shortcut = "X to designate work   Shift+X to manage nearby orders";
+        const wrap_width = @max(1, screen[0] / 2 - 2 * style.window_padding[0]);
+        if (hint) zgui.pushFont(null, 14);
+        defer if (hint) zgui.popFont();
         if (hint) {
             const margin = 16 * style.font_scale_dpi;
-            const bottom = if (held_food_top) |top| top - style.item_spacing[1] else screen[1] - margin;
+            const text_size = zgui.calcTextSize(shortcut, .{ .wrap_width = wrap_width });
+            const width = @max(style.window_min_size[0], text_size[0] + 2 * style.window_padding[0]);
+            const height = @max(style.window_min_size[1], text_size[1] + 2 * style.window_padding[1]);
+            var bottom = rightHudBottom(screen, width, margin, simulation);
+            if (held_food_top) |top| bottom = @min(bottom, top - style.item_spacing[1]);
+            if (bottom - height <= screen[1] / 2 + crosshair_radius * style.font_scale_dpi + 2) return;
             zgui.setNextWindowPos(.{ .x = screen[0] - margin, .y = bottom, .pivot_x = 1, .pivot_y = 1 });
+            zgui.setNextWindowSize(.{ .w = width, .h = height });
         } else {
             const top = if (blueprint_status_bottom) |bottom| bottom + style.item_spacing[1] else 16;
             zgui.setNextWindowPos(.{ .x = screen[0] - 16, .y = top, .pivot_x = 1 });
@@ -2318,9 +2328,9 @@ const Game = struct {
         if (creating_cut) zgui.textUnformatted("Confirming cutting order…");
         if (status) |message| zgui.textUnformatted(message);
         if (hint) {
-            zgui.pushTextWrapPos(@max(style.window_padding[0] + 1, screen[0] / 2 - style.window_padding[0]));
+            zgui.pushTextWrapPos(style.window_padding[0] + wrap_width);
             defer zgui.popTextWrapPos();
-            zgui.textUnformatted("X to designate work   Shift+X to manage nearby orders");
+            zgui.textUnformatted(shortcut);
         }
         zgui.end();
 
@@ -5435,12 +5445,26 @@ fn onRenderOverlay3D(engine: *Engine, pass: wgpu.RenderPassEncoder, game_opaque:
     }
 }
 
-fn drawHeldFood(game: *const Game) ?f32 {
+fn rightHudBottom(screen: [2]f32, width: f32, margin: f32, simulation: ?simulation_hud.Placement) f32 {
+    const bottom = screen[1] - margin;
+    const chip = simulation orelse return bottom;
+    const gap = zgui.getStyle().item_spacing;
+    if (screen[0] - margin - width < chip.right + gap[0]) return @min(bottom, chip.top - gap[1]);
+    return bottom;
+}
+
+fn drawHeldFood(game: *const Game, simulation: ?simulation_hud.Placement) ?f32 {
     const held = game.heldFood(game.foodTick()) orelse return null;
     const screen = zgui.io.getDisplaySize();
-    const scale = zgui.getStyle().font_scale_dpi;
-    const margin = 16 * scale;
-    zgui.setNextWindowPos(.{ .x = screen[0] - margin, .y = screen[1] - margin, .pivot_x = 1, .pivot_y = 1 });
+    const style = zgui.getStyle();
+    const margin = 16 * style.font_scale_dpi;
+    var buffer: [32]u8 = undefined;
+    const label = std.fmt.bufPrint(&buffer, "{d} / {d} food", .{ held.crate.units.count(), food.units_per_crate }) catch unreachable;
+    const text_size = zgui.calcTextSize(label, .{});
+    const width = @max(style.window_min_size[0], text_size[0] + 2 * style.window_padding[0]);
+    const height = @max(style.window_min_size[1], text_size[1] + 2 * style.window_padding[1]);
+    zgui.setNextWindowPos(.{ .x = screen[0] - margin, .y = rightHudBottom(screen, width, margin, simulation), .pivot_x = 1, .pivot_y = 1 });
+    zgui.setNextWindowSize(.{ .w = width, .h = height });
     _ = zgui.begin("##held-food", .{ .flags = .{
         .always_auto_resize = true,
         .no_title_bar = true,
@@ -5453,16 +5477,17 @@ fn drawHeldFood(game: *const Game) ?f32 {
         .no_bring_to_front_on_focus = true,
     } });
     defer zgui.end();
-    zgui.text("{d} / {d} food", .{ held.crate.units.count(), food.units_per_crate });
+    zgui.textUnformatted(label);
     return zgui.getWindowPos()[1];
 }
 
 fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque) void {
     const game: *Game = @ptrCast(@alignCast(game_opaque));
-    const simulation_inset = if (game.world_data) |service| simulation_hud.draw(service.clockView(), !game.world_clock_ready) else 0;
+    const simulation = if (game.world_data) |service| simulation_hud.draw(service.clockView(), !game.world_clock_ready) else null;
+    const simulation_inset = if (simulation) |chip| chip.height else 0;
     const craft_progress = game.handCraftProgress();
     const crafting_inset: f32 = if (craft_progress != null) 40 * zgui.getStyle().font_scale_dpi else 0;
-    const held_food_top = if (game.overlay == .none) drawHeldFood(game) else null;
+    const held_food_top = if (game.overlay == .none) drawHeldFood(game, simulation) else null;
     const targeting_feedback = if (game.overlay == .none and (!engine.gameplay_input_blocked or game.extraction_draft.active())) feedback: {
         var hint_buffer: [block_diagnostics.message_capacity]u8 = undefined;
         const hint = if (game.tree_focus) |focus| focus.message(
@@ -5494,7 +5519,7 @@ fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque)
     };
     const blueprint_status_bottom = game.drawBlueprintUI();
     game.drawExtractionMenu();
-    game.drawExtractionUI(blueprint_status_bottom, held_food_top, targeting_feedback);
+    game.drawExtractionUI(blueprint_status_bottom, simulation, held_food_top, targeting_feedback or craft_progress != null);
     game.drawWorkManagement();
     game.drawWarehouseUI();
     game.drawWorkbenchUI();
@@ -7891,6 +7916,8 @@ test "hand crafting Tab respects all foreground and spectator gates and stale re
     try std.testing.expectEqual(voxel_chunk_module.BlockType.tree_trunk, game.block_interaction.inventory.?);
 }
 
+const crosshair_radius: f32 = 5;
+
 fn drawCrosshair() void {
     const screen = zgui.io.getDisplaySize();
     if (screen[0] <= 0 or screen[1] <= 0) return;
@@ -7899,7 +7926,7 @@ fn drawCrosshair() void {
     const list = zgui.getForegroundDrawList();
     list.addCircleFilled(.{
         .p = center,
-        .r = 5 * scale,
+        .r = crosshair_radius * scale,
         .col = zgui.colorConvertFloat4ToU32(.{ 0, 0, 0, 1 }),
         .num_segments = 32,
     });
@@ -12233,7 +12260,7 @@ test "extraction draft stays unavailable to the spectator and confirmation draws
     try std.testing.expectEqual(null, game.extraction_pending);
     for (0..2) |frame| {
         zgui.newFrame();
-        game.drawExtractionUI(null, null, false);
+        game.drawExtractionUI(null, null, null, false);
         if (frame > 0) {
             _ = zgui.begin("Confirm quarry", .{});
             const position = zgui.getWindowPos();
@@ -15838,7 +15865,7 @@ test "work order HUD leaves room for blueprint feedback and restores its shortcu
         try std.testing.expect(vertex.pos[0] > 640);
         try std.testing.expect(vertex.pos[1] > 760);
     }
-    try HandCraftUITest.expectDrawnText("Extraction zone status", .{ 1, 1, 1, 1 }, shortcut, 16);
+    try HandCraftUITest.expectDrawnText("Extraction zone status", .{ 1, 1, 1, 1 }, shortcut, 14);
 
     game.block_interaction.inventory = .food_crate;
     game.block_interaction.crate = .{ .crate = .{ .units = .init(151) }, .settled_tick = .zero };
@@ -15874,7 +15901,7 @@ test "work order HUD leaves room for blueprint feedback and restores its shortcu
     HandCraftUITest.frame(game);
     HandCraftUITest.frame(game);
     try std.testing.expect(HandCraftUITest.window("Blueprint status") == null);
-    try HandCraftUITest.expectDrawnText("Extraction zone status", .{ 1, 1, 1, 1 }, shortcut, 16);
+    try HandCraftUITest.expectDrawnText("Extraction zone status", .{ 1, 1, 1, 1 }, shortcut, 14);
 }
 
 test "work shortcut yields to placement and tree feedback while holding food" {
@@ -15887,6 +15914,7 @@ test "work shortcut yields to placement and tree feedback while holding food" {
     const game = &fixture.game;
     const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, .flat);
     defer service.destroy();
+    game.world_data = service;
     game.world_client = try service.createClient();
     game.block_interaction.inventory = .food_crate;
     game.block_interaction.crate = .{ .crate = .{ .units = .init(151) }, .settled_tick = .zero };
@@ -15900,7 +15928,8 @@ test "work shortcut yields to placement and tree feedback while holding food" {
         zgui.io.setDisplaySize(viewport.size[0], viewport.size[1]);
         HandCraftUITest.frame(game);
         HandCraftUITest.frame(game);
-        try std.testing.expect(HandCraftUITest.window("Extraction zone status") != null);
+        const idle_shortcut = HandCraftUITest.window("Extraction zone status") != null;
+        if (viewport.size[0] == 960) try std.testing.expect(idle_shortcut);
 
         game.current_placement_preview = .{
             .block = .{ 0, 0, 0 },
@@ -15918,13 +15947,15 @@ test "work shortcut yields to placement and tree feedback while holding food" {
         HandCraftUITest.frame(game);
         const placement = HandCraftUITest.window("##placement-preview-error") orelse return error.PlacementFeedbackMissing;
         const food_chip = HandCraftUITest.window("##held-food") orelse return error.FoodHintMissing;
+        const simulation = HandCraftUITest.window("##simulation-speed") orelse return error.SimulationHudMissing;
         try std.testing.expect(HandCraftUITest.window("##block-action-error") != null);
         try std.testing.expect(HandCraftUITest.window("Extraction zone status") == null);
         var placement_bounds: SimulationHudTest.Bounds = .{};
-        var food_bounds: SimulationHudTest.Bounds = .{};
+        var bottom_bounds: SimulationHudTest.Bounds = .{};
         for (placement.getVertexBuffer()) |vertex| placement_bounds.add(vertex.pos);
-        for (food_chip.getVertexBuffer()) |vertex| food_bounds.add(vertex.pos);
-        try std.testing.expect(placement_bounds.max[1] < food_bounds.min[1]);
+        for (food_chip.getVertexBuffer()) |vertex| bottom_bounds.add(vertex.pos);
+        for (simulation.getVertexBuffer()) |vertex| bottom_bounds.add(vertex.pos);
+        try std.testing.expect(placement_bounds.max[1] < bottom_bounds.min[1]);
 
         game.showExtractionStatus("Cutting order created.");
         HandCraftUITest.frame(game);
@@ -15945,8 +15976,97 @@ test "work shortcut yields to placement and tree feedback while holding food" {
         game.tree_focus = null;
         HandCraftUITest.frame(game);
         HandCraftUITest.frame(game);
-        try std.testing.expect(HandCraftUITest.window("Extraction zone status") != null);
+        try std.testing.expectEqual(idle_shortcut, HandCraftUITest.window("Extraction zone status") != null);
     }
+}
+
+test "work shortcut clears simulation speed and crafting on narrow screens" {
+    const Layout = struct {
+        fn bounds(name: []const u8) !SimulationHudTest.Bounds {
+            const window = HandCraftUITest.window(name) orelse return error.HudWindowMissing;
+            var result: SimulationHudTest.Bounds = .{};
+            for (window.getVertexBuffer()) |vertex| result.add(vertex.pos);
+            try result.expectDrawn();
+            return result;
+        }
+
+        fn expectSeparate(first: SimulationHudTest.Bounds, second: SimulationHudTest.Bounds) !void {
+            try std.testing.expect(first.max[0] < second.min[0] or second.max[0] < first.min[0] or
+                first.max[1] < second.min[1] or second.max[1] < first.min[1]);
+        }
+    };
+    HandCraftUITest.initGUI();
+    defer zgui.deinit();
+    var dpi = zgui_utils.DpiScaling.init();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, .flat);
+    defer service.destroy();
+    game.world_data = service;
+    game.world_client = try service.createClient();
+    service.clock_view.store(@bitCast(world_data_service.world_clock.View{ .state = .warming }), .monotonic);
+
+    for ([_]struct { size: [2]f32, scale: f32 }{
+        .{ .size = .{ 360, 240 }, .scale = 1 },
+        .{ .size = .{ 960, 540 }, .scale = 1 },
+        .{ .size = .{ 540, 360 }, .scale = 1.5 },
+    }) |viewport| {
+        dpi.update(.{ viewport.scale, viewport.scale });
+        zgui.io.setDisplaySize(viewport.size[0], viewport.size[1]);
+        HandCraftUITest.frame(game);
+        HandCraftUITest.frame(game);
+        const shortcut = try Layout.bounds("Extraction zone status");
+        const simulation = try Layout.bounds("##simulation-speed");
+        const crosshair = try Layout.bounds("##Foreground");
+        try std.testing.expect(game.heldMaterial() == null);
+        try Layout.expectSeparate(shortcut, simulation);
+        try std.testing.expect(shortcut.min[1] > crosshair.max[1]);
+        try HandCraftUITest.expectDrawnText("##simulation-speed", simulation_hud.text_color, "Simulation speed: measuring...", 14);
+        HandCraftUITest.frame(game);
+        try HandCraftUITest.expectDrawnText("Extraction zone status", .{ 1, 1, 1, 1 }, "X to designate work   Shift+X to manage nearby orders", 14);
+    }
+
+    dpi.update(.{ 1.5, 1.5 });
+    zgui.io.setDisplaySize(420, 320);
+    service.clock_view.store(@bitCast(world_data_service.world_clock.View{ .state = .warming, .overloaded = true }), .monotonic);
+    game.block_interaction.inventory = .food_crate;
+    game.block_interaction.crate = .{ .crate = .{ .units = .init(151) }, .settled_tick = .zero };
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    const food_chip = try Layout.bounds("##held-food");
+    const overloaded = try Layout.bounds("##simulation-speed");
+    try std.testing.expect(food_chip.max[1] < overloaded.min[1]);
+
+    dpi.update(.{ 1, 1 });
+    zgui.io.setDisplaySize(360, 130);
+    game.block_interaction.inventory = null;
+    game.block_interaction.crate = null;
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    try std.testing.expect(HandCraftUITest.window("Extraction zone status") == null);
+    _ = try Layout.bounds("##simulation-speed");
+    _ = try Layout.bounds("##Foreground");
+
+    zgui.io.setDisplaySize(360, 240);
+    game.block_interaction.inventory = .tree_trunk;
+    game.hand_craft_state = .{
+        .world_session = service.world_session,
+        .revision = 1,
+        .player_id = game.player_id,
+        .time = .{},
+        .inventory = .tree_trunk,
+        .inventory_revision = 0,
+        .craft_generation = 1,
+        .craft = .{ .generation = 1, .input_revision = 0, .recipe = .sapling, .started = .{}, .deadline = .{ .milliseconds = 10_000 } },
+    };
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    const craft = try Layout.bounds("##hand-craft-progress");
+    const simulation = try Layout.bounds("##simulation-speed");
+    try Layout.expectSeparate(craft, simulation);
+    try std.testing.expect(HandCraftUITest.window("Extraction zone status") == null);
 }
 
 test "work order menu captures clicks and a wrapped cutting draft confirms and manages real service state" {
