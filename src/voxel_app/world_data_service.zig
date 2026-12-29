@@ -1598,9 +1598,10 @@ pub const WorldDataService = struct {
     tree_growth_retry_deadline: ?i96 = null,
     tree_growth_retry_error: ?anyerror = null,
     tree_growth_eviction_cursor: u32 = 0,
-    tree_growth_pressure_owner: ?tree_growth.Id = null,
+    tree_growth_pressure_owner: ?struct { tree: tree_growth.Id, working_set: u32 } = null,
     test_tree_growth_attempts: if (@import("builtin").is_test) u64 else void = if (@import("builtin").is_test) 0 else {},
     test_tree_growth_reads: if (@import("builtin").is_test) u64 else void = if (@import("builtin").is_test) 0 else {},
+    test_tree_read_fault: if (@import("builtin").is_test) std.atomic.Value(?*TreeReadFault) else void = if (@import("builtin").is_test) .init(null) else {},
     quarry_opportunities: quarry_scheduler.Scheduler = .{},
     construction_opportunities: construction_scheduler.Scheduler = .{},
     warehouse_haul_opportunities: warehouse_haul_scheduler.Scheduler = .{},
@@ -1760,6 +1761,12 @@ pub const WorldDataService = struct {
         workbenches: SiteWorkbenchScan = .{},
     };
     const Pending = struct { request: Request, since: i96, waiting_for_journal: bool = false };
+    const TreeReadFault = struct {
+        chunk: ChunkId,
+        failure: anyerror,
+        reads: std.atomic.Value(u32) = .init(0),
+        observed_waiting_peer: bool = false,
+    };
 
     /// Validate/prepare generation before starting the worker. The allocator must
     /// be thread-safe; messages transfer ownership between tasks.
@@ -11581,19 +11588,30 @@ pub const WorldDataService = struct {
         const retry = if (isRetryableReadFailure(failure)) persistence.now(self.io) + tree_growth_retry_ns else null;
         const growth = &self.worker_state.tree_growth;
         growth.failRead(id, failure, retry, new_completion);
-        if (retry == null) if (self.tree_growth_pressure_owner) |owner| {
-            if (growth.waitingChunk(owner) == id) self.releaseTreeReadPressure(owner);
+        const owner = self.tree_growth_pressure_owner orelse return;
+        if (growth.waitingChunk(owner.tree) != id) return;
+        if (@import("builtin").is_test) if (self.test_tree_read_fault.load(.acquire)) |fault| {
+            if (fault.chunk == id) if (growth.nextReadRetry()) |peer| {
+                if (peer.id != id and peer.failure == error.OutOfMemory) fault.observed_waiting_peer = true;
+            };
         };
+        const working_set = growth.waitingTree(owner.tree).?.working_set;
+        const made_progress = working_set != owner.working_set and (working_set & owner.working_set) == owner.working_set;
+        // Retain priority only while recovering progressively more of the
+        // working set from memory pressure. A different failure or another
+        // OOM at the same point gives competing trees a turn.
+        if (failure != error.OutOfMemory or !made_progress) self.releaseTreeReadPressure(owner.tree);
     }
 
     fn nextTreeReadRetry(self: *const WorldDataService) ?tree_growth.ReadRetry {
         const growth = &self.worker_state.tree_growth;
-        if (self.tree_growth_pressure_owner) |owner| return growth.readRetryFor(owner);
+        if (self.tree_growth_pressure_owner) |owner| return growth.readRetryFor(owner.tree);
         return growth.nextReadRetry();
     }
 
     fn releaseTreeReadPressure(self: *WorldDataService, tree: tree_growth.Id) void {
-        if (self.tree_growth_pressure_owner != tree) return;
+        const owner = self.tree_growth_pressure_owner orelse return;
+        if (owner.tree != tree) return;
         self.tree_growth_pressure_owner = null;
         self.worker_state.tree_growth.notify(.read_pressure);
     }
@@ -13232,10 +13250,10 @@ pub const WorldDataService = struct {
             const retry = self.nextTreeReadRetry() orelse break;
             if (retry.at > at) break;
             if (retry.failure == error.OutOfMemory) {
-                const waiting = if (self.tree_growth_pressure_owner) |owner| growth.waitingTree(owner).? else growth.waitingForChunk(retry.id).?;
+                const waiting = if (self.tree_growth_pressure_owner) |owner| growth.waitingTree(owner.tree).? else growth.waitingForChunk(retry.id).?;
                 var reads = TreeGrowthReads.init(waiting.tree.instance.root);
                 reads.chunks = waiting.working_set;
-                self.tree_growth_pressure_owner = waiting.tree.instance.lifetime;
+                self.tree_growth_pressure_owner = .{ .tree = waiting.tree.instance.lifetime, .working_set = waiting.working_set };
                 if (self.reclaimTreeGrowthImages(reads) == 0) self.releaseTreeReadPressure(waiting.tree.instance.lifetime);
             }
             if (self.read_failed.get(retry.id)) |failure| if (failure == retry.failure) {
@@ -13334,6 +13352,9 @@ pub const WorldDataService = struct {
         }
     }
     fn readPersisted(self: *WorldDataService, read: *const storage.BaseRead) !WorldChunk {
+        if (@import("builtin").is_test) if (self.test_tree_read_fault.load(.acquire)) |fault| {
+            if (read.id == fault.chunk and fault.reads.fetchAdd(1, .monotonic) != 0) return fault.failure;
+        };
         const encoded = try read.read(self.allocator);
         defer self.allocator.free(encoded);
         var decoded = try read.codec.decode(self.allocator, read.world_uuid, encoded);
@@ -13426,7 +13447,7 @@ pub const WorldDataService = struct {
         }
         self.read_discovered = true;
         if (self.processing_tree_growth) |tree| if (self.tree_growth_pressure_owner) |owner| {
-            if (owner != tree) {
+            if (owner.tree != tree) {
                 self.blocked_dependency_error = error.TreeGrowthReadPressure;
                 self.blocked_dependency_id = id;
                 return false;
@@ -18754,11 +18775,12 @@ test "tree growth worker survives cold reads, a saved wait and seam crown reload
     try step.invoke(f.service);
 }
 
-test "tree growth worker reclaims observerless clean reads under live-memory pressure" {
+fn exerciseTreeGrowthReadPressure(failure: ?anyerror) !void {
     const Probe = struct {
         const roots = [_][3]u32{ .{ 15, 31, 65 }, .{ 47, 31, 65 } };
         const due: world_clock.Time = .{ .milliseconds = tree_growth.Stage.sapling.durationMs() };
         action: enum { seed, preload_roots, wait_for_growth },
+        fault: ?*WorldDataService.TreeReadFault = null,
         done: bool = false,
         result: anyerror!void = {},
 
@@ -18803,6 +18825,19 @@ test "tree growth worker reclaims observerless clean reads under live-memory pre
                     if (self.done) try std.testing.expectEqual(roots.len, state.modified_chunks.count());
                 },
                 .wait_for_growth => {
+                    if (self.fault) |fault| {
+                        const reported = state.tree_growth.chunkFailure(fault.chunk) orelse return;
+                        self.done = state.tree_growth.at(roots[1]).?.waiting and fault.reads.load(.monotonic) >= 3 and reported == fault.failure;
+                        if (self.done) {
+                            try std.testing.expect(fault.observed_waiting_peer);
+                            try std.testing.expect(service.budget.?.stats().rejections >= 2);
+                            try std.testing.expect(!state.tree_growth.at(roots[0]).?.waiting);
+                            try std.testing.expectEqual(0, service.clients.items.len);
+                            try std.testing.expectEqual(null, service.tree_growth_pressure_owner);
+                            try std.testing.expectEqual(null, service.non_quarry_work_error_name);
+                        }
+                        return;
+                    }
                     self.done = for (roots) |root| {
                         if (!state.tree_growth.at(root).?.waiting) break false;
                     } else true;
@@ -18833,14 +18868,29 @@ test "tree growth worker reclaims observerless clean reads under live-memory pre
         if (!probe.done) try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     try std.testing.expect(probe.done);
+    var fault: WorldDataService.TreeReadFault = undefined;
+    if (failure) |reason| {
+        const crown, _ = world_module.splitBlockCoords(.{ Probe.roots[0][0], CHUNK_SIZE, Probe.roots[0][2] });
+        fault = .{ .chunk = f.layout.encodeChunkCoords(crown), .failure = reason };
+        f.service.test_tree_read_fault.store(&fault, .release);
+    }
     try f.service.advanceTo(Probe.due);
-    probe = .{ .action = .wait_for_growth };
+    probe = .{ .action = .wait_for_growth, .fault = if (failure != null) &fault else null };
     const deadline = persistence.now(std.testing.io) + 10 * std.time.ns_per_s;
     while (!probe.done and persistence.now(std.testing.io) < deadline) {
         try probe.invoke(f.service);
         if (!probe.done) try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     try std.testing.expect(probe.done);
+}
+
+test "tree growth worker reclaims observerless clean reads under live-memory pressure" {
+    try exerciseTreeGrowthReadPressure(null);
+}
+
+test "tree growth worker yields pressure priority after IO failure or repeated OOM without progress" {
+    try exerciseTreeGrowthReadPressure(error.Io);
+    try exerciseTreeGrowthReadPressure(error.OutOfMemory);
 }
 
 test "tree growth worker bounds due and wake work across clock jumps and body replacement" {
