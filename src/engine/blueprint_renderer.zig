@@ -11,6 +11,7 @@ const wgpu = zgpu.wgpu;
 const camera_depth = @import("camera_depth.zig");
 const zmath = @import("zmath");
 const Camera = @import("camera.zig").Camera;
+const Frustum = @import("frustum.zig").Frustum;
 const BlockType = @import("voxel/voxel_chunk.zig").BlockType;
 const chunks = @import("chunk_utils.zig");
 const shader = (if (WorldLayout.wrap_x) "const BLUEPRINT_WRAP_X = true;\n" else "const BLUEPRINT_WRAP_X = false;\n") ++ @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/color_space.wgsl") ++ @embedFile("shaders/voxel/material_color.wgsl") ++ @embedFile("shaders/blueprint.wgsl");
@@ -18,6 +19,9 @@ pub const capacity = 1_100_000;
 pub const frame_instance_count: u32 = 12;
 pub const coverage_frame_max_instances: u32 = 16;
 pub const FrameDraw = struct { start: u32, count: u32 };
+pub const FrameStyle = enum(u32) { yellow = 1, green = 3, gray = 4, draft = 5 };
+pub const lumberjack_max_instances = 4;
+const frame_thickness: f32 = 0.035;
 pub const Cell = @Vector(3, i64);
 pub const ChunkId = chunks.ChunkId;
 pub const miniature_chunk_capacity = 4096;
@@ -57,15 +61,58 @@ pub fn blockInstance(camera: *const Camera, cell: Cell, material: BlockType, min
     const position = relativePosition(camera, cell) + @as(@Vector(3, f32), @splat((1 - scale) / 2));
     return .{ .position = .{ position[0], position[1], position[2], 0 }, .scale = .{ scale, scale, scale, 0 }, .material = .{ @backingInt(material), if (invalid) 2 else 0, 0, 0 } };
 }
-pub fn appendFrame(list: *std.ArrayList(Instance), allocator: std.mem.Allocator, camera: *const Camera, minimum: Cell, size: [3]u32) !void {
+fn frameBase(camera: *const Camera, minimum: Cell, size: [3]u32) @Vector(3, f32) {
     // Pick one periodic image from the middle cell, rather than a potentially
     // distant minimum corner. Keep the twelve rails continuous. Reuse the one
     // existing coordinate conversion; the nonwrapping offset compiles to zero.
     const center_offset: i64 = if (WorldLayout.wrap_x) size[0] / 2 else 0;
-    const base = relativePosition(camera, minimum + Cell{ center_offset, 0, 0 }) -
+    return relativePosition(camera, minimum + Cell{ center_offset, 0, 0 }) -
         @Vector(3, f32){ @floatFromInt(center_offset), 0, 0 };
+}
+
+pub fn appendFrame(list: *std.ArrayList(Instance), allocator: std.mem.Allocator, camera: *const Camera, minimum: Cell, size: [3]u32) !void {
+    try appendStyledFrame(list, allocator, camera, minimum, size, .yellow);
+}
+
+pub fn appendStyledFrame(list: *std.ArrayList(Instance), allocator: std.mem.Allocator, camera: *const Camera, minimum: Cell, size: [3]u32, style: FrameStyle) !void {
     try list.ensureUnusedCapacity(allocator, frame_instance_count);
-    appendFrameRails(list, base, @floatFromInt(@as(@Vector(3, u32), size)), 0.035, .both);
+    appendFrameRails(list, frameBase(camera, minimum, size), @floatFromInt(@as(@Vector(3, u32), size)), frame_thickness, .both, style);
+}
+
+pub fn frameVisible(camera: *const Camera, frustum: *const Frustum, minimum: Cell, size: [3]u32, range: f32) bool {
+    const base = frameBase(camera, minimum, size);
+    const padding: @Vector(3, f32) = @splat(frame_thickness / 2);
+    return boxVisible(camera, frustum, base - padding, base + @as(@Vector(3, f32), @floatFromInt(@as(@Vector(3, u32), size))) + padding, range);
+}
+
+fn boxVisible(camera: *const Camera, frustum: *const Frustum, lo: @Vector(3, f32), hi: @Vector(3, f32), range: f32) bool {
+    const eye = camera.getLocalPosition();
+    const distance = @max(lo - @Vector(3, f32){ eye[0], eye[1], eye[2] }, @Vector(3, f32){ eye[0], eye[1], eye[2] } - hi);
+    if (@reduce(.Max, distance) > range) return false;
+    return frustum.classify(.{ lo[0], lo[1], lo[2], 1 }, .{ hi[0], hi[1], hi[2], 1 }) != .outside;
+}
+
+/// Stationary worker marker beside the paid root, with a vertical progress
+/// gauge readable from any side. These cubes use ordinary depth testing.
+pub fn appendLumberjack(list: *std.ArrayList(Instance), allocator: std.mem.Allocator, camera: *const Camera, frustum: *const Frustum, root: Cell, progress: f32, range: f32) !void {
+    const base = relativePosition(camera, root);
+    const eye = camera.getLocalPosition();
+    const side: f32 = if (eye[0] < base[0] + 0.5) -0.3 else 1;
+    const worker = base + @Vector(3, f32){ side, 0.29, 0 };
+    const gauge = worker + @Vector(3, f32){ 0.07, -0.27, 0.14 };
+    if (!boxVisible(camera, frustum, gauge - @Vector(3, f32){ 0, 0, 0.14 }, worker + @Vector(3, f32){ 0.30, 0.42, 1.05 }, range)) return;
+    try list.ensureUnusedCapacity(allocator, lumberjack_max_instances);
+    list.appendAssumeCapacity(coloredPrism(worker, .{ 0.30, 0.42, 0.75 }, 6));
+    list.appendAssumeCapacity(coloredPrism(worker + @Vector(3, f32){ 0.03, 0.09, 0.75 }, .{ 0.24, 0.24, 0.30 }, 7));
+    list.appendAssumeCapacity(coloredPrism(gauge, .{ 0.16, 0.16, 0.80 }, 8));
+    if (progress > 0) {
+        const fill_base = gauge - @Vector(3, f32){ 0.008, 0.008, 0.001 };
+        list.appendAssumeCapacity(coloredPrism(fill_base, .{ 0.176, 0.176, 0.80 * progress }, 9));
+    }
+}
+
+fn coloredPrism(base: @Vector(3, f32), size: @Vector(3, f32), mode: u32) Instance {
+    return .{ .position = .{ base[0], base[1], base[2], 0 }, .scale = .{ size[0], size[1], size[2], 0 }, .material = .{ 1, mode, 0, 0 } };
 }
 
 /// Draw a continuous boundary in half-metres. A full-width cylinder has
@@ -90,7 +137,7 @@ pub fn appendCoverageFrame(list: *std.ArrayList(Instance), allocator: std.mem.Al
         if (extent[0] == period) {
             try list.ensureUnusedCapacity(allocator, 4);
             base[0] = half[0] * @as(f32, @floatFromInt(first_x));
-            appendFrameRails(list, base, size, thickness, .none);
+            appendFrameRails(list, base, size, thickness, .none, .yellow);
         } else {
             const offset = @mod(minimum[0] - image_min, period);
             base[0] = half[0] * @as(f32, @floatFromInt(first_x + offset));
@@ -98,25 +145,25 @@ pub fn appendCoverageFrame(list: *std.ArrayList(Instance), allocator: std.mem.Al
             if (overflow > 0) {
                 try list.ensureUnusedCapacity(allocator, coverage_frame_max_instances);
                 size[0] = half[0] * @as(f32, @floatFromInt(period - offset));
-                appendFrameRails(list, base, size, thickness, .first);
+                appendFrameRails(list, base, size, thickness, .first, .yellow);
                 base[0] = half[0] * @as(f32, @floatFromInt(first_x));
                 size[0] = half[0] * @as(f32, @floatFromInt(overflow));
-                appendFrameRails(list, base, size, thickness, .last);
+                appendFrameRails(list, base, size, thickness, .last, .yellow);
             } else {
                 try list.ensureUnusedCapacity(allocator, frame_instance_count);
-                appendFrameRails(list, base, size, thickness, .both);
+                appendFrameRails(list, base, size, thickness, .both, .yellow);
             }
         }
     } else {
         try list.ensureUnusedCapacity(allocator, frame_instance_count);
-        appendFrameRails(list, base, size, thickness, .both);
+        appendFrameRails(list, base, size, thickness, .both, .yellow);
     }
     return .{ .start = start, .count = @as(u32, @intCast(list.items.len)) - start };
 }
 
 const EndCaps = enum { both, first, last, none };
 
-fn appendFrameRails(list: *std.ArrayList(Instance), base: @Vector(3, f32), size: @Vector(3, f32), thickness: f32, caps: EndCaps) void {
+fn appendFrameRails(list: *std.ArrayList(Instance), base: @Vector(3, f32), size: @Vector(3, f32), thickness: f32, caps: EndCaps, style: FrameStyle) void {
     inline for (0..3) |axis| {
         const other_a = (axis + 1) % 3;
         const other_b = (axis + 2) % 3;
@@ -130,7 +177,7 @@ fn appendFrameRails(list: *std.ArrayList(Instance), base: @Vector(3, f32), size:
             position[other_b] += if ((corner & 2) != 0) size[other_b] else 0;
             var scale: [4]f32 = .{ thickness, thickness, thickness, 0 };
             scale[axis] = size[axis] + thickness;
-            list.appendAssumeCapacity(.{ .position = .{ position[0], position[1], position[2], 0 }, .scale = scale, .material = .{ 1, 1, 0, 0 } });
+            list.appendAssumeCapacity(.{ .position = .{ position[0], position[1], position[2], 0 }, .scale = scale, .material = .{ 1, @backingInt(style), 0, 0 } });
         }
     }
 }
@@ -497,11 +544,19 @@ pub const Renderer = struct {
 
     /// The optional frame selects the rails that also show through terrain.
     pub fn drawWithFrame(self: *Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, atlas: wgpu.BindGroup, camera: *const Camera, instances: []const Instance, frame: ?FrameDraw, allocator: std.mem.Allocator, preview: ?Preview) PreviewError!void {
+        return self.drawWithFrames(gctx, pass, atlas, camera, instances, &.{frame}, allocator, preview);
+    }
+
+    /// Draw disjoint batches of through-terrain rails from one instance upload.
+    pub fn drawWithFrames(self: *Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, atlas: wgpu.BindGroup, camera: *const Camera, instances: []const Instance, frames: []const ?FrameDraw, allocator: std.mem.Allocator, preview: ?Preview) PreviewError!void {
         std.debug.assert(instances.len <= capacity);
-        if (frame) |selected| {
+        for (frames) |frame| if (frame) |selected| {
             std.debug.assert(@as(usize, selected.start) + selected.count <= instances.len);
-            for (instances[selected.start..][0..selected.count]) |rail| std.debug.assert(rail.material[1] == 1);
-        }
+            for (instances[selected.start..][0..selected.count]) |rail| {
+                const mode = rail.material[1];
+                std.debug.assert(mode == 1 or (mode >= 3 and mode <= 5));
+            }
+        };
         // Clear stale sources before drawing even when this replacement fails.
         // Dynamic miniatures/rails still render before surfacing a preview error.
         var preview_error: ?PreviewError = null;
@@ -528,10 +583,10 @@ pub const Renderer = struct {
             gctx.queue.writeBuffer(gctx.lookupResource(self.instances).?, 0, Instance, instances);
             pass.setBindGroup(0, gctx.lookupResource(self.binding).?, null);
             pass.setBindGroup(1, atlas, null);
-            if (frame) |selected| {
+            for (frames) |frame| if (frame) |selected| {
                 pass.setPipeline(gctx.lookupResource(self.occluded_pipeline).?);
                 pass.draw(36, selected.count, 0, selected.start);
-            }
+            };
             pass.setPipeline(gctx.lookupResource(self.pipeline).?);
             pass.draw(36, @intCast(instances.len), 0, 0);
         }

@@ -195,8 +195,8 @@ const Game = struct {
     quarry_management_open: bool = false,
     quarry_mode_pending: ?struct { request_id: u64, id: u64 } = null,
     construction_cache: construction_client.Cache = .{},
-    /// Regional task data for cargo presentation; terrain interest owns its
-    /// lifetime; accepted schedules and committed outcomes remain value replicas.
+    /// Terrain interest owns the lifetime of regional replicas for tasks and
+    /// cutting orders. The service owns their schedules, counts and outcomes.
     regional_jobs: regional_job_client.Cache = .{},
     cargo_clock: cargo_presentation.Clock = .{},
     cargo_renderer: ?cargo_renderer.Renderer = null,
@@ -223,6 +223,8 @@ const Game = struct {
     blueprint_render_preview: ?blueprint_renderer.Preview = null,
     blueprint_selection_frame_start: ?u32 = null,
     food_coverage_frame: ?blueprint_renderer.FrameDraw = null,
+    confirmed_work_frames: ?blueprint_renderer.FrameDraw = null,
+    visible_quarry_frames: std.AutoHashMapUnmanaged(u64, void) = .empty,
     blueprint_visible_chunks: std.ArrayList(u32) = .empty,
     blueprint_visible_miniatures: u32 = 0,
     miniature_cells: std.ArrayList(blueprint_renderer.MiniatureCell) = .empty,
@@ -2312,6 +2314,7 @@ const Game = struct {
     fn buildBlueprintRenderInstances(game: *Game) void {
         game.blueprint_selection_frame_start = null;
         game.food_coverage_frame = null;
+        game.confirmed_work_frames = null;
         game.blueprint_render_preview = null;
         const list = &game.blueprint_render_instances;
         list.clearRetainingCapacity();
@@ -2327,13 +2330,16 @@ const Game = struct {
                 game.blueprint_visible_miniatures += renderer.miniatureChunkCount(id);
             }
         }
-        const dynamic_capacity = @as(usize, blueprint_renderer.capacity) -| game.blueprint_visible_miniatures;
-        game.appendSiteFrames(scene.camera, dynamic_capacity) catch return game.blueprintRenderLimit();
         const extraction = &game.extraction_draft;
-        if (extraction.active()) {
-            const frame = extraction.bounds orelse if (extraction.target) |target| @as(extraction_zone.Bounds, .{ .min = target, .size = .{ 1, 1, 1 } }) else return;
+        const anchor_frame: ?extraction_zone.Bounds = if (extraction.target) |target| .{ .min = target, .size = .{ 1, 1, 1 } } else null;
+        const draft_frame = if (extraction.active()) extraction.bounds orelse anchor_frame else null;
+        const reserve_draft = if (draft_frame != null or game.blueprint_tool.mode == .capture) blueprint_renderer.frame_instance_count else 0;
+        const total_capacity: usize = blueprint_renderer.capacity;
+        const dynamic_capacity = @max(reserve_draft, total_capacity -| game.blueprint_visible_miniatures);
+        game.appendSiteFrames(scene.camera, dynamic_capacity -| reserve_draft) catch game.blueprintRenderLimit();
+        if (draft_frame) |frame| {
             if (list.items.len + blueprint_renderer.frame_instance_count > dynamic_capacity) return game.showExtractionStatus("The extraction frame exceeds the rendering budget.");
-            blueprint_renderer.appendFrame(list, game.allocator, scene.camera, .{ frame.min[0], frame.min[1], frame.min[2] }, frame.size) catch return game.showExtractionStatus("Could not draw the extraction frame.");
+            blueprint_renderer.appendStyledFrame(list, game.allocator, scene.camera, .{ frame.min[0], frame.min[1], frame.min[2] }, frame.size, .draft) catch return game.showExtractionStatus("Could not draw the extraction frame.");
             game.blueprint_selection_frame_start = @intCast(list.items.len - blueprint_renderer.frame_instance_count);
         }
         if (game.blueprint_tool.mode == .capture) {
@@ -2384,11 +2390,57 @@ const Game = struct {
                 .rotation = preview.rotation,
             };
         };
-        if (game.foodCoverageShape()) |shape| {
-            if (list.items.len + blueprint_renderer.coverage_frame_max_instances > dynamic_capacity) return game.blueprintRenderLimit();
+        const coverage = game.foodCoverageShape();
+        const preview_count = if (game.blueprint_render_preview) |preview| if (preview.origin != null) preview.target_count else 0 else 0;
+        const coverage_reserve = if (coverage != null) blueprint_renderer.coverage_frame_max_instances else 0;
+        // Preserve the draft and visible work indicators under miniature pressure.
+        // The miniature draw uses only the capacity left after these batches.
+        game.appendConfirmedWork(scene.camera, total_capacity -| preview_count -| coverage_reserve) catch game.blueprintRenderLimit();
+        if (coverage) |shape| {
+            if (list.items.len + preview_count + blueprint_renderer.coverage_frame_max_instances > total_capacity) return game.blueprintRenderLimit();
             game.food_coverage_frame = blueprint_renderer.appendCoverageFrame(list, game.allocator, scene.camera, shape.min, shape.max) catch return game.blueprintRenderLimit();
         }
     }
+    fn appendConfirmedWork(game: *Game, camera: *const Camera, capacity: usize) !void {
+        const list = &game.blueprint_render_instances;
+        const start: u32 = @intCast(list.items.len);
+        const frustum = @import("engine").frustum.Frustum.init(camera.clip_from_world_chunked);
+        const range: f32 = @floatFromInt((game.render_radius + 1) * @import("engine").chunk_utils.CHUNK_SIZE);
+        {
+            defer if (list.items.len > start) {
+                game.confirmed_work_frames = .{ .start = start, .count = @as(u32, @intCast(list.items.len)) - start };
+            };
+            const seen = &game.visible_quarry_frames;
+            seen.clearRetainingCapacity();
+            var chunks = game.world.?.extraction_claims.valueIterator();
+            while (chunks.next()) |records| for (records.*) |quarry| {
+                if (list.items.len + blueprint_renderer.frame_instance_count > capacity) return error.FrameCapacityExceeded;
+                if (seen.contains(quarry.id)) continue;
+                const min = quarry.bounds.min;
+                if (!blueprint_renderer.frameVisible(camera, &frustum, .{ min[0], min[1], min[2] }, quarry.bounds.size, range)) continue;
+                try seen.put(game.allocator, quarry.id, {});
+                try blueprint_renderer.appendStyledFrame(list, game.allocator, camera, .{ min[0], min[1], min[2] }, quarry.bounds.size, if (quarry.enabled) .yellow else .gray);
+            };
+            var jobs = game.regional_jobs.jobs.valueIterator();
+            while (jobs.next()) |entry| {
+                if (entry.record.work != .cut_order) continue;
+                if (list.items.len + blueprint_renderer.frame_instance_count > capacity) return error.FrameCapacityExceeded;
+                const order = entry.record.work.cut_order;
+                const min = order.bounds.min;
+                if (!blueprint_renderer.frameVisible(camera, &frustum, .{ min[0], min[1], min[2] }, order.bounds.size, range)) continue;
+                try blueprint_renderer.appendStyledFrame(list, game.allocator, camera, .{ min[0], min[1], min[2] }, order.bounds.size, if (order.stopped) .gray else .green);
+            }
+        }
+        const time = game.cargo_clock.sample(game.engine.real_time, game.engine.paused) orelse return;
+        var jobs = game.regional_jobs.jobs.valueIterator();
+        while (jobs.next()) |entry| {
+            if (entry.record.work != .lumberjack) continue;
+            if (list.items.len + blueprint_renderer.lumberjack_max_instances > capacity) return error.FrameCapacityExceeded;
+            const worker = entry.record.work.lumberjack;
+            try blueprint_renderer.appendLumberjack(list, game.allocator, camera, &frustum, .{ worker.root[0], worker.root[1], worker.root[2] }, worker.progressAt(time), range);
+        }
+    }
+
     fn blueprintRenderLimit(game: *Game) void {
         game.blueprint_tool.error_message = "Visible blueprints exceed the rendering resource budget; some previews are unavailable.";
     }
@@ -2620,6 +2672,7 @@ const Game = struct {
         game.extraction_results.deinit(game.allocator);
         game.hand_craft_results.deinit(game.allocator);
         game.blueprint_render_instances.deinit(game.allocator);
+        game.visible_quarry_frames.deinit(game.allocator);
         game.deinitMiniatureState();
         if (game.blueprint_renderer) |renderer| renderer.deinit(game.engine.gctx);
         if (game.cargo_renderer) |renderer| renderer.deinit(game.engine.gctx);
@@ -5054,8 +5107,8 @@ fn onRenderWorldOverlay3D(engine: *Engine, pass: wgpu.RenderPassEncoder, game_op
         renderer.draw(engine.gctx, pass, engine.bind_group_minecraft_texture.wgpu_bind_group, scene.camera, game.cargo_render_instances.items) catch game.cargoRenderLimit();
     };
     if (game.blueprint_renderer) |*renderer| if (engine.active_scene) |scene| {
-        const frame: ?blueprint_renderer.FrameDraw = if (game.food_coverage_frame) |coverage| coverage else if (game.blueprint_selection_frame_start) |start| .{ .start = start, .count = blueprint_renderer.frame_instance_count } else null;
-        renderer.drawWithFrame(engine.gctx, pass, engine.bind_group_minecraft_texture.wgpu_bind_group, scene.camera, game.blueprint_render_instances.items, frame, game.allocator, game.blueprint_render_preview) catch game.blueprintRenderLimit();
+        const selection: ?blueprint_renderer.FrameDraw = if (game.blueprint_selection_frame_start) |start| .{ .start = start, .count = blueprint_renderer.frame_instance_count } else null;
+        renderer.drawWithFrames(engine.gctx, pass, engine.bind_group_minecraft_texture.wgpu_bind_group, scene.camera, game.blueprint_render_instances.items, &.{ game.confirmed_work_frames, selection, game.food_coverage_frame }, game.allocator, game.blueprint_render_preview) catch game.blueprintRenderLimit();
         const preview_count = if (game.blueprint_render_preview) |preview| (if (preview.origin != null) preview.target_count else @as(u32, 0)) else @as(u32, 0);
         renderer.drawMiniatures(engine.gctx, pass, engine.bind_group_minecraft_texture.wgpu_bind_group, scene.camera, game.blueprint_visible_chunks.items, @intCast(@as(usize, blueprint_renderer.capacity) -| game.blueprint_render_instances.items.len -| preview_count)) catch game.blueprintRenderLimit();
     };
@@ -9004,6 +9057,7 @@ const StreamingTest = struct {
         self.game.hand_craft_results.deinit(allocator);
         self.game.regional_jobs.deinit(allocator);
         self.game.blueprint_render_instances.deinit(allocator);
+        self.game.visible_quarry_frames.deinit(allocator);
         self.game.deinitMiniatureState();
         self.input.pressed_keys.deinit();
         self.input.release_queue.deinit();
@@ -11365,6 +11419,125 @@ test "quick blueprint key and mouse presses survive release before the next fram
     try std.testing.expect(!game.blueprint_tool.press.mouse_down);
     game.discardBlueprintDraft();
     try std.testing.expectEqual(null, game.blueprint_tool.press.requested);
+}
+
+test "work frames draw ordinary quarry and wrapped cut bounds alongside the active draft" {
+    const a = std.testing.allocator;
+    const stream = regional_job_client.stream;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 8, 8, 8 } });
+    var fixture: StreamingTest = .{};
+    fixture.initWithLayout(&layout);
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const world = &game.world.?;
+    const camera = &fixture.camera;
+    camera.updatePosition(.{ -127.5, 0.5, 0.5 });
+    camera.clip_from_world_chunked = zmath.identity();
+    camera.clip_from_world_chunked[0][0] = 0.15;
+    camera.clip_from_world_chunked[1] = .{ 0, 0.02, 0.01, 0 };
+    camera.clip_from_world_chunked[2] = .{ 0, 0.12, 0, 0 };
+    camera.clip_from_world_chunked[3] = .{ 0, 0, 0.5, 1 };
+    const clip = camera.clip_from_world_chunked;
+    const quarry: extraction_stream.Record = .{ .id = 1, .bounds = .{ .min = .{ 4, 136, 128 }, .size = .{ 2, 2, 2 } } };
+    const coords: ChunkCoords = .{ 0, 4, 4 };
+    const region = layout.encodeChunkCoords(coords);
+    const duplicate = layout.encodeChunkCoords(.{ 7, 4, 4 });
+    // Permanent quarry metadata with no extraction cells, as for exhaustion.
+    try world.installExtractionClaims(region, &.{quarry});
+    try world.installExtractionClaims(duplicate, &.{quarry});
+    const target: [3]u32 = .{ 0, 132, 128 };
+    try world.insertChunk(coords, WorldChunk.initEmpty());
+    world.setBlockUnchecked(target, .stone);
+    const hit_before = game.blockHitInReach() orelse return error.MissingBlockHit;
+    try std.testing.expectEqual(target, hit_before.block);
+    const cut_box: extraction_zone.Bounds = .{ .min = .{ 254, 129, 64 }, .size = .{ 5, 4, 128 } };
+    const order: world_data_service.tree_cut_orders.Order = .{
+        .id = 1,
+        .selection = .{ .bounds = cut_box, .first = .{ 254, 129 } },
+        .targets = &.{},
+        .limit = 2,
+        .pending = 1,
+        .active = 1,
+        .food_waiters = 1,
+    };
+    const root: [3]u32 = .{ 1, 132, 128 };
+    const paid: world_data_service.tree_cut_orders.PaidCut = .{
+        .ref = .{ .order = 1, .rank = 0 },
+        .instance = .{ .root = root, .lifetime = 1 },
+        .timing = try .at(.{}),
+    };
+    var index: stream.Index = .{};
+    defer index.deinit(a);
+    try index.watch(a, region);
+    try index.upsertCutOrder(a, &layout, .fromCutOrder(7, order));
+    try index.upsertFlight(a, &layout, .fromLumberjack(7, paid));
+    const Feed = struct {
+        fn send(g: *Game, from: *const stream.Index, key: u32, token: u64, cursor: *stream.Cursor) !void {
+            var package: world_data_service.ResponsePackage = .{
+                .world_session = 7,
+                .regional_time = .{ .time = .{ .milliseconds = 15_000 }, .paused = true },
+            };
+            defer package.deinit(g.allocator);
+            const update = try from.publication(g.allocator, key, token, cursor.*);
+            package.regional_jobs.append(g.allocator, update) catch |err| {
+                update.deinit(g.allocator);
+                return err;
+            };
+            cursor.* = update.cursor;
+            try std.testing.expect(g.applyPackage(&package));
+        }
+    };
+    try fixture.subscribe(coords, 7, .blocks);
+    const stamp: construction_stream.GeometryStamp = .{ .subscription_id = 7, .composition_revision = 1 };
+    try std.testing.expect(try game.construction_cache.installChunk(a, region, stamp, .{ .revision = 1 }));
+    var cursor: stream.Cursor = .{};
+    try Feed.send(game, &index, region, 7, &cursor);
+    game.buildBlueprintRenderInstances();
+    const rail_count = blueprint_renderer.frame_instance_count;
+    try std.testing.expectEqual(blueprint_renderer.FrameDraw{ .start = 0, .count = 2 * rail_count }, game.confirmed_work_frames.?);
+    const instances = game.blueprint_render_instances.items;
+    try std.testing.expectEqual(@backingInt(blueprint_renderer.FrameStyle.yellow), instances[0].material[1]);
+    try std.testing.expectEqual(@backingInt(blueprint_renderer.FrameStyle.green), instances[rail_count].material[1]);
+    try std.testing.expectApproxEqAbs(@as(f32, -2), instances[rail_count].position[0], 0.05);
+    try std.testing.expectApproxEqAbs(@as(f32, 128), instances[2 * rail_count - 1].scale[2], 0.05);
+    try std.testing.expectEqual(2 * rail_count + blueprint_renderer.lumberjack_max_instances, instances.len);
+    try std.testing.expectEqual(@as(?block_targeting.Hit, hit_before), game.blockHitInReach());
+    const frustum = @import("engine").frustum.Frustum.init(camera.clip_from_world_chunked);
+    try std.testing.expect(!blueprint_renderer.frameVisible(camera, &frustum, .{ 4, 136, 128 }, quarry.bounds.size, 1));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.4), instances[instances.len - 1].scale[2], 0.001);
+
+    game.extraction_draft.stage = .ready;
+    game.extraction_draft.bounds = .{ .min = .{ 1, 132, 129 }, .size = .{ 1, 1, 1 } };
+    game.buildBlueprintRenderInstances();
+    try std.testing.expectEqual(@as(?u32, 0), game.blueprint_selection_frame_start);
+    try std.testing.expectEqual(@backingInt(blueprint_renderer.FrameStyle.draft), game.blueprint_render_instances.items[0].material[1]);
+    try std.testing.expectEqual(blueprint_renderer.FrameDraw{ .start = rail_count, .count = 2 * rail_count }, game.confirmed_work_frames.?);
+
+    var stopped = order;
+    stopped.mode = .stopped;
+    try index.upsertCutOrder(a, &layout, .fromCutOrder(7, stopped));
+    var stopped_quarry = quarry;
+    stopped_quarry.enabled = false;
+    stopped_quarry.mode_revision += 1;
+    world.acceptQuarryRecord(stopped_quarry);
+    try Feed.send(game, &index, region, 7, &cursor);
+    game.extraction_draft.leave();
+    game.buildBlueprintRenderInstances();
+    try std.testing.expectEqual(2 * rail_count, game.confirmed_work_frames.?.count);
+    for (game.blueprint_render_instances.items[0 .. 2 * rail_count]) |rail| {
+        try std.testing.expectEqual(@backingInt(blueprint_renderer.FrameStyle.gray), rail.material[1]);
+    }
+    camera.clip_from_world_chunked[3][0] = -100;
+    game.buildBlueprintRenderInstances();
+    try std.testing.expectEqual(null, game.confirmed_work_frames);
+    try std.testing.expectEqual(@as(usize, 0), game.blueprint_render_instances.items.len);
+
+    camera.clip_from_world_chunked = clip;
+    try index.cancelCutOrder(a, .{ .world_session = 7, .id = 1, .kind = .cut_order });
+    try Feed.send(game, &index, region, 7, &cursor);
+    game.buildBlueprintRenderInstances();
+    try std.testing.expectEqual(rail_count, game.confirmed_work_frames.?.count);
+    try std.testing.expectEqual(rail_count + blueprint_renderer.lumberjack_max_instances, game.blueprint_render_instances.items.len);
 }
 
 test "extraction draft targets the surface, keeps anchor height, and renders buried depth" {

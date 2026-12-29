@@ -85,6 +85,7 @@ pub fn positionAt(record: stream.Record, world_size: [3]u32, time: Time) ?[3]f64
             if (record.status != .hauling) return null;
             break :blk .{ job.extraction_due_ms, job.arrival_due_ms };
         },
+        .cut_order, .lumberjack => return null,
         .construction => |job| if (record.status == .accepted) .{ job.dispatch_ms, job.arrival_ms } else return null,
         .workbench_haul, .direct_workbench_haul, .log_pile_haul => |job| if (record.status == .accepted) .{ job.dispatch_ms, job.arrival_ms } else return null,
         .warehouse_haul, .food_haul => |job| blk: {

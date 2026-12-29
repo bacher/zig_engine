@@ -1738,6 +1738,7 @@ pub const WorldDataService = struct {
     log_pile_retry_deadline: ?i96 = null,
     processing_log_pile: bool = false,
     food_availability: food_availability.State = .{},
+    cut_food_publications: std.AutoArrayHashMapUnmanaged(tree_cut_orders.Id, void) = .empty,
     food_turns: food_turns.State = .{},
     food_admitted: ?FoodWork = null,
     collecting_food_offers: bool = false,
@@ -2642,6 +2643,7 @@ pub const WorldDataService = struct {
         self.warehouse_haul_opportunities.deinit(self.allocator);
         self.stock_turns.deinit(self.allocator);
         self.food_availability.deinit(self.worker_state.liveAllocator(self.allocator));
+        self.cut_food_publications.deinit(self.allocator);
         self.food_turns.deinit(self.worker_state.liveAllocator(self.allocator));
         self.provider_arrival_queries.deinit(self.allocator);
         self.quarry_arrival_queries.deinit(self.allocator);
@@ -2768,6 +2770,8 @@ pub const WorldDataService = struct {
     }
 
     fn flushPackages(self: *WorldDataService) void {
+        for (self.cut_food_publications.keys()) |id| self.observeCutOrder(id);
+        self.cut_food_publications.clearRetainingCapacity();
         if (!self.worker_state.regional_observation.valid) {
             const observed = for (self.clients.items) |client| {
                 if (client.subscriptions.count() != 0) break true;
@@ -4428,7 +4432,12 @@ pub const WorldDataService = struct {
     fn stockPaymentChanged(self: *WorldDataService, work: FoodWork, operation: food_availability.Operation) void {
         const source = switch (operation) {
             .tree_cut => |ref| {
-                self.worker_state.cut_orders.foodChanged(ref);
+                // One delivery can wake many roots of a single order. Publish
+                // its final count once, alongside any starts this turn admits.
+                if (self.worker_state.cut_orders.foodChanged(ref) and self.worker_state.regional_observation.valid) {
+                    self.cut_food_publications.put(self.allocator, ref.order, {}) catch
+                        self.worker_state.regional_observation.invalidate(self.allocator);
+                }
                 return;
             },
             .construction => |job| job.route.warehouse,
@@ -5536,7 +5545,11 @@ pub const WorldDataService = struct {
         const previous = state.workbench_food;
         state.workbench_schedule.foodChanged(previous, food, persistence.now(self.io));
         state.workbench_food = food;
-        if (!previous.canPay(tree_cut_orders.food_cost) and food.canPay(tree_cut_orders.food_cost)) state.cut_orders.fixtureFoodChanged();
+        if (!previous.canPay(tree_cut_orders.food_cost) and food.canPay(tree_cut_orders.food_cost)) {
+            state.cut_orders.fixtureFoodChanged();
+            var orders = state.cut_orders.orders.valueIterator();
+            while (orders.next()) |order| self.observeCutOrder(order.id);
+        }
         if (state.warehouses.world_size[0] != 0) self.direct_workbench.fixtureFoodChanged();
         if (food == .unlimited or (previous == .limited and food.limited > previous.limited)) self.workbench_freight.wakeAllFood();
         var changed: std.EnumSet(workbench_production.RecipeId) = .empty;
@@ -7148,8 +7161,20 @@ pub const WorldDataService = struct {
         self.worker_state.regional_observation.upsertFlight(self.allocator, self.layout, value) catch {};
     }
 
+    fn observeCutOrder(self: *WorldDataService, id: tree_cut_orders.Id) void {
+        const index = &self.worker_state.regional_observation;
+        if (!index.valid) return;
+        const order = self.worker_state.cut_orders.get(id);
+        if (order) |current| {
+            if (current.mode != .canceled) index.upsertCutOrder(self.allocator, self.layout, .fromCutOrder(self.world_session, current)) catch {};
+        } else {
+            const identity: regional_job_stream.Identity = .{ .world_session = self.world_session, .id = id, .kind = .cut_order };
+            index.complete(self.allocator, identity.key()) catch {};
+        }
+    }
+
     /// Restore or retry one whole derived cut. Ordinary publications query the
-    /// regional index; they never scan the authoritative delivery collection.
+    /// regional index; they never scan the authoritative orders or jobs.
     fn rebuildRegionalObservation(self: *WorldDataService) !void {
         var replacement: regional_job_stream.Index = .{ .epoch = self.worker_state.regional_observation.epoch + 1, .cut = self.worker_state.regional_observation.cut + 1 };
         errdefer {
@@ -7160,6 +7185,13 @@ pub const WorldDataService = struct {
         while (deliveries.next()) |delivery| {
             const value = self.regionalObservationRecord(delivery.*) orelse continue;
             try replacement.upsertFlight(self.allocator, self.layout, value);
+        }
+        var orders = self.worker_state.cut_orders.orders.valueIterator();
+        while (orders.next()) |order| {
+            if (order.mode != .canceled) try replacement.upsertCutOrder(self.allocator, self.layout, .fromCutOrder(self.world_session, order.*));
+            if (order.active == 0) continue;
+            var cuts = order.activeCuts();
+            while (cuts.next()) |paid| try replacement.upsertFlight(self.allocator, self.layout, .fromLumberjack(self.world_session, paid));
         }
         for (self.clients.items) |client| {
             var subscriptions = client.subscriptions.keyIterator();
@@ -12818,6 +12850,7 @@ pub const WorldDataService = struct {
         errdefer live.free(order.targets);
         try self.ensureTreeSaveCapacity(null, 0, 0, .{ .cut_order_targets = @intCast(order.targets.len) });
         const id = try state.cut_orders.confirm(live, order);
+        self.observeCutOrder(id);
         self.lifecycle.unsaved_work = true;
         return id;
     }
@@ -12829,6 +12862,7 @@ pub const WorldDataService = struct {
             self.yieldFoodPermission(work);
             self.food_turns.removeWork(work);
         }
+        self.observeCutOrder(id);
         self.lifecycle.unsaved_work = true;
         return true;
     }
@@ -12836,6 +12870,7 @@ pub const WorldDataService = struct {
     pub fn cancelTreeCutOrder(self: *WorldDataService, id: tree_cut_orders.Id) bool {
         const state = &self.worker_state;
         if (!state.cut_orders.cancel(state.liveAllocator(self.allocator), id)) return false;
+        state.regional_observation.cancelCutOrder(self.allocator, .{ .world_session = self.world_session, .id = id, .kind = .cut_order }) catch {};
         self.forgetFoodWork(self.treeCutWork(id));
         self.lifecycle.unsaved_work = true;
         return true;
@@ -12856,6 +12891,8 @@ pub const WorldDataService = struct {
     /// Prepare and commit in the same executor turn as payment.
     pub fn commitPaidTreeCut(self: *WorldDataService, prepared: PreparedTreeCut) void {
         self.worker_state.cut_orders.commitPaid(prepared.paid);
+        self.worker_state.regional_observation.upsertFlight(self.allocator, self.layout, .fromLumberjack(self.world_session, prepared.paid)) catch {};
+        self.observeCutOrder(prepared.paid.ref.order);
         self.lifecycle.unsaved_work = true;
     }
 
@@ -12884,6 +12921,7 @@ pub const WorldDataService = struct {
             if (examinations == 0 or starts == 0 or !self.treeCutSchedulingReady()) break;
             const id = cuts.popStart() orelse break;
             const work = self.treeCutWork(id);
+            var food_shortage = false;
             for (0..@min(examinations, 8)) |_| {
                 const order = cuts.get(id).?;
                 const ref = order.nextTarget() orelse break;
@@ -12891,6 +12929,7 @@ pub const WorldDataService = struct {
                 self.tryStartTreeCut(work, ref, order.targets[ref.rank].instance) catch |err| switch (err) {
                     error.InsufficientFood => {
                         cuts.waitForFood(ref);
+                        food_shortage = true;
                         continue;
                     },
                     error.FoodTurnPending => break,
@@ -12913,6 +12952,7 @@ pub const WorldDataService = struct {
                 };
                 break;
             } else cuts.enqueueStart(id);
+            if (food_shortage) self.observeCutOrder(id);
             if (cuts.get(id).?.nextTarget() == null) {
                 self.yieldFoodPermission(work);
                 self.food_turns.park(work);
@@ -13234,6 +13274,11 @@ pub const WorldDataService = struct {
             };
         }
         for (removed.keys()) |cell| self.wakeConstructionNeighbors(cell);
+        if (paid) |job| {
+            const worker = regional_job_stream.Record.fromLumberjack(self.world_session, job);
+            state.regional_observation.complete(allocator, worker.identity.key()) catch {};
+        }
+        if (cut_claim) |ref| self.observeCutOrder(ref.order);
         return result;
     }
 
@@ -19714,6 +19759,20 @@ test "lumberjack pays exactly 150 for a six-log ledge and completes at the resto
     const client = try f.service.createClient();
     const id = try T.confirm(client, TreeCutDiscoveryTest.single(root), 1);
     try std.testing.expectEqual(149, (try T.wait(f.service, id, 0, 1, 0)).stock);
+    {
+        var observer: RegionalJobTest = .{};
+        defer observer.deinit();
+        const coords = world_module.splitBlockCoords(root)[0];
+        const token = try observer.subscribe(client, coords, .surface);
+        try observer.wait(client, .accepted);
+        try std.testing.expectEqual(@as(u32, 1), observer.cache.jobs.count());
+        const entry = observer.cache.jobs.get(.{ .world_session = f.service.world_session, .id = id, .kind = .cut_order }).?.record.work.cut_order;
+        try std.testing.expectEqual(1, entry.waiting_for_food);
+        try std.testing.expectEqual(1, entry.remaining);
+        try std.testing.expectEqual(0, entry.working);
+        try std.testing.expect(!entry.stopped);
+        client.evictChunk(f.layout.encodeChunkCoords(coords), token);
+    }
     _ = try (T{ .action = .{ .deposit = .{ .id = 1, .stock = 1 } } }).invoke(f.service);
     const started = try T.wait(f.service, id, 1, 0, 0);
     try std.testing.expectEqual(0, started.stock);
@@ -19739,6 +19798,11 @@ test "lumberjack pays exactly 150 for a six-log ledge and completes at the resto
     try std.testing.expectEqual(0, after.departures);
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
     try std.testing.expectEqual(6, try LogPileSaveTest.savedStock(f));
+    const late = try f.service.createClient();
+    var observer: RegionalJobTest = .{};
+    defer observer.deinit();
+    _ = try observer.subscribe(late, world_module.splitBlockCoords(root)[0], .surface);
+    try observer.wait(late, null);
 }
 
 test "lumberjack sweep skips unfunded roots and restores their priority on a local food wake" {
@@ -19887,6 +19951,116 @@ test "lumberjack concurrency reaches each exact area limit and six paid jobs res
             _ = try T.wait(f.service, id, 0, 1, @intCast(area.slots));
         }
     }
+}
+
+test "lumberjack regional publication restores a wrapped stopped box and six paid cuts independently" {
+    const T = LumberjackTest;
+    const f = try T.init();
+    defer f.deinit();
+    const minimum: [3]u32 = .{ 124, 20, 48 };
+    const selection: tree_cut_orders.Selection = .{ .bounds = .{ .min = minimum, .size = .{ 10, 10, 58 } }, .first = minimum[0..2].* };
+    var trees: [9]tree_ownership.Record = undefined;
+    for (&trees, 0..) |*tree, i| tree.* = T.adult(.{
+        @intCast((minimum[0] + (i % 2) * 5) % f.layout.size_in_blocks[0]),
+        @intCast(minimum[1] + (i / 2 % 2) * 5),
+        @intCast(75 + (i / 4) * 15),
+    }, .compact);
+    _ = try (T{ .action = .{ .seed = &trees } }).invoke(f.service);
+    _ = try (T{ .action = .{ .warehouse = .{ .cell = .{ 7, 40, 90 }, .width = 2, .stock = 6 * tree_cut_orders.food_cost } } }).invoke(f.service);
+    var client = try f.service.createClient();
+    const id = try T.confirm(client, selection, trees.len);
+    const started = try T.wait(f.service, id, 6, 0, 0);
+    try std.testing.expectEqual(3, started.pending);
+
+    const R = struct {
+        fn wait(observer: *RegionalJobTest, viewer: *Client, id_to_find: regional_job_stream.Identity, working: ?u16, stopped: bool, references: usize, jobs: u32) !void {
+            const until = persistence.now(std.testing.io) + 10 * std.time.ns_per_s;
+            while (persistence.now(std.testing.io) < until) {
+                _ = try observer.pump(viewer, false);
+                try observer.resync(viewer);
+                const entry = observer.cache.jobs.get(id_to_find);
+                const matching = if (working) |expected|
+                    entry != null and entry.?.record.work.cut_order.working == expected and entry.?.record.work.cut_order.stopped == stopped and entry.?.references == references
+                else
+                    entry == null;
+                if (matching and observer.cache.jobs.count() == jobs and observer.cache.time_reference != null and
+                    observer.cache.time_reference.?.time.milliseconds >= viewer.service.worldTime().milliseconds) return;
+                try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+            return error.TestCutPublicationTimeout;
+        }
+    };
+    var observer: RegionalJobTest = .{};
+    defer observer.deinit();
+    // View the bottom edge only. It has no roots and straddles the X seam.
+    const edge: ChunkCoords = .{ 0, 0, 1 };
+    const edge_id = f.layout.encodeChunkCoords(edge);
+    var token = try observer.subscribe(client, edge, .surface);
+    var order_identity: regional_job_stream.Identity = .{ .world_session = f.service.world_session, .id = id, .kind = .cut_order };
+    try R.wait(&observer, client, order_identity, 6, false, 1, 1);
+    const enabled = observer.cache.jobs.get(order_identity).?.record.work.cut_order;
+    try std.testing.expectEqual(selection.bounds, enabled.bounds);
+    try std.testing.expectEqual(9, enabled.remaining);
+    try std.testing.expectEqual(6, enabled.limit);
+
+    // Hold the only regional package lease across Stop. Once it is returned,
+    // ordinary resync and the bounded publisher converge to the stopped state.
+    var held: std.ArrayList(ResponsePackage) = .empty;
+    defer deinitTestPackages(&held);
+    const until = persistence.now(std.testing.io) + 5 * std.time.ns_per_s;
+    while (true) {
+        if (persistence.now(std.testing.io) >= until) return error.TestCutPublicationLeaseTimeout;
+        try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+        client.takePackages(&held);
+        for (held.items) |package| {
+            if (package.regional_gate != null) break;
+        } else {
+            for (held.items) |*package| package.deinit(std.testing.allocator);
+            held.clearRetainingCapacity();
+            continue;
+        }
+        break;
+    }
+    try T.manage(client, id, trees[0].descriptor.root, .stop);
+    for (held.items) |*package| package.deinit(std.testing.allocator);
+    held.clearRetainingCapacity();
+    try R.wait(&observer, client, order_identity, 6, true, 1, 1);
+
+    client.evictChunk(edge_id, token);
+    observer.cache.leave(std.testing.allocator, edge_id, token);
+    try std.testing.expectEqual(@as(u32, 0), observer.cache.jobs.count());
+    token = try observer.subscribe(client, edge, .surface);
+    try R.wait(&observer, client, order_identity, 6, true, 1, 1);
+    client.evictChunk(edge_id, token);
+    observer.deinit();
+
+    try f.service.advanceTo(.{ .milliseconds = 12_000 });
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    try f.reopen();
+    client = try f.service.createClient();
+    order_identity.world_session = f.service.world_session;
+    _ = try observer.subscribe(client, edge, .surface);
+    var root_chunks: std.AutoHashMapUnmanaged(ChunkId, void) = .empty;
+    defer root_chunks.deinit(std.testing.allocator);
+    for (started.jobs[0..6]) |paid| {
+        const coords = world_module.splitBlockCoords(paid.instance.root)[0];
+        const root_chunk = f.layout.encodeChunkCoords(coords);
+        if ((try root_chunks.getOrPut(std.testing.allocator, root_chunk)).found_existing) continue;
+        _ = try observer.subscribe(client, coords, .surface);
+    }
+    try R.wait(&observer, client, order_identity, 6, true, root_chunks.count() + 1, 7);
+    for (started.jobs[0..6]) |paid| {
+        const expected = regional_job_stream.Record.fromLumberjack(f.service.world_session, paid);
+        const observed = observer.cache.jobs.get(expected.identity).?.record;
+        try std.testing.expectEqual(expected, observed);
+        try std.testing.expectApproxEqAbs(@as(f32, 0.4), observed.work.lumberjack.progressAt(observer.cache.time_reference.?.time), 0.001);
+    }
+
+    try T.manage(client, id, trees[0].descriptor.root, .cancel);
+    try R.wait(&observer, client, order_identity, null, false, 0, 6);
+    try f.service.advanceTo(started.jobs[0].timing.deadline);
+    _ = try T.wait(f.service, id, 0, 0, 6);
+    try R.wait(&observer, client, order_identity, null, false, 0, 0);
 }
 
 test "lumberjack sweep reverses its wrapped first corner and keeps that order after reopening" {
