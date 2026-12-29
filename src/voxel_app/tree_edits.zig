@@ -51,4 +51,5 @@ pub const AdvanceResult = union(enum) {
     advanced: ownership.Record,
     blocked: Blocker,
     reading: ChunkId,
+    capturing: ChunkId,
 };

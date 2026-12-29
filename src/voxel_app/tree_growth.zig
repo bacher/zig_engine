@@ -82,6 +82,9 @@ pub const Dependency = union(enum) {
     cell: shapes.WorldCell,
     body: shapes.WorldCell,
     chunk: ChunkId,
+    food_expiry: shapes.WorldCell,
+    blueprint: u64,
+    capture: ChunkId,
 };
 
 const Group = struct {
@@ -92,7 +95,7 @@ const Group = struct {
 };
 
 const Link = struct {
-    group: *Group,
+    group: ?*Group = null,
     previous: Id = no_id,
     next: Id = no_id,
 };
@@ -120,6 +123,8 @@ pub const State = struct {
     deadlines: DeadlineQueue = .{},
     parked: std.AutoHashMapUnmanaged(Dependency, *Group) = .empty,
     waking: std.DoublyLinkedList = .{},
+    retry_first: Id = no_id,
+    retry_last: Id = no_id,
 
     pub fn init(world_size: shapes.WorldCell) State {
         return .{ .world_size = world_size };
@@ -242,7 +247,11 @@ pub const State = struct {
         if (group.first != no_id) self.records.getPtr(group.first).?.link.?.previous = id;
         group.first = id;
         self.deadlines.remove(id);
-        if (dependency == .chunk or entry.record.waiting) return false;
+        switch (dependency) {
+            .chunk, .food_expiry, .capture => return false,
+            else => {},
+        }
+        if (entry.record.waiting) return false;
         entry.record.waiting = true;
         self.revision +%= 1;
         return true;
@@ -260,34 +269,67 @@ pub const State = struct {
         return self.waking.first != null;
     }
 
+    pub fn hasRetries(self: *const State) bool {
+        return self.retry_first != no_id;
+    }
+
+    /// Resource failure must yield even if the allocator cannot park a
+    /// dependency. Keep the original world deadline and retry in FIFO order.
+    pub fn deferRetry(self: *State, record: Record) void {
+        const id = record.instance.lifetime;
+        const entry = self.records.getPtr(id).?;
+        std.debug.assert(entry.link == null);
+        entry.link = .{ .previous = self.retry_last };
+        if (self.retry_last == no_id) {
+            self.retry_first = id;
+        } else {
+            self.records.getPtr(self.retry_last).?.link.?.next = id;
+        }
+        self.retry_last = id;
+        self.deadlines.remove(id);
+    }
+
+    pub fn promoteRetries(self: *State, allocator: std.mem.Allocator, limit: usize) void {
+        for (0..limit) |_| {
+            const id = self.retry_first;
+            if (id == no_id) break;
+            self.requeue(allocator, id);
+        }
+    }
+
     pub fn promoteWakeups(self: *State, allocator: std.mem.Allocator, limit: usize) usize {
         var promoted: usize = 0;
         while (promoted < limit) : (promoted += 1) {
             const group: *Group = @fieldParentPtr("wake", self.waking.first orelse break);
-            const id = group.first;
-            const entry = self.records.getPtr(id).?;
-            self.unlink(allocator, entry);
-            self.deadlines.setAssumeCapacity(.{ .id = id, .deadline = entry.record.due });
+            self.requeue(allocator, group.first);
         }
         return promoted;
+    }
+
+    fn requeue(self: *State, allocator: std.mem.Allocator, id: Id) void {
+        const entry = self.records.getPtr(id).?;
+        self.unlink(allocator, entry);
+        self.deadlines.setAssumeCapacity(.{ .id = id, .deadline = entry.record.due });
     }
 
     fn unlink(self: *State, allocator: std.mem.Allocator, entry: *Entry) void {
         const link = entry.link orelse return;
         if (link.previous == no_id) {
-            link.group.first = link.next;
+            if (link.group) |group| group.first = link.next else self.retry_first = link.next;
         } else {
             self.records.getPtr(link.previous).?.link.?.next = link.next;
         }
-        if (link.next != no_id) self.records.getPtr(link.next).?.link.?.previous = link.previous;
-        if (link.group.first == no_id) {
-            if (link.group.pending) {
-                self.waking.remove(&link.group.wake);
+        if (link.next != no_id) {
+            self.records.getPtr(link.next).?.link.?.previous = link.previous;
+        } else if (link.group == null) self.retry_last = link.previous;
+        if (link.group) |group| if (group.first == no_id) {
+            if (group.pending) {
+                self.waking.remove(&group.wake);
             } else {
-                _ = self.parked.remove(link.group.dependency);
+                _ = self.parked.remove(group.dependency);
             }
-            allocator.destroy(link.group);
-        }
+            allocator.destroy(group);
+        };
         entry.link = null;
     }
 
