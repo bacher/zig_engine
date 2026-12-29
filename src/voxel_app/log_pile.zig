@@ -8,6 +8,14 @@ const Bounds = @import("extraction_zone.zig").Bounds;
 pub const Cell = warehouse.Cell;
 pub const levels = warehouse.levels;
 pub const dispatch_interval_ms = @import("warehouse_haul_jobs.zig").dispatch_interval_ms;
+pub const max_yield: u8 = max: {
+    var result: u8 = 0;
+    for (shapes.adult_shapes) |shape_id| {
+        const variant: shapes.Variant = .{ .shape_id = shape_id, .quarter_turns = 0 };
+        result = @max(result, variant.geometry().trunk_count);
+    }
+    break :max result;
+};
 
 pub const Direction = enum(u8) {
     west,
@@ -114,7 +122,8 @@ pub const Record = struct {
         return error.InvalidPileStock;
     }
 
-    fn maxInitialStock(self: Record) u8 {
+    /// Largest original yield compatible with this retained column layout.
+    pub fn maxInitialStock(self: Record) u8 {
         if (self.neighbor == null) {
             const young: shapes.Variant = .{ .shape_id = .young, .quarter_turns = 0 };
             return if (self.root_height == levels or self.root_height == young.geometry().trunk_count) self.root_height else 0;

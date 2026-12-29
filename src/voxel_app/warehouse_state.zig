@@ -11,6 +11,7 @@ pub const workbench_jobs = @import("workbench_jobs.zig");
 const direct_workbench_geometry = @import("direct_workbench_geometry.zig");
 const workbench_production = @import("workbench_production.zig");
 const WorkbenchGeometry = @import("workbench_registration.zig").Geometry;
+const log_pile_haul = @import("log_pile_haul.zig");
 pub const balance = @import("warehouse_balance.zig");
 pub const balance_pairs = @import("warehouse_balance_state.zig");
 const supply_geometry = @import("supply_geometry.zig");
@@ -764,7 +765,7 @@ pub const State = struct {
         if (self.delivery_state.records.get(id)) |delivery| {
             if (delivery.work == .quarry) return error.QuarryTimingRequired;
             if (delivery.work == .construction) return error.ConstructionTimingRequired;
-            if (delivery.work == .warehouse_haul) return error.WarehouseHaulTimingRequired;
+            if (delivery.work == .warehouse_haul or delivery.work == .log_pile_haul) return error.WarehouseHaulTimingRequired;
             if (delivery.work == .workbench_haul or delivery.work == .direct_workbench_haul) return error.WorkbenchHaulTimingRequired;
             if (delivery.work == .food_haul) return error.WarehouseHaulTimingRequired;
         }
@@ -1054,9 +1055,50 @@ pub const State = struct {
             if (event.id < self.delivery_state.next_id) return .replayed;
             return error.MissingDelivery;
         };
-        const schedule = delivery.warehouseHaulSchedule() orelse return error.InvalidDeliveryState;
+        const schedule = if (delivery.work == .log_pile_haul and delivery.intent.destination.kind == .warehouse)
+            delivery.work.log_pile_haul
+        else
+            delivery.warehouseHaulSchedule() orelse return error.InvalidDeliveryState;
         if (schedule.arrival_ms != event.at) return error.InvalidDeliveryState;
         return self.handoverAccepted(event.id);
+    }
+
+    /// The executor keeps the pile stock, payment and any bench input change
+    /// in preparation until this cargo and arrival have room to commit.
+    pub fn prepareLogPileHaulDelivery(self: *State, allocator: std.mem.Allocator, source: Identity, root: Cell, destination: Identity, bench: ?WorkbenchGeometry, dispatch_ms: u64) Error!deliveries.Delivery {
+        if (source.world_session != self.world_session or !deliveries.logPileEndpoints(source, destination)) return error.InvalidIdentity;
+        const schedule = if (destination.kind == .warehouse) warehouse: {
+            const record = self.get(destination) orelse return error.MissingWarehouse;
+            if (!record.enabled) return error.Stopped;
+            if (record.material != .tree_trunk) return error.InvalidMaterial;
+            if (!record.canAdd(1)) return error.CapacityExceeded;
+            if (record.obligations == std.math.maxInt(u32)) return error.Busy;
+            try record.ensureRevision();
+            break :warehouse try log_pile_haul.warehouseSchedule(self.world_size, root, record.geometry, dispatch_ms);
+        } else try log_pile_haul.workbenchSchedule(self.world_size, root, bench orelse return error.InvalidIdentity, dispatch_ms);
+        try self.ensureRevision();
+        try self.delivery_state.prepare(allocator);
+        try self.haul_work.prepare(allocator);
+        return .{
+            .id = self.delivery_state.next_id,
+            .intent = .{ .source = source, .destination = destination, .material = .tree_trunk, .quantity = 1 },
+            .cargo = 1,
+            .remaining_promise = 1,
+            .work = .{ .log_pile_haul = schedule },
+        };
+    }
+
+    pub fn commitLogPileHaulDelivery(self: *State, delivery: deliveries.Delivery) void {
+        if (delivery.intent.destination.kind == .warehouse) {
+            const destination = self.getPtr(delivery.intent.destination).?;
+            destination.incoming += 1;
+            destination.obligations += 1;
+            destination.revision += 1;
+            self.refreshBalanceIncident(destination.identity);
+        }
+        self.delivery_state.install(delivery);
+        self.haul_work.install(delivery.id, delivery.work.log_pile_haul);
+        self.commitChanged();
     }
 
     /// The executor prepares the matching bench transition and transport cost
@@ -1119,12 +1161,18 @@ pub const State = struct {
     }
 
     pub fn prepareDirectWorkbenchHaulHandover(self: *State, event: warehouse_haul_jobs.Event, now_ms: u64) Error!?deliveries.Delivery {
-        const delivery = (try self.dueWorkbenchHaul(event, now_ms)) orelse return null;
+        const delivery = (try self.dueTimedHaul(event, now_ms)) orelse return null;
         if (delivery.work != .direct_workbench_haul) return error.InvalidDeliveryState;
         return delivery;
     }
 
-    pub fn commitDirectWorkbenchHaulHandover(self: *State, delivery: deliveries.Delivery) void {
+    pub fn prepareLogPileBenchHandover(self: *State, event: warehouse_haul_jobs.Event, now_ms: u64) Error!?deliveries.Delivery {
+        const delivery = (try self.dueTimedHaul(event, now_ms)) orelse return null;
+        if (delivery.work != .log_pile_haul or delivery.intent.destination.kind != .workbench) return error.InvalidDeliveryState;
+        return delivery;
+    }
+
+    pub fn commitHaulHandoverWithoutWarehouse(self: *State, delivery: deliveries.Delivery) void {
         self.delivery_state.retire(delivery.id);
         self.commitChanged();
     }
@@ -1132,7 +1180,8 @@ pub const State = struct {
     /// A null result means this delivery has already retired. The caller
     /// retains the deadline until both legs have committed.
     pub fn prepareWorkbenchHaulHandover(self: *State, event: warehouse_haul_jobs.Event, now_ms: u64) Error!?deliveries.Delivery {
-        const delivery = (try self.dueWorkbenchHaul(event, now_ms)) orelse return null;
+        const delivery = (try self.dueTimedHaul(event, now_ms)) orelse return null;
+        if (delivery.work != .workbench_haul) return error.InvalidDeliveryState;
         const direction = delivery.intent.workbenchDirection() orelse return error.InvalidDeliveryState;
         const warehouse = self.get(if (direction == .inbound) delivery.intent.source else delivery.intent.destination) orelse return error.MissingWarehouse;
         if (warehouse.obligations == 0 or warehouse.material != delivery.intent.material) return error.InvalidDeliveryState;
@@ -1141,14 +1190,14 @@ pub const State = struct {
         return delivery;
     }
 
-    fn dueWorkbenchHaul(self: *const State, event: warehouse_haul_jobs.Event, now_ms: u64) Error!?deliveries.Delivery {
+    fn dueTimedHaul(self: *const State, event: warehouse_haul_jobs.Event, now_ms: u64) Error!?deliveries.Delivery {
         if (now_ms < event.at) return error.NotDue;
         if (event.id == 0) return error.InvalidDeliveryId;
         const delivery = self.delivery_state.records.get(event.id) orelse {
             if (event.id < self.delivery_state.next_id) return null;
             return error.MissingDelivery;
         };
-        const schedule = delivery.workbenchHaulSchedule() orelse delivery.directWorkbenchHaulSchedule() orelse return error.InvalidDeliveryState;
+        const schedule = delivery.timedHaulSchedule() orelse return error.InvalidDeliveryState;
         if (schedule.arrival_ms != event.at) return error.InvalidDeliveryState;
         try delivery.validate(self.delivery_state.next_id);
         try self.ensureRevision();
@@ -1287,11 +1336,11 @@ pub const State = struct {
             return error.MissingDelivery;
         };
         try self.ensureRevision();
-        const source = if (delivery.work != .quarry) self.getPtr(delivery.intent.source) orelse return error.MissingWarehouse else null;
+        const source = if (delivery.intent.source.kind == .warehouse) self.getPtr(delivery.intent.source) orelse return error.MissingWarehouse else null;
         const destination = self.getPtr(delivery.intent.destination) orelse return error.MissingWarehouse;
         const quantity = delivery.intent.quantity;
         if (quantity == 0 or delivery.cargo != quantity or delivery.remaining_promise != quantity or destination.incoming < quantity or
-            (if (source) |from| from.obligations == 0 or from.material != delivery.intent.material else self.quarry_work.get(delivery.intent.source.id).obligations == 0) or
+            (if (source) |from| from.obligations == 0 or from.material != delivery.intent.material else delivery.work == .quarry and self.quarry_work.get(delivery.intent.source.id).obligations == 0) or
             destination.obligations == 0 or destination.material != delivery.intent.material or
             @as(u32, destination.stock) + quantity > destination.physicalCapacity()) return error.InvalidDeliveryState;
         if (source) |from| try from.ensureRevision();
@@ -1302,7 +1351,7 @@ pub const State = struct {
         if (source) |from| {
             from.obligations -= 1;
             from.revision += 1;
-        } else self.quarry_work.finishHandover(delivery.intent.source.id);
+        } else if (delivery.work == .quarry) self.quarry_work.finishHandover(delivery.intent.source.id);
         destination.obligations -= 1;
         destination.revision += 1;
         self.delivery_state.retire(id);
@@ -1378,6 +1427,10 @@ pub const State = struct {
                 try schedule.validate(self.world_size);
                 continue;
             }
+            if (delivery.work == .log_pile_haul and delivery.intent.destination.kind == .workbench) {
+                try delivery.work.log_pile_haul.validate(self.world_size);
+                continue;
+            }
             if (delivery.workbenchHaulSchedule()) |schedule| {
                 const direction = delivery.intent.workbenchDirection().?;
                 const warehouse = self.get(if (direction == .inbound) delivery.intent.source else delivery.intent.destination) orelse return error.MissingWarehouse;
@@ -1397,6 +1450,8 @@ pub const State = struct {
                     const from = accounting.getPtr(from_record.identity.id).?;
                     from.obligations = std.math.add(u32, from.obligations, 1) catch return error.InvalidObligations;
                 }
+            } else if (delivery.work == .log_pile_haul) {
+                try log_pile_haul.validateWarehouseLeg(self.world_size, destination.geometry, delivery.work.log_pile_haul);
             } else if (delivery.work != .quarry) {
                 const source = self.get(delivery.intent.source) orelse return error.MissingWarehouse;
                 if (source.material != delivery.intent.material) return error.InvalidMaterial;
