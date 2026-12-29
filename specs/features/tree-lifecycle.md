@@ -718,7 +718,7 @@ needed to reconcile edits. Sending only descriptors over a future network is def
 
 ### Phase 1 — Shape and ownership
 
-- [ ] T1: Define the versioned catalog and test rotations, offsets, clearance and yields (AC1–AC3, AC13).
+- [x] T1: Define the versioned catalog and test rotations, offsets, clearance and yields (AC1–AC3, AC13).
 - [ ] T2: Emit shared tree descriptors and blocks together on demand from the column generator (AC2–AC3, AC51–AC52, AC56–AC58).
 - [ ] T3: Resolve cross-chunk membership, support checks and bounded order discovery from current chunk metadata (AC2, AC4–AC5, AC29, AC52, AC61, AC70).
 - [ ] T4: Raise both save gates to 30 and generator version to 2. Validate saved chunk metadata and generator descriptors (AC25, AC27, AC54–AC56).
