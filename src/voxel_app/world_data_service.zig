@@ -9469,20 +9469,25 @@ pub const WorldDataService = struct {
             context.blocks = .empty;
         }
 
-        fn hasBottomFaceRoot(context: *@This(), root: log_pile.Cell) !bool {
+        fn hasTreeRootAbove(context: *@This(), bounds: extraction_zone.Bounds, coords: ChunkCoords) !bool {
             const service = context.service;
             const layout = service.layout;
-            const coords, const local = world_module.splitBlockCoords(root);
-            std.debug.assert(local[2] == 0);
             const id = layout.encodeChunkCoords(coords);
-            const index = @as(usize, local[1]) * CHUNK_SIZE + local[0];
-            if (context.bottom_roots.getPtr(id)) |roots| return roots.isSet(index);
-            // Nearby zones often share one upper chunk. Cache a bit per XY
-            // coordinate on the bottom face and bound storage across the world.
-            if (context.bottom_roots.count() == 512) context.bottom_roots.clearRetainingCapacity();
-            const roots = try context.loadBottomFaceRoots(id, coords);
-            context.bottom_roots.put(service.allocator, id, roots) catch {};
-            return roots.isSet(index);
+            const roots = context.bottom_roots.get(id) orelse find: {
+                // Nearby zones often share one upper chunk. Cache a bit per XY
+                // coordinate on the bottom face and bound storage across the world.
+                if (context.bottom_roots.count() == 512) context.bottom_roots.clearRetainingCapacity();
+                const roots = try context.loadBottomFaceRoots(id, coords);
+                context.bottom_roots.put(service.allocator, id, roots) catch {};
+                break :find roots;
+            };
+            var occupied = roots.iterator(.{});
+            while (occupied.next()) |index| {
+                var floor = absoluteCell(coords, @intCast(index));
+                floor[2] -= 1;
+                if (bounds.contains(layout.size_in_blocks[0], floor)) return true;
+            }
+            return false;
         }
 
         fn loadBottomFaceRoots(context: *@This(), id: ChunkId, coords: ChunkCoords) !BottomRoots {
@@ -9596,19 +9601,19 @@ pub const WorldDataService = struct {
                 if (!saved.index.contains(self.layout.encodeChunkCoords(@bitCast(coords.*)))) return error.InvalidExtractionZoneTerrain;
             }
             for (zones.records.items) |zone| {
-                const end = zone.bounds.min[2] + zone.bounds.size[2];
-                const check_roots_above = saved.persistsTrees() and end < world_size[2] and end % CHUNK_SIZE == 0;
                 var cells = zone.bounds.cells(world_size[0]);
                 while (cells.next()) |cell| {
                     const raw: rules.BlockType = @fromBackingInt(@intCast(try terrain.get(cell)));
                     const immutable = self.worker_state.generator.isCanonicalDeeprock(cell);
                     if (immutable or raw != .none) return error.InvalidExtractionZoneTerrain;
-                    // The chunk decoder checks same-chunk root soil. Only
-                    // transferred soil on the top face can require another read.
-                    if (check_roots_above and cell[2] == end - 1) {
-                        const owned = zones.cellAt(cell) orelse continue;
-                        if (owned.material.isEarth() and try terrain.hasBottomFaceRoot(.{ cell[0], cell[1], end })) return error.InvalidExtractionZoneTerrain;
-                    }
+                }
+                // Same-chunk root soil is checked by the decoder. A permanent
+                // quarry still claims its entire top face after exhaustion.
+                const end = zone.bounds.min[2] + zone.bounds.size[2];
+                if (saved.persistsTrees() and end < world_size[2] and end % CHUNK_SIZE == 0) {
+                    const above: extraction_zone.Bounds = .{ .min = .{ zone.bounds.min[0], zone.bounds.min[1], end }, .size = .{ zone.bounds.size[0], zone.bounds.size[1], 1 } };
+                    var upper = above.chunks(world_size);
+                    while (upper.next()) |coords| if (try terrain.hasTreeRootAbove(zone.bounds, @bitCast(coords))) return error.InvalidExtractionZoneTerrain;
                 }
             }
         }
@@ -16734,6 +16739,8 @@ test "tree support protects a cold saved root above a quarry and ordinary terrai
 test "quarry admission of air ending at a chunk face needs only its one selected dependency" {
     const f = try PersistenceFixture.initConfigured(.{ .extraction_zone_support = .{ .max_dependency_chunks = 1 } }, false, &.{}, .{}, true, true);
     defer f.deinit();
+    // The upper chunk does contain a tree, outside the selected columns.
+    try (TreeChunkSaveTest{ .action = .seed_young_bench }).invoke(f.service);
     const client = try f.service.createClient();
     const quarry: extraction_zone_commands.Registration = .{ .bounds = .{ .min = .{ 10, 10, 63 }, .size = .{ 2, 2, 1 } } };
     try PersistenceFixture.registerZone(client, quarry);
@@ -16744,6 +16751,51 @@ test "quarry admission of air ending at a chunk face needs only its one selected
     const record = f.service.worker_state.zones.recordAt(quarry.bounds.min).?;
     try std.testing.expectEqual(quarry.bounds, record.bounds);
     try std.testing.expectEqual(null, f.service.worker_state.zones.cellAt(quarry.bounds.min));
+}
+
+test "extraction restore rejects air exhausted and mineral claims under a tree across a chunk face" {
+    const T = TreeChunkSaveTest;
+    const a = std.testing.allocator;
+    const Seed = struct {
+        material: rules.BlockType,
+        result: anyerror!void = {},
+
+        fn worker(service: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result = self.apply(service);
+        }
+
+        fn apply(self: *@This(), service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            const floor = T.young.supportCell().?;
+            if (self.material != .none) try WorkbenchTest.raw(state, floor, .{ .put = self.material });
+            _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = floor, .size = .{ 1, 1, 1 } } });
+            if (self.material == .dirt) try std.testing.expect(state.zones.removeCell(floor));
+
+            // Fabricate an otherwise valid upper image behind the authority.
+            // Its base is inside the already permanent floor claim below it.
+            try TreeFellingTest.addTree(state, T.young);
+            state.modified_chunks.getPtr(T.young.rootChunk(service.layout)).?.chunk_revision += 1;
+        }
+    };
+    for ([_]rules.BlockType{ .none, .dirt, .limestone }) |material| {
+        const f = try PersistenceFixture.initConfigured(.{}, false, &.{}, .{}, true, true);
+        var stopped = false;
+        defer if (stopped) f.deinitStopped() else f.deinit();
+        var seed: Seed = .{ .material = material };
+        var call: QuarryWorkloadBenchmark.Call = .{ .context = &seed, .run = Seed.worker };
+        QuarryWorkloadBenchmark.invoke(f.service, &call);
+        try seed.result;
+        try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+        f.service.destroy();
+        stopped = true;
+
+        const reopened = WorldDataService.createConfigured(std.testing.io, a, &f.layout, .flat, &f.store, .{}, .controlled, .manual_fixture, true);
+        if (reopened) |unexpected| {
+            unexpected.destroy();
+            return error.ExpectedInvalidExtractionZoneTerrain;
+        } else |err| try std.testing.expectEqual(error.InvalidExtractionZoneTerrain, err);
+    }
 }
 
 test "tree support distinguishes living wood from built logs and honors an existing quarry floor" {
