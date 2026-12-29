@@ -39,6 +39,8 @@ const PlayerController = player_module.PlayerController;
 const player_interaction = @import("player_interaction.zig");
 const tree_commands = @import("tree_commands.zig");
 const tree_tool = @import("tree_tool.zig");
+const tree_cut_orders = @import("tree_cut_orders.zig");
+const tree_cut_order_commands = @import("tree_cut_order_commands.zig");
 const hand_crafting = @import("hand_crafting.zig");
 const food = @import("food.zig");
 const food_coverage = @import("food_coverage.zig");
@@ -185,14 +187,21 @@ const Game = struct {
     block_action_error: block_messages.TimedError = .{},
     blueprint_tool: BlueprintTool = .{},
     extraction_draft: ExtractionDraft = .{},
+    extraction_menu_open: bool = false,
     extraction_click: bool = false,
     extraction_key_needs_release: bool = false,
     extraction_mouse_needs_release: bool = false,
+    work_dialog_mouse_held: bool = false,
     extraction_pending: ?struct { request_id: u64, generation: u64 } = null,
     extraction_results: std.ArrayList(extraction_commands.Result) = .empty,
     extraction_status: ?[]const u8 = null,
     extraction_status_until: f64 = 0,
-    quarry_management_open: bool = false,
+    cut_status_buffer: [128]u8 = undefined,
+    cut_preview_generation: ?u64 = null,
+    cut_review: ?tree_cut_order_commands.Review = null,
+    cut_pending: ?struct { request_id: u64, generation: ?u64 = null } = null,
+    cut_results: std.ArrayList(tree_cut_order_commands.Result) = .empty,
+    work_management_open: bool = false,
     quarry_mode_pending: ?struct { request_id: u64, id: u64 } = null,
     construction_cache: construction_client.Cache = .{},
     /// Terrain interest owns the lifetime of regional replicas for tasks and
@@ -290,7 +299,7 @@ const Game = struct {
             game.blueprint_tool.controlsBlocked() or game.warehouse_tool.dialog != null or
             game.workbench_tool.dialog != null or game.gatherer_dialog != null or
             game.construction_inspection != null or game.extraction_draft.stage == .confirmation or
-            game.quarry_management_open;
+            game.extraction_menu_open or game.work_management_open;
         if (comptime debug_cursor_enabled) {
             if (overlay_blocks_input) game.debug_cursor = false;
             game.engine.debug_panels_interactive = game.debug_cursor or game.overlay == .menu;
@@ -582,24 +591,43 @@ const Game = struct {
         zgui.progressBar(.{ .fraction = current.fraction, .w = -1, .h = 10 * scale, .overlay = "" });
     }
 
-    fn enterExtractionDraft(game: *Game) void {
-        if (game.world == null or game.overlay != .none or game.blueprint_tool.mode != .none or game.blueprint_tool.chooser_open or game.warehouse_tool.dialog != null or game.workbench_tool.dialog != null or game.gatherer_dialog != null or game.quarry_management_open) return;
-        if (game.control_mode != .player) {
-            game.block_action_error.show("Extraction zones require player control.", game.engine.time);
-            return;
-        }
+    fn canOpenWorkTools(game: *const Game) bool {
+        return game.world != null and game.control_mode == .player and !game.engine.paused and
+            !game.engine.gameplay_input_blocked and game.overlay == .none and
+            game.blueprint_tool.mode == .none and !game.extraction_draft.active();
+    }
+
+    fn captureWorkInputs(game: *Game) void {
         // Unfinished ordinary edits stop here. Physical controls retain their
         // release requirement even when opening or closing a dialog clears inputs.
         game.extraction_key_needs_release = game.extraction_key_needs_release or game.block_interaction.key_down;
         game.extraction_mouse_needs_release = game.extraction_mouse_needs_release or game.block_interaction.mouse_down;
-        game.extraction_draft.enter();
+        game.work_dialog_mouse_held = game.extraction_mouse_needs_release;
         game.extraction_status = null;
-        game.clearEditInputs();
-        game.updateGameplayInputBlock();
+        game.updateBlueprintInputBlock();
+    }
+
+    fn openExtractionMenu(game: *Game) void {
+        if (!game.canOpenWorkTools()) return;
+        game.extraction_menu_open = true;
+        game.captureWorkInputs();
+    }
+
+    fn closeExtractionMenu(game: *Game) void {
+        game.extraction_menu_open = false;
+        game.updateBlueprintInputBlock();
+    }
+
+    fn selectExtractionTool(game: *Game, kind: ExtractionDraft.Kind) void {
+        if (!game.extraction_menu_open) return;
+        game.extraction_draft.enter(kind);
+        game.cut_review = null;
+        game.closeExtractionMenu();
     }
 
     fn leaveExtractionDraft(game: *Game) void {
         game.extraction_draft.leave();
+        game.cut_review = null;
         game.clearEditInputs();
         game.updateGameplayInputBlock();
     }
@@ -609,10 +637,28 @@ const Game = struct {
         game.updateBlueprintInputBlock();
     }
 
+    fn reviewExtractionDraft(game: *Game) void {
+        if (!game.extraction_draft.openConfirmation(game.layout().size_in_blocks)) return;
+        game.work_dialog_mouse_held = game.extraction_mouse_needs_release;
+        game.updateBlueprintInputBlock();
+    }
+
     fn updateExtractionTool(game: *Game) void {
-        if (game.world_client) |client| client.takeExtractionZoneResults(&game.extraction_results);
+        if (game.world_client) |client| {
+            client.takeExtractionZoneResults(&game.extraction_results);
+            if (game.cut_pending != null) client.takeTreeCutOrderResults(&game.cut_results) catch {
+                game.showExtractionStatus("Could not read the cutting order reply. Retrying.");
+            };
+        }
         for (game.extraction_results.items) |result| game.acceptExtractionResult(result);
         game.extraction_results.clearRetainingCapacity();
+        for (game.cut_results.items) |result| game.acceptCutOrderResult(result);
+        game.cut_results.clearRetainingCapacity();
+        game.updateExtractionDraft();
+        game.updateCutPreview();
+    }
+
+    fn updateExtractionDraft(game: *Game) void {
         if (!game.extraction_draft.active()) return;
 
         const input = game.engine.input_controller;
@@ -623,9 +669,9 @@ const Game = struct {
         const draft = &game.extraction_draft;
         const world_size: [3]u32 = game.layout().size_in_blocks;
         switch (draft.stage) {
-            .anchor => draft.updateAnchor(game.extractionSurfaceTarget()),
+            .anchor => draft.updateAnchor(game.extractionAnchor(draft.kind)),
             .footprint => draft.updateFootprint(world_size, game.extractionEndpoint(draft.anchor.?)),
-            .depth => draft.adjustDepth(world_size, input.cursor_position_delta[1]),
+            .depth => draft.adjustHeight(world_size, input.cursor_position_delta[1]),
             else => {},
         }
         if (game.extraction_click) {
@@ -639,6 +685,14 @@ const Game = struct {
         const world = if (game.world) |*world| world else return null;
         const camera = scene.camera;
         return block_targeting.findTargetWithReach(world, camera.position, camera.forwardDirection(), .removing, @sqrt(blueprint_capture.range_squared)) catch null;
+    }
+
+    fn extractionAnchor(game: *Game, kind: ExtractionDraft.Kind) ?[3]u32 {
+        const hit = game.extractionSurfaceTarget() orelse return null;
+        if (kind == .quarry) return hit;
+        if (game.world.?.livingTreeAt(hit)) |tree| return .{ hit[0], hit[1], tree.descriptor.root[2] };
+        if (hit[2] == game.layout().size_in_blocks[2] - 1) return null;
+        return .{ hit[0], hit[1], hit[2] + 1 };
     }
 
     fn extractionEndpoint(game: *Game, anchor: [3]u32) ?[2]i64 {
@@ -663,7 +717,7 @@ const Game = struct {
     fn submitExtractionZone(game: *Game) void {
         const draft = &game.extraction_draft;
         draft.checkBudget(game.layout().size_in_blocks);
-        if (!draft.canSubmit() or game.extraction_pending != null) return;
+        if (draft.kind != .quarry or !draft.canSubmit() or game.extraction_pending != null) return;
         const client = game.world_client orelse return;
         const submitted = client.tryRegisterExtractionZone(.{ .bounds = draft.bounds.? }) catch {
             game.showExtractionStatus("Could not submit the extraction zone. Try again.");
@@ -710,21 +764,112 @@ const Game = struct {
         game.extraction_status_until = game.engine.real_time + block_messages.action_error_duration;
     }
 
-    fn openQuarryManagement(game: *Game) void {
-        if (game.world == null or game.overlay != .none or game.blueprint_tool.mode != .none or game.blueprint_tool.chooser_open or game.warehouse_tool.dialog != null or game.workbench_tool.dialog != null or game.gatherer_dialog != null or game.extraction_draft.active()) return;
-        if (game.control_mode != .player) {
-            game.block_action_error.show("Quarry management requires player control.", game.engine.time);
-            return;
-        }
-        game.extraction_key_needs_release = game.extraction_key_needs_release or game.block_interaction.key_down;
-        game.extraction_mouse_needs_release = game.extraction_mouse_needs_release or game.block_interaction.mouse_down;
-        game.quarry_management_open = true;
-        game.extraction_status = null;
-        game.updateBlueprintInputBlock();
+    fn currentCutReview(game: *const Game) ?tree_cut_order_commands.Review {
+        const selection = game.extraction_draft.cutSelection() orelse return null;
+        const review = game.cut_review orelse return null;
+        return if (std.meta.eql(selection, review.selection)) review else null;
     }
 
-    fn closeQuarryManagement(game: *Game) void {
-        game.quarry_management_open = false;
+    fn acceptCutPreview(game: *Game, generation: u64, reply: tree_cut_order_commands.Review) void {
+        const selection = game.extraction_draft.cutSelection() orelse return;
+        if (generation == game.extraction_draft.generation and std.meta.eql(selection, reply.selection)) game.cut_review = reply;
+    }
+
+    fn updateCutPreview(game: *Game) void {
+        if (game.currentCutReview() == null) game.cut_review = null;
+        const client = game.world_client orelse return;
+        if (game.cut_preview_generation) |generation| {
+            const reply = client.pollTreeCutOrderPreview() orelse return;
+            game.cut_preview_generation = null;
+            game.acceptCutPreview(generation, reply);
+        }
+        if (!game.engine.input_controller.focused or game.engine.input_controller.focus_changed) return;
+        const draft = &game.extraction_draft;
+        const selection = draft.cutSelection() orelse return;
+        if (game.currentCutReview() != null or game.cut_pending != null) return;
+        client.tryPreviewTreeCutOrder(selection) catch |err| {
+            if (err != error.Busy) game.cut_review = .{
+                .selection = selection,
+                .status = if (err == error.ServiceStopped) .service_stopped else .resource_exhausted,
+            };
+            return;
+        };
+        game.cut_preview_generation = draft.generation;
+    }
+
+    fn submitCutOrder(game: *Game) void {
+        const draft = &game.extraction_draft;
+        draft.checkBudget(game.layout().size_in_blocks);
+        if (!draft.canSubmit() or game.cut_pending != null) return;
+        const review = game.currentCutReview() orelse return;
+        const count = review.eligible orelse return;
+        if (review.status != .success or count == 0) return;
+        const client = game.world_client orelse return;
+        const submission = client.tryTreeCutOrder(.{ .confirm = .{ .selection = review.selection, .reviewed_count = count } }) catch {
+            game.showExtractionStatus("Could not submit the cutting order. Try again.");
+            return;
+        };
+        game.extraction_status = null;
+        game.cut_pending = .{ .request_id = submission.request_id, .generation = draft.generation };
+    }
+
+    fn acceptCutOrderResult(game: *Game, result: tree_cut_order_commands.Result) void {
+        if (!game.commandResultCurrent(result.command)) return;
+        const pending = game.cut_pending orelse return;
+        if (pending.request_id != result.request_id) return;
+        game.cut_pending = null;
+        if (pending.generation) |generation| {
+            const current = game.extraction_draft.active() and generation == game.extraction_draft.generation;
+            if (current and result.status == .success) game.leaveExtractionDraft();
+            if (current and (result.status == .no_eligible_trees or result.status == .selection_changed)) game.cut_review = null;
+            if (result.eligible) |count| {
+                const change = result.count_change orelse 0;
+                if (change != 0 and (result.status == .success or result.status == .no_eligible_trees)) {
+                    const previous = @as(i32, count) - change;
+                    const message = if (result.status == .success)
+                        std.fmt.bufPrint(&game.cut_status_buffer, "Cutting order created. Reviewed {d}, confirmed {d} eligible trees.", .{ previous, count })
+                    else
+                        std.fmt.bufPrint(&game.cut_status_buffer, "No eligible trees at confirmation. Reviewed {d}, confirmed 0.", .{previous});
+                    game.showExtractionStatus(message catch unreachable);
+                    return;
+                }
+            }
+        }
+        game.showExtractionStatus(switch (result.status) {
+            .success => if (pending.generation != null) "Cutting order created." else switch (result.mode orelse unreachable) {
+                .enabled => "Cutting order enabled.",
+                .stopped => "Cutting order stopped. Paid cuts will finish.",
+                .canceled => "Cutting order canceled. Paid cuts will finish.",
+            },
+            else => cutOrderStatusMessage(result.status),
+        });
+    }
+
+    fn cutOrderStatusMessage(status: tree_cut_order_commands.Status) []const u8 {
+        return switch (status) {
+            .success => unreachable,
+            .invalid_bounds => "The authority rejected the cutting box bounds.",
+            .cell_budget => "The cutting box exceeds the cell limit.",
+            .chunk_budget => "The cutting box exceeds the source chunk limit.",
+            .too_many_targets => "Too many eligible trees. Choose a smaller box.",
+            .no_eligible_trees => "No eligible adult trees in the box.",
+            .selection_changed => "The trees changed during confirmation. Review the current count and try again.",
+            .missing_data => "The authority could not load the selected area. Try again.",
+            .resource_exhausted => "The authority ran out of resources. Try again.",
+            .invalid_order => "This cutting order is no longer available.",
+            .out_of_reach => "Move within 30 m of the cutting order bounds to manage it.",
+            .service_stopped => "The world service is stopping.",
+        };
+    }
+
+    fn openWorkManagement(game: *Game) void {
+        if (!game.canOpenWorkTools()) return;
+        game.work_management_open = true;
+        game.captureWorkInputs();
+    }
+
+    fn closeWorkManagement(game: *Game) void {
+        game.work_management_open = false;
         game.updateBlueprintInputBlock();
     }
 
@@ -750,7 +895,7 @@ const Game = struct {
     }
 
     fn submitQuarryMode(game: *Game, id: u64, enabled: bool) void {
-        if (!game.quarry_management_open or game.quarry_mode_pending != null or game.control_mode != .player) return;
+        if (!game.work_management_open or game.quarry_mode_pending != null or game.control_mode != .player) return;
         const world = if (game.world) |*world| world else return;
         const record = world.quarryRecord(id) orelse return;
         const scene = game.engine.active_scene orelse return;
@@ -763,6 +908,27 @@ const Game = struct {
         };
         game.quarry_mode_pending = .{ .request_id = submitted.request_id, .id = id };
         game.forgetFoodWait(.{ .world_session = client.service.world_session, .kind = .quarry, .id = id, .lifetime = id });
+    }
+
+    fn submitCutManagement(game: *Game, identity: regional_job_client.stream.Identity, action: @FieldType(tree_cut_order_commands.Management, "action")) void {
+        if (!game.work_management_open or game.cut_pending != null or game.control_mode != .player) return;
+        const entry = game.regional_jobs.jobs.get(identity) orelse return;
+        const order = entry.activeCutOrder() orelse return;
+        const scene = game.engine.active_scene orelse return;
+        const position = scene.camera.position;
+        if (!extraction_zone.withinManagementReach(game.layout(), order.bounds, position)) return;
+        const client = game.world_client orelse return;
+        const submission = client.tryTreeCutOrder(.{ .manage = .{
+            .world_session = identity.world_session,
+            .id = identity.id,
+            .viewpoint = .{ position[0], position[1], position[2] },
+            .action = action,
+        } }) catch {
+            game.showExtractionStatus("Could not submit the cutting order change. Try again.");
+            return;
+        };
+        game.extraction_status = null;
+        game.cut_pending = .{ .request_id = submission.request_id };
     }
 
     fn discardBlueprintDraft(game: *Game) void {
@@ -2014,9 +2180,10 @@ const Game = struct {
         if (zgui.button("Close", .{})) game.closeWorkbench();
     }
 
-    fn drawBlueprintUI(game: *Game) void {
+    fn drawBlueprintUI(game: *Game) ?f32 {
         const screen = zgui.io.getDisplaySize();
         const status = game.blueprint_tool.statusMessage(game.engine.real_time);
+        var status_bottom: ?f32 = null;
         if (game.blueprint_tool.mode == .capture or game.blueprint_tool.mode == .preview or status != null) {
             zgui.setNextWindowPos(.{ .x = screen[0] - 16, .y = 16, .pivot_x = 1 });
             _ = zgui.begin("Blueprint status", .{ .flags = .{ .always_auto_resize = true, .no_title_bar = true, .no_collapse = true, .no_saved_settings = true, .no_focus_on_appearing = true, .no_mouse_inputs = true, .no_nav_inputs = true, .no_nav_focus = true } });
@@ -2051,6 +2218,7 @@ const Game = struct {
             }
             if (game.blueprint_tool.error_message) |message| zgui.textUnformatted(message);
             if (status) |message| zgui.textUnformatted(message);
+            status_bottom = zgui.getWindowPos()[1] + zgui.getWindowSize()[1];
             zgui.end();
         }
         if (game.blueprint_tool.chooser_open) {
@@ -2084,75 +2252,137 @@ const Game = struct {
             if (zgui.button("Cancel capture", .{})) game.discardBlueprintDraft();
             zgui.end();
         }
+        return status_bottom;
     }
 
-    fn drawExtractionUI(game: *Game) void {
+    fn workDialogAwaitsMouseRelease(game: *Game) bool {
+        // ImGui may consume the press and release in different frames even
+        // when both callbacks ran before this dialog was first drawn.
+        if (!game.extraction_mouse_needs_release and !zgui.isMouseDown(.left)) game.work_dialog_mouse_held = false;
+        return game.work_dialog_mouse_held;
+    }
+
+    fn drawExtractionMenu(game: *Game) void {
+        if (!game.extraction_menu_open) return;
+        const screen = zgui.io.getDisplaySize();
+        zgui.setNextWindowPos(.{ .x = screen[0] / 2, .y = screen[1] / 2, .pivot_x = 0.5, .pivot_y = 0.5 });
+        _ = zgui.begin("Designate work", .{ .flags = .{ .always_auto_resize = true, .no_collapse = true, .no_saved_settings = true } });
+        defer zgui.end();
+        zgui.beginDisabled(.{ .disabled = game.workDialogAwaitsMouseRelease() });
+        defer zgui.endDisabled();
+        if (zgui.button("Quarry", .{})) game.selectExtractionTool(.quarry);
+        if (zgui.button("Cut trees", .{})) game.selectExtractionTool(.cut_trees);
+    }
+
+    fn drawExtractionUI(game: *Game, blueprint_status_bottom: ?f32) void {
         const draft = &game.extraction_draft;
-        const pending = game.extraction_pending != null;
+        const cutting = draft.kind == .cut_trees;
+        const pending = if (cutting) game.cut_pending != null else game.extraction_pending != null;
+        const creating_cut = if (game.cut_pending) |cut| cut.generation != null else false;
         const status = if (game.engine.real_time < game.extraction_status_until) game.extraction_status else null;
-        const hint = !game.quarry_management_open and game.overlay == .none and game.blueprint_tool.mode == .none and !game.blueprint_tool.chooser_open and game.warehouse_tool.dialog == null and game.workbench_tool.dialog == null and game.gatherer_dialog == null and game.control_mode == .player and game.world != null and game.world.?.extraction_claims.count() != 0;
-        if (!draft.active() and !pending and status == null and !hint) return;
+        const creating_quarry = game.extraction_pending != null;
+        const hint = blueprint_status_bottom == null and status == null and !creating_cut and !creating_quarry and
+            game.world_client != null and game.canOpenWorkTools();
+        if (!draft.active() and !creating_quarry and !creating_cut and status == null and !hint) return;
 
         const screen = zgui.io.getDisplaySize();
-        zgui.setNextWindowPos(.{ .x = screen[0] - 16, .y = 16, .pivot_x = 1 });
+        const top = if (blueprint_status_bottom) |bottom| bottom + zgui.getStyle().item_spacing[1] else 16;
+        zgui.setNextWindowPos(.{ .x = screen[0] - 16, .y = top, .pivot_x = 1 });
         _ = zgui.begin("Extraction zone status", .{ .flags = .{ .always_auto_resize = true, .no_title_bar = true, .no_collapse = true, .no_saved_settings = true, .no_focus_on_appearing = true, .no_mouse_inputs = true, .no_nav_inputs = true, .no_nav_focus = true } });
         if (draft.active()) {
-            zgui.textUnformatted("Quarry");
+            zgui.textUnformatted(if (cutting) "Cut trees" else "Quarry");
             zgui.textUnformatted(switch (draft.stage) {
-                .anchor => "Mouse1 selects the first corner",
+                .anchor => if (cutting) "Click the ground or a living tree" else "Mouse1 selects the first corner",
                 .footprint => "Aim at the opposite corner and click Mouse1",
-                .depth => "Mouse up/down adjusts depth. Mouse1 fixes it.",
-                .ready => "Enter reviews the quarry",
-                .confirmation => "Confirm the quarry bounds",
+                .depth => if (cutting) "Move the mouse up or down. Click to fix the height." else "Mouse up/down adjusts depth. Mouse1 fixes it.",
+                .ready => if (cutting) "Enter reviews the cutting order" else "Enter reviews the quarry",
+                .confirmation => if (cutting) "Confirm the cutting order" else "Confirm the quarry bounds",
                 .inactive => unreachable,
             });
-            if (draft.bounds) |bounds| zgui.text("{d} × {d} × {d}", .{ bounds.size[0], bounds.size[1], bounds.size[2] });
-            if (draft.issue) |issue| zgui.textUnformatted(issue.message());
-            zgui.textUnformatted(if (draft.stage == .confirmation) "Esc returns to the box" else "Esc or G cancels the draft");
+            if (cutting) {
+                if (draft.stage != .confirmation) game.drawCutSelectionDetails();
+            } else {
+                if (draft.bounds) |bounds| zgui.text("{d} × {d} × {d}", .{ bounds.size[0], bounds.size[1], bounds.size[2] });
+                if (draft.issue) |issue| zgui.textUnformatted(issue.message());
+            }
+            zgui.textUnformatted(if (draft.stage == .confirmation) "Esc returns to the box" else "Esc cancels the draft");
         }
-        if (pending) zgui.textUnformatted("Creating extraction zone…");
+        if (creating_quarry) zgui.textUnformatted("Creating extraction zone…");
+        if (creating_cut) zgui.textUnformatted("Confirming cutting order…");
         if (status) |message| zgui.textUnformatted(message);
-        if (hint and !draft.active()) zgui.textUnformatted("G: designate quarry   Shift+G: manage nearby quarries");
+        if (hint) zgui.textUnformatted("X to designate work   Shift+X to manage nearby orders");
         zgui.end();
 
         if (draft.stage != .confirmation) return;
         zgui.setNextWindowPos(.{ .x = screen[0] / 2, .y = screen[1] / 2, .pivot_x = 0.5, .pivot_y = 0.5 });
-        _ = zgui.begin("Confirm quarry", .{ .flags = .{ .always_auto_resize = true, .no_collapse = true, .no_saved_settings = true } });
+        _ = zgui.begin(if (cutting) "Review cutting order" else "Confirm quarry", .{ .flags = .{ .always_auto_resize = true, .no_collapse = true, .no_saved_settings = true } });
         defer zgui.end();
-        zgui.textUnformatted("Every block must yield material a warehouse can store.");
-        zgui.textUnformatted("Placement stays blocked throughout the box");
-        zgui.textUnformatted("even after resources are exhausted.");
-        zgui.textUnformatted("This version has no action to remove an extraction zone.");
-        zgui.beginDisabled(.{ .disabled = pending or !draft.canSubmit() });
-        if (zgui.button("Create quarry", .{})) game.submitExtractionZone();
-        zgui.endDisabled();
+        zgui.beginDisabled(.{ .disabled = game.workDialogAwaitsMouseRelease() });
+        defer zgui.endDisabled();
+        if (cutting) {
+            game.drawCutSelectionDetails();
+            const review = game.currentCutReview();
+            zgui.beginDisabled(.{ .disabled = pending or review == null or (review.?.eligible orelse 0) == 0 });
+            if (zgui.button("Create cutting order", .{})) game.submitCutOrder();
+            zgui.endDisabled();
+            if (!pending and review != null and (review.?.eligible orelse 0) == 0) {
+                zgui.sameLine(.{});
+                if (zgui.button("Retry preview", .{})) game.cut_review = null;
+            }
+        } else {
+            zgui.textUnformatted("Every block must yield material a warehouse can store.");
+            zgui.textUnformatted("Placement stays blocked throughout the box");
+            zgui.textUnformatted("even after resources are exhausted.");
+            zgui.textUnformatted("This version has no action to remove an extraction zone.");
+            zgui.beginDisabled(.{ .disabled = pending or !draft.canSubmit() });
+            if (zgui.button("Create quarry", .{})) game.submitExtractionZone();
+            zgui.endDisabled();
+        }
         zgui.sameLine(.{});
         if (zgui.button("Back to box", .{})) game.backToExtractionBox();
     }
 
-    fn drawQuarryManagement(game: *Game) void {
-        if (!game.quarry_management_open) return;
+    fn drawCutSelectionDetails(game: *const Game) void {
+        const draft = &game.extraction_draft;
+        if (draft.bounds) |bounds| {
+            zgui.text("{d} × {d} × {d}   Z {d}–{d}", .{ bounds.size[0], bounds.size[1], bounds.size[2], bounds.min[2], bounds.min[2] + bounds.size[2] - 1 });
+            const anchor = draft.anchor.?;
+            const selection: tree_cut_orders.Selection = .{ .bounds = bounds, .first = .{ anchor[0], anchor[1] } };
+            zgui.text("Worker limit   {d}", .{selection.workerLimit()});
+        }
+        if (draft.issue) |issue| {
+            zgui.textUnformatted(if (issue == .no_anchor) "Aim at the ground or a living tree." else issue.message());
+        } else if (game.currentCutReview()) |review| {
+            if (review.eligible) |count| zgui.text("Eligible adult trees   {d}", .{count}) else zgui.textUnformatted(cutOrderStatusMessage(review.status));
+        } else if (draft.cutSelection() != null) {
+            zgui.textUnformatted("Counting eligible adult trees…");
+        }
+    }
+
+    fn drawWorkManagement(game: *Game) void {
+        if (!game.work_management_open) return;
         const screen = zgui.io.getDisplaySize();
         const scale = zgui.getStyle().font_scale_dpi;
         zgui.setNextWindowPos(.{ .x = screen[0] / 2, .y = screen[1] / 2, .pivot_x = 0.5, .pivot_y = 0.5 });
         zgui.setNextWindowSize(.{ .w = @min(520 * scale, @max(1, screen[0] - 24 * scale)), .h = @min(420 * scale, @max(1, screen[1] - 24 * scale)) });
-        _ = zgui.begin("Nearby quarries", .{ .flags = .{ .no_collapse = true, .no_saved_settings = true } });
+        _ = zgui.begin("Nearby work orders", .{ .flags = .{ .no_collapse = true, .no_saved_settings = true } });
         defer zgui.end();
+        zgui.beginDisabled(.{ .disabled = game.workDialogAwaitsMouseRelease() });
+        defer zgui.endDisabled();
         zgui.pushTextWrapPos(zgui.getCursorPosX() + @max(1, zgui.getContentRegionAvail()[0]));
         defer zgui.popTextWrapPos();
-        zgui.textWrapped("Discovered quarries within 30 m of their bounds.", .{});
+        zgui.textWrapped("Discovered quarries and cutting orders within 30 m of their bounds.", .{});
         zgui.textWrapped("Stop prevents new work. Accepted work finishes.", .{});
-        zgui.textWrapped("Claims stay reserved; manual mining remains available.", .{});
-        if (zgui.button("Close (Esc / Shift+G)", .{})) game.closeQuarryManagement();
+        if (zgui.button("Close (Esc / Shift+X)", .{})) game.closeWorkManagement();
         if (game.engine.real_time < game.extraction_status_until) if (game.extraction_status) |status| zgui.textWrapped("{s}", .{status});
-        if (game.quarry_mode_pending != null) zgui.textUnformatted("Waiting for authority...");
+        if (game.quarry_mode_pending != null or game.cut_pending != null) zgui.textUnformatted("Waiting for authority…");
         var records: std.ArrayList(extraction_stream.Record) = .empty;
         defer records.deinit(game.allocator);
         game.nearbyQuarries(&records) catch {
             zgui.textUnformatted("Could not read nearby quarry data. Try again.");
             return;
         };
-        if (records.items.len == 0) zgui.textWrapped("No nearby quarry data. Move nearer to a registered quarry, including an empty one, and wait for world data.", .{});
+        if (records.items.len > 0) zgui.textWrapped("Quarry claims stay reserved. Manual mining remains available.", .{});
         for (records.items) |record| {
             zgui.separator();
             zgui.text("Quarry #{d}: {s}", .{ record.id, if (record.enabled) @as([]const u8, "Enabled") else "Stopped" });
@@ -2164,6 +2394,24 @@ const Game = struct {
             }
             game.drawQuarryModeButton(record);
         }
+        const scene = game.engine.active_scene orelse return;
+        var cuts: std.ArrayList(regional_job_client.Entry) = .empty;
+        defer cuts.deinit(game.allocator);
+        var entries = game.regional_jobs.jobs.valueIterator();
+        while (entries.next()) |entry| {
+            const order = entry.activeCutOrder() orelse continue;
+            if (extraction_zone.withinManagementReach(game.layout(), order.bounds, scene.camera.position)) cuts.append(game.allocator, entry.*) catch {
+                zgui.textUnformatted("Could not read nearby cutting orders. Try again.");
+                return;
+            };
+        }
+        std.mem.sort(regional_job_client.Entry, cuts.items, {}, struct {
+            fn less(_: void, a: regional_job_client.Entry, b: regional_job_client.Entry) bool {
+                return a.record.identity.id < b.record.identity.id;
+            }
+        }.less);
+        for (cuts.items) |entry| game.drawCutManagementRow(entry.record.identity, entry.record.work.cut_order);
+        if (records.items.len == 0 and cuts.items.len == 0) zgui.textUnformatted("No nearby work orders discovered.");
     }
 
     fn drawQuarryModeButton(game: *Game, record: extraction_stream.Record) void {
@@ -2172,6 +2420,24 @@ const Game = struct {
         zgui.beginDisabled(.{ .disabled = game.quarry_mode_pending != null });
         if (zgui.button(label, .{})) game.submitQuarryMode(record.id, !record.enabled);
         zgui.endDisabled();
+    }
+
+    fn drawCutManagementRow(game: *Game, identity: regional_job_client.stream.Identity, order: regional_job_client.stream.CutOrder) void {
+        zgui.separator();
+        zgui.text("Cutting order #{d}: {s}", .{ identity.id, if (order.stopped) @as([]const u8, "Stopped") else "Enabled" });
+        const bounds = order.bounds;
+        zgui.text("At {d}, {d}, {d}   {d} × {d} × {d}", .{ bounds.min[0], bounds.min[1], bounds.min[2], bounds.size[0], bounds.size[1], bounds.size[2] });
+        zgui.text("Trees remaining   {d}", .{order.remaining});
+        zgui.text("Working lumberjacks   {d} / {d}", .{ order.working, order.limit });
+        if (order.waiting_for_food != 0) zgui.text("Waiting for food   {d} {s}", .{ order.waiting_for_food, if (order.waiting_for_food == 1) @as([]const u8, "tree") else "trees" });
+        var id_buffer: [24]u8 = undefined;
+        zgui.pushStrId(std.fmt.bufPrint(&id_buffer, "{d}", .{identity.id}) catch unreachable);
+        defer zgui.popId();
+        zgui.beginDisabled(.{ .disabled = game.cut_pending != null });
+        defer zgui.endDisabled();
+        if (zgui.button(if (order.stopped) "Enable cuts" else "Stop cuts", .{})) game.submitCutManagement(identity, if (order.stopped) .enable else .stop);
+        zgui.sameLine(.{});
+        if (zgui.button("Cancel order", .{})) game.submitCutManagement(identity, .cancel);
     }
 
     fn appendSiteFrames(game: *Game, camera: *const Camera, capacity: usize) !void {
@@ -2460,7 +2726,7 @@ const Game = struct {
 
     fn setOverlay(game: *Game, overlay: Overlay) void {
         if (game.exit_requested or overlay == game.overlay) return;
-        if ((game.blueprint_tool.chooser_open or game.blueprint_tool.mode != .none or game.extraction_draft.active() or game.quarry_management_open) and overlay != .none) return;
+        if ((game.blueprint_tool.chooser_open or game.blueprint_tool.mode != .none or game.extraction_draft.active() or game.extraction_menu_open or game.work_management_open) and overlay != .none) return;
         if (game.overlay == .world_map and game.map_teleport != null) return;
         if (game.overlay == .world_map) game.cancelMapTeleport();
         if (overlay != .none) game.hand_craft_open = false;
@@ -2683,6 +2949,7 @@ const Game = struct {
         game.tool_commands.deinit(game.allocator);
         game.blueprint_tool.deinit(game.allocator);
         game.extraction_results.deinit(game.allocator);
+        game.cut_results.deinit(game.allocator);
         game.hand_craft_results.deinit(game.allocator);
         game.blueprint_render_instances.deinit(game.allocator);
         game.visible_quarry_frames.deinit(game.allocator);
@@ -2836,7 +3103,8 @@ const Game = struct {
         if (game.exit_requested) return;
         if (comptime debug_cursor_enabled) game.debug_cursor = false;
         game.extraction_draft.leave();
-        game.quarry_management_open = false;
+        game.extraction_menu_open = false;
+        game.work_management_open = false;
         game.hand_craft_open = false;
         game.gatherer_dialog = null;
         game.leaveBlueprintTool();
@@ -2893,7 +3161,7 @@ const Game = struct {
         // UI captures controls without suspending gravity or terrain collisions.
         var player_input: player_module.Input = .{};
         if (!engine.gameplay_input_blocked) {
-            // Depth selection owns mouse motion; the other in-world stages allow looking.
+            // Vertical adjustment owns mouse motion while the player sets the span.
             if (game.extraction_draft.stage != .depth) player.look(input.cursor_position_delta);
             const forward = @as(i8, @intFromBool(input.isKeyPressed(.w))) - @as(i8, @intFromBool(input.isKeyPressed(.s)));
             const right = @as(i8, @intFromBool(input.isKeyPressed(.d))) - @as(i8, @intFromBool(input.isKeyPressed(.a)));
@@ -4870,7 +5138,7 @@ fn onKeyPress(engine: *Engine, key_params: KeyParams, game_opaque: *anyopaque) v
 }
 
 fn onUIKeyPress(engine: *Engine, key_params: KeyParams, game_opaque: *anyopaque) bool {
-    if (!engine.input_controller.focused) return false;
+    if (!engine.input_controller.focused or !engine.window_context.window.getAttribute(.focused)) return false;
     const game: *Game = @ptrCast(@alignCast(game_opaque));
     return handleUIKeyPress(game, key_params);
 }
@@ -4899,17 +5167,22 @@ fn handleUIKeyPress(game: *Game, key_params: KeyParams) bool {
         if (key_params.key == .escape) game.closeHandCraft();
         return true;
     }
-    if (game.quarry_management_open) {
-        if (key_params.key == .escape or (key_params.key == .g and key_params.mods.shift and !key_params.mods.control)) game.closeQuarryManagement();
+    const work_shortcut = key_params.key == .x and !key_params.mods.control and !key_params.mods.alt and !key_params.mods.super;
+    if (game.extraction_menu_open) {
+        if (key_params.key == .escape or (work_shortcut and !key_params.mods.shift)) game.closeExtractionMenu();
+        if (key_params.key == .e) game.extraction_key_needs_release = true;
+        return true;
+    }
+    if (game.work_management_open) {
+        if (key_params.key == .escape or (work_shortcut and key_params.mods.shift)) game.closeWorkManagement();
         if (key_params.key == .e) game.extraction_key_needs_release = true;
         return true;
     }
     if (game.extraction_draft.active()) {
         switch (key_params.key) {
             .escape => if (game.extraction_draft.stage == .confirmation) game.backToExtractionBox() else game.leaveExtractionDraft(),
-            .g => if (!key_params.mods.control) game.leaveExtractionDraft(),
             .e => game.extraction_key_needs_release = true,
-            .enter, .kp_enter => if (game.extraction_draft.openConfirmation(game.layout().size_in_blocks)) game.updateBlueprintInputBlock(),
+            .enter, .kp_enter => game.reviewExtractionDraft(),
             .w, .a, .s, .d, .space => return game.extraction_draft.stage == .confirmation,
             else => {},
         }
@@ -4968,10 +5241,9 @@ fn handleUIKeyPress(game: *Game, key_params: KeyParams) bool {
             game.openHandCraft();
             return true;
         },
-        .g => {
-            if (!key_params.mods.control) {
-                if (key_params.mods.shift) game.openQuarryManagement() else game.enterExtractionDraft();
-            }
+        .x => {
+            if (!work_shortcut or game.control_mode != .player) return false;
+            if (key_params.mods.shift) game.openWorkManagement() else game.openExtractionMenu();
             return true;
         },
         .escape => {
@@ -5065,7 +5337,7 @@ fn handleExtractionMousePress(game: *Game, params: MouseButtonParams) bool {
     if (comptime debug_cursor_enabled) {
         if (game.debug_cursor) return true;
     }
-    const active = game.extraction_draft.active() or game.quarry_management_open;
+    const active = game.extraction_draft.active() or game.extraction_menu_open or game.work_management_open;
     if (params.button != .left) return active;
     if (active) {
         const stage = game.extraction_draft.stage;
@@ -5206,9 +5478,10 @@ fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque)
         view.bottom_inset = simulation_inset;
         game.handleMapAction(game.map_state.draw(game.allocator, engine.gctx, service.preparedGenerator(), view));
     };
-    game.drawBlueprintUI();
-    game.drawExtractionUI();
-    game.drawQuarryManagement();
+    const blueprint_status_bottom = game.drawBlueprintUI();
+    game.drawExtractionMenu();
+    game.drawExtractionUI(blueprint_status_bottom);
+    game.drawWorkManagement();
     game.drawWarehouseUI();
     game.drawWorkbenchUI();
     game.drawGathererUI();
@@ -6331,7 +6604,7 @@ test "debug cursor blocks game controls while preserving simulation and modal in
     try std.testing.expect(handleUIKeyPress(game, toggle));
     try std.testing.expect(game.blueprint_tool.mode == .capture and !game.debug_cursor);
     game.blueprint_tool.mode = .none;
-    try std.testing.expect(handleUIKeyPress(game, .{ .key = .g, .mods = .{} }));
+    try StreamingTest.chooseWorkTool(game, .quarry);
     try std.testing.expect(game.extraction_draft.active());
     try std.testing.expect(handleUIKeyPress(game, toggle));
     try std.testing.expect(!game.debug_cursor and game.extraction_draft.active());
@@ -6552,17 +6825,30 @@ const HandCraftUITest = struct {
 
     // Find the actual rendered buttons; no test-only widget coordinates or action hooks.
     fn click(game: *Game, index: usize, count: usize) !void {
+        try clickWindowButton(game, hand_craft_title, index, count);
+    }
+
+    fn clickWindowButton(game: *Game, name: []const u8, index: usize, count: usize) !void {
         zgui.io.addMousePositionEvent(-100, -100);
         frame(game);
         frame(game);
-        const list = window(hand_craft_title) orelse return error.DialogNotDrawn;
+        const bounds = try buttonBounds(name);
+        const spacing = zgui.getStyle().item_spacing[1];
+        const height = (bounds.max[1] - bounds.min[1] - spacing * @as(f32, @floatFromInt(count - 1))) / @as(f32, @floatFromInt(count));
+        zgui.io.addMousePositionEvent((bounds.min[0] + bounds.max[0]) / 2, bounds.min[1] + height / 2 + @as(f32, @floatFromInt(index)) * (height + spacing));
+        clickAtCursor(game);
+    }
+
+    fn buttonBounds(name: []const u8) !SimulationHudTest.Bounds {
+        const list = window(name) orelse return error.DialogNotDrawn;
         const color = zgui.colorConvertFloat4ToU32(zgui.getStyle().colors[@backingInt(zgui.StyleCol.button)]);
         var bounds: SimulationHudTest.Bounds = .{};
         for (list.getVertexBuffer()) |vertex| if (vertex.color & 0x00ffffff == color & 0x00ffffff) bounds.add(vertex.pos);
         try bounds.expectDrawn();
-        const spacing = zgui.getStyle().item_spacing[1];
-        const height = (bounds.max[1] - bounds.min[1] - spacing * @as(f32, @floatFromInt(count - 1))) / @as(f32, @floatFromInt(count));
-        zgui.io.addMousePositionEvent((bounds.min[0] + bounds.max[0]) / 2, bounds.min[1] + height / 2 + @as(f32, @floatFromInt(index)) * (height + spacing));
+        return bounds;
+    }
+
+    fn clickAtCursor(game: *Game) void {
         frame(game);
         zgui.io.addMouseButtonEvent(.left, true);
         handleMouseButtonPress(game, .{ .button = .left, .mods = .{} });
@@ -6974,7 +7260,7 @@ test "food wait UI ignores an earlier inspection and draws current construction 
 
     try world.installExtractionClaims(game.layout().encodeChunkCoords(.{ 1, 1, 1 }), &.{.{ .id = 7, .bounds = .{ .min = .{ 40, 40, 40 }, .size = .{ 1, 1, 1 } } }});
     game.control_mode = .player;
-    game.openQuarryManagement();
+    game.openWorkManagement();
     HandCraftUITest.frame(game);
     HandCraftUITest.frame(game);
     const quarry = service.requests.items.items[4].inspect_food_wait;
@@ -6986,7 +7272,7 @@ test "food wait UI ignores an earlier inspection and draws current construction 
     });
     game.receiveFoodWaitResponses();
     HandCraftUITest.frame(game);
-    try HandCraftUITest.expectDrawnText("Nearby quarries", .{ 1, 1, 1, 1 }, "Nearby quarries\nDiscovered quarries within 30 m of their bounds.\nStop prevents new work. Accepted work finishes.\nClaims stay reserved; manual mining remains available.\nClose (Esc / Shift+G)\nQuarry #7: Enabled\nAt 40, 40, 40; size 1 x 1 x 1\nWaiting for food\nRequired total   70 units\nAvailable nearby   55 units\nMining   30 units\nDelivery   40 units\nStop automatic work", 16);
+    try HandCraftUITest.expectDrawnText("Nearby work orders", .{ 1, 1, 1, 1 }, "Nearby work orders\nDiscovered quarries and cutting orders within 30 m of their bounds.\nStop prevents new work. Accepted work finishes.\nClose (Esc / Shift+X)\nQuarry claims stay reserved. Manual mining remains available.\nQuarry #7: Enabled\nAt 40, 40, 40; size 1 x 1 x 1\nWaiting for food\nRequired total   70 units\nAvailable nearby   55 units\nMining   30 units\nDelivery   40 units\nStop automatic work", 16);
 }
 
 test "direct workbench food wait dialog shows base ranges and ignores dismissed replies" {
@@ -7574,14 +7860,14 @@ test "hand crafting Tab respects all foreground and spectator gates and stale re
     try std.testing.expect(handleUIKeyPress(game, .{ .key = .tab, .mods = .{} }));
     try std.testing.expect(!game.hand_craft_open);
     game.warehouse_tool.dialog = null;
-    game.extraction_draft.enter();
+    game.extraction_draft.enter(.quarry);
     try std.testing.expect(handleUIKeyPress(game, .{ .key = .tab, .mods = .{} }));
     try std.testing.expect(!game.hand_craft_open);
     game.extraction_draft.leave();
-    game.quarry_management_open = true;
+    game.work_management_open = true;
     try std.testing.expect(handleUIKeyPress(game, .{ .key = .tab, .mods = .{} }));
     try std.testing.expect(!game.hand_craft_open);
-    game.quarry_management_open = false;
+    game.work_management_open = false;
     try std.testing.expect(!handleUIKeyPress(game, .{ .key = .f, .mods = .{} }));
     try std.testing.expect(!game.hand_craft_open);
     try std.testing.expect(handleUIKeyPress(game, .{ .key = .tab, .mods = .{} }));
@@ -8940,6 +9226,13 @@ const StreamingTest = struct {
         self.initWithLayout(&test_layout);
     }
 
+    fn chooseWorkTool(game: *Game, kind: ExtractionDraft.Kind) !void {
+        try std.testing.expect(handleUIKeyPress(game, .{ .key = .x, .mods = .{} }));
+        try std.testing.expect(game.extraction_menu_open and game.engine.gameplay_input_blocked);
+        game.selectExtractionTool(kind);
+        try std.testing.expect(game.extraction_draft.active() and !game.extraction_menu_open);
+    }
+
     fn toolTarget() [3]u32 {
         const origin = test_layout.origin_chunk;
         return .{
@@ -9067,6 +9360,7 @@ const StreamingTest = struct {
         self.game.tool_commands.deinit(allocator);
         self.game.blueprint_tool.deinit(allocator);
         self.game.extraction_results.deinit(allocator);
+        self.game.cut_results.deinit(allocator);
         self.game.hand_craft_results.deinit(allocator);
         self.game.regional_jobs.deinit(allocator);
         self.game.blueprint_render_instances.deinit(allocator);
@@ -11181,7 +11475,7 @@ test "opening blueprint name entry with held Enter waits for release before acce
         // Holding the opening press beyond ImGui's repeat delay must not submit.
         for (0..30) |_| {
             zgui.newFrame();
-            game.drawBlueprintUI();
+            _ = game.drawBlueprintUI();
             zgui.render();
             try std.testing.expectEqual(blueprint_capture.Stage.naming, game.blueprint_tool.selection.stage);
             try std.testing.expectEqual(null, game.blueprint_tool.error_message);
@@ -11189,13 +11483,13 @@ test "opening blueprint name entry with held Enter waits for release before acce
         zgui.io.addKeyEvent(gui_key, false);
         for (0..2) |_| {
             zgui.newFrame();
-            game.drawBlueprintUI();
+            _ = game.drawBlueprintUI();
             zgui.render();
         }
         try std.testing.expect(!game.blueprint_tool.name_focus);
         zgui.io.addKeyEvent(gui_key, true);
         zgui.newFrame();
-        game.drawBlueprintUI();
+        _ = game.drawBlueprintUI();
         zgui.render();
         // A separate Enter now submits the name through the dialog normally.
         try std.testing.expectEqualStrings("Enter a nonempty blueprint name.", game.blueprint_tool.error_message.?);
@@ -11572,7 +11866,7 @@ test "extraction draft targets the surface, keeps anchor height, and renders bur
     const left: MouseButtonParams = .{ .button = .left, .mods = .{} };
     const anchor = StreamingTest.toolTarget();
     const endpoint = [3]u32{ anchor[0] + 4, anchor[1] + 4, anchor[2] + 2 };
-    try std.testing.expect(handleUIKeyPress(game, .{ .key = .g, .mods = .{} }));
+    try StreamingTest.chooseWorkTool(game, .quarry);
     handleMouseButtonPress(game, left);
     handleMouseButtonRelease(game, left);
     game.updateExtractionTool();
@@ -11621,7 +11915,7 @@ test "extraction draft keeps WASD movement and stage-specific mouse controls thr
         defer fixture.deinit();
         try fixture.preparePlayerToolTest();
         const game = &fixture.game;
-        try std.testing.expect(handleUIKeyPress(game, .{ .key = .g, .mods = .{} }));
+        try StreamingTest.chooseWorkTool(game, .quarry);
         for (0..clicks) |_| {
             handleMouseButtonPress(game, left);
             handleMouseButtonRelease(game, left);
@@ -11700,7 +11994,7 @@ test "extraction draft preserves quick-tap and held Space jumps and discards edg
             defer fixture.deinit();
             try fixture.preparePlayerToolTest();
             const game = &fixture.game;
-            try std.testing.expect(handleUIKeyPress(game, .{ .key = .g, .mods = .{} }));
+            try StreamingTest.chooseWorkTool(game, .quarry);
             for (0..clicks) |_| {
                 handleMouseButtonPress(game, left);
                 handleMouseButtonRelease(game, left);
@@ -11739,45 +12033,42 @@ test "extraction draft preserves quick-tap and held Space jumps and discards edg
     }
 }
 
-test "extraction draft entry and cancellation preserve held walking climbing and a queued jump" {
-    for ([_]bool{ false, true }) |leaving| {
-        for ([_]bool{ false, true }) |held| {
-            var fixture: StreamingTest = .{};
-            fixture.init();
-            defer fixture.deinit();
-            try fixture.preparePlayerToolTest();
-            const game = &fixture.game;
-            const g: KeyParams = .{ .key = .g, .mods = .{} };
-            if (leaving) try std.testing.expect(handleUIKeyPress(game, g));
-            game.player = PlayerController.init(std.testing.allocator, .{ 1.5, 0.5, 0 });
-            try fixture.input.pressed_keys.put(.w, {});
-            const space: KeyParams = .{ .key = .space, .mods = .{} };
-            try std.testing.expect(!handleUIKeyPress(game, space));
-            handleKeyPress(game, space);
-            if (held) {
-                try fixture.input.pressed_keys.put(.space, {});
-                fixture.engine.frame_delta = player_module.climb_hold_seconds + 0.05;
-                fixture.engine.time = fixture.engine.frame_delta;
-                game.updateGameplay(false);
-                try std.testing.expect(game.player.?.auto_climb);
-            } else handleKeyRelease(game, space);
-            const before = game.player.?.position;
-            const velocity = if (held) game.player.?.vertical_velocity else player_module.jump_speed;
-            const held_seconds = game.player.?.space_held_seconds;
-            try std.testing.expect(handleUIKeyPress(game, g));
-            try std.testing.expectEqual(!leaving, game.extraction_draft.active());
-            try std.testing.expectEqual(!held, game.jump_requested);
-            try std.testing.expectEqual(held, game.player.?.auto_climb);
-            try std.testing.expectEqual(held_seconds, game.player.?.space_held_seconds);
-            fixture.engine.frame_delta = 0.1;
-            fixture.engine.time += fixture.engine.frame_delta;
+test "extraction draft cancellation preserves held walking climbing and a queued jump" {
+    for ([_]bool{ false, true }) |held| {
+        var fixture: StreamingTest = .{};
+        fixture.init();
+        defer fixture.deinit();
+        try fixture.preparePlayerToolTest();
+        const game = &fixture.game;
+        try StreamingTest.chooseWorkTool(game, .quarry);
+        game.player = PlayerController.init(std.testing.allocator, .{ 1.5, 0.5, 0 });
+        try fixture.input.pressed_keys.put(.w, {});
+        const space: KeyParams = .{ .key = .space, .mods = .{} };
+        try std.testing.expect(!handleUIKeyPress(game, space));
+        handleKeyPress(game, space);
+        if (held) {
+            try fixture.input.pressed_keys.put(.space, {});
+            fixture.engine.frame_delta = player_module.climb_hold_seconds + 0.05;
+            fixture.engine.time = fixture.engine.frame_delta;
             game.updateGameplay(false);
-            try std.testing.expectApproxEqAbs(before[1] + player_module.walk_speed * 0.1, game.player.?.position[1], 0.000001);
-            try std.testing.expectApproxEqAbs(before[2] + velocity * 0.1 - 0.5 * player_module.gravity * 0.1 * 0.1, game.player.?.position[2], 0.000001);
-            if (held) {
-                try std.testing.expect(game.player.?.auto_climb);
-                try std.testing.expectApproxEqAbs(held_seconds + 0.1, game.player.?.space_held_seconds, 0.000001);
-            }
+            try std.testing.expect(game.player.?.auto_climb);
+        } else handleKeyRelease(game, space);
+        const before = game.player.?.position;
+        const velocity = if (held) game.player.?.vertical_velocity else player_module.jump_speed;
+        const held_seconds = game.player.?.space_held_seconds;
+        try std.testing.expect(handleUIKeyPress(game, .{ .key = .escape, .mods = .{} }));
+        try std.testing.expect(!game.extraction_draft.active());
+        try std.testing.expectEqual(!held, game.jump_requested);
+        try std.testing.expectEqual(held, game.player.?.auto_climb);
+        try std.testing.expectEqual(held_seconds, game.player.?.space_held_seconds);
+        fixture.engine.frame_delta = 0.1;
+        fixture.engine.time += fixture.engine.frame_delta;
+        game.updateGameplay(false);
+        try std.testing.expectApproxEqAbs(before[1] + player_module.walk_speed * 0.1, game.player.?.position[1], 0.000001);
+        try std.testing.expectApproxEqAbs(before[2] + velocity * 0.1 - 0.5 * player_module.gravity * 0.1 * 0.1, game.player.?.position[2], 0.000001);
+        if (held) {
+            try std.testing.expect(game.player.?.auto_climb);
+            try std.testing.expectApproxEqAbs(held_seconds + 0.1, game.player.?.space_held_seconds, 0.000001);
         }
     }
 }
@@ -11790,7 +12081,7 @@ test "extraction confirmation captures movement and jump edges while physics con
     const game = &fixture.game;
     const space: KeyParams = .{ .key = .space, .mods = .{} };
     const escape: KeyParams = .{ .key = .escape, .mods = .{} };
-    try std.testing.expect(handleUIKeyPress(game, .{ .key = .g, .mods = .{} }));
+    try StreamingTest.chooseWorkTool(game, .quarry);
     game.extraction_draft.stage = .ready;
     game.extraction_draft.bounds = .{ .min = StreamingTest.toolTarget(), .size = .{ 1, 1, 1 } };
     const bounds = game.extraction_draft.bounds;
@@ -11848,7 +12139,6 @@ test "extraction draft cancels ordinary holds and consumes E and Mouse1 until re
     defer fixture.deinit();
     try fixture.preparePlayerToolTest();
     const game = &fixture.game;
-    const g: KeyParams = .{ .key = .g, .mods = .{} };
     const e: KeyParams = .{ .key = .e, .mods = .{} };
     const escape: KeyParams = .{ .key = .escape, .mods = .{} };
     const left: MouseButtonParams = .{ .button = .left, .mods = .{} };
@@ -11856,7 +12146,7 @@ test "extraction draft cancels ordinary holds and consumes E and Mouse1 until re
         if (source == .key) handleKeyPress(game, e) else handleMouseButtonPress(game, left);
         game.updateBlockTool();
         try std.testing.expect(game.block_interaction.holding != null);
-        try std.testing.expect(handleUIKeyPress(game, g));
+        try StreamingTest.chooseWorkTool(game, .quarry);
         try std.testing.expectEqual(null, game.block_interaction.holding);
         try std.testing.expect(handleUIKeyPress(game, escape));
         if (source == .key) handleKeyPress(game, e) else handleMouseButtonPress(game, left);
@@ -11877,7 +12167,7 @@ test "extraction draft cancels ordinary holds and consumes E and Mouse1 until re
     }
 
     game.block_interaction.pending = .{ .request_id = 77 };
-    try std.testing.expect(handleUIKeyPress(game, g));
+    try StreamingTest.chooseWorkTool(game, .quarry);
     game.extraction_draft.stage = .ready;
     game.extraction_draft.bounds = .{ .min = StreamingTest.toolTarget(), .size = .{ 1, 1, 1 } };
     try std.testing.expect(handleUIKeyPress(game, .{ .key = .enter, .mods = .{} }));
@@ -11915,13 +12205,14 @@ test "extraction draft stays unavailable to the spectator and confirmation draws
     fixture.init();
     defer fixture.deinit();
     const game = &fixture.game;
-    const g: KeyParams = .{ .key = .g, .mods = .{} };
     game.control_mode = .spectator;
-    try std.testing.expect(handleUIKeyPress(game, g));
-    try std.testing.expect(!game.extraction_draft.active());
-    try std.testing.expectEqualStrings("Extraction zones require player control.", game.block_action_error.message(0).?);
+    const x: KeyParams = .{ .key = .x, .mods = .{} };
+    try std.testing.expect(!handleUIKeyPress(game, x));
+    handleKeyPress(game, x);
+    try std.testing.expect(!game.extraction_menu_open and !game.extraction_draft.active());
+    try std.testing.expectEqualDeep(BlockAction.remove, game.tool_commands.items[0]);
     game.control_mode = .player;
-    try std.testing.expect(handleUIKeyPress(game, g));
+    try StreamingTest.chooseWorkTool(game, .quarry);
     game.extraction_draft.stage = .ready;
     game.extraction_draft.bounds = .{ .min = StreamingTest.toolTarget(), .size = .{ 5, 5, 8 } };
     try std.testing.expect(handleUIKeyPress(game, .{ .key = .enter, .mods = .{} }));
@@ -11929,7 +12220,7 @@ test "extraction draft stays unavailable to the spectator and confirmation draws
     try std.testing.expectEqual(null, game.extraction_pending);
     for (0..2) |frame| {
         zgui.newFrame();
-        game.drawExtractionUI();
+        game.drawExtractionUI(null);
         if (frame > 0) {
             _ = zgui.begin("Confirm quarry", .{});
             const position = zgui.getWindowPos();
@@ -11957,12 +12248,11 @@ test "extraction draft submits only a confirmed selection and handles authority 
     defer fixture.deinit();
     const game = &fixture.game;
     game.world_client = try service.createClient();
-    const g: KeyParams = .{ .key = .g, .mods = .{} };
     const enter: KeyParams = .{ .key = .enter, .mods = .{} };
     const escape: KeyParams = .{ .key = .escape, .mods = .{} };
     const bounds: extraction_zone.Bounds = .{ .min = StreamingTest.toolTarget(), .size = .{ 5, 5, 8 } };
     for ([_]bool{ false, true }) |confirm| {
-        try std.testing.expect(handleUIKeyPress(game, g));
+        try StreamingTest.chooseWorkTool(game, .quarry);
         game.extraction_draft.stage = .ready;
         game.extraction_draft.bounds = bounds;
         try std.testing.expect(handleUIKeyPress(game, enter));
@@ -11997,7 +12287,7 @@ test "extraction material rejection keeps the selected box and explains warehous
     defer fixture.deinit();
     const game = &fixture.game;
     const bounds: extraction_zone.Bounds = .{ .min = StreamingTest.toolTarget(), .size = .{ 2, 2, 2 } };
-    game.extraction_draft.enter();
+    game.extraction_draft.enter(.quarry);
     game.extraction_draft.stage = .confirmation;
     game.extraction_draft.bounds = bounds;
     game.extraction_pending = .{ .request_id = 17, .generation = game.extraction_draft.generation };
@@ -12021,7 +12311,7 @@ test "extraction support refusal and inconclusive data outcomes keep the box wit
         defer fixture.deinit();
         const game = &fixture.game;
         const bounds: extraction_zone.Bounds = .{ .min = StreamingTest.toolTarget(), .size = .{ 2, 2, 2 } };
-        game.extraction_draft.enter();
+        game.extraction_draft.enter(.quarry);
         game.extraction_draft.stage = .confirmation;
         game.extraction_draft.bounds = bounds;
         game.extraction_pending = .{ .request_id = 17, .generation = game.extraction_draft.generation };
@@ -15460,30 +15750,29 @@ test "warehouse result after closing its dialog cannot reopen or replace another
     try std.testing.expect(fixture.engine.gameplay_input_blocked);
 }
 
-test "quarry mode Shift G modal owns input preserves designation and fences held controls and late results" {
+test "quarry mode Shift X modal owns input preserves designation and fences held controls and late results" {
     var fixture: StreamingTest = .{};
     fixture.init();
     defer fixture.deinit();
     try fixture.preparePlayerToolTest();
     const game = &fixture.game;
-    const shift_g: KeyParams = .{ .key = .g, .mods = .{ .shift = true } };
-    const g: KeyParams = .{ .key = .g, .mods = .{} };
+    const shift_x: KeyParams = .{ .key = .x, .mods = .{ .shift = true } };
     const e: KeyParams = .{ .key = .e, .mods = .{} };
     const escape: KeyParams = .{ .key = .escape, .mods = .{} };
     const left: MouseButtonParams = .{ .button = .left, .mods = .{} };
     handleKeyPress(game, e);
     game.updateBlockTool();
     try std.testing.expect(game.block_interaction.holding != null);
-    try std.testing.expect(handleUIKeyPress(game, shift_g));
-    try std.testing.expect(game.quarry_management_open and game.engine.gameplay_input_blocked);
+    try std.testing.expect(handleUIKeyPress(game, shift_x));
+    try std.testing.expect(game.work_management_open and game.engine.gameplay_input_blocked);
     try std.testing.expect(!game.engine.paused and !game.extraction_draft.active());
     try std.testing.expectEqual(null, game.block_interaction.holding);
-    for ([_]KeyParams{ g, e, .{ .key = .m, .mods = .{} }, .{ .key = .q, .mods = .{} } }) |key| try std.testing.expect(handleUIKeyPress(game, key));
+    for ([_]KeyParams{ .{ .key = .x, .mods = .{} }, e, .{ .key = .m, .mods = .{} }, .{ .key = .q, .mods = .{} } }) |key| try std.testing.expect(handleUIKeyPress(game, key));
     try std.testing.expect(handleExtractionMousePress(game, left));
-    try std.testing.expect(game.quarry_management_open and !game.extraction_draft.active());
+    try std.testing.expect(game.work_management_open and !game.extraction_draft.active());
     try std.testing.expectEqual(.player, game.control_mode);
     try std.testing.expect(handleUIKeyPress(game, escape));
-    try std.testing.expect(!game.quarry_management_open and !game.engine.gameplay_input_blocked);
+    try std.testing.expect(!game.work_management_open and !game.engine.gameplay_input_blocked);
     handleKeyPress(game, e);
     handleMouseButtonPress(game, left);
     game.updateBlockTool();
@@ -15498,7 +15787,7 @@ test "quarry mode Shift G modal owns input preserves designation and fences held
     const id = game.layout().encodeChunkCoords(game.layout().origin_chunk);
     try game.world.?.installExtractionClaims(id, &.{record});
     game.quarry_mode_pending = .{ .request_id = 77, .id = 1 };
-    try std.testing.expect(handleUIKeyPress(game, g));
+    try StreamingTest.chooseWorkTool(game, .quarry);
     try std.testing.expect(game.extraction_draft.active());
     var stopped = record;
     stopped.enabled = false;
@@ -15507,13 +15796,228 @@ test "quarry mode Shift G modal owns input preserves designation and fences held
     try std.testing.expect(game.quarry_mode_pending != null);
     game.acceptExtractionResult(.{ .request_id = 77, .status = .success, .zone = stopped });
     try std.testing.expectEqual(null, game.quarry_mode_pending);
-    try std.testing.expect(game.extraction_draft.active() and !game.quarry_management_open);
+    try std.testing.expect(game.extraction_draft.active() and !game.work_management_open);
     try std.testing.expect(!game.world.?.quarryRecord(1).?.enabled);
     try std.testing.expect(handleUIKeyPress(game, escape));
     game.control_mode = .spectator;
-    try std.testing.expect(handleUIKeyPress(game, shift_g));
-    try std.testing.expect(!game.quarry_management_open);
-    try std.testing.expectEqualStrings("Quarry management requires player control.", game.block_action_error.message(0).?);
+    try std.testing.expect(!handleUIKeyPress(game, shift_x));
+    try std.testing.expect(!game.work_management_open);
+}
+
+test "work order HUD leaves room for blueprint feedback and restores its shortcut hint" {
+    HandCraftUITest.initGUI();
+    defer zgui.deinit();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, .flat);
+    defer service.destroy();
+    game.world_client = try service.createClient();
+
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    try HandCraftUITest.expectDrawnText("Extraction zone status", .{ 1, 1, 1, 1 }, "X to designate work   Shift+X to manage nearby orders", 16);
+
+    game.blueprint_tool.setStatus(fixture.engine.real_time, "Construction site created.", block_messages.action_error_duration);
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    try std.testing.expect(HandCraftUITest.window("Extraction zone status") == null);
+    try HandCraftUITest.expectDrawnText("Blueprint status", .{ 1, 1, 1, 1 }, "Construction site created.", 16);
+
+    game.showExtractionStatus("Cutting order created.");
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    const blueprint_notice = HandCraftUITest.window("Blueprint status") orelse return error.BlueprintNoticeMissing;
+    const work_notice = HandCraftUITest.window("Extraction zone status") orelse return error.WorkNoticeMissing;
+    var blueprint_bottom = -std.math.inf(f32);
+    for (blueprint_notice.getVertexBuffer()) |vertex| blueprint_bottom = @max(blueprint_bottom, vertex.pos[1]);
+    var work_top = std.math.inf(f32);
+    for (work_notice.getVertexBuffer()) |vertex| work_top = @min(work_top, vertex.pos[1]);
+    try std.testing.expect(blueprint_bottom < work_top);
+    try HandCraftUITest.expectDrawnText("Extraction zone status", .{ 1, 1, 1, 1 }, "Cutting order created.", 16);
+
+    fixture.engine.real_time += block_messages.action_error_duration;
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    try std.testing.expect(HandCraftUITest.window("Blueprint status") == null);
+    try HandCraftUITest.expectDrawnText("Extraction zone status", .{ 1, 1, 1, 1 }, "X to designate work   Shift+X to manage nearby orders", 16);
+}
+
+test "work order menu captures clicks and a wrapped cutting draft confirms and manages real service state" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    HandCraftUITest.initGUI();
+    defer zgui.deinit();
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const service = try WorldDataService.create(io, a, &layout, .flat);
+    defer service.destroy();
+    service.setClockPaused(true);
+    try world_data_service.TreePlayerFixture.seedCuttable(service);
+    const root = world_data_service.TreePlayerFixture.tree.descriptor.root;
+    const client = try service.createClient();
+    var fixture: StreamingTest = .{};
+    fixture.initWithLayout(&layout);
+    defer fixture.deinit();
+    const game = &fixture.game;
+    game.world_client = client;
+    const Test = struct {
+        const x: KeyParams = .{ .key = .x, .mods = .{} };
+        const shift_x: KeyParams = .{ .key = .x, .mods = .{ .shift = true } };
+        const enter: KeyParams = .{ .key = .enter, .mods = .{} };
+        const left: MouseButtonParams = .{ .button = .left, .mods = .{} };
+
+        fn subscribe(f: *StreamingTest, chunk_x: i32) !void {
+            const token = f.game.world_client.?.requestChunks(.{ chunk_x, 0 }, 1, 3);
+            try f.subscribe(.{ chunk_x, 0, 1 }, token, .blocks);
+            try f.subscribe(.{ chunk_x, 0, 2 }, token, .blocks);
+        }
+
+        fn click(g: *Game) void {
+            handleMouseButtonPress(g, left);
+            handleMouseButtonRelease(g, left);
+            g.updateExtractionTool();
+        }
+
+        fn preview(g: *Game) !tree_cut_order_commands.Review {
+            for (0..5000) |_| {
+                g.updateExtractionTool();
+                if (g.currentCutReview()) |review| return review;
+                try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+            }
+            return error.TestCutPreviewTimeout;
+        }
+
+        fn waitOrder(g: *Game, identity: regional_job_client.stream.Identity, stopped: ?bool) !void {
+            for (0..5000) |_| {
+                _ = g.receiveChunks();
+                g.flushRegionalJobResyncs();
+                g.updateExtractionTool();
+                const order = if (g.regional_jobs.jobs.get(identity)) |entry| entry.activeCutOrder() else null;
+                if (g.cut_pending == null and (if (stopped) |value| order != null and order.?.stopped == value else order == null)) return;
+                try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+            }
+            return error.TestCutOrderTimeout;
+        }
+    };
+    try Test.subscribe(&fixture, 0);
+    try Test.subscribe(&fixture, 3);
+    while (!fixture.settled()) try fixture.waitAndApplyPackages();
+    fixture.camera.updateView(zmath.rotationX(math.pi / 2.0));
+    const root_view = RegionalConstructionGameTest.view(&layout, root) + Position{ 0, 0, 16 };
+    fixture.camera.updatePosition(root_view + Position{ 10, 0, 0 });
+    const ground = game.extractionSurfaceTarget().?;
+    try std.testing.expectEqual([3]u32{ ground[0], ground[1], ground[2] + 1 }, game.extractionAnchor(.cut_trees).?);
+    fixture.camera.updatePosition(root_view);
+    try std.testing.expect(game.extractionSurfaceTarget().?[2] > root[2]);
+    try std.testing.expectEqual(root, game.extractionAnchor(.cut_trees).?);
+    try std.testing.expect(!handleUIKeyPress(game, .{ .key = .g, .mods = .{} }));
+    try std.testing.expect(!handleUIKeyPress(game, .{ .key = .g, .mods = .{ .shift = true } }));
+    try std.testing.expect(!game.extraction_draft.active() and !game.work_management_open);
+    try std.testing.expect(handleUIKeyPress(game, Test.x));
+    try std.testing.expect(game.extraction_menu_open and game.engine.gameplay_input_blocked and !game.engine.paused);
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    const choice_buttons = try HandCraftUITest.buttonBounds("Designate work");
+    try std.testing.expect(handleUIKeyPress(game, Test.x));
+    zgui.io.addMousePositionEvent(choice_buttons.min[0] + 8, choice_buttons.min[1] + 8);
+    zgui.io.addMouseButtonEvent(.left, true);
+    handleMouseButtonPress(game, Test.left);
+    try std.testing.expect(game.block_interaction.requested != null);
+    try std.testing.expect(handleUIKeyPress(game, Test.x));
+    try std.testing.expect(game.work_dialog_mouse_held and game.block_interaction.requested == null);
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    zgui.io.addMouseButtonEvent(.left, false);
+    handleMouseButtonRelease(game, Test.left);
+    HandCraftUITest.frame(game);
+    try std.testing.expect(game.extraction_menu_open and !game.extraction_draft.active());
+    try HandCraftUITest.clickWindowButton(game, "Designate work", 1, 2);
+    try std.testing.expectEqual(.cut_trees, game.extraction_draft.kind);
+    try std.testing.expectEqual(.anchor, game.extraction_draft.stage);
+    try std.testing.expect(!game.extraction_click and !game.engine.gameplay_input_blocked and game.block_interaction.requested == null);
+    Test.click(game);
+    try std.testing.expectEqual(root, game.extraction_draft.anchor.?);
+    fixture.camera.updatePosition(root_view - Position{ 1, 0, 0 });
+    Test.click(game);
+    const draft = &game.extraction_draft;
+    try std.testing.expectEqual(.depth, draft.stage);
+    try std.testing.expect(handleUIKeyPress(game, Test.enter));
+    try std.testing.expectEqual(.depth, draft.stage);
+    const one_layer = try Test.preview(game);
+    try std.testing.expectEqualDeep(extraction_zone.Bounds{ .min = .{ 127, 16, root[2] }, .size = .{ 2, 1, 1 } }, one_layer.selection.bounds);
+    try std.testing.expectEqual([2]u32{ root[0], root[1] }, one_layer.selection.first);
+    try std.testing.expectEqual(1, one_layer.eligible.?);
+    try std.testing.expectEqual(1, one_layer.worker_limit.?);
+    fixture.input.cursor_position_delta = .{ 0, -2 * ExtractionDraft.pixels_per_block };
+    game.updateExtractionTool();
+    fixture.input.cursor_position_delta = .{ 0, 0 };
+    game.acceptCutPreview(draft.generation, one_layer);
+    try std.testing.expectEqual(null, game.currentCutReview());
+    const taller = try Test.preview(game);
+    try std.testing.expectEqual(3, taller.selection.bounds.size[2]);
+    try std.testing.expectEqual(one_layer.worker_limit, taller.worker_limit);
+    fixture.input.cursor_position_delta = .{ 0, 2 * ExtractionDraft.pixels_per_block };
+    Test.click(game);
+    fixture.input.cursor_position_delta = .{ 0, 0 };
+    try std.testing.expectEqualDeep(one_layer, try Test.preview(game));
+    try std.testing.expect(handleUIKeyPress(game, Test.enter));
+    try std.testing.expect(game.engine.gameplay_input_blocked and game.cut_pending == null);
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    try HandCraftUITest.expectDrawnText("Review cutting order", .{ 1, 1, 1, 1 }, "Review cutting order\n2 × 1 × 1   Z 56–56\nWorker limit   1\nEligible adult trees   1\nCreate cutting order\nBack to box", 16);
+    HandCraftUITest.frame(game);
+    const buttons = try HandCraftUITest.buttonBounds("Review cutting order");
+    zgui.io.addMousePositionEvent(buttons.min[0] + 10, (buttons.min[1] + buttons.max[1]) / 2);
+    HandCraftUITest.clickAtCursor(game);
+    try std.testing.expect(game.cut_pending != null);
+
+    const identity: regional_job_client.stream.Identity = .{ .world_session = service.world_session, .kind = .cut_order, .id = 1 };
+    try Test.waitOrder(game, identity, false);
+    try std.testing.expect(!game.extraction_draft.active());
+    try std.testing.expectEqualDeep(one_layer.selection.bounds, game.regional_jobs.jobs.get(identity).?.activeCutOrder().?.bounds);
+    try std.testing.expect(handleUIKeyPress(game, Test.shift_x));
+    HandCraftUITest.frame(game);
+    HandCraftUITest.frame(game);
+    try HandCraftUITest.expectDrawnText("Nearby work orders", .{ 1, 1, 1, 1 }, "Nearby work orders\nDiscovered quarries and cutting orders within 30 m of their bounds.\nStop prevents new work. Accepted work finishes.\nClose (Esc / Shift+X)\nCutting order #1: Enabled\nAt 127, 16, 56   2 × 1 × 1\nTrees remaining   1\nWorking lumberjacks   0 / 1\nStop cuts\nCancel order", 16);
+    fixture.camera.updatePosition(root_view + Position{ 32, 0, 0 });
+    game.submitCutManagement(identity, .stop);
+    try std.testing.expectEqual(null, game.cut_pending);
+    fixture.camera.updatePosition(root_view);
+    game.submitCutManagement(identity, .stop);
+    try std.testing.expect(game.cut_pending != null);
+    try Test.waitOrder(game, identity, true);
+    try Test.subscribe(&fixture, 0);
+    try Test.subscribe(&fixture, 3);
+    try std.testing.expectEqual(null, game.regional_jobs.jobs.get(identity));
+    try Test.waitOrder(game, identity, true);
+    game.submitCutManagement(identity, .enable);
+    try std.testing.expect(game.cut_pending != null);
+    try Test.waitOrder(game, identity, false);
+    game.submitCutManagement(identity, .cancel);
+    try std.testing.expect(game.cut_pending != null);
+    try Test.waitOrder(game, identity, null);
+    try std.testing.expectEqual(.living_trunk, game.world.?.physicalBlock(root).?);
+    try std.testing.expect(handleUIKeyPress(game, Test.shift_x));
+    try std.testing.expect(!game.work_management_open and !game.engine.gameplay_input_blocked);
+
+    // An off-axis crown hit supplies only the vertical anchor. Clicking the
+    // same crown cell for both corners leaves the underlying root outside.
+    fixture.camera.updatePosition(root_view + Position{ 2, 0, 0 });
+    const leaf = game.extractionSurfaceTarget().?;
+    try std.testing.expectEqual(.leaves, game.world.?.physicalBlock(leaf).?);
+    try std.testing.expectEqual([2]u32{ root[0] + 2, root[1] }, leaf[0..2].*);
+    try StreamingTest.chooseWorkTool(game, .cut_trees);
+    Test.click(game);
+    Test.click(game);
+    Test.click(game);
+    try std.testing.expect(handleUIKeyPress(game, Test.enter));
+    const crown_review = try Test.preview(game);
+    try std.testing.expectEqualDeep(extraction_zone.Bounds{ .min = .{ leaf[0], leaf[1], root[2] }, .size = .{ 1, 1, 1 } }, crown_review.selection.bounds);
+    try std.testing.expectEqual(leaf[0..2].*, crown_review.selection.first);
+    try std.testing.expectEqual(0, crown_review.eligible.?);
+    game.submitCutOrder();
+    try std.testing.expectEqual(null, game.cut_pending);
 }
 
 test "quarry mode real UI button uses the client command path on an exhausted discovered quarry and does not dirty geometry" {
@@ -15548,11 +16052,11 @@ test "quarry mode real UI button uses the client command path on an exhausted di
     try std.testing.expectEqual(null, service.worker_state.zones.highestOccupiedLayer(1));
     const physical_revision = game.world.?.getChunk(coords).?.validation_revision;
     const zone_revision = game.world.?.extraction_sources.get(id).?.revision;
-    try std.testing.expect(handleUIKeyPress(game, .{ .key = .g, .mods = .{ .shift = true } }));
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .x, .mods = .{ .shift = true } }));
     for (0..2) |_| {
         zgui.newFrame();
-        game.drawQuarryManagement();
-        _ = zgui.begin("Nearby quarries", .{});
+        game.drawWorkManagement();
+        _ = zgui.begin("Nearby work orders", .{});
         const position = zgui.getWindowPos();
         const size = zgui.getWindowSize();
         try std.testing.expect(position[0] >= 0 and position[1] >= 0);
@@ -15588,11 +16092,11 @@ test "quarry mode real UI button uses the client command path on an exhausted di
         try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
     }
     try std.testing.expectEqual(null, game.quarry_mode_pending);
-    try std.testing.expect(!game.quarry_management_open and !game.world.?.quarryRecord(1).?.enabled);
+    try std.testing.expect(!game.work_management_open and !game.world.?.quarryRecord(1).?.enabled);
     try std.testing.expectEqual(physical_revision, game.world.?.getChunk(coords).?.validation_revision);
     try std.testing.expectEqual(@as(u32, 0), game.dirty_chunk_ids.count());
     try std.testing.expectEqual(@as(u32, 0), game.miniature_dirty_chunks.count());
-    try std.testing.expect(handleUIKeyPress(game, .{ .key = .g, .mods = .{ .shift = true } }));
+    try std.testing.expect(handleUIKeyPress(game, .{ .key = .x, .mods = .{ .shift = true } }));
     game.submitQuarryMode(1, true);
     try std.testing.expect(game.quarry_mode_pending != null);
     for (0..5000) |_| {
@@ -15716,9 +16220,9 @@ test "regional quarry ordinary Game designation and warehouse client observe aut
     }
     try std.testing.expectEqual(null, game.warehouse_tool.pending_dialog);
     try std.testing.expectEqual(null, game.warehouse_tool.dialog);
-    // The same draft transitions and submit action as G's confirmation button.
+    // The same draft transitions and submit action as the quarry confirmation button.
     const draft = &game.extraction_draft;
-    draft.enter();
+    draft.enter(.quarry);
     draft.updateAnchor(source);
     draft.confirmClick(layout.size_in_blocks);
     draft.confirmClick(layout.size_in_blocks);

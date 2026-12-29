@@ -36,11 +36,12 @@ Manual below-layer edits retain the immediate and remaining-order proofs. Enable
 automatically seek current warehouse demand, commit a real extraction/haul task, and
 recover both phases. Regional task publication is implemented under [T7](../../docs/validation/regional-quarry-jobs.md).
 
-- R1. Pressing G during gameplay enters extraction selection. Use the blueprint-style frame
-  and show the current step and its controls in the upper-right HUD. Entering cancels any
-  unfinished ordinary mining or placement hold. W/A/S/D walking, Space jumping and held
+- R1. In player mode, open the non-pausing work menu with X and choose Quarry to enter
+  extraction selection. Use the blueprint-style frame and show the current step and its
+  controls in the upper-right HUD. Opening the menu cancels unfinished ordinary mining
+  or placement holds. W/A/S/D walking, Space jumping and held
   climbing remain available throughout selection, including after the box is fixed.
-  Entering or canceling the in-world draft preserves held movement and pending jump presses.
+  Canceling the in-world draft with Escape preserves held movement and pending jump presses.
   Mouse look remains available except during depth selection, which owns mouse motion.
   The draft owns editing and other tool shortcuts (including E). On exit a held editing
   control must be released and pressed again before it can start an ordinary edit.
@@ -138,8 +139,8 @@ recover both phases. Regional task publication is implemented under [T7](../../d
   a chunk face can expose a neighbor's face regardless of which side owns the removed cell.
   Surface visibility here means exposure to air, including enclosed cavities.
 
-- R23. New quarries are enabled. Shift+G opens nearby quarry management without changing G
-  designation. A discovered permanent box within 30 m remains manageable after exhaustion.
+- R23. New quarries are enabled. Shift+X opens nearby quarry and cutting order management.
+  A discovered permanent quarry box within 30 m remains manageable after exhaustion.
   Stop prevents new automatic job commitments, including stale queued candidates; accepted
   extraction and transport finish through handover with their reservations. Enable reopens
   admission. Manual mining, permanent claims and structural guarantees apply in both modes.
@@ -542,7 +543,7 @@ The shared values live in [extraction_timing.zig](../../src/voxel_app/extraction
 
 ## Acceptance Criteria
 
-- AC1. GIVEN gameplay WHEN G is pressed and the player selects opposite corners in either
+- AC1. GIVEN gameplay WHEN the player chooses Quarry from X and selects opposite corners in either
   XY direction THEN the frame encloses the inclusive footprint at the first block's Z and
   the upper-right hint advances to depth selection.
 - AC2. GIVEN a 5×5 footprint WHEN the player moves the mouse to depth 8 with the bottom
@@ -599,7 +600,7 @@ The shared values live in [extraction_timing.zig](../../src/voxel_app/extraction
 - AC15. GIVEN a world of width W WHEN the player selects X from W−1 to 0 THEN the frame
   covers exactly two columns and, after reload, claims at either column conflict while
   an adjacent column remains free. An endpoint exactly W/2 from the anchor cannot commit.
-- AC16. GIVEN an unfinished E hold WHEN the player presses G, holds E through cancellation
+- AC16. GIVEN an unfinished E hold WHEN the player opens X, holds E through cancellation
   and returns to gameplay THEN no ordinary edit is submitted until release and a fresh
   press. Repeat for Mouse1 and for a press that begins inside the confirmation dialog.
 - AC17. GIVEN a 5×5 footprint in natural stone with a pallet on the rim WHEN 32 layers
@@ -779,7 +780,7 @@ The current zone codec rejects the old schema and sources without a supported ca
 Its allocation-failure sweep also checks sparse ownership, frontier reconstruction, roads,
 and soil deadlines. The obsolete resource-mask byte has been absent since format 10.
 
-The game tests exercise the G sequence from a surface hit through the confirmation dialog,
+The game tests exercise quarry designation from a surface hit through the confirmation dialog,
 including a buried 5×5×8 preview, walking and jumping during selection, stage-specific
 mouse controls, modal input capture, release of held editing controls, and confirmation
 through the world service. The service tests excavate a 5×5×8 mixed shaft and a 5×5×32 natural-stone

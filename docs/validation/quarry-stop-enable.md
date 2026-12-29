@@ -1,7 +1,8 @@
 # Quarry Stop and Enable
 
-G keeps the existing designation flow. Shift+G opens discovered quarries within
-30 metres of their permanent bounds. Empty quarries remain manageable without a
+Choose Quarry from X to designate a quarry. Shift+X opens nearby work orders.
+A discovered quarry is listed within 30 metres of its permanent bounds.
+Empty quarries remain manageable without a
 physical block to aim at. Each row shows identity, bounds and Enabled/Stopped,
 with a reversible Stop/Enable button. The dialog consumes gameplay controls,
 cancels unfinished holds, and requires held E/Mouse1 to be released before editing
