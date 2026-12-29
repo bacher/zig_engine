@@ -1720,8 +1720,12 @@ pub const WorldDataService = struct {
     quarry_scheduling: enum { automatic, manual_fixture } = .automatic,
     tree_growth_retry_deadline: ?i96 = null,
     tree_growth_retry_error: ?anyerror = null,
-    tree_growth_eviction_cursor: u32 = 0,
+    tree_read_eviction_cursor: u32 = 0,
     tree_growth_pressure_owner: ?struct { tree: tree_growth.Id, working_set: u32 } = null,
+    tree_cut_reading: ?tree_cut_orders.Ref = null,
+    tree_cut_pressure_owner: ?struct { cut: tree_cut_orders.Ref, working_set: u32 } = null,
+    tree_cut_retry_error: ?anyerror = null,
+    tree_cut_terminal_error: ?anyerror = null,
     test_tree_growth_attempts: if (@import("builtin").is_test) u64 else void = if (@import("builtin").is_test) 0 else {},
     test_tree_growth_reads: if (@import("builtin").is_test) u64 else void = if (@import("builtin").is_test) 0 else {},
     test_tree_read_fault: if (@import("builtin").is_test) std.atomic.Value(?*TreeReadFault) else void = if (@import("builtin").is_test) .init(null) else {},
@@ -1757,7 +1761,7 @@ pub const WorldDataService = struct {
     warehouse_haul_scheduling_retry_deadline: ?i96 = null,
     published_warehouse_haul_stats: warehouse_haul_scheduler.Stats = .{},
     warehouse_capacity_footprint: ?struct { warehouses: usize, pairs: usize, food: usize, bytes: usize } = null,
-    automatic_admission_cursor: u3 = 0,
+    automatic_admission_cursor: u8 = 0,
     construction_scheduling_retry_deadline: ?i96 = null,
     published_construction_stats: construction_scheduler.Stats = .{},
     next_regional_time_sample: u64 = 1,
@@ -2230,6 +2234,11 @@ pub const WorldDataService = struct {
         if (self.workbench_freight_retry_deadline) |retry| next = if (next) |at| @min(at, retry) else retry;
         if (self.direct_workbench_retry_deadline) |retry| next = if (next) |at| @min(at, retry) else retry;
         if (self.log_pile_retry_deadline) |retry| next = if (next) |at| @min(at, retry) else retry;
+        const cuts = &self.worker_state.cut_orders;
+        for ([_]?DeadlineQueue.Event{ cuts.start_retries.first(), cuts.completion_retries.first() }) |event| if (event) |retry| {
+            const at = @as(i96, retry.deadline.milliseconds) * std.time.ns_per_ms + retry.deadline.sub_ms_ns;
+            next = if (next) |known| @min(known, at) else at;
+        };
         if (self.workbench_payment_retry_deadline) |retry| next = if (next) |at| @min(at, retry) else retry;
         if (self.food_freight_index_retry) |retry| next = if (next) |at| @min(at, retry) else retry;
         for (self.clients.items) |client| {
@@ -2473,6 +2482,9 @@ pub const WorldDataService = struct {
         if (self.treeGrowthAllowed()) if (self.worker_state.tree_growth.nextDeadline()) |deadline| {
             next_due = if (next_due) |at| @min(at, deadline.milliseconds) else deadline.milliseconds;
         };
+        if (self.worker_state.cut_orders.nextPaid()) |cut| {
+            next_due = if (next_due) |at| @min(at, cut.timing.deadline.milliseconds) else cut.timing.deadline.milliseconds;
+        }
         if (self.warehouse_food_deadlines.first()) |event| {
             next_due = if (next_due) |at| @min(at, event.deadline.milliseconds) else event.deadline.milliseconds;
         }
@@ -2491,7 +2503,7 @@ pub const WorldDataService = struct {
         var feedback: world_clock.Feedback = .{
             .sampled_ns = self.clock_feedback_published.sampled_ns,
             .next_due_ms = next_due,
-            .admission_ready = freight_admission_ready or workbench_ready != null or self.workbenchFreightSchedulingReady() or self.directWorkbenchSchedulingReady() or self.foodSchedulingReady() or self.logPileSchedulingReady(),
+            .admission_ready = freight_admission_ready or workbench_ready != null or self.workbenchFreightSchedulingReady() or self.directWorkbenchSchedulingReady() or self.foodSchedulingReady() or self.logPileSchedulingReady() or self.treeCutSchedulingReady(),
             .oldest_admission_ns = oldest_ns,
             .excluded = self.source_holds.count() != 0 or self.lifecycle.finalPolicy() or self.shutdown_started,
         };
@@ -2674,7 +2686,7 @@ pub const WorldDataService = struct {
                 // ending, including registration and terminal read completions.
                 self.requests.takeAll(self.io, &batch);
                 if (batch.items.len == 0) break;
-            } else if (self.async_progress or self.treeCutDiscoveryReady() or self.captureDeadlinesReady() or self.foodExpiriesRunnable() or self.treeGrowthReady() or self.workbenchDeadlinesReady() or self.constructionJobDeadlinesReady() or self.warehouseHaulDeadlinesReady() or self.quarryDeadlinesReady() or self.quarrySchedulingReady() or self.constructionSchedulingReady() or self.warehouseHaulSchedulingReady() or self.workbenchSchedulingReady() or self.workbenchFreightSchedulingReady() or self.directWorkbenchSchedulingReady() or self.foodSchedulingReady() or self.foodFreightSchedulingReady() or self.logPileSchedulingReady() or self.warehouse_command_waiting_for_food or (self.blueprint_task != null and self.blueprint_task.?.future == null and !self.blueprint_task.?.waiting_for_data and !self.blueprint_task.?.waiting_for_journal and !self.blueprint_task.?.waiting_for_capture) or (self.blueprint_road_queue.count != 0 and !self.blueprint_road_waiting) or ((self.construction_work.items.len != 0 or self.construction_grass.items.len != 0) and !self.construction_waiting) or (self.next_surface_load < self.surface_loads.items.len and !self.is_shutting_down.load(.monotonic))) {
+            } else if (self.async_progress or self.treeCutDiscoveryReady() or self.captureDeadlinesReady() or self.foodExpiriesRunnable() or self.treeGrowthReady() or self.treeCutDeadlinesReady() or self.treeCutSchedulingReady() or self.workbenchDeadlinesReady() or self.constructionJobDeadlinesReady() or self.warehouseHaulDeadlinesReady() or self.quarryDeadlinesReady() or self.quarrySchedulingReady() or self.constructionSchedulingReady() or self.warehouseHaulSchedulingReady() or self.workbenchSchedulingReady() or self.workbenchFreightSchedulingReady() or self.directWorkbenchSchedulingReady() or self.foodSchedulingReady() or self.foodFreightSchedulingReady() or self.logPileSchedulingReady() or self.warehouse_command_waiting_for_food or (self.blueprint_task != null and self.blueprint_task.?.future == null and !self.blueprint_task.?.waiting_for_data and !self.blueprint_task.?.waiting_for_journal and !self.blueprint_task.?.waiting_for_capture) or (self.blueprint_road_queue.count != 0 and !self.blueprint_road_waiting) or ((self.construction_work.items.len != 0 or self.construction_grass.items.len != 0) and !self.construction_waiting) or (self.next_surface_load < self.surface_loads.items.len and !self.is_shutting_down.load(.monotonic))) {
                 self.requests.takeAll(self.io, &batch);
             } else if (!self.waitForWork(&batch)) break;
             const workload_turn = if (@import("builtin").is_test and self.test_direct_workload != null) Io.Clock.awake.now(self.io).nanoseconds else 0;
@@ -2711,6 +2723,7 @@ pub const WorldDataService = struct {
             self.processConstructionJobDeadlines();
             self.processWarehouseHaulDeadlines();
             self.processTreeGrowth();
+            self.processTreeCutDeadlines();
             if (self.warehouse_command_waiting_for_food) {
                 self.warehouse_command_waiting_for_food = false;
                 self.retryPending();
@@ -3648,7 +3661,9 @@ pub const WorldDataService = struct {
             !growth.hasWakeups() and !growth.hasRetries() and self.dueTreeGrowth() == null)
             self.tree_growth_retry_error = null;
         const tree_error = if (growth.readError()) |err| @errorName(err) else if (self.tree_growth_retry_error) |err| @errorName(err) else null;
-        const current = if (self.worker_state.warehouses.construction_work.permanent_error) |err| @errorName(err) else if (self.terminal_food_expiry_error) |err| @errorName(err) else if (self.warehouse_haul_error) |err| @errorName(err) else self.non_quarry_work_error_name orelse if (self.construction_opportunities.currentError()) |err| @errorName(err) else if (self.quarry_opportunities.currentError()) |err| @errorName(err) else if (self.warehouse_haul_opportunities.currentError()) |err| @errorName(err) else tree_error;
+        const cuts = &self.worker_state.cut_orders;
+        if (cuts.start_retries.first() == null and cuts.completion_retries.first() == null and self.dueTreeCut() == null and cuts.first_start == null) self.tree_cut_retry_error = null;
+        const current = if (self.worker_state.warehouses.construction_work.permanent_error) |err| @errorName(err) else if (self.terminal_food_expiry_error) |err| @errorName(err) else if (self.warehouse_haul_error) |err| @errorName(err) else if (self.tree_cut_terminal_error) |err| @errorName(err) else self.non_quarry_work_error_name orelse if (self.construction_opportunities.currentError()) |err| @errorName(err) else if (self.quarry_opportunities.currentError()) |err| @errorName(err) else if (self.warehouse_haul_opportunities.currentError()) |err| @errorName(err) else if (self.tree_cut_retry_error) |err| @errorName(err) else tree_error;
         if (current) |name| {
             if (self.status.deferred_work_error_name) |previous| if (std.mem.eql(u8, previous, name)) return;
             self.status.deferred_work_error_name = name;
@@ -3959,7 +3974,7 @@ pub const WorldDataService = struct {
     }
 
     fn sharedFoodLocations(kind: FoodWork.Kind) bool {
-        return kind == .construction or workbenchFreightWork(kind);
+        return kind == .construction or kind == .tree_cut or workbenchFreightWork(kind);
     }
 
     fn workbenchFreightWork(kind: FoodWork.Kind) bool {
@@ -4005,6 +4020,7 @@ pub const WorldDataService = struct {
             .workbench => &.{ .workbench_batch, .workbench_direct, .workbench_inbound, .workbench_outbound },
             .gatherer => &.{.food_freight},
             .log_pile => &.{.log_pile_haul},
+            .tree_cut_order => &.{.tree_cut},
         };
         const state = &self.worker_state;
         const direct = &self.direct_workbench_shortfalls;
@@ -4019,7 +4035,7 @@ pub const WorldDataService = struct {
             var operations = self.food_availability.pending(.{ .object = object, .kind = kind });
             while (operations.next()) |pending| {
                 const cached = pending.job.shortage orelse continue;
-                if (kind != .workbench_batch and !self.inspectionDeliveryRoom()) continue;
+                if (kind != .workbench_batch and kind != .tree_cut and !self.inspectionDeliveryRoom()) continue;
                 const reason = if (pending.job.operation == .food_freight) freight: {
                     if (!self.foodFreightEnabled() or self.food_freight_index_invalid) continue;
                     var offer = pending.job.operation.food_freight;
@@ -4281,6 +4297,10 @@ pub const WorldDataService = struct {
                 return next.reserveInbound(entry.record.phase == .enabled, .tree_trunk) and
                     workbench_jobs.reach(warehouses.world_size[0], entry.record.geometry).contains(supply_geometry.cellCenter(root));
             },
+            .tree_cut => |ref| {
+                const order = state.cut_orders.get(object.id) orelse return false;
+                return object.id == object.lifetime and ref.order == object.id and order.canStart() and order.targets[ref.rank].waiting_for_food;
+            },
             .food_freight, .workbench_direct => unreachable,
         }
     }
@@ -4407,6 +4427,10 @@ pub const WorldDataService = struct {
 
     fn stockPaymentChanged(self: *WorldDataService, work: FoodWork, operation: food_availability.Operation) void {
         const source = switch (operation) {
+            .tree_cut => |ref| {
+                self.worker_state.cut_orders.foodChanged(ref);
+                return;
+            },
             .construction => |job| job.route.warehouse,
             .workbench_inbound => |route| route.warehouse,
             .warehouse_haul => work.object,
@@ -4431,6 +4455,7 @@ pub const WorldDataService = struct {
             .workbench_direct => self.direct_workbench.wakeFood(work.object),
             .food_freight => self.food_freight_schedule.wakeFood(work.object),
             .log_pile_haul => self.log_pile_dispatch.wakeFood(work.object.id, self.foodPermission(work)),
+            .tree_cut => self.worker_state.cut_orders.enqueueStart(work.object.id),
         }
     }
 
@@ -4457,6 +4482,7 @@ pub const WorldDataService = struct {
                 .workbench_direct => self.direct_workbench.foodTurnRunnable(work.object),
                 .food_freight => self.food_freight_schedule.foodTurnRunnable(work.object),
                 .log_pile_haul => self.log_pile_dispatch.foodRunnable(work.object.id),
+                .tree_cut => if (self.worker_state.cut_orders.get(work.object.id)) |order| order.start_queued else false,
             };
             if (ready) return;
             self.yieldFoodPermission(work);
@@ -5510,6 +5536,7 @@ pub const WorldDataService = struct {
         const previous = state.workbench_food;
         state.workbench_schedule.foodChanged(previous, food, persistence.now(self.io));
         state.workbench_food = food;
+        if (!previous.canPay(tree_cut_orders.food_cost) and food.canPay(tree_cut_orders.food_cost)) state.cut_orders.fixtureFoodChanged();
         if (state.warehouses.world_size[0] != 0) self.direct_workbench.fixtureFoodChanged();
         if (food == .unlimited or (previous == .limited and food.limited > previous.limited)) self.workbench_freight.wakeAllFood();
         var changed: std.EnumSet(workbench_production.RecipeId) = .empty;
@@ -8583,8 +8610,10 @@ pub const WorldDataService = struct {
             self.foodFreightSchedulingReady(),
             self.directWorkbenchSchedulingReady(),
             self.logPileSchedulingReady(),
+            self.treeCutSchedulingReady(),
         };
-        const ready = classes[0..if (classes[7]) 8 else if (classes[6]) 7 else if (classes[5]) 6 else if (classes[4]) 5 else if (classes[3]) 4 else 3];
+        const last_ready = std.mem.lastIndexOfScalar(bool, &classes, true) orelse 0;
+        const ready = classes[0..@max(3, last_ready + 1)];
         var remaining: usize = 0;
         for (ready) |value| remaining += @intFromBool(value);
         var examinations: usize = 256;
@@ -8607,6 +8636,7 @@ pub const WorldDataService = struct {
                 5 => self.processFoodFreightScheduling(budget),
                 6 => self.processDirectWorkbenchScheduling(budget),
                 7 => self.processLogPileScheduling(budget),
+                8 => self.processTreeCutScheduling(budget),
                 else => unreachable,
             }
         }
@@ -9297,7 +9327,7 @@ pub const WorldDataService = struct {
         const deadline = switch (kind) {
             .construction => &self.construction_scheduling_retry_deadline,
             .warehouse => &self.warehouse_haul_scheduling_retry_deadline,
-            .quarry, .workbench, .gatherer, .log_pile => unreachable,
+            .quarry, .workbench, .gatherer, .log_pile, .tree_cut_order => unreachable,
         };
         if (deadline.* == null) deadline.* = persistence.now(self.io) + 100 * std.time.ns_per_ms;
         self.scheduleWatchdog();
@@ -12321,12 +12351,12 @@ pub const WorldDataService = struct {
             self.terminal_read_failure = false;
             self.blocked_dependency_error = null;
             self.blocked_dependency_id = null;
-            var reads = TreeGrowthReads.init(record.instance.root);
+            var reads = TreeReadWorkingSet.init(record.instance.root);
             const result = self.tryAdvanceTreeGrowthWithReads(record, &reads) catch |err| {
                 growth.deferRetry(record);
                 if (self.tree_growth_retry_deadline == null) self.tree_growth_retry_deadline = persistence.now(self.io) + tree_growth_retry_ns;
                 self.releaseTreeReadPressure(record.instance.lifetime);
-                if (err == error.OutOfMemory and self.tree_growth_pressure_owner == null) _ = self.reclaimTreeGrowthImages(reads);
+                if (err == error.OutOfMemory and self.tree_growth_pressure_owner == null) _ = self.reclaimTreeReadImages(reads);
                 if (err != error.DependencyPending) self.tree_growth_retry_error = err;
                 continue;
             };
@@ -12392,14 +12422,14 @@ pub const WorldDataService = struct {
     /// Executor-only. A cold image parks on its read without reporting a
     /// terrain blockage. A retry always rechecks the complete masks.
     pub fn tryAdvanceTreeGrowth(self: *WorldDataService, expected: tree_growth.Record) !tree_edits.AdvanceResult {
-        var reads = TreeGrowthReads.init(expected.instance.root);
+        var reads = TreeReadWorkingSet.init(expected.instance.root);
         return self.tryAdvanceTreeGrowthWithReads(expected, &reads);
     }
 
-    fn tryAdvanceTreeGrowthWithReads(self: *WorldDataService, expected: tree_growth.Record, inputs: *TreeGrowthReads) !tree_edits.AdvanceResult {
+    fn tryAdvanceTreeGrowthWithReads(self: *WorldDataService, expected: tree_growth.Record, inputs: *TreeReadWorkingSet) !tree_edits.AdvanceResult {
         const state = &self.worker_state;
         const active = try state.tree_growth.ready(expected, state.time);
-        var read: ReadContext = .{ .state = state, .allocator = self.allocator, .tree_growth_reads = inputs };
+        var read: ReadContext = .{ .state = state, .allocator = self.allocator, .tree_reads = inputs };
         defer read.deinit();
         var removed: tree_felling.Removals = .empty;
         defer removed.deinit(self.allocator);
@@ -12461,7 +12491,7 @@ pub const WorldDataService = struct {
         const failure: ?anyerror = if (self.worker_state.tree_growth.chunkFailure(id)) |reason| reason else self.read_failed.get(id);
         if (failure == null and !self.read_pending.contains(id)) return self.blocked_dependency_error orelse err;
         try self.worker_state.parkTreeGrowth(self.allocator, active, .{ .chunk = id });
-        self.worker_state.tree_growth.rememberReadWorkingSet(active.instance.lifetime, read.tree_growth_reads.?.chunks);
+        self.worker_state.tree_growth.rememberReadWorkingSet(active.instance.lifetime, read.tree_reads.?.chunks);
         if (failure) |reason| self.recordTreeReadFailure(id, reason, false);
         return .{ .reading = id };
     }
@@ -12794,6 +12824,11 @@ pub const WorldDataService = struct {
 
     pub fn setTreeCutOrderStopped(self: *WorldDataService, id: tree_cut_orders.Id, stopped: bool) bool {
         if (!self.worker_state.cut_orders.setStopped(id, stopped)) return false;
+        if (stopped) {
+            const work = self.treeCutWork(id);
+            self.yieldFoodPermission(work);
+            self.food_turns.removeWork(work);
+        }
         self.lifecycle.unsaved_work = true;
         return true;
     }
@@ -12801,6 +12836,7 @@ pub const WorldDataService = struct {
     pub fn cancelTreeCutOrder(self: *WorldDataService, id: tree_cut_orders.Id) bool {
         const state = &self.worker_state;
         if (!state.cut_orders.cancel(state.liveAllocator(self.allocator), id)) return false;
+        self.forgetFoodWork(self.treeCutWork(id));
         self.lifecycle.unsaved_work = true;
         return true;
     }
@@ -12823,17 +12859,175 @@ pub const WorldDataService = struct {
         self.lifecycle.unsaved_work = true;
     }
 
+    fn treeCutWork(self: *const WorldDataService, id: tree_cut_orders.Id) FoodWork {
+        return .{ .object = .{ .world_session = self.world_session, .kind = .tree_cut_order, .id = id, .lifetime = id }, .kind = .tree_cut };
+    }
+
+    /// Executor-only view for management and active-job observation.
+    pub fn treeCutOrder(self: *const WorldDataService, id: tree_cut_orders.Id) ?tree_cut_orders.Order {
+        return self.worker_state.cut_orders.get(id);
+    }
+
+    fn treeCutSchedulingReady(self: *const WorldDataService) bool {
+        if (@import("builtin").is_test) if (self.test_runnable_capacity) |capacity| if (capacity.starts_left == 0) return false;
+        return self.quarry_scheduling == .automatic and self.treeGrowthAllowed() and
+            self.source_holds.count() == 0 and self.worker_state.cut_orders.first_start != null;
+    }
+
+    fn processTreeCutScheduling(self: *WorldDataService, budget: quarry_scheduler.Budget) void {
+        const cuts = &self.worker_state.cut_orders;
+        var examinations = budget.examinations;
+        var starts = budget.starts;
+        // Give each ready order at most one start in this pass. A bounded
+        // slice of its sweep can skip unfunded roots before yielding the turn.
+        for (0..cuts.start_count) |_| {
+            if (examinations == 0 or starts == 0 or !self.treeCutSchedulingReady()) break;
+            const id = cuts.popStart() orelse break;
+            const work = self.treeCutWork(id);
+            for (0..@min(examinations, 8)) |_| {
+                const order = cuts.get(id).?;
+                const ref = order.nextTarget() orelse break;
+                examinations -= 1;
+                self.tryStartTreeCut(work, ref, order.targets[ref.rank].instance) catch |err| switch (err) {
+                    error.InsufficientFood => {
+                        cuts.waitForFood(ref);
+                        continue;
+                    },
+                    error.FoodTurnPending => break,
+                    error.StartsPaused => {
+                        cuts.enqueueStart(id);
+                        break;
+                    },
+                    else => {
+                        self.yieldFoodPermission(work);
+                        self.food_turns.park(work);
+                        cuts.deferStart(id, treeCutRetryTime(persistence.now(self.io) + tree_cut_retry_ns));
+                        self.tree_cut_retry_error = err;
+                        self.scheduleWatchdog();
+                        break;
+                    },
+                };
+                starts -= 1;
+                if (@import("builtin").is_test) if (self.test_runnable_capacity) |*capacity| {
+                    capacity.starts_left -= 1;
+                };
+                break;
+            } else cuts.enqueueStart(id);
+            if (cuts.get(id).?.nextTarget() == null) {
+                self.yieldFoodPermission(work);
+                self.food_turns.park(work);
+            }
+        }
+    }
+
+    fn tryStartTreeCut(self: *WorldDataService, work: FoodWork, ref: tree_cut_orders.Ref, instance: tree_ownership.Instance) !void {
+        self.clock_mutex.lockUncancelable(self.io);
+        defer self.clock_mutex.unlock(self.io);
+        if (self.starts_paused.load(.acquire)) return error.StartsPaused;
+        self.admitPendingClock();
+        const location: food_coverage.Shape = .point(instance.root);
+        var payment = try self.prepareWorkerPayment(work, location, .{ .labor = tree_cut_orders.food_cost }, .{ .tree_cut = ref }, 0);
+        defer payment.deinit(self.allocator);
+        // The root was validated on confirmation and is protected by the
+        // assignment until a manual cut, cancellation or this acceptance.
+        const prepared = try self.preparePaidTreeCut(ref.order, instance);
+        self.commitPaidTreeCut(prepared);
+        self.food_availability.removeAt(self.worker_state.liveAllocator(self.allocator), work, location);
+        self.commitWorkerPayment(work, &payment, null);
+    }
+
+    const tree_cut_completion_budget = 8;
+    const tree_cut_retry_ns = 100 * std.time.ns_per_ms;
+
+    fn treeCutRetryTime(ns: i96) world_clock.Time {
+        return .{ .milliseconds = @intCast(@divFloor(ns, std.time.ns_per_ms)), .sub_ms_ns = @intCast(@mod(ns, std.time.ns_per_ms)) };
+    }
+
+    fn dueTreeCut(self: *const WorldDataService) ?tree_cut_orders.PaidCut {
+        const next = self.worker_state.cut_orders.nextPaid() orelse return null;
+        return if (world_clock.Time.order(next.timing.deadline, self.worker_state.time) == .gt) null else next;
+    }
+
+    fn treeCutDeadlinesReady(self: *const WorldDataService) bool {
+        return self.quarry_scheduling == .automatic and self.treeGrowthAllowed() and self.dueTreeCut() != null;
+    }
+
+    fn processTreeCutDeadlines(self: *WorldDataService) void {
+        if (!self.treeCutDeadlinesReady()) return;
+        const previous_deferred = self.processing_deferred_work;
+        self.processing_deferred_work = true;
+        defer {
+            self.processing_deferred_work = previous_deferred;
+            self.tree_cut_reading = null;
+            self.read_discovered = false;
+            self.blocked_dependency_id = null;
+            self.blocked_dependency_error = null;
+            self.terminal_read_failure = false;
+        }
+        for (0..tree_cut_completion_budget) |_| {
+            const paid = self.dueTreeCut() orelse break;
+            self.clock_mutex.lockUncancelable(self.io);
+            defer self.clock_mutex.unlock(self.io);
+            if (!self.treeGrowthAllowed()) break;
+            self.read_discovered = false;
+            self.blocked_dependency_id = null;
+            self.blocked_dependency_error = null;
+            self.terminal_read_failure = false;
+            self.tree_cut_reading = paid.ref;
+            var reads = TreeReadWorkingSet.init(paid.instance.root);
+            self.finishTreeCut(paid, &reads) catch |err| {
+                const failure = self.blocked_dependency_error orelse err;
+                const terminal = switch (failure) {
+                    error.StaleTree, error.StalePaidCut, error.InconsistentTree => true,
+                    else => self.terminal_read_failure and !isRetryableReadFailure(failure),
+                };
+                const read_retry: ?tree_cut_orders.ReadRetry = if (self.blocked_dependency_id) |id|
+                    if (self.terminal_read_failure and !terminal) .{ .chunk = id, .working_set = reads.chunks, .failure = failure } else null
+                else
+                    null;
+                if (self.tree_cut_pressure_owner) |owner| if (std.meta.eql(owner.cut, paid.ref)) {
+                    const progressed = reads.chunks != owner.working_set and reads.chunks & owner.working_set == owner.working_set;
+                    if (failure != error.DependencyPending and (failure != error.OutOfMemory or !progressed)) self.tree_cut_pressure_owner = null;
+                };
+                if (failure == error.OutOfMemory and read_retry == null and self.tree_cut_pressure_owner == null and self.tree_growth_pressure_owner == null) _ = self.reclaimTreeReadImages(reads);
+                const retry = if (terminal) null else treeCutRetryTime(persistence.now(self.io) + tree_cut_retry_ns);
+                self.worker_state.cut_orders.deferCompletion(paid, retry, read_retry);
+                if (terminal) {
+                    self.tree_cut_terminal_error = failure;
+                } else switch (failure) {
+                    error.DependencyPending, error.CapturePending, error.FoodExpiryPending, error.TreeCutReadPressure, error.TreeGrowthReadPressure => {},
+                    else => self.tree_cut_retry_error = failure,
+                }
+                if (retry != null) self.scheduleWatchdog();
+                continue;
+            };
+            if (self.tree_cut_pressure_owner) |owner| {
+                if (std.meta.eql(owner.cut, paid.ref)) self.tree_cut_pressure_owner = null;
+            }
+        }
+    }
+
+    fn finishTreeCut(self: *WorldDataService, paid: tree_cut_orders.PaidCut, reads: *TreeReadWorkingSet) !void {
+        const root = paid.instance.root;
+        const coords, _ = world_module.splitBlockCoords(root);
+        var read: ReadContext = .{ .state = &self.worker_state, .allocator = self.allocator, .tree_reads = reads };
+        defer read.deinit();
+        const chunk = try read.chunkAt(coords);
+        const record = chunk.metadata.trees.find(paid.instance) orelse return error.StaleTree;
+        _ = try self.fellTree(.{ .hit = root, .instance = paid.instance, .variant = record.descriptor.variant }, null, paid, reads);
+    }
+
     /// Executor-only manual or debug cut. Retry dependency or capture waits
     /// with the original hit and instance so a replacement cannot be cut.
     pub fn tryFellTree(self: *WorldDataService, target: tree_felling.Target) !log_pile_state.Change {
-        return self.fellTree(target, null, null);
+        return self.fellTree(target, null, null, null);
     }
 
     pub fn tryFellPaidTree(self: *WorldDataService, target: tree_felling.Target, paid: tree_cut_orders.PaidCut) !log_pile_state.Change {
-        return self.fellTree(target, null, paid);
+        return self.fellTree(target, null, paid, null);
     }
 
-    fn fellTree(self: *WorldDataService, target: tree_felling.Target, body_position: ?tree_commands.Payload.BodyPosition, paid: ?tree_cut_orders.PaidCut) !log_pile_state.Change {
+    fn fellTree(self: *WorldDataService, target: tree_felling.Target, body_position: ?tree_commands.Payload.BodyPosition, paid: ?tree_cut_orders.PaidCut, reads: ?*TreeReadWorkingSet) !log_pile_state.Change {
         const layout = self.layout;
         const state = &self.worker_state;
         const allocator = self.allocator;
@@ -12849,7 +13043,7 @@ pub const WorldDataService = struct {
             .waiting => return error.FoodExpiryPending,
             .failed => return error.MissingData,
         }
-        var read: ReadContext = .{ .state = state, .allocator = allocator };
+        var read: ReadContext = .{ .state = state, .allocator = allocator, .tree_reads = reads };
         defer read.deinit();
         const hit_coords, _ = world_module.splitBlockCoords(target.hit);
         if (!target.matches(try read.chunkAt(hit_coords))) return error.StaleTree;
@@ -13002,7 +13196,18 @@ pub const WorldDataService = struct {
         const result = state.commitLogPile();
         if (paid) |job| {
             state.cut_orders.finishPaid(live, job, state.time) catch unreachable;
-        } else _ = state.cut_orders.resolveManual(live, target.instance) catch unreachable;
+        } else if (cut_claim != null) {
+            _ = state.cut_orders.resolveManual(live, target.instance) catch unreachable;
+        }
+        if (cut_claim) |ref| {
+            const work = self.treeCutWork(ref.order);
+            const order = state.cut_orders.get(ref.order);
+            if (order == null or order.?.pending == 0) {
+                self.forgetFoodWork(work);
+            } else if (paid == null) {
+                self.food_availability.removeAt(live, work, .point(target.instance.root));
+            }
+        }
         if (retires_growth) {
             const retired = state.retireTreeGrowth(allocator, target.instance, .young);
             std.debug.assert(retired);
@@ -13166,7 +13371,7 @@ pub const WorldDataService = struct {
                 if (payload.body_position) |body| {
                     if (edit.client.registeredPlayerId() != body.player_id or !self.players.contains(body.player_id)) return error.InventoryMismatch;
                 }
-                _ = try self.fellTree(target, payload.body_position, null);
+                _ = try self.fellTree(target, payload.body_position, null, null);
                 break :fell null;
             },
             .take => |target| take: {
@@ -14301,16 +14506,37 @@ pub const WorldDataService = struct {
 
     fn checkWatchdog(self: *WorldDataService) void {
         const at = persistence.now(self.io);
+        const cuts = &self.worker_state.cut_orders;
+        if (cuts.start_retries.first() != null or cuts.completion_retries.first() != null) {
+            const retry = treeCutRetryTime(at);
+            cuts.resumeStarts(retry, tree_cut_completion_budget);
+            for (0..tree_cut_completion_budget) |_| {
+                const resumed = cuts.resumeCompletion(retry) orelse break;
+                const read = resumed.read orelse continue;
+                // A shared read failure is cleared only at a scheduled retry.
+                // Let the growth scheduler handle failures it already owns.
+                const failure = self.read_failed.get(read.chunk) orelse continue;
+                if (self.worker_state.tree_growth.chunkFailure(read.chunk) != null or failure != read.failure) continue;
+                if (read.failure == error.OutOfMemory and self.tree_growth_pressure_owner == null) {
+                    if (self.tree_cut_pressure_owner == null or std.meta.eql(self.tree_cut_pressure_owner.?.cut, resumed.job.ref)) {
+                        var reads = TreeReadWorkingSet.init(resumed.job.instance.root);
+                        reads.chunks = read.working_set;
+                        if (self.reclaimTreeReadImages(reads) != 0) self.tree_cut_pressure_owner = .{ .cut = resumed.job.ref, .working_set = read.working_set };
+                    }
+                }
+                _ = self.read_failed.remove(read.chunk);
+            }
+        }
         const growth = &self.worker_state.tree_growth;
         for (0..tree_growth_budget) |_| {
             const retry = self.nextTreeReadRetry() orelse break;
             if (retry.at > at) break;
-            if (retry.failure == error.OutOfMemory) {
+            if (retry.failure == error.OutOfMemory and self.tree_cut_pressure_owner == null) {
                 const waiting = if (self.tree_growth_pressure_owner) |owner| growth.waitingTree(owner.tree).? else growth.waitingForChunk(retry.id).?;
-                var reads = TreeGrowthReads.init(waiting.tree.instance.root);
+                var reads = TreeReadWorkingSet.init(waiting.tree.instance.root);
                 reads.chunks = waiting.working_set;
                 self.tree_growth_pressure_owner = .{ .tree = waiting.tree.instance.lifetime, .working_set = waiting.working_set };
-                if (self.reclaimTreeGrowthImages(reads) == 0) self.releaseTreeReadPressure(waiting.tree.instance.lifetime);
+                if (self.reclaimTreeReadImages(reads) == 0) self.releaseTreeReadPressure(waiting.tree.instance.lifetime);
             }
             if (self.read_failed.get(retry.id)) |failure| if (failure == retry.failure) {
                 _ = self.read_failed.remove(retry.id);
@@ -14499,7 +14725,7 @@ pub const WorldDataService = struct {
         if (self.processing_deferred_work) self.noteDeferredWorkFailure(err) else self.noteDrainFailure(err);
     }
 
-    const DeferredReadOwner = enum { other, quarry, construction_admission, tree_growth, tree_inspection, tree_cut_discovery };
+    const DeferredReadOwner = enum { other, quarry, construction_admission, tree_growth, tree_inspection, tree_cut_discovery, tree_cut_completion };
 
     fn requireBase(self: *WorldDataService, id: u32) bool {
         if (self.worker_state.modified_chunks.contains(id)) {
@@ -14518,6 +14744,8 @@ pub const WorldDataService = struct {
             .construction_admission
         else if (self.processing_tree_growth != null)
             .tree_growth
+        else if (self.tree_cut_reading != null)
+            .tree_cut_completion
         else
             .other;
         const advisory = owner == .tree_inspection or owner == .tree_cut_discovery;
@@ -14530,6 +14758,18 @@ pub const WorldDataService = struct {
                 return false;
             }
         };
+        if (owner == .tree_cut_completion and self.tree_growth_pressure_owner != null) {
+            self.blocked_dependency_error = error.TreeGrowthReadPressure;
+            self.blocked_dependency_id = id;
+            return false;
+        }
+        if (self.tree_cut_pressure_owner) |pressure| {
+            if (owner == .tree_growth or (owner == .tree_cut_completion and !std.meta.eql(self.tree_cut_reading.?, pressure.cut))) {
+                self.blocked_dependency_error = error.TreeCutReadPressure;
+                self.blocked_dependency_id = id;
+                return false;
+            }
+        }
         // A foreground consumer adds the dependency to its save fence.
         // Deferred work can take over a preview read with its usual retry rules.
         if (!advisory and self.deferred_reads.count() != 0) {
@@ -14695,7 +14935,7 @@ pub const WorldDataService = struct {
     /// Background cold reads can hit the live budget without any client
     /// eviction requests. Inspect a bounded slice after the failed attempt has
     /// released its borrows, keeping the images already read for this tree.
-    fn reclaimTreeGrowthImages(self: *WorldDataService, reads: TreeGrowthReads) usize {
+    fn reclaimTreeReadImages(self: *WorldDataService, reads: TreeReadWorkingSet) usize {
         if (self.pending.len != 0 or self.waiting_reads.items.len != 0) return 0;
         const chunks = &self.worker_state.modified_chunks;
         const capacity = chunks.capacity();
@@ -14703,7 +14943,7 @@ pub const WorldDataService = struct {
         var candidates: [4]ChunkId = undefined;
         var count: usize = 0;
         var entries = chunks.iterator();
-        var cursor = self.tree_growth_eviction_cursor % capacity;
+        var cursor = self.tree_read_eviction_cursor % capacity;
         // Bound empty-bucket visits too, so sparse resident tables do not
         // turn a retry into a whole-world scan.
         for (0..@min(capacity, 128)) |_| {
@@ -14719,7 +14959,7 @@ pub const WorldDataService = struct {
             count += 1;
             if (count == candidates.len) break;
         }
-        self.tree_growth_eviction_cursor = cursor;
+        self.tree_read_eviction_cursor = cursor;
         for (candidates[0..count]) |id| self.evictResidentChunk(id);
         return count;
     }
@@ -14895,17 +15135,17 @@ fn validateRestoredFloor(generator: *const PreparedWorldGenerator, coords: Chunk
     for (metadata.timers) |timer| if (blocks[timer.cell] == @backingInt(@import("engine").voxel_chunk.BlockType.deeprock)) return error.InvalidWorldData;
 }
 
-const TreeGrowthReads = struct {
+const TreeReadWorkingSet = struct {
     center: ChunkCoords,
     chunks: u32 = 0,
 
-    fn init(root: tree_shapes.WorldCell) TreeGrowthReads {
+    fn init(root: tree_shapes.WorldCell) TreeReadWorkingSet {
         const coords, _ = world_module.splitBlockCoords(root);
         return .{ .center = coords };
     }
 
     /// Tree, soil, face and workbench checks stay within one chunk of the root.
-    fn chunkBit(self: TreeGrowthReads, layout: *const WorldLayout, coords: ChunkCoords) u32 {
+    fn chunkBit(self: TreeReadWorkingSet, layout: *const WorldLayout, coords: ChunkCoords) u32 {
         var delta = coords - self.center;
         const width: i32 = @intCast(layout.size_in_chunks[0]);
         if (delta[0] > 1) delta[0] -= width else if (delta[0] < -1) delta[0] += width;
@@ -14923,7 +15163,7 @@ const ReadContext = struct {
     chunks: world_module.ChunksHashMap = .empty,
     failure: ?anyerror = null,
     missing_chunk: ?ChunkId = null,
-    tree_growth_reads: ?*TreeGrowthReads = null,
+    tree_reads: ?*TreeReadWorkingSet = null,
     read_count: u64 = 0,
     mutation_reads: u64 = 0,
     construction_job: ?u64 = null,
@@ -15039,7 +15279,7 @@ const ReadContext = struct {
     fn chunkAt(self: *ReadContext, coords: ChunkCoords) !*const WorldChunk {
         const id = self.state.layout.encodeChunkCoords(coords);
         if (self.state.modified_chunks.getPtr(id)) |chunk| {
-            if (self.tree_growth_reads) |reads| reads.chunks |= reads.chunkBit(self.state.layout, coords);
+            if (self.tree_reads) |reads| reads.chunks |= reads.chunkBit(self.state.layout, coords);
             return chunk;
         }
         // Catalog-backed data must be loaded even if a generated entry exists.
@@ -19324,6 +19564,398 @@ test "tree cut order reopens stopped and canceled, protects paid work and trades
     try std.testing.expectEqual(2 * log_pile_wire.record_size, completed.piles.records.len);
 }
 
+const LumberjackTest = struct {
+    const T = TreeCutDiscoveryTest;
+    const player: format.Player = .{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 };
+    const Snapshot = struct {
+        now: world_clock.Time,
+        pending: usize = 0,
+        active: usize = 0,
+        food_waiters: usize = 0,
+        food_turn_tracked: bool = false,
+        jobs: [51]tree_cut_orders.PaidCut = undefined,
+        stock: u32 = 0,
+        piles: u32,
+        pile_stock: [3]u8 = @splat(0),
+        departures: u64,
+        retries: usize,
+    };
+
+    action: union(enum) {
+        seed: []const tree_ownership.Record,
+        warehouse: struct { cell: [3]u32, width: u8 = 1, material: rules.BlockType = .food_crate, stock: u32 = 0 },
+        deposit: struct { id: u64, stock: u32 },
+        sample: struct { order: tree_cut_orders.Id, payer: u64 = 1 },
+        fell: tree_ownership.Record,
+        support: [3]u32,
+        hold: struct { cell: [3]u32, active: bool },
+    },
+    result: anyerror!Snapshot = error.TestLumberjackNotExecuted,
+
+    fn adult(root: [3]u32, shape: tree_shapes.ShapeId) tree_ownership.Record {
+        return .generated(.{ .root = root, .variant = .{ .shape_id = shape, .quarter_turns = 0 } });
+    }
+
+    fn init() !*PersistenceFixture {
+        return PersistenceFixture.initWithFoodMode(.{}, true, &.{player}, .{}, false);
+    }
+
+    fn confirm(client: *Client, selection: tree_cut_orders.Selection, count: usize) !tree_cut_orders.Id {
+        const result = try T.command(client, .{ .confirm = .{ .selection = selection, .reviewed_count = @intCast(count) } });
+        try std.testing.expectEqual(.success, result.status);
+        try std.testing.expectEqual(count, result.eligible.?);
+        return result.order_id.?;
+    }
+
+    fn manage(client: *Client, id: tree_cut_orders.Id, nearby: [3]u32, action: @FieldType(tree_cut_order_commands.Management, "action")) !void {
+        const result = try T.command(client, .{ .manage = .{
+            .id = id,
+            .world_session = client.service.world_session,
+            .viewpoint = QuarryJobAuthorityTest.view(client.service.layout, nearby),
+            .action = action,
+        } });
+        try std.testing.expectEqual(.success, result.status);
+    }
+
+    fn deposit(service: *WorldDataService, payer: warehouse_state.Identity, total: u32) !void {
+        var remaining = total;
+        while (remaining != 0) {
+            const units = @min(remaining, food_items.units_per_crate);
+            try LocalWorkerFoodTest.deposit(service, payer, units);
+            remaining -= units;
+        }
+    }
+
+    fn run(self: *@This(), service: *WorldDataService) !Snapshot {
+        const state = &service.worker_state;
+        var sample: Snapshot = .{
+            .now = state.time,
+            .piles = state.log_piles.records.count(),
+            .departures = state.warehouses.delivery_state.next_id - 1,
+            .retries = state.cut_orders.completion_retries.events.items.len,
+        };
+        for (&sample.pile_stock, 1..) |*stock, id| if (state.log_piles.get(id)) |pile| {
+            stock.* = pile.stock;
+        };
+        switch (self.action) {
+            .seed => |trees| for (trees) |tree| try T.seedTree(service, tree),
+            .support => |cell| try WorkbenchTest.raw(state, cell, .{ .put = .dirt }),
+            .warehouse => |setup| {
+                for (0..setup.width) |offset| {
+                    const cell: [3]u32 = .{ setup.cell[0] + @as(u32, @intCast(offset)), setup.cell[1], setup.cell[2] };
+                    try WorkbenchTest.raw(state, .{ cell[0], cell[1], cell[2] - 1 }, .{ .put = .stone });
+                    try QuarryWorkloadBenchmark.pallet(service, cell);
+                }
+                var reader: ReadContext = .{ .state = state, .allocator = service.allocator };
+                defer reader.deinit();
+                const geometry = try service.currentWarehouseCandidate(&reader, setup.cell);
+                var client: Client = .{ .service = service };
+                const result = try service.tryWarehouseAction(.{ .client = &client, .request_id = 0, .payload = .{
+                    .actor = .{ .viewpoint = QuarryJobAuthorityTest.view(service.layout, setup.cell) },
+                    .action = .{ .register = .{ .aim_cell = setup.cell, .material = setup.material } },
+                } }, geometry);
+                try deposit(service, result.warehouse.?.identity, setup.stock);
+                service.lifecycle.unsaved_work = true;
+            },
+            .deposit => |input| try deposit(service, state.warehouses.records.get(input.id).?.identity, input.stock),
+            .sample => |query| {
+                if (state.warehouses.records.get(query.payer)) |payer| sample.stock = LocalWorkerFoodTest.stock(service, payer.identity);
+                sample.food_turn_tracked = service.food_turns.isOffered(service.treeCutWork(query.order).object);
+                if (service.treeCutOrder(query.order)) |order| {
+                    sample.pending = order.pending;
+                    sample.active = order.active;
+                    sample.food_waiters = order.food_waiters;
+                    var active = order.activeCuts();
+                    for (sample.jobs[0..order.active]) |*paid| paid.* = active.next().?;
+                    std.debug.assert(active.next() == null);
+                }
+            },
+            .fell => |tree| _ = try service.tryFellTree(.{ .hit = tree.descriptor.root, .instance = tree.instance(), .variant = tree.descriptor.variant }),
+            .hold => |target| {
+                const coords, _ = world_module.splitBlockCoords(target.cell);
+                const id = service.layout.encodeChunkCoords(coords);
+                if (target.active) try service.source_holds.put(service.allocator, id, 1) else try std.testing.expect(service.source_holds.remove(id));
+            },
+        }
+        return sample;
+    }
+
+    fn worker(service: *WorldDataService, raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.result = self.run(service);
+    }
+
+    fn invoke(self: @This(), service: *WorldDataService) !Snapshot {
+        var step = self;
+        var call: QuarryWorkloadBenchmark.Call = .{ .context = &step, .run = worker };
+        QuarryWorkloadBenchmark.invoke(service, &call);
+        return step.result;
+    }
+
+    fn wait(service: *WorldDataService, id: tree_cut_orders.Id, active: usize, food_waiters: usize, piles: u32) !Snapshot {
+        const until = persistence.now(service.io) + 10 * std.time.ns_per_s;
+        while (persistence.now(service.io) < until) {
+            const sample = try (LumberjackTest{ .action = .{ .sample = .{ .order = id } } }).invoke(service);
+            if (sample.active == active and sample.food_waiters == food_waiters and sample.piles == piles) return sample;
+            try Io.sleep(service.io, .fromMilliseconds(1), .awake);
+        }
+        return error.TestLumberjackTimeout;
+    }
+};
+
+test "lumberjack pays exactly 150 for a six-log ledge and completes at the restored deadline without an observer" {
+    const T = LumberjackTest;
+    const f = try T.init();
+    defer f.deinit();
+    const root = [3]u32{ 127, 21, 96 };
+    const tree = T.adult(root, .broad);
+    _ = try (T{ .action = .{ .seed = &.{tree} } }).invoke(f.service);
+    _ = try (T{ .action = .{ .warehouse = .{ .cell = .{ 3, 25, 96 }, .stock = 149 } } }).invoke(f.service);
+    const client = try f.service.createClient();
+    const id = try T.confirm(client, TreeCutDiscoveryTest.single(root), 1);
+    try std.testing.expectEqual(149, (try T.wait(f.service, id, 0, 1, 0)).stock);
+    _ = try (T{ .action = .{ .deposit = .{ .id = 1, .stock = 1 } } }).invoke(f.service);
+    const started = try T.wait(f.service, id, 1, 0, 0);
+    try std.testing.expectEqual(0, started.stock);
+    try std.testing.expectEqual(try tree_cut_orders.Timing.at(.{}), started.jobs[0].timing);
+    try std.testing.expectError(error.TreeCutPaid, (T{ .action = .{ .fell = tree } }).invoke(f.service));
+    try T.manage(client, id, root, .stop);
+
+    try f.service.advanceTo(.{ .milliseconds = 12_000 });
+    f.service.setClockPaused(true);
+    try f.service.advanceTo(.{ .milliseconds = 35_000 });
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    try f.reopen();
+    const reopened = try T.wait(f.service, id, 1, 0, 0);
+    try std.testing.expectEqual(12_000, reopened.now.milliseconds);
+    try std.testing.expectEqual(0, reopened.stock);
+    try std.testing.expectEqual(started.jobs[0], reopened.jobs[0]);
+    try f.service.advanceTo(.{ .milliseconds = 29_999 });
+    const before = try T.wait(f.service, id, 1, 0, 0);
+    try std.testing.expectEqual(29_999, before.now.milliseconds);
+    try f.service.advanceTo(started.jobs[0].timing.deadline);
+    const after = try T.wait(f.service, id, 0, 0, 1);
+    try std.testing.expectEqual(0, after.stock);
+    try std.testing.expectEqual(0, after.departures);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    try std.testing.expectEqual(6, try LogPileSaveTest.savedStock(f));
+}
+
+test "lumberjack sweep skips unfunded roots and restores their priority on a local food wake" {
+    const T = LumberjackTest;
+    const f = try T.init();
+    defer f.deinit();
+    const first = T.adult(.{ 25, 5, 96 }, .compact);
+    const later = T.adult(.{ 25, 65, 96 }, .compact);
+    const last = T.adult(.{ 25, 70, 96 }, .compact);
+    _ = try (T{ .action = .{ .seed = &.{ first, later, last } } }).invoke(f.service);
+    _ = try (T{ .action = .{ .warehouse = .{ .cell = .{ 28, 122, 96 }, .stock = 150 } } }).invoke(f.service);
+    const client = try f.service.createClient();
+    const selected = try tree_cut_orders.Selection.fromCorners(f.layout.size_in_blocks, first.descriptor.root, .{ 25, 70, 96 });
+    const id = try T.confirm(client, selected, 3);
+    const started = try T.wait(f.service, id, 1, 2, 0);
+    try std.testing.expectEqual(later.instance(), started.jobs[0].instance);
+
+    try T.manage(client, id, first.descriptor.root, .stop);
+    _ = try (T{ .action = .{ .warehouse = .{ .cell = .{ 29, 61, 96 }, .stock = 150 } } }).invoke(f.service);
+    const stopped = try (T{ .action = .{ .sample = .{ .order = id, .payer = 2 } } }).invoke(f.service);
+    try std.testing.expectEqual(1, stopped.active);
+    try std.testing.expectEqual(150, stopped.stock);
+    try T.manage(client, id, first.descriptor.root, .enable);
+    const resumed = try T.wait(f.service, id, 2, 1, 0);
+    try std.testing.expectEqual(first.instance(), resumed.jobs[0].instance);
+    try std.testing.expectEqual(later.instance(), resumed.jobs[1].instance);
+
+    try T.manage(client, id, first.descriptor.root, .cancel);
+    const canceled = try T.wait(f.service, id, 2, 0, 0);
+    try std.testing.expectEqual(0, canceled.pending);
+    const remaining = try T.confirm(client, TreeCutDiscoveryTest.single(last.descriptor.root), 1);
+    _ = try T.wait(f.service, remaining, 0, 1, 0);
+    _ = try (T{ .action = .{ .fell = last } }).invoke(f.service);
+    _ = try T.wait(f.service, remaining, 0, 0, 1);
+    try f.service.advanceTo(.{ .milliseconds = 30_000 });
+    _ = try T.wait(f.service, id, 0, 0, 3);
+}
+
+test "lumberjack orders rotate when three cuts can be paid across two orders" {
+    const T = LumberjackTest;
+    const f = try T.init();
+    defer f.deinit();
+    var trees: [6]tree_ownership.Record = undefined;
+    for (&trees, 0..) |*tree, i| tree.* = T.adult(.{ 25 + @as(u32, @intCast(i % 3)) * 5, 20 + @as(u32, @intCast(i / 3)) * 10, 96 }, .compact);
+    _ = try (T{ .action = .{ .seed = &trees } }).invoke(f.service);
+    _ = try (T{ .action = .{ .warehouse = .{ .cell = .{ 30, 25, 96 } } } }).invoke(f.service);
+    const client = try f.service.createClient();
+    const first = try T.confirm(client, .{ .bounds = .{ .min = .{ 25, 20, 96 }, .size = .{ 11, 5, 1 } }, .first = .{ 25, 20 } }, 3);
+    _ = try T.wait(f.service, first, 0, 3, 0);
+    const second = try T.confirm(client, .{ .bounds = .{ .min = .{ 25, 30, 96 }, .size = .{ 11, 5, 1 } }, .first = .{ 25, 30 } }, 3);
+    _ = try T.wait(f.service, second, 0, 3, 0);
+    _ = try (T{ .action = .{ .deposit = .{ .id = 1, .stock = 450 } } }).invoke(f.service);
+    try std.testing.expectEqual(0, (try T.wait(f.service, first, 2, 1, 0)).stock);
+    _ = try T.wait(f.service, second, 1, 2, 0);
+}
+
+test "lumberjack food turn retires when a manual cut resolves the last unfunded target" {
+    const T = LumberjackTest;
+    const f = try T.init();
+    defer f.deinit();
+    const first = T.adult(.{ 25, 20, 80 }, .compact);
+    const second = T.adult(.{ 25, 20, 96 }, .compact);
+    _ = try (T{ .action = .{ .seed = &.{ first, second } } }).invoke(f.service);
+    _ = try (T{ .action = .{ .warehouse = .{ .cell = .{ 30, 25, 96 }, .stock = 150 } } }).invoke(f.service);
+    const client = try f.service.createClient();
+    const selection: tree_cut_orders.Selection = .{ .bounds = .{ .min = first.descriptor.root, .size = .{ 3, 5, 17 } }, .first = .{ 25, 20 } };
+    const id = try T.confirm(client, selection, 2);
+    const waiting = try T.wait(f.service, id, 1, 1, 0);
+    try std.testing.expectEqual(first.instance(), waiting.jobs[0].instance);
+    try std.testing.expect(waiting.food_turn_tracked);
+
+    _ = try (T{ .action = .{ .fell = second } }).invoke(f.service);
+    const paid_only = try T.wait(f.service, id, 1, 0, 1);
+    try std.testing.expectEqual(0, paid_only.pending);
+    try std.testing.expect(!paid_only.food_turn_tracked);
+    try f.service.advanceTo(waiting.jobs[0].timing.deadline);
+    const retired = try T.wait(f.service, id, 0, 0, 2);
+    try std.testing.expect(!retired.food_turn_tracked);
+    try std.testing.expectEqual(0, retired.stock);
+}
+
+test "lumberjack concurrency reaches each exact area limit and six paid jobs restore with one debit each" {
+    const T = LumberjackTest;
+    for ([_]struct { x: u32, y: u32, slots: usize }{
+        .{ .x = 1, .y = 5, .slots = 1 },
+        .{ .x = 2, .y = 2, .slots = 1 },
+        .{ .x = 3, .y = 5, .slots = 2 },
+        .{ .x = 10, .y = 10, .slots = 6 },
+        .{ .x = 25, .y = 125, .slots = 50 },
+    }) |area| {
+        const f = try T.init();
+        defer f.deinit();
+        const minimum: [3]u32 = .{ 20, 2, 75 };
+        const columns = (area.x + 4) / 5;
+        const rows = (area.y + 4) / 5;
+        var trees: [51]tree_ownership.Record = undefined;
+        const targets = trees[0 .. area.slots + 1];
+        for (targets, 0..) |*tree, i| tree.* = T.adult(.{
+            minimum[0] + @as(u32, @intCast(i % columns)) * 5,
+            minimum[1] + @as(u32, @intCast(i / columns % rows)) * 5,
+            minimum[2] + @as(u32, @intCast(i / (columns * rows))) * 15,
+        }, .compact);
+        _ = try (T{ .action = .{ .seed = targets } }).invoke(f.service);
+        const funded_slots = if (area.slots == 6) area.slots else targets.len;
+        _ = try (T{ .action = .{ .warehouse = .{
+            .cell = .{ 60, 40, 96 },
+            .width = 2,
+            .stock = @intCast(funded_slots * tree_cut_orders.food_cost),
+        } } }).invoke(f.service);
+        const client = try f.service.createClient();
+        const selection: tree_cut_orders.Selection = .{ .bounds = .{ .min = minimum, .size = .{ area.x, area.y, 32 } }, .first = minimum[0..2].* };
+        const review = try TreeCutDiscoveryTest.review(client, selection);
+        try std.testing.expectEqual(area.slots, review.worker_limit.?);
+        const id = try T.confirm(client, selection, targets.len);
+        const started = try T.wait(f.service, id, area.slots, 0, 0);
+        try std.testing.expectEqual(1, started.pending);
+        try std.testing.expectEqual((funded_slots - area.slots) * tree_cut_orders.food_cost, started.stock);
+        if (area.slots == 6 or area.slots == 50) {
+            try f.service.advanceTo(.{ .milliseconds = 12_000 });
+            try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+            try f.reopen();
+            const restored = try T.wait(f.service, id, area.slots, 0, 0);
+            try std.testing.expectEqualSlices(tree_cut_orders.PaidCut, started.jobs[0..area.slots], restored.jobs[0..area.slots]);
+            try std.testing.expectEqual(started.stock, restored.stock);
+            var fault: WorldDataService.TreeReadFault = .{
+                .chunk = targets[0].rootChunk(&f.layout),
+                .failure = error.Io,
+                .reads = .init(1),
+            };
+            defer f.service.test_tree_read_fault.store(null, .release);
+            if (area.slots == 50) f.service.test_tree_read_fault.store(&fault, .release);
+            try f.service.advanceTo(started.jobs[0].timing.deadline);
+            if (area.slots == 50) {
+                const until = persistence.now(f.service.io) + 10 * std.time.ns_per_s;
+                while (true) {
+                    const recovering = try (T{ .action = .{ .sample = .{ .order = id } } }).invoke(f.service);
+                    if (recovering.piles != 0 and recovering.retries != 0 and fault.reads.load(.acquire) > 1) {
+                        try std.testing.expect(recovering.active != 0);
+                        break;
+                    }
+                    if (persistence.now(f.service.io) >= until) return error.TestLumberjackReadTimeout;
+                    try Io.sleep(f.service.io, .fromMilliseconds(1), .awake);
+                }
+                f.service.test_tree_read_fault.store(null, .release);
+            }
+            _ = try T.wait(f.service, id, 0, 1, @intCast(area.slots));
+        }
+    }
+}
+
+test "lumberjack sweep reverses its wrapped first corner and keeps that order after reopening" {
+    const T = LumberjackTest;
+    const west = T.adult(.{ 125, 30, 96 }, .compact);
+    const east = T.adult(.{ 1, 30, 96 }, .compact);
+    for ([_]bool{ false, true }) |reversed| {
+        const f = try T.init();
+        defer f.deinit();
+        _ = try (T{ .action = .{ .seed = &.{ west, east } } }).invoke(f.service);
+        _ = try (T{ .action = .{ .warehouse = .{ .cell = .{ 5, 37, 96 } } } }).invoke(f.service);
+        const client = try f.service.createClient();
+        const first = if (reversed) east else west;
+        const selection: tree_cut_orders.Selection = .{ .bounds = .{ .min = west.descriptor.root, .size = .{ 5, 1, 1 } }, .first = first.descriptor.root[0..2].* };
+        const id = try T.confirm(client, selection, 2);
+        _ = try T.wait(f.service, id, 0, 2, 0);
+        try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+        try f.reopen();
+        _ = try T.wait(f.service, id, 0, 2, 0);
+        _ = try (T{ .action = .{ .deposit = .{ .id = 1, .stock = 150 } } }).invoke(f.service);
+        const started = try T.wait(f.service, id, 1, 0, 0);
+        try std.testing.expectEqual(first.instance(), started.jobs[0].instance);
+    }
+}
+
+test "lumberjack completes two cuts competing for one pallet while a third waits for capture" {
+    const T = LumberjackTest;
+    const f = try T.init();
+    defer f.deinit();
+    const first = T.adult(.{ 30, 30, 96 }, .compact);
+    const second = T.adult(.{ 31, 31, 96 }, .compact);
+    const deferred = T.adult(.{ 83, 31, 96 }, .compact);
+    _ = try (T{ .action = .{ .seed = &.{ first, second, deferred } } }).invoke(f.service);
+    _ = try (T{ .action = .{ .support = .{ 31, 30, 95 } } }).invoke(f.service);
+    _ = try (T{ .action = .{ .warehouse = .{ .cell = .{ 57, 41, 96 }, .stock = 450 } } }).invoke(f.service);
+    const client = try f.service.createClient();
+    const delayed_id = try T.confirm(client, TreeCutDiscoveryTest.single(deferred.descriptor.root), 1);
+    const first_id = try T.confirm(client, TreeCutDiscoveryTest.single(first.descriptor.root), 1);
+    const second_id = try T.confirm(client, TreeCutDiscoveryTest.single(second.descriptor.root), 1);
+    _ = try T.wait(f.service, delayed_id, 1, 0, 0);
+    _ = try T.wait(f.service, first_id, 1, 0, 0);
+    const started = try T.wait(f.service, second_id, 1, 0, 0);
+    try std.testing.expectEqual(0, started.stock);
+
+    _ = try (T{ .action = .{ .hold = .{ .cell = deferred.descriptor.root, .active = true } } }).invoke(f.service);
+    try f.service.advanceTo(.{ .milliseconds = 30_000 });
+    const in_capture = try T.wait(f.service, delayed_id, 1, 0, 2);
+    try std.testing.expectEqual(1, in_capture.retries);
+    try std.testing.expectEqual([3]u8{ 7, 6, 0 }, in_capture.pile_stock);
+    try std.testing.expectEqual(0, in_capture.departures);
+    try std.testing.expectEqual(0, (try T.wait(f.service, first_id, 0, 0, 2)).pending);
+    try std.testing.expectEqual(0, (try T.wait(f.service, second_id, 0, 0, 2)).pending);
+
+    _ = try (T{ .action = .{ .hold = .{ .cell = deferred.descriptor.root, .active = false } } }).invoke(f.service);
+    try std.testing.expectEqual([3]u8{ 7, 6, 6 }, (try T.wait(f.service, delayed_id, 0, 0, 3)).pile_stock);
+    _ = try (T{ .action = .{ .warehouse = .{ .cell = .{ 51, 33, 96 }, .material = .tree_trunk } } }).invoke(f.service);
+    _ = try (T{ .action = .{ .deposit = .{ .id = 1, .stock = 3000 } } }).invoke(f.service);
+    const until = persistence.now(f.service.io) + 10 * std.time.ns_per_s;
+    while (persistence.now(f.service.io) < until) {
+        const collected = try (T{ .action = .{ .sample = .{ .order = delayed_id } } }).invoke(f.service);
+        if (collected.departures == 3) {
+            try std.testing.expectEqual([3]u8{ 6, 5, 5 }, collected.pile_stock);
+            return;
+        }
+        try Io.sleep(f.service.io, .fromMilliseconds(1), .awake);
+    }
+    return error.TestLumberjackPickupTimeout;
+}
+
 const TreeFellingTest = struct {
     const T = TreeChunkSaveTest;
     const layout = WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } }) catch unreachable;
@@ -19385,7 +20017,12 @@ const TreeFellingTest = struct {
             var cells = tree_ownership.intersect(record.descriptor, world_layout, coords);
             while (cells.next()) |part| {
                 const block = chunk.content.getBlock(part.local);
-                if (part.role == .leaf and block == .leaves) continue;
+                // Fixtures may seed an adult with leaf edits where crowns overlap.
+                if (part.role == .leaf and (block == .leaves or block == .living_trunk)) continue;
+                if (part.role == .trunk and block == .leaves) {
+                    chunk.writeTreeMemberPrepared(live, part.local, .living_trunk);
+                    continue;
+                }
                 try std.testing.expectEqual(.none, block);
                 writePart(chunk, data, part.local, switch (part.role) {
                     .leaf => .leaves,

@@ -108,7 +108,11 @@ pub const Status = union(enum) {
 pub const Target = struct {
     instance: ownership.Instance,
     status: Status = .pending,
+    waiting_for_food: bool = false,
+    retry_read: ?ReadRetry = null,
 };
+
+pub const ReadRetry = struct { chunk: u32, working_set: u32, failure: anyerror };
 
 pub const Ref = struct {
     order: Id,
@@ -139,6 +143,11 @@ pub const Order = struct {
     active: usize = 0,
     /// Skip the already processed prefix when a scheduler revisits food-blocked work.
     first_pending: usize = 0,
+    ready_targets: std.DynamicBitSetUnmanaged = .{},
+    food_waiters: usize = 0,
+    start_queued: bool = false,
+    start_previous: ?Id = null,
+    start_next: ?Id = null,
 
     pub fn remaining(self: Order) usize {
         return self.pending + self.active;
@@ -146,6 +155,35 @@ pub const Order = struct {
 
     pub fn canStart(self: Order) bool {
         return self.mode == .enabled and self.pending != 0 and self.active < self.limit;
+    }
+
+    pub fn nextTarget(self: Order) ?Ref {
+        if (!self.canStart()) return null;
+        return .{ .order = self.id, .rank = @intCast(self.ready_targets.findFirstSet() orelse return null) };
+    }
+
+    pub const ActiveCuts = struct {
+        order: Id,
+        targets: []const Target,
+        rank: usize = 0,
+
+        pub fn next(self: *ActiveCuts) ?PaidCut {
+            while (self.rank < self.targets.len) {
+                const rank = self.rank;
+                self.rank += 1;
+                const target = self.targets[rank];
+                if (target.status == .paid) return .{
+                    .ref = .{ .order = self.order, .rank = @intCast(rank) },
+                    .instance = target.instance,
+                    .timing = target.status.paid,
+                };
+            }
+            return null;
+        }
+    };
+
+    pub fn activeCuts(self: Order) ActiveCuts {
+        return .{ .order = self.id, .targets = self.targets };
     }
 
     fn pileSlots(pending: usize, active: usize) usize {
@@ -174,6 +212,13 @@ pub const Order = struct {
             self.first_pending += 1;
         }
     }
+
+    fn removePendingTarget(self: *Order, rank: Rank) void {
+        const target = &self.targets[rank];
+        if (target.waiting_for_food) self.food_waiters -= 1;
+        target.waiting_for_food = false;
+        self.ready_targets.unset(rank);
+    }
 };
 
 pub const State = struct {
@@ -181,6 +226,13 @@ pub const State = struct {
     orders: std.AutoHashMapUnmanaged(Id, Order) = .empty,
     roots: std.AutoHashMapUnmanaged(Cell, Ref) = .empty,
     deadlines: DeadlineQueue = .{},
+    // A failed attempt waits off the runnable queues. These timestamps are
+    // executor retry times and do not change the scheduled world deadline.
+    start_retries: DeadlineQueue = .{},
+    completion_retries: DeadlineQueue = .{},
+    first_start: ?Id = null,
+    last_start: ?Id = null,
+    start_count: usize = 0,
     next_id: Id = 1,
     revision: u64 = 0,
     snapshot_targets: usize = 0,
@@ -193,10 +245,15 @@ pub const State = struct {
 
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
         var values = self.orders.valueIterator();
-        while (values.next()) |order| allocator.free(order.targets);
+        while (values.next()) |order| {
+            order.ready_targets.deinit(allocator);
+            allocator.free(order.targets);
+        }
         self.orders.deinit(allocator);
         self.roots.deinit(allocator);
         self.deadlines.deinit(allocator);
+        self.start_retries.deinit(allocator);
+        self.completion_retries.deinit(allocator);
     }
 
     pub fn get(self: *const State, id: Id) ?Order {
@@ -267,16 +324,92 @@ pub const State = struct {
         try self.orders.ensureUnusedCapacity(allocator, 1);
         try self.roots.ensureUnusedCapacity(allocator, @intCast(order.remaining()));
         try self.deadlines.ensureTotalCapacity(allocator, self.deadline_slots + order.reservedSlots());
+        try self.completion_retries.ensureTotalCapacity(allocator, self.deadline_slots + order.reservedSlots());
+        try self.start_retries.ensureTotalCapacity(allocator, self.orders.count() + 1);
+        order.ready_targets = try .initEmpty(allocator, order.targets.len);
         self.orders.putAssumeCapacityNoClobber(order.id, order);
-        for (order.targets, 0..) |target, i| {
+        const stored = self.orders.getPtr(order.id).?;
+        for (stored.targets, 0..) |target, i| {
             if (target.status == .resolved) continue;
             const ref: Ref = .{ .order = order.id, .rank = @intCast(i) };
             self.roots.putAssumeCapacityNoClobber(target.instance.root, ref);
-            if (target.status == .paid) self.deadlines.setAssumeCapacity(.{ .id = ref.deadlineId(), .deadline = target.status.paid.deadline });
+            if (target.status == .paid) {
+                self.deadlines.setAssumeCapacity(.{ .id = ref.deadlineId(), .deadline = target.status.paid.deadline });
+            } else stored.ready_targets.set(i);
         }
         self.deadline_slots += order.reservedSlots();
         self.snapshot_targets += order.targets.len;
         self.reserved_piles += order.reservedPiles();
+        self.enqueueStart(order.id);
+    }
+
+    pub fn enqueueStart(self: *State, id: Id) void {
+        const order = self.orders.getPtr(id) orelse return;
+        if (order.start_queued or order.nextTarget() == null or self.start_retries.deadline(id) != null) return;
+        order.start_queued = true;
+        order.start_previous = self.last_start;
+        if (self.last_start) |last| self.orders.getPtr(last).?.start_next = id else self.first_start = id;
+        self.last_start = id;
+        self.start_count += 1;
+    }
+
+    fn removeStart(self: *State, order: *Order) void {
+        if (!order.start_queued) return;
+        if (order.start_previous) |before| self.orders.getPtr(before).?.start_next = order.start_next else self.first_start = order.start_next;
+        if (order.start_next) |after| self.orders.getPtr(after).?.start_previous = order.start_previous else self.last_start = order.start_previous;
+        order.start_queued = false;
+        order.start_previous = null;
+        order.start_next = null;
+        self.start_count -= 1;
+    }
+
+    pub fn popStart(self: *State) ?Id {
+        const id = self.first_start orelse return null;
+        self.removeStart(self.orders.getPtr(id).?);
+        return id;
+    }
+
+    pub fn waitForFood(self: *State, ref: Ref) void {
+        const order = self.orders.getPtr(ref.order).?;
+        const target = &order.targets[ref.rank];
+        std.debug.assert(target.status == .pending and !target.waiting_for_food);
+        target.waiting_for_food = true;
+        order.food_waiters += 1;
+        order.ready_targets.unset(ref.rank);
+    }
+
+    pub fn foodChanged(self: *State, ref: Ref) void {
+        const order = self.orders.getPtr(ref.order) orelse return;
+        const target = &order.targets[ref.rank];
+        if (!target.waiting_for_food) return;
+        target.waiting_for_food = false;
+        order.food_waiters -= 1;
+        order.ready_targets.set(ref.rank);
+    }
+
+    pub fn fixtureFoodChanged(self: *State) void {
+        var orders = self.orders.valueIterator();
+        while (orders.next()) |order| {
+            if (order.food_waiters == 0) continue;
+            for (order.targets, 0..) |target, rank| {
+                if (target.waiting_for_food) self.foodChanged(.{ .order = order.id, .rank = @intCast(rank) });
+            }
+            self.enqueueStart(order.id);
+        }
+    }
+
+    pub fn deferStart(self: *State, id: Id, retry: Time) void {
+        self.removeStart(self.orders.getPtr(id).?);
+        self.start_retries.setAssumeCapacity(.{ .id = id, .deadline = retry });
+    }
+
+    pub fn resumeStarts(self: *State, now: Time, budget: usize) void {
+        for (0..budget) |_| {
+            const event = self.start_retries.first() orelse return;
+            if (Time.order(event.deadline, now) == .gt) return;
+            self.start_retries.remove(event.id);
+            self.enqueueStart(event.id);
+        }
     }
 
     pub fn setStopped(self: *State, id: Id, stopped: bool) bool {
@@ -284,6 +417,10 @@ pub const State = struct {
         const desired: Mode = if (stopped) .stopped else .enabled;
         if (order.mode == .canceled or order.mode == desired) return false;
         order.mode = desired;
+        if (stopped) {
+            self.removeStart(order);
+            self.start_retries.remove(id);
+        } else self.enqueueStart(id);
         self.revision +%= 1;
         return true;
     }
@@ -293,11 +430,16 @@ pub const State = struct {
         if (order.mode == .canceled) return false;
         const reserved = order.reservedPiles();
         order.mode = .canceled;
+        self.removeStart(order);
+        self.start_retries.remove(id);
         for (order.targets[order.first_pending..]) |*target| {
             if (target.status != .pending) continue;
             _ = self.roots.remove(target.instance.root);
             target.status = .resolved;
+            target.waiting_for_food = false;
         }
+        order.ready_targets.unsetAll();
+        order.food_waiters = 0;
         order.first_pending = order.targets.len;
         order.pending = 0;
         self.reserved_piles -= reserved - order.reservedPiles();
@@ -333,18 +475,43 @@ pub const State = struct {
         const target = &order.targets[paid.ref.rank];
         std.debug.assert(order.canStart() and target.status == .pending and target.instance.eql(paid.instance));
         self.reserved_piles += order.extraPilesForStart();
+        order.removePendingTarget(paid.ref.rank);
         target.status = .{ .paid = paid.timing };
         order.pending -= 1;
         order.active += 1;
         order.advancePending();
+        self.updateStart(order);
         self.deadlines.setAssumeCapacity(.{ .id = paid.ref.deadlineId(), .deadline = paid.timing.deadline });
         self.revision +%= 1;
     }
 
     pub fn nextPaid(self: *const State) ?PaidCut {
-        const ref = Ref.fromDeadlineId((self.deadlines.first() orelse return null).id);
+        return self.paidAt((self.deadlines.first() orelse return null).id);
+    }
+
+    fn paidAt(self: *const State, deadline_id: u64) PaidCut {
+        const ref = Ref.fromDeadlineId(deadline_id);
         const target = self.orders.get(ref.order).?.targets[ref.rank];
         return .{ .ref = ref, .instance = target.instance, .timing = target.status.paid };
+    }
+
+    pub fn deferCompletion(self: *State, job: PaidCut, retry: ?Time, read: ?ReadRetry) void {
+        const id = job.ref.deadlineId();
+        self.deadlines.remove(id);
+        self.orders.getPtr(job.ref.order).?.targets[job.ref.rank].retry_read = read;
+        if (retry) |when| self.completion_retries.setAssumeCapacity(.{ .id = id, .deadline = when });
+    }
+
+    pub fn resumeCompletion(self: *State, now: Time) ?struct { job: PaidCut, read: ?ReadRetry } {
+        const event = self.completion_retries.first() orelse return null;
+        if (Time.order(event.deadline, now) == .gt) return null;
+        self.completion_retries.remove(event.id);
+        const job = self.paidAt(event.id);
+        self.deadlines.setAssumeCapacity(.{ .id = event.id, .deadline = job.timing.deadline });
+        const target = &self.orders.getPtr(job.ref.order).?.targets[job.ref.rank];
+        const read = target.retry_read;
+        target.retry_read = null;
+        return .{ .job = job, .read = read };
     }
 
     pub fn validateFinish(self: *const State, paid: PaidCut, now: Time) !void {
@@ -364,24 +531,37 @@ pub const State = struct {
         const target = &order.targets[rank];
         self.reserved_piles -= order.releasedPilesForResolution(target.status == .paid);
         switch (target.status) {
-            .pending => order.pending -= 1,
+            .pending => {
+                order.removePendingTarget(rank);
+                order.pending -= 1;
+            },
             .paid => {
-                self.deadlines.remove((Ref{ .order = order.id, .rank = rank }).deadlineId());
+                const id = (Ref{ .order = order.id, .rank = rank }).deadlineId();
+                self.deadlines.remove(id);
+                self.completion_retries.remove(id);
                 order.active -= 1;
             },
             .resolved => unreachable,
         }
         _ = self.roots.remove(target.instance.root);
         target.status = .resolved;
+        target.retry_read = null;
         order.advancePending();
+        self.updateStart(order);
         self.retireIfDone(allocator, order);
         self.revision +%= 1;
     }
 
-    fn retireIfDone(self: *State, allocator: std.mem.Allocator, order: *const Order) void {
+    fn updateStart(self: *State, order: *Order) void {
+        if (order.nextTarget() != null) self.enqueueStart(order.id) else self.removeStart(order);
+    }
+
+    fn retireIfDone(self: *State, allocator: std.mem.Allocator, order: *Order) void {
         if (order.remaining() != 0) return;
+        self.start_retries.remove(order.id);
         self.deadline_slots -= order.reservedSlots();
         self.snapshot_targets -= order.targets.len;
+        order.ready_targets.deinit(allocator);
         allocator.free(order.targets);
         _ = self.orders.remove(order.id);
     }

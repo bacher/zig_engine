@@ -631,6 +631,18 @@ Do not prepay the full order. Disjoint cuts can finish together. Revalidate
 overlapping pile footprints at commit. Keep accepted jobs and their deadlines
 independent of the visible NPC models.
 
+The executor shares its admission budget and food rotation with other work.
+One order owns one turn, and each waiting root has a local payment watch.
+A food change makes the affected ranks eligible again. The scheduler checks the
+earliest eligible rank without rescanning the roots still waiting for food.
+At most eight paid completions are attempted per executor pass. An individual
+cut that needs a cold chunk, a captured image or temporary capacity keeps its
+original paid deadline while waiting for a bounded retry. Other due cuts can
+proceed.
+Reopening rebuilds the ready and deadline queues from the saved order and its
+paid jobs. The felling commit registers each new pile in the ordinary pickup
+scheduler as it removes the tree and resolves the cut.
+
 **Pickup lifetime.** Register one stock source per pile. Use the existing
 `warehouse_haul_jobs.dispatch_interval_ms` interval for all its trips. A new
 pile is ready immediately. Set its next departure from the actual accepted
@@ -781,12 +793,12 @@ needed to reconcile edits. Sending only descriptors over a future network is def
 - [x] T6: Implement planting, deadlines, blocked-growth feedback, wakeups and recovery (AC7–AC12, AC26, AC62–AC67, AC86, AC92–AC95).
 - [x] T7: Commit whole-tree removal and create a withdrawal-only pile with protected floor (AC13–AC16, AC28, AC67–AC69, AC76, AC85, AC96).
 - [x] T8: Render and target packed stock, reconcile takes and retire empty piles (AC15–AC17).
-- [ ] T16: Apply 10-second player and 30-second NPC felling times while retaining placed-log timings (AC47–AC50).
+- [x] T16: Apply 10-second player and 30-second NPC felling times while retaining placed-log timings (AC47–AC50).
 
 ### Phase 3 — Automation and publication
 
 - [ ] T9: Route X and Shift+X, require height selection and persist the box and first corner (AC18–AC20, AC30, AC75, AC77, AC87–AC88).
-- [ ] T10: Schedule cuts from the first corner with the area cap, 150-food starts, Stop/Enable and cancellation (AC20–AC22, AC31, AC71–AC73, AC76–AC78, AC89–AC90).
+- [x] T10: Schedule cuts from the first corner with the area cap, 150-food starts, Stop/Enable and cancellation (AC20–AC22, AC31, AC71–AC73, AC76–AC78, AC89–AC90).
 - [x] T11: Register every pile for pickup and reserve warehouse space through level six (AC17, AC22, AC24, AC32–AC36, AC41–AC42, AC45).
 - [x] T17: Share one departure deadline across warehouse and direct workbench routes and reserve bench demand atomically (AC79–AC84, AC91).
 - [ ] T12: Publish worker counts and persistent striped frames with resubscription and culling (AC23, AC25, AC74–AC75).
