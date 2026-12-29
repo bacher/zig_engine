@@ -90,6 +90,21 @@ pub const State = struct {
         return self.get(id).?.identity;
     }
 
+    pub fn claims(self: *const State, cell: pile.Cell) bool {
+        return self.protectedSupportAt(cell) != null or self.occupiedAt(cell) != null;
+    }
+
+    pub fn intersects(self: *const State, bounds: @import("extraction_zone.zig").Bounds) bool {
+        if (self.records.count() == 0) return false;
+        var chunks = bounds.chunks(self.world_size);
+        while (chunks.next()) |chunk| {
+            for (self.inChunk(chunk)) |id| {
+                if (self.get(id).?.intersectsClaims(self.world_size, bounds)) return true;
+            }
+        }
+        return false;
+    }
+
     /// Reserve the index and record before a surrounding felling commit. The
     /// owner must commit or cancel this reservation in the same mutation turn.
     /// Until commit the new record is invisible and its ID remains unspent.
@@ -163,32 +178,45 @@ pub const State = struct {
         }
     }
 
-    /// After reserving the recipient's storage, take and transfer the log on
-    /// the same executor turn. This does not allocate or leave stale claims.
-    pub fn take(self: *State, allocator: std.mem.Allocator, expected: pile.Instance, kind: pile.Take) !Change {
+    pub fn prepareTake(self: *const State, expected: pile.Instance, kind: pile.Take) !Change {
         if (self.insertion != null) return error.PileInsertPending;
-        const record = self.records.getPtr(expected.lifetime) orelse return error.StalePile;
-        const before = claimsInChunks(self.world_size, record.*);
+        var record = self.get(expected.lifetime) orelse return error.StalePile;
+        const before = claimsInChunks(self.world_size, record);
         const withdrawal = try record.take(self.world_size, expected, kind);
+        return .{ .record = record, .chunks = before, .withdrawal = withdrawal };
+    }
+
+    /// Call on the same executor turn as prepareTake, with no intervening pile mutation.
+    pub fn commitTake(self: *State, allocator: std.mem.Allocator, change: Change) void {
+        const expected = change.record.identity;
+        const prior = self.records.getPtr(expected.lifetime).?;
+        std.debug.assert(prior.identity.eql(expected) and prior.stock == change.record.stock + 1);
+        const withdrawal = change.withdrawal.?;
         if (withdrawal.released_support) |cell| {
             const removed = self.by_support.fetchRemove(cell).?;
             std.debug.assert(removed.value == expected.lifetime);
         }
-        const after = claimsInChunks(self.world_size, record.*);
-        for (before.items()) |chunk| {
+        const after = claimsInChunks(self.world_size, change.record);
+        for (change.chunks.items()) |chunk| {
             if (after.contains(chunk)) continue;
             const ids = self.by_chunk.getPtr(chunk).?;
             const index = std.mem.indexOfScalar(Id, ids.items, expected.lifetime).?;
             _ = ids.swapRemove(index);
             self.removeEmptyBucket(allocator, chunk);
         }
-        const changed = record.*;
         if (withdrawal.retired) {
             const removed = self.records.remove(expected.lifetime);
             std.debug.assert(removed);
+        } else {
+            prior.* = change.record;
         }
         self.revision +%= 1;
-        return .{ .record = changed, .chunks = before, .withdrawal = withdrawal };
+    }
+
+    fn take(self: *State, allocator: std.mem.Allocator, expected: pile.Instance, kind: pile.Take) !Change {
+        const change = try self.prepareTake(expected, kind);
+        self.commitTake(allocator, change);
+        return change;
     }
 
     fn removeEmptyBucket(self: *State, allocator: std.mem.Allocator, chunk: Chunk) void {
