@@ -54,6 +54,7 @@ const blueprint_admission_region = @import("blueprint_admission_region.zig");
 const blueprint_road_updates = @import("blueprint_road_updates.zig");
 const construction_stream = @import("construction_stream.zig");
 pub const warehouse_commands = @import("warehouse_commands.zig");
+const tree_commands = @import("tree_commands.zig");
 pub const warehouse_stream = @import("warehouse_stream.zig");
 const warehouse_state = @import("warehouse_state.zig");
 const warehouse_claims = @import("warehouse_claims.zig");
@@ -652,6 +653,7 @@ const Request = union(enum) {
     },
     evict_chunk: struct { client: *Client, position: ChunkId, subscription_id: u64 },
     operation: struct { client: *Client, request_id: u64, operation: BlockOperation, counted: bool = false, command: ?commands.Identity = null, target: ?construction_stream.Identity = null },
+    tree_action: struct { client: *Client, request_id: u64, payload: tree_commands.Payload, counted: bool = false, command: ?commands.Identity = null },
     standing_space: struct { client: *Client, request_id: u64, query: StandingSpaceRequest },
     inspect_food_wait: struct { client: *Client, request_id: u64, object: warehouse_state.Identity },
     restore_position: struct { client: *Client, request_id: u64, feet: [3]f64, body: @import("terrain_collision.zig").Body },
@@ -685,6 +687,7 @@ fn requestClient(request: Request) *Client {
         .hand_craft => |value| value.client,
         .register_player => |value| value.client.?,
         .operation => |value| value.client,
+        .tree_action => |value| value.client,
         .blueprint_save => |value| value.client,
         .blueprint_apply => |value| value.client,
         else => unreachable,
@@ -829,7 +832,15 @@ pub const Client = struct {
                 if (coordinate >= limit) return error.InvalidCommandSession;
             }
         }
-        const counted_operation = request == .operation or request == .register_extraction_zone or request == .quarry_mode or request == .hand_craft or request == .workbench or request == .gatherer;
+        if (intent == .tree_action) {
+            for (intent.tree_action.viewpoint) |coordinate| {
+                if (!std.math.isFinite(coordinate) or @abs(coordinate) >= 0x1p62) return error.InvalidCommandSession;
+            }
+            for (intent.tree_action.action.hit(), @as([3]u32, service.layout.size_in_blocks)) |coordinate, limit| {
+                if (coordinate >= limit) return error.InvalidCommandSession;
+            }
+        }
+        const counted_operation = request == .operation or request == .tree_action or request == .register_extraction_zone or request == .quarry_mode or request == .hand_craft or request == .workbench or request == .gatherer;
         const external = requested != null or (!self.simulation and service.world_session != 0);
         var owned = request;
         var submission: commands.Submission = undefined;
@@ -855,6 +866,7 @@ pub const Client = struct {
             };
             switch (owned) {
                 .operation => |*edit| edit.command = identity,
+                .tree_action => |*edit| edit.command = identity,
                 .blueprint_save => |*save| save.command = identity,
                 .blueprint_apply => |*apply| apply.command = identity,
                 .warehouse => |*edit| edit.command = identity,
@@ -872,6 +884,7 @@ pub const Client = struct {
         }
         switch (owned) {
             .operation => |*edit| edit.counted = true,
+            .tree_action => |*edit| edit.counted = true,
             .register_extraction_zone => |*registration| registration.counted = true,
             .quarry_mode => |*mode| mode.counted = true,
             .hand_craft => |*craft| craft.counted = true,
@@ -892,6 +905,24 @@ pub const Client = struct {
         self.service.requests.mutex.lockUncancelable(self.service.io);
         defer self.service.requests.mutex.unlock(self.service.io);
         return self.submitExternalLocked(command, .{ .operation = .{ .operation = operation, .target = target } }, .{ .operation = .{ .client = self, .request_id = self.next_request_id, .operation = operation, .target = target } });
+    }
+
+    pub fn trySubmitTreeAction(self: *Client, payload: tree_commands.Payload) !commands.Submission {
+        return self.submitTreeAction(null, payload);
+    }
+
+    pub fn tryTreeActionCommand(self: *Client, command: commands.Identity, payload: tree_commands.Payload) !commands.Submission {
+        return self.submitTreeAction(command, payload);
+    }
+
+    fn submitTreeAction(self: *Client, command: ?commands.Identity, payload: tree_commands.Payload) !commands.Submission {
+        self.service.requests.mutex.lockUncancelable(self.service.io);
+        defer self.service.requests.mutex.unlock(self.service.io);
+        return self.submitExternalLocked(command, .{ .tree_action = payload }, .{ .tree_action = .{
+            .client = self,
+            .request_id = self.next_request_id,
+            .payload = payload,
+        } });
     }
 
     pub fn tryRegisterExtractionZone(self: *Client, registration: extraction_zone_commands.Registration) !commands.Submission {
@@ -2648,6 +2679,7 @@ pub const WorldDataService = struct {
                 }
                 var discovery_bytes: usize = 0;
                 for (client.pending.responses.items, 0..) |*response, response_index| {
+                    if (response.data == .acknowledgement and response.subscription_id == null and response.operation != null) continue;
                     var superseded = false;
                     for (client.pending.responses.items[response_index + 1 ..]) |later| if (@reduce(.And, later.coords == response.coords) and later.subscription_id == response.subscription_id) {
                         superseded = true;
@@ -3154,6 +3186,7 @@ pub const WorldDataService = struct {
     }
 
     fn composeResponseFor(self: *WorldDataService, client: *const Client, response: *ChunkResponse) !void {
+        if (response.data == .acknowledgement and response.subscription_id == null and response.operation != null) return;
         if (self.zoneDeltaKeepsDiscovery(client, response)) return;
         return self.composeResponseWithClaims(response, self.discoveryZoneClaims(client, response), self.workbenchDiscoveryPending(client, response), self.logPileDiscoveryPending(client, response));
     }
@@ -4610,7 +4643,7 @@ pub const WorldDataService = struct {
 
     fn processRequest(self: *WorldDataService, request: Request) void {
         // Only mutations/checkpoints join the retained FIFO. Reads and completions always progress.
-        const ordered = (request == .register_player and request.register_player.client != null) or request == .operation or request == .blueprint_save or request == .blueprint_apply or request == .warehouse or request == .workbench or request == .gatherer or request == .register_extraction_zone or request == .quarry_mode or request == .hand_craft or jobStartCompletion(request) != null;
+        const ordered = (request == .register_player and request.register_player.client != null) or request == .operation or request == .tree_action or request == .blueprint_save or request == .blueprint_apply or request == .warehouse or request == .workbench or request == .gatherer or request == .register_extraction_zone or request == .quarry_mode or request == .hand_craft or jobStartCompletion(request) != null;
         if (request == .load_chunks and self.is_shutting_down.load(.acquire)) {
             if (request.load_chunks.counted) _ = self.outstanding_loads.fetchSub(1, .release);
             return;
@@ -4669,6 +4702,7 @@ pub const WorldDataService = struct {
         }
         switch (request) {
             .hand_craft => |craft| self.processHandCraft(craft),
+            .tree_action => |edit| self.processTreeAction(edit),
             .regional_jobs_resync => |read| {
                 if (read.client.subscriptions.getPtr(read.region)) |sub| if (sub.id == read.token) {
                     sub.job_cursor.resync();
@@ -11280,6 +11314,121 @@ pub const WorldDataService = struct {
         commit: *const fn (*anyopaque, rules.BlockType) void,
     };
 
+    const PlayerLogRecipient = struct {
+        service: *WorldDataService,
+        player: *format.Player,
+
+        fn commit(context: *anyopaque, material: rules.BlockType) void {
+            const recipient: *PlayerLogRecipient = @ptrCast(@alignCast(context));
+            recipient.service.changePlayerInventory(recipient.player, @backingInt(material));
+        }
+    };
+
+    fn tryPlayerTreeAction(self: *WorldDataService, edit: @FieldType(Request, "tree_action")) !?rules.BlockType {
+        const payload = edit.payload;
+        if (!@import("block_targeting.zig").withinReach(self.layout, payload.viewpoint, payload.action.hit())) return error.OutOfReach;
+        const player = if (payload.player) |actor| player: {
+            if (edit.client.registeredPlayerId() != actor.id) return error.InventoryMismatch;
+            self.settleHandCraft(actor.id);
+            const hand = self.players.getPtr(actor.id) orelse return error.InventoryMismatch;
+            if (hand.inventory != null or hand.inventory_revision != actor.inventory_revision) return error.InventoryMismatch;
+            break :player hand;
+        } else null;
+        return switch (payload.action) {
+            .fell => |target| fell: {
+                _ = try self.tryFellTree(target);
+                break :fell null;
+            },
+            .take => |target| take: {
+                const owner = player orelse return error.InventoryMismatch;
+                if (!self.canChangePlayerInventory(owner.*, @backingInt(rules.BlockType.tree_trunk))) return error.Capacity;
+                var recipient: PlayerLogRecipient = .{ .service = self, .player = owner };
+                _ = try self.tryWithdrawLog(.{ .manual = .{ .pile = target.pile, .hit = target.hit } }, .{
+                    .context = &recipient,
+                    .commit = PlayerLogRecipient.commit,
+                });
+                break :take .tree_trunk;
+            },
+        };
+    }
+
+    fn deferTreeAction(self: *WorldDataService, edit: @FieldType(Request, "tree_action"), waiting_for_journal: bool) void {
+        self.pending.pushFront(self.allocator, .{
+            .request = .{ .tree_action = edit },
+            .since = self.processing_since orelse persistence.now(self.io),
+            .waiting_for_journal = waiting_for_journal,
+        }) catch @panic("OOM");
+        self.operation_deferred = true;
+    }
+
+    fn processTreeAction(self: *WorldDataService, edit: @FieldType(Request, "tree_action")) void {
+        self.read_discovered = false;
+        self.terminal_read_failure = false;
+        self.operation_deferred = false;
+        const responses = &edit.client.pending.responses;
+        const stopping = self.is_shutting_down.load(.acquire);
+        if (!stopping) responses.ensureUnusedCapacity(self.allocator, 1) catch |err| {
+            self.deferTreeAction(edit, false);
+            self.retryConstructionAfterFailure(err);
+            return;
+        };
+        const hit = edit.payload.action.hit();
+        var reply: OperationResult = .{ .request_id = edit.request_id, .command = edit.command, .status = .success, .counted = edit.counted };
+        if (self.tryPlayerTreeAction(edit)) |mined| {
+            reply.mined_type = mined;
+        } else |err| {
+            if ((err == error.DependencyPending and !self.terminal_read_failure) or err == error.CapturePending or err == error.JournalBackpressure) {
+                self.deferTreeAction(edit, err == error.JournalBackpressure);
+                if (err == error.JournalBackpressure) self.drainBlueprintJournal();
+                return;
+            }
+            reply.status = switch (err) {
+                error.StaleTree, error.StalePile, error.StalePileSlot => .target_changed,
+                error.InventoryMismatch => .inventory_mismatch,
+                error.DependencyPending, error.MissingData => .missing_data,
+                error.ConflictingClaim, error.BlockedRoot, error.PlayerInPile, error.OutOfReach => .constraint_violation,
+                else => .resource_exhausted,
+            };
+            if (reply.status == .constraint_violation) reply.failure = .{
+                .reason = switch (err) {
+                    error.OutOfReach => .out_of_reach,
+                    error.PlayerInPile => .player_overlap,
+                    else => .would_invalidate_structure,
+                },
+                .subject = @intCast(@as(@Vector(3, u32), hit)),
+            };
+        }
+        self.read_discovered = false;
+        if (edit.payload.player) |actor| if (edit.client.registeredPlayerId() == actor.id) {
+            if (self.players.get(actor.id)) |player| reply.player_inventory = playerInventory(player);
+        };
+        self.completeExternal(edit.client, edit.command, .{ .operation = .{
+            .status = reply.status,
+            .failure = reply.failure,
+            .mined_type = reply.mined_type,
+            .player_inventory = reply.player_inventory,
+        } });
+        if (stopping) {
+            if (edit.counted) _ = self.outstanding_operations.fetchSub(1, .release);
+        } else {
+            const coords, _ = world_module.splitBlockCoords(hit);
+            responses.appendAssumeCapacity(.{
+                .coords = coords,
+                .subscription_id = null,
+                .operation = reply,
+                .data = .acknowledgement,
+            });
+        }
+        edit.client.resolved_request = edit.request_id;
+        self.status.confirmed_operations +%= 1;
+        if (!edit.client.simulation) if (self.processing_since) |since| {
+            const waited: u64 = @intCast(@min(std.math.maxInt(u64), @max(0, persistence.now(self.io) - since)));
+            self.status.max_player_wait_ns = @max(self.status.max_player_wait_ns, waited);
+            self.status.total_player_wait_ns +|= waited;
+        };
+        self.applyEligibleCheckpoint(edit.client);
+    }
+
     /// Executor only. The caller validates the recipient and reserves anything
     /// its commit needs in this turn. The callback must commit the one log
     /// without allocating, failing, or reentering the service. Dependency or
@@ -11563,6 +11712,9 @@ pub const WorldDataService = struct {
     /// one face neighbor. Include all z planes touched by covering/uncovering soil.
     fn admissible(self: *WorldDataService, request: Request) bool {
         if (jobStartCompletion(request) != null) return self.is_shutting_down.load(.acquire) or (self.blueprint_task == null and self.source_holds.count() == 0);
+        // The action's transaction discovers its actual write set, and
+        // prioritizes any of those chunks still borrowed by a save.
+        if (request == .tree_action) return self.blueprint_task == null and (self.source_holds.count() == 0 or !self.lifecycle.overdue);
         if (request == .operation or request == .blueprint_save or request == .blueprint_apply or request == .warehouse or request == .workbench or request == .gatherer or request == .register_extraction_zone or request == .hand_craft or request == .register_player) {
             if (self.blueprint_task != null) return false;
         }
@@ -16776,6 +16928,129 @@ const LogPileSaveTest = struct {
         }
     }
 };
+
+pub const TreePlayerFixture = if (@import("builtin").is_test) struct {
+    pub const tree = TreeChunkSaveTest.tree;
+    pub const branch = TreeChunkSaveTest.target.hit;
+    pub const young = TreeChunkSaveTest.young;
+
+    pub fn seed(service: *WorldDataService) !void {
+        try (TreeChunkSaveTest{ .action = .seed }).invoke(service);
+    }
+
+    pub fn seedYoung(service: *WorldDataService) !void {
+        try (TreeChunkSaveTest{ .action = .seed_floor }).invoke(service);
+        try (TreeChunkSaveTest{ .action = .seed_young }).invoke(service);
+    }
+} else void;
+
+test "player tree actions fence identity, stage, reach and inventory through save and reopen" {
+    const T = TreePlayerFixture;
+    const root = T.tree.descriptor.root;
+    const player_id = 1;
+    const f = try PersistenceFixture.initConfigured(.{ .pending_commands = 1 }, false, &.{}, .{}, true, true);
+    defer f.deinit();
+    try T.seed(f.service);
+    const client = try f.service.createClient();
+    client.publishCheckpoint(.{ .id = player_id, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
+
+    const Test = struct {
+        fn reply(client_: *Client, id: u64) !OperationResult {
+            var replies: std.ArrayList(ChunkResponse) = .empty;
+            defer replies.deinit(std.testing.allocator);
+            for (0..5000) |_| {
+                client_.takeResponses(&replies);
+                defer {
+                    for (replies.items) |response| response.deinit(std.testing.allocator);
+                    replies.clearRetainingCapacity();
+                }
+                for (replies.items) |response| if (response.operation) |result| {
+                    if (result.request_id == id) return result;
+                };
+                try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            }
+            return error.TestTreeActionTimeout;
+        }
+
+        fn send(client_: *Client, payload: tree_commands.Payload) !OperationResult {
+            return reply(client_, (try client_.trySubmitTreeAction(payload)).request_id);
+        }
+    };
+
+    const branch_view = QuarryJobAuthorityTest.view(&f.layout, T.branch);
+    const root_view = QuarryJobAuthorityTest.view(&f.layout, root);
+    try std.testing.expect(!@import("block_targeting.zig").withinReach(&f.layout, branch_view, root));
+    const fell: tree_commands.Payload = .{
+        .action = .{ .fell = TreeChunkSaveTest.target },
+        .viewpoint = branch_view,
+        .player = .{ .id = player_id, .inventory_revision = 0 },
+    };
+    var stale = fell;
+    stale.viewpoint = root_view;
+    stale.action.fell.hit = root;
+    stale.action.fell.variant.shape_id = .young;
+    try std.testing.expectEqual(.target_changed, (try Test.send(client, stale)).status);
+    stale.action.fell = fell.action.fell;
+    stale.action.fell.instance.lifetime = 77;
+    stale.viewpoint = branch_view;
+    try std.testing.expectEqual(.target_changed, (try Test.send(client, stale)).status);
+    stale = fell;
+    stale.viewpoint = root_view;
+    try std.testing.expectEqual(.out_of_reach, (try Test.send(client, stale)).failure.?.reason);
+    stale = fell;
+    stale.player.?.inventory_revision = 1;
+    try std.testing.expectEqual(.inventory_mismatch, (try Test.send(client, stale)).status);
+
+    const cut = try client.tryTreeActionCommand(client.nextExternalCommand(), fell);
+    try std.testing.expectEqual(.queued, cut.disposition);
+    try std.testing.expectEqual(cut.request_id, (try client.tryTreeActionCommand(cut.command, fell)).request_id);
+    try std.testing.expectError(error.ConflictingCommand, client.tryTreeActionCommand(cut.command, stale));
+    try std.testing.expectError(error.Busy, client.trySubmitTreeAction(fell));
+    const felled = try Test.reply(client, cut.request_id);
+    try std.testing.expectEqual(.success, felled.status);
+    try std.testing.expectEqual(null, felled.mined_type);
+    try std.testing.expectEqual(null, felled.player_inventory.?.material);
+    try std.testing.expectError(error.StaleCommand, client.tryTreeActionCommand(cut.command, fell));
+    try std.testing.expectEqual(.target_changed, (try Test.send(client, fell)).status);
+
+    const take: tree_commands.Payload = .{
+        .action = .{ .take = .{ .pile = .{ .root = root, .lifetime = 1 }, .hit = root } },
+        .viewpoint = root_view,
+        .player = fell.player,
+    };
+    var invalid_take = take;
+    invalid_take.action.take.pile.lifetime = 77;
+    try std.testing.expectEqual(.target_changed, (try Test.send(client, invalid_take)).status);
+    invalid_take = take;
+    invalid_take.action.take.hit[2] += 5;
+    invalid_take.viewpoint = QuarryJobAuthorityTest.view(&f.layout, invalid_take.action.take.hit);
+    try std.testing.expectEqual(.target_changed, (try Test.send(client, invalid_take)).status);
+    invalid_take = take;
+    invalid_take.player = null;
+    try std.testing.expectEqual(.inventory_mismatch, (try Test.send(client, invalid_take)).status);
+    const pickup = try client.trySubmitTreeAction(take);
+    for (0..5000) |_| {
+        if ((try client.tryTreeActionCommand(pickup.command, take)).outcome) |replay| {
+            try std.testing.expectEqual(.success, replay.operation.status);
+            try std.testing.expectEqual(.tree_trunk, replay.operation.player_inventory.?.material.?);
+            break;
+        }
+        try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+    } else return error.TestTreeActionTimeout;
+    const taken = try Test.reply(client, pickup.request_id);
+    try std.testing.expectEqual(.tree_trunk, taken.player_inventory.?.material.?);
+    try std.testing.expectEqual(1, taken.player_inventory.?.revision);
+    try std.testing.expectEqual(.inventory_mismatch, (try Test.send(client, take)).status);
+
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    try f.reopen();
+    try std.testing.expectEqual(8, try LogPileSaveTest.savedStock(f));
+    try std.testing.expectEqual(@backingInt(rules.BlockType.tree_trunk), f.service.restoredPlayer(player_id).?.inventory.?);
+    try std.testing.expectEqual(1, f.service.restoredPlayer(player_id).?.inventory_revision);
+    const reopened = try f.service.createClient();
+    try std.testing.expectError(error.InvalidCommandSession, reopened.tryTreeActionCommand(pickup.command, take));
+    try std.testing.expectEqual(.target_changed, (try Test.send(reopened, .{ .action = fell.action, .viewpoint = fell.viewpoint })).status);
+}
 
 test "log pile global snapshots restore partial and retired stock through WAL and base" {
     const T = LogPileSaveTest;
