@@ -2274,14 +2274,14 @@ const Game = struct {
         if (zgui.button("Cut trees", .{})) game.selectExtractionTool(.cut_trees);
     }
 
-    fn drawExtractionUI(game: *Game, blueprint_status_bottom: ?f32, held_food_top: ?f32) void {
+    fn drawExtractionUI(game: *Game, blueprint_status_bottom: ?f32, held_food_top: ?f32, targeting_feedback: bool) void {
         const draft = &game.extraction_draft;
         const cutting = draft.kind == .cut_trees;
         const pending = if (cutting) game.cut_pending != null else game.extraction_pending != null;
         const creating_cut = if (game.cut_pending) |cut| cut.generation != null else false;
         const status = if (game.engine.real_time < game.extraction_status_until) game.extraction_status else null;
         const creating_quarry = game.extraction_pending != null;
-        const hint = blueprint_status_bottom == null and status == null and !creating_cut and !creating_quarry and
+        const hint = !targeting_feedback and blueprint_status_bottom == null and status == null and !creating_cut and !creating_quarry and
             game.world_client != null and game.canOpenWorkTools();
         if (!draft.active() and !creating_quarry and !creating_cut and status == null and !hint) return;
 
@@ -5462,15 +5462,17 @@ fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque)
     const simulation_inset = if (game.world_data) |service| simulation_hud.draw(service.clockView(), !game.world_clock_ready) else 0;
     const craft_progress = game.handCraftProgress();
     const crafting_inset: f32 = if (craft_progress != null) 40 * zgui.getStyle().font_scale_dpi else 0;
-    if (game.overlay == .none and (!engine.gameplay_input_blocked or game.extraction_draft.active())) {
+    const held_food_top = if (game.overlay == .none) drawHeldFood(game) else null;
+    const targeting_feedback = if (game.overlay == .none and (!engine.gameplay_input_blocked or game.extraction_draft.active())) feedback: {
         var hint_buffer: [block_diagnostics.message_capacity]u8 = undefined;
         const hint = if (game.tree_focus) |focus| focus.message(
             if (game.tree_inspection.reply) |*reply| reply else null,
             if (game.world_data) |service| service.presentationMilliseconds() else 0,
             &hint_buffer,
         ) else null;
-        block_messages.drawWithHint(game.current_placement_preview, hint, &game.block_action_error, engine.time, simulation_inset + crafting_inset);
-    }
+        const held_food_inset = if (held_food_top) |top| zgui.io.getDisplaySize()[1] - top else 0;
+        break :feedback block_messages.drawWithHint(game.current_placement_preview, hint, &game.block_action_error, engine.time, @max(simulation_inset + crafting_inset, held_food_inset));
+    } else false;
     if (game.overlay == .none and !engine.gameplay_input_blocked) {
         if (game.extraction_draft.active()) {
             if (game.extraction_draft.aims()) drawCrosshair();
@@ -5491,9 +5493,8 @@ fn onRender(engine: *Engine, _: wgpu.RenderPassEncoder, game_opaque: *anyopaque)
         game.handleMapAction(game.map_state.draw(game.allocator, engine.gctx, service.preparedGenerator(), view));
     };
     const blueprint_status_bottom = game.drawBlueprintUI();
-    const held_food_top = if (game.overlay == .none) drawHeldFood(game) else null;
     game.drawExtractionMenu();
-    game.drawExtractionUI(blueprint_status_bottom, held_food_top);
+    game.drawExtractionUI(blueprint_status_bottom, held_food_top, targeting_feedback);
     game.drawWorkManagement();
     game.drawWarehouseUI();
     game.drawWorkbenchUI();
@@ -12232,7 +12233,7 @@ test "extraction draft stays unavailable to the spectator and confirmation draws
     try std.testing.expectEqual(null, game.extraction_pending);
     for (0..2) |frame| {
         zgui.newFrame();
-        game.drawExtractionUI(null, null);
+        game.drawExtractionUI(null, null, false);
         if (frame > 0) {
             _ = zgui.begin("Confirm quarry", .{});
             const position = zgui.getWindowPos();
@@ -15874,6 +15875,78 @@ test "work order HUD leaves room for blueprint feedback and restores its shortcu
     HandCraftUITest.frame(game);
     try std.testing.expect(HandCraftUITest.window("Blueprint status") == null);
     try HandCraftUITest.expectDrawnText("Extraction zone status", .{ 1, 1, 1, 1 }, shortcut, 16);
+}
+
+test "work shortcut yields to placement and tree feedback while holding food" {
+    HandCraftUITest.initGUI();
+    defer zgui.deinit();
+    var dpi = zgui_utils.DpiScaling.init();
+    var fixture: StreamingTest = .{};
+    fixture.init();
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, .flat);
+    defer service.destroy();
+    game.world_client = try service.createClient();
+    game.block_interaction.inventory = .food_crate;
+    game.block_interaction.crate = .{ .crate = .{ .units = .init(151) }, .settled_tick = .zero };
+
+    for ([_]struct { size: [2]f32, scale: f32 }{
+        .{ .size = .{ 960, 540 }, .scale = 1 },
+        .{ .size = .{ 360, 240 }, .scale = 1 },
+        .{ .size = .{ 540, 320 }, .scale = 1.5 },
+    }) |viewport| {
+        dpi.update(.{ viewport.scale, viewport.scale });
+        zgui.io.setDisplaySize(viewport.size[0], viewport.size[1]);
+        HandCraftUITest.frame(game);
+        HandCraftUITest.frame(game);
+        try std.testing.expect(HandCraftUITest.window("Extraction zone status") != null);
+
+        game.current_placement_preview = .{
+            .block = .{ 0, 0, 0 },
+            .material = .food_crate,
+            .result = .{ .status = .constraint_violation, .failure = .{
+                .reason = .would_invalidate_structure,
+                .cause = .earth_footprint,
+                .subject = .{ 0, 0, 0 },
+                .actual = 1,
+                .limit = 9,
+            } },
+        };
+        game.block_action_error.show("This action would leave another structure unsupported.", fixture.engine.time);
+        HandCraftUITest.frame(game);
+        HandCraftUITest.frame(game);
+        const placement = HandCraftUITest.window("##placement-preview-error") orelse return error.PlacementFeedbackMissing;
+        const food_chip = HandCraftUITest.window("##held-food") orelse return error.FoodHintMissing;
+        try std.testing.expect(HandCraftUITest.window("##block-action-error") != null);
+        try std.testing.expect(HandCraftUITest.window("Extraction zone status") == null);
+        var placement_bounds: SimulationHudTest.Bounds = .{};
+        var food_bounds: SimulationHudTest.Bounds = .{};
+        for (placement.getVertexBuffer()) |vertex| placement_bounds.add(vertex.pos);
+        for (food_chip.getVertexBuffer()) |vertex| food_bounds.add(vertex.pos);
+        try std.testing.expect(placement_bounds.max[1] < food_bounds.min[1]);
+
+        game.showExtractionStatus("Cutting order created.");
+        HandCraftUITest.frame(game);
+        HandCraftUITest.frame(game);
+        try std.testing.expect(HandCraftUITest.window("##placement-preview-error") != null);
+        try HandCraftUITest.expectDrawnText("Extraction zone status", .{ 1, 1, 1, 1 }, "Cutting order created.", 16);
+
+        game.extraction_status = null;
+        game.block_action_error = .{};
+        game.current_placement_preview.?.result = .{ .status = .success };
+        game.tree_focus = .adult;
+        HandCraftUITest.frame(game);
+        HandCraftUITest.frame(game);
+        try std.testing.expect(HandCraftUITest.window("##tree-inspection") != null);
+        try std.testing.expect(HandCraftUITest.window("##placement-preview-error") == null);
+        try std.testing.expect(HandCraftUITest.window("Extraction zone status") == null);
+
+        game.tree_focus = null;
+        HandCraftUITest.frame(game);
+        HandCraftUITest.frame(game);
+        try std.testing.expect(HandCraftUITest.window("Extraction zone status") != null);
+    }
 }
 
 test "work order menu captures clicks and a wrapped cutting draft confirms and manages real service state" {

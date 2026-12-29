@@ -32,22 +32,25 @@ pub fn draw(preview: ?placement_preview.Preview, action_error: *const TimedError
 }
 
 pub fn drawAbove(preview: ?placement_preview.Preview, action_error: *const TimedError, now: f64, bottom_inset: f32) void {
-    drawWithHint(preview, null, action_error, now, bottom_inset);
+    _ = drawWithHint(preview, null, action_error, now, bottom_inset);
 }
 
-pub fn drawWithHint(preview: ?placement_preview.Preview, hint: ?[]const u8, action_error: *const TimedError, now: f64, bottom_inset: f32) void {
+/// Reports whether the bottom overlay contains targeting feedback.
+pub fn drawWithHint(preview: ?placement_preview.Preview, hint: ?[]const u8, action_error: *const TimedError, now: f64, bottom_inset: f32) bool {
     const screen = zgui.io.getDisplaySize();
-    if (screen[0] <= 0 or screen[1] <= 0) return;
+    if (screen[0] <= 0 or screen[1] <= 0) return false;
     // Layout uses GUI display units; font sizes are scaled by zgui itself.
     const scale = zgui.getStyle().font_scale_dpi;
     var buffer: [block_diagnostics.message_capacity]u8 = undefined;
-    if (preview) |current| if (current.errorMessage(&buffer)) |message| {
+    const placement_error = if (preview) |current| current.errorMessage(&buffer) else null;
+    if (placement_error) |message| {
         drawMessage("##placement-preview-error", message, screen, scale, .preview, bottom_inset);
-    };
+    }
     if (hint) |message| drawMessage("##tree-inspection", message, screen, scale, .hint, bottom_inset);
     if (action_error.message(now)) |message| {
         drawMessage("##block-action-error", message, screen, scale, .action, 0);
     }
+    return placement_error != null or hint != null;
 }
 
 fn drawMessage(name: [:0]const u8, message: []const u8, screen: [2]f32, scale: f32, kind: enum { preview, hint, action }, bottom_inset: f32) void {

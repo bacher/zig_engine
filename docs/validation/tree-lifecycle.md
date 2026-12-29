@@ -68,6 +68,26 @@ boundary and climate digests at all 17 representative sites. A format-30 service
 test records zero changed chunks and zero persisted terrain overrides after
 viewing untouched forest. [Benchmark][benchmark] · [Clean save][natural-save]
 
+### Matched save size and cold reload
+
+A temporary service probe ran three times for each production version using the
+same seed, beach setting, and 16 forest chunks (X 113–116, Y 353–356, Z 16).
+The probe read each chunk once on the authority, requested Save, advanced 15
+world seconds and saved the clock, then compacted and reopened the save. It
+compared all regenerated block and tree records with their original values.
+Format 29 ran on the last version 1 revision, `c8f7487`. Format 30 ran with
+version 2. Each version reopened its own save.
+
+| Generator and save format | New | After visits | After Save | After clock Save | Compacted | Open and prepare median | Regenerate 16 chunks median |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Version 1, format 29 | 368 B | 368 B | 554 B | 740 B | 248 B | 246.010 ms | 95.900 ms |
+| Version 2, format 30 | 368 B | 368 B | 554 B | 740 B | 248 B | 249.175 ms | 107.590 ms |
+
+Sizes sum the base and journal file lengths. Both versions generated 16 chunks
+after reopening and wrote zero terrain overrides. The additional journal bytes
+came from the two explicit saves. The timings measure authority reads and world
+preparation in Debug on arm64 macOS.
+
 ## Forest simulation workload
 
 The controlled-clock workload used the same flat 4×4×4-chunk fixture in three runs
@@ -89,8 +109,26 @@ test polling and filesystem work. The warehouse filled in 20 simulated seconds,
 equivalent to 1.2 handovers per world second over the measured delivery window.
 [Cut scheduler][concurrency] · [Publication][regional] · [Growth batch fixture][growth-batch]
 
-The paired timing uses one order. The scheduler tests separately exercise the
-worker cap up to 50 and competition for food across orders.
+### Subdivision and food contention
+
+A separate temporary probe used the same 24 compact adults in all four
+configurations, with six rooted in each 10×10 quadrant and one shared food
+warehouse. It compared one 20×20 order with four 10×10 orders, each selecting the
+same vertical span. The ample cases started with 4,600 food. The scarce cases
+started with 1,800 food, enough for 12 cuts, and received another 1,800 at the
+first cut deadline. There was no log receiver in this probe.
+
+| Orders | Food | First starts per order | Completed at 30 world seconds | All 24 complete at | Median wall time |
+| --- | --- | --- | ---: | ---: | ---: |
+| One 20×20 | Ample | 14 | 14 | 60 s | 205.456 ms |
+| Four 10×10 | Ample | 6, 6, 6, 6 | 24 | 30 s | 206.900 ms |
+| One 20×20 | Scarce | 12 | 12 | 60 s | 208.911 ms |
+| Four 10×10 | Scarce | 3, 3, 3, 3 | 12 | 60 s | 206.892 ms |
+
+Each configuration ran three times in Debug with a controlled clock. Under
+scarcity both configurations spent the initial food exactly once and waited for
+replenishment. The four orders each obtained three of the first 12 starts.
+The largest completion batch was eight in every configuration.
 
 ## Manual walkthrough
 
@@ -109,13 +147,18 @@ hint appeared in the lower-right corner, clear of the Color Grading panel. Stop
 and Cancel were visible in the UI. Their effects are exercised by the automated
 order, publication and frame tests. [HUD regression][hud] · [Frame drawing][frames]
 
+The HUD regression also verifies that the work shortcut yields to placement and
+tree feedback, that the held-food chip stays below placement feedback, and that
+explicit work status remains visible. [Narrow-screen feedback][targeting-hud]
+
 ## Automated suites
 
 ```sh
 zig build -j3 install test test-generation test-world test-world-service test-food-payment test-direct-workbench test-regional-observation test-persistence test-app --summary all
 ```
 
-All 119 build steps succeeded. The run passed 13,353 tests and skipped 36.
+The initial integration run succeeded at all 119 steps, with 13,353 tests passed
+and 36 skipped. The follow-up HUD regression passed 14 tests in its filtered run.
 
 The Metal GPU suite passed 178 tests and skipped two. Capture, warehouse, warehouse
 client, warehouse haul scheduling and packed geometry suites passed 2,503 tests
@@ -131,24 +174,25 @@ and skipped five.
 [npc-bench]: ../../src/voxel_app/world_data_service.zig#L47211
 [growth]: ../../src/voxel_app/world_data_service.zig#L20742
 [cold-growth]: ../../src/voxel_app/world_data_service.zig#L21236
-[game-fell]: ../../src/voxel_app/main.zig#L14784
-[game-overflow]: ../../src/voxel_app/main.zig#L14914
-[game-plant]: ../../src/voxel_app/main.zig#L14634
+[game-fell]: ../../src/voxel_app/main.zig#L14785
+[game-overflow]: ../../src/voxel_app/main.zig#L14915
+[game-plant]: ../../src/voxel_app/main.zig#L14635
 [timing]: ../../src/voxel_app/extraction_timing.zig#L35
 [pile]: ../../src/voxel_app/log_pile_tests.zig
 [ledge]: ../../src/voxel_app/world_data_service.zig#L19751
 [quarry-floor]: ../../src/voxel_app/world_data_service.zig#L19017
 [withdrawal]: ../../src/voxel_app/world_data_service.zig#L22520
 [depart]: ../../src/voxel_app/world_data_service.zig#L22701
-[menu]: ../../src/voxel_app/main.zig#L15879
+[menu]: ../../src/voxel_app/main.zig#L15952
 [discovery]: ../../src/voxel_app/world_data_service.zig#L19149
 [snapshot-race]: ../../src/voxel_app/world_data_service.zig#L19228
 [pickup]: ../../src/voxel_app/world_data_service.zig#L22788
-[frames]: ../../src/voxel_app/main.zig#L11743
+[frames]: ../../src/voxel_app/main.zig#L11744
 [regional]: ../../src/voxel_app/world_data_service.zig#L19956
 [quarry-resubscribe]: ../../src/voxel_app/world_data_service.zig#L37440
 [independent]: ../../src/voxel_app/world_data_service.zig#L23458
-[hud]: ../../src/voxel_app/main.zig#L15819
+[hud]: ../../src/voxel_app/main.zig#L15820
+[targeting-hud]: ../../src/voxel_app/main.zig#L15880
 [combined]: ../../src/voxel_app/world_data_service.zig#L23310
 [natural-save]: ../../src/voxel_app/world_data_service.zig#L18834
 [pruned]: ../../src/voxel_app/world_data_service.zig#L18920
