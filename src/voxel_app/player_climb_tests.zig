@@ -113,6 +113,49 @@ test "holding Space enables one-block climbing, release disables it, and tall wa
     try std.testing.expect(player.position[0] <= 4.7 + collision.epsilon);
 }
 
+test "the player can climb and stand on living wood that cannot support a pallet" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const coordinates = @import("block_coordinates.zig");
+    const ownership = @import("tree_ownership.zig");
+    const a = std.testing.allocator;
+    const layout = fixture.world.layout;
+    const tree = ownership.Record.planted(.{
+        .root = coordinates.fromWorld(layout, .{ 2, 0, -1 }).?,
+        .variant = .{ .shape_id = .young, .quarter_turns = 0 },
+    }, 1);
+    var portions: [ownership.max_intersecting_chunks]engine.chunk_utils.ChunkId = undefined;
+    for (ownership.intersectingChunks(tree.descriptor, layout, &portions)) |id| {
+        const coords = layout.decodeChunkId(id);
+        var chunk = @import("world.zig").WorldChunk.initEmpty();
+        errdefer chunk.deinit(a);
+        _ = try chunk.tryEnsureData(a);
+        var parts = ownership.intersect(tree.descriptor, layout, coords);
+        // A player may prune the leaves before approaching the low stem.
+        while (parts.next()) |part| if (part.role == .trunk) chunk.writeTreeMemberPrepared(a, part.local, .living_trunk);
+        try chunk.metadata.trees.tryAdd(a, tree);
+        try fixture.world.insertChunk(coords, chunk);
+    }
+    fixture.floor();
+    fixture.set(.{ 2, 0, -2 }, .dirt);
+    var player = PlayerController.init(a, .{ 1.7, 0.5, 0 });
+    defer player.deinit();
+    const step = 1.0 / 120.0;
+    for (1..121) |index| {
+        const now = @as(f64, @floatFromInt(index)) * step;
+        _ = try player.update(&fixture.world, .{ .right = 1, .jump_down = true }, step, now);
+        if (player.grounded and player.position[0] > 2.1 and player.position[2] > 0.5) break;
+    }
+    try std.testing.expect(player.grounded);
+    try std.testing.expect(player.position[0] > 2 and player.position[0] < 3);
+    try std.testing.expectApproxEqAbs(@as(f64, 1), player.position[2], 0.000001);
+    const placement = fixture.world.previewOperation(.{
+        .block = coordinates.fromWorld(layout, .{ 2, 0, 1 }).?,
+        .action = .{ .put = .pallet },
+    });
+    try std.testing.expectEqual(.constraint_violation, placement.status);
+}
+
 test "held Space catches the far lip of deep one-cell holes without ground support" {
     for ([_]i64{ 1, 2, 8 }) |depth| {
         var fixture = try Fixture.init();

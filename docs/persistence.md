@@ -39,14 +39,16 @@ before gameplay. Create a new world to play after this change.
 Each saved chunk includes an explicit tree descriptor list, which can be empty. The service
 generates natural trees only for requested terrain. Viewing and evicting an untouched forest
 chunk creates no persistent override. A cut saves each affected chunk, including unloaded
-crown chunks, together with its new log pile and lifetime counter. On reopen, each
-remaining pile offers logs again at its saved world-time departure deadline. Paid
-log deliveries keep their cargo and destination reservation even after the source
-pile is collected.
+crown chunks, together with its new log pile and lifetime counter. The same save
+captures growing trees, ordered targets, paid cuts, and pile stock. Reopen restores
+growth and paid cut deadlines against the saved world clock. Each remaining pile
+offers logs again at its saved departure deadline. Paid deliveries keep their cargo
+and destination reservation after the source pile is collected.
 Saplings use item ID 31 in player inventory, workbench output and paid batches,
 warehouse stock and freight.
 [Tree lifecycle](../specs/features/tree-lifecycle.md) ·
-[Tree save records](../specs/formats/world-persistence-v1.md#metadata-semantics-and-size-bounds)
+[Tree save records](../specs/formats/world-persistence-v1.md#metadata-semantics-and-size-bounds) ·
+[Lifecycle validation](validation/tree-lifecycle.md)
 
 Under the current pre-release policy, a sufficiently incompatible gameplay or data
 interpretation change advances the write version and raises the minimum readable version to

@@ -147,6 +147,7 @@ recover both phases. Regional task publication is implemented under [T7](../../d
   Retain the mode through save/reopen and chunk leave/rejoin. Same-session retries use the
   existing command ledger; replaying an older Stop cannot undo a subsequent Enable.
   Publish current modes without recopying occupied cells for a current observer.
+  [Cutting orders and confirmed frames](tree-lifecycle.md#npc-orders-and-feedback)
 
 ## Clarifications
 

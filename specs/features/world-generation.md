@@ -1587,6 +1587,7 @@ climate map or generated deposit contents are saved up front.
 Generator ID 2/version 2 activates the tree catalog for natural worlds. Version 2 uses
 the same profile settings, continent layout, climate, deposit rules and spawn selection.
 Format 30 rejects descriptors for earlier generator versions.
+[Tree lifecycle validation](../../docs/validation/tree-lifecycle.md#forest-generation-workload)
 Compare prepared-data fingerprints on reopen in tests to detect accidental drift.
 Prepared macro maps, island/peak/deposit indices, and climate-boundary inputs belong to
 the prepared-world lifetime; evicting a column must not rebuild them. Cache contents are
