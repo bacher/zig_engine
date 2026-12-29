@@ -9419,7 +9419,7 @@ pub const WorldDataService = struct {
 
     fn blueprintJournalTerrainAllowance(self: *const WorldDataService, additional_chunks: usize, additional_gatherers: usize) !usize {
         const sources = @min(self.limits.manifest_entries, try std.math.add(usize, self.worker_state.modified_chunks.count(), additional_chunks));
-        var overhead = try self.captureAdmissionOverhead(sources, persistence.maximumScratchBound(self.store.?.persistsTrees()), additional_gatherers);
+        var overhead = try self.captureAdmissionOverhead(sources, persistence.maximumScratchBound(), additional_gatherers);
         if (additional_gatherers != 0) {
             overhead = try std.math.add(usize, overhead, try self.warehouseCaptureWorkingBytes());
             overhead = try std.math.add(usize, overhead, try zoneCaptureWorkingBytes(try self.currentZoneCapturePlan()));
@@ -9792,7 +9792,7 @@ pub const WorldDataService = struct {
                 // Same-chunk root soil is checked by the decoder. A permanent
                 // quarry still claims its entire top face after exhaustion.
                 const end = zone.bounds.min[2] + zone.bounds.size[2];
-                if (saved.persistsTrees() and end < world_size[2] and end % CHUNK_SIZE == 0) {
+                if (end < world_size[2] and end % CHUNK_SIZE == 0) {
                     const above: extraction_zone.Bounds = .{ .min = .{ zone.bounds.min[0], zone.bounds.min[1], end }, .size = .{ zone.bounds.size[0], zone.bounds.size[1], 1 } };
                     var upper = above.chunks(world_size);
                     while (upper.next()) |coords| if (try terrain.hasTreeRootAbove(zone.bounds, @bitCast(coords))) return error.InvalidExtractionZoneTerrain;
@@ -11965,7 +11965,7 @@ pub const WorldDataService = struct {
             if (!dirty and std.mem.indexOfScalar(ChunkId, touched, id) == null) continue;
             bound.sources += 1;
             if (bound.sources > self.limits.manifest_entries) return error.ManifestCapacityExceeded;
-            const source = persistence.Source.freeze(id, 0, chunk, self.store.?.persistsTrees());
+            const source = persistence.Source.freeze(id, 0, chunk);
             const constructed_growth: usize = if (basket_chunk == id) 2 + @as(usize, if (source.constructed.len == 0) 9 else 0) else 0;
             bound.scratch = @max(bound.scratch, try persistence.scratchBound(source) + constructed_growth + @as(usize, if (basket_chunk == id) @sizeOf(u16) else 0));
             bound.output = @max(bound.output, try persistence.outputBound(source) + constructed_growth);
@@ -12027,7 +12027,6 @@ pub const WorldDataService = struct {
 
     fn globalStorageLimit(self: *const WorldDataService) ?usize {
         const store = self.store orelse return null;
-        if (!store.persistsTrees()) return null;
         return @min(store.limits.max_tree_global_bytes, std.math.maxInt(u32));
     }
 
@@ -12059,7 +12058,6 @@ pub const WorldDataService = struct {
 
     fn ensureLogPileSaveCapacity(self: *const WorldDataService, planned_terrain: ?CaptureTerrainBound, additional_zone_chunks: usize, additional_workbenches: usize, pile_delta: i8) !void {
         const store = self.store orelse return;
-        if (!store.persistsTrees()) return error.UnsupportedVersion;
         const global = self.globalCaptureBound(self.worker_state.reserved_gatherers, pile_delta, additional_workbenches, .admission);
         try self.ensureGlobalCaptureFits(global);
         // Reserve the global snapshot alongside the existing journal and a
@@ -12067,8 +12065,8 @@ pub const WorldDataService = struct {
         const sources = @min(self.limits.manifest_entries, self.worker_state.modified_chunks.count());
         const terrain = planned_terrain orelse CaptureTerrainBound{
             .sources = sources,
-            .scratch = if (sources == 0) 0 else persistence.maximumScratchBound(true),
-            .output = if (sources == 0) 0 else store.chunkCodec().maximumRecordSize(),
+            .scratch = if (sources == 0) 0 else persistence.maximumScratchBound(),
+            .output = if (sources == 0) 0 else format.max_chunk_record_bytes,
         };
         if (planned_terrain != null and terrain.output > self.limits.output_bytes) return error.OutputCapacityTooSmall;
         var required = try self.captureWorkingOverhead(terrain.sources, terrain.scratch);
@@ -12082,10 +12080,10 @@ pub const WorldDataService = struct {
     }
 
     fn ensurePileTransitionSaveCapacity(self: *const WorldDataService, dirty: []const ChunkId, added_raw_grass: usize, additional_zone_chunks: usize, additional_workbenches: usize, pile_delta: i8) !void {
-        const store = self.store orelse return;
+        if (self.store == null) return;
         // Use exact source bounds only when conservative bounds cannot admit
         // the change without a scan of previously changed terrain.
-        if (self.worker_state.modified_chunks.count() <= self.limits.manifest_entries and store.chunkCodec().maximumRecordSize() <= self.limits.output_bytes) {
+        if (self.worker_state.modified_chunks.count() <= self.limits.manifest_entries and format.max_chunk_record_bytes <= self.limits.output_bytes) {
             if (self.ensureLogPileSaveCapacity(null, additional_zone_chunks, additional_workbenches, pile_delta)) |_| {
                 return;
             } else |err| if (err != error.WorkingCapacityExceeded) return err;
@@ -12239,7 +12237,7 @@ pub const WorldDataService = struct {
         while (chunks.next()) |entry| {
             if (entry.value_ptr.chunk_revision == 0 or self.wal_revisions.get(entry.key_ptr.*) == entry.value_ptr.chunk_revision) continue;
             if (sources.items.len == self.limits.manifest_entries) return error.ManifestCapacityExceeded;
-            try sources.append(self.allocator, persistence.Source.freeze(entry.key_ptr.*, self.capture_epoch, entry.value_ptr, store.persistsTrees()));
+            try sources.append(self.allocator, persistence.Source.freeze(entry.key_ptr.*, self.capture_epoch, entry.value_ptr));
         }
         try self.completion_ring.ensureTotalCapacityPrecise(self.allocator, sources.items.len + 4);
         self.completion_ring.items.len = sources.items.len + 4;
@@ -14233,7 +14231,6 @@ test "catalog tree reads regenerate after eviction and respect authoritative ove
     const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 1024, 512, 16 } });
     var state: WorkerState = .{ .layout = &layout, .generator = try WorldGenerator.prepare(.{ .natural = .{ .seed = 12345 } }, a, &layout) };
     defer state.deinit(a);
-    state.generator.kind.natural.tree_version = .catalog;
     state.generated_chunks.max_entries = 1;
     try std.testing.expectEqual(@as(u64, 0), state.generated_chunk_count);
     try std.testing.expectEqual(@as(usize, 0), state.generated_chunks.count());
@@ -16139,9 +16136,6 @@ const PersistenceFixture = struct {
         return initWithFoodMode(limits, automatic, initial_players, now, true);
     }
     fn initWithFoodMode(limits: persistence.Limits, automatic: bool, initial_players: []const format.Player, now: world_clock.Time, test_food_fixture: bool) !*PersistenceFixture {
-        return initConfigured(limits, automatic, initial_players, now, test_food_fixture, false);
-    }
-    fn initConfigured(limits: persistence.Limits, automatic: bool, initial_players: []const format.Player, now: world_clock.Time, test_food_fixture: bool, tree_records: bool) !*PersistenceFixture {
         const a = std.testing.allocator;
         const self = try a.create(PersistenceFixture);
         errdefer a.destroy(self);
@@ -16162,7 +16156,7 @@ const PersistenceFixture = struct {
             try format.writePlayerAt(player, encoded, .at(now));
         }
         const initial: storage.Initial = .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = player_bytes.items, .player_count = initial_players.len };
-        self.store = if (tree_records) try storage.Store.createTreeFixture(a, self.path, initial, .{}) else try storage.Store.create(a, self.path, initial, .{});
+        self.store = try storage.Store.create(a, self.path, initial, .{});
         errdefer self.store.deinit();
         self.service = try WorldDataService.createConfigured(std.testing.io, a, &self.layout, .flat, &self.store, limits, .controlled, if (automatic) .automatic else .manual_fixture, test_food_fixture);
         return self;
@@ -16178,9 +16172,12 @@ const PersistenceFixture = struct {
         std.testing.allocator.destroy(self);
     }
     fn waitSave(self: *PersistenceFixture, intent: u64) !persistence.Status {
+        return waitForSave(self.service, intent);
+    }
+    fn waitForSave(service: *WorldDataService, intent: u64) !persistence.Status {
         const deadline = persistence.now(std.testing.io) + 10 * std.time.ns_per_s;
         while (persistence.now(std.testing.io) < deadline) {
-            const status = self.service.persistenceStatus();
+            const status = service.persistenceStatus();
             if (status.intent_id == intent and !status.active and (status.phase == .complete or status.phase == .failed)) return status;
             try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
         }
@@ -16202,10 +16199,9 @@ const PersistenceFixture = struct {
         }
     }
     fn reopen(self: *PersistenceFixture) !void {
-        const tree_records = self.store.persistsTrees();
         self.service.destroy();
         self.store.deinit();
-        self.store = if (tree_records) try storage.Store.openTreeFixture(std.testing.allocator, self.path, .{}) else try storage.Store.open(std.testing.allocator, self.path, .{});
+        self.store = try storage.Store.open(std.testing.allocator, self.path, .{});
         self.service = try WorldDataService.createConfigured(std.testing.io, std.testing.allocator, &self.layout, .flat, &self.store, .{}, .controlled, if (self.automatic_quarries) .automatic else .manual_fixture, self.test_food_fixture);
     }
     fn operation(client: *Client, command: BlockOperation) !OperationStatus {
@@ -16406,16 +16402,163 @@ const TreeChunkSaveTest = struct {
     }
 };
 
+const NaturalTreeSaveTest = struct {
+    action: enum { explore, fell, restored } = .explore,
+    tree: tree_ownership.Record = undefined,
+    crown: ChunkId = undefined,
+    pile: log_pile.Record = undefined,
+    initial: ?WorldChunk = null,
+    result: anyerror!void = {},
+
+    fn findTree(state: *const WorkerState) !tree_ownership.Record {
+        const natural = state.generator.kind.natural;
+        for (natural.geography.owners, 0..) |owner, i| {
+            if (owner == 0 or i % 41 != 0) continue;
+            const x: u32 = @intCast(i % natural.geography.macro_width * 128 + 64);
+            const y: u32 = @intCast(i / natural.geography.macro_width * 128 + 64);
+            if (natural.baseEnvironmentAt(x, y).vegetation != .forest) continue;
+            const column = ColumnGenerator.init(&state.generator, .{ @intCast(x / 32), @intCast(y / 32) });
+            for (column.column.natural.trees[0..column.column.natural.tree_count]) |tree| {
+                if (tree.root[2] / CHUNK_SIZE != (tree.top() - 1) / CHUNK_SIZE) return .generated(tree.descriptor());
+            }
+        }
+        return error.NoSpanningTreeInFixture;
+    }
+
+    fn run(self: *@This(), service: *WorldDataService) !void {
+        const state = &service.worker_state;
+        const layout = service.layout;
+        const a = service.allocator;
+        if (self.action == .explore) {
+            try std.testing.expectEqual(0, state.generated_chunk_count);
+            try std.testing.expectEqual(0, state.columns.count());
+            try std.testing.expectEqual(0, state.modified_chunks.count());
+            self.tree = try findTree(state);
+            var portions: [tree_ownership.max_intersecting_chunks]ChunkId = undefined;
+            const ids = tree_ownership.intersectingChunks(self.tree.descriptor, layout, &portions);
+            self.crown = ids[ids.len - 1];
+            state.generated_chunks.max_entries = 1;
+        }
+
+        const root_id = self.tree.rootChunk(layout);
+        const root_coords = layout.decodeChunkId(root_id);
+        var read: ReadContext = .{ .state = state, .allocator = a };
+        defer read.deinit();
+        switch (self.action) {
+            .explore => {
+                const root = try read.chunkAt(root_coords);
+                try std.testing.expectEqualDeep(self.tree, root.metadata.trees.find(self.tree.instance()).?);
+                self.initial = try root.tryClone(a);
+                _ = try read.chunkAt(.{ 0, 0, 0 });
+                try std.testing.expect(state.generated_chunks.peek(root_id) == null);
+                try std.testing.expectEqual(0, state.modified_chunks.count());
+            },
+            .fell => {
+                const root = try read.chunkAt(root_coords);
+                try std.testing.expectEqualDeep(self.initial.?.content.toData(), root.content.toData());
+                try std.testing.expectEqualDeep(self.initial.?.metadata.trees.entries.items, root.metadata.trees.entries.items);
+                try std.testing.expect(state.generated_chunks.peek(self.crown) == null);
+                try std.testing.expect(!state.modified_chunks.contains(self.crown));
+                const change = try service.tryFellTree(.{
+                    .hit = self.tree.descriptor.root,
+                    .instance = self.tree.instance(),
+                    .variant = self.tree.descriptor.variant,
+                });
+                self.pile = change.record;
+                try std.testing.expectEqual(self.tree.descriptor.root, self.pile.identity.root);
+                try std.testing.expect(self.pile.stock > 0);
+            },
+            .restored => {
+                const crown_coords = layout.decodeChunkId(self.crown);
+                const crown = try read.chunkAt(crown_coords);
+                try std.testing.expect(crown.chunk_revision > 0);
+                try std.testing.expectEqual(null, crown.metadata.trees.find(self.tree.instance()));
+                var cells = tree_ownership.intersect(self.tree.descriptor, layout, crown_coords);
+                while (cells.next()) |cell| try std.testing.expectEqual(.none, crown.content.getBlock(cell.local));
+                try std.testing.expectEqualDeep(self.pile, state.log_piles.get(self.pile.identity.lifetime).?);
+                try std.testing.expectEqual(0, state.generated_chunk_count);
+                try std.testing.expect(!state.modified_chunks.contains(root_id));
+            },
+        }
+    }
+
+    fn worker(service: *WorldDataService, raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.result = self.run(service);
+    }
+
+    fn invoke(self: *@This(), service: *WorldDataService) !void {
+        const deadline = persistence.now(service.io) + 10 * std.time.ns_per_s;
+        while (persistence.now(service.io) < deadline) {
+            var call: QuarryWorkloadBenchmark.Call = .{ .context = self, .run = worker };
+            QuarryWorkloadBenchmark.invoke(service, &call);
+            self.result catch |err| switch (err) {
+                error.DependencyPending => {
+                    try Io.sleep(service.io, .fromMilliseconds(1), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+            return;
+        }
+        return error.TestLoadTimeout;
+    }
+};
+
+test "format 30 natural world saves only edits and restores a cut with the crown loaded first" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const dimensions: [3]u32 = .{ 1024, 512, 16 };
+    const layout = try WorldLayout.init(.{ .size_in_chunks = dimensions });
+    const generator: WorldGenerator = .{ .natural = .{ .seed = 12345 } };
+    var uuid: [16]u8 = undefined;
+    try io.randomSecure(&uuid);
+    const path = try std.fmt.allocPrintSentinel(a, "/private/tmp/natural-tree-save-{x}", .{uuid}, 0);
+    defer a.free(path);
+    defer Io.Dir.cwd().deleteTree(io, path) catch {};
+    const settings = format.encodeNaturalSettings(generator.natural.settings);
+    const descriptor = try format.encodeDescriptor(a, .{ .dimensions = dimensions, .generator_id = 2, .generator_version = 2, .seed = generator.natural.seed, .settings = &settings });
+    defer a.free(descriptor);
+    const global = format.encodeGlobal(.{});
+    var sample: NaturalTreeSaveTest = .{};
+    defer if (sample.initial) |chunk| chunk.deinit(a);
+    {
+        var store = try storage.Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{});
+        defer store.deinit();
+        try std.testing.expectEqual(0, store.index.count());
+        const service = try WorldDataService.createPersistent(io, a, &layout, generator, &store, .{});
+        defer service.destroy();
+        try sample.invoke(service);
+        const clean = try PersistenceFixture.waitForSave(service, service.requestSave(false));
+        try std.testing.expectEqual(.complete, clean.phase);
+        try std.testing.expectEqual(0, clean.source_count);
+        try std.testing.expectEqual(0, store.index.count());
+
+        sample.action = .fell;
+        try sample.invoke(service);
+        const cut = try PersistenceFixture.waitForSave(service, service.requestSave(false));
+        try std.testing.expectEqual(.complete, cut.phase);
+        try std.testing.expect(store.index.contains(sample.crown));
+    }
+    {
+        var store = try storage.Store.open(a, path, .{});
+        defer store.deinit();
+        const service = try WorldDataService.createPersistent(io, a, &layout, generator, &store, .{});
+        defer service.destroy();
+        sample.action = .restored;
+        try sample.invoke(service);
+    }
+}
+
 test "tree chunk source bounds include empty images, retained records and encoder scratch" {
     const a = std.testing.allocator;
     const tree_wire = @import("persistence/trees.zig");
     const TreeRecord = TreeChunkSaveTest.ownership.Record;
     var chunk = WorldChunk.initEmpty();
     defer chunk.deinit(a);
-    const legacy = persistence.Source.freeze(0, 0, &chunk, false);
-    const empty = persistence.Source.freeze(0, 0, &chunk, true);
+    const empty = persistence.Source.freeze(0, 0, &chunk);
     const framing = format.chunk_section_header_size + tree_wire.header_size;
-    try std.testing.expectEqual(try persistence.outputBound(legacy) + framing, try persistence.outputBound(empty));
+    try std.testing.expectEqual(58 + framing, try persistence.outputBound(empty));
     try std.testing.expectEqual(framing, try persistence.scratchBound(empty));
 
     const records = [_]TreeRecord{
@@ -16424,7 +16567,7 @@ test "tree chunk source bounds include empty images, retained records and encode
     };
     try chunk.metadata.trees.entries.ensureTotalCapacityPrecise(a, 8);
     chunk.metadata.trees.entries.appendSliceAssumeCapacity(&records);
-    const source = persistence.Source.freeze(0, 1, &chunk, true);
+    const source = persistence.Source.freeze(0, 1, &chunk);
     try std.testing.expectEqual(8 * @sizeOf(TreeRecord), source.pinnedBytes());
     try std.testing.expectEqual(try persistence.outputBound(empty) + records.len * tree_wire.record_size, try persistence.outputBound(source));
     try std.testing.expectEqual(framing + records.len * (tree_wire.record_size + @sizeOf(TreeRecord)), try persistence.scratchBound(source));
@@ -16433,7 +16576,7 @@ test "tree chunk source bounds include empty images, retained records and encode
 test "tree chunk images preserve an edited seam crown through WAL recovery eviction and felling" {
     const T = TreeChunkSaveTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initConfigured(.{}, false, &.{}, .{}, true, true);
+    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
     defer f.deinit();
     try (T{ .action = .seed }).invoke(f.service);
     const key = f.layout.encodeChunkCoords(T.crown);
@@ -16496,7 +16639,7 @@ test "tree chunk images preserve an edited seam crown through WAL recovery evict
 
 test "tree felling waits for the saved floor below a young tree on a chunk face" {
     const T = TreeChunkSaveTest;
-    const f = try PersistenceFixture.initConfigured(.{}, false, &.{}, .{}, true, true);
+    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
     defer f.deinit();
     try (T{ .action = .seed_floor }).invoke(f.service);
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
@@ -16511,7 +16654,7 @@ test "tree felling waits for the saved floor below a young tree on a chunk face"
 
 test "tree felling discards overflow when the only second floor belongs to a quarry across the seam" {
     const T = TreeChunkSaveTest;
-    const f = try PersistenceFixture.initConfigured(.{}, false, &.{}, .{}, true, true);
+    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
     defer f.deinit();
     try (T{ .action = .fell_tall_by_quarry }).invoke(f.service);
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
@@ -16523,7 +16666,7 @@ test "tree felling discards overflow when the only second floor belongs to a qua
 test "tree felling captures a newly registered bench and pile together within the world record limit" {
     const T = TreeChunkSaveTest;
     for ([_]bool{ false, true }) |tight_limit| {
-        const f = try PersistenceFixture.initConfigured(.{}, false, &.{}, .{}, true, true);
+        const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
         defer f.deinit();
         try (T{ .action = .seed_young_bench }).invoke(f.service);
         if (tight_limit) try (T{ .action = .tighten_bench_limit }).invoke(f.service);
@@ -16997,7 +17140,7 @@ test "player tree actions fence identity, stage, reach and inventory through sav
     const T = TreePlayerFixture;
     const root = T.tree.descriptor.root;
     const player_id = 1;
-    const f = try PersistenceFixture.initConfigured(.{ .pending_commands = 1 }, false, &.{}, .{}, true, true);
+    const f = try PersistenceFixture.initWithPlayers(.{ .pending_commands = 1 }, false, &.{}, .{});
     defer f.deinit();
     try T.seed(f.service);
     const client = try f.service.createClient();
@@ -17191,7 +17334,7 @@ test "tree felling waits for food expiry in a candidate pallet chunk and fails c
     for ([_]bool{ false, true }) |terminal| {
         var player = T.player;
         player.crate.?.crate.units = .init(50);
-        const f = try PersistenceFixture.initConfigured(.{}, false, &.{player}, .{}, true, true);
+        const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{player}, .{});
         defer f.deinit();
         try TreePlayerFixture.seed(f.service);
         const builder = try T.connect(f);
@@ -17205,7 +17348,7 @@ test "tree felling waits for food expiry in a candidate pallet chunk and fails c
 
 test "log pile global snapshots restore partial and retired stock through WAL and base" {
     const T = LogPileSaveTest;
-    const f = try PersistenceFixture.initConfigured(.{}, false, &.{}, .{ .milliseconds = 100 }, true, true);
+    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{ .milliseconds = 100 });
     defer f.deinit();
     const client = try f.service.createClient();
     try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = GathererAuthorityTest.cell, .action = .{ .put = .basket } }));
@@ -17242,7 +17385,7 @@ test "log pile global snapshots restore partial and retired stock through WAL an
 test "log pile and basket admission share the global byte limit in either order" {
     const T = LogPileSaveTest;
     inline for ([_]bool{ true, false }) |pile_first| {
-        const f = try PersistenceFixture.initConfigured(.{}, false, &.{}, .{}, true, true);
+        const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
         defer f.deinit();
         try T.invoke(.tighten_limit, f.service);
         if (pile_first) try T.invoke(.create, f.service);
@@ -17261,7 +17404,7 @@ test "log pile and basket admission share the global byte limit in either order"
 
 test "log pile take at the capture time stays dirty after the held save commits" {
     const T = LogPileSaveTest;
-    const f = try PersistenceFixture.initConfigured(.{}, false, &.{}, .{}, true, true);
+    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
     defer f.deinit();
     try T.invoke(.create, f.service);
     try T.invoke(.hold_save_and_take, f.service);
@@ -17347,7 +17490,7 @@ test "log pile publication pairs felling with terrain and replaces seam claims a
         }
     };
 
-    const f = try PersistenceFixture.initConfigured(.{}, false, &.{}, .{}, true, true);
+    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
     defer f.deinit();
     try (T{ .action = .seed }).invoke(f.service);
     const near = try f.service.createClient();
@@ -17381,7 +17524,7 @@ test "log pile publication leaves room for terrain acknowledgements and boundari
     const T = TreeChunkSaveTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const f = try PersistenceFixture.initConfigured(.{ .construction_publication_bytes = @sizeOf(log_pile.Record) }, false, &.{}, .{}, true, true);
+    const f = try PersistenceFixture.initWithPlayers(.{ .construction_publication_bytes = @sizeOf(log_pile.Record) }, false, &.{}, .{});
     defer f.deinit();
     try (T{ .action = .seed }).invoke(f.service);
     const viewer = try f.service.createClient();
@@ -17561,7 +17704,7 @@ test "log pile publication reconciles fresh seam projections and queued edit rep
         }
     };
 
-    const f = try PersistenceFixture.initConfigured(.{ .construction_publication_bytes = @sizeOf(log_pile.Record) }, false, &.{}, .{}, true, true);
+    const f = try PersistenceFixture.initWithPlayers(.{ .construction_publication_bytes = @sizeOf(log_pile.Record) }, false, &.{}, .{});
     defer f.deinit();
     var replica = try world_module.World.init(Check.a, &f.layout);
     defer replica.deinit();
@@ -17620,7 +17763,7 @@ test "log pile publication reconciles fresh seam projections and queued edit rep
 
 test "tree support protects a cold saved root above a quarry and ordinary terrain edit" {
     const T = TreeChunkSaveTest;
-    const f = try PersistenceFixture.initConfigured(.{}, false, &.{}, .{}, true, true);
+    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
     defer f.deinit();
     // Both the young tree above the face and its bare floor below it enter the save.
     try (T{ .action = .seed_young_bench }).invoke(f.service);
@@ -17642,7 +17785,7 @@ test "tree support protects a cold saved root above a quarry and ordinary terrai
 }
 
 test "quarry admission of air ending at a chunk face needs only its one selected dependency" {
-    const f = try PersistenceFixture.initConfigured(.{ .extraction_zone_support = .{ .max_dependency_chunks = 1 } }, false, &.{}, .{}, true, true);
+    const f = try PersistenceFixture.initWithPlayers(.{ .extraction_zone_support = .{ .max_dependency_chunks = 1 } }, false, &.{}, .{});
     defer f.deinit();
     // The upper chunk does contain a tree, outside the selected columns.
     try (TreeChunkSaveTest{ .action = .seed_young_bench }).invoke(f.service);
@@ -17684,7 +17827,7 @@ test "extraction restore rejects air exhausted and mineral claims under a tree a
         }
     };
     for ([_]rules.BlockType{ .none, .dirt, .limestone }) |material| {
-        const f = try PersistenceFixture.initConfigured(.{}, false, &.{}, .{}, true, true);
+        const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
         var stopped = false;
         defer if (stopped) f.deinitStopped() else f.deinit();
         var seed: Seed = .{ .material = material };
@@ -18473,7 +18616,7 @@ test "world clock WAL capture freezes time terrain deadlines and inventory befor
         try location.file.read(bytes, location.offset);
         var chunk = try format.decodeChunk(a, f.store.world_uuid, bytes, f.store.dimensions);
         defer chunk.deinit(a);
-        var metadata = try format.decodeMetadata(a, chunk.blocks, chunk.metadata, f.store.dimensions);
+        var metadata = try f.store.chunkCodec().decodeMetadata(a, chunk.view());
         defer metadata.deinit(a);
         try std.testing.expectEqual(@backingInt(rules.BlockType.dirt), chunk.blocks[cell]);
         try std.testing.expectEqual(@as(usize, 1), metadata.timers.len);
@@ -18491,7 +18634,7 @@ test "world clock WAL capture freezes time terrain deadlines and inventory befor
     var chunk = try format.decodeChunk(a, f.store.world_uuid, bytes, f.store.dimensions);
     defer chunk.deinit(a);
     try std.testing.expectEqual(@backingInt(rules.BlockType.none), chunk.blocks[cell]);
-    var metadata = try format.decodeMetadata(a, chunk.blocks, chunk.metadata, f.store.dimensions);
+    var metadata = try f.store.chunkCodec().decodeMetadata(a, chunk.view());
     defer metadata.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), metadata.timers.len);
 }
@@ -19014,7 +19157,7 @@ test "public service restores a dense timer chunk in deadline and cell order" {
     const metadata = try format.encodeMetadata(a, .{ .timers = timers });
     defer a.free(metadata);
     const blocks = @as([format.cell_count]u8, @splat(@backingInt(rules.BlockType.dirt)));
-    const record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = f.layout.encodeChunkCoords(.{ 0, 0, 1 }), .revision = 7, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
+    const record = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = f.layout.encodeChunkCoords(.{ 0, 0, 1 }), .revision = 7, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
     defer a.free(record);
     const global = format.encodeGlobal(.{});
     try f.store.beginSnapshot(1, &global, &.{}, 0, 1);
@@ -19198,7 +19341,7 @@ test "raw resources and workbench materials preserve same type through mining pl
         blocks[transformations.index(.{ 12, 10, 7 })] = @backingInt(rules.BlockType.stone);
         const metadata = try format.encodeMetadata(a, .{});
         defer a.free(metadata);
-        const encoded = try format.encodeChunk(a, f.store.world_uuid, .{
+        const encoded = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{
             .id = f.layout.encodeChunkId(0, 0, 1),
             .revision = 1,
             .is_unreachable = false,
@@ -19383,6 +19526,16 @@ test "raw resource foundation extraction preserves actual dependents inventory a
     }
 }
 
+fn writeFixtureTreeChunk(blocks: *[format.cell_count]u8, tree: tree_ownership.Record, layout: *const WorldLayout, id: ChunkId) void {
+    const coords = layout.decodeChunkId(id);
+    var parts = tree_ownership.intersect(tree.descriptor, layout, coords);
+    while (parts.next()) |part| {
+        blocks[transformations.index(part.local)] = @backingInt(if (part.role == .trunk) rules.BlockType.living_trunk else rules.BlockType.leaves);
+    }
+    const support_coords, const support_local = world_module.splitBlockCoords(tree.supportCell().?);
+    if (layout.encodeChunkCoords(support_coords) == id) blocks[transformations.index(support_local)] = @backingInt(rules.BlockType.dirt);
+}
+
 test "no-item foliage clearing preserves inventory and saved edits" {
     const f = try PersistenceFixture.init(.{});
     defer f.deinit();
@@ -19392,12 +19545,13 @@ test "no-item foliage clearing preserves inventory and saved edits" {
     const leaf = [3]u32{ 1, 2, 40 };
     const snow = [3]u32{ 9, 2, 40 };
     const destination = [3]u32{ 10, 2, 40 };
-    blocks[transformations.index(.{ 1, 2, 8 })] = @backingInt(rules.BlockType.leaves);
-    blocks[transformations.index(.{ 9, 2, 8 })] = @backingInt(rules.BlockType.snow);
-    const metadata = try format.encodeMetadata(a, .{});
-    defer a.free(metadata);
+    const tree: tree_ownership.Record = .planted(.{ .root = .{ 1, 2, 38 }, .variant = .{ .shape_id = .young, .quarter_turns = 0 } }, 1);
     const id = f.layout.encodeChunkId(0, 0, 1);
-    const record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = id, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
+    writeFixtureTreeChunk(&blocks, tree, &f.layout, id);
+    blocks[transformations.index(.{ 9, 2, 8 })] = @backingInt(rules.BlockType.snow);
+    const metadata = try format.encodeMetadata(a, .{ .tree_records = &.{tree} });
+    defer a.free(metadata);
+    const record = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = id, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
     defer a.free(record);
     const global = format.encodeGlobal(.{});
     try f.store.beginSnapshot(1, &global, &.{}, 0, 1);
@@ -19544,7 +19698,7 @@ fn exerciseLazyFloorRestore(source: FloorRestoreSource, corrupt_floor: bool) !vo
     blocks[edited_cell] = @backingInt(rules.BlockType.none);
     if (corrupt_floor) blocks[0] = @backingInt(rules.BlockType.stone);
     const id = layout.encodeChunkCoords(.{ 0, 0, 0 });
-    const encoded = try format.encodeChunk(a, uuid, .{ .id = id, .revision = 7, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
+    const encoded = try (format.ChunkCodec{ .dimensions = dimensions }).encode(a, uuid, .{ .id = id, .revision = 7, .is_unreachable = false, .blocks = &blocks, .metadata = &format.empty_metadata });
     defer a.free(encoded);
     // Both variants are valid checksummed storage records. Only the prepared
     // generator has enough identity information to recognize the floor conflict.
@@ -21004,16 +21158,28 @@ test "extraction public material rejection replays without changing mixed terrai
             // neither provenance exempts the same unsupported physical material.
             f.service.destroy();
             service_live = false;
-            var blocks = @as([format.cell_count]u8, @splat(0));
             const index = transformations.index(blocked_local);
-            blocks[index] = @backingInt(material);
-            const metadata = try format.encodeMetadata(a, .{ .construction = if (constructed) &.{index} else &.{} });
-            defer a.free(metadata);
-            const record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = blocked_id, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
-            defer a.free(record);
+            const tree: tree_ownership.Record = .planted(.{ .root = .{ blocked[0], blocked[1], blocked[2] - 2 }, .variant = .{ .shape_id = .young, .quarter_turns = 0 } }, 1);
+            var portions: [tree_ownership.max_intersecting_chunks]ChunkId = undefined;
+            const ids = if (material == .leaves) tree_ownership.intersectingChunks(tree.descriptor, &f.layout, &portions) else &.{blocked_id};
             const global = format.encodeGlobal(.{});
-            try f.store.beginSnapshot(1, &global, &.{}, 0, 1);
-            try f.store.appendChunk(record);
+            try f.store.beginSnapshot(1, &global, &.{}, 0, ids.len);
+            for (ids) |id| {
+                var blocks = @as([format.cell_count]u8, @splat(0));
+                if (material == .leaves) {
+                    writeFixtureTreeChunk(&blocks, tree, &f.layout, id);
+                } else {
+                    blocks[index] = @backingInt(material);
+                }
+                const metadata = try format.encodeMetadata(a, .{
+                    .construction = if (constructed and id == blocked_id) &.{index} else &.{},
+                    .tree_records = if (material == .leaves) &.{tree} else &.{},
+                });
+                defer a.free(metadata);
+                const record = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = id, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
+                defer a.free(record);
+                try f.store.appendChunk(record);
+            }
             _ = try f.store.commitSnapshot();
             f.service = try WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, .{});
             service_live = true;
@@ -21128,7 +21294,7 @@ test "extraction source cleanup preserves dirty WAL subscribed and borrowed data
     try service.base_revisions.put(a, ids[3], 7);
     try service.wal_revisions.put(a, ids[3], 8);
     try fixture.client.subscriptions.put(a, ids[4], .{ .id = 1, .mode = .blocks });
-    const borrowed = persistence.Source.freeze(ids[5], 1, state.modified_chunks.getPtr(ids[5]).?, false);
+    const borrowed = persistence.Source.freeze(ids[5], 1, state.modified_chunks.getPtr(ids[5]).?);
     try service.source_holds.put(a, ids[5], 1);
     for (ids) |id| service.evictChunkIfEligible(id);
     try std.testing.expect(!state.modified_chunks.contains(ids[0]));
@@ -21654,7 +21820,7 @@ test "certified quarry public removal beside an unrelated formed road never fetc
     defer a.free(far_before);
     var decoded = try format.decodeChunk(a, f.store.world_uuid, far_before, f.store.dimensions);
     defer decoded.deinit(a);
-    var metadata = try format.decodeMetadata(a, decoded.blocks, decoded.metadata, f.store.dimensions);
+    var metadata = try f.store.chunkCodec().decodeMetadata(a, decoded.view());
     defer metadata.deinit(a);
     try std.testing.expectEqual(@as(usize, 8), metadata.roads.len);
     for (metadata.roads) |road| try std.testing.expectEqual(@as(u32, 12), road.formation.?.length);
@@ -21708,7 +21874,7 @@ test "certified quarry public cold endpoint removal reverts a maximum road acros
     defer a.free(before);
     var decoded_before = try format.decodeChunk(a, f.store.world_uuid, before, f.store.dimensions);
     defer decoded_before.deinit(a);
-    var metadata_before = try format.decodeMetadata(a, decoded_before.blocks, decoded_before.metadata, f.store.dimensions);
+    var metadata_before = try f.store.chunkCodec().decodeMetadata(a, decoded_before.view());
     defer metadata_before.deinit(a);
     try std.testing.expectEqual(@as(usize, length), metadata_before.roads.len);
     for (metadata_before.roads) |road| try std.testing.expectEqual(@as(u32, length), road.formation.?.length);
@@ -21728,7 +21894,7 @@ test "certified quarry public cold endpoint removal reverts a maximum road acros
     defer a.free(after);
     var decoded_after = try format.decodeChunk(a, f.store.world_uuid, after, f.store.dimensions);
     defer decoded_after.deinit(a);
-    var metadata_after = try format.decodeMetadata(a, decoded_after.blocks, decoded_after.metadata, f.store.dimensions);
+    var metadata_after = try f.store.chunkCodec().decodeMetadata(a, decoded_after.view());
     defer metadata_after.deinit(a);
     try std.testing.expect(decoded_after.revision > decoded_before.revision);
     for (metadata_after.roads) |road| try std.testing.expectEqual(null, road.formation);
@@ -23918,7 +24084,6 @@ test "blueprint singleton journal limits reject before publication or an empty d
         try fixture.init();
         defer fixture.deinit();
         var store: storage.Store = undefined;
-        store.versions = .{};
         store.limits = .{ .blueprints = limits };
         fixture.service.store = &store;
         fixture.service.saveBlueprint(try fixture.request(1));
@@ -23939,7 +24104,6 @@ test "small encoder queues retain journal admission when working memory is avail
     try fixture.init();
     defer fixture.deinit();
     var store: storage.Store = undefined;
-    store.versions = .{};
     store.limits = .{};
     fixture.service.store = &store;
     fixture.service.limits.output_bytes = 33_000;
@@ -24028,7 +24192,6 @@ test "blueprint journal fulfillment accounting never rescans its accepted prefix
     try fixture.init();
     defer fixture.deinit();
     var store: storage.Store = undefined;
-    store.versions = .{};
     store.limits = .{};
     fixture.service.store = &store;
     fixture.service.saveBlueprint(try fixture.request(1));
@@ -24052,7 +24215,6 @@ test "blueprint journal memory backpressure preserves physical inventory and pro
     try fixture.init();
     defer BlueprintJournalBudgetTest.cleanup(&fixture);
     var store: storage.Store = undefined;
-    store.versions = .{};
     store.limits = .{};
     fixture.service.store = &store;
     try BlueprintJournalBudgetTest.seed(&fixture);
@@ -24085,7 +24247,6 @@ test "blueprint journal reservations include old new growth and the in flight en
     try fixture.init();
     defer fixture.deinit();
     var store: storage.Store = undefined;
-    store.versions = .{};
     store.limits = .{};
     fixture.service.store = &store;
     const capacity = 32 * 1024;
@@ -24149,7 +24310,7 @@ test "budgeted blueprint writer drains prefixes retries fills and restores an at
     BlueprintJournalBudgetTest.fill(&fixture, 1, 0, .planks);
     try std.testing.expectEqual(OperationStatus.success, fixture.client.pending.responses.items[0].operation.?.status);
     const prefix = fixture.service.blueprint_journal_summary;
-    const source = persistence.Source.freeze(test_layout.encodeChunkCoords(.{ 0, 0, 2 }), 0, fixture.service.worker_state.modified_chunks.getPtr(test_layout.encodeChunkCoords(.{ 0, 0, 2 })).?, false);
+    const source = persistence.Source.freeze(test_layout.encodeChunkCoords(.{ 0, 0, 2 }), 0, fixture.service.worker_state.modified_chunks.getPtr(test_layout.encodeChunkCoords(.{ 0, 0, 2 })).?);
     const full_capture = fixture.service.limits.output_bytes + try fixture.service.captureWorkingOverhead(1, try persistence.scratchBound(source)) + prefix.encoded_bytes + try blueprint_wire.prepareMemoryBound(prefix, store.limits.blueprints) + fixture.service.blueprint_journal.capacity * @sizeOf(blueprint_wire.Op);
     // Simulate a tighter capture budget after admission. The queue can shrink
     // by one byte while the complete atomic blueprint prefix remains intact.
@@ -26924,7 +27085,6 @@ test "Apply allocation sweep leaves resident and generated soil unpublished unti
             const service = &fixture.base.service;
             // Journal admission reads only store limits; no writer runs here.
             var store: storage.Store = undefined;
-            store.versions = .{};
             store.limits = .{};
             service.store = &store;
             // Simulate the consumer having drained Save notifications. Every
@@ -27025,7 +27185,7 @@ test "Apply soil effects and pending targets survive the same save and reopen" {
     defer a.free(lower_bytes);
     var lower = try format.decodeChunk(a, durable.store.world_uuid, lower_bytes, durable.store.dimensions);
     defer lower.deinit(a);
-    var lower_metadata = try format.decodeMetadata(a, lower.blocks, lower.metadata, durable.store.dimensions);
+    var lower_metadata = try durable.store.chunkCodec().decodeMetadata(a, lower.view());
     defer lower_metadata.deinit(a);
     try std.testing.expectEqual(@backingInt(rules.BlockType.dirt), lower.blocks[transformations.index(.{ 10, 10, 31 })]);
     try std.testing.expectEqual(@as(usize, 0), lower_metadata.timers.len);
@@ -27034,7 +27194,7 @@ test "Apply soil effects and pending targets survive the same save and reopen" {
     defer a.free(upper_bytes);
     var upper = try format.decodeChunk(a, durable.store.world_uuid, upper_bytes, durable.store.dimensions);
     defer upper.deinit(a);
-    var upper_metadata = try format.decodeMetadata(a, upper.blocks, upper.metadata, durable.store.dimensions);
+    var upper_metadata = try durable.store.chunkCodec().decodeMetadata(a, upper.view());
     defer upper_metadata.deinit(a);
     try std.testing.expectEqual(@backingInt(rules.BlockType.none), upper.blocks[transformations.index(.{ 10, 10, 0 })]);
     try std.testing.expectEqual(@backingInt(rules.BlockType.dirt), upper.blocks[transformations.index(.{ 11, 10, 0 })]);
@@ -29570,7 +29730,7 @@ test "warehouse authority recovery rejects a missing member floor or obstructed 
         };
         terrain.blocks[transformations.index(local)] = if (case == 2) @backingInt(rules.BlockType.planks) else 0;
         terrain.revision = case + 2;
-        const corrupted_cut = try format.encodeChunk(a, fixture.store.world_uuid, terrain.view());
+        const corrupted_cut = try fixture.store.chunkCodec().encode(a, fixture.store.world_uuid, terrain.view());
         defer a.free(corrupted_cut);
         try fixture.store.beginSnapshot(case + 2, fixture.store.global, fixture.store.players, fixture.store.player_count, 1);
         try fixture.store.appendChunk(corrupted_cut);
@@ -29913,7 +30073,7 @@ test "extraction restore rejects fabricated immutable floor claims without chang
     const metadata = try format.encodeMetadata(a, .{});
     defer a.free(metadata);
     const id = f.layout.encodeChunkId(0, 0, 0);
-    const record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = id, .revision = 7, .is_unreachable = false, .blocks = std.mem.asBytes(&raw.content.blocks.blocks), .metadata = metadata });
+    const record = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = id, .revision = 7, .is_unreachable = false, .blocks = std.mem.asBytes(&raw.content.blocks.blocks), .metadata = metadata });
     defer a.free(record);
     const global = format.encodeGlobal(.{});
     var changes = try zone_wire.encodeChanges(a, &zones, 0, .{});
@@ -31307,7 +31467,7 @@ test "durable quarry job cold wrapped road removal keeps formed-road publication
     defer a.free(encoded);
     var terrain = try format.decodeChunk(a, f.store.world_uuid, encoded, f.store.dimensions);
     defer terrain.deinit(a);
-    var metadata = try format.decodeMetadata(a, terrain.blocks, terrain.metadata, f.store.dimensions);
+    var metadata = try f.store.chunkCodec().decodeMetadata(a, terrain.view());
     defer metadata.deinit(a);
     try std.testing.expectEqual(@as(usize, length), metadata.roads.len);
     for (metadata.roads) |road| try std.testing.expectEqual(null, road.formation);

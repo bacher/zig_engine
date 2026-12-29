@@ -464,7 +464,7 @@ test "preparation classifies terminal bounds cancellation and allocation without
     try std.testing.expectEqual(@as(u8, 0), report.attempts_started);
     try std.testing.expectEqual(@as(u64, 12345), report.seed);
     try std.testing.expectEqual(@as(u32, 2), report.generator_id);
-    try std.testing.expectEqual(@as(u32, 1), report.generator_version);
+    try std.testing.expectEqual(@as(u32, 2), report.generator_version);
     try std.testing.expectEqual(@sizeOf(NaturalWorld) + Geography.preparationPeakBytes(Geography.macroCellCount(.{ 2048, 1024, 32 })), report.peak_owned_bytes);
 }
 

@@ -14,20 +14,18 @@ pub const zone_records = @import("extraction_zones.zig");
 pub const Uuid = [16]u8;
 pub const Digest = [32]u8;
 pub const SnapshotIdentity = struct { sequence: u64, digest: Digest };
-fn validSnapshotGlobalSize(len: usize, version: u32, limits: Limits) bool {
-    if (version < format.tree_metadata_version) return format.validGlobalSize(len);
+fn validSnapshotGlobalSize(len: usize, limits: Limits) bool {
     return len >= format.global_size and len <= @min(limits.max_tree_global_bytes, std.math.maxInt(u32));
 }
 
-fn validateGlobal(bytes: []const u8, dimensions: [3]u32, version: u32) !format.GlobalSimulation {
+fn validateGlobal(bytes: []const u8, dimensions: [3]u32) !format.GlobalSimulation {
     const time = try format.decodeGlobal(bytes);
     const simulation = try format.globalSimulation(bytes);
-    try validateGlobalSimulation(simulation, dimensions, time, version);
+    try validateGlobalSimulation(simulation, dimensions, time);
     return simulation;
 }
 
-fn validateGlobalSimulation(simulation: format.GlobalSimulation, dimensions: [3]u32, time: format.WorldTime, version: u32) !void {
-    if (simulation.tree_sections and version < format.tree_metadata_version) return error.UnsupportedVersion;
+fn validateGlobalSimulation(simulation: format.GlobalSimulation, dimensions: [3]u32, time: format.WorldTime) !void {
     try workbench_records.validate(simulation.workbenches, dimensions, time);
     var records: format.Reader = .{ .bytes = simulation.gatherer_records };
     var previous_id: u64 = 0;
@@ -45,15 +43,6 @@ fn validateGlobalSimulation(simulation: format.GlobalSimulation, dimensions: [3]
 pub const Limits = struct { max_chunks: usize = 1_000_000, max_segments: usize = 128, max_players_bytes: usize = 16 * 1024 * 1024, max_tree_global_bytes: usize = 64 * 1024 * 1024, max_pending_work: usize = 4096, blueprints: blueprint_records.Limits = .{}, warehouses: warehouse_records.Limits = .{}, zones: zone_records.Limits = .{} };
 pub const Initial = struct { world_uuid: Uuid, descriptor: []const u8, global: []const u8, players: []const u8, player_count: u64, chunks: []const []const u8 = &.{}, blueprints: []const u8 = &.{}, pending_work: []const u8 = &.{}, warehouses: []const u8 = &.{}, zones: []const u8 = &.{} };
 const HeaderSize = 120;
-const Versions = struct {
-    write: u32 = format.current_write_version,
-    minimum: u32 = format.minimum_readable_version,
-
-    fn accepts(self: Versions, version: u32) bool {
-        return self.minimum <= version and version <= self.write;
-    }
-};
-const tree_fixture_versions: Versions = .{ .write = format.tree_metadata_version, .minimum = format.tree_metadata_version };
 const Location = struct { file: io.File, offset: u64, length: u32, revision: u64, food_expiry: ?food.Time = null };
 const Segment = struct { name: [:0]u8, file: io.File, header: [120]u8, predecessor: SnapshotIdentity, end: u64, final: SnapshotIdentity, tail: bool = false, used: bool = false, established: bool = true };
 pub const Phase = enum { ready, appending, committing, repair_required };
@@ -77,7 +66,6 @@ pub const Store = struct {
     allocator: std.mem.Allocator,
     directory: io.Directory,
     limits: Limits,
-    versions: Versions = .{},
     world_uuid: Uuid,
     dimensions: [3]u32,
     descriptor: []u8,
@@ -93,9 +81,6 @@ pub const Store = struct {
     digest: Digest,
     base: io.File,
     base_sequence: u64,
-    /// Sequence zero's digest includes its creation version. Until a snapshot
-    /// establishes a new identity, compaction must preserve that version too.
-    initial_version: u32 = format.current_write_version,
     index: std.AutoHashMap(u32, Location),
     segments: std.ArrayList(Segment) = .empty,
     active: ?usize = null,
@@ -107,15 +92,6 @@ pub const Store = struct {
         return createWithFaults(a, path, initial, limits, null);
     }
     fn createWithFaults(a: std.mem.Allocator, path: [:0]const u8, initial: Initial, limits: Limits, faults: ?*io.Faults) !Store {
-        return createVersioned(a, path, initial, limits, faults, .{});
-    }
-    /// Exercise the future chunk schema through normal storage paths without
-    /// writing tree data under the current production version.
-    pub fn createTreeFixture(a: std.mem.Allocator, path: [:0]const u8, initial: Initial, limits: Limits) !Store {
-        if (!@import("builtin").is_test) @compileError("test fixture");
-        return createVersioned(a, path, initial, limits, null, tree_fixture_versions);
-    }
-    fn createVersioned(a: std.mem.Allocator, path: [:0]const u8, initial: Initial, limits: Limits, faults: ?*io.Faults, versions: Versions) !Store {
         var creation_path = try io.CreationPath.init(a, path, faults);
         defer creation_path.deinit();
         var dir = try creation_path.openDirectory();
@@ -133,20 +109,20 @@ pub const Store = struct {
         }
         if (existing_segments.len != 0) return error.AlreadyExists;
         const desc = try format.decodeDescriptor(initial.descriptor);
-        const codec = format.ChunkCodec.forVersion(desc.dimensions, versions.write);
-        if (!validSnapshotGlobalSize(initial.global.len, versions.write, limits)) return error.Capacity;
-        _ = try validateGlobal(initial.global, desc.dimensions, versions.write);
+        const codec: format.ChunkCodec = .{ .dimensions = desc.dimensions };
+        if (!validSnapshotGlobalSize(initial.global.len, limits)) return error.Capacity;
+        _ = try validateGlobal(initial.global, desc.dimensions);
         const captured_tick: food.Tick = .at(try format.decodeGlobal(initial.global));
         try format.validatePlayersAt(initial.players, initial.player_count, captured_tick);
         if (initial.players.len > limits.max_players_bytes) return error.Capacity;
         try deferred_work.validate(initial.pending_work, desc.dimensions, limits.max_pending_work);
-        try validateWarehouses(a, initial.warehouses, desc.dimensions, limits.warehouses, initial.global, versions.write);
+        try validateWarehouses(a, initial.warehouses, desc.dimensions, limits.warehouses, initial.global);
         try validateZones(initial.zones, desc.dimensions, limits.zones);
         var blueprints = try blueprint_records.decodeState(a, initial.blueprints, desc.dimensions, limits.blueprints);
         errdefer blueprints.deinit();
         var hash = hasher("ZGW-INIT-1\x00");
         hash.update(&initial.world_uuid);
-        hashInt(&hash, u32, versions.write);
+        hashInt(&hash, u32, format.current_write_version);
         hashInt(&hash, u64, 0);
         hashInt(&hash, u32, @intCast(initial.descriptor.len));
         hash.update(initial.descriptor);
@@ -182,8 +158,6 @@ pub const Store = struct {
         const players = try a.dupe(u8, initial.players);
         errdefer a.free(players);
         var self: Store = .{ .allocator = a, .directory = dir, .limits = limits, .world_uuid = initial.world_uuid, .dimensions = desc.dimensions, .descriptor = descriptor, .global = global, .players = players, .player_count = initial.player_count, .sequence = 0, .digest = digest, .base = undefined, .base_sequence = 0, .index = std.AutoHashMap(u32, Location).init(a) };
-        self.versions = versions;
-        self.initial_version = versions.write;
         const pending_work = try a.dupe(u8, initial.pending_work);
         errdefer a.free(pending_work);
         self.pending_work = pending_work;
@@ -232,13 +206,6 @@ pub const Store = struct {
         return self;
     }
     pub fn open(a: std.mem.Allocator, path: [:0]const u8, limits: Limits) !Store {
-        return openVersioned(a, path, limits, .{});
-    }
-    pub fn openTreeFixture(a: std.mem.Allocator, path: [:0]const u8, limits: Limits) !Store {
-        if (!@import("builtin").is_test) @compileError("test fixture");
-        return openVersioned(a, path, limits, tree_fixture_versions);
-    }
-    fn openVersioned(a: std.mem.Allocator, path: [:0]const u8, limits: Limits, versions: Versions) !Store {
         var owned = false;
         const dir = try io.Directory.open(path);
         errdefer if (!owned) dir.close();
@@ -247,7 +214,7 @@ pub const Store = struct {
         var header: [120]u8 = undefined;
         try base.read(&header, 0);
         const version = get(u32, &header, 8);
-        if (!std.mem.eql(u8, header[0..8], "ZGWORLD\x00") or !versions.accepts(version) or get(u32, &header, 12) != 120) return error.UnsupportedFormat;
+        if (!std.mem.eql(u8, header[0..8], "ZGWORLD\x00") or !format.supportsVersion(version) or get(u32, &header, 12) != 120) return error.UnsupportedFormat;
         const size = try base.size();
         if (get(u64, &header, 16) != size) return error.Corruption;
         try verifyFile(base, size, "ZGW-BASE-1\x00", null);
@@ -257,7 +224,7 @@ pub const Store = struct {
         const player_count = get(u64, &header, 96);
         const player_len = get(u64, &header, 104);
         const chunk_len = get(u64, &header, 112);
-        if (descriptor_len > format.maximum_descriptor_size or !validSnapshotGlobalSize(global_len, version, limits) or chunk_count > limits.max_chunks or player_len > limits.max_players_bytes) return error.Capacity;
+        if (descriptor_len > format.maximum_descriptor_size or !validSnapshotGlobalSize(global_len, limits) or chunk_count > limits.max_chunks or player_len > limits.max_players_bytes) return error.Capacity;
         const index_start = try add(120, try add(descriptor_len, global_len));
         const player_start = try add(index_start, try mul(chunk_count, 12));
         const blueprint_start = try add(player_start, player_len);
@@ -291,14 +258,12 @@ pub const Store = struct {
         const desc = try format.decodeDescriptor(descriptor);
         const global = try readAlloc(a, base, 120 + descriptor_len, global_len);
         errdefer if (!owned) a.free(global);
-        _ = try validateGlobal(global, desc.dimensions, version);
+        _ = try validateGlobal(global, desc.dimensions);
         const players = try readAlloc(a, base, player_start, player_len);
         errdefer if (!owned) a.free(players);
         const captured_tick: food.Tick = .at(try format.decodeGlobal(global));
         try format.validatePlayersAt(players, player_count, captured_tick);
         var self: Store = .{ .allocator = a, .directory = dir, .limits = limits, .world_uuid = header[24..40].*, .dimensions = desc.dimensions, .descriptor = descriptor, .global = global, .players = players, .player_count = player_count, .sequence = get(u64, &header, 40), .digest = header[48..80].*, .base = base, .base_sequence = get(u64, &header, 40), .index = std.AutoHashMap(u32, Location).init(a) };
-        self.versions = versions;
-        self.initial_version = version;
         owned = true;
         errdefer self.deinit();
         const blueprint_bytes = try readAlloc(a, base, blueprint_start + 8, blueprint_len);
@@ -307,7 +272,7 @@ pub const Store = struct {
         self.pending_work = try readAlloc(a, base, work_start + 8, work_len);
         try deferred_work.validate(self.pending_work, desc.dimensions, limits.max_pending_work);
         self.warehouses = try readAlloc(a, base, warehouse_start + 8, warehouse_len);
-        try validateWarehouses(a, self.warehouses, desc.dimensions, limits.warehouses, self.global, version);
+        try validateWarehouses(a, self.warehouses, desc.dimensions, limits.warehouses, self.global);
         var anchor = hasher("ZGW-INIT-1\x00");
         anchor.update(&self.world_uuid);
         hashInt(&anchor, u32, version);
@@ -401,11 +366,7 @@ pub const Store = struct {
     }
 
     pub fn chunkCodec(self: *const Store) format.ChunkCodec {
-        return .forVersion(self.dimensions, self.versions.write);
-    }
-
-    pub fn persistsTrees(self: *const Store) bool {
-        return self.versions.write >= format.tree_metadata_version;
+        return .{ .dimensions = self.dimensions };
     }
     pub fn setFaults(self: *Store, faults: ?*io.Faults) void {
         self.directory.faults = faults;
@@ -469,10 +430,10 @@ pub const Store = struct {
         const time = try format.decodeGlobal(global_snapshot);
         const retain = global_snapshot.len == format.global_size and self.global.len > format.global_size;
         const snapshot = if (retain) self.global else global_snapshot;
-        if (!validSnapshotGlobalSize(snapshot.len, self.versions.write, self.limits)) return error.Capacity;
+        if (!validSnapshotGlobalSize(snapshot.len, self.limits)) return error.Capacity;
         const simulation = try format.globalSimulation(snapshot);
-        try validateGlobalSimulation(simulation, self.dimensions, time, self.versions.write);
-        if (!retain and self.persistsTrees() and simulation.piles.next_id < (try format.globalSimulation(self.global)).piles.next_id) return error.InvalidPileLifetime;
+        try validateGlobalSimulation(simulation, self.dimensions, time);
+        if (!retain and simulation.piles.next_id < (try format.globalSimulation(self.global)).piles.next_id) return error.InvalidPileLifetime;
         try format.validatePlayersAt(players, player_count, .at(time));
         try deferred_work.validate(pending_work, self.dimensions, self.limits.max_pending_work);
         if (warehouses) |replacement| {
@@ -656,7 +617,7 @@ pub const Store = struct {
         errdefer if (!adopted) file.close();
         var header: [120]u8 = @splat(0);
         @memcpy(header[0..8], "ZGWAL\x00\x00\x00");
-        put(u32, &header, 8, self.versions.write);
+        put(u32, &header, 8, format.current_write_version);
         put(u32, &header, 12, 120);
         @memcpy(header[16..32], &self.world_uuid);
         @memcpy(header[32..48], &uuid);
@@ -710,8 +671,6 @@ pub const Store = struct {
         var zones = try self.zones.clone(a);
         errdefer zones.deinit();
         var frozen: Store = .{ .allocator = a, .directory = dir, .limits = self.limits, .world_uuid = self.world_uuid, .dimensions = self.dimensions, .descriptor = descriptor, .global = global, .players = players, .player_count = self.player_count, .sequence = self.sequence, .digest = self.digest, .base = base, .base_sequence = self.base_sequence, .index = std.AutoHashMap(u32, Location).init(a) };
-        frozen.versions = self.versions;
-        frozen.initial_version = self.initial_version;
         frozen.pending_work = pending_work;
         frozen.warehouses = warehouses;
         frozen.zones = zones;
@@ -820,7 +779,7 @@ pub const Store = struct {
         try file.read(&prefix, offset);
         const length = get(u32, &prefix, 0);
         const codec = self.chunkCodec();
-        if (length < 58 or length > codec.maximumRecordSize()) return error.Corruption;
+        if (length < 58 or length > format.max_chunk_record_bytes) return error.Corruption;
         if (length > end - offset) return error.UnexpectedEof;
         const bytes = try readAlloc(self.allocator, file, offset, length);
         errdefer self.allocator.free(bytes);
@@ -848,7 +807,7 @@ pub const Store = struct {
             var digest: Digest = undefined;
             h.final(&digest);
             if (!std.mem.eql(u8, &digest, header[88..120])) return error.Corruption;
-            if (!self.versions.accepts(version)) return error.UnsupportedFormat;
+            if (!format.supportsVersion(version)) return error.UnsupportedFormat;
             const pred: SnapshotIdentity = .{ .sequence = get(u64, &header, 48), .digest = header[56..88].* };
             for (self.segments.items) |s| if (std.mem.eql(u8, s.header[32..48], header[32..48])) return error.Corruption;
             var segment: Segment = .{ .name = z, .file = file, .header = header, .predecessor = pred, .end = 120, .final = pred };
@@ -886,7 +845,6 @@ pub const Store = struct {
     fn scan(self: *Store, segment: *Segment, apply: bool) !void {
         const file = segment.file;
         const size = try file.size();
-        const version = get(u32, &segment.header, 8);
         const confirmed_end = segment.end;
         const confirmed_final = segment.final;
         const confirmed_tail = segment.tail;
@@ -897,7 +855,7 @@ pub const Store = struct {
         }
         var cursor: u64 = 120;
         var previous = segment.predecessor;
-        var next_pile_id = if (apply and version >= format.tree_metadata_version) (try format.globalSimulation(self.global)).piles.next_id else 1;
+        var next_pile_id = if (apply) (try format.globalSimulation(self.global)).piles.next_id else 1;
         segment.end = 120;
         segment.final = segment.predecessor;
         segment.tail = false;
@@ -911,7 +869,7 @@ pub const Store = struct {
                 if (available >= 16 and get(u64, &partial, 8) <= previous.sequence) return error.Corruption;
                 if (available >= 24 and get(u64, &partial, 16) != previous.sequence) return error.Corruption;
                 if (available >= 56 and !std.mem.eql(u8, partial[24..56], &previous.digest)) return error.Corruption;
-                if (available >= 60 and !validSnapshotGlobalSize(get(u32, &partial, 56), version, self.limits)) return error.Corruption;
+                if (available >= 60 and !validSnapshotGlobalSize(get(u32, &partial, 56), self.limits)) return error.Corruption;
                 segment.tail = true;
                 break;
             }
@@ -925,7 +883,7 @@ pub const Store = struct {
             const pcount = get(u64, &header, 60);
             const plen = get(u64, &header, 68);
             const count = get(u64, &header, 76);
-            if (!validSnapshotGlobalSize(glen, version, self.limits) or plen > self.limits.max_players_bytes or count > self.limits.max_chunks) return error.Corruption;
+            if (!validSnapshotGlobalSize(glen, self.limits) or plen > self.limits.max_players_bytes or count > self.limits.max_chunks) return error.Corruption;
             cursor = try add(cursor, 84);
             if (try add(glen, plen) > size - cursor) {
                 segment.tail = true;
@@ -934,7 +892,7 @@ pub const Store = struct {
             const global = try readAlloc(self.allocator, file, cursor, glen);
             defer self.allocator.free(global);
             cursor = try add(cursor, glen);
-            const simulation = try validateGlobal(global, self.dimensions, version);
+            const simulation = try validateGlobal(global, self.dimensions);
             const players = try readAlloc(self.allocator, file, cursor, plen);
             defer self.allocator.free(players);
             cursor = try add(cursor, plen);
@@ -993,9 +951,8 @@ pub const Store = struct {
             defer self.allocator.free(warehouse_bytes);
             cursor = try add(cursor, warehouse_len);
             if (!retains_warehouses) {
-                try validateWarehouses(self.allocator, warehouse_bytes, self.dimensions, self.limits.warehouses, global, get(u32, &segment.header, 8));
+                try validateWarehouses(self.allocator, warehouse_bytes, self.dimensions, self.limits.warehouses, global);
             } else if (apply and warehouse_records.hasFoodFreight(self.warehouses)) {
-                try validateWarehouseVersion(self.warehouses, get(u32, &segment.header, 8));
                 try self.validateRetainedFoodFreight(.{
                     .time = try format.decodeGlobal(global),
                     .gatherers = simulation.gatherer_records,
@@ -1240,7 +1197,7 @@ pub const Store = struct {
         }
         var header: [120]u8 = @splat(0);
         @memcpy(header[0..8], "ZGWORLD\x00");
-        put(u32, &header, 8, if (self.sequence == 0) self.initial_version else self.versions.write);
+        put(u32, &header, 8, format.current_write_version);
         put(u32, &header, 12, 120);
         put(u64, &header, 16, try add(cursor, 32));
         @memcpy(header[24..40], &self.world_uuid);
@@ -1404,7 +1361,7 @@ test "native durable creation, WAL commit, repair, recovery, and indexed base re
     try std.testing.expectError(error.Busy, Store.open(a, path, .{}));
     var blocks: [32768]u8 = @splat(0);
     blocks[17] = 1;
-    const encoded = try format.encodeChunk(a, uuid, .{ .id = 1, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
+    const encoded = try store.chunkCodec().encode(a, uuid, .{ .id = 1, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = &format.empty_metadata });
     defer a.free(encoded);
     const later = format.encodeGlobal(.{ .milliseconds = 60 });
     try store.beginSnapshot(1, &later, &.{}, 0, 1);
@@ -1439,9 +1396,6 @@ const Fixture = struct {
     path: [:0]u8,
     store: Store,
     fn init() !Fixture {
-        return initVersioned(.{});
-    }
-    fn initVersioned(versions: Versions) !Fixture {
         const a = std.testing.allocator;
         var uuid: Uuid = undefined;
         std.c.arc4random_buf(&uuid, uuid.len);
@@ -1450,7 +1404,7 @@ const Fixture = struct {
         const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
         defer a.free(descriptor);
         const global = format.encodeGlobal(.{});
-        return .{ .path = path, .store = try Store.createVersioned(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{}, null, versions) };
+        return .{ .path = path, .store = try Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{}) };
     }
     fn deinit(self: *Fixture) void {
         self.store.setFaults(null);
@@ -1506,10 +1460,7 @@ test "log pile global section validates version counts times and lifetime and re
     }, .{ 128, 128, 128 }, time);
     try std.testing.expectEqual(bytes.len, pos);
 
-    var production = try Fixture.init();
-    defer production.deinit();
-    try std.testing.expectError(error.UnsupportedVersion, production.store.beginSnapshot(1, &bytes, &.{}, 0, 0));
-    var tree = try Fixture.initVersioned(tree_fixture_versions);
+    var tree = try Fixture.init();
     defer tree.deinit();
     const malformed = [_]struct { offset: usize, value: u8, reason: anyerror }{
         .{ .offset = section, .value = 99, .reason = error.UnsupportedVersion },
@@ -1540,8 +1491,7 @@ test "log pile global section validates version counts times and lifetime and re
     const later = format.encodeGlobal(.{ .milliseconds = 500 });
     try tree.store.beginSnapshot(2, &later, &.{}, 0, 0);
     _ = try tree.store.commitSnapshot();
-    tree.store.deinit();
-    tree.store = try Store.openTreeFixture(std.testing.allocator, tree.path, .{});
+    try tree.reopen();
     try std.testing.expectEqual(500, (try format.decodeGlobal(tree.store.global)).milliseconds);
     try std.testing.expectEqual(3, (try format.globalSimulation(tree.store.global)).piles.next_id);
     try std.testing.expectEqualSlices(u8, bytes[row..], (try format.globalSimulation(tree.store.global)).piles.records);
@@ -1783,7 +1733,7 @@ test "warehouse balance direction survives torn WAL uncertain commit and compact
     try std.testing.expectEqual(@as(u32, 1), restored.delivery_state.records.count());
 }
 
-test "direct workbench cargo requires the cut version that introduced each route" {
+test "format 30 validates all workbench cargo routes" {
     const a = std.testing.allocator;
     const model = @import("../warehouse_state.zig");
     const Geometry = @import("../workbench_registration.zig").Geometry;
@@ -1798,12 +1748,11 @@ test "direct workbench cargo requires the cut version that introduced each route
     const global = format.encodeGlobal(.{ .milliseconds = 1000 });
     const legacy = try warehouse_records.encodeState(a, &state, .{});
     defer a.free(legacy);
-    try validateWarehouses(a, legacy, .{ 4, 4, 4 }, .{}, &global, format.food_freight_version);
+    try validateWarehouses(a, legacy, .{ 4, 4, 4 }, .{}, &global);
     state.commitDirectWorkbenchHaulDelivery(try state.prepareDirectWorkbenchHaulDelivery(a, 2, producer, consumer, .planks, source, destination, 1000));
     const current = try warehouse_records.encodeState(a, &state, .{});
     defer a.free(current);
-    try std.testing.expectError(error.UnsupportedFormat, validateWarehouses(a, current, .{ 4, 4, 4 }, .{}, &global, format.food_freight_version));
-    try validateWarehouses(a, current, .{ 4, 4, 4 }, .{}, &global, format.direct_workbench_freight_version);
+    try validateWarehouses(a, current, .{ 4, 4, 4 }, .{}, &global);
 
     const direct = @import("../direct_workbench_geometry.zig");
     const site: model.Identity = .{ .world_session = 1, .kind = .construction, .id = 1, .lifetime = 1 };
@@ -1814,11 +1763,10 @@ test "direct workbench cargo requires the cut version that introduced each route
     const builder = try warehouse_records.encodeState(a, &state, .{});
     defer a.free(builder);
     const later = format.encodeGlobal(.{ .milliseconds = 2000 });
-    try std.testing.expectError(error.UnsupportedFormat, validateWarehouses(a, builder, .{ 4, 4, 4 }, .{}, &later, format.direct_workbench_freight_version));
-    try validateWarehouses(a, builder, .{ 4, 4, 4 }, .{}, &later, format.workbench_construction_version);
+    try validateWarehouses(a, builder, .{ 4, 4, 4 }, .{}, &later);
 }
 
-test "warehouse legacy versions sixteen through twenty-one survive retained images newer WAL and role rewrite" {
+test "warehouse component schemas survive format 30 snapshots and role rewrite" {
     for ([_]u32{ 16, 17, 18, 19, 20, 21 }) |legacy_version| {
         const a = std.testing.allocator;
         const warehouse = @import("../warehouse_state.zig");
@@ -1848,22 +1796,6 @@ test "warehouse legacy versions sixteen through twenty-one survive retained imag
         try f.store.beginSnapshotWithSimulation(1, f.store.global, &.{}, 0, 0, &.{}, &.{}, legacy);
         _ = try f.store.commitSnapshot();
         try f.store.compact();
-        // This fixture uses only component encodings shared by all tested versions.
-        var version_bytes: [4]u8 = undefined;
-        std.mem.writeInt(u32, &version_bytes, legacy_version, .little);
-        try f.store.base.write(&version_bytes, 8);
-        const size = try f.store.base.size();
-        const digest = try hashFile(f.store.base, size - 32, "ZGW-BASE-1\x00", null);
-        try f.store.base.write(&digest, size - 32);
-        try f.store.base.sync();
-        try f.store.newSegment();
-        const old_wal = &f.store.segments.items[f.store.active.?];
-        put(u32, &old_wal.header, 8, legacy_version);
-        var wal_hash = hasher("ZGW-WALHDR-1\x00");
-        wal_hash.update(old_wal.header[0..88]);
-        wal_hash.final(old_wal.header[88..120]);
-        try old_wal.file.write(&old_wal.header, 0);
-        try old_wal.file.sync();
         try f.reopen();
         try std.testing.expectEqualSlices(u8, legacy, f.store.warehouses);
         const active = f.store.segments.items[f.store.active.?];
@@ -1892,7 +1824,7 @@ test "warehouse legacy versions sixteen through twenty-one survive retained imag
     }
 }
 
-test "version sixteen initial anchor survives repeated reopen and detached compaction" {
+test "format 30 initial anchor survives repeated reopen and detached compaction" {
     const a = std.testing.allocator;
     var model = io.Model.init(a);
     defer model.deinit();
@@ -1900,18 +1832,7 @@ test "version sixteen initial anchor survives repeated reopen and detached compa
     defer io.test_model = null;
     var f = try Fixture.init();
     defer f.deinit();
-    var anchor = hasher("ZGW-INIT-1\x00");
-    anchor.update(&f.store.world_uuid);
-    hashInt(&anchor, u32, 16);
-    hashInt(&anchor, u64, 0);
-    hashInt(&anchor, u32, @intCast(f.store.descriptor.len));
-    anchor.update(f.store.descriptor);
-    hashInt(&anchor, u32, @intCast(f.store.global.len));
-    anchor.update(f.store.global);
-    // No players, blueprints, pending work, warehouses, zones or chunks.
-    for (0..7) |_| hashInt(&anchor, u64, 0);
-    anchor.final(&f.store.digest);
-    f.store.initial_version = 16;
+    const initial_digest = f.store.digest;
     try f.store.compact();
     for (0..2) |_| try f.reopen();
     {
@@ -1923,7 +1844,8 @@ test "version sixteen initial anchor survives repeated reopen and detached compa
     try f.reopen();
     var header: [120]u8 = undefined;
     try f.store.base.read(&header, 0);
-    try std.testing.expectEqual(@as(u32, 16), get(u32, &header, 8));
+    try std.testing.expectEqual(format.current_write_version, get(u32, &header, 8));
+    try std.testing.expectEqual(initial_digest, f.store.digest);
     try f.store.beginSnapshot(1, f.store.global, &.{}, 0, 0);
     _ = try f.store.commitSnapshot();
     try f.reopen();
@@ -2278,7 +2200,7 @@ test "old indexed read handles survive replacement while latest catalog tracks e
     const tick = format.encodeGlobal(.{ .milliseconds = 1 });
     var blocks: [32768]u8 = @splat(0);
     blocks[3] = 1;
-    const first = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 1, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
+    const first = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = 1, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = &format.empty_metadata });
     defer a.free(first);
     try f.store.beginSnapshot(1, &tick, &.{}, 0, 1);
     try f.store.appendChunk(first);
@@ -2289,7 +2211,7 @@ test "old indexed read handles survive replacement while latest catalog tracks e
     defer read.deinit();
     catalog.deinit();
     blocks[3] = 2;
-    const second = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 1, .revision = 2, .is_unreachable = true, .blocks = &blocks, .metadata = &.{} });
+    const second = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = 1, .revision = 2, .is_unreachable = true, .blocks = &blocks, .metadata = &format.empty_metadata });
     defer a.free(second);
     try f.store.beginSnapshot(2, &tick, &.{}, 0, 1);
     try f.store.appendChunk(second);
@@ -2355,7 +2277,7 @@ test "modeled power loss distinguishes unacknowledged sync survival and validate
         defer f.deinit();
         var blocks: [32768]u8 = @splat(0);
         blocks[9] = 2;
-        const record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 2, .revision = 37, .is_unreachable = true, .blocks = &blocks, .metadata = &.{} });
+        const record = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = 2, .revision = 37, .is_unreachable = true, .blocks = &blocks, .metadata = &format.empty_metadata });
         defer a.free(record);
         const player = try format.encodePlayer(.{ .id = 99, .feet = .{ 12.5, 1.5, 2.5 }, .yaw = 0.25, .pitch = -0.5 });
         const tick = format.encodeGlobal(.{ .milliseconds = 321 });
@@ -2485,7 +2407,7 @@ test "snapshot zero includes initial overrides and canonical players and survive
     defer a.free(descriptor);
     var blocks: [32768]u8 = @splat(0);
     blocks[17] = 1;
-    const encoded = try format.encodeChunk(a, uuid, .{ .id = 2, .revision = 9, .is_unreachable = true, .blocks = &blocks, .metadata = &.{} });
+    const encoded = try (format.ChunkCodec{ .dimensions = .{ 4, 4, 4 } }).encode(a, uuid, .{ .id = 2, .revision = 9, .is_unreachable = true, .blocks = &blocks, .metadata = &format.empty_metadata });
     defer a.free(encoded);
     const player = try format.encodePlayer(.{ .id = 17, .feet = .{ 1, 2, 3 }, .yaw = 0.5, .pitch = 0.25 });
     const tick = format.encodeGlobal(.{ .milliseconds = 7 });
@@ -2542,7 +2464,7 @@ test "checksummed invalid descriptors fail before recovery or source retirement"
         .{ .offset = 139, .value = 0, .expected = error.UnsupportedGenerator },
         .{ .offset = 139, .value = 1, .expected = error.UnsupportedGenerator },
         .{ .offset = 139, .value = 3, .expected = error.UnsupportedGenerator },
-        .{ .offset = 141, .value = 2, .expected = error.UnsupportedVersion },
+        .{ .offset = 141, .value = 1, .expected = error.UnsupportedVersion },
         .{ .offset = 157, .value = 255, .expected = error.UnsupportedGenerator },
         .{ .offset = 158, .value = 61, .expected = error.InvalidDescriptor },
     }) |case| {
@@ -2569,6 +2491,44 @@ test "checksummed invalid descriptors fail before recovery or source retirement"
         try std.testing.expectEqual(before_names, model.working.items.len);
         a.free(f.path);
     }
+}
+
+test "format 30 base loading rejects malformed tree metadata in a saved chunk" {
+    const a = std.testing.allocator;
+    var model = io.Model.init(a);
+    defer model.deinit();
+    io.test_model = &model;
+    defer io.test_model = null;
+    var f = try Fixture.init();
+    defer a.free(f.path);
+    {
+        defer f.store.deinit();
+        const blocks = @as([format.cell_count]u8, @splat(0));
+        const encoded = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{
+            .id = 1,
+            .revision = 1,
+            .is_unreachable = false,
+            .blocks = &blocks,
+            .metadata = &format.empty_metadata,
+        });
+        defer a.free(encoded);
+        try f.store.beginSnapshot(1, f.store.global, &.{}, 0, 1);
+        try f.store.appendChunk(encoded);
+        _ = try f.store.commitSnapshot();
+        try f.store.compact();
+
+        // Change only the catalog version in an otherwise valid chunk frame.
+        const metadata_offset = encoded.len - 32 - format.empty_metadata.len;
+        encoded[metadata_offset + format.chunk_section_header_size] = 255;
+        const chunk_digest = format.hash("ZGW-CHUNK-1\x00", &.{ &f.store.world_uuid, encoded[0 .. encoded.len - 32] });
+        @memcpy(encoded[encoded.len - 32 ..], &chunk_digest);
+        try f.store.base.write(encoded, f.store.index.get(1).?.offset);
+        const footer = (try f.store.base.size()) - 32;
+        const base_digest = try hashFile(f.store.base, footer, "ZGW-BASE-1\x00", null);
+        try f.store.base.write(&base_digest, footer);
+        try f.store.base.sync();
+    }
+    try std.testing.expectError(error.InvalidMetadata, Store.open(a, f.path, .{}));
 }
 
 test "controlled commit rejects before hash mutation and durable footer I/O" {
@@ -2629,7 +2589,7 @@ test "world clock modeled crash never publishes half a multi-chunk snapshot or i
     for (0..2) |section| {
         const metadata = try format.encodeMetadata(a, .{ .roads = &.{.{ .formation = .{ .high_endpoint = .{ 32, 0, 0 }, .direction = 1, .length = 2, .section = @intCast(section) } }}, .construction = &.{0}, .timers = &.{.{ .cell = 0, .kind = 1, .deadline = 100 }} });
         defer a.free(metadata);
-        const record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = @intCast(section), .revision = 1, .is_unreachable = section == 1, .blocks = &blocks, .metadata = metadata });
+        const record = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = @intCast(section), .revision = 1, .is_unreachable = section == 1, .blocks = &blocks, .metadata = metadata });
         defer a.free(record);
         try f.store.appendChunk(record);
     }
@@ -2638,7 +2598,7 @@ test "world clock modeled crash never publishes half a multi-chunk snapshot or i
     const tick2 = format.encodeGlobal(.{ .milliseconds = 16, .sub_ms_ns = 666_667 });
     try f.store.beginSnapshot(2, &tick2, &player2, 1, 2);
     @memset(&blocks, 0);
-    const changed = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 0, .revision = 2, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
+    const changed = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = 0, .revision = 2, .is_unreachable = false, .blocks = &blocks, .metadata = &format.empty_metadata });
     defer a.free(changed);
     try f.store.appendChunk(changed);
     // All unsynced bytes survive, including one newer chunk and newer global/player
@@ -2659,7 +2619,7 @@ test "world clock modeled crash never publishes half a multi-chunk snapshot or i
         try std.testing.expectEqual(@as(u64, 1), chunk.revision);
         try std.testing.expectEqual(@as(u8, 255), chunk.blocks[0]);
         try std.testing.expectEqual(section == 1, chunk.is_unreachable);
-        var meta = try format.decodeMetadata(a, chunk.blocks, chunk.metadata, f.store.dimensions);
+        var meta = try f.store.chunkCodec().decodeMetadata(a, chunk.view());
         defer meta.deinit(a);
         try std.testing.expectEqual(@as(u32, @intCast(section)), meta.roads[0].formation.?.section);
         try std.testing.expectEqual(@as(u16, 0), meta.construction[0]);
@@ -2956,6 +2916,10 @@ test "construction delivery ledger rejects version fifteen worlds read only at b
     try rejectDevelopmentVersion(15);
 }
 
+test "format 30 rejects all previously readable development base and WAL versions" {
+    for (16..30) |version| try rejectDevelopmentVersion(@intCast(version));
+}
+
 test "damaged WAL version bytes are corruption before compatibility classification" {
     const a = std.testing.allocator;
     var model = io.Model.init(a);
@@ -3014,7 +2978,7 @@ test "blueprint publication and fulfillment recover atomically with terrain and 
         blocks[0] = 2;
         const metadata = try format.encodeMetadata(a, .{ .construction = &.{0} });
         defer a.free(metadata);
-        const record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 0, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
+        const record = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = 0, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = metadata });
         defer a.free(record);
         const empty_player = try format.encodePlayer(.{ .id = 7, .feet = .{ 1, 1, 5 }, .yaw = 0, .pitch = 0 });
         try f.store.beginSnapshotWithBlueprints(2, &tick, &empty_player, 1, 1, changes);
@@ -3062,7 +3026,7 @@ test "completed blueprint site frees quota for a same-batch replacement across W
     defer a.free(replacement);
     var blocks: [32768]u8 = @splat(0);
     blocks[0] = 2;
-    const record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 0, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
+    const record = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = 0, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = &format.empty_metadata });
     defer a.free(record);
     try f.store.beginSnapshotWithBlueprints(2, &tick, &.{}, 0, 1, replacement);
     try f.store.appendChunk(record);
@@ -3101,7 +3065,7 @@ test "unfinished progress survives checkpoint racing a final fulfillment and unc
     const carrying = try format.encodePlayer(.{ .id = 7, .feet = .{ 1, 1, 5 }, .yaw = 0, .pitch = 0, .inventory = 2 });
     var blocks: [32768]u8 = @splat(0);
     blocks[0] = 3;
-    const first = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 0, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
+    const first = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = 0, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = &format.empty_metadata });
     defer a.free(first);
     try f.store.beginSnapshotWithBlueprints(1, &tick, &carrying, 1, 1, changes);
     try f.store.appendChunk(first);
@@ -3110,7 +3074,7 @@ test "unfinished progress survives checkpoint racing a final fulfillment and unc
     defer a.free(final);
     const empty = try format.encodePlayer(.{ .id = 7, .feet = .{ 1, 1, 5 }, .yaw = 0, .pitch = 0 });
     blocks[1] = 2;
-    const second = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 0, .revision = 2, .is_unreachable = false, .blocks = &blocks, .metadata = &.{} });
+    const second = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = 0, .revision = 2, .is_unreachable = false, .blocks = &blocks, .metadata = &format.empty_metadata });
     defer a.free(second);
     try f.store.beginSnapshotWithBlueprints(2, &tick, &empty, 1, 1, final);
     try f.store.appendChunk(second);
@@ -3152,7 +3116,7 @@ test "pending work replaces and clears with road terrain across concurrent compa
     blocks[0] = 255;
     const unfinished_metadata = try format.encodeMetadata(a, .{ .roads = &.{.{}} });
     defer a.free(unfinished_metadata);
-    const unfinished = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 2, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = unfinished_metadata });
+    const unfinished = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = 2, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = unfinished_metadata });
     defer a.free(unfinished);
     try f.store.beginSnapshotWithState(1, &tick, &.{}, 0, 1, &.{}, &pending);
     try f.store.appendChunk(unfinished);
@@ -3167,7 +3131,7 @@ test "pending work replaces and clears with road terrain across concurrent compa
     try std.testing.expectEqualSlices(u8, &pending, compaction.store.pending_work);
     const formed_metadata = try format.encodeMetadata(a, .{ .roads = &.{.{ .formation = .{ .high_endpoint = .{ 64, 0, 0 }, .direction = 1, .length = 3, .section = 1 } }} });
     defer a.free(formed_metadata);
-    const formed = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 2, .revision = 2, .is_unreachable = false, .blocks = &blocks, .metadata = formed_metadata });
+    const formed = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = 2, .revision = 2, .is_unreachable = false, .blocks = &blocks, .metadata = formed_metadata });
     defer a.free(formed);
     try f.store.beginSnapshotWithState(3, &tick, &.{}, 0, 1, &.{}, &.{});
     try f.store.appendChunk(formed);
@@ -3209,14 +3173,14 @@ test "modeled uncertain commit keeps road result and work clear atomic" {
         blocks[0] = 255;
         const unfinished_metadata = try format.encodeMetadata(a, .{ .roads = &.{.{}} });
         defer a.free(unfinished_metadata);
-        const unfinished = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 0, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = unfinished_metadata });
+        const unfinished = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = 0, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = unfinished_metadata });
         defer a.free(unfinished);
         try f.store.beginSnapshotWithState(1, &tick, &.{}, 0, 1, &.{}, &pending);
         try f.store.appendChunk(unfinished);
         _ = try f.store.commitSnapshot();
         const formed_metadata = try format.encodeMetadata(a, .{ .roads = &.{.{ .formation = .{ .high_endpoint = .{ 0, 0, 0 }, .direction = 0, .length = 1, .section = 0 } }} });
         defer a.free(formed_metadata);
-        const formed = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 0, .revision = 2, .is_unreachable = false, .blocks = &blocks, .metadata = formed_metadata });
+        const formed = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = 0, .revision = 2, .is_unreachable = false, .blocks = &blocks, .metadata = formed_metadata });
         defer a.free(formed);
         try f.store.beginSnapshotWithState(2, &tick, &.{}, 0, 1, &.{}, &.{});
         try f.store.appendChunk(formed);
@@ -3368,7 +3332,7 @@ test "construction transfer completion and grass activation recover atomically a
         blocks[0] = 2;
         const marker = try format.encodeMetadata(a, .{ .construction = &.{0}, .timers = &.{.{ .cell = 0, .kind = 2, .deadline = 1 }} });
         defer a.free(marker);
-        const transferred_record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 0, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = marker });
+        const transferred_record = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = 0, .revision = 1, .is_unreachable = false, .blocks = &blocks, .metadata = marker });
         defer a.free(transferred_record);
         try f.store.beginSnapshotWithBlueprints(1, &tick, &.{}, 0, @intFromBool(stage != 0), initial);
         if (stage != 0) try f.store.appendChunk(transferred_record);
@@ -3378,7 +3342,7 @@ test "construction transfer completion and grass activation recover atomically a
         defer a.free(changes);
         const activated = try format.encodeMetadata(a, .{ .construction = &.{0}, .timers = &.{.{ .cell = 0, .kind = 1, .deadline = 2000 }} });
         defer a.free(activated);
-        const activated_record = try format.encodeChunk(a, f.store.world_uuid, .{ .id = 0, .revision = 2, .is_unreachable = false, .blocks = &blocks, .metadata = activated });
+        const activated_record = try f.store.chunkCodec().encode(a, f.store.world_uuid, .{ .id = 0, .revision = 2, .is_unreachable = false, .blocks = &blocks, .metadata = activated });
         defer a.free(activated_record);
         try f.store.beginSnapshotWithBlueprints(2, &tick, &.{}, 0, @intFromBool(stage != 1), changes);
         if (stage != 1) try f.store.appendChunk(if (stage == 0) transferred_record else activated_record);
@@ -3408,7 +3372,7 @@ test "construction transfer completion and grass activation recover atomically a
             if (raw) |bytes| {
                 var chunk = try format.decodeChunk(a, f.store.world_uuid, bytes, f.store.dimensions);
                 defer chunk.deinit(a);
-                var metadata = try format.decodeMetadata(a, chunk.blocks, chunk.metadata, f.store.dimensions);
+                var metadata = try f.store.chunkCodec().decodeMetadata(a, chunk.view());
                 defer metadata.deinit(a);
                 const growth = stage == 2 and survives;
                 try std.testing.expectEqual(@as(u64, if (growth) 2 else 1), chunk.revision);
@@ -3420,20 +3384,13 @@ test "construction transfer completion and grass activation recover atomically a
     };
 }
 
-fn validateWarehouses(a: std.mem.Allocator, bytes: []const u8, dimensions: [3]u32, limits: warehouse_records.Limits, global: []const u8, version: u32) !void {
+fn validateWarehouses(a: std.mem.Allocator, bytes: []const u8, dimensions: [3]u32, limits: warehouse_records.Limits, global: []const u8) !void {
     const time = try format.decodeGlobal(global);
     const size = try zoneWorldSize(dimensions);
-    try validateWarehouseVersion(bytes, version);
     if (warehouse_records.hasFoodFreight(bytes)) {
         const simulation = try format.globalSimulation(global);
         try warehouse_records.validateCapture(a, bytes, size, limits, .{ .time = time, .gatherers = simulation.gatherer_records });
     } else try warehouse_records.validateAt(a, bytes, size, limits, .at(time));
-}
-
-fn validateWarehouseVersion(bytes: []const u8, version: u32) !void {
-    if ((version < format.workbench_construction_version and warehouse_records.hasWorkbenchConstruction(bytes)) or
-        (version < format.direct_workbench_freight_version and warehouse_records.hasDirectWorkbenchFreight(bytes)) or
-        (version < format.food_freight_version and warehouse_records.hasFoodFreight(bytes))) return error.UnsupportedFormat;
 }
 
 fn validateZones(bytes: []const u8, dimensions: [3]u32, limits: zone_records.Limits) !void {

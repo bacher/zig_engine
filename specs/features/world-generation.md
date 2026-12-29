@@ -215,10 +215,10 @@ and the format-7 gate. Other generation requirements and historical measurements
   ranges, and size classes. Published quantities mean effective resource-block counts after
   clipping and overlap, rather than bounding-box volume. No claim about hours of production
   is made before extraction rates and recipes exist.
-- R25: Add one generated tree species with a 4–5-block trunk and a compact cubical green
-  crown. Trees must not intersect one another, terrain, water, finite Y/Z bounds, or forbidden
-  climate columns. Complete forms can span horizontal/vertical chunk boundaries and the
-  wrapped X seam without clipping or depending on which chunk was requested first.
+- R25: Generate one tree species using the adult forms in the
+  [tree lifecycle catalog](tree-lifecycle.md). Trees must clear terrain, water, forbidden
+  climate columns, finite Y/Z bounds and other accepted trees. Generate whole shapes
+  across chunk boundaries and the wrapped X seam independently of request order.
 - R26: In temperate climate, use coherent meadow/plain and forest biomes that cross chunk
   boundaries at arbitrary columns. Forests have substantially more trees than meadows.
   Steppe trees are exceptional; desert trees may be entirely absent in the first version.
@@ -228,12 +228,10 @@ and the format-7 gate. Other generation requirements and historical measurements
 - R27: Confirmed first-version foliage is an opaque green, full-cube-colliding, nonstructural
   block. It cannot support buildings, either road type, soil footprints, sand footprints,
   or stable platforms; road validation must explicitly respect this despite cube collision.
-  Generated trunks and leaves are natural blocks, not constructed placements. Trees can be
-  mined block by block; automatic felling, falling trunks, leaf decay, regrowth, and sapling
-  planting are deferred. Mining a trunk yields the existing trunk item. Leaves have an
-  explicitly configured removal-without-item policy, distinct from forbidden resource
-  mining; removing them leaves the inventory empty and requires null-safe prediction and
-  authoritative handling (R36–R37).
+  Living trunks and leaves are natural blocks and cannot provide structural support.
+  A player cut removes the living tree and creates a log pile. Leaves can be removed
+  individually without yielding an item. Ordinary placed logs keep their material
+  rules. [Tree lifecycle requirements](tree-lifecycle.md#requirements)
 
 ### Playable bounds, persistence, and scale
 
@@ -257,10 +255,10 @@ and the format-7 gate. Other generation requirements and historical measurements
   vegetation. They cannot override the canonical immutable deeprock layer (R38–R39). Untouched
   chunks may be generated arbitrarily many times and are not persisted merely to stabilize
   random outcomes. Beaches and islands obey the same determinism contract.
-- R31: Use generator ID 2, generator version 1, with a mandatory settings profile tag
+- R31: Use generator ID 2, generator version 2, with a mandatory settings profile tag
   (`natural` or `flat`); this identity versions the settings schema and layer algorithms.
   Both playable profiles persist a seed and use the canonical deeprock floor. Reject legacy
-  ID 0 (seedless flat), ID 1 (old terrain), and unknown versions/profiles explicitly before
+  ID 0 (seedless flat), ID 1 (old terrain), version 1 of ID 2 and unknown versions/profiles before
   preparation or worker startup; never reinterpret their descriptors as the new profiles.
   Backward compatibility and migration of old worlds are not required. Retain one current
   generator logic, with natural/flat as settings profiles rather than historical algorithms.
@@ -521,7 +519,7 @@ now completes the prototype data boundary; NPC presentation remains deferred.
   The confirmed material name is `deeprock`; a single exposed cell is a stable direct
   foundation without a `3 × 3` area/platform requirement, as detailed in R41.
 - Q16: Does the new generator identity cover playable flat worlds?
-  A16: DESIGN DECISION: yes, ID 2 / version 1 has explicit `natural` and `flat` profiles.
+  A16: DESIGN DECISION: yes, ID 2 / version 2 has explicit `natural` and `flat` profiles.
   Flat is no longer the seedless legacy ID 0; it persists its seed and profile settings,
   reproduces deeprock, and skips natural geography/climate-width preparation. Reject old
   identities rather than migrating or silently changing their generated output.
@@ -667,7 +665,7 @@ consolidation tasks remain separate.
   without ocean crossing, and the final standing-space check accepts current blocks.
   Mining uses the explicit configured outcomes for clay, sand, and coal. [R23, R29, R36]
 - AC15: GIVEN trees spanning all three chunk axes and the X seam WHEN generating chunks
-  separately, in reverse order, and after eviction THEN complete 4–5-trunk-block trees
+  separately, in reverse order, and after eviction THEN complete catalog tree shapes
   reassemble identically, with no overlaps, terrain intersections, or forbidden climate
   occupancy. [R25–R27, R30]
 - AC16: GIVEN temperate forest and meadow regions WHEN sampling tree density and biome
@@ -757,7 +755,7 @@ consolidation tasks remain separate.
   area check, start applicable height counters at level one, and retain ordinary height/span
   limits above it. Soil and sand use their R16 footprints, and placed blocks do not
   inherit deeprock's immutability or foundation privileges. [R41]
-- AC36: GIVEN ID 2 / version 1 descriptors for natural and flat profiles WHEN creating,
+- AC36: GIVEN ID 2 / version 2 descriptors for natural and flat profiles WHEN creating,
   saving, and reopening their worlds THEN the profile/settings/seed/layout and canonical
   deeprock match. Legacy ID 0 with empty settings, legacy ID 1, unknown versions/profiles,
   malformed or cross-profile settings, and mismatched runtime generator/seed/layout are
@@ -916,7 +914,7 @@ halos. Preparation retains compact immutable data, categorized failures, and an 
 cap. Natural generation deliberately has no uniform-stone shortcut; conservative bounds
 and the slow material oracle protect deposits, crowns, water, and deeprock.
 
-Generator ID 2/version 1 has mandatory natural/flat settings profiles and seeded deeprock.
+Generator ID 2/version 2 has mandatory natural/flat settings profiles and seeded deeprock.
 Runtime integration shares climate queries, mining policy, and canonical mutation guards;
 render-only soil appearances do not enter saves. Both profiles reject invalid restored floors
 before publishing chunks. Natural clay uses packed-soil-style support without soil timers.
@@ -1430,25 +1428,18 @@ priority, with cell ID breaking ties. Compare against the complete local candida
 including candidates that themselves lose another comparison; this avoids recursive,
 load-order-dependent greedy placement. Reserve a one-block gap between canopy bounds.
 
-Trunks occupy 4 or 5 cells from the terrain top. Proposed crown: two lower `5 × 5` leaf
-layers around the upper trunk and two upper `3 × 3` layers, excluding trunk cells. Exact
-shape is versioned. Reject the entire tree if its shape crosses a frozen/desert column,
-intersects terrain/water, or lacks headroom. Adjacent meadow/forest boundaries may pass
-under a crown; those vegetation labels do not forbid tree overhang. Validate the exact
-lowest occupied tree block in every footprint column: the trunk root at the center and
-the crown floor elsewhere, with 25 environment probes including the reused root sample.
-There is no blanket flatness or maximum downhill-ground difference. A crown may be more
-than eight blocks above local ground, so the independent point oracle cannot use a
-terrain-relative eight-block cutoff. Preserve the dry/nonfrozen/nondesert checks over
-the whole `5 × 5` footprint and root soil/mountain restrictions.
+Select an adult shape and quarter-turn deterministically for each candidate. Check the
+lowest occupied cell in every column of its rotated mask. Reject the entire tree if the
+mask intersects terrain, water, a forbidden climate or finite bounds, or if the stem
+lacks a soil floor. There is no blanket flatness or maximum downhill-ground difference.
+The point oracle uses the same geometry and candidate bounds as chunk generation.
 
-For a chunk, enumerate every candidate whose complete form can intersect it, using the
-maximum crown radius/height and a conflict halo. Generate the accepted complete form in
-world coordinates and write only its intersection with this chunk. Generated trunk cover
-leaves the soil directly beneath it packed rather than grass-covered. No persistent tree
-entity or dependency on already loaded neighbor chunks is needed. Removed blocks stay
-removed through ordinary persisted chunk overrides; natural leaf blocks otherwise remain
-after felling until a later decay mechanic is introduced.
+For a requested chunk, include roots up to three columns beyond each X/Y face and the
+extra grid cell for priority comparisons. Write the accepted shape's local cells and its
+descriptor in the same chunk image. Clear grass directly beneath the root. Each
+intersecting chunk carries the canonical root, shape and turn, even if the root chunk is
+cold. A changed image persists its tree list with its blocks. Viewing an untouched
+chunk creates no override. [Tree lifecycle](tree-lifecycle.md)
 
 ### Runtime API and data model
 
@@ -1571,7 +1562,7 @@ independent layer seed tags:
 
 | Descriptor field | New-world contract |
 | --- | --- |
-| `generator_id` / `generator_version` | `2` / `1`; the pair versions algorithms and settings encoding. Retain/validate the wire version when decoding. |
+| `generator_id` / `generator_version` | `2` / `2`. The pair versions algorithms and settings encoding. Retain/validate the wire version when decoding. |
 | `seed` | Persisted `u64` for both profiles, including flat; it determines deeprock. |
 | `settings.profile` | Required `natural` or `flat` discriminator, followed by only that profile's payload. Empty settings and unknown/cross-profile fields are invalid. |
 | `settings` payload | Natural carries the generation inputs above; flat has no profile-specific tuning in this version. Its tag is still mandatory. |
@@ -1593,11 +1584,9 @@ generator, profile/settings, seed, and layout agree with the store's descriptor.
 Keep the complete persisted descriptor within the existing 4-KiB limit; rebuild macro grids,
 indices, and starting candidates deterministically during preparation. No full-resolution
 climate map or generated deposit contents are saved up front.
-Generator ID 2/version 1 is still unfrozen in this ongoing design. The mountain/sea-level
-refinement and temperate extension remain within that identity; compatibility with
-intermediate worlds is not
-required, and this refinement does not itself bump the version. Before freezing the version,
-review material IDs, rounding, candidate order, and field semantics.
+Generator ID 2/version 2 activates the tree catalog for natural worlds. Version 2 uses
+the same profile settings, continent layout, climate, deposit rules and spawn selection.
+Format 30 rejects descriptors for earlier generator versions.
 Compare prepared-data fingerprints on reopen in tests to detect accidental drift.
 Prepared macro maps, island/peak/deposit indices, and climate-boundary inputs belong to
 the prepared-world lifetime; evicting a column must not rebuild them. Cache contents are
@@ -1753,7 +1742,7 @@ merely from a compact macro map; complete residency remains separately measured.
 ### Phase 1 — Shared environment and world bounds
 
 - [x] T3: Add versioned settings validation, pure climate/environment queries, and point/map
-  equivalence plus seam/ordering tests. Define ID 2 / version 1 natural/flat dispatch and
+  equivalence plus seam/ordering tests. Define ID 2 / version 2 natural/flat dispatch and
   preflight validation with legacy rejection and named failure categories. [R7–R12, R30–R32, R42]
 - [x] T4: Change the voxel default dimensions; add shared playable-Y bounds to movement,
   climb, standing-space/recovery, and mode return, plus the independent lower-Z player guard.

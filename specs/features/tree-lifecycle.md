@@ -447,9 +447,9 @@ below are initial playtest choices.
   tree or requirement that a player keep the area loaded.
 - Follow [development save policy](../../docs/persistence.md#development-and-release-policy).
   Apply R27 in base and journal readers, writer, generator descriptor validation
-  and preparation reports. The current [format implementation](../../src/voxel_app/persistence/format.zig)
-  writes 29, reads from 16 and uses generator ID 2 version 1. The Zig package
-  version is independent of save compatibility.
+  and preparation reports. The [format implementation](../../src/voxel_app/persistence/format.zig)
+  requires format 30 and generator ID 2, version 2. The Zig package version is
+  independent of save compatibility.
 
 ## Out of Scope
 
@@ -719,9 +719,9 @@ needed to reconcile edits. Sending only descriptors over a future network is def
 ### Phase 1 — Shape and ownership
 
 - [x] T1: Define the versioned catalog and test rotations, offsets, clearance and yields (AC1–AC3, AC13).
-- [ ] T2: Emit shared tree descriptors and blocks together on demand from the column generator (AC2–AC3, AC51–AC52, AC56–AC58).
+- [x] T2: Emit shared tree descriptors and blocks together on demand from the column generator (AC2–AC3, AC51–AC52, AC56–AC58).
 - [ ] T3: Resolve cross-chunk membership, support checks and bounded order discovery from current chunk metadata (AC2, AC4–AC5, AC29, AC52, AC61, AC70).
-- [ ] T4: Raise both save gates to 30 and generator version to 2. Validate saved chunk metadata and generator descriptors (AC25, AC27, AC54–AC56).
+- [x] T4: Raise both save gates to 30 and generator version to 2. Validate saved chunk metadata and generator descriptors (AC25, AC27, AC54–AC56).
 - [ ] T15: Preserve leaf edits in chunk images and check surviving crowns during cleanup (AC14, AC37–AC40, AC43–AC44, AC46).
 
 ### Phase 2 — Player loop

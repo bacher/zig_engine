@@ -1,7 +1,9 @@
 const std = @import("std");
 
-/// Generator 2/version 1 inputs. All other geometry constants are part of that
-/// algorithm version, rather than inferred from a cache or an advancing RNG.
+pub const generator_id: u16 = 2;
+pub const generator_version: u32 = 2;
+
+/// The generator version fixes geometry beyond these serialized settings.
 pub const NaturalSettings = struct {
     beaches: bool = false,
     /// Zero selects a layout-scaled amplitude; nonzero values are literal blocks.

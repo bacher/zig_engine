@@ -3,8 +3,8 @@
 This is the normative format reference for the
 [world-persistence feature spec](../features/world-persistence.md). It contains the existing
 binary layouts, encoding rules, compatibility policy, checksums, and metadata bounds
-for current format 29. Formats 16–28 remain readable. Formats 1–15 are rejected as
-incompatible development worlds.
+for format 30. The base and every WAL segment must use format 30. The reader
+rejects earlier development formats.
 Version 16 adds timed warehouse-to-construction deliveries in the warehouse image.
 Version 15 replaces the contiguous completed-delivery frontier with a sparse active
 ledger, monotonic next ID and cumulative retired count, and removes the terminal flag.
@@ -71,8 +71,7 @@ range, with actual decoding support for every accepted version. These are distin
 snapshot sequences, world ticks, and generator versions. The minimum is an engine support
 policy; a second per-file version field is not required for this initial design.
 
-The current writer uses version 29 and the minimum reader uses version 16. Development formats 1–15
-are rejected before their gameplay records are interpreted. A version bump alone does
+The current writer and minimum reader both use version 30. A version bump alone does
 not implement compatibility: incompatible changes must also raise the minimum unless
 the engine supplies every required older decoding path. Pre-release development saves
 have no migration or backward-compatibility commitment.
@@ -87,9 +86,9 @@ Raw-resource IDs 16–19 qualify as carried items and warehouse cargo using the 
 material bytes and inventory schema 1. The extension originally landed in format 9;
 format 15 retains those values and the certified-quarry guarantees introduced in format 10.
 
-Validate material membership before publishing a typed chunk, including chunks with no
-metadata. Accepted raw IDs are 0–6, 8–20, 23 (pallet), 24 (toolbox), 25 (cement), 26 (plain concrete), and 255. Legacy packed dirt ID 7 is reserved
-and rejected, as are all other IDs. Raw and RLE decoding must yield exactly 32,768 bytes
+Validate material membership before publishing a typed chunk. Accepted raw IDs are
+0–6, 8–20, 23–28, 30 (living trunk), and 255 (custom cell). Living trunks and
+leaves require matching tree metadata. ID 9 is the ordinary log material. Raw and RLE decoding must yield exactly 32,768 bytes
 including implicit trailing air, then metadata validation scans every material byte.
 Checksums and version compatibility do not replace material membership validation.
 
@@ -122,11 +121,11 @@ initially zero. Initial section schema versions are 1, with these stable type as
 | 2 | Construction markers |
 | 3 | Pending transformations |
 | 4 | Placed food crate state |
+| 5 | Catalog tree descriptors |
 
-All four section types are required to understand when present. Emit only nonempty
-sections, once each, in ascending type order; reject duplicates or out-of-order sections.
-An absent section denotes an empty collection. Custom records must still match custom cells
-exactly, so their section cannot be absent when custom cells exist. The enclosing metadata
+Each type uses required flag 1. Emit sections once each, in ascending type order.
+Emit section 5 even when its record count is zero. Sections 1–4 can be omitted for
+empty collections. A custom cell or food crate requires its corresponding section. The enclosing metadata
 payload length determines the end; there is no terminator or section count. Payload schemas
 and their derived byte limits are defined under Metadata Semantics and Size Bounds.
 
@@ -249,15 +248,12 @@ Version 25 adds sparse food warehouse balances in `ZGWARE09`. Version 26 uses
 `ZGWARE10` for current local food tariffs. Version 27 uses `ZGWARE11` for food
 shipments and active food balancing pairs. Version 28 adds direct workbench
 inputs in `ZGWARE12`. Version 29 adds workbench-sourced construction in
-`ZGWARE13`. The record widths and global schema are shared with format 27.
-The reader also accepts `ZGWARE04`, assigning Normal to every registration, and
-`ZGWARE05`; both restore zero cooldown. Unchanged older warehouse images
-may be retained in newer base/WAL files. The initial sequence-zero digest includes
-its creation version, so compaction preserves that base version until the first
-committed snapshot establishes a new identity; new WAL segments use the current version.
-The base and every WAL segment must pass this
-whole-world version gate before their gameplay data is published. No migration or
-historical ruleset dispatch is provided. Fixed base/WAL header sizes remain unchanged.
+`ZGWARE13`. The delivery record widths are shared with format 27. Format 30
+adds the mandatory tree section in each chunk and global schema 7 for log piles.
+It requires generator ID 2, version 2. The base and every WAL segment must pass
+the version gate before they can supply gameplay data. Fixed base/WAL header
+sizes remain unchanged. Compatible warehouse component schemas such as
+`ZGWARE04` and `ZGWARE05` remain readable within format 30.
 All integer fields are explicitly sized and little-endian; f32/f64 use
 their IEEE-754 little-endian bit representation. Serialize fields individually without
 native struct padding. UUIDs are fixed 16-byte sequences carried unchanged between records
@@ -329,7 +325,7 @@ new physical checksum.
 | World dimensions in chunks, X/Y/Z | [3]u32 |
 | Topology flags | u8; bit 0 = wrap X, other bits initially zero |
 | Generator ID | u16; 2 current natural/flat profile generator |
-| Generator implementation version | u32, initially 1 |
+| Generator implementation version | u32, 2 |
 | Seed | u64 |
 | Generator-settings byte length | u32 |
 | Generator settings | Declared bytes |
@@ -345,7 +341,7 @@ advance the generator implementation identity/version and the world-save write/m
 versions so unsupported older worlds are rejected under Q1. Keep one current generator logic
 with its supported settings profiles rather than historical implementations or required migration.
 
-Generator ID 2, implementation version 1, is the only accepted generator. Settings start
+Generator ID 2, implementation version 2, is the only accepted generator. Settings start
 with a profile byte: 0 natural, 1 flat. Flat settings are exactly one byte `{1}`. Natural
 settings are exactly nine bytes, in this order:
 
@@ -451,6 +447,16 @@ progress and rounding count (low 96 bits and high 32 bits of a u128), and progre
 basis (u64 seconds). The completed fraction is progress divided by the progress
 basis in nanoseconds. Rebuild climate overlap and harvest deadlines at restore.
 [Gatherer codec](../../src/voxel_app/persistence/gatherers.zig)
+
+Global schema 7 keeps the schema 6 prefix and appends ordered sections, each with
+a kind (u8), version (u16), byte length (u32) and payload. The log pile section uses
+kind 1, version 1. Its payload is the next pile ID (u64), record count (u32),
+and 31 bytes per pile. Each row contains the lifetime (u64), canonical root
+([3]u32), neighbor (u8, west/east/south/north = 0/1/2/3 or 255 for absent), initial
+root height (u8), remaining stock (u8), and next dispatch time (u64 milliseconds).
+Rows use increasing lifetime IDs below the next ID. Retain the next ID after the
+last pile is emptied. Clock-only commits retain this section when present.
+[Log pile codec](../../src/voxel_app/persistence/log_piles.zig)
 
 Each player record has this layout:
 
@@ -1145,6 +1151,7 @@ The initial independent section limits are:
 | Pending transformations | 32,768 per chunk | Unique cell index in 0-32,767, irrespective of event kind |
 | Custom-block records | Number of custom cells, at most 32,768 | One record per byte-255 cell in x-fast block order |
 | Food crates | Number of food crate cells, at most 32,768 | One record per material-28 cell, sorted by cell index |
+| Trees | 63,536 | One descriptor per intersecting root, sorted by root X then Y then Z |
 
 Uniqueness is local to a section. A construction marker and a timer for the same cell are
 valid together; do not impose a shared 32,768-entry limit across all sections. Multiple
@@ -1163,6 +1170,7 @@ without padding:
 | Custom blocks: unformed adaptive road | Custom type u8, road state u8 | 2 bytes |
 | Custom blocks: formed adaptive road | Custom type u8, road state u8, high endpoint [3]u32, downhill direction u8, formation length u32, section index u32 | 23 bytes |
 | Placed food crate | Cell index u16, 12-byte crate item, placement lifetime u64 | 22 bytes |
+| Tree descriptor | Canonical root [3]u32, shape ID u8, quarter-turn u8, lifetime u64 | 22 bytes |
 
 Construction and timer payloads contain no additional entry count: divide the section length
 by 2 or 11 respectively, rejecting a remainder or count above 32,768 before allocation.
@@ -1187,7 +1195,17 @@ heights from length and section as in the current road model, without storing fl
 cell indices remain implicit in block order. Parse exactly the expected number of custom
 records and consume the section exactly, rejecting truncation or extra bytes.
 
-The initial serialized bounds are:
+The tree section begins with the catalog version (u16, currently 1) and record count
+(u16). A generated adult uses lifetime zero. The root owns the logical tree and
+other intersecting chunks repeat its descriptor. Require known shapes, a valid turn
+and a nonempty intersection with this chunk. Every living trunk cell must belong
+to exactly one descriptor. Every saved leaf must be covered by at least one
+descriptor. A descriptor can remain after its local leaves are pruned. Validate
+bare dirt below any same-chunk root. The empty list occupies 13 bytes with its
+section header. A missing or malformed list fails validation.
+[Chunk tree codec](../../src/voxel_app/persistence/trees.zig)
+
+The serialized bounds are:
 
 | Section | Maximum entries | Maximum payload | Including its 9-byte header |
 | --- | ---: | ---: | ---: |
@@ -1195,13 +1213,14 @@ The initial serialized bounds are:
 | Pending transformations | 32,768 | 360,448 bytes | 360,457 bytes |
 | Custom blocks (all formed roads) | 32,768 | 753,664 bytes | 753,673 bytes |
 | Placed food crates | 32,768 | 720,896 bytes | 720,905 bytes |
+| Tree descriptors | 63,536 | 1,397,796 bytes | 1,397,805 bytes |
 
-Food crate rows and custom block rows correspond to disjoint cells. The conservative
-combined bound is `32,768 * (2 + 11 + 23) + 4 * 9 = 1,179,684` bytes. Empty collections
-omit their sections, so entirely empty metadata is zero bytes.
-These caps concern serialized data, not native array capacity or expected chunk usage;
-never preallocate the maximum solely because it is permitted. For reference, the maximum
-chunk-record bound is `58 + 32,768 + 1,179,684 = 1,212,510` bytes.
+Food crate rows and custom block rows correspond to disjoint cells. A tree root
+can be at most three cells beyond either horizontal face or twelve cells below the
+chunk. Its maximum candidate region is `38 * 38 * 44 = 63,536` roots. The
+conservative combined metadata bound is `32,768 * (2 + 11 + 23) + 5 * 9 + 1,397,796
+= 2,577,489` bytes. The maximum chunk record is `58 + 32,768 + 2,577,489 =
+2,610,315` bytes. These caps bound serialized data. Allocate for actual entries.
 
 Use checked arithmetic and retain the u32 local-length/record framing constraints. Native
 struct padding and allocated capacities do not determine serialized size. Validate

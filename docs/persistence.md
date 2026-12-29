@@ -32,11 +32,16 @@ versions only, not intermediate development builds, including builds between rel
 
 ### Current version gates
 
-The game runs one current gameplay/construction logic. It does not select historical rules
-from a world or blueprint. Compatibility with older file encodings is separate: the current
-implementation writes format 27 and reads formats 16–27. Formats 1–15 are incompatible development
-saves and are rejected as whole worlds. The base and WAL readers enforce the supported inclusive
-range through `minimum_readable_version` and `current_write_version`.
+The base and every WAL segment must use format 30. Both playable profiles use generator
+ID 2, version 2. The loader rejects older save formats and unsupported generator descriptors
+before gameplay. Create a new world to play after this change.
+
+Each saved chunk includes an explicit tree descriptor list, which can be empty. The service
+generates natural trees only for requested terrain. Viewing and evicting an untouched forest
+chunk creates no persistent override. A cut saves each affected chunk, including unloaded
+crown chunks, together with its new log pile and lifetime counter.
+[Tree lifecycle](../specs/features/tree-lifecycle.md) ·
+[Tree save records](../specs/formats/world-persistence-v1.md#metadata-semantics-and-size-bounds)
 
 Under the current pre-release policy, a sufficiently incompatible gameplay or data
 interpretation change advances the write version and raises the minimum readable version to
@@ -46,6 +51,8 @@ saved blueprint libraries, and unfinished construction sites together. Generator
 identity/version guards likewise reject unsupported algorithms. All accepted saves use the
 current game logic.
 
+### Component format history
+
 Metal ore, limestone, clay, and coal use their existing IDs 16–19 in the one-slot
 inventory, warehouse stock, and accepted delivery cargo. This extends the allowed material
 values without changing inventory schema 1. The extension originally landed in format 9;
@@ -53,7 +60,7 @@ format 15 keeps those IDs and their ordinary placement/support rules.
 
 Toolbox uses ID 24 in terrain, the carried slot and warehouse cargo. Its addition extends
 material allowlists. Format 20 advances the writer for the toolbox material and inventory
-schema 2 while retaining minimum readable version 16. Format 21 adds cement (25) and plain
+schema 2. Format 21 adds cement (25) and plain
 concrete (26) to material storage, including quarry cells. Quarry cells retain the adaptive-road
 code 24 and now encode toolboxes as 27.
 
@@ -83,13 +90,12 @@ freight and active food warehouse pairs, preserving the post-payment load,
 scheduled handover and edible promise. Format 28 adds direct bench-to-bench
 freight in `ZGWARE12`. Format 29 adds workbench-sourced construction in `ZGWARE13`.
 Both carry their paid schedules, sender lifetimes and destination claims or promises
-in the same 122-byte delivery records. Global schema 6 and the minimum readable
-format 16 still apply. [Food save records](../specs/formats/world-persistence-v1.md#global-and-player-records) ·
+in the same 122-byte delivery records. [Food save records](../specs/formats/world-persistence-v1.md#global-and-player-records) ·
 [Delivery save records](../specs/formats/world-persistence-v1.md#warehouse-registrations-and-accepted-cargo)
 
 Version 19 uses `ZGWARE07` to retain active Normal-pair directions after cargo
 arrives. A reopened pair whose fill gap remains above five and at most ten percentage
-points continues its active direction; absent pairs and format-16–18 images begin
+points continues its active direction; absent pairs and warehouse images from before pair directions begin
 idle. Pair references bind current warehouse IDs and lifetimes through the sorted
 registration table. Sparse saves store only actual active pairs; a two-bit dense
 fallback bounds exceptionally dense state. The image cap is 18 MiB; the save
@@ -109,10 +115,7 @@ Version 17 introduced `ZGWARE05` to save warehouse roles as Normal, Requesting o
 Role changes preserve Stop, material, stock and accepted work. The reader restores
 format 16's `ZGWARE04` registrations as Normal; unchanged older images may remain
 inside newer snapshots. The extra byte per warehouse fits the existing 16 MiB image
-and 64 MiB save budgets. The sequence-zero base retains its creation version during
-compaction because that version belongs to its initial digest; after the first
-snapshot, new bases use the current write version. Automatic role-based warehouse
-matching remains separate work from the timed accepted jobs.
+and 64 MiB save budgets.
 
 Version 16 introduced `ZGWARE04` to store accepted construction deliveries with their target,
 pickup, dispatch, arrival and installation deadline. Reopening restores the target claim
