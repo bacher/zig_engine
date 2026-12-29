@@ -39,6 +39,9 @@ const food_turns = @import("food_turns.zig");
 const FoodWork = food_availability.Work;
 const gatherer = @import("gatherer_state.zig");
 const gatherer_wire = @import("persistence/gatherers.zig");
+const log_pile = @import("log_pile.zig");
+const log_pile_state = @import("log_pile_state.zig");
+const log_pile_wire = @import("persistence/log_piles.zig");
 pub const gatherer_commands = @import("gatherer_commands.zig");
 pub const gatherer_stream = @import("gatherer_stream.zig");
 const DeadlineQueue = @import("deadline_queue.zig");
@@ -1782,6 +1785,7 @@ pub const WorldDataService = struct {
         if (self.world_session == 0) self.world_session = 1;
         self.worker_state.warehouses = warehouse_state.State.init(self.world_session, @bitCast(self.layout.size_in_blocks));
         self.worker_state.zones = extraction_zone_state.State.init(self.layout.size_in_blocks);
+        self.worker_state.log_piles = log_pile_state.State.init(self.layout.size_in_blocks);
         self.worker_state.workbenches.record_limit = limits.workbench_records;
         self.construction_publication_budget = try PublicationBudget.create(allocator, io, limits.construction_publication_bytes, self, wakeConstructionPublication);
         errdefer if (self.construction_publication_budget) |publication| publication.release();
@@ -1800,6 +1804,7 @@ pub const WorldDataService = struct {
         errdefer self.worker_state.warehouses.deinit(allocator);
         errdefer self.worker_state.workbenches.deinit(self.worker_state.liveAllocator(allocator));
         errdefer self.worker_state.gatherers.deinit(self.worker_state.liveAllocator(allocator));
+        errdefer self.worker_state.log_piles.deinit(self.worker_state.liveAllocator(allocator));
         errdefer self.worker_state.workbench_schedule.deinit(self.worker_state.liveAllocator(allocator));
         errdefer self.workbench_freight.deinit(self.worker_state.liveAllocator(allocator));
         errdefer self.direct_workbench.deinit(self.worker_state.liveAllocator(allocator));
@@ -1861,6 +1866,8 @@ pub const WorldDataService = struct {
             try self.restoreWorkbenches(saved);
             try self.validateRestoredConstructionJobs(&self.worker_state.warehouses);
             try self.restoreGatherers(saved);
+            const piles = (try format.globalSimulation(saved.global)).piles;
+            self.worker_state.log_piles = try log_pile_wire.restore(self.worker_state.liveAllocator(allocator), piles, self.layout.size_in_blocks, self.worker_state.time);
             try self.restoreFoodHauls();
             try self.validateRestoredWorkbenchHauls();
             try self.restoreDeferredWork(saved);
@@ -11165,7 +11172,7 @@ pub const WorldDataService = struct {
 
     const GlobalCaptureBound = struct { retained: usize, scratch: usize };
 
-    fn globalCaptureBound(self: *const WorldDataService, additional_gatherers: usize, comptime cut: enum { admission, capture }) GlobalCaptureBound {
+    fn globalCaptureBound(self: *const WorldDataService, additional_gatherers: usize, additional_piles: usize, comptime cut: enum { admission, capture }) GlobalCaptureBound {
         const state = &self.worker_state;
         const workbench_payload = switch (cut) {
             .admission => workbench_wire.sizeUpperBound(&state.workbenches),
@@ -11173,19 +11180,22 @@ pub const WorldDataService = struct {
         };
         const workbench_bytes = if (workbench_payload == 0) 0 else format.global_size + workbench_payload;
         const workbench_scratch = state.workbenches.records.count() * @sizeOf(workbench.Id);
-        if (state.gatherers.next_id == 1 and additional_gatherers == 0) {
+        const write_piles = state.log_piles.next_id != 1 or additional_piles != 0;
+        if (state.gatherers.next_id == 1 and additional_gatherers == 0 and !write_piles) {
             return .{ .retained = 2 * workbench_bytes, .scratch = workbench_scratch };
         }
-        const records = state.gatherers.records.count() + additional_gatherers;
+        const gatherers = state.gatherers.records.count() + additional_gatherers;
+        const piles = state.log_piles.records.count() + additional_piles;
+        const pile_bytes = if (write_piles) format.global_section_header_size + log_pile_wire.header_size + piles * log_pile_wire.record_size else 0;
         return .{
-            .retained = 2 * (format.global_size + workbench_payload + format.gatherer_header_size + records * gatherer_wire.record_size),
-            .scratch = @max(workbench_scratch, workbench_bytes + records * @sizeOf(gatherer.Id)),
+            .retained = 2 * (format.global_size + workbench_payload + format.gatherer_header_size + gatherers * gatherer_wire.record_size + pile_bytes),
+            .scratch = @max(workbench_scratch, workbench_bytes + @max(gatherers * @sizeOf(gatherer.Id), piles * @sizeOf(log_pile_state.Id))),
         };
     }
 
     fn captureAdmissionOverhead(self: *const WorldDataService, sources: usize, scratch: usize, additional_gatherers: usize) !usize {
         // An accepted site must still fit after handing back all of its baskets.
-        const global = self.globalCaptureBound(self.worker_state.reserved_gatherers + additional_gatherers, .admission);
+        const global = self.globalCaptureBound(self.worker_state.reserved_gatherers + additional_gatherers, 0, .admission);
         return std.math.add(usize, try self.captureWorkingOverhead(sources, scratch), global.retained + global.scratch);
     }
 
@@ -11203,6 +11213,26 @@ pub const WorldDataService = struct {
         if (required > self.limits.working_bytes) return error.WorkingCapacityExceeded;
     }
 
+    fn ensureLogPileSaveCapacity(self: *const WorldDataService) !void {
+        const store = self.store orelse return;
+        if (!store.persistsTrees()) return error.UnsupportedVersion;
+        const global = self.globalCaptureBound(self.worker_state.reserved_gatherers, 1, .admission);
+        if (global.retained / 2 > @min(store.limits.max_tree_global_bytes, std.math.maxInt(u32))) return error.Capacity;
+        // Reserve the global snapshot alongside the existing journal and a
+        // conservative terrain bound, without scanning terrain or pile records.
+        const sources = @min(self.limits.manifest_entries, self.worker_state.modified_chunks.count());
+        const terrain_scratch = if (sources == 0) 0 else persistence.maximumScratchBound(true);
+        const terrain_output = if (sources == 0) 0 else store.chunkCodec().maximumRecordSize();
+        var required = try self.captureWorkingOverhead(sources, terrain_scratch);
+        required = try std.math.add(usize, required, global.retained + global.scratch + terrain_output);
+        required = try std.math.add(usize, required, try self.blueprintJournalMemory(self.blueprint_journal_summary, self.blueprint_journal.capacity));
+        required = try std.math.add(usize, required, try self.warehouseCaptureWorkingBytes());
+        if (self.worker_state.zones.revision != self.durable_zone_revision) {
+            required = try std.math.add(usize, required, try zone_wire.captureWorkingUpperBound(&self.worker_state.zones, store.limits.zones));
+        }
+        if (required > self.limits.working_bytes) return error.WorkingCapacityExceeded;
+    }
+
     fn ensureExtractionZoneSaveCapacity(self: *const WorldDataService, bounds: extraction_zone.Bounds, cells: []const extraction_zone_state.SourceCell, touched: []const ChunkId) !void {
         const store = self.store orelse return;
         const zone = try zone_wire.admissionBound(&self.worker_state.zones, bounds, cells, store.limits.zones);
@@ -11215,30 +11245,49 @@ pub const WorldDataService = struct {
     fn captureGlobal(self: *WorldDataService) ![]u8 {
         const state = &self.worker_state;
         const benches = try workbench_wire.encode(self.allocator, state.time, &state.workbenches, &state.workbench_schedule);
-        if (state.gatherers.next_id == 1) return benches;
+        const write_piles = state.log_piles.next_id != 1;
+        if (state.gatherers.next_id == 1 and !write_piles) return benches;
         defer self.allocator.free(benches);
         const workbench_payload = if (benches.len == 0) benches else benches[format.global_size..];
-        const ordered = try self.allocator.alloc(gatherer.Id, state.gatherers.records.count());
-        defer self.allocator.free(ordered);
-        var keys = state.gatherers.records.keyIterator();
-        for (ordered) |*id| id.* = keys.next().?.*;
-        std.mem.sortUnstable(gatherer.Id, ordered, {}, std.sort.asc(gatherer.Id));
-
-        const len = format.global_size + format.gatherer_header_size + workbench_payload.len + ordered.len * gatherer_wire.record_size;
+        const gatherers = state.gatherers.records.count();
+        const pile_bytes = log_pile_wire.header_size + state.log_piles.records.count() * log_pile_wire.record_size;
+        const tree_bytes = if (write_piles) format.global_section_header_size + pile_bytes else 0;
+        const len = format.global_size + format.gatherer_header_size + workbench_payload.len + gatherers * gatherer_wire.record_size + tree_bytes;
         const snapshot = try self.allocator.alloc(u8, len);
         errdefer self.allocator.free(snapshot);
         snapshot[0..format.global_size].* = format.encodeGlobal(state.time);
-        std.mem.writeInt(u16, snapshot[0..2], format.global_gatherer_version, .little);
+        std.mem.writeInt(u16, snapshot[0..2], if (write_piles) format.global_tree_version else format.global_gatherer_version, .little);
         var pos: usize = format.global_size;
         format.put(u32, snapshot, &pos, @intCast(workbench_payload.len));
         format.put(u64, snapshot, &pos, state.gatherers.next_id);
-        format.put(u32, snapshot, &pos, @intCast(ordered.len));
+        format.put(u32, snapshot, &pos, gatherers);
         @memcpy(snapshot[pos..][0..workbench_payload.len], workbench_payload);
         pos += workbench_payload.len;
-        for (ordered) |id| {
-            snapshot[pos..][0..gatherer_wire.record_size].* = try gatherer_wire.encode(state.gatherers.get(id).?.*, state.time);
-            pos += gatherer_wire.record_size;
+        if (gatherers != 0) {
+            const ordered = try self.allocator.alloc(gatherer.Id, gatherers);
+            defer self.allocator.free(ordered);
+            var keys = state.gatherers.records.keyIterator();
+            for (ordered) |*id| id.* = keys.next().?.*;
+            std.mem.sortUnstable(gatherer.Id, ordered, {}, std.sort.asc(gatherer.Id));
+            for (ordered) |id| {
+                snapshot[pos..][0..gatherer_wire.record_size].* = try gatherer_wire.encode(state.gatherers.get(id).?.*, state.time);
+                pos += gatherer_wire.record_size;
+            }
         }
+        if (write_piles) {
+            format.put(u8, snapshot, &pos, log_pile_wire.kind);
+            format.put(u16, snapshot, &pos, log_pile_wire.version);
+            format.put(u32, snapshot, &pos, @intCast(pile_bytes));
+            format.put(u64, snapshot, &pos, state.log_piles.next_id);
+            format.put(u32, snapshot, &pos, state.log_piles.records.count());
+            const ordered = try self.allocator.alloc(log_pile_state.Id, state.log_piles.records.count());
+            defer self.allocator.free(ordered);
+            var keys = state.log_piles.records.keyIterator();
+            for (ordered) |*id| id.* = keys.next().?.*;
+            std.mem.sortUnstable(log_pile_state.Id, ordered, {}, std.sort.asc(log_pile_state.Id));
+            for (ordered) |id| try log_pile_wire.write(snapshot, &pos, state.log_piles.get(id).?, state.log_piles.world_size, state.time);
+        }
+        std.debug.assert(pos == snapshot.len);
         return snapshot;
     }
 
@@ -11265,7 +11314,8 @@ pub const WorldDataService = struct {
         self.blueprint_journal_summary = blueprint_summary;
         const blueprint_prepare_bytes = try blueprint_wire.prepareMemoryBound(blueprint_summary, store.limits.blueprints);
         const journal_capacity_bytes = try std.math.mul(usize, self.blueprint_journal.capacity, @sizeOf(blueprint_wire.Op));
-        const global_bound = self.globalCaptureBound(0, .capture);
+        const global_bound = self.globalCaptureBound(0, 0, .capture);
+        if (store.persistsTrees() and global_bound.retained / 2 > @min(store.limits.max_tree_global_bytes, std.math.maxInt(u32))) return error.Capacity;
         const warehouse_changed = self.worker_state.warehouses.revision != self.durable_warehouse_revision;
         const warehouse_capture_bytes = try self.warehouseCaptureWorkingBytes();
         const zone_plan = try self.currentZoneCapturePlan();
@@ -12335,6 +12385,7 @@ const WorkerState = struct {
     warehouses: warehouse_state.State = .{},
     workbenches: workbench.State = .{},
     gatherers: gatherer.State = .{},
+    log_piles: log_pile_state.State = .{},
     /// Accepted construction sites reserve basket lifetimes until handback.
     reserved_gatherers: usize = 0,
     workbench_schedule: workbench_production_scheduler.Scheduler = .{},
@@ -12375,6 +12426,26 @@ const WorkerState = struct {
     certified_extraction_guard_reads: u64 = 0,
     fn liveAllocator(self: *const WorkerState, fallback: std.mem.Allocator) std.mem.Allocator {
         return self.live_allocator orelse fallback;
+    }
+
+    fn prepareLogPile(self: *WorkerState, allocator: std.mem.Allocator, record: log_pile.Record) !void {
+        if (self.persistence_service) |service| try service.ensureLogPileSaveCapacity();
+        try self.log_piles.prepareInsert(self.liveAllocator(allocator), record);
+    }
+
+    fn commitLogPile(self: *WorkerState) log_pile_state.Change {
+        const change = self.log_piles.commitInsert();
+        if (self.persistence_service) |service| service.lifecycle.unsaved_work = true;
+        return change;
+    }
+
+    fn takeLogPile(self: *WorkerState, allocator: std.mem.Allocator, identity: log_pile.Instance, kind: enum { manual, automatic }) !log_pile_state.Change {
+        const change = try self.log_piles.take(self.liveAllocator(allocator), identity, switch (kind) {
+            .manual => .manual,
+            .automatic => .{ .automatic = self.time.milliseconds },
+        });
+        if (self.persistence_service) |service| service.lifecycle.unsaved_work = true;
+        return change;
     }
 
     fn gathererClimate(self: *const WorkerState) gatherer.ClimateSource {
@@ -12575,6 +12646,7 @@ const WorkerState = struct {
         self.workbench_schedule.deinit(self.liveAllocator(allocator));
         self.workbenches.deinit(self.liveAllocator(allocator));
         self.gatherers.deinit(self.liveAllocator(allocator));
+        self.log_piles.deinit(self.liveAllocator(allocator));
         self.zones.deinit(self.liveAllocator(allocator));
         var iterator = self.modified_chunks.valueIterator();
         while (iterator.next()) |chunk| chunk.deinit(self.liveAllocator(allocator));
@@ -15459,6 +15531,120 @@ test "tree chunk images preserve an edited seam crown through WAL recovery evict
     defer deinitResponses(&replies);
     viewer.takeResponses(&replies);
     for (replies.items) |reply| try std.testing.expect(reply.data != .blocks);
+}
+
+const LogPileSaveTest = struct {
+    const root: log_pile.Cell = .{ 0, 30, 64 };
+    const west: log_pile.Cell = .{ 127, 30, 64 };
+    const bench: workbench.Geometry = .{ .middle = .{ 20, 20, 49 }, .front = .north };
+    const first: log_pile.Instance = .{ .root = root, .lifetime = 1 };
+
+    action: enum { seed, check_partial, drain, check_empty, replace, reject_capacity },
+    result: anyerror!void = {},
+
+    fn worker(service: *WorldDataService, raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.result = self.apply(service);
+    }
+
+    fn invoke(action: @FieldType(@This(), "action"), service: *WorldDataService) !void {
+        var step: @This() = .{ .action = action };
+        var call: QuarryWorkloadBenchmark.Call = .{ .context = &step, .run = worker };
+        QuarryWorkloadBenchmark.invoke(service, &call);
+        return step.result;
+    }
+
+    fn apply(self: @This(), service: *WorldDataService) !void {
+        const state = &service.worker_state;
+        const piles = &state.log_piles;
+        const a = service.allocator;
+        const proposed: log_pile.Record = .{ .identity = .{ .root = root, .lifetime = piles.next_id }, .root_height = 5, .neighbor = .west, .stock = 10 };
+        switch (self.action) {
+            .seed => {
+                _ = try WorkbenchTest.assemble(service, bench);
+                try WorkbenchTest.raw(state, .{ root[0], root[1], root[2] - 1 }, .{ .put = .limestone });
+                try WorkbenchTest.raw(state, .{ west[0], west[1], west[2] - 1 }, .{ .put = .limestone });
+                try state.prepareLogPile(a, proposed);
+                try std.testing.expectEqual(first, state.commitLogPile().record.identity);
+                _ = try state.takeLogPile(a, first, .automatic);
+                _ = try state.takeLogPile(a, first, .manual);
+            },
+            .check_partial => {
+                try std.testing.expectEqual(400, state.time.milliseconds);
+                try std.testing.expectEqual(2, piles.next_id);
+                const record = piles.get(first.lifetime).?;
+                try std.testing.expectEqual(first, record.identity);
+                try std.testing.expectEqual(8, record.stock);
+                try std.testing.expectEqual(log_pile.Direction.west, record.neighbor.?);
+                try std.testing.expectEqual(1100, record.next_dispatch_ms);
+                try std.testing.expect(!record.canDispatch(1099));
+                try std.testing.expect(record.canDispatch(1100));
+                try std.testing.expectError(error.DispatchCooldown, state.takeLogPile(a, first, .automatic));
+                try std.testing.expectEqual(first, piles.protectedSupportAt(.{ west[0], west[1], west[2] - 1 }).?);
+                try std.testing.expectEqual(first, piles.occupiedAt(.{ west[0], west[1], west[2] + 2 }).?);
+                try std.testing.expectEqual(null, piles.occupiedAt(.{ west[0], west[1], west[2] + 3 }));
+                try std.testing.expectEqualSlices(log_pile_state.Id, &.{first.lifetime}, piles.inChunk(.{ 3, 0, 1 }));
+                try std.testing.expect(WorkbenchTest.record(state, bench).?.registered());
+                try std.testing.expectEqual(1, state.gatherers.at(GathererAuthorityTest.cell).?.id);
+            },
+            .drain => {
+                const record = piles.get(first.lifetime).?;
+                for (0..record.stock) |_| _ = try state.takeLogPile(a, first, .manual);
+            },
+            .check_empty => {
+                try std.testing.expectEqual(2, piles.next_id);
+                try std.testing.expectEqual(0, piles.records.count());
+                try std.testing.expectEqual(0, piles.by_chunk.count());
+                try std.testing.expectEqual(null, piles.protectedSupportAt(.{ west[0], west[1], west[2] - 1 }));
+                try std.testing.expect(WorkbenchTest.record(state, bench).?.registered());
+                try std.testing.expectEqual(1, state.gatherers.at(GathererAuthorityTest.cell).?.id);
+            },
+            .replace => {
+                try state.prepareLogPile(a, proposed);
+                const replacement = state.commitLogPile().record;
+                try std.testing.expectEqual(2, replacement.identity.lifetime);
+                try std.testing.expectError(error.StalePile, state.takeLogPile(a, first, .manual));
+                try std.testing.expectEqual(replacement, piles.get(2).?);
+            },
+            .reject_capacity => {
+                const saved = service.store.?;
+                const limit = saved.limits.max_tree_global_bytes;
+                defer saved.limits.max_tree_global_bytes = limit;
+                saved.limits.max_tree_global_bytes = format.global_size;
+                try std.testing.expectError(error.Capacity, state.prepareLogPile(a, proposed));
+                try std.testing.expectEqual(1, piles.next_id);
+                try std.testing.expectEqual(0, piles.records.count());
+            },
+        }
+    }
+};
+
+test "log pile global snapshots restore partial and retired stock through WAL and base" {
+    const T = LogPileSaveTest;
+    const f = try PersistenceFixture.initConfigured(.{}, false, &.{}, .{ .milliseconds = 100 }, true, true);
+    defer f.deinit();
+    try T.invoke(.reject_capacity, f.service);
+    const client = try f.service.createClient();
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = GathererAuthorityTest.cell, .action = .{ .put = .basket } }));
+    try T.invoke(.seed, f.service);
+    try f.service.advanceTo(.{ .milliseconds = 400 });
+
+    for ([_]bool{ false, true }) |final| {
+        try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(final))).phase);
+        try std.testing.expectEqual(final, f.store.base_sequence == f.store.sequence);
+        // Open replays any committed WAL and then installs its compacted base.
+        try f.reopen();
+        try T.invoke(.check_partial, f.service);
+    }
+
+    try T.invoke(.drain, f.service);
+    for ([_]bool{ false, true }) |final| {
+        try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(final))).phase);
+        try std.testing.expectEqual(final, f.store.base_sequence == f.store.sequence);
+        try f.reopen();
+        try T.invoke(.check_empty, f.service);
+    }
+    try T.invoke(.replace, f.service);
 }
 
 test "world clock rejects invalid absolute times before idle running or paused admission and saves remain usable" {

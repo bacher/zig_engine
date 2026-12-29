@@ -98,6 +98,21 @@ pub const Record = struct {
         }
     }
 
+    pub fn validateInitial(self: Record, world_size: Cell) !void {
+        try self.validate(world_size, 0);
+        if (self.next_dispatch_ms != 0) return error.InvalidDispatchDeadline;
+        if (self.neighbor == null) {
+            if (self.stock == self.root_height) return;
+        } else {
+            for (shapes.adult_shapes) |shape_id| {
+                const variant: shapes.Variant = .{ .shape_id = shape_id, .quarter_turns = 0 };
+                const logs = variant.geometry().trunk_count;
+                if (self.stock == logs and self.root_height >= balancedRootHeight(logs) and self.root_height < logs) return;
+            }
+        }
+        return error.InvalidPileStock;
+    }
+
     fn maxInitialStock(self: Record) u8 {
         if (self.neighbor == null) {
             const young: shapes.Variant = .{ .shape_id = .young, .quarter_turns = 0 };

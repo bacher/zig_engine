@@ -8,17 +8,26 @@ pub const blueprint_records = @import("blueprints.zig");
 const deferred_work = @import("../deferred_world_work.zig");
 const workbench_records = @import("workbenches.zig");
 const gatherer_records = @import("gatherers.zig");
+const pile_records = @import("log_piles.zig");
 pub const warehouse_records = @import("warehouses.zig");
 pub const zone_records = @import("extraction_zones.zig");
 pub const Uuid = [16]u8;
 pub const Digest = [32]u8;
 pub const SnapshotIdentity = struct { sequence: u64, digest: Digest };
-fn validateGlobal(bytes: []const u8, dimensions: [3]u32) !void {
-    const time = try format.decodeGlobal(bytes);
-    try validateGlobalSimulation(try format.globalSimulation(bytes), dimensions, time);
+fn validSnapshotGlobalSize(len: usize, version: u32, limits: Limits) bool {
+    if (version < format.tree_metadata_version) return format.validGlobalSize(len);
+    return len >= format.global_size and len <= @min(limits.max_tree_global_bytes, std.math.maxInt(u32));
 }
 
-fn validateGlobalSimulation(simulation: format.GlobalSimulation, dimensions: [3]u32, time: format.WorldTime) !void {
+fn validateGlobal(bytes: []const u8, dimensions: [3]u32, version: u32) !format.GlobalSimulation {
+    const time = try format.decodeGlobal(bytes);
+    const simulation = try format.globalSimulation(bytes);
+    try validateGlobalSimulation(simulation, dimensions, time, version);
+    return simulation;
+}
+
+fn validateGlobalSimulation(simulation: format.GlobalSimulation, dimensions: [3]u32, time: format.WorldTime, version: u32) !void {
+    if (simulation.tree_sections and version < format.tree_metadata_version) return error.UnsupportedVersion;
     try workbench_records.validate(simulation.workbenches, dimensions, time);
     var records: format.Reader = .{ .bytes = simulation.gatherer_records };
     var previous_id: u64 = 0;
@@ -30,9 +39,10 @@ fn validateGlobalSimulation(simulation: format.GlobalSimulation, dimensions: [3]
         }
         previous_id = record.id;
     }
+    if (simulation.piles.records.len != 0) try pile_records.validate(simulation.piles, try zoneWorldSize(dimensions), time);
 }
 
-pub const Limits = struct { max_chunks: usize = 1_000_000, max_segments: usize = 128, max_players_bytes: usize = 16 * 1024 * 1024, max_pending_work: usize = 4096, blueprints: blueprint_records.Limits = .{}, warehouses: warehouse_records.Limits = .{}, zones: zone_records.Limits = .{} };
+pub const Limits = struct { max_chunks: usize = 1_000_000, max_segments: usize = 128, max_players_bytes: usize = 16 * 1024 * 1024, max_tree_global_bytes: usize = 64 * 1024 * 1024, max_pending_work: usize = 4096, blueprints: blueprint_records.Limits = .{}, warehouses: warehouse_records.Limits = .{}, zones: zone_records.Limits = .{} };
 pub const Initial = struct { world_uuid: Uuid, descriptor: []const u8, global: []const u8, players: []const u8, player_count: u64, chunks: []const []const u8 = &.{}, blueprints: []const u8 = &.{}, pending_work: []const u8 = &.{}, warehouses: []const u8 = &.{}, zones: []const u8 = &.{} };
 const HeaderSize = 120;
 const Versions = struct {
@@ -124,7 +134,8 @@ pub const Store = struct {
         if (existing_segments.len != 0) return error.AlreadyExists;
         const desc = try format.decodeDescriptor(initial.descriptor);
         const codec = format.ChunkCodec.forVersion(desc.dimensions, versions.write);
-        try validateGlobal(initial.global, desc.dimensions);
+        if (!validSnapshotGlobalSize(initial.global.len, versions.write, limits)) return error.Capacity;
+        _ = try validateGlobal(initial.global, desc.dimensions, versions.write);
         const captured_tick: food.Tick = .at(try format.decodeGlobal(initial.global));
         try format.validatePlayersAt(initial.players, initial.player_count, captured_tick);
         if (initial.players.len > limits.max_players_bytes) return error.Capacity;
@@ -246,7 +257,7 @@ pub const Store = struct {
         const player_count = get(u64, &header, 96);
         const player_len = get(u64, &header, 104);
         const chunk_len = get(u64, &header, 112);
-        if (descriptor_len > format.maximum_descriptor_size or !format.validGlobalSize(global_len) or chunk_count > limits.max_chunks or player_len > limits.max_players_bytes) return error.Capacity;
+        if (descriptor_len > format.maximum_descriptor_size or !validSnapshotGlobalSize(global_len, version, limits) or chunk_count > limits.max_chunks or player_len > limits.max_players_bytes) return error.Capacity;
         const index_start = try add(120, try add(descriptor_len, global_len));
         const player_start = try add(index_start, try mul(chunk_count, 12));
         const blueprint_start = try add(player_start, player_len);
@@ -280,7 +291,7 @@ pub const Store = struct {
         const desc = try format.decodeDescriptor(descriptor);
         const global = try readAlloc(a, base, 120 + descriptor_len, global_len);
         errdefer if (!owned) a.free(global);
-        try validateGlobal(global, desc.dimensions);
+        _ = try validateGlobal(global, desc.dimensions, version);
         const players = try readAlloc(a, base, player_start, player_len);
         errdefer if (!owned) a.free(players);
         const captured_tick: food.Tick = .at(try format.decodeGlobal(global));
@@ -457,8 +468,11 @@ pub const Store = struct {
         // Clock-only callers retain the last simulation snapshot and its schema.
         const time = try format.decodeGlobal(global_snapshot);
         const retain = global_snapshot.len == format.global_size and self.global.len > format.global_size;
-        const simulation = try format.globalSimulation(if (retain) self.global else global_snapshot);
-        try validateGlobalSimulation(simulation, self.dimensions, time);
+        const snapshot = if (retain) self.global else global_snapshot;
+        if (!validSnapshotGlobalSize(snapshot.len, self.versions.write, self.limits)) return error.Capacity;
+        const simulation = try format.globalSimulation(snapshot);
+        try validateGlobalSimulation(simulation, self.dimensions, time, self.versions.write);
+        if (!retain and self.persistsTrees() and simulation.piles.next_id < (try format.globalSimulation(self.global)).piles.next_id) return error.InvalidPileLifetime;
         try format.validatePlayersAt(players, player_count, .at(time));
         try deferred_work.validate(pending_work, self.dimensions, self.limits.max_pending_work);
         if (warehouses) |replacement| {
@@ -872,6 +886,7 @@ pub const Store = struct {
     fn scan(self: *Store, segment: *Segment, apply: bool) !void {
         const file = segment.file;
         const size = try file.size();
+        const version = get(u32, &segment.header, 8);
         const confirmed_end = segment.end;
         const confirmed_final = segment.final;
         const confirmed_tail = segment.tail;
@@ -882,6 +897,7 @@ pub const Store = struct {
         }
         var cursor: u64 = 120;
         var previous = segment.predecessor;
+        var next_pile_id = if (apply and version >= format.tree_metadata_version) (try format.globalSimulation(self.global)).piles.next_id else 1;
         segment.end = 120;
         segment.final = segment.predecessor;
         segment.tail = false;
@@ -895,7 +911,7 @@ pub const Store = struct {
                 if (available >= 16 and get(u64, &partial, 8) <= previous.sequence) return error.Corruption;
                 if (available >= 24 and get(u64, &partial, 16) != previous.sequence) return error.Corruption;
                 if (available >= 56 and !std.mem.eql(u8, partial[24..56], &previous.digest)) return error.Corruption;
-                if (available >= 60 and !format.validGlobalSize(get(u32, &partial, 56))) return error.Corruption;
+                if (available >= 60 and !validSnapshotGlobalSize(get(u32, &partial, 56), version, self.limits)) return error.Corruption;
                 segment.tail = true;
                 break;
             }
@@ -909,7 +925,7 @@ pub const Store = struct {
             const pcount = get(u64, &header, 60);
             const plen = get(u64, &header, 68);
             const count = get(u64, &header, 76);
-            if (!format.validGlobalSize(glen) or plen > self.limits.max_players_bytes or count > self.limits.max_chunks) return error.Corruption;
+            if (!validSnapshotGlobalSize(glen, version, self.limits) or plen > self.limits.max_players_bytes or count > self.limits.max_chunks) return error.Corruption;
             cursor = try add(cursor, 84);
             if (try add(glen, plen) > size - cursor) {
                 segment.tail = true;
@@ -918,7 +934,7 @@ pub const Store = struct {
             const global = try readAlloc(self.allocator, file, cursor, glen);
             defer self.allocator.free(global);
             cursor = try add(cursor, glen);
-            try validateGlobal(global, self.dimensions);
+            const simulation = try validateGlobal(global, self.dimensions, version);
             const players = try readAlloc(self.allocator, file, cursor, plen);
             defer self.allocator.free(players);
             cursor = try add(cursor, plen);
@@ -982,7 +998,7 @@ pub const Store = struct {
                 try validateWarehouseVersion(self.warehouses, get(u32, &segment.header, 8));
                 try self.validateRetainedFoodFreight(.{
                     .time = try format.decodeGlobal(global),
-                    .gatherers = (try format.globalSimulation(global)).gatherer_records,
+                    .gatherers = simulation.gatherer_records,
                 });
             }
             if (size - cursor < 8) {
@@ -1062,6 +1078,8 @@ pub const Store = struct {
             var digest: Digest = undefined;
             hash.final(&digest);
             if (!std.mem.eql(u8, &digest, footer[24..56])) return error.Corruption;
+            if (simulation.piles.next_id < next_pile_id) return error.InvalidPileLifetime;
+            next_pile_id = simulation.piles.next_id;
             cursor = try add(cursor, 56);
             previous = .{ .sequence = sequence, .digest = digest };
             if (apply) {
@@ -1421,6 +1439,9 @@ const Fixture = struct {
     path: [:0]u8,
     store: Store,
     fn init() !Fixture {
+        return initVersioned(.{});
+    }
+    fn initVersioned(versions: Versions) !Fixture {
         const a = std.testing.allocator;
         var uuid: Uuid = undefined;
         std.c.arc4random_buf(&uuid, uuid.len);
@@ -1429,7 +1450,7 @@ const Fixture = struct {
         const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = 2, .seed = 0, .settings = &format.flat_settings });
         defer a.free(descriptor);
         const global = format.encodeGlobal(.{});
-        return .{ .path = path, .store = try Store.create(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{}) };
+        return .{ .path = path, .store = try Store.createVersioned(a, path, .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = &.{}, .player_count = 0 }, .{}, null, versions) };
     }
     fn deinit(self: *Fixture) void {
         self.store.setFaults(null);
@@ -1458,6 +1479,73 @@ const Fixture = struct {
         self.store = try Store.open(std.testing.allocator, self.path, .{});
     }
 };
+
+test "log pile global section validates version counts times and lifetime and retains clock-only cuts" {
+    const time: format.WorldTime = .{ .milliseconds = 400 };
+    const section = format.global_size + format.gatherer_header_size;
+    const payload = section + format.global_section_header_size;
+    const row = payload + pile_records.header_size;
+    var bytes: [row + pile_records.record_size]u8 = undefined;
+    bytes[0..format.global_size].* = format.encodeGlobal(time);
+    std.mem.writeInt(u16, bytes[0..2], format.global_tree_version, .little);
+    var pos: usize = format.global_size;
+    format.put(u32, &bytes, &pos, 0);
+    format.put(u64, &bytes, &pos, 1);
+    format.put(u32, &bytes, &pos, 0);
+    format.put(u8, &bytes, &pos, pile_records.kind);
+    format.put(u16, &bytes, &pos, pile_records.version);
+    format.put(u32, &bytes, &pos, pile_records.header_size + pile_records.record_size);
+    format.put(u64, &bytes, &pos, 3);
+    format.put(u32, &bytes, &pos, 1);
+    try pile_records.write(&bytes, &pos, .{
+        .identity = .{ .lifetime = 2, .root = .{ 0, 31, 32 } },
+        .neighbor = .west,
+        .root_height = 5,
+        .stock = 8,
+        .next_dispatch_ms = 1100,
+    }, .{ 128, 128, 128 }, time);
+    try std.testing.expectEqual(bytes.len, pos);
+
+    var production = try Fixture.init();
+    defer production.deinit();
+    try std.testing.expectError(error.UnsupportedVersion, production.store.beginSnapshot(1, &bytes, &.{}, 0, 0));
+    var tree = try Fixture.initVersioned(tree_fixture_versions);
+    defer tree.deinit();
+    const malformed = [_]struct { offset: usize, value: u8, reason: anyerror }{
+        .{ .offset = section, .value = 99, .reason = error.UnsupportedVersion },
+        .{ .offset = section + 1, .value = 2, .reason = error.UnsupportedVersion },
+        .{ .offset = section + 3, .value = 255, .reason = error.InvalidFormat },
+        .{ .offset = payload, .value = 2, .reason = error.InvalidPileLifetime },
+        .{ .offset = payload + 11, .value = 255, .reason = error.InvalidFormat },
+        .{ .offset = row, .value = 0, .reason = error.InvalidPileLifetime },
+        .{ .offset = row + 8, .value = 128, .reason = error.OutOfBounds },
+        .{ .offset = row + 20, .value = 4, .reason = error.InvalidPileLayout },
+        .{ .offset = row + 22, .value = 0, .reason = error.InvalidPileStock },
+        .{ .offset = row + 24, .value = 9, .reason = error.InvalidDispatchDeadline },
+    };
+    for (malformed) |mutation| {
+        var copy = bytes;
+        copy[mutation.offset] = mutation.value;
+        try std.testing.expectError(mutation.reason, tree.store.beginSnapshot(1, &copy, &.{}, 0, 0));
+        try std.testing.expectEqual(Phase.ready, tree.store.phase);
+    }
+    try std.testing.expectError(error.InvalidFormat, tree.store.beginSnapshot(1, bytes[0 .. bytes.len - 1], &.{}, 0, 0));
+    try tree.store.beginSnapshot(1, &bytes, &.{}, 0, 0);
+    _ = try tree.store.commitSnapshot();
+    var reset = bytes;
+    reset[payload] = 2;
+    reset[row] = 1;
+    try std.testing.expectError(error.InvalidPileLifetime, tree.store.beginSnapshot(2, &reset, &.{}, 0, 0));
+
+    const later = format.encodeGlobal(.{ .milliseconds = 500 });
+    try tree.store.beginSnapshot(2, &later, &.{}, 0, 0);
+    _ = try tree.store.commitSnapshot();
+    tree.store.deinit();
+    tree.store = try Store.openTreeFixture(std.testing.allocator, tree.path, .{});
+    try std.testing.expectEqual(500, (try format.decodeGlobal(tree.store.global)).milliseconds);
+    try std.testing.expectEqual(3, (try format.globalSimulation(tree.store.global)).piles.next_id);
+    try std.testing.expectEqualSlices(u8, bytes[row..], (try format.globalSimulation(tree.store.global)).piles.records);
+}
 
 test "workbench production global survives clock-only commits WAL reopen and compaction" {
     const a = std.testing.allocator;
