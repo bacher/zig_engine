@@ -72,6 +72,7 @@ pub const State = struct {
     }
 
     pub fn occupiedAt(self: *const State, cell: pile.Cell) ?pile.Instance {
+        if (self.by_support.count() == 0) return null;
         var below = cell;
         const limit = cell[2] -| pile.levels;
         while (below[2] > limit) {
