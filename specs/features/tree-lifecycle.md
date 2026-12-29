@@ -644,6 +644,15 @@ geometry with a separate eligibility check. Its normal selector and
 `prepareQuarryDelivery` require demand and would strand overflow stock. Only the
 winner of a reservation can debit a log, pay food or advance the pile deadline.
 
+The executor gives pickup a share of the existing automatic-start budget. It
+scans local bench and warehouse indexes one candidate at a time, and coalesces
+destination changes by spatial bucket. Busy areas can take multiple executor
+turns to match. Each pile cycles through eligible bench IDs. Within each
+warehouse tier it chooses the nearest affordable store by center distance.
+Unfunded offers wait on the existing local food index at the pile root.
+Recovery rebuilds these lookup cursors and keeps the saved stock, deadline and
+paid cargo authoritative.
+
 **Orders and presentation.** Reuse quarry XY selection and the existing
 `Bounds` volume and chunk budgets. Extend the draft with a signed height
 adjustment for cutting. Set `minZ = min(anchorZ, endZ)` and
@@ -774,8 +783,8 @@ needed to reconcile edits. Sending only descriptors over a future network is def
 
 - [ ] T9: Route X and Shift+X, require height selection and persist the box and first corner (AC18–AC20, AC30, AC75, AC77, AC87–AC88).
 - [ ] T10: Schedule cuts from the first corner with the area cap, 150-food starts, Stop/Enable and cancellation (AC20–AC22, AC31, AC71–AC73, AC76–AC78, AC89–AC90).
-- [ ] T11: Register every pile for pickup and reserve warehouse space through level six (AC17, AC22, AC24, AC32–AC36, AC41–AC42, AC45).
-- [ ] T17: Share one departure deadline across warehouse and direct workbench routes and reserve bench demand atomically (AC79–AC84, AC91).
+- [x] T11: Register every pile for pickup and reserve warehouse space through level six (AC17, AC22, AC24, AC32–AC36, AC41–AC42, AC45).
+- [x] T17: Share one departure deadline across warehouse and direct workbench routes and reserve bench demand atomically (AC79–AC84, AC91).
 - [ ] T12: Publish worker counts and persistent striped frames with resubscription and culling (AC23, AC25, AC74–AC75).
 - [ ] T13: Capture and recover changed chunks and tree metadata with growth, piles, orders and in-flight obligations (AC24–AC27, AC35, AC37, AC39, AC49, AC52–AC53, AC58–AC60, AC72, AC81, AC84, AC89).
 

@@ -304,8 +304,12 @@ pub const State = struct {
         return requiredUnits(recipe.recipe().inputs, material) -| (self.input.count(material) + self.inbound.count(material));
     }
 
+    pub fn canReserveInbound(self: *const State, enabled: bool, material: BlockType) bool {
+        return self.demand(enabled, material) != 0 and self.inputFits(material);
+    }
+
     pub fn reserveInbound(self: *State, enabled: bool, material: BlockType) bool {
-        if (self.demand(enabled, material) == 0 or !self.inputFits(material)) return false;
+        if (!self.canReserveInbound(enabled, material)) return false;
         self.inbound.append(material, 1);
         return true;
     }

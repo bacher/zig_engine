@@ -64,7 +64,7 @@ The subsystem documents describe the current implementation, extracted from exis
 | [Simulation open questions](docs/simulation-open-questions.md) | Resolved warehouse contracts, remaining simulation decisions, and feature-specific follow-ups. |
 | [Blueprint specification](specs/features/blueprints.md) | Capture/application, isolated and composed validation, five-neighbor assembly, and the 100×100×32 workload; see [implementation validation](docs/blueprints-validation.md). |
 | [Extraction zone specification](specs/features/resource-extraction-zones.md) | Quarry designation, automatic delivery, manual mining, streaming, and persistence. |
-| [Tree lifecycle specification](specs/features/tree-lifecycle.md) | Natural trees, planting, player felling and log piles, with planned automatic harvesting. |
+| [Tree lifecycle specification](specs/features/tree-lifecycle.md) | Natural trees, planting, player felling and automatic log pickup, with planned NPC cutting orders. |
 | [Warehouse specification](specs/features/warehouses.md) | Pallet-storage behavior, implementation contracts, acceptance criteria, rendering choices and remaining validation. |
 | [Food specification](specs/features/food.md) | Gatherers, perishable stock, local NPC payment and food freight. See the [acceptance evidence](docs/validation/food.md) and [workload measurements](docs/food-workloads.md). |
 | [Direct workbench deliveries](specs/features/direct-workbench-deliveries.md) | Workbench output deliveries to nearby benches and construction sites, with warehouse fallback. [Acceptance evidence](docs/validation/direct-workbench-deliveries.md) · [Workload measurements](docs/validation/direct-delivery-workloads.md) |
