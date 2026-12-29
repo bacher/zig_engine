@@ -78,8 +78,11 @@ fn hemisphericIrradiance(normal: vec3f) -> vec3f {
 }
 
 fn toonBand(angle: f32, threshold: f32, softness: f32) -> f32 {
-    if softness > 0.0 {
-        return smoothstep(threshold - softness, threshold + softness, angle);
+    let lower = threshold - softness;
+    let upper = threshold + softness;
+    // A small positive softness can round both edges to the threshold.
+    if lower < upper {
+        return smoothstep(lower, upper, angle);
     }
     return step(threshold, angle);
 }

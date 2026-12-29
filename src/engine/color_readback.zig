@@ -50,6 +50,12 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
     defer normal.release();
     const normal_views = makeLayerViews(normal, normals.len);
     defer for (normal_views) |view| view.release();
+    // The packed format cannot represent zero normal components exactly.
+    const exact_up_index = normals.len;
+    const exact_up = makeSampleArray(device, gctx.queue, .rgba16_float, [4]f16, &.{.{ 0.5, 0.5, 1, 1 }});
+    defer exact_up.release();
+    const exact_up_view = exact_up.createView(.{});
+    defer exact_up_view.release();
 
     const occlusion_extent: wgpu.Extent3D = .{ .width = 3, .height = 3 };
     const occlusion = device.createTexture(.{ .size = occlusion_extent, .format = .r16_float, .usage = .{ .texture_binding = true, .copy_dst = true } });
@@ -126,6 +132,7 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
     const direct: GPU_PostEffectShaderRuntimeSettings = .{ .ssao_blur_enabled = false, .lighting_view = .direct };
     const toon: light.DirectionalDiffuse = .{ .model = .toon, .lower_threshold = 0.25, .upper_threshold = 0.7 };
     const smooth_toon: light.DirectionalDiffuse = .{ .model = .smooth_toon, .lower_threshold = 0.25, .upper_threshold = 0.7, .softness = 0.1 };
+    const tiny_softness: light.DirectionalDiffuse = .{ .model = .smooth_toon, .bands = .two, .lower_threshold = 0.5, .softness = 1e-9 };
     // Expected BGRA values from the hemisphere and diffuse equations followed
     // by the reference PBR Neutral curve and the sRGB transfer function.
     const probes = [_]Probe{
@@ -175,6 +182,11 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
         .{ .settings = direct, .to_sun_z = 0.71, .diffuse = smooth_toon, .expected = .{ 131, 116, 104, 255 } },
         .{ .settings = direct, .to_sun_z = 0.21, .diffuse = .{ .model = .smooth_toon, .lower_threshold = 0.25, .softness = 0.1, .bands = .two }, .expected = .{ 57, 44, 34, 255 } },
         .{ .settings = direct, .to_sun_z = 0.4, .diffuse = .{ .model = .smooth_toon, .lower_threshold = 0.25, .upper_threshold = 0.7, .softness = 0 }, .expected = .{ 100, 87, 76, 255 } },
+        // Both f32 edges round to 0.5 despite positive softness. The hard
+        // step must select the upper band at the threshold itself.
+        .{ .settings = direct, .normal_index = exact_up_index, .to_sun_z = 0.49, .diffuse = tiny_softness, .expected = .{ 0, 0, 0, 255 } },
+        .{ .settings = direct, .normal_index = exact_up_index, .to_sun_z = 0.5, .diffuse = tiny_softness, .expected = .{ 148, 132, 119, 255 } },
+        .{ .settings = direct, .normal_index = exact_up_index, .to_sun_z = 0.51, .diffuse = tiny_softness, .expected = .{ 148, 132, 119, 255 } },
         .{ .color_index = 2, .settings = direct, .to_sun_z = 0.4, .diffuse = toon, .expected = .{ 53, 40, 30, 255 } },
         .{ .color_index = 3, .settings = direct, .to_sun_z = 0.4, .diffuse = toon, .expected = .{ 0, 0, 0, 255 } },
         .{ .variant = .release, .to_sun_z = 0.4, .diffuse = toon, .expected = .{ 169, 132, 106, 255 } },
@@ -224,7 +236,7 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
         gctx.queue.writeBuffer(uniforms, offset, GPU_FinalPassUniform, &.{uniform});
         const entries = [_]wgpu.BindGroupEntry{
             .{ .binding = 0, .texture_view = view, .size = 0 },
-            .{ .binding = 1, .texture_view = normal_views[probe.normal_index], .size = 0 },
+            .{ .binding = 1, .texture_view = if (probe.normal_index == exact_up_index) exact_up_view else normal_views[probe.normal_index], .size = 0 },
             .{ .binding = 2, .texture_view = occlusion_view, .size = 0 },
             .{ .binding = 3, .sampler = sampler, .size = 0 },
             .{ .binding = 4, .buffer = uniforms, .offset = offset, .size = @sizeOf(GPU_FinalPassUniform) },
