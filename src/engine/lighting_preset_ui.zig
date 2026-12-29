@@ -3,18 +3,22 @@ const zgui = @import("zgui");
 const Engine = @import("engine.zig").Engine;
 const lighting_preset = @import("lighting_preset.zig");
 const preset_store = @import("preset_store.zig");
+const Selection = preset_store.Selection;
 const Store = preset_store.Store;
 
 const Name = [preset_store.max_name_len:0]u8;
-const PendingSave = struct {
-    name: Name,
-    preset: lighting_preset.Preset,
-};
+
+fn selectionName(selection: Selection) []const u8 {
+    return switch (selection) {
+        .builtin => |builtin| builtin.label(),
+        .named => |name| name,
+    };
+}
 
 pub const State = struct {
     name: Name = @splat(0),
     saved_names: ?[][]u8 = null,
-    pending: ?PendingSave = null,
+    pending_name: ?Name = null,
     status_buffer: [224]u8 = undefined,
     status_len: usize = 0,
 
@@ -36,36 +40,62 @@ pub const State = struct {
             state.status("Could not apply {s} ({s}).", .{ name, @errorName(err) });
             return false;
         };
-        state.status("Applied {s}.", .{name});
         return true;
     }
 
-    fn load(state: *State, engine: *Engine, store: Store, name: []const u8) void {
+    fn load(state: *State, engine: *Engine, store: Store, name: []const u8) bool {
         const preset = store.load(engine.allocator, name) catch |err| {
             state.status("Could not load {s} ({s}).", .{ name, @errorName(err) });
+            return false;
+        };
+        if (!state.apply(engine, name, preset)) return false;
+        state.pending_name = null;
+        @memset(&state.name, 0);
+        @memcpy(state.name[0..name.len], name);
+        return true;
+    }
+
+    fn remember(state: *State, store: ?Store, selection: Selection, action: []const u8) void {
+        const name = selectionName(selection);
+        const available = store orelse {
+            state.status("{s} {s}. Could not remember the selection.", .{ action, name });
             return;
         };
-        if (state.apply(engine, name, preset)) {
-            state.pending = null;
-            @memset(&state.name, 0);
-            @memcpy(state.name[0..name.len], name);
+        available.saveSelection(selection) catch |err| {
+            state.status("{s} {s}. Could not remember the selection ({s}).", .{ action, name, @errorName(err) });
+            return;
+        };
+        state.status("{s} {s}.", .{ action, name });
+    }
+
+    pub fn restore(state: *State, engine: *Engine, store: Store) void {
+        const selection = (store.loadSelection(engine.allocator) catch |err| {
+            state.status("Could not read the last lighting preset ({s}).", .{@errorName(err)});
+            std.log.warn("{s}", .{state.status_buffer[0..state.status_len]});
+            return;
+        }) orelse return;
+        defer selection.deinit(engine.allocator);
+        const restored = switch (selection) {
+            .builtin => |builtin| state.apply(engine, builtin.label(), builtin.preset()),
+            .named => |name| state.load(engine, store, name),
+        };
+        if (restored) {
+            state.status("Restored {s}.", .{selectionName(selection)});
+        } else {
+            std.log.warn("{s}", .{state.status_buffer[0..state.status_len]});
         }
     }
 
-    fn requestSave(state: *State, engine: *Engine, store: Store) void {
+    fn save(state: *State, engine: *Engine, store: Store, requested_name: Name, overwrite: bool) void {
         const preset = engine.captureLightingPreset() catch |err| {
             state.status("Could not capture lighting ({s}).", .{@errorName(err)});
             return;
         };
-        state.save(store, .{ .name = state.name, .preset = preset }, false);
-    }
-
-    fn save(state: *State, store: Store, request: PendingSave, overwrite: bool) void {
-        const name = std.mem.sliceTo(&request.name, 0);
-        store.save(name, request.preset, overwrite) catch |err| {
+        const name = std.mem.sliceTo(&requested_name, 0);
+        store.save(name, preset, overwrite) catch |err| {
             switch (err) {
                 error.PathAlreadyExists => if (!overwrite) {
-                    state.pending = request;
+                    state.pending_name = requested_name;
                     state.status_len = 0;
                     return;
                 },
@@ -78,7 +108,7 @@ pub const State = struct {
             state.status("Could not save {s} ({s}).", .{ name, @errorName(err) });
             return;
         };
-        state.status("Saved {s}.", .{name});
+        state.remember(store, .{ .named = name }, "Saved");
     }
 
     fn drawSavedList(state: *State, engine: *Engine, store: Store) void {
@@ -106,7 +136,8 @@ pub const State = struct {
         for (names) |name| {
             var label: Name = @splat(0);
             @memcpy(label[0..name.len], name);
-            if (zgui.selectable(label[0..name.len :0], .{})) state.load(engine, store, name);
+            if (zgui.selectable(label[0..name.len :0], .{}) and state.load(engine, store, name))
+                state.remember(store, .{ .named = name }, "Applied");
         }
     }
 
@@ -114,10 +145,12 @@ pub const State = struct {
         if (!zgui.collapsingHeader("Presets", .{ .default_open = true })) return;
         const scale = zgui.getStyle().font_scale_dpi;
         const split_buttons = zgui.io.getDisplaySize()[0] < 330 * scale;
+        const store: ?Store = if (directory) |dir| .init(engine.io, dir) else null;
         for (std.enums.values(lighting_preset.Builtin), 0..) |builtin, i| {
             if (i != 0 and !(split_buttons and i == 2)) zgui.sameLine(.{});
-            if (zgui.button(builtin.label(), .{})) {
-                if (state.apply(engine, builtin.label(), builtin.preset())) state.pending = null;
+            if (zgui.button(builtin.label(), .{}) and state.apply(engine, builtin.label(), builtin.preset())) {
+                state.pending_name = null;
+                state.remember(store, .{ .builtin = builtin }, "Applied");
             }
             switch (builtin) {
                 .natural => zgui.setItemTooltip("Restore default lighting and grading.", .{}),
@@ -127,35 +160,35 @@ pub const State = struct {
             }
         }
 
-        const dir = directory orelse {
+        if (store) |available| {
+            state.drawSavedList(engine, available);
+            zgui.setNextItemWidth(@min(item_width, 155 * scale));
+            if (zgui.inputTextWithHint("##LightingPresetName", .{ .hint = "Preset name", .buf = &state.name }) and state.pending_name != null) {
+                state.pending_name = null;
+                state.status_len = 0;
+            }
+            zgui.sameLine(.{});
+            if (zgui.button("Save preset", .{})) {
+                state.pending_name = null;
+                state.save(engine, available, state.name, false);
+            }
+        } else {
             zgui.textUnformatted("Cannot access the launch directory.");
-            return;
-        };
-        const store = Store.init(engine.io, dir);
-        state.drawSavedList(engine, store);
-        zgui.setNextItemWidth(@min(item_width, 155 * scale));
-        if (zgui.inputTextWithHint("##LightingPresetName", .{ .hint = "Preset name", .buf = &state.name }) and state.pending != null) {
-            state.pending = null;
-            state.status_len = 0;
-        }
-        zgui.sameLine(.{});
-        if (zgui.button("Save preset", .{})) {
-            state.pending = null;
-            state.requestSave(engine, store);
         }
 
         zgui.pushTextWrapPos(zgui.getCursorPosX() + @min(272 * scale, item_width + 68 * scale));
         defer zgui.popTextWrapPos();
         if (state.status_len != 0) zgui.textWrapped("{s}", .{state.status_buffer[0..state.status_len]});
-        if (state.pending) |request| {
-            zgui.textWrapped("Replace the saved preset {s}?", .{std.mem.sliceTo(&request.name, 0)});
+        if (state.pending_name) |name| {
+            const available = store orelse return;
+            zgui.textWrapped("Replace the saved preset {s}?", .{std.mem.sliceTo(&name, 0)});
             if (zgui.button("Overwrite", .{})) {
-                state.pending = null;
-                state.save(store, request, true);
+                state.pending_name = null;
+                state.save(engine, available, name, true);
             }
             zgui.sameLine(.{});
             if (zgui.button("Cancel##OverwritePreset", .{})) {
-                state.pending = null;
+                state.pending_name = null;
                 state.status("Save cancelled.", .{});
             }
         }
@@ -180,7 +213,7 @@ const PresetUiTest = struct {
         if (zgui.begin("Preset controls test", .{ .flags = .{ .no_title_bar = true } })) {
             fixture.origin = zgui.getCursorScreenPos();
             fixture.state.draw(fixture.engine, fixture.directory, item_width);
-            if (fixture.state.pending != null) {
+            if (fixture.state.pending_name != null) {
                 const min = zgui.getItemRectMin();
                 const max = zgui.getItemRectMax();
                 fixture.cancel = .{ (min[0] + max[0]) / 2, (min[1] + max[1]) / 2 };
@@ -204,6 +237,12 @@ const PresetUiTest = struct {
         };
     }
 };
+
+fn expectSelection(store: Store, expected: Selection) !void {
+    const selection = (try store.loadSelection(std.testing.allocator)) orelse return error.NoSelection;
+    defer selection.deinit(std.testing.allocator);
+    try std.testing.expectEqualDeep(expected, selection);
+}
 
 test "preset widgets apply a look, save and browse it, and require overwrite confirmation" {
     zgui.init(std.testing.allocator);
@@ -239,6 +278,7 @@ test "preset widgets apply a look, save and browse it, and require overwrite con
     fixture.click(cozy_button);
     try std.testing.expectEqualDeep(cozy, try engine.captureLightingPreset());
     try std.testing.expectEqual(.final, engine.state.lighting_view);
+    try expectSelection(store, .{ .builtin = .cozy });
 
     const name_field = fixture.row(3, 25);
     fixture.click(name_field);
@@ -248,25 +288,89 @@ test "preset widgets apply a look, save and browse it, and require overwrite con
     const save_button = fixture.row(3, 155 + zgui.getStyle().item_spacing[0] + 22);
     fixture.click(save_button);
     try std.testing.expectEqualDeep(cozy, try store.load(engine.allocator, "Field"));
+    try expectSelection(store, .{ .named = "Field" });
 
     fixture.click(natural_button);
     try std.testing.expectEqualDeep(natural, try engine.captureLightingPreset());
+    try expectSelection(store, .{ .builtin = .natural });
     const load_list = fixture.row(2, 26);
     fixture.click(load_list);
     try std.testing.expectEqualStrings("Field", fixture.state.saved_names.?[0]);
     fixture.click(.{ load_list[0], load_list[1] + zgui.getFrameHeightWithSpacing() });
     try std.testing.expectEqualDeep(cozy, try engine.captureLightingPreset());
+    try expectSelection(store, .{ .named = "Field" });
 
     fixture.click(natural_button);
     fixture.click(save_button);
-    try std.testing.expect(fixture.state.pending != null);
+    try std.testing.expect(fixture.state.pending_name != null);
     try std.testing.expectEqualDeep(cozy, try store.load(engine.allocator, "Field"));
+    try expectSelection(store, .{ .builtin = .natural });
     fixture.click(fixture.cancel);
-    try std.testing.expect(fixture.state.pending == null);
+    try std.testing.expect(fixture.state.pending_name == null);
     try std.testing.expectEqualDeep(cozy, try store.load(engine.allocator, "Field"));
+    engine.color_grading.temperature = 0.5;
     fixture.click(save_button);
-    try std.testing.expect(fixture.state.pending != null);
+    try std.testing.expect(fixture.state.pending_name != null);
+    engine.exposure_ev = 1.25;
+    engine.resetColorGrading();
+    const current = try engine.captureLightingPreset();
     fixture.click(fixture.overwrite);
-    try std.testing.expect(fixture.state.pending == null);
-    try std.testing.expectEqualDeep(natural, try store.load(engine.allocator, "Field"));
+    try std.testing.expect(fixture.state.pending_name == null);
+    try std.testing.expectEqualDeep(current, try store.load(engine.allocator, "Field"));
+    try expectSelection(store, .{ .named = "Field" });
+
+    fixture.click(save_button);
+    try std.testing.expect(fixture.state.pending_name != null);
+    engine.exposure_ev = 7;
+    fixture.click(fixture.overwrite);
+    try std.testing.expect(fixture.state.pending_name == null);
+    try std.testing.expectEqualStrings("Could not capture lighting (InvalidPreset).", fixture.state.status_buffer[0..fixture.state.status_len]);
+    try std.testing.expectEqualDeep(current, try store.load(engine.allocator, "Field"));
+}
+
+test "startup restores the last built-in or named preset in Debug" {
+    const Builtin = lighting_preset.Builtin;
+    var scene: @import("scene.zig").Scene = undefined;
+    scene.directional_light = .init(@import("light.zig").default_directional_light);
+    scene.ambient_light = .{};
+    var engine: Engine = undefined;
+    engine.active_scene = &scene;
+    engine.state = .{};
+    engine.exposure_ev = 0;
+    engine.color_grading = .defaults;
+
+    if (@import("builtin").mode != .debug) {
+        engine.restoreLightingPreset();
+        try std.testing.expectEqualDeep(Builtin.natural.preset(), try engine.captureLightingPreset());
+        return;
+    }
+
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
+    engine.io = std.testing.io;
+    engine.allocator = std.testing.allocator;
+    engine.lighting_preset_dir = temp.dir;
+    engine.lighting_presets = .{};
+    const store = Store.init(engine.io, temp.dir);
+
+    engine.restoreLightingPreset();
+    try std.testing.expectEqual(null, try store.loadSelection(engine.allocator));
+    try std.testing.expectEqualDeep(Builtin.natural.preset(), try engine.captureLightingPreset());
+    try store.saveSelection(.{ .builtin = .stylized });
+    engine.restoreLightingPreset();
+    try std.testing.expectEqualDeep(Builtin.stylized.preset(), try engine.captureLightingPreset());
+
+    const saved = Builtin.cozy.preset();
+    try store.save("Field", saved, false);
+    try store.saveSelection(.{ .named = "Field" });
+    engine.restoreLightingPreset();
+    try std.testing.expectEqualDeep(saved, try engine.captureLightingPreset());
+
+    try engine.applyLightingPreset(Builtin.natural.preset());
+    try store.saveSelection(.{ .named = "Missing look" });
+    engine.restoreLightingPreset();
+    try std.testing.expectEqualDeep(Builtin.natural.preset(), try engine.captureLightingPreset());
+    try expectSelection(store, .{ .named = "Missing look" });
+    const state = &engine.lighting_presets;
+    try std.testing.expectEqualStrings("Could not load Missing look (FileNotFound).", state.status_buffer[0..state.status_len]);
 }

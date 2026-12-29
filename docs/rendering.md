@@ -467,7 +467,7 @@ Unlit surfaces appear black in the normal, CSM, direct, and ambient views. Albed
 
 ### Lighting presets
 
-Both apps start with the Natural look. In a debug build, press F3 and expand **Lighting** to try the four starting points in **Presets**.
+In a debug build of either app, press F3 and expand **Lighting** to try the four starting points in **Presets**.
 
 | Preset | Look |
 | --- | --- |
@@ -476,7 +476,9 @@ Both apps start with the Natural look. In a debug build, press F3 and expand **L
 | Stylized | Cool light with violet shadows, soft three-band Toon transitions, and AgX. |
 | Graphic | Sharp two-band Toon transitions, punchy colors, and ACES. |
 
-To save the current look, enter a **Preset name** and click **Save preset**. If the name exists, **Overwrite** replaces it and **Cancel** keeps the saved version. Pick a name in **Load saved preset** to apply it. Both apps share the `lighting-presets/` folder under the working directory you launched them from. A preset holds the sun direction, color, intensity and diffuse response, both ambient colors and intensities, SSAO enablement, strength and blur, exposure, tone mapper, and all grading controls. Applying it selects **Final** and leaves the camera and shadow cascade setup in place. Failed loads keep your current look. [Preset definitions](../src/engine/lighting_preset.zig)
+To save the current look, enter a **Preset name** and click **Save preset**. If the name exists, **Overwrite** saves the settings at confirmation time and **Cancel** keeps the previous version. Pick a name in **Load saved preset** to apply it. A preset holds the sun direction, color, intensity and diffuse response, both ambient colors and intensities, SSAO enablement, strength and blur, exposure, tone mapper, and all grading controls. Applying it selects **Final** and leaves the camera and shadow cascade setup in place. Failed loads keep your current look. [Preset definitions](../src/engine/lighting_preset.zig)
+
+Both apps share the `lighting-presets/` folder under the working directory you launched them from. Debug builds remember the last successful built-in selection, named load, or save. Selecting **Natural** resets the full look and makes it the startup selection. Slider edits and the separate panel resets stay in the current session until you save them. If a remembered selection is missing or invalid, startup uses Natural. Release builds start with Natural and use Khronos PBR Neutral.
 
 ## Color grading
 

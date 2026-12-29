@@ -412,6 +412,28 @@ const DiagnosticPanelTest = struct {
     grading_enabled_center: [2]f32 = undefined,
     grading_reset_center: [2]f32 = undefined,
 
+    fn init(fixture: *DiagnosticPanelTest, directory: ?std.Io.Dir) void {
+        fixture.engine.debug_panels_interactive = false;
+        fixture.engine.lighting_window_y = null;
+        fixture.engine.color_grading_window_y = null;
+        fixture.engine.io = std.testing.io;
+        fixture.engine.allocator = std.testing.allocator;
+        fixture.engine.active_scene = &fixture.scene;
+        fixture.engine.state = .{};
+        fixture.engine.exposure_ev = 0;
+        fixture.engine.color_grading = .defaults;
+        fixture.scene.directional_light = .init(@import("light.zig").default_directional_light);
+        fixture.scene.ambient_light = .{};
+        if (@import("builtin").mode == .debug) {
+            fixture.engine.lighting_presets = .{};
+            fixture.engine.lighting_preset_dir = directory;
+        }
+    }
+
+    fn deinit(fixture: *DiagnosticPanelTest) void {
+        if (@import("builtin").mode == .debug) fixture.engine.lighting_presets.deinit(fixture.engine.allocator);
+    }
+
     fn frame(fixture: *DiagnosticPanelTest, mouse: [2]f32, down: bool) [std.enums.values(DiagnosticPanel).len]Window {
         zgui.io.addMousePositionEvent(mouse[0], mouse[1]);
         zgui.io.addMouseButtonEvent(.left, down);
@@ -471,22 +493,13 @@ test "diagnostic panels drag and collapse independently in logical mouse units o
     var dpi = DpiScaling.init();
     dpi.update(layoutScale(.{ 2, 2 }, .{ 1280, 820 }, .{ 2560, 1640 }));
 
+    var temp = std.testing.tmpDir(.{});
+    defer temp.cleanup();
     var fixture: DiagnosticPanelTest = .{};
-    fixture.engine.debug_panels_interactive = false;
-    if (@import("builtin").mode == .debug) {
-        fixture.engine.lighting_presets = .{};
-        fixture.engine.lighting_preset_dir = .cwd();
-    }
-    fixture.engine.io = std.testing.io;
-    fixture.engine.lighting_window_y = null;
-    fixture.engine.color_grading_window_y = null;
-    fixture.engine.active_scene = &fixture.scene;
-    fixture.engine.state = .{};
-    fixture.engine.exposure_ev = 0;
+    fixture.init(temp.dir);
+    defer fixture.deinit();
     const grading: @import("color_grading.zig").ColorGrading = .{ .tint = 0.3, .vibrance = 0.15 };
     fixture.engine.color_grading = grading;
-    fixture.scene.directional_light = .init(@import("light.zig").default_directional_light);
-    fixture.scene.ambient_light = .{};
     _ = fixture.frame(.{ 0, 0 }, false);
     const initial = fixture.frame(.{ 0, 0 }, false);
     try std.testing.expect(!initial[0].collapsed and initial[1].collapsed);
@@ -571,9 +584,9 @@ test "color grading panel moves independently and bypass and reset preserve ligh
     dpi.update(.{ 1, 1 });
 
     var fixture: DiagnosticPanelTest = .{};
+    fixture.init(null);
+    defer fixture.deinit();
     fixture.engine.debug_panels_interactive = true;
-    fixture.engine.lighting_window_y = null;
-    fixture.engine.color_grading_window_y = null;
     fixture.engine.exposure_ev = 1.5;
     fixture.engine.state = .{ .tone_mapper = .agx, .ssao_enabled = false, .ssao_strength = 0.72 };
     const lighting = fixture.engine.state;

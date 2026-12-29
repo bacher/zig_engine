@@ -218,6 +218,7 @@ test "preset capture restores every appearance control without replacing the sce
     try std.testing.expectEqualDeep(Builtin.natural.preset(), try engine.captureLightingPreset());
 
     var preset = Builtin.stylized.preset();
+    if (@import("builtin").mode != .debug) preset.tone_mapper = .pbr_neutral;
     preset.ssao_enabled = false;
     preset.ssao_blur_enabled = false;
     preset.ambient.sky_intensity = 2;
@@ -239,6 +240,15 @@ test "preset capture restores every appearance control without replacing the sce
     try std.testing.expectError(error.InvalidPreset, engine.applyLightingPreset(malformed));
     try std.testing.expectEqual(.ambient, engine.state.lighting_view);
     try std.testing.expectEqualDeep(preset, try engine.captureLightingPreset());
+
+    if (@import("builtin").mode != .debug) {
+        engine.state.tone_mapper = .agx;
+        try std.testing.expectEqualDeep(preset, try engine.captureLightingPreset());
+        try std.testing.expectError(error.UnsupportedToneMapper, engine.applyLightingPreset(Builtin.stylized.preset()));
+        try std.testing.expectError(error.UnsupportedToneMapper, engine.applyLightingPreset(Builtin.graphic.preset()));
+        try std.testing.expectEqual(.ambient, engine.state.lighting_view);
+        try std.testing.expectEqualDeep(preset, try engine.captureLightingPreset());
+    }
 
     scene.directional_light = null;
     try std.testing.expectError(error.NoSun, engine.applyLightingPreset(Builtin.natural.preset()));

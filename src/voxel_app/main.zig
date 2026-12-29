@@ -4742,6 +4742,7 @@ pub fn main(init: std.process.Init) !void {
     // -- Light --
 
     try scene.addDirectionalLight(@import("engine").default_directional_light);
+    engine.restoreLightingPreset();
 
     // -- ZGui --
 

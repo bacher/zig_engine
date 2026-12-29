@@ -9,9 +9,23 @@ pub const max_name_len = 64;
 const extension = ".zon";
 const max_file_size = 4 * 1024;
 const format_version = 1;
+const selection_filename = ".last-selected";
+const max_selection_size = 256;
+const selection_version = 1;
 
 const Header = struct { version: u32 };
 const Version1 = struct { version: u32, preset: RequiredFields(Preset) };
+const SelectionFile = struct { version: u32, selection: Selection };
+
+pub const Selection = union(enum) {
+    builtin: lighting_preset.Builtin,
+    named: []const u8,
+
+    /// Frees a selection returned by Store.loadSelection.
+    pub fn deinit(self: Selection, allocator: Allocator) void {
+        if (self == .named) allocator.free(self.named);
+    }
+};
 
 pub const Store = struct {
     io: Io,
@@ -63,20 +77,8 @@ pub const Store = struct {
         const dir = try self.root.openDir(self.io, directory_name, .{ .follow_symlinks = false });
         defer dir.close(self.io);
 
-        const stat = try dir.statFile(self.io, path, .{ .follow_symlinks = false });
-        if (stat.kind != .file) return error.InvalidPresetFile;
-        if (stat.size > max_file_size) return error.PresetTooLarge;
-        const file = try dir.openFile(self.io, path, .{ .allow_directory = false, .follow_symlinks = false });
-        defer file.close(self.io);
-
-        // Read one extra byte to detect growth after stat and leave room for the ZON sentinel.
         var contents: [max_file_size + 1]u8 = undefined;
-        var reader = file.reader(self.io, &.{});
-        const len = reader.interface.readSliceShort(&contents) catch return reader.err orelse error.ReadFailed;
-        if (len > max_file_size) return error.PresetTooLarge;
-        contents[len] = 0;
-        const source = contents[0..len :0];
-        try validateSyntaxLimits(source);
+        const source = try readDocument(self.io, dir, path, &contents);
 
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
@@ -108,8 +110,52 @@ pub const Store = struct {
         try preset.validate();
 
         var contents: [max_file_size]u8 = undefined;
-        var writer = Io.Writer.fixed(&contents);
         const document: Version1 = .{ .version = format_version, .preset = copyFields(RequiredFields(Preset), preset) };
+        try self.saveDocument(path, document, &contents, overwrite);
+    }
+
+    /// Returns null if the user has no remembered selection.
+    /// The caller owns a named result and releases it with Selection.deinit.
+    pub fn loadSelection(self: Store, allocator: Allocator) !?Selection {
+        const dir = self.root.openDir(self.io, directory_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+        defer dir.close(self.io);
+        var contents: [max_selection_size + 1]u8 = undefined;
+        const source = readDocument(self.io, dir, selection_filename, &contents) catch |err| switch (err) {
+            error.FileNotFound => return null,
+            else => return err,
+        };
+
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        var diagnostics: std.zon.parse.Diagnostics = undefined;
+        const document = try std.zon.parse.fromSlice(SelectionFile, .{
+            .gpa = allocator,
+            .arena = arena.allocator(),
+            .source = source,
+            .diagnostics = &diagnostics,
+        });
+        if (document.version != selection_version) return error.UnsupportedVersion;
+        return switch (document.selection) {
+            .builtin => |builtin| .{ .builtin = builtin },
+            .named => |name| named: {
+                try validateName(name);
+                break :named .{ .named = try allocator.dupe(u8, name) };
+            },
+        };
+    }
+
+    pub fn saveSelection(self: Store, selection: Selection) !void {
+        if (selection == .named) try validateName(selection.named);
+        var contents: [max_selection_size]u8 = undefined;
+        const document: SelectionFile = .{ .version = selection_version, .selection = selection };
+        try self.saveDocument(selection_filename, document, &contents, true);
+    }
+
+    fn saveDocument(self: Store, path: []const u8, document: anytype, contents: []u8, overwrite: bool) !void {
+        var writer = Io.Writer.fixed(contents);
         std.zon.stringify.serialize(document, .{}, &writer) catch return error.PresetTooLarge;
         writer.writeByte('\n') catch return error.PresetTooLarge;
 
@@ -134,6 +180,23 @@ pub const Store = struct {
         if (overwrite) try file.replace(self.io) else try file.link(self.io);
     }
 };
+
+fn readDocument(io: Io, dir: Io.Dir, path: []const u8, buffer: []u8) ![:0]const u8 {
+    // Read one extra byte to detect growth after stat and leave room for the ZON sentinel.
+    const limit = buffer.len - 1;
+    const stat = try dir.statFile(io, path, .{ .follow_symlinks = false });
+    if (stat.kind != .file) return error.InvalidPresetFile;
+    if (stat.size > limit) return error.PresetTooLarge;
+    const file = try dir.openFile(io, path, .{ .allow_directory = false, .follow_symlinks = false });
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    const len = reader.interface.readSliceShort(buffer) catch return reader.err orelse error.ReadFailed;
+    if (len > limit) return error.PresetTooLarge;
+    buffer[len] = 0;
+    const source = buffer[0..len :0];
+    try validateSyntaxLimits(source);
+    return source;
+}
 
 pub fn validateName(name: []const u8) error{InvalidName}!void {
     if (name.len == 0 or name.len > max_name_len) return error.InvalidName;
@@ -279,6 +342,68 @@ test "preset store rejects unsafe names" {
     }) |name| try std.testing.expectError(error.InvalidName, validateName(name));
     try validateName(&longest);
     try validateName("Тёплый свет-2");
+}
+
+test "preset store remembers built-in and named selections" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const store = Store.init(io, temporary.dir);
+    try std.testing.expect((try store.loadSelection(allocator)) == null);
+
+    const cozy = lighting_preset.Builtin.cozy.preset();
+    const preset_name = "СветТениСветТениСветТениСветТени";
+    try std.testing.expectEqual(max_name_len, preset_name.len);
+    try store.save(preset_name, cozy, false);
+    try std.testing.expect((try store.loadSelection(allocator)) == null);
+
+    try store.saveSelection(.{ .builtin = .stylized });
+    const builtin = (try store.loadSelection(allocator)).?;
+    defer builtin.deinit(allocator);
+    try std.testing.expectEqual(lighting_preset.Builtin.stylized, builtin.builtin);
+
+    try store.saveSelection(.{ .named = preset_name });
+    try std.testing.expectError(error.InvalidName, store.saveSelection(.{ .named = "../saves" }));
+    const named = (try store.loadSelection(allocator)).?;
+    defer named.deinit(allocator);
+    try std.testing.expectEqualStrings(preset_name, named.named);
+    try std.testing.expectEqualDeep(cozy, try store.load(allocator, named.named));
+
+    const names = try store.list(allocator);
+    defer {
+        for (names) |name| allocator.free(name);
+        allocator.free(names);
+    }
+    try std.testing.expectEqual(1, names.len);
+    try std.testing.expectEqualStrings(named.named, names[0]);
+}
+
+test "preset store rejects a malformed remembered selection" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var temporary = std.testing.tmpDir(.{});
+    defer temporary.cleanup();
+    const store = Store.init(io, temporary.dir);
+    try store.saveSelection(.{ .builtin = .natural });
+    const dir = try temporary.dir.openDir(io, directory_name, .{});
+    defer dir.close(io);
+
+    try dir.writeFile(io, .{ .sub_path = selection_filename, .data = ".{ .version = 1" });
+    try std.testing.expectError(error.ParseZon, store.loadSelection(allocator));
+    try dir.writeFile(io, .{
+        .sub_path = selection_filename,
+        .data = ".{ .version = 1, .selection = .{ .named = \"../saves\" } }",
+    });
+    try std.testing.expectError(error.InvalidName, store.loadSelection(allocator));
+    try dir.writeFile(io, .{
+        .sub_path = selection_filename,
+        .data = ".{ .version = 2, .selection = .{ .builtin = .natural } }",
+    });
+    try std.testing.expectError(error.UnsupportedVersion, store.loadSelection(allocator));
+    const too_large: [max_selection_size + 1]u8 = @splat(' ');
+    try dir.writeFile(io, .{ .sub_path = selection_filename, .data = &too_large });
+    try std.testing.expectError(error.PresetTooLarge, store.loadSelection(allocator));
 }
 
 test "preset store does not follow or replace a file symlink" {
