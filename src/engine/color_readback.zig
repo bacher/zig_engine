@@ -5,6 +5,7 @@ const wgpu = zgpu.wgpu;
 const zstbi = @import("zstbi");
 const zmath = @import("zmath");
 const light = @import("light.zig");
+const ColorGrading = @import("color_grading.zig").ColorGrading;
 const load = @import("load_texture.zig");
 const callbacks = @import("world_coordinate_readback.zig");
 const screen_quad = @import("pipelines/screen_quad_pipeline.zig");
@@ -31,6 +32,9 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
         .{ 0.18, 0.27, 0.45, 0.4 },
         .{ 0.18, 0.27, 0.45, 0 },
         .{ 4, 1.5, 0.3, 1 },
+        .{ 0.4375, 0.4375, 0.4375, 0.6 },
+        .{ 0.125, 0.125, 0.125, 0.6 },
+        .{ 0.625, 0.625, 0.625, 0.6 },
     };
     const color_format = @import("pipelines/_first_pass_color_targets.zig").COLOR_OUTPUT_FORMAT;
     const color = makeSampleArray(device, gctx.queue, color_format, [4]f16, &albedo_samples);
@@ -126,6 +130,7 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
         ssao_strength: f32 = 1,
         to_sun_z: f32 = 1,
         diffuse: light.DirectionalDiffuse = .{},
+        grading: ColorGrading = .{},
         variant: Variant = .debug,
         expected: Pixel,
     };
@@ -133,6 +138,8 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
     const toon: light.DirectionalDiffuse = .{ .model = .toon, .lower_threshold = 0.25, .upper_threshold = 0.7 };
     const smooth_toon: light.DirectionalDiffuse = .{ .model = .smooth_toon, .lower_threshold = 0.25, .upper_threshold = 0.7, .softness = 0.1 };
     const tiny_softness: light.DirectionalDiffuse = .{ .model = .smooth_toon, .bands = .two, .lower_threshold = 0.5, .softness = 1e-9 };
+    const split: ColorGrading.SplitToning = .{ .shadows = .{ 0.05, 0.1, 0.9 }, .highlights = .{ 0.95, 0.32, 0.05 }, .strength = 0.6 };
+    const strong_grade: ColorGrading = .{ .temperature = 0.8, .tint = -0.6, .contrast = 1.4, .saturation = 0, .vibrance = 0.5, .split_toning = split };
     // Expected BGRA values from the hemisphere and diffuse equations followed
     // by the reference PBR Neutral curve and the sRGB transfer function.
     const probes = [_]Probe{
@@ -192,6 +199,42 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
         .{ .variant = .release, .to_sun_z = 0.4, .diffuse = toon, .expected = .{ 169, 132, 106, 255 } },
         .{ .variant = .release, .to_sun_z = 0.4, .diffuse = .{ .model = .toon, .strength = 0 }, .expected = .{ 163, 124, 98, 255 } },
         .{ .variant = .release, .color_index = 2, .settings = .{ .ssao_blur_enabled = false }, .to_sun_z = 0.4, .diffuse = .{ .model = .wrap, .wrap = 0.5, .strength = 0.5 }, .expected = .{ 112, 81, 57, 255 } },
+
+        // White balance shifts HDR color before the nonlinear shoulder.
+        .{ .color_index = 4, .exposure_ev = -1, .grading = .{ .temperature = -0.75, .tint = 0.4 }, .expected = .{ 144, 189, 252, 255 } },
+        // Contrast, saturation and vibrance act on tone-mapped linear RGB.
+        .{ .grading = .{ .contrast = 1.6 }, .expected = .{ 231, 183, 150, 255 } },
+        .{ .variant = .release, .grading = .{ .saturation = 0 }, .expected = .{ 161, 161, 161, 255 } },
+        .{ .grading = .{ .vibrance = 1 }, .expected = .{ 213, 164, 127, 255 } },
+        .{ .grading = .{ .vibrance = -1 }, .expected = .{ 183, 162, 149, 255 } },
+        .{ .exposure_ev = 1, .settings = .{ .ssao_enabled = false, .tone_mapper = .agx }, .grading = .{ .saturation = 0 }, .expected = .{ 193, 193, 193, 255 } },
+        .{ .color_index = 4, .exposure_ev = -2, .settings = .{ .ssao_enabled = false, .tone_mapper = .aces }, .grading = .{
+            .temperature = 0.25,
+            .tint = -0.4,
+            .contrast = 0.8,
+            .saturation = 0.7,
+            .vibrance = 0.25,
+            .split_toning = .{ .shadows = split.shadows, .highlights = split.highlights, .strength = split.strength, .balance = 0.35 },
+        }, .expected = .{ 57, 188, 251, 255 } },
+        // Unlit scene surfaces receive split toning and keep source alpha.
+        .{ .color_index = 5, .normal_index = 4, .grading = .{ .split_toning = .{ .shadows = split.shadows, .highlights = split.highlights, .strength = split.strength, .balance = -0.7 } }, .expected = .{ 225, 165, 160, 153 } },
+        .{ .color_index = 5, .normal_index = 4, .grading = .{ .split_toning = .{ .shadows = split.shadows, .highlights = split.highlights, .strength = split.strength, .balance = 0.7 } }, .expected = .{ 128, 158, 210, 153 } },
+        .{ .color_index = 6, .normal_index = 4, .grading = .{ .split_toning = split }, .expected = .{ 112, 80, 77, 153 } },
+        .{ .color_index = 7, .normal_index = 4, .grading = .{ .split_toning = split }, .expected = .{ 170, 192, 236, 153 } },
+        .{ .color_index = 4, .grading = .{
+            .enabled = false,
+            .temperature = strong_grade.temperature,
+            .contrast = strong_grade.contrast,
+            .split_toning = strong_grade.split_toning,
+        }, .expected = .{ 184, 208, 254, 255 } },
+        // Inject a live grade even in diagnostics to verify their shader bypass.
+        .{ .color_index = 0, .normal_index = 0, .grading = strong_grade, .expected = .{ 255, 10, 118, 102 } },
+        .{ .settings = .{ .lighting_view = .albedo }, .grading = strong_grade, .expected = .{ 179, 142, 118, 255 } },
+        .{ .settings = .{ .lighting_view = .normal }, .grading = strong_grade, .expected = .{ 255, 128, 128, 255 } },
+        .{ .color_index = 2, .settings = .{ .lighting_view = .shadow_visibility }, .grading = strong_grade, .expected = .{ 102, 102, 102, 255 } },
+        .{ .settings = .{ .ssao_blur_enabled = false, .lighting_view = .ambient_occlusion }, .grading = strong_grade, .expected = .{ 128, 128, 128, 255 } },
+        .{ .color_index = 2, .settings = .{ .lighting_view = .direct }, .grading = strong_grade, .expected = .{ 87, 74, 63, 255 } },
+        .{ .settings = .{ .ssao_blur_enabled = false, .lighting_view = .ambient }, .grading = strong_grade, .expected = .{ 92, 56, 22, 255 } },
     };
     const frame_count = probes.len + 3 + faces.len;
     const bytes = frame_count * offset_alignment;
@@ -226,6 +269,7 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
             .settings = probe.settings,
             .exposure_ev = probe.exposure_ev,
             .ssao_strength = probe.ssao_strength,
+            .grading = .init(probe.grading),
         };
         uniform.setLighting(zmath.identity(), .{
             .direction = .{ -@sqrt(1 - probe.to_sun_z * probe.to_sun_z), 0, -probe.to_sun_z, 0 },

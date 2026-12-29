@@ -33,8 +33,8 @@ pub const GPU_Uniform = extern struct {
     clip_from_block: GPU_Mat,
     view_from_block: GPU_Mat,
     material: [2]u32,
-    exposure_ev: f32 = 0,
-    tone_mapper: u32 = 0,
+    _padding: [2]u32 = @splat(0),
+    display: GPU_DisplaySettings = .{},
 
     pub fn init(projection: zmath.Mat, block: BlockType, fill_level: u4, pose: Pose) GPU_Uniform {
         const view = pose.viewFromItem(projection);
@@ -48,12 +48,11 @@ pub const GPU_Uniform = extern struct {
 
 comptime {
     // Match HeldBlock in shaders/held_block.wgsl during ordinary application builds.
-    std.debug.assert(@sizeOf(GPU_Uniform) == 144);
+    std.debug.assert(@sizeOf(GPU_Uniform) == 224);
     std.debug.assert(@offsetOf(GPU_Uniform, "clip_from_block") == 0);
     std.debug.assert(@offsetOf(GPU_Uniform, "view_from_block") == 64);
     std.debug.assert(@offsetOf(GPU_Uniform, "material") == 128);
-    std.debug.assert(@offsetOf(GPU_Uniform, "exposure_ev") == 136);
-    std.debug.assert(@offsetOf(GPU_Uniform, "tone_mapper") == 140);
+    std.debug.assert(@offsetOf(GPU_Uniform, "display") == 144);
 }
 
 /// Owns preview GPU resources; borrows the engine's atlas layout and bind group.
@@ -112,8 +111,7 @@ pub const Renderer = struct {
 
     pub fn drawWithFillAndDisplay(renderer: *const Renderer, gctx: *zgpu.GraphicsContext, pass: wgpu.RenderPassEncoder, atlas: wgpu.BindGroup, projection: zmath.Mat, block: BlockType, fill_level: u4, pose: Pose, display: GPU_DisplaySettings) void {
         var uniform = GPU_Uniform.init(projection, block, fill_level, pose);
-        uniform.exposure_ev = display.exposure_ev;
-        uniform.tone_mapper = display.tone_mapper;
+        uniform.display = display;
         gctx.queue.writeBuffer(gctx.lookupResource(renderer.buffer).?, 0, GPU_Uniform, &.{uniform});
         pass.setPipeline(renderer.pipeline.pipeline_gpu);
         pass.setBindGroup(0, renderer.binding.wgpu_bind_group, null);

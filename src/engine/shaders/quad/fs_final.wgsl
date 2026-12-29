@@ -19,6 +19,7 @@ struct FinalPassUniform {
     ssao_strength: f32,
     ambient_ground: vec3f,
     @align(16) diffuse: DirectionalDiffuse,
+    grading: ColorGradingUniform,
 }
 
 @group(0) @binding(0) var color_texture: texture_2d<f32>;
@@ -121,9 +122,17 @@ fn sunIrradiance(normal: vec3f, visibility: f32) -> vec3f {
     return uniforms.sun_color * (diffuse * uniforms.sun_intensity * visibility);
 }
 
-fn compositeDisplaySettings() -> DisplaySettings {
+fn compositeToneMapper() -> u32 {
     let mapper = (uniforms.settings >> TONE_MAPPER_SHIFT) & TONE_MAPPER_MASK;
-    return DisplaySettings(uniforms.exposure_ev, select(0u, mapper, LIGHTING_DEBUG));
+    return select(0u, mapper, LIGHTING_DEBUG);
+}
+
+fn compositeDisplaySettings() -> DisplaySettings {
+    return DisplaySettings(uniforms.exposure_ev, compositeToneMapper(), uniforms.grading);
+}
+
+fn debugLightingRgb(scene_rgb: vec3f) -> vec3f {
+    return linearToSrgb(toneMap(exposeRgb(scene_rgb, uniforms.exposure_ev), compositeToneMapper()));
 }
 
 fn debugLighting(view: u32, color: vec4f, encoded_normal: vec4f, uv: vec2f) -> vec3f {
@@ -137,8 +146,8 @@ fn debugLighting(view: u32, color: vec4f, encoded_normal: vec4f, uv: vec2f) -> v
     switch view {
         case VIEW_NORMAL: { return normal * 0.5 + 0.5; }
         case VIEW_SHADOW: { return vec3f(color.a); }
-        case VIEW_DIRECT: { return displayRgb(color.rgb * sunIrradiance(normal, color.a), compositeDisplaySettings()); }
-        case VIEW_AMBIENT: { return displayRgb(color.rgb * hemisphericIrradiance(normal) * ambientOcclusion(uv), compositeDisplaySettings()); }
+        case VIEW_DIRECT: { return debugLightingRgb(color.rgb * sunIrradiance(normal, color.a)); }
+        case VIEW_AMBIENT: { return debugLightingRgb(color.rgb * hemisphericIrradiance(normal) * ambientOcclusion(uv)); }
         default: { return vec3f(0.0); }
     }
 }

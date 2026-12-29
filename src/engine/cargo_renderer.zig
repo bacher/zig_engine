@@ -24,13 +24,12 @@ pub const GPU_Instance = extern struct {
 pub const GPU_Transform = extern struct {
     clip_from_chunk: GPU_Mat,
     display: GPU_DisplaySettings,
-    _padding: [2]u32 = .{ 0, 0 },
 };
 
 comptime {
     std.debug.assert(@sizeOf(GPU_Instance) == 16);
     std.debug.assert(@offsetOf(GPU_Instance, "material") == 12);
-    std.debug.assert(@sizeOf(GPU_Transform) == 80);
+    std.debug.assert(@sizeOf(GPU_Transform) == 144);
     std.debug.assert(@offsetOf(GPU_Transform, "display") == 64);
 }
 

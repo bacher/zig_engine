@@ -66,6 +66,7 @@ const post_effect = @import("./bind_group_layouts/_types.zig");
 const GPU_PostEffectShaderRuntimeSettings = post_effect.GPU_PostEffectShaderRuntimeSettings;
 const GPU_FinalPassUniform = @import("./bind_group_layouts/final_pass.zig").GPU_FinalPassUniform;
 const GPU_DisplaySettings = @import("display_color.zig").GPU_DisplaySettings;
+const ColorGrading = @import("color_grading.zig").ColorGrading;
 const zgui_utils = @import("./zgui_utils.zig");
 
 const DEBUG_INTERNAL_TEXTURE = false;
@@ -135,6 +136,7 @@ pub const Engine = struct {
     /// Set by the application while its current UI permits diagnostic input.
     debug_panels_interactive: bool = false,
     lighting_window_y: ?f32 = null,
+    color_grading_window_y: ?f32 = null,
     callbacks: Callbacks,
     content_dir: []const u8,
     clock_start: std.Io.Timestamp,
@@ -148,6 +150,7 @@ pub const Engine = struct {
 
     state: EngineState = .{},
     exposure_ev: f32 = 0,
+    color_grading: ColorGrading = .{},
 
     // ---
     pipelines: Pipelines,
@@ -552,7 +555,11 @@ pub const Engine = struct {
 
     pub fn displaySettings(engine: *const Engine) GPU_DisplaySettings {
         const mapper: post_effect.ToneMapper = if (@import("builtin").mode == .debug) engine.state.tone_mapper else .pbr_neutral;
-        return .{ .exposure_ev = engine.exposure_ev, .tone_mapper = @backingInt(mapper) };
+        return .{
+            .exposure_ev = engine.exposure_ev,
+            .tone_mapper = @backingInt(mapper),
+            .grading = if (engine.state.lighting_view == .final) .init(engine.color_grading) else .{},
+        };
     }
 
     pub fn resetLighting(engine: *Engine) void {
@@ -562,6 +569,10 @@ pub const Engine = struct {
             if (scene.directional_light) |*sun| sun.params = default_directional_light;
             scene.ambient_light = .{};
         }
+    }
+
+    pub fn resetColorGrading(engine: *Engine) void {
+        engine.color_grading = .defaults;
     }
 
     fn onKeyRelease(engine: *Engine, params: KeyParams) void {
@@ -1109,6 +1120,7 @@ pub const Engine = struct {
                     .settings = shader_settings,
                     .exposure_ev = engine.exposure_ev,
                     .ssao_strength = engine.state.ssao_strength,
+                    .grading = engine.displaySettings().grading,
                 };
                 if (engine.active_scene) |scene| {
                     final_uniform.slice[0].setLighting(scene.camera.view_from_world_chunked, scene.directional_light.?.params, scene.ambient_light);

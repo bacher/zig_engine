@@ -180,3 +180,21 @@ test "reset lighting restores defaults and keeps the configured cascade slots" {
     try std.testing.expectEqualDeep(light.AmbientLight{}, scene.ambient_light);
     try std.testing.expectEqual(@as(@Vector(3, i32), .{ 2, 3, 4 }), scene.directional_light.?.cascades[1].chunk);
 }
+
+test "only the Final lighting view supplies grading to scene overlays" {
+    const Engine = @import("engine.zig").Engine;
+    const LightingView = @import("bind_group_layouts/_types.zig").LightingView;
+    var engine: Engine = undefined;
+    engine.state = .{ .tone_mapper = .agx };
+    engine.exposure_ev = 1;
+    engine.color_grading = .{ .temperature = 0.8, .contrast = 1.6 };
+    const baseline = engine.displaySettings();
+    try std.testing.expect(baseline.grading.flags != 0);
+    for (std.enums.values(LightingView)) |view| {
+        engine.state.lighting_view = view;
+        const settings = engine.displaySettings();
+        try std.testing.expectEqual(baseline.exposure_ev, settings.exposure_ev);
+        try std.testing.expectEqual(baseline.tone_mapper, settings.tone_mapper);
+        try std.testing.expectEqual(if (view == .final) baseline.grading.flags else 0, settings.grading.flags);
+    }
+}
