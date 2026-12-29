@@ -42,10 +42,11 @@ const gatherer_wire = @import("persistence/gatherers.zig");
 const log_pile = @import("log_pile.zig");
 const log_pile_state = @import("log_pile_state.zig");
 const log_pile_wire = @import("persistence/log_piles.zig");
-const tree_growth = @import("tree_growth.zig");
+pub const tree_growth = @import("tree_growth.zig");
 const tree_growth_wire = @import("persistence/tree_growth.zig");
 const tree_shapes = @import("tree_shapes.zig");
 pub const tree_felling = @import("tree_felling.zig");
+pub const tree_edits = @import("tree_edits.zig");
 const tree_ownership = @import("tree_ownership.zig");
 pub const gatherer_commands = @import("gatherer_commands.zig");
 pub const gatherer_stream = @import("gatherer_stream.zig");
@@ -11138,24 +11139,508 @@ pub const WorldDataService = struct {
         return result.value_ptr;
     }
 
-    fn treePlacementClaimed(self: *const WorldDataService, cell: log_pile.Cell) bool {
+    fn treeClaim(self: *const WorldDataService, cell: log_pile.Cell) ?tree_edits.Claim {
         const state = &self.worker_state;
-        return state.zones.recordAt(cell) != null or state.blueprints.memberAt(cell) != null or
-            state.warehouses.claims.claimed(self.layout.size_in_blocks[0], cell) or state.workbenches.claimed(self.layout, cell) or
-            state.gathererClaims(cell) or state.log_piles.claims(cell);
+        if (state.zones.recordAt(cell) != null) return .quarry;
+        if (state.blueprints.memberAt(cell) != null) return .blueprint;
+        if (state.warehouses.claims.claimed(self.layout.size_in_blocks[0], cell)) return .warehouse;
+        if (state.workbenches.claimed(self.layout, cell)) return .workbench;
+        if (state.gathererClaims(cell)) return .gatherer;
+        if (state.log_piles.claims(cell)) return .log_pile;
+        return null;
+    }
+
+    fn treePlacementClaimed(self: *const WorldDataService, cell: log_pile.Cell) bool {
+        return self.treeClaim(cell) != null;
     }
 
     /// Planting must verify its current cell and future shape separately.
     /// Soil already claimed by a quarry cannot support a new root.
     pub fn checkTreePlantingSupport(self: *WorldDataService, root: log_pile.Cell) !void {
         for (root, @as(log_pile.Cell, self.layout.size_in_blocks)) |coordinate, size| if (coordinate >= size) return error.OutOfBounds;
-        if (root[2] == 0) return error.InvalidSupport;
-        const floor = .{ root[0], root[1], root[2] - 1 };
-        if (self.treePlacementClaimed(floor)) return error.ConflictingClaim;
         var read: ReadContext = .{ .state = &self.worker_state, .allocator = self.allocator };
         defer read.deinit();
+        if (try self.treeSoilBlocker(&read, root)) |blocker| {
+            return if (blocker.reason == .claimed) error.ConflictingClaim else error.InvalidSupport;
+        }
+    }
+
+    fn treeSoilBlocker(self: *const WorldDataService, read: *ReadContext, root: tree_shapes.WorldCell) !?tree_edits.Blocker {
+        if (root[2] == 0) return .{ .cell = root, .reason = .invalid_soil };
+        const floor: tree_shapes.WorldCell = .{ root[0], root[1], root[2] - 1 };
+        if (self.treeClaim(floor)) |claim| return .{ .cell = floor, .reason = .{ .claimed = claim } };
         const material = try read.tryRead(floor) orelse return error.MissingData;
-        if (!material.isEarth()) return error.InvalidSupport;
+        return if (material.isEarth()) null else .{ .cell = floor, .reason = .invalid_soil };
+    }
+
+    fn playerOverlapsTreeCell(self: *const WorldDataService, cell: tree_shapes.WorldCell, body_position: ?tree_commands.Payload.BodyPosition) bool {
+        for (self.clients.items) |client| {
+            const id = client.registeredPlayerId() orelse continue;
+            const player = self.players.get(id) orelse continue;
+            const feet = if (body_position != null and body_position.?.player_id == id) body_position.?.feet else player.feet;
+            if (@import("terrain_collision.zig").overlapsBlock(.{}, feet, self.layout, cell)) return true;
+        }
+        return false;
+    }
+
+    fn treeCellBlocker(
+        self: *const WorldDataService,
+        read: *ReadContext,
+        cell: tree_shapes.WorldCell,
+        outgoing: *const tree_felling.Removals,
+        incoming: ?tree_shapes.Role,
+    ) !?tree_edits.Blocker {
+        if (self.treeClaim(cell)) |claim| return .{ .cell = cell, .reason = .{ .claimed = claim } };
+        const before = try read.tryRead(cell) orelse return error.MissingData;
+        if (before != .none and !outgoing.contains(cell)) return .{ .cell = cell, .reason = .{ .occupied = before } };
+        const collision = @import("block_collision.zig");
+        if (incoming != null and collision.movementCollision(treeMaterial(incoming.?)) != .none and
+            collision.movementCollision(before) == .none and self.playerOverlapsTreeCell(cell, null))
+        {
+            return .{ .cell = cell, .reason = .player };
+        }
+        return null;
+    }
+
+    fn treeMaterial(role: tree_shapes.Role) rules.BlockType {
+        return switch (role) {
+            .sapling => .sapling,
+            .trunk => .living_trunk,
+            .leaf => .leaves,
+        };
+    }
+
+    fn inspectTreeMasks(
+        self: *WorldDataService,
+        read: *ReadContext,
+        next: tree_shapes.Descriptor,
+        adult: tree_shapes.Descriptor,
+        outgoing: *const tree_felling.Removals,
+        blockers: ?*std.ArrayList(tree_edits.Blocker),
+    ) !tree_edits.MaskCheck {
+        var result: tree_edits.MaskCheck = .{};
+        const size = self.layout.size_in_blocks;
+        for ([_]tree_shapes.Descriptor{ next, adult }, 0..) |shape, index| {
+            for (shape.variant.geometry().cells) |member| {
+                const cell = shape.worldCell(size, member.offset).?;
+                if (index != 0 and next.roleAt(size, cell[0], cell[1], cell[2]) != null) continue;
+                const blocking = self.treeCellBlocker(read, cell, outgoing, if (index == 0) member.role else null) catch |err| switch (err) {
+                    error.DependencyPending => {
+                        if (self.read_failed.get(read.missing_chunk.?)) |failure| return failure;
+                        if (result.missing_chunk == null) result.missing_chunk = read.missing_chunk;
+                        if (blockers == null) return result;
+                        continue;
+                    },
+                    else => return err,
+                };
+                if (blocking) |blocker| {
+                    if (result.first_blocker == null) result.first_blocker = blocker;
+                    if (blockers) |list| try list.append(self.allocator, blocker) else return result;
+                }
+            }
+        }
+        return result;
+    }
+
+    fn inspectPlantingSite(self: *WorldDataService, read: *ReadContext, position: [3]i64) !tree_edits.PlantingCheck {
+        const coordinates = @import("block_coordinates.zig");
+        const root = coordinates.fromStorage(self.layout, position) orelse return .{ .blocked = .{ .cell = null, .reason = .out_of_bounds } };
+        const generator = &self.worker_state.generator;
+        if (!coordinates.isPlayableY(self.layout, root[1], generator.playableYInset())) return .{ .blocked = .{ .cell = root, .reason = .out_of_bounds } };
+        const adult = tree_shapes.choosePlantedAdult(generator.seed(), position, self.layout.size_in_blocks) orelse
+            return .{ .blocked = .{ .cell = root, .reason = .no_fitting_variant } };
+        const climate = generator.climateAt(root[0], root[1]);
+        if (climate == .frozen or climate == .desert) return .{ .blocked = .{ .cell = root, .reason = .{ .climate = climate } } };
+        if (try self.treeSoilBlocker(read, root)) |blocker| return .{ .blocked = blocker };
+        if (try self.treeCellBlocker(read, root, &.empty, .sapling)) |blocker| return .{ .blocked = blocker };
+        return .{ .allowed = .{ .adult = adult } };
+    }
+
+    /// Executor query. Append future conflicts to the caller's list using the
+    /// service allocator. A missing current cell returns a read dependency.
+    pub fn checkTreePlanting(self: *WorldDataService, position: [3]i64, blockers: ?*std.ArrayList(tree_edits.Blocker)) !tree_edits.PlantingCheck {
+        var read: ReadContext = .{ .state = &self.worker_state, .allocator = self.allocator };
+        defer read.deinit();
+        var result = try self.inspectPlantingSite(&read, position);
+        if (result == .allowed) {
+            const adult = result.allowed.adult;
+            const young: tree_shapes.Descriptor = .{ .root = adult.root, .variant = .{ .shape_id = .young, .quarter_turns = adult.variant.quarter_turns } };
+            result.allowed.future = try self.inspectTreeMasks(&read, young, adult, &.empty, blockers);
+        }
+        return result;
+    }
+
+    fn collectOutgoingTree(self: *WorldDataService, read: *ReadContext, record: tree_ownership.Record, removed: *tree_felling.Removals) !void {
+        try removed.ensureTotalCapacity(self.allocator, record.descriptor.variant.geometry().cells.len);
+        var ids: [tree_ownership.max_intersecting_chunks]ChunkId = undefined;
+        for (tree_ownership.intersectingChunks(record.descriptor, self.layout, &ids)) |id| {
+            const coords = self.layout.decodeChunkId(id);
+            try tree_felling.collectMembers(record, self.layout, coords, try read.chunkAt(coords), removed);
+        }
+    }
+
+    /// Query an immature stage and its current blockers, even when parked.
+    pub fn checkTreeGrowth(self: *WorldDataService, instance: tree_ownership.Instance, blockers: ?*std.ArrayList(tree_edits.Blocker)) !tree_edits.GrowthCheck {
+        const active = self.worker_state.tree_growth.get(instance.lifetime) orelse return error.StaleTree;
+        if (!active.instance.eql(instance)) return error.StaleTree;
+        var read: ReadContext = .{ .state = &self.worker_state, .allocator = self.allocator };
+        defer read.deinit();
+        var removed: tree_felling.Removals = .empty;
+        defer removed.deinit(self.allocator);
+        self.collectOutgoingTree(&read, active.current(), &removed) catch |err| switch (err) {
+            error.DependencyPending => {
+                const id = read.missing_chunk.?;
+                if (self.read_failed.get(id)) |failure| return failure;
+                return .{ .record = active, .masks = .{ .missing_chunk = id } };
+            },
+            else => return err,
+        };
+        return .{
+            .record = active,
+            .masks = try self.inspectTreeMasks(&read, active.next().descriptor, active.adultDescriptor(), &removed, blockers),
+        };
+    }
+
+    fn treeInventory(self: *WorldDataService, actor: tree_edits.Player, before: ?u8, after: ?u8) !*format.Player {
+        self.settleHandCraft(actor.id);
+        const player = self.players.getPtr(actor.id) orelse return error.InventoryMismatch;
+        if (player.inventory_revision != actor.inventory_revision or player.inventory != before) return error.InventoryMismatch;
+        if (!self.canChangePlayerInventory(player.*, after)) return error.Capacity;
+        return player;
+    }
+
+    /// Executor-only. The caller authorizes the actor and resolves reach.
+    pub fn tryPlantTree(self: *WorldDataService, position: [3]i64, actor: tree_edits.Player) !tree_edits.PlantResult {
+        const player = try self.treeInventory(actor, @backingInt(rules.BlockType.sapling), null);
+        const state = &self.worker_state;
+        var read: ReadContext = .{ .state = state, .allocator = self.allocator };
+        defer read.deinit();
+        const site = try self.inspectPlantingSite(&read, position);
+        if (site == .blocked) return .{ .blocked = site.blocked };
+        const plant = try state.tree_growth.prepareChosenPlant(state.liveAllocator(self.allocator), site.allowed.adult, state.time);
+        var plan: TreeTerrainPlan = .{};
+        defer plan.deinit(self);
+        try self.prepareTreeTerrain(&read, &plan, null, plant.current(), &.empty, .{ .growth = 1 });
+
+        state.commitTreePlant(plant);
+        self.changePlayerInventory(player, null);
+        self.commitTreeTerrain(&plan);
+        return .{ .planted = plant };
+    }
+
+    /// Executor-only. The hold's instance and stage must still be a sapling.
+    pub fn tryUprootTree(self: *WorldDataService, instance: tree_ownership.Instance, actor: tree_edits.Player) !void {
+        const state = &self.worker_state;
+        const plant = state.tree_growth.get(instance.lifetime) orelse return error.StaleTree;
+        if (!plant.instance.eql(instance) or plant.stage != .sapling) return error.StaleTree;
+        const player = try self.treeInventory(actor, null, @backingInt(rules.BlockType.sapling));
+        var read: ReadContext = .{ .state = state, .allocator = self.allocator };
+        defer read.deinit();
+        var removed: tree_felling.Removals = .empty;
+        defer removed.deinit(self.allocator);
+        try self.collectOutgoingTree(&read, plant.current(), &removed);
+        var plan: TreeTerrainPlan = .{};
+        defer plan.deinit(self);
+        try self.prepareTreeTerrain(&read, &plan, plant.current(), null, &removed, .{ .growth = -1 });
+
+        std.debug.assert(state.retireTreeGrowth(self.allocator, instance, .sapling));
+        self.changePlayerInventory(player, @backingInt(rules.BlockType.sapling));
+        self.commitTreeTerrain(&plan);
+    }
+
+    pub fn dueTreeGrowth(self: *const WorldDataService) ?tree_growth.Record {
+        return self.worker_state.tree_growth.due(self.worker_state.time);
+    }
+
+    /// Executor-only. A cold image parks on its read without reporting a
+    /// terrain blockage. A retry always rechecks the complete masks.
+    pub fn tryAdvanceTreeGrowth(self: *WorldDataService, expected: tree_growth.Record) !tree_edits.AdvanceResult {
+        const state = &self.worker_state;
+        const active = try state.tree_growth.ready(expected, state.time);
+        var read: ReadContext = .{ .state = state, .allocator = self.allocator };
+        defer read.deinit();
+        var removed: tree_felling.Removals = .empty;
+        defer removed.deinit(self.allocator);
+        const before = active.current();
+        const after = active.next();
+        self.collectOutgoingTree(&read, before, &removed) catch |err| return self.deferTreeGrowthRead(active, &read, err);
+        const check = try self.inspectTreeMasks(&read, after.descriptor, active.adultDescriptor(), &removed, null);
+        if (check.missing_chunk != null) return self.deferTreeGrowthRead(active, &read, error.DependencyPending);
+        if (check.first_blocker) |blocker| {
+            try state.parkTreeGrowth(self.allocator, active, blocker.dependency());
+            return .{ .blocked = blocker };
+        }
+        const advance = try state.tree_growth.prepareAdvance(active, state.time);
+        var plan: TreeTerrainPlan = .{};
+        defer plan.deinit(self);
+        self.prepareTreeTerrain(&read, &plan, before, after, &removed, .{ .growth = if (advance.next_due == null) -1 else 0 }) catch |err|
+            return self.deferTreeGrowthRead(active, &read, err);
+
+        state.commitTreeGrowth(self.allocator, advance);
+        self.commitTreeTerrain(&plan);
+        return .{ .advanced = after };
+    }
+
+    fn deferTreeGrowthRead(self: *WorldDataService, active: tree_growth.Record, read: *const ReadContext, err: anyerror) !tree_edits.AdvanceResult {
+        if (err != error.DependencyPending) return err;
+        const id = read.missing_chunk orelse return error.MissingData;
+        if (self.read_failed.get(id)) |failure| return failure;
+        if (!self.read_pending.contains(id)) return error.DependencyPending;
+        try self.worker_state.parkTreeGrowth(self.allocator, active, .{ .chunk = id });
+        return .{ .reading = id };
+    }
+
+    const TreeWrites = std.AutoArrayHashMapUnmanaged(tree_shapes.WorldCell, rules.BlockType);
+    const TreeChunkChange = struct {
+        image: ?WorldChunk = null,
+        boundary_pending: bool = false,
+        checked_faces: std.EnumSet(Side) = .empty,
+    };
+    const TreeChunks = std.AutoArrayHashMapUnmanaged(ChunkId, TreeChunkChange);
+    const TreeTerrainPlan = struct {
+        writes: TreeWrites = .empty,
+        chunks: TreeChunks = .empty,
+        zone_grass: std.ArrayList(struct { cell: tree_shapes.WorldCell, covered: bool }) = .empty,
+        benches: workbench.Plan = .{},
+        surface_revision: u64 = 0,
+
+        fn deinit(self: *TreeTerrainPlan, service: *const WorldDataService) void {
+            const allocator = service.allocator;
+            const live = service.worker_state.liveAllocator(allocator);
+            for (self.chunks.values()) |change| if (change.image) |chunk| chunk.deinit(live);
+            self.chunks.deinit(allocator);
+            self.writes.deinit(allocator);
+            self.zone_grass.deinit(allocator);
+            self.benches.deinit(live);
+        }
+
+        fn chunkChange(self: *TreeTerrainPlan, allocator: std.mem.Allocator, id: ChunkId) !*TreeChunkChange {
+            const change = try self.chunks.getOrPut(allocator, id);
+            if (!change.found_existing) change.value_ptr.* = .{};
+            return change.value_ptr;
+        }
+    };
+
+    fn stageTreeChunk(self: *WorldDataService, read: *ReadContext, plan: *TreeTerrainPlan, coords: ChunkCoords) !*WorldChunk {
+        const id = self.layout.encodeChunkCoords(coords);
+        const change = try plan.chunkChange(self.allocator, id);
+        if (change.image == null) {
+            if (self.source_holds.contains(id)) {
+                if (self.job) |job| job.prioritize(&.{id});
+                return error.CapturePending;
+            }
+            const before = try read.chunkAt(coords);
+            const revision = try std.math.add(u64, before.chunk_revision, 1);
+            change.image = try before.tryClone(self.worker_state.liveAllocator(self.allocator));
+            change.image.?.chunk_revision = revision;
+        }
+        return &change.image.?;
+    }
+
+    fn prepareTreeTerrain(
+        self: *WorldDataService,
+        read: *ReadContext,
+        plan: *TreeTerrainPlan,
+        previous: ?tree_ownership.Record,
+        next: ?tree_ownership.Record,
+        removed: *const tree_felling.Removals,
+        delta: TreeSaveDelta,
+    ) !void {
+        const layout = self.layout;
+        const size = layout.size_in_blocks;
+        const state = &self.worker_state;
+        const allocator = self.allocator;
+        const live = state.liveAllocator(allocator);
+        const additions = if (next) |record| record.descriptor.variant.geometry().cells else &.{};
+        try plan.writes.ensureTotalCapacity(allocator, removed.count() + additions.len);
+        for (removed.keys()) |cell| {
+            if (self.treePlacementClaimed(cell)) return error.ConflictingClaim;
+            plan.writes.putAssumeCapacityNoClobber(cell, .none);
+        }
+        if (previous) |record| {
+            var ids: [tree_ownership.max_intersecting_chunks]ChunkId = undefined;
+            for (tree_ownership.intersectingChunks(record.descriptor, layout, &ids)) |id| {
+                const chunk = try self.stageTreeChunk(read, plan, layout.decodeChunkId(id));
+                std.debug.assert(chunk.metadata.trees.remove(record.instance()));
+            }
+        }
+        if (next) |record| {
+            var ids: [tree_ownership.max_intersecting_chunks]ChunkId = undefined;
+            for (tree_ownership.intersectingChunks(record.descriptor, layout, &ids)) |id| {
+                const chunk = try self.stageTreeChunk(read, plan, layout.decodeChunkId(id));
+                try chunk.metadata.trees.tryAdd(live, record);
+            }
+            for (additions) |member| plan.writes.putAssumeCapacity(record.descriptor.worldCell(size, member.offset).?, treeMaterial(member.role));
+        }
+        for (plan.writes.keys(), plan.writes.values()) |cell, material| {
+            const coords, const local = world_module.splitBlockCoords(cell);
+            const before = (try read.chunkAt(coords)).content.getBlock(local);
+            if (before == material) continue;
+            if (before.occludesFaces() != material.occludesFaces()) try self.prepareTreeFaces(read, plan, coords, local, before.occludesFaces());
+            const chunk = try self.stageTreeChunk(read, plan, coords);
+            if (material != .none) _ = try chunk.tryEnsureData(live);
+            chunk.writeTreeMemberPrepared(live, local, material);
+            if (cell[2] != 0 and (before == .none or material == .none)) try self.prepareTreeGrass(read, plan, cell, material != .none);
+        }
+
+        try self.prepareTreeWorkbenches(read, plan, self.workbenchSaveRecordLimit(0, delta));
+        var dirty_count: u32 = 0;
+        for (plan.chunks.values()) |change| dirty_count += @intFromBool(change.image != null);
+        const zone_chunks = try self.reserveTreeZoneGrass(plan);
+        const benches = plan.benches.additions.records.count() -| plan.benches.removals.count();
+        try self.ensureTreeTerrainSaveCapacity(plan, dirty_count, zone_chunks, benches, delta);
+        try state.modified_chunks.ensureUnusedCapacity(allocator, dirty_count);
+        try state.surface_revisions.ensureUnusedCapacity(allocator, @intCast(plan.chunks.count()));
+        try state.timed_chunks.ensureUnusedCapacity(allocator, dirty_count);
+        try self.dirty_surfaces.ensureUnusedCapacity(allocator, @intCast(plan.chunks.count()));
+        plan.surface_revision = try std.math.add(u64, state.next_surface_revision, 1);
+    }
+
+    fn prepareTreeFaces(self: *WorldDataService, read: *ReadContext, plan: *TreeTerrainPlan, coords: ChunkCoords, local: [3]u5, removes_occlusion: bool) !void {
+        const id = self.layout.encodeChunkCoords(coords);
+        for (std.enums.values(Side)) |side| {
+            const index = @backingInt(side);
+            if (local[index / 2] != (if (index % 2 == 0) @as(u5, 0) else CHUNK_SIZE - 1)) continue;
+            const neighbor = world_module.adjacentChunk(self.layout, coords, side) orelse continue;
+            (try plan.chunkChange(self.allocator, self.layout.encodeChunkCoords(neighbor))).boundary_pending = true;
+            if (!removes_occlusion) continue;
+            const change = try plan.chunkChange(self.allocator, id);
+            if (change.checked_faces.contains(side)) continue;
+            change.checked_faces.insert(side);
+            const masks = try self.worker_state.tryBoundariesAt(self.allocator, coords);
+            if (!@import("boundary_mask.zig").getFlags(&masks).getSideSolidness(side)) continue;
+            if (!(try read.chunkAt(neighbor)).flags.is_unreachable) continue;
+            (try self.stageTreeChunk(read, plan, neighbor)).flags.is_unreachable = false;
+        }
+    }
+
+    fn prepareTreeGrass(self: *WorldDataService, read: *ReadContext, plan: *TreeTerrainPlan, cell: tree_shapes.WorldCell, covered: bool) !void {
+        const below: tree_shapes.WorldCell = .{ cell[0], cell[1], cell[2] - 1 };
+        const state = &self.worker_state;
+        if (plan.writes.contains(below) or state.blueprints.memberAt(below) != null) return;
+        if (!covered and state.pendingAbove(below)) return;
+        if (state.zones.cellAt(below)) |owned| {
+            const clears_grass = covered and owned.material == .grass;
+            const changes = if (covered) clears_grass or owned.grass_due != null else owned.material == .dirt;
+            if (changes) {
+                const coords, const local = world_module.splitBlockCoords(below);
+                if (clears_grass) {
+                    const chunk = try self.stageTreeChunk(read, plan, coords);
+                    chunk.cell_changes.record(transformations.index(local));
+                } else {
+                    _ = try plan.chunkChange(self.allocator, self.layout.encodeChunkCoords(coords));
+                }
+                try plan.zone_grass.append(self.allocator, .{ .cell = below, .covered = covered });
+            }
+            return;
+        }
+        const coords, const local = world_module.splitBlockCoords(below);
+        const source = try read.chunkAt(coords);
+        const material = source.content.getBlock(local);
+        if (!material.isEarth()) return;
+        const index = transformations.index(local);
+        if (covered and material != .grass) {
+            for (source.metadata.timed.events.items) |event| {
+                if (event.block == index and event.kind == .grow_grass) break;
+            } else return;
+        }
+        if (!covered and material != .dirt) return;
+        const chunk = try self.stageTreeChunk(read, plan, coords);
+        if (covered) {
+            chunk.metadata.timed.cancel(index);
+            if (material == .grass) chunk.changeType(local, .dirt);
+        } else {
+            try chunk.metadata.timed.reserve(state.liveAllocator(self.allocator), 1);
+            chunk.metadata.timed.scheduleAssumeCapacity(.{ .block = index, .kind = .grow_grass, .due_tick = self.treeGrassDeadline() });
+        }
+    }
+
+    fn treeGrassDeadline(self: *const WorldDataService) transformations.Tick {
+        return self.worker_state.time.terrainTick() +| transformations.transformation_delay;
+    }
+
+    fn reserveTreeZoneGrass(self: *WorldDataService, plan: *const TreeTerrainPlan) !usize {
+        const state = &self.worker_state;
+        const live = state.liveAllocator(self.allocator);
+        var timer_counts: std.AutoHashMapUnmanaged(ChunkId, usize) = .empty;
+        defer timer_counts.deinit(self.allocator);
+        for (plan.zone_grass.items) |edit| {
+            const coords, _ = world_module.splitBlockCoords(edit.cell);
+            const count = try timer_counts.getOrPut(self.allocator, self.layout.encodeChunkCoords(coords));
+            if (!count.found_existing) count.value_ptr.* = 0;
+            count.value_ptr.* += @intFromBool(!edit.covered);
+        }
+        var additional_dirty_chunks: usize = 0;
+        var chunks_with_new_timers: u32 = 0;
+        var groups = timer_counts.iterator();
+        while (groups.next()) |entry| {
+            const coords = self.layout.decodeChunkId(entry.key_ptr.*);
+            const chunk = state.zones.by_chunk.getPtr(@bitCast(coords)).?;
+            additional_dirty_chunks += @intFromBool(!chunk.persistence_dirty);
+            if (entry.value_ptr.* == 0) continue;
+            try chunk.timed.reserve(live, entry.value_ptr.*);
+            chunks_with_new_timers += 1;
+        }
+        try state.zones.grass_chunks.ensureUnusedCapacity(live, chunks_with_new_timers);
+        return additional_dirty_chunks;
+    }
+
+    fn prepareTreeWorkbenches(self: *WorldDataService, read: *ReadContext, plan: *TreeTerrainPlan, record_limit: usize) !void {
+        const state = &self.worker_state;
+        const live = state.liveAllocator(self.allocator);
+        plan.benches.record_limit = record_limit;
+        var context: WorkbenchView = .{ .state = state, .reader = read, .tree_writes = &plan.writes };
+        var candidates: workbench.Candidates = .empty;
+        defer candidates.deinit(self.allocator);
+        for (plan.writes.keys(), plan.writes.values()) |cell, material| {
+            try plan.benches.breakPatterns(&state.workbenches, live, self.layout, cell, material);
+            try workbench.addCandidates(&candidates, self.allocator, self.layout, cell, material, context.view());
+        }
+        try plan.benches.reconsider(&state.workbenches, live, self.allocator, self.layout, &candidates, context.view());
+    }
+
+    fn ensureTreeTerrainSaveCapacity(self: *const WorldDataService, plan: *const TreeTerrainPlan, dirty_count: u32, zone_chunks: usize, benches: usize, delta: TreeSaveDelta) !void {
+        if (self.store == null) return;
+        const sources = self.worker_state.modified_chunks.count() + @as(usize, dirty_count);
+        if (sources <= self.limits.manifest_entries and format.max_chunk_record_bytes <= self.limits.output_bytes) {
+            const bound: CaptureTerrainBound = .{ .sources = sources, .scratch = persistence.maximumScratchBound(), .output = format.max_chunk_record_bytes };
+            if (self.ensureTreeSaveCapacity(bound, zone_chunks, benches, delta)) |_| return else |err| {
+                if (err != error.WorkingCapacityExceeded) return err;
+            }
+        }
+        const bound = try self.captureTerrainBoundWithTreePlan(&.{}, null, &plan.chunks);
+        try self.ensureTreeSaveCapacity(bound, zone_chunks, benches, delta);
+    }
+
+    fn commitTreeTerrain(self: *WorldDataService, plan: *TreeTerrainPlan) void {
+        const state = &self.worker_state;
+        const layout = self.layout;
+        const allocator = self.allocator;
+        const live = state.liveAllocator(allocator);
+        for (plan.zone_grass.items) |edit| {
+            state.zones.setGrassAssumeCapacity(edit.cell, if (edit.covered) null else self.treeGrassDeadline());
+            if (edit.covered and state.zones.cellAt(edit.cell).?.material == .grass) state.zones.setSoilMaterial(edit.cell, .dirt);
+        }
+        state.next_surface_revision = plan.surface_revision;
+        for (plan.chunks.keys(), plan.chunks.values()) |id, *change| {
+            if (change.image) |chunk| {
+                if (state.modified_chunks.fetchPutAssumeCapacity(id, chunk)) |old| old.value.deinit(live);
+                change.image = null;
+                state.generated_chunks.remove(allocator, id);
+                state.refreshTimedIndex(allocator, id);
+                self.markRawTerrainPending(id);
+            }
+            state.surface_revisions.putAssumeCapacity(id, plan.surface_revision);
+            self.publishSurfaceChange(layout.decodeChunkId(id));
+            if (change.boundary_pending) for (self.clients.items) |client| {
+                const sub = client.subscriptions.getPtr(id) orelse continue;
+                if (sub.mode == .blocks) sub.boundaries_pending = true;
+            };
+        }
+        self.publishWorkbenchRegistrations(&plan.benches);
+        plan.benches.commit(&state.workbenches, live);
+        for (plan.writes.keys()) |cell| self.wakeConstructionNeighbors(cell);
+        self.lifecycle.unsaved_work = true;
     }
 
     const FellingView = struct {
@@ -11176,15 +11661,7 @@ pub const WorldDataService = struct {
             const material = (try self.read.tryRead(cell)) orelse return error.MissingData;
             if (kind == .floor) return if (material.canSupportPallet()) .available else .blocked;
             if (material != .none and !self.removed.contains(cell)) return .blocked;
-            const collision = @import("terrain_collision.zig");
-            for (service.clients.items) |client| {
-                const id = client.registeredPlayerId() orelse continue;
-                const player = service.players.get(id) orelse continue;
-                var feet = player.feet;
-                if (self.body_position) |body| if (body.player_id == id) {
-                    feet = body.feet;
-                };
-                if (!collision.overlapsBlock(.{}, feet, layout, cell)) continue;
+            if (service.playerOverlapsTreeCell(cell, self.body_position)) {
                 if (cell[0] == self.root[0] and cell[1] == self.root[1]) self.root_player_conflict = true;
                 return .blocked;
             }
@@ -12016,10 +12493,17 @@ pub const WorldDataService = struct {
     const CaptureTerrainBound = struct { sources: usize = 0, scratch: usize = 0, output: usize = 0 };
 
     fn captureTerrainBound(self: *const WorldDataService, touched: []const ChunkId, basket_chunk: ?ChunkId) !CaptureTerrainBound {
+        return self.captureTerrainBoundWithTreePlan(touched, basket_chunk, null);
+    }
+
+    fn captureTerrainBoundWithTreePlan(self: *const WorldDataService, touched: []const ChunkId, basket_chunk: ?ChunkId, planned: ?*const TreeChunks) !CaptureTerrainBound {
         var bound: CaptureTerrainBound = .{};
         var modified = self.worker_state.modified_chunks.iterator();
         while (modified.next()) |entry| {
             const id = entry.key_ptr.*;
+            if (planned) |changes| if (changes.get(id)) |change| {
+                if (change.image != null) continue;
+            };
             const chunk = entry.value_ptr;
             const dirty = chunk.chunk_revision != 0 and self.wal_revisions.get(id) != chunk.chunk_revision;
             if (!dirty and std.mem.indexOfScalar(ChunkId, touched, id) == null) continue;
@@ -12030,6 +12514,14 @@ pub const WorldDataService = struct {
             bound.scratch = @max(bound.scratch, try persistence.scratchBound(source) + constructed_growth + @as(usize, if (basket_chunk == id) @sizeOf(u16) else 0));
             bound.output = @max(bound.output, try persistence.outputBound(source) + constructed_growth);
         }
+        if (planned) |changes| for (changes.keys(), changes.values()) |id, *change| {
+            const chunk = if (change.image != null) &change.image.? else continue;
+            bound.sources += 1;
+            if (bound.sources > self.limits.manifest_entries) return error.ManifestCapacityExceeded;
+            const source = persistence.Source.freeze(id, 0, chunk);
+            bound.scratch = @max(bound.scratch, try persistence.scratchBound(source));
+            bound.output = @max(bound.output, try persistence.outputBound(source));
+        };
         if (bound.output > self.limits.output_bytes) return error.OutputCapacityTooSmall;
         return bound;
     }
@@ -13019,6 +13511,7 @@ const ReadContext = struct {
     /// cannot grow. Shared entries have the worker's lifetime instead.
     chunks: world_module.ChunksHashMap = .empty,
     failure: ?anyerror = null,
+    missing_chunk: ?ChunkId = null,
     read_count: u64 = 0,
     mutation_reads: u64 = 0,
     construction_job: ?u64 = null,
@@ -13135,7 +13628,10 @@ const ReadContext = struct {
         const id = self.state.layout.encodeChunkCoords(coords);
         if (self.state.modified_chunks.getPtr(id)) |chunk| return chunk;
         // Catalog-backed data must be loaded even if a generated entry exists.
-        if (self.state.persistence_service) |service| if (!service.requireBase(id)) return error.DependencyPending;
+        if (self.state.persistence_service) |service| if (!service.requireBase(id)) {
+            self.missing_chunk = id;
+            return error.DependencyPending;
+        };
         if (self.chunks.getPtr(id)) |chunk| return chunk;
         if (self.state.generated_chunks.get(id)) |chunk| return chunk;
         const generator = ColumnGenerator.init(&self.state.generator, .{ coords[0], coords[1] });
@@ -13297,6 +13793,7 @@ const WorkbenchView = struct {
     restore: ?*WorldDataService.RestoreTerrain = null,
     write: ?mutation_guard.Write = null,
     removed: ?*const tree_felling.Removals = null,
+    tree_writes: ?*const WorldDataService.TreeWrites = null,
     incoming_pile: ?log_pile.Record = null,
     withdrawn_pile: ?log_pile.Record = null,
     completing_site: ?u64 = null,
@@ -13309,6 +13806,7 @@ const WorkbenchView = struct {
         const self: *WorkbenchView = @ptrCast(@alignCast(raw));
         if (self.write) |write| if (std.meta.eql(write.block, cell)) return write.material;
         if (self.removed) |removed| if (removed.contains(cell)) return .none;
+        if (self.tree_writes) |writes| if (writes.get(cell)) |material| return material;
         if (self.reader) |context| {
             if (ReadContext.read(context, cell)) |material| return material;
             if (context.failure) |failure| return failure;
@@ -16854,6 +17352,10 @@ const TreeFellingTest = struct {
         const feet = @as(@Vector(3, f64), @floatFromInt(@as(@Vector(3, u32), cell))) + @Vector(3, f64){ 0.5, 0.5, 0 } -
             @as(@Vector(3, f64), @floatFromInt(layout.origin_chunk)) * @as(@Vector(3, f64), @splat(CHUNK_SIZE));
         if (self.service.clients.items.len == 0) try self.service.clients.append(a, &self.player);
+        if (self.service.players.getPtr(1)) |player| {
+            player.feet = feet;
+            return;
+        }
         try self.service.players.put(a, 1, .{ .id = 1, .feet = feet, .yaw = 0, .pitch = 0 });
     }
 
@@ -17346,6 +17848,671 @@ const TreeGrowthSaveTest = struct {
         }
     }
 };
+
+const TreeGrowthTransactionTest = struct {
+    const a = std.testing.allocator;
+    const root: tree_shapes.WorldCell = .{ 0, 31, 64 };
+    const floor: tree_shapes.WorldCell = .{ 0, 31, 63 };
+    const position: [3]i64 = .{ -128, 31, 64 };
+    const sapling = @backingInt(rules.BlockType.sapling);
+
+    fn giveSapling(service: *WorldDataService, id: u64) !void {
+        try service.players.put(a, id, .{ .id = id, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = sapling });
+    }
+
+    fn material(service: *WorldDataService, cell: tree_shapes.WorldCell) !rules.BlockType {
+        var read: ReadContext = .{ .state = &service.worker_state, .allocator = a };
+        defer read.deinit();
+        return (try read.tryRead(cell)).?;
+    }
+
+    fn advance(service: *WorldDataService, now: world_clock.Time) !tree_edits.AdvanceResult {
+        service.worker_state.time = now;
+        return service.tryAdvanceTreeGrowth(service.dueTreeGrowth() orelse return error.NoDueGrowth);
+    }
+
+    fn wake(service: *WorldDataService, blocker: tree_growth.Dependency) !void {
+        const growth = &service.worker_state.tree_growth;
+        growth.notify(blocker);
+        try std.testing.expectEqual(1, growth.promoteWakeups(service.worker_state.liveAllocator(a), 1));
+    }
+
+    fn remoteLeaf(adult: tree_shapes.Descriptor, size: tree_shapes.WorldCell) tree_shapes.WorldCell {
+        for (adult.variant.geometry().cells) |member| {
+            if (member.role != .leaf) continue;
+            const cell = adult.worldCell(size, member.offset).?;
+            if (cell[0] >= size[0] - tree_shapes.max_horizontal_radius) return cell;
+        }
+        unreachable;
+    }
+
+    fn carve(service: *WorldDataService, storage_position: [3]i64) !tree_shapes.Descriptor {
+        const state = &service.worker_state;
+        const size = service.layout.size_in_blocks;
+        const adult = tree_shapes.choosePlantedAdult(state.generator.seed(), storage_position, size).?;
+        const young: tree_shapes.Descriptor = .{ .root = adult.root, .variant = .{ .shape_id = .young, .quarter_turns = adult.variant.quarter_turns } };
+        for ([_]tree_shapes.Descriptor{ young, adult }) |shape| for (shape.variant.geometry().cells) |part| {
+            const cell = shape.worldCell(size, part.offset).?;
+            if (try material(service, cell) != .none) try WorkbenchTest.raw(state, cell, .remove);
+        };
+        const x, const y, const z = adult.root;
+        const soil: tree_shapes.WorldCell = .{ x, y, z - 1 };
+        if (try material(service, soil) != .none) try WorkbenchTest.raw(state, soil, .remove);
+        try WorkbenchTest.raw(state, soil, .{ .put = .dirt });
+        try std.testing.expect((try material(service, .{ x, y, z + tree_shapes.max_height })) != .none);
+        return adult;
+    }
+};
+
+test "tree growth transaction spends and returns the exact hand across wrapped planting lifetimes" {
+    const T = TreeGrowthTransactionTest;
+    var fixture: TreeFellingTest = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const state = &service.worker_state;
+    try T.giveSapling(service, 1);
+    try WorkbenchTest.raw(state, T.floor, .{ .put = .grass });
+    try WorkbenchTest.raw(state, T.root, .{ .put = .stone });
+    const actor: tree_edits.Player = .{ .id = 1, .inventory_revision = 0 };
+    try std.testing.expectEqual(.stone, (try service.tryPlantTree(T.position, actor)).blocked.reason.occupied);
+    try std.testing.expectEqual(.grass, try T.material(service, T.floor));
+    try std.testing.expectEqual(1, state.tree_growth.next_id);
+    try std.testing.expectEqual(T.sapling, service.players.get(1).?.inventory);
+    try WorkbenchTest.raw(state, T.root, .remove);
+
+    const preview = (try service.checkTreePlanting(T.position, null)).allowed;
+    try std.testing.expectEqual(T.root, preview.adult.root);
+    const first = (try service.tryPlantTree(T.position, actor)).planted;
+    try std.testing.expectEqualDeep(preview.adult, first.adultDescriptor());
+    try std.testing.expectEqual(.dirt, try T.material(service, T.floor));
+    try std.testing.expectEqual(.sapling, try T.material(service, T.root));
+    try std.testing.expectEqual(1, service.players.get(1).?.inventory_revision);
+    try std.testing.expectEqual(null, service.players.get(1).?.inventory);
+    try std.testing.expectEqual(.constraint_violation, WorkbenchTest.edit(state, T.floor, .remove));
+
+    try service.tryUprootTree(first.instance, .{ .id = 1, .inventory_revision = 1 });
+    try std.testing.expectEqual(.none, try T.material(service, T.root));
+    try std.testing.expectEqual(T.sapling, service.players.get(1).?.inventory);
+    try std.testing.expectEqual(null, state.tree_growth.nextDeadline());
+    const floor_coords, const floor_local = world_module.splitBlockCoords(T.floor);
+    const floor_chunk = state.modified_chunks.getPtr(service.layout.encodeChunkCoords(floor_coords)).?;
+    try std.testing.expectEqual(transformations.index(floor_local), floor_chunk.metadata.timed.events.items[0].block);
+
+    state.time = first.due;
+    const second = (try service.tryPlantTree(.{ 128, 31, 64 }, .{ .id = 1, .inventory_revision = 2 })).planted;
+    try std.testing.expectEqualDeep(first.adult, second.adult);
+    try std.testing.expectEqual(first.instance.lifetime + 1, second.instance.lifetime);
+    try std.testing.expectEqual(null, service.dueTreeGrowth());
+    try std.testing.expectError(error.StaleTree, service.tryUprootTree(first.instance, .{ .id = 1, .inventory_revision = 3 }));
+    try std.testing.expectEqual(second, state.tree_growth.at(T.root).?);
+    try std.testing.expectEqual(0, state.modified_chunks.getPtr(service.layout.encodeChunkCoords(floor_coords)).?.metadata.timed.events.items.len);
+}
+
+test "tree growth transaction checks adult-only blockers and newly solid player cells" {
+    const T = TreeGrowthTransactionTest;
+    var fixture: TreeFellingTest = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const state = &service.worker_state;
+    try fixture.observe(.{ 42, 21, 64 });
+    service.players.getPtr(1).?.inventory = T.sapling;
+    try WorkbenchTest.raw(state, T.floor, .{ .put = .dirt });
+    const root_id = service.layout.encodeChunkId(0, 0, 2);
+    const lower_id = service.layout.encodeChunkId(0, 0, 1);
+    try fixture.player.subscriptions.put(T.a, root_id, .{ .id = 1, .mode = .blocks });
+    try fixture.player.subscriptions.put(T.a, lower_id, .{ .id = 2, .mode = .blocks });
+    const adult = (try service.checkTreePlanting(T.position, null)).allowed.adult;
+    const wall = T.remoteLeaf(adult, service.layout.size_in_blocks);
+    try WorkbenchTest.raw(state, wall, .{ .put = .stone });
+    var blockers: std.ArrayList(tree_edits.Blocker) = .empty;
+    defer blockers.deinit(T.a);
+    const preview = (try service.checkTreePlanting(T.position, &blockers)).allowed;
+    try std.testing.expectEqual(wall, preview.future.first_blocker.?.cell.?);
+    try std.testing.expectEqual(1, blockers.items.len);
+    const plant = (try service.tryPlantTree(T.position, .{ .id = 1, .inventory_revision = 0 })).planted;
+    try std.testing.expectEqual(wall, (try T.advance(service, plant.due)).blocked.cell.?);
+    try std.testing.expectEqual(plant.due, state.tree_growth.at(T.root).?.due);
+    try std.testing.expectEqual(.sapling, try T.material(service, T.root));
+    try std.testing.expectEqual(null, service.dueTreeGrowth());
+
+    try WorkbenchTest.raw(state, wall, .remove);
+    try T.wake(service, .{ .cell = wall });
+    try fixture.observe(T.root);
+    const body = (try service.tryAdvanceTreeGrowth(service.dueTreeGrowth().?)).blocked;
+    try std.testing.expectEqual(.player, body.reason);
+    try std.testing.expectEqual(T.root, body.cell.?);
+    try fixture.observe(.{ 42, 21, 64 });
+    try T.wake(service, body.dependency());
+    fixture.player.subscriptions.getPtr(root_id).?.blocks_pending = false;
+    fixture.player.subscriptions.getPtr(lower_id).?.boundaries_pending = false;
+    const later: world_clock.Time = .{ .milliseconds = plant.due.milliseconds + 3_000 };
+    try std.testing.expectEqual(.young, (try T.advance(service, later)).advanced.descriptor.variant.shape_id);
+    try std.testing.expect(fixture.player.subscriptions.get(root_id).?.blocks_pending);
+    try std.testing.expect(fixture.player.subscriptions.get(lower_id).?.boundaries_pending);
+    try std.testing.expectEqual(state.surface_revisions.get(root_id), state.surface_revisions.get(lower_id));
+    const young = state.tree_growth.at(T.root).?;
+    try std.testing.expectEqual(later.milliseconds + 20 * std.time.ms_per_min, young.due.milliseconds);
+    try std.testing.expectError(error.StaleTree, service.tryUprootTree(plant.instance, .{ .id = 1, .inventory_revision = 1 }));
+    try std.testing.expectEqual(null, service.players.get(1).?.inventory);
+
+    const stem_path: tree_shapes.WorldCell = .{ T.root[0], T.root[1], T.root[2] + 2 };
+    try std.testing.expectEqual(.leaves, try T.material(service, stem_path));
+    try WorkbenchTest.raw(state, stem_path, .remove);
+    try WorkbenchTest.raw(state, stem_path, .{ .put = .tree_trunk });
+    const replacement = (try T.advance(service, young.due)).blocked;
+    try std.testing.expectEqual(stem_path, replacement.cell.?);
+    try std.testing.expectEqual(.tree_trunk, replacement.reason.occupied);
+    try std.testing.expectEqual(.tree_trunk, try T.material(service, stem_path));
+    try WorkbenchTest.raw(state, stem_path, .remove);
+    try T.wake(service, replacement.dependency());
+    const matured = (try service.tryAdvanceTreeGrowth(service.dueTreeGrowth().?)).advanced;
+    try std.testing.expectEqualDeep(plant.adultDescriptor(), matured.descriptor);
+    try std.testing.expectEqual(plant.instance, matured.instance());
+    try std.testing.expectEqual(.living_trunk, try T.material(service, stem_path));
+    try std.testing.expectEqual(.none, try T.material(service, .{ T.root[0], T.root[1] + 1, T.root[2] + 2 }));
+    try std.testing.expectEqual(0, state.tree_growth.count());
+    var ids: [tree_ownership.max_intersecting_chunks]ChunkId = undefined;
+    for (tree_ownership.intersectingChunks(matured.descriptor, service.layout, &ids)) |id| {
+        try std.testing.expectEqualDeep(matured, state.modified_chunks.getPtr(id).?.metadata.trees.find(matured.instance()).?);
+        try std.testing.expect(service.dirty_surfaces.contains(id));
+    }
+}
+
+test "tree growth transaction arbitrates touching crowns and keeps their shared foliage" {
+    const T = TreeGrowthTransactionTest;
+    var fixture: TreeFellingTest = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const state = &service.worker_state;
+    const roots = [_]tree_shapes.WorldCell{ .{ 38, 31, 64 }, .{ 42, 31, 64 } };
+    var plants: [roots.len]tree_growth.Record = undefined;
+    for (roots, &plants, 1..) |root, *plant, id| {
+        try T.giveSapling(service, id);
+        try WorkbenchTest.raw(state, .{ root[0], root[1], root[2] - 1 }, .{ .put = .dirt });
+        plant.* = (try service.tryPlantTree(.{ root[0], root[1], root[2] }, .{ .id = id, .inventory_revision = 0 })).planted;
+    }
+    for (plants) |plant| try std.testing.expectEqual(.young, (try T.advance(service, plant.due)).advanced.descriptor.variant.shape_id);
+    const adult_due = state.tree_growth.at(roots[0]).?;
+    const first = (try T.advance(service, adult_due.due)).advanced;
+    const second = service.dueTreeGrowth().?;
+    try std.testing.expect(!first.instance().eql(second.instance));
+    const blocked = (try service.tryAdvanceTreeGrowth(second)).blocked;
+    try std.testing.expectEqual(.leaves, blocked.reason.occupied);
+    try std.testing.expectEqual(.young, state.tree_growth.at(second.instance.root).?.stage);
+    var blockers: std.ArrayList(tree_edits.Blocker) = .empty;
+    defer blockers.deinit(T.a);
+    _ = try service.checkTreeGrowth(second.instance, &blockers);
+    for (blockers.items) |blocker| {
+        try std.testing.expectEqual(.leaves, blocker.reason.occupied);
+        try WorkbenchTest.raw(state, blocker.cell.?, .remove);
+    }
+    try T.wake(service, blocked.dependency());
+    const grown = (try service.tryAdvanceTreeGrowth(service.dueTreeGrowth().?)).advanced;
+    try std.testing.expectEqualDeep(second.adultDescriptor(), grown.descriptor);
+    try std.testing.expectEqual(.leaves, try T.material(service, blocked.cell.?));
+    _ = try service.tryFellTree(.{ .hit = first.descriptor.root, .instance = first.instance(), .variant = first.descriptor.variant });
+    try std.testing.expectEqual(.leaves, try T.material(service, blocked.cell.?));
+}
+
+test "tree growth transaction checks quarry claims on support and empty crown cells" {
+    const T = TreeGrowthTransactionTest;
+    var fixture: TreeFellingTest = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const state = &service.worker_state;
+    try T.giveSapling(service, 1);
+    const actor: tree_edits.Player = .{ .id = 1, .inventory_revision = 0 };
+    _ = try state.zones.register(T.a, .{ .min = T.floor, .size = .{ 1, 1, 1 } }, .{}, &.{.{ .cell = T.floor, .value = .{ .material = .dirt } }});
+    const bad_support = (try service.tryPlantTree(T.position, actor)).blocked;
+    try std.testing.expectEqual(T.floor, bad_support.cell.?);
+    try std.testing.expectEqual(.quarry, bad_support.reason.claimed);
+    try std.testing.expectEqual(T.sapling, service.players.get(1).?.inventory);
+    try std.testing.expectEqual(0, state.tree_growth.count());
+    const high = (try service.checkTreePlanting(.{ 0, 31, 124 }, null)).blocked;
+    try std.testing.expect(high.reason == .no_fitting_variant);
+
+    const position: [3]i64 = .{ 0, 42, 64 };
+    try WorkbenchTest.raw(state, .{ 0, 42, 63 }, .{ .put = .dirt });
+    const adult = (try service.checkTreePlanting(position, null)).allowed.adult;
+    const cell = T.remoteLeaf(adult, service.layout.size_in_blocks);
+    _ = try state.zones.register(T.a, .{ .min = cell, .size = .{ 1, 1, 1 } }, .{}, &.{});
+    try std.testing.expectEqual(.none, try T.material(service, cell));
+    const preview = (try service.checkTreePlanting(position, null)).allowed;
+    try std.testing.expectEqual(.quarry, preview.future.first_blocker.?.reason.claimed);
+    const plant = (try service.tryPlantTree(position, actor)).planted;
+    const blocked = (try T.advance(service, plant.due)).blocked;
+    try std.testing.expectEqual(cell, blocked.cell.?);
+    try std.testing.expectEqual(.quarry, blocked.reason.claimed);
+}
+
+test "tree growth transaction uproots a sapling and registers the workbench its aisle blocked" {
+    const T = TreeGrowthTransactionTest;
+    var fixture: TreeFellingTest = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const state = &service.worker_state;
+    try fixture.observe(.{ 42, 21, 64 });
+    service.players.getPtr(1).?.inventory = T.sapling;
+    const bench: workbench.Geometry = .{ .middle = .{ 0, 30, 64 }, .front = .north };
+    try std.testing.expectEqual(.aisle, bench.requirement(service.layout.size_in_blocks[0], T.root));
+    try WorkbenchTest.raw(state, T.floor, .{ .put = .dirt });
+    const plant = (try service.tryPlantTree(T.position, .{ .id = 1, .inventory_revision = 0 })).planted;
+    try WorkbenchTest.floor(state, bench, T.floor);
+    try WorkbenchTest.members(state, bench, null);
+    try std.testing.expectEqual(null, WorkbenchTest.record(state, bench));
+    const id = plant.current().rootChunk(service.layout);
+    try fixture.player.subscriptions.put(T.a, id, .{ .id = 1, .mode = .blocks, .workbench_pending = false });
+
+    try service.tryUprootTree(plant.instance, .{ .id = 1, .inventory_revision = 1 });
+    try std.testing.expect(WorkbenchTest.record(state, bench).?.registered());
+    try std.testing.expect(fixture.player.subscriptions.get(id).?.workbench_pending);
+    try std.testing.expectEqual(T.sapling, service.players.get(1).?.inventory);
+    const blocked = (try service.tryPlantTree(T.position, .{ .id = 1, .inventory_revision = 2 })).blocked;
+    try std.testing.expectEqual(.workbench, blocked.reason.claimed);
+}
+
+test "tree growth transaction retries allocation and capture failures without partial terrain or inventory" {
+    const T = TreeGrowthTransactionTest;
+    const actor: tree_edits.Player = .{ .id = 1, .inventory_revision = 0 };
+    for (0..96) |failure_index| {
+        var fixture: TreeFellingTest = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const service = &fixture.service;
+        const state = &service.worker_state;
+        try T.giveSapling(service, 1);
+        try WorkbenchTest.raw(state, T.floor, .{ .put = .grass });
+        const floor_coords, _ = world_module.splitBlockCoords(T.floor);
+        const floor_id = service.layout.encodeChunkCoords(floor_coords);
+        try service.source_holds.put(T.a, floor_id, 1);
+        try std.testing.expectError(error.CapturePending, service.tryPlantTree(T.position, actor));
+        try std.testing.expectEqual(.grass, try T.material(service, T.floor));
+        try std.testing.expectEqual(.none, try T.material(service, T.root));
+        try std.testing.expectEqual(1, state.tree_growth.next_id);
+        try std.testing.expectEqual(0, service.players.get(1).?.inventory_revision);
+        _ = service.source_holds.remove(floor_id);
+
+        var failing = std.testing.FailingAllocator.init(T.a, .{ .fail_index = failure_index, .resize_fail_index = 0 });
+        service.allocator = failing.allocator();
+        const plant = service.tryPlantTree(T.position, actor);
+        service.allocator = T.a;
+        if (plant) |result| {
+            try std.testing.expectEqual(1, result.planted.instance.lifetime);
+            try std.testing.expect(failure_index >= 5);
+            return;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(.grass, try T.material(service, T.floor));
+            try std.testing.expectEqual(.none, try T.material(service, T.root));
+            try std.testing.expectEqual(1, state.tree_growth.next_id);
+            try std.testing.expectEqual(0, state.tree_growth.count());
+            try std.testing.expectEqual(0, service.players.get(1).?.inventory_revision);
+            try std.testing.expectEqual(T.sapling, service.players.get(1).?.inventory);
+            try std.testing.expectEqual(0, service.dirty_surfaces.count());
+            const retried = (try service.tryPlantTree(T.position, actor)).planted;
+            try std.testing.expectEqual(1, retried.instance.lifetime);
+        }
+    }
+    return error.TestDidNotReachCommit;
+}
+
+test "tree growth transaction waits for an occupied leaf retained by a neighboring young crown" {
+    const T = TreeGrowthTransactionTest;
+    var fixture: TreeFellingTest = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const state = &service.worker_state;
+    const roots = [_]tree_shapes.WorldCell{ .{ 38, 31, 64 }, .{ 39, 31, 64 } };
+    var plants: [roots.len]tree_growth.Record = undefined;
+    for (roots, &plants, 1..) |root, *plant, id| {
+        try T.giveSapling(service, id);
+        try WorkbenchTest.raw(state, .{ root[0], root[1], root[2] - 1 }, .{ .put = .dirt });
+        plant.* = (try service.tryPlantTree(.{ root[0], root[1], root[2] }, .{ .id = id, .inventory_revision = 0 })).planted;
+    }
+    const first = (try T.advance(service, plants[0].due)).advanced;
+    const blocked = (try T.advance(service, plants[1].due)).blocked;
+    try std.testing.expectEqual(.leaves, blocked.reason.occupied);
+    var blockers: std.ArrayList(tree_edits.Blocker) = .empty;
+    defer blockers.deinit(T.a);
+    _ = try service.checkTreeGrowth(plants[1].instance, &blockers);
+    for (blockers.items) |blocker| try WorkbenchTest.raw(state, blocker.cell.?, .remove);
+    try T.wake(service, blocked.dependency());
+    const second = (try service.tryAdvanceTreeGrowth(plants[1])).advanced;
+
+    const first_young = state.tree_growth.get(first.lifetime).?;
+    state.time = first_young.due;
+    const retained = (try service.tryAdvanceTreeGrowth(first_young)).blocked;
+    try std.testing.expectEqual(.leaves, retained.reason.occupied);
+    try std.testing.expectEqual(tree_shapes.WorldCell{ roots[0][0], roots[0][1], roots[0][2] + 2 }, retained.cell.?);
+    _ = try service.tryFellTree(.{ .hit = roots[1], .instance = second.instance(), .variant = second.descriptor.variant });
+    try std.testing.expectEqual(.leaves, try T.material(service, retained.cell.?));
+    try T.wake(service, retained.dependency());
+    const adult = (try service.tryAdvanceTreeGrowth(first_young)).advanced;
+    try std.testing.expectEqualDeep(first_young.adultDescriptor(), adult.descriptor);
+    try std.testing.expectEqual(.living_trunk, try T.material(service, retained.cell.?));
+}
+
+test "tree growth transaction replaces a fully pruned chunk reference in a flat cave" {
+    const T = TreeGrowthTransactionTest;
+    var fixture: TreeFellingTest = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const state = &service.worker_state;
+    try T.giveSapling(service, 1);
+    const position: [3]i64 = .{ 0, 21, 29 };
+    const adult = try T.carve(service, position);
+    const plant = (try service.tryPlantTree(position, .{ .id = 1, .inventory_revision = 0 })).planted;
+    _ = try T.advance(service, plant.due);
+    const young = state.tree_growth.at(plant.instance.root).?;
+    const pruned: tree_shapes.WorldCell = .{ 127, 21, 31 };
+    try std.testing.expectEqual(.leaves, try T.material(service, pruned));
+    try WorkbenchTest.raw(state, pruned, .remove);
+    const coords, _ = world_module.splitBlockCoords(pruned);
+    const id = service.layout.encodeChunkCoords(coords);
+    const old = state.modified_chunks.getPtr(id).?;
+    const revision = old.chunk_revision;
+    const occupied = old.solid_block_count;
+    try std.testing.expectEqualDeep(young.current(), old.metadata.trees.find(plant.instance).?);
+    try std.testing.expectEqualDeep(adult, (try T.advance(service, young.due)).advanced.descriptor);
+    const updated = state.modified_chunks.getPtr(id).?;
+    try std.testing.expectEqual(revision + 1, updated.chunk_revision);
+    try std.testing.expectEqual(occupied, updated.solid_block_count);
+    try std.testing.expectEqual(null, updated.metadata.trees.find(plant.instance));
+    try std.testing.expectEqual(.none, try T.material(service, pruned));
+}
+
+test "tree growth transaction uses natural climate and grows in an unlit tunnel" {
+    const T = TreeGrowthTransactionTest;
+    const a = T.a;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 1024, 512, 16 } });
+    var service: WorldDataService = .{
+        .layout = &layout,
+        .io = std.testing.io,
+        .allocator = a,
+        .worker = undefined,
+        .worker_state = .{
+            .layout = &layout,
+            .generator = try WorldGenerator.prepare(.{ .natural = .{ .seed = 12345 } }, a, &layout),
+            .tree_growth = .init(layout.size_in_blocks),
+        },
+    };
+    defer {
+        service.players.deinit(a);
+        service.dirty_surfaces.deinit(a);
+        service.worker_state.deinit(a);
+    }
+    service.worker_state.persistence_service = &service;
+    const state = &service.worker_state;
+    const generator = &state.generator;
+    try T.giveSapling(&service, 1);
+    const actor: tree_edits.Player = .{ .id = 1, .inventory_revision = 0 };
+    for ([_]@import("world_environment.zig").ClimateId{ .frozen, .desert }) |climate| {
+        const y = find: {
+            for (64..layout.size_in_blocks[1] - 64) |row| {
+                if (generator.climateAt(32, @intCast(row)) == climate) break :find @as(u32, @intCast(row));
+            }
+            return error.TestClimateMissing;
+        };
+        const rejected = (try service.tryPlantTree(.{ 32, y, 24 }, actor)).blocked;
+        try std.testing.expectEqual(climate, rejected.reason.climate);
+    }
+    try std.testing.expectEqual(T.sapling, service.players.get(1).?.inventory);
+    const spawn = generator.firstStart().?;
+    const root: tree_shapes.WorldCell = .{ spawn[0], spawn[1], 32 };
+    const position: [3]i64 = .{ root[0], root[1], root[2] };
+    const adult = try T.carve(&service, position);
+    const plant = (try service.tryPlantTree(position, actor)).planted;
+    try std.testing.expectEqual(.young, (try T.advance(&service, plant.due)).advanced.descriptor.variant.shape_id);
+    const due = state.tree_growth.at(root).?.due;
+    try std.testing.expectEqualDeep(adult, (try T.advance(&service, due)).advanced.descriptor);
+}
+
+const TreeGrowthTransactionSaveTest = struct {
+    const T = TreeGrowthTransactionTest;
+    const first_due: world_clock.Time = .{ .milliseconds = 10 * std.time.ms_per_min };
+    const adult_due: world_clock.Time = .{ .milliseconds = 30 * std.time.ms_per_min };
+
+    action: enum { plant, block, recover, mature, inspect_adult },
+    read_id: ?ChunkId = null,
+    saw_reading: bool = false,
+    result: anyerror!void = {},
+
+    fn invoke(self: *@This(), service: *WorldDataService) !void {
+        const deadline = persistence.now(std.testing.io) + 10 * std.time.ns_per_s;
+        while (persistence.now(std.testing.io) < deadline) {
+            var call: QuarryWorkloadBenchmark.Call = .{ .context = self, .run = worker };
+            QuarryWorkloadBenchmark.invoke(service, &call);
+            self.result catch |err| switch (err) {
+                error.DependencyPending => {
+                    try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+            return;
+        }
+        return error.TestLoadTimeout;
+    }
+
+    fn worker(service: *WorldDataService, raw: *anyopaque) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.result = self.apply(service);
+    }
+
+    fn apply(self: *@This(), service: *WorldDataService) !void {
+        service.admitPendingClock();
+        const state = &service.worker_state;
+        const size = service.layout.size_in_blocks;
+        const adult = tree_shapes.choosePlantedAdult(state.generator.seed(), T.position, size).?;
+        const wall = T.remoteLeaf(adult, size);
+        switch (self.action) {
+            .plant => {
+                try WorkbenchTest.raw(state, T.floor, .{ .put = .grass });
+                try WorkbenchTest.raw(state, wall, .{ .put = .stone });
+                const budget = &service.store.?.limits.max_tree_global_bytes;
+                const original = budget.*;
+                budget.* = service.globalCaptureBound(0, .{ .growth = 1 }, 0, .admission).retained / 2 - 1;
+                const actor: tree_edits.Player = .{ .id = 1, .inventory_revision = 0 };
+                try std.testing.expectError(error.Capacity, service.tryPlantTree(T.position, actor));
+                try std.testing.expectEqual(.grass, try T.material(service, T.floor));
+                try std.testing.expectEqual(T.sapling, service.players.get(1).?.inventory);
+                try std.testing.expectEqual(1, state.tree_growth.next_id);
+                budget.* = original;
+                const plant = (try service.tryPlantTree(T.position, actor)).planted;
+                try std.testing.expectEqual(first_due, plant.due);
+                return;
+            },
+            .recover => {
+                const plant = state.tree_growth.at(T.root).?;
+                try std.testing.expect(plant.waiting);
+                try std.testing.expectEqual(first_due, state.time);
+                try std.testing.expectEqual(first_due, plant.due);
+                if (try T.material(service, wall) == .stone) try WorkbenchTest.raw(state, wall, .remove);
+                try std.testing.expectEqual(null, service.players.get(1).?.inventory);
+            },
+            .inspect_adult => {
+                try std.testing.expectEqual(adult_due, state.time);
+                try std.testing.expectEqual(0, state.tree_growth.count());
+                try std.testing.expectEqual(2, state.tree_growth.next_id);
+                try std.testing.expectEqual(1, service.players.get(1).?.inventory_revision);
+                // Request the seam crown before the root.
+                try std.testing.expectEqual(.leaves, try T.material(service, wall));
+                const coords, _ = world_module.splitBlockCoords(wall);
+                const crown = state.modified_chunks.getPtr(service.layout.encodeChunkCoords(coords)).?;
+                try std.testing.expectEqualDeep(adult, crown.metadata.trees.find(.{ .root = T.root, .lifetime = 1 }).?.descriptor);
+                return;
+            },
+            .block, .mature => {},
+        }
+        if (self.read_id) |id| {
+            if (!state.modified_chunks.contains(id)) return error.DependencyPending;
+            try T.wake(service, .{ .chunk = id });
+            self.read_id = null;
+        }
+        switch (try service.tryAdvanceTreeGrowth(service.dueTreeGrowth().?)) {
+            .reading => |id| {
+                if (self.action == .block) try std.testing.expect(!state.tree_growth.at(T.root).?.waiting);
+                self.saw_reading = true;
+                self.read_id = id;
+                return error.DependencyPending;
+            },
+            .blocked => |blocker| {
+                try std.testing.expectEqual(.block, self.action);
+                try std.testing.expectEqual(wall, blocker.cell.?);
+                try std.testing.expectEqual(.stone, blocker.reason.occupied);
+            },
+            .advanced => |record| {
+                if (self.action == .recover) {
+                    try std.testing.expectEqual(.young, record.descriptor.variant.shape_id);
+                    try std.testing.expectEqual(adult_due, state.tree_growth.at(T.root).?.due);
+                } else {
+                    try std.testing.expectEqual(.mature, self.action);
+                    try std.testing.expectEqualDeep(adult, record.descriptor);
+                }
+            },
+        }
+    }
+};
+
+test "tree growth transaction survives cold reads, a saved wait and seam crown reload" {
+    const S = TreeGrowthTransactionSaveTest;
+    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{.{
+        .id = 1,
+        .feet = .{ 0, 0, 0 },
+        .yaw = 0,
+        .pitch = 0,
+        .inventory = S.T.sapling,
+    }}, .{});
+    defer f.deinit();
+    var step: S = .{ .action = .plant };
+    try step.invoke(f.service);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    try f.reopen();
+
+    try f.service.advanceTo(S.first_due);
+    step = .{ .action = .block };
+    try step.invoke(f.service);
+    try std.testing.expect(step.saw_reading);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    try f.reopen();
+
+    step = .{ .action = .recover };
+    try step.invoke(f.service);
+    try f.service.advanceTo(S.adult_due);
+    step = .{ .action = .mature };
+    try step.invoke(f.service);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
+    try f.reopen();
+    step = .{ .action = .inspect_adult };
+    try step.invoke(f.service);
+}
+
+test "tree crown cover admits quarry soil save costs and invalidates stale mining across a chunk face" {
+    const Cover = struct {
+        const T = TreeGrowthTransactionTest;
+        const root: tree_shapes.WorldCell = .{ 0, 31, 62 };
+        const grass: tree_shapes.WorldCell = .{ 127, 31, 63 };
+        const leaf: tree_shapes.WorldCell = .{ 127, 31, 64 };
+        const due: world_clock.Time = .{ .milliseconds = 10 * std.time.ms_per_min };
+
+        action: enum { plant, grow },
+        result: anyerror!void = {},
+
+        fn invoke(self: *@This(), service: *WorldDataService) !void {
+            var call: QuarryWorkloadBenchmark.Call = .{ .context = self, .run = worker };
+            QuarryWorkloadBenchmark.invoke(service, &call);
+            return self.result;
+        }
+
+        fn worker(service: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result = if (self.action == .plant) plant(service) else grow(service);
+        }
+
+        fn plant(service: *WorldDataService) !void {
+            const state = &service.worker_state;
+            try WorkbenchTest.raw(state, .{ grass[0], grass[1], grass[2] - 1 }, .{ .put = .stone });
+            try WorkbenchTest.raw(state, grass, .{ .put = .grass });
+            _ = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = grass, .size = .{ 1, 1, 1 } } });
+            try WorkbenchTest.raw(state, .{ root[0], root[1], root[2] - 1 }, .{ .put = .dirt });
+            const planted = (try service.tryPlantTree(.{ root[0], root[1], root[2] }, .{ .id = 1, .inventory_revision = 0 })).planted;
+            try std.testing.expectEqual(due, planted.due);
+        }
+
+        fn grow(service: *WorldDataService) !void {
+            service.admitPendingClock();
+            const state = &service.worker_state;
+            const active = service.dueTreeGrowth().?;
+            const coords, const local = world_module.splitBlockCoords(grass);
+            const id = service.layout.encodeChunkCoords(coords);
+            try std.testing.expectEqual(service.durable_zone_revision, state.zones.revision);
+            try std.testing.expectEqual(0, state.zones.dirty_chunks.items.len);
+            try std.testing.expectEqual(.grass, state.zones.cellAt(grass).?.material);
+            const sequence = state.modified_chunks.getPtr(id).?.cell_changes.sequence;
+            {
+                var read: ReadContext = .{ .state = state, .allocator = T.a };
+                defer read.deinit();
+                var removed: tree_felling.Removals = .empty;
+                defer removed.deinit(T.a);
+                try service.collectOutgoingTree(&read, active.current(), &removed);
+                var plan: WorldDataService.TreeTerrainPlan = .{};
+                defer plan.deinit(service);
+                try service.prepareTreeTerrain(&read, &plan, active.current(), active.next(), &removed, .{});
+                try std.testing.expectEqual(1, plan.zone_grass.items.len);
+                try std.testing.expectEqual(grass, plan.zone_grass.items[0].cell);
+                try std.testing.expect(plan.zone_grass.items[0].covered);
+                try std.testing.expectEqual(0, plan.benches.additions.records.count());
+                const terrain = try service.captureTerrainBoundWithTreePlan(&.{}, null, &plan.chunks);
+                const previous_limit = service.limits.working_bytes;
+                defer service.limits.working_bytes = previous_limit;
+                service.limits.working_bytes = try service.captureAdmissionWorkingBytes(terrain, 0);
+                try service.ensureTreeSaveCapacity(terrain, 0, 0, .{});
+                try std.testing.expectError(error.WorkingCapacityExceeded, service.tryAdvanceTreeGrowth(active));
+                try std.testing.expectEqual(active, service.dueTreeGrowth().?);
+                try std.testing.expectEqual(.grass, state.zones.cellAt(grass).?.material);
+                try std.testing.expectEqual(.none, try T.material(service, leaf));
+                try std.testing.expectEqual(sequence, state.modified_chunks.getPtr(id).?.cell_changes.sequence);
+            }
+            try std.testing.expectEqualDeep(active.next(), (try service.tryAdvanceTreeGrowth(active)).advanced);
+            try std.testing.expectEqual(.dirt, state.zones.cellAt(grass).?.material);
+            try std.testing.expectEqual(.leaves, try T.material(service, leaf));
+            try std.testing.expect(!state.modified_chunks.getPtr(id).?.cell_changes.unchangedSince(transformations.index(local), sequence));
+            const mined = try state.tryApplyOperation(T.a, .{
+                .block = grass,
+                .action = .remove,
+                .player = .{ .id = 1, .inventory_revision = 1, .expected_sequence = sequence },
+            });
+            defer mined.chunk.deinit(T.a);
+            try std.testing.expectEqual(.target_changed, mined.status);
+            try std.testing.expectEqual(null, service.players.get(1).?.inventory);
+        }
+    };
+    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{.{
+        .id = 1,
+        .feet = .{ 0, 0, 0 },
+        .yaw = 0,
+        .pitch = 0,
+        .inventory = Cover.T.sapling,
+    }}, .{});
+    defer f.deinit();
+    var cover: Cover = .{ .action = .plant };
+    try cover.invoke(f.service);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    try f.service.advanceTo(Cover.due);
+    cover.action = .grow;
+    try cover.invoke(f.service);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    var zones = try f.store.zones.restore(Cover.T.a, f.layout.size_in_blocks, f.store.limits.zones);
+    defer zones.deinit(Cover.T.a);
+    try std.testing.expectEqual(.dirt, zones.cellAt(Cover.grass).?.material);
+}
 
 test "tree growth save captures sapling occupancy and preserves waits changed after capture" {
     const T = TreeGrowthSaveTest;
