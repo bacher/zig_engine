@@ -465,6 +465,21 @@ Lighting controls edit the active scene and take effect on the next rendered fra
 
 Unlit surfaces appear black in the normal, CSM, direct, and ambient views. Albedo and visibility views bypass exposure and tone mapping. The two comparison tone mappers are Benjamin Wrensch's fit of Troy Sobotka's AgX and Krzysztof Narkowicz's fit of the ACES RRT + ODT curve. The final pass converts the AgX fit's gamma-2.2 result to linear RGB before applying the common sRGB output transfer function. [AgX approximation](https://iolite-engine.com/blog_posts/minimal_agx_implementation) · [ACES approximation](https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/)
 
+### Lighting presets
+
+In a debug build of either app, press F3 and expand **Lighting** to try the four starting points in **Presets**.
+
+| Preset | Look |
+| --- | --- |
+| Natural | Default lighting, Lambert diffuse, Khronos PBR Neutral, and neutral grading. Use it to reset the full look. |
+| Cozy | Soft, warm light with Wrap diffuse and gentler contrast. |
+| Stylized | Cool light with violet shadows, soft three-band Toon transitions, and AgX. |
+| Graphic | Sharp two-band Toon transitions, punchy colors, and ACES. |
+
+To save the current look, enter a **Preset name** and click **Save preset**. If the name exists, **Overwrite** saves the settings at confirmation time and **Cancel** keeps the previous version. Pick a name in **Load saved preset** to apply it. A preset holds the sun direction, color, intensity and diffuse response, both ambient colors and intensities, SSAO enablement, strength and blur, exposure, tone mapper, and all grading controls. Applying it selects **Final** and leaves the camera and shadow cascade setup in place. Failed loads keep your current look. [Preset definitions](../src/engine/lighting_preset.zig)
+
+Both apps share the `lighting-presets/` folder under the working directory you launched them from. Debug builds remember the last successful built-in selection, named load, or save. Selecting **Natural** resets the full look and makes it the startup selection. Slider edits and the separate panel resets stay in the current session until you save them. If a remembered selection is missing or invalid, startup uses Natural. Release builds start with Natural and use Khronos PBR Neutral.
+
 ## Color grading
 
 Expand **Color Grading** after pressing F3. Adjustments apply in the **Final** view on the next rendered frame. **Enabled** toggles the look while keeping its settings for comparison. **Reset grading** restores the neutral grading defaults and enables the grade. Lighting and grading have independent resets.

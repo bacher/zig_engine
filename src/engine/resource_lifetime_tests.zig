@@ -70,6 +70,7 @@ fn createEngine(gctx: *zgpu.GraphicsContext) !*Engine {
     engine.aspect_ratio = 1;
     engine.time = 0;
     engine.state = .{};
+    if (@import("builtin").mode == .debug) engine.lighting_presets = .{};
     engine.frame_stats = .{};
     engine.active_scene = null;
     engine.live_scene_count = 0;

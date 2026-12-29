@@ -58,6 +58,12 @@ const Game = struct {
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
 
+    const lighting_preset_dir = if (debug_cursor_enabled)
+        std.Io.Dir.cwd().openDir(init.io, ".", .{}) catch null
+    else
+        null;
+    defer if (lighting_preset_dir) |directory| directory.close(init.io);
+
     // Change current working directory to where the executable is located.
     {
         const path = std.process.executableDirPathAlloc(init.io, allocator) catch ".";
@@ -91,6 +97,7 @@ pub fn main(init: std.process.Init) !void {
             .window_context = window_context,
             .content_dir = content_dir,
             .zgui = true,
+            .lighting_preset_dir = lighting_preset_dir,
         },
         .{
             .argument = game,
@@ -299,6 +306,7 @@ pub fn main(init: std.process.Init) !void {
     // -- Light --
 
     try scene.addDirectionalLight(@import("engine").default_directional_light);
+    engine.restoreLightingPreset();
 
     // -- ZGui --
 

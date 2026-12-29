@@ -67,7 +67,11 @@ const GPU_PostEffectShaderRuntimeSettings = post_effect.GPU_PostEffectShaderRunt
 const GPU_FinalPassUniform = @import("./bind_group_layouts/final_pass.zig").GPU_FinalPassUniform;
 const GPU_DisplaySettings = @import("display_color.zig").GPU_DisplaySettings;
 const ColorGrading = @import("color_grading.zig").ColorGrading;
+const lighting_preset = @import("lighting_preset.zig");
+const lighting_preset_ui = @import("lighting_preset_ui.zig");
 const zgui_utils = @import("./zgui_utils.zig");
+
+const debug_build = @import("builtin").mode == .debug;
 
 const DEBUG_INTERNAL_TEXTURE = false;
 const DEBUG_SHOW_WIREFRAME_OBJECTS = false;
@@ -75,17 +79,19 @@ const DEBUG_SHOW_WIREFRAME_OBJECTS = false;
 const GraphicsContextState = @typeInfo(@TypeOf(zgpu.GraphicsContext.present)).@"fn".return_type.?;
 
 const EngineState = struct {
-    ssao_enabled: bool = true,
-    ssao_blur_enabled: bool = true,
-    ssao_strength: f32 = 1,
+    ssao_enabled: bool = lighting_preset.default_ssao_enabled,
+    ssao_blur_enabled: bool = lighting_preset.default_ssao_blur_enabled,
+    ssao_strength: f32 = lighting_preset.default_ssao_strength,
     lighting_view: post_effect.LightingView = .final,
-    tone_mapper: post_effect.ToneMapper = .pbr_neutral,
+    tone_mapper: post_effect.ToneMapper = lighting_preset.default_tone_mapper,
 };
 
 const EngineInitOptions = struct {
     window_context: WindowContext,
     content_dir: []const u8,
     zgui: bool,
+    /// Borrowed launch directory for debug lighting presets.
+    lighting_preset_dir: ?std.Io.Dir = null,
 };
 
 pub const Engine = struct {
@@ -137,6 +143,8 @@ pub const Engine = struct {
     debug_panels_interactive: bool = false,
     lighting_window_y: ?f32 = null,
     color_grading_window_y: ?f32 = null,
+    lighting_preset_dir: if (debug_build) ?std.Io.Dir else void = if (debug_build) null else {},
+    lighting_presets: if (debug_build) lighting_preset_ui.State else void = if (debug_build) .{} else {},
     callbacks: Callbacks,
     content_dir: []const u8,
     clock_start: std.Io.Timestamp,
@@ -149,7 +157,7 @@ pub const Engine = struct {
     previous_cursor_capture: @import("input_controller.zig").CursorCapture = .always,
 
     state: EngineState = .{},
-    exposure_ev: f32 = 0,
+    exposure_ev: f32 = lighting_preset.default_exposure_ev,
     color_grading: ColorGrading = .{},
 
     // ---
@@ -412,6 +420,7 @@ pub const Engine = struct {
             .aspect_ratio = screen_size[0] / screen_size[1],
             .window_context = window_context,
             .zgui = options.zgui,
+            .lighting_preset_dir = if (debug_build) options.lighting_preset_dir else {},
             .callbacks = callbacks,
             .content_dir = content_dir_copied,
             .clock_start = clock_start,
@@ -468,6 +477,7 @@ pub const Engine = struct {
     pub fn deinit(engine: *Engine) void {
         std.debug.assert(engine.live_scene_count == 0);
         std.debug.assert(engine.active_scene == null);
+        if (debug_build) engine.lighting_presets.deinit(engine.allocator);
         engine.world_pipeline_cache.deinit();
         engine.temp_buffers.deinit(engine.allocator);
 
@@ -553,18 +563,21 @@ pub const Engine = struct {
         }
     }
 
+    fn effectiveToneMapper(mapper: post_effect.ToneMapper) post_effect.ToneMapper {
+        return if (debug_build) mapper else .pbr_neutral;
+    }
+
     pub fn displaySettings(engine: *const Engine) GPU_DisplaySettings {
-        const mapper: post_effect.ToneMapper = if (@import("builtin").mode == .debug) engine.state.tone_mapper else .pbr_neutral;
         return .{
             .exposure_ev = engine.exposure_ev,
-            .tone_mapper = @backingInt(mapper),
+            .tone_mapper = @backingInt(effectiveToneMapper(engine.state.tone_mapper)),
             .grading = if (engine.state.lighting_view == .final) .init(engine.color_grading) else .{},
         };
     }
 
     pub fn resetLighting(engine: *Engine) void {
         engine.state = .{};
-        engine.exposure_ev = 0;
+        engine.exposure_ev = lighting_preset.default_exposure_ev;
         if (engine.active_scene) |scene| {
             if (scene.directional_light) |*sun| sun.params = default_directional_light;
             scene.ambient_light = .{};
@@ -573,6 +586,52 @@ pub const Engine = struct {
 
     pub fn resetColorGrading(engine: *Engine) void {
         engine.color_grading = .defaults;
+    }
+
+    pub fn captureLightingPreset(engine: *const Engine) error{ NoScene, NoSun, InvalidPreset }!lighting_preset.Preset {
+        const scene = engine.active_scene orelse return error.NoScene;
+        const sun = if (scene.directional_light) |*sun| &sun.params else return error.NoSun;
+        const preset: lighting_preset.Preset = .{
+            .sun_direction = .{ sun.direction[0], sun.direction[1], sun.direction[2] },
+            .sun_color = sun.color[0..3].*,
+            .sun_intensity = sun.intensity,
+            .ambient = scene.ambient_light,
+            .diffuse = sun.diffuse,
+            .ssao_enabled = engine.state.ssao_enabled,
+            .ssao_blur_enabled = engine.state.ssao_blur_enabled,
+            .ssao_strength = engine.state.ssao_strength,
+            .exposure_ev = engine.exposure_ev,
+            .tone_mapper = effectiveToneMapper(engine.state.tone_mapper),
+            .grading = engine.color_grading,
+        };
+        try preset.validate();
+        return preset;
+    }
+
+    pub fn applyLightingPreset(engine: *Engine, preset: lighting_preset.Preset) error{ NoScene, NoSun, InvalidPreset, UnsupportedToneMapper }!void {
+        const scene = engine.active_scene orelse return error.NoScene;
+        const sun = if (scene.directional_light) |*sun| sun else return error.NoSun;
+        try preset.validate();
+        if (preset.tone_mapper != effectiveToneMapper(preset.tone_mapper)) return error.UnsupportedToneMapper;
+        sun.params.direction = .{ preset.sun_direction[0], preset.sun_direction[1], preset.sun_direction[2], 0 };
+        sun.params.color[0..3].* = preset.sun_color;
+        sun.params.intensity = preset.sun_intensity;
+        sun.params.diffuse = preset.diffuse;
+        scene.ambient_light = preset.ambient;
+        engine.state.ssao_enabled = preset.ssao_enabled;
+        engine.state.ssao_blur_enabled = preset.ssao_blur_enabled;
+        engine.state.ssao_strength = preset.ssao_strength;
+        engine.state.lighting_view = .final;
+        engine.state.tone_mapper = preset.tone_mapper;
+        engine.exposure_ev = preset.exposure_ev;
+        engine.color_grading = preset.grading;
+    }
+
+    pub fn restoreLightingPreset(engine: *Engine) void {
+        if (debug_build) {
+            const directory = engine.lighting_preset_dir orelse return;
+            engine.lighting_presets.restore(engine, .init(engine.io, directory));
+        }
     }
 
     fn onKeyRelease(engine: *Engine, params: KeyParams) void {
@@ -902,7 +961,7 @@ pub const Engine = struct {
                 .ssao_enabled = engine.state.ssao_enabled,
                 .ssao_blur_enabled = engine.state.ssao_blur_enabled,
                 .lighting_view = engine.state.lighting_view,
-                .tone_mapper = engine.state.tone_mapper,
+                .tone_mapper = effectiveToneMapper(engine.state.tone_mapper),
             };
 
             // shadow map pass

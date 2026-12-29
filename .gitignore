@@ -10,3 +10,6 @@ tmp/
 
 # Local persistent worlds selected by the voxel application.
 saves/
+
+# Local lighting presets shared by the Debug applications.
+lighting-presets/

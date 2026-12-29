@@ -101,6 +101,8 @@ Q switches between player and debug spectator modes. Each spectator excursion st
 
 In debug builds of either app, press F3 during gameplay to release the cursor and use the debug panels. Gameplay controls are blocked while the simulation continues. Press F3 again or Escape to return to gameplay.
 
+Expand **Lighting** and choose **Natural**, **Cozy**, **Stylized**, or **Graphic** under **Presets**. To keep the current lighting and color grading, enter a name and click **Save preset**. Use **Load saved preset** to switch looks. Both apps use `lighting-presets/` in the launch directory. Debug builds restore the last selected or saved preset on startup. Release builds start with the default Natural look. [Lighting presets](docs/rendering.md#lighting-presets)
+
 In the voxel app, M toggles the [world map](docs/world-map.md). The inset map shows the whole world's terrain and a gold directional player marker. Spectator mode adds a cyan directional marker and dims the original player marker. While the map is open, movement, camera look, and block tools are blocked; simulation continues. M, Escape, or the Close button returns to the game. Escape closes the map before opening the game menu.
 
 Debug builds let you teleport the active player or spectator by clicking the map with Mouse1. A successful teleport closes the map. Player destinations use the current safe standing surface; spectator destinations are four metres above the generated land or water. Release builds keep the map view-only.
