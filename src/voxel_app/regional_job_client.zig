@@ -1679,7 +1679,7 @@ test "cargo transit regional flight references deduplicate both job kinds and re
                 job.pickup = .{ 0, 8, 40 };
                 job.target = .{ 112, 72, 64 };
             },
-            .warehouse_haul, .workbench_haul, .food_haul, .direct_workbench_haul => unreachable,
+            .warehouse_haul, .workbench_haul, .food_haul, .direct_workbench_haul, .log_pile_haul => unreachable,
         }
         var keys: std.ArrayList(stream.RegionId) = .empty;
         defer keys.deinit(a);

@@ -40,6 +40,7 @@ const FoodWork = food_availability.Work;
 const gatherer = @import("gatherer_state.zig");
 const gatherer_wire = @import("persistence/gatherers.zig");
 const log_pile = @import("log_pile.zig");
+const log_pile_haul = @import("log_pile_haul.zig");
 const log_pile_state = @import("log_pile_state.zig");
 const log_pile_wire = @import("persistence/log_piles.zig");
 pub const tree_growth = @import("tree_growth.zig");
@@ -1978,6 +1979,7 @@ pub const WorldDataService = struct {
             const live = self.worker_state.liveAllocator(allocator);
             self.worker_state.log_piles = try log_pile_wire.restore(live, simulation.piles, self.layout.size_in_blocks, self.initial_time);
             try self.validateRestoredLogPiles(saved);
+            try self.validateRestoredLogPileHauls();
             self.worker_state.tree_growth = try tree_growth_wire.restore(live, simulation.growth, self.layout.size_in_blocks, self.initial_time);
             try self.validateRestoredGrowthRoots(saved);
             try self.restoreWorkbenches(saved);
@@ -3891,6 +3893,7 @@ pub const WorldDataService = struct {
             .warehouse => &.{ .warehouse_haul, .food_freight },
             .workbench => &.{ .workbench_batch, .workbench_direct, .workbench_inbound, .workbench_outbound },
             .gatherer => &.{.food_freight},
+            .log_pile => &.{.log_pile_haul},
         };
         const state = &self.worker_state;
         const direct = &self.direct_workbench_shortfalls;
@@ -4153,6 +4156,20 @@ pub const WorldDataService = struct {
                 const index = std.mem.indexOfScalar(rules.BlockType, next.output.items(), route.material) orelse return false;
                 return next.departOutput(true, index, state.time) != null;
             },
+            .log_pile_haul => |destination| {
+                const pile = state.log_piles.get(object.id) orelse return false;
+                if (!pile.canDispatch(state.time.milliseconds)) return false;
+                const root = pile.identity.root;
+                if (destination.kind == .warehouse) {
+                    const warehouse = warehouses.get(destination) orelse return false;
+                    return warehouse.enabled and warehouse.material == .tree_trunk and warehouse.canAdd(1) and
+                        supply_geometry.inSupplyRange(warehouses.world_size, .{ .min = root, .size = @splat(1) }, warehouse.geometry);
+                }
+                const entry = self.workbenchFreightEntry(destination) catch return false;
+                var next = entry.record.production;
+                return next.reserveInbound(entry.record.phase == .enabled, .tree_trunk) and
+                    workbench_jobs.reach(warehouses.world_size[0], entry.record.geometry).contains(supply_geometry.cellCenter(root));
+            },
             .food_freight, .workbench_direct => unreachable,
         }
     }
@@ -4302,6 +4319,7 @@ pub const WorldDataService = struct {
             .workbench_inbound, .workbench_outbound => self.workbench_freight.wakeFood(work.object, self.worker_state.time),
             .workbench_direct => self.direct_workbench.wakeFood(work.object),
             .food_freight => self.food_freight_schedule.wakeFood(work.object),
+            .log_pile_haul => {}, // The pile matcher owns departure wakes.
         }
     }
 
@@ -4327,6 +4345,7 @@ pub const WorldDataService = struct {
                 },
                 .workbench_direct => self.direct_workbench.foodTurnRunnable(work.object),
                 .food_freight => self.food_freight_schedule.foodTurnRunnable(work.object),
+                .log_pile_haul => false,
             };
             if (ready) return;
             self.yieldFoodPermission(work);
@@ -6959,7 +6978,7 @@ pub const WorldDataService = struct {
             // Accepted schedules contain both endpoints and lifetimes. A paid
             // job remains observable even if its source warehouse has gone.
             .construction => .fromConstruction(delivery),
-            .warehouse_haul, .workbench_haul, .direct_workbench_haul, .food_haul => .fromTimedHaul(delivery),
+            .warehouse_haul, .workbench_haul, .direct_workbench_haul, .food_haul, .log_pile_haul => .fromTimedHaul(delivery),
             .transfer => null,
         };
     }
@@ -7563,9 +7582,22 @@ pub const WorldDataService = struct {
         const sole_input_arrival = receiver_next.input.len == 0;
         if (!source_next.arriveOutbound() or !receiver_next.arriveInbound(delivery.intent.material)) return error.InvalidWorkbenchJob;
 
-        state.commitDirectWorkbenchHaulHandover(delivery);
+        state.commitHaulHandoverWithoutWarehouse(delivery);
         self.commitWorkbenchProduction(source, source_next);
         self.commitWorkbenchProduction(receiver, receiver_next);
+        if (sole_input_arrival) self.recordWorkbenchInputArrival(receiver, event.at);
+        return .applied;
+    }
+
+    fn finishLogPileBenchHaul(self: *WorldDataService, event: warehouse_haul_jobs.Event) !warehouse_state.Transition {
+        const state = &self.worker_state.warehouses;
+        const delivery = (try state.prepareLogPileBenchHandover(event, self.worker_state.time.milliseconds)) orelse return .replayed;
+        const receiver = try self.workbenchFreightEntry(delivery.intent.destination);
+        var next = receiver.record.production;
+        const sole_input_arrival = next.input.len == 0;
+        if (!next.arriveInbound(delivery.intent.material)) return error.InvalidWorkbenchJob;
+        state.commitHaulHandoverWithoutWarehouse(delivery);
+        self.commitWorkbenchProduction(receiver, next);
         if (sole_input_arrival) self.recordWorkbenchInputArrival(receiver, event.at);
         return .applied;
     }
@@ -7653,6 +7685,8 @@ pub const WorldDataService = struct {
                 self.finishWorkbenchHaul(event)
             else if (delivery != null and delivery.?.work == .direct_workbench_haul)
                 self.finishDirectWorkbenchHaul(event)
+            else if (delivery != null and delivery.?.work == .log_pile_haul and delivery.?.intent.destination.kind == .workbench)
+                self.finishLogPileBenchHaul(event)
             else
                 state.advanceWarehouseHaulEvent(event, self.worker_state.time.milliseconds)) catch |err| {
                 // Handover is allocation-free. Exhausted revisions or broken
@@ -8940,7 +8974,7 @@ pub const WorldDataService = struct {
         const deadline = switch (kind) {
             .construction => &self.construction_scheduling_retry_deadline,
             .warehouse => &self.warehouse_haul_scheduling_retry_deadline,
-            .quarry, .workbench, .gatherer => unreachable,
+            .quarry, .workbench, .gatherer, .log_pile => unreachable,
         };
         if (deadline.* == null) deadline.* = persistence.now(self.io) + 100 * std.time.ns_per_ms;
         self.scheduleWatchdog();
@@ -9523,7 +9557,7 @@ pub const WorldDataService = struct {
         const sources = @min(self.limits.manifest_entries, try std.math.add(usize, self.worker_state.modified_chunks.count(), additional_chunks));
         var overhead = try self.captureAdmissionOverhead(sources, persistence.maximumScratchBound(), additional_gatherers);
         if (additional_gatherers != 0) {
-            overhead = try std.math.add(usize, overhead, try self.warehouseCaptureWorkingBytes());
+            overhead = try std.math.add(usize, overhead, try self.warehouseCaptureWorkingBytes(0));
             overhead = try std.math.add(usize, overhead, try zoneCaptureWorkingBytes(try self.currentZoneCapturePlan()));
         }
         return self.limits.working_bytes -| self.limits.output_bytes -| overhead;
@@ -10161,6 +10195,44 @@ pub const WorldDataService = struct {
         }
     }
 
+    fn validateRestoredLogPileHauls(self: *const WorldDataService) !void {
+        const Delivery = warehouse_state.deliveries.Delivery;
+        const state = &self.worker_state;
+        const now = state.time.milliseconds;
+        const inset = state.generator.playableYInset();
+        var trips: std.ArrayList(*const Delivery) = .empty;
+        defer trips.deinit(self.allocator);
+        var records = state.warehouses.delivery_state.records.valueIterator();
+        while (records.next()) |delivery| {
+            if (delivery.work != .log_pile_haul) continue;
+            const source = delivery.intent.source.id;
+            const job = delivery.work.log_pile_haul;
+            const after_dispatch = std.math.add(u64, job.dispatch_ms, warehouse_haul_jobs.dispatch_interval_ms) catch return error.InvalidJobSchedule;
+            if (source >= state.log_piles.next_id or job.dispatch_ms > now or
+                job.pickup[1] < inset or job.pickup[1] >= state.warehouses.world_size[1] - inset) return error.InvalidJobSchedule;
+            if (state.log_piles.get(source)) |pile| {
+                const next = pile.next_dispatch_ms;
+                if (!std.meta.eql(job.pickup, pile.identity.root) or next < after_dispatch or
+                    (next != after_dispatch and next - after_dispatch < warehouse_haul_jobs.dispatch_interval_ms)) return error.InvalidJobSchedule;
+            }
+            try trips.append(self.allocator, delivery);
+        }
+        const Order = struct {
+            fn less(_: void, first: *const Delivery, second: *const Delivery) bool {
+                const a = first.intent.source.id;
+                const b = second.intent.source.id;
+                return a < b or (a == b and first.work.log_pile_haul.dispatch_ms < second.work.log_pile_haul.dispatch_ms);
+            }
+        };
+        std.mem.sortUnstable(*const Delivery, trips.items, {}, Order.less);
+        for (trips.items[0..trips.items.len -| 1], trips.items[@min(1, trips.items.len)..]) |first, second| {
+            if (first.intent.source.id != second.intent.source.id) continue;
+            const a = first.work.log_pile_haul;
+            const b = second.work.log_pile_haul;
+            if (b.dispatch_ms - a.dispatch_ms < warehouse_haul_jobs.dispatch_interval_ms or !std.meta.eql(a.pickup, b.pickup)) return error.InvalidJobSchedule;
+        }
+    }
+
     fn restoreFoodHauls(self: *WorldDataService) !void {
         const state = &self.worker_state;
         var jobs = state.warehouses.delivery_state.records.valueIterator();
@@ -10186,7 +10258,8 @@ pub const WorldDataService = struct {
         var deliveries = state.delivery_state.records.valueIterator();
         while (deliveries.next()) |delivery| {
             const workbench_construction = delivery.work == .construction and delivery.intent.source.kind == .workbench;
-            const haul = delivery.workbenchHaulSchedule() orelse delivery.directWorkbenchHaulSchedule();
+            const pile_inbound = delivery.work == .log_pile_haul and delivery.intent.destination.kind == .workbench;
+            const haul = if (pile_inbound) delivery.work.log_pile_haul else delivery.workbenchHaulSchedule() orelse delivery.directWorkbenchHaulSchedule();
             const dispatch_ms = if (workbench_construction) delivery.work.construction.dispatch_ms else (haul orelse continue).dispatch_ms;
             if (dispatch_ms > now) return error.InvalidWorkbenchJob;
             var source: ?*const workbench.Entry = null;
@@ -10195,6 +10268,10 @@ pub const WorldDataService = struct {
                 // Construction validation checked the source's issued ID and
                 // route. Its cooldown participates alongside all bench freight.
                 source = self.workbenchFreightEntry(delivery.intent.source) catch null;
+            } else if (pile_inbound) {
+                destination = try self.workbenchFreightEntry(delivery.intent.destination);
+                const expected = log_pile_haul.workbenchSchedule(state.world_size, haul.?.pickup, destination.?.record.geometry, dispatch_ms) catch return error.InvalidWorkbenchJob;
+                if (!std.meta.eql(expected, haul.?)) return error.InvalidWorkbenchJob;
             } else if (delivery.work == .direct_workbench_haul) {
                 delivery.validate(state.delivery_state.next_id) catch return error.InvalidWorkbenchJob;
                 source = try self.workbenchFreightEntry(delivery.intent.source);
@@ -12207,6 +12284,62 @@ pub const WorldDataService = struct {
         }
     };
 
+    const LogHaulRecipient = struct {
+        service: *WorldDataService,
+        delivery: warehouse_state.deliveries.Delivery,
+        work: FoodWork,
+        payment: *const WorkerPayment,
+        input: ?struct { entry: *workbench.Entry, next: workbench_production.State } = null,
+
+        fn commit(context: *anyopaque, material: rules.BlockType) void {
+            const recipient: *LogHaulRecipient = @ptrCast(@alignCast(context));
+            const self = recipient.service;
+            const warehouses = &self.worker_state.warehouses;
+            const delivery = recipient.delivery;
+            std.debug.assert(material == delivery.intent.material);
+            warehouses.commitLogPileHaulDelivery(delivery);
+            self.commitWorkerPayment(recipient.work, recipient.payment, null);
+            if (recipient.input) |input| {
+                self.commitWorkbenchProduction(input.entry, input.next);
+            } else {
+                self.notifyWarehouseChanged(warehouses.get(delivery.intent.destination).?);
+            }
+            self.observeDelivery(delivery);
+        }
+    };
+
+    /// Admit one selected route on the authority executor. The matcher chooses
+    /// the destination and owns the clock admission and food scheduling turn.
+    fn tryStartLogPileHaul(self: *WorldDataService, pile: log_pile.Instance, destination: warehouse_state.Identity) !warehouse_state.deliveries.Delivery {
+        if (self.is_shutting_down.load(.acquire)) return error.ServiceStopped;
+        if (self.blueprint_task != null or self.source_holds.count() != 0) return error.CapturePending;
+        if (!self.inspectionDeliveryRoom()) return error.Busy;
+
+        const state = &self.worker_state;
+        const now = state.time.milliseconds;
+        const change = try state.log_piles.prepareTake(pile, .{ .automatic = now });
+        const receiver = if (destination.kind == .workbench) try self.workbenchFreightEntry(destination) else null;
+        var next: workbench_production.State = undefined;
+        if (receiver) |entry| {
+            next = entry.record.production;
+            if (!next.reserveInbound(entry.record.phase == .enabled, .tree_trunk)) return error.WorkbenchInputRejected;
+        }
+        const source: warehouse_state.Identity = .{ .world_session = self.world_session, .kind = .log_pile, .id = pile.lifetime, .lifetime = pile.lifetime };
+        const delivery = try state.warehouses.prepareLogPileHaulDelivery(self.allocator, source, pile.root, destination, if (receiver) |entry| entry.record.geometry else null, now);
+        const work: FoodWork = .{ .object = source, .kind = .log_pile_haul };
+        var payment = try self.prepareWorkerPayment(work, .point(pile.root), .{ .delivery = delivery.work.log_pile_haul.food_cost }, .{ .log_pile_haul = destination }, 1);
+        defer payment.deinit(self.allocator);
+        var recipient: LogHaulRecipient = .{
+            .service = self,
+            .delivery = delivery,
+            .work = work,
+            .payment = &payment,
+            .input = if (receiver) |entry| .{ .entry = entry, .next = next } else null,
+        };
+        try self.applyLogWithdrawal(change, .{ .context = &recipient, .commit = LogHaulRecipient.commit }, 1);
+        return delivery;
+    }
+
     fn tryPlayerTreeAction(self: *WorldDataService, edit: @FieldType(Request, "tree_action"), reply: *OperationResult) !?rules.BlockType {
         const payload = edit.payload;
         if (!@import("block_targeting.zig").withinReach(self.layout, payload.viewpoint, payload.action.hit())) return error.OutOfReach;
@@ -12344,7 +12477,6 @@ pub const WorldDataService = struct {
     /// capture waits and other errors leave the recipient and stock unchanged.
     pub fn tryWithdrawLog(self: *WorldDataService, request: LogWithdrawal, recipient: LogRecipient) !log_pile_state.Change {
         const state = &self.worker_state;
-        const live = state.liveAllocator(self.allocator);
         const selection: struct { log_pile.Instance, log_pile.Take } = switch (request) {
             .manual => |manual| .{ manual.pile, .manual },
             .automatic => |automatic| .{ automatic, .{ .automatic = state.time.milliseconds } },
@@ -12352,8 +12484,15 @@ pub const WorldDataService = struct {
         const expected, const kind = selection;
         const change = try state.log_piles.prepareTake(expected, kind);
         if (request == .manual and !state.log_piles.get(expected.lifetime).?.occupies(self.layout.size_in_blocks, request.manual.hit)) return error.StalePileSlot;
+        try self.applyLogWithdrawal(change, recipient, 0);
+        return change;
+    }
+
+    fn applyLogWithdrawal(self: *WorldDataService, change: log_pile_state.Change, recipient: LogRecipient, additional_deliveries: usize) !void {
+        const state = &self.worker_state;
+        const live = state.liveAllocator(self.allocator);
         const withdrawal = change.withdrawal.?;
-        const save_delta: TreeSaveDelta = .{ .piles = if (withdrawal.retired) -1 else 0 };
+        const save_delta: TreeSaveDelta = .{ .piles = if (withdrawal.retired) -1 else 0, .deliveries = additional_deliveries };
         var read: ReadContext = .{ .state = state, .allocator = self.allocator };
         defer read.deinit();
 
@@ -12391,7 +12530,7 @@ pub const WorldDataService = struct {
         const extra_benches = benches.additions.records.count() -| benches.removals.count();
         if (grass_chunk) |id| {
             try self.ensurePileTransitionSaveCapacity(&.{id}, 1, 0, extra_benches, save_delta);
-        } else if (extra_benches != 0) {
+        } else if (extra_benches != 0 or additional_deliveries != 0) {
             try self.ensurePileTransitionSaveCapacity(&.{}, 0, 0, extra_benches, save_delta);
         }
 
@@ -12407,8 +12546,12 @@ pub const WorldDataService = struct {
         self.publishWorkbenchRegistrations(&benches);
         benches.commit(&state.workbenches, live);
         recipient.commit(recipient.context, .tree_trunk);
+        if (withdrawal.retired) {
+            const id = change.record.identity.lifetime;
+            const source: warehouse_state.Identity = .{ .world_session = self.world_session, .kind = .log_pile, .id = id, .lifetime = id };
+            self.forgetFoodWork(.{ .object = source, .kind = .log_pile_haul });
+        }
         self.lifecycle.unsaved_work = true;
-        return change;
     }
 
     fn publishLogPileChange(self: *WorldDataService, change: *const log_pile_state.Change) void {
@@ -12858,11 +13001,11 @@ pub const WorldDataService = struct {
         return bound;
     }
 
-    fn warehouseCaptureWorkingBytes(self: *const WorldDataService) !usize {
+    fn warehouseCaptureWorkingBytes(self: *const WorldDataService, additional_deliveries: usize) !usize {
         const state = &self.worker_state.warehouses;
-        if (state.revision == self.durable_warehouse_revision) return 0;
+        if (state.revision == self.durable_warehouse_revision and additional_deliveries == 0) return 0;
         const warehouses = state.records.count();
-        const deliveries = state.delivery_state.records.count();
+        const deliveries = state.delivery_state.records.count() + additional_deliveries;
         const pairs = state.balance_state.count();
         const snapshot = try warehouse_wire.encodedSizeWithBalanceAndFood(warehouses, deliveries, pairs, state.food_count);
         const scratch = try warehouse_wire.preparationMemoryBoundCountsWithBalanceAndFood(warehouses, deliveries, pairs, state.food_count, self.store.?.limits.warehouses);
@@ -12879,7 +13022,7 @@ pub const WorldDataService = struct {
         return std.math.add(usize, try std.math.mul(usize, 2, zones.encoded_size), zones.overhead_bytes);
     }
 
-    const TreeSaveDelta = struct { piles: i8 = 0, growth: i8 = 0 };
+    const TreeSaveDelta = struct { piles: i8 = 0, growth: i8 = 0, deliveries: usize = 0 };
     const GlobalCaptureBound = struct { retained: usize, scratch: usize, growth_validation: usize = 0 };
 
     fn globalCaptureBound(self: *const WorldDataService, additional_gatherers: usize, delta: TreeSaveDelta, additional_workbenches: usize, comptime cut: enum { admission, capture }) GlobalCaptureBound {
@@ -12937,7 +13080,7 @@ pub const WorldDataService = struct {
         var required = try self.captureAdmissionOverhead(terrain.sources, terrain.scratch, additional_gatherers);
         required = try std.math.add(usize, required, terrain.output);
         required = try std.math.add(usize, required, try self.blueprintJournalMemory(self.blueprint_journal_summary, self.blueprint_journal.capacity));
-        return std.math.add(usize, required, try self.warehouseCaptureWorkingBytes());
+        return std.math.add(usize, required, try self.warehouseCaptureWorkingBytes(0));
     }
 
     fn ensureGathererPlacementSaveCapacity(self: *const WorldDataService, chunk: ChunkId, touched: []const ChunkId) !void {
@@ -12963,7 +13106,7 @@ pub const WorldDataService = struct {
         var required = try self.captureWorkingOverhead(terrain.sources, terrain.scratch);
         required = try std.math.add(usize, required, global.retained + global.scratch + terrain.output);
         required = try std.math.add(usize, required, try self.blueprintJournalMemory(self.blueprint_journal_summary, self.blueprint_journal.capacity));
-        required = try std.math.add(usize, required, try self.warehouseCaptureWorkingBytes());
+        required = try std.math.add(usize, required, try self.warehouseCaptureWorkingBytes(delta.deliveries));
         if (self.worker_state.zones.revision != self.durable_zone_revision or additional_zone_chunks != 0) {
             required = try std.math.add(usize, required, try zone_wire.captureWorkingUpperBound(&self.worker_state.zones, store.limits.zones, additional_zone_chunks));
         }
@@ -13081,7 +13224,7 @@ pub const WorldDataService = struct {
         const global_bound = self.globalCaptureBound(0, .{}, 0, .capture);
         try self.ensureGlobalCaptureFits(global_bound);
         const warehouse_changed = self.worker_state.warehouses.revision != self.durable_warehouse_revision;
-        const warehouse_capture_bytes = try self.warehouseCaptureWorkingBytes();
+        const warehouse_capture_bytes = try self.warehouseCaptureWorkingBytes(0);
         const zone_plan = try self.currentZoneCapturePlan();
         const zone_changed = zone_plan != null;
         const zone_capture_bytes = try zoneCaptureWorkingBytes(zone_plan);
@@ -20199,6 +20342,253 @@ test "log pile last withdrawal commits one recipient with grass and workbench re
         }
     }
     return error.TestDidNotReachCommit;
+}
+
+const LogPileHaulTest = struct {
+    fn smallPile(service: *WorldDataService, root: log_pile.Cell) !log_pile.Instance {
+        const state = &service.worker_state;
+        try WorkbenchTest.raw(state, .{ root[0], root[1], root[2] - 1 }, .{ .put = .dirt });
+        const identity: log_pile.Instance = .{ .root = root, .lifetime = state.log_piles.next_id };
+        try state.prepareLogPile(service.allocator, .{ .identity = identity, .root_height = 2, .stock = 2 });
+        _ = state.commitLogPile();
+        return identity;
+    }
+
+    fn foodWarehouse(service: *WorldDataService, cell: [3]u32) !warehouse_state.Identity {
+        const id = try WorkbenchFreightTest.warehouse(service, cell, .food_crate, .normal, 0);
+        const record = service.worker_state.warehouses.getPtr(id).?;
+        try record.putFood(try .init(.init(500)), .at(service.worker_state.time));
+        try service.warehouse_food_deadlines.reserve(service.allocator, id.id);
+        service.setWarehouseFoodExpiry(id.id, record.food_stock.expiry());
+        service.foodWarehouseChanged(record.*, true);
+        return id;
+    }
+};
+
+test "log pile authority shares cooldown and demand across bench, warehouse and manual takes" {
+    const F = TreeFellingTest;
+    var f: F = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state;
+    const warehouses = &state.warehouses;
+    service.world_session = 1;
+    service.quarry_scheduling = .manual_fixture;
+    warehouses.* = .init(service.world_session, F.layout.size_in_blocks);
+    state.test_food_fixture = true;
+    state.workbench_food = .{ .limited = 1000 };
+
+    const pile = LogPileSaveTest.first;
+    try LogPileSaveTest.create(state, F.a, .{ .identity = pile, .root_height = 5, .neighbor = .west, .stock = 10 });
+    const second = try LogPileHaulTest.smallPile(service, .{ 8, 34, 65 });
+    const bench = try WorkbenchTest.assemble(service, .{ .middle = .{ 33, 25, 49 }, .front = .north });
+    const input = service.workbenchFoodIdentity(bench.id);
+    const warehouse = try WorkbenchFreightTest.warehouse(service, .{ 17, 34, 49 }, .tree_trunk, .normal, 4);
+    const distant = try WorkbenchFreightTest.warehouse(service, .{ 64, 110, 110 }, .tree_trunk, .normal, 0);
+    try std.testing.expectError(error.SourceOutOfRange, service.tryStartLogPileHaul(pile, distant));
+    try std.testing.expectError(error.WorkbenchInputRejected, service.tryStartLogPileHaul(pile, input));
+    try service.trySelectWorkbenchRecipe(bench, .pallets);
+    try std.testing.expectError(error.WorkbenchInputRejected, service.tryStartLogPileHaul(pile, input));
+    try service.trySetWorkbenchEnabled(bench, false);
+    try service.trySelectWorkbenchRecipe(bench, .sapling);
+    try std.testing.expectError(error.WorkbenchInputRejected, service.tryStartLogPileHaul(pile, input));
+    try service.trySetWorkbenchEnabled(bench, true);
+
+    const trip = try service.tryStartLogPileHaul(pile, input);
+    const job = trip.work.log_pile_haul;
+    try std.testing.expectEqual(0, job.dispatch_ms);
+    try std.testing.expectEqual(pile.root, job.pickup);
+    try std.testing.expectEqual(9, state.log_piles.get(pile.lifetime).?.stock);
+    try std.testing.expectEqual(1000 - job.food_cost, state.workbench_food.limited);
+    try std.testing.expectEqual(1, (try service.activeWorkbench(bench)).record.production.inbound.count(.tree_trunk));
+    try std.testing.expectError(error.WorkbenchInputRejected, service.tryStartLogPileHaul(second, input));
+    try std.testing.expectError(error.WorkbenchInputRejected, service.tryStartWorkbenchInbound(bench, warehouse, .tree_trunk));
+
+    state.time.milliseconds = 500;
+    try std.testing.expectError(error.DispatchCooldown, service.tryStartLogPileHaul(pile, warehouse));
+    const manual = try LogPileSaveTest.take(service, pile, .manual);
+    try std.testing.expectEqual(LogPileSaveTest.west[0], manual.withdrawal.?.vacated_slot[0]);
+    try std.testing.expectEqual(1000, manual.record.next_dispatch_ms);
+    _ = try LogPileSaveTest.take(service, second, .manual);
+
+    state.time.milliseconds = 1000;
+    // Four on hand with no unmet balancing demand. Two piles may reserve the remaining levels.
+    try std.testing.expectEqual(0, warehouses.get(warehouse).?.demand());
+    const first_to_stock = try service.tryStartLogPileHaul(pile, warehouse);
+    const last_log = try service.tryStartLogPileHaul(second, warehouse);
+    try std.testing.expectEqual(1000, first_to_stock.work.log_pile_haul.dispatch_ms);
+    try std.testing.expectEqual(1000, last_log.work.log_pile_haul.dispatch_ms);
+    try std.testing.expect(!state.log_piles.claims(second.root));
+    try std.testing.expect(!state.log_piles.claims(.{ second.root[0], second.root[1], second.root[2] - 1 }));
+    try std.testing.expectError(error.StalePile, LogPileSaveTest.take(service, second, .manual));
+    try std.testing.expectError(error.WarehouseHaulTimingRequired, warehouses.handover(last_log.id));
+    try std.testing.expectEqual(2, warehouses.get(warehouse).?.incoming);
+
+    state.time.milliseconds = 2000;
+    const before = state.log_piles.get(pile.lifetime).?;
+    const balance = state.workbench_food.limited;
+    try std.testing.expectError(error.CapacityExceeded, service.tryStartLogPileHaul(pile, warehouse));
+    try std.testing.expectEqual(before, state.log_piles.get(pile.lifetime).?);
+    try std.testing.expectEqual(balance, state.workbench_food.limited);
+    try service.trySetWorkbenchEnabled(bench, false);
+    _ = try warehouses.getPtr(warehouse).?.setEnabled(false);
+    while (warehouses.haul_work.peek()) |event| {
+        state.time.milliseconds = event.at;
+        service.processWarehouseHaulDeadlines();
+    }
+    try std.testing.expectEqual(6, warehouses.get(warehouse).?.stock);
+    try std.testing.expectEqual(0, warehouses.get(warehouse).?.obligations);
+    try std.testing.expectEqual(1, (try service.activeWorkbench(bench)).record.production.input.count(.tree_trunk));
+    try std.testing.expectEqual(balance, state.workbench_food.limited);
+    try warehouses.validate(F.a);
+}
+
+test "log pile authority preserves manual winner and rolls back a failed departure" {
+    var f: WarehouseAuthorityFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state;
+    state.log_piles = .init(service.layout.size_in_blocks);
+    const warehouse = try WorkbenchFreightTest.warehouse(service, .{ 32, 31, 145 }, .tree_trunk, .normal, 5);
+    const pile = try LogPileHaulTest.smallPile(service, .{ 26, 30, 145 });
+    _ = try LogPileSaveTest.take(service, pile, .manual);
+    state.workbench_food = .{ .limited = 100 };
+    const before = state.log_piles.get(pile.lifetime).?;
+    const allocator = service.allocator;
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 2 });
+    service.allocator = failing.allocator();
+    const attempt = service.tryStartLogPileHaul(pile, warehouse);
+    service.allocator = allocator;
+    try std.testing.expectError(error.OutOfMemory, attempt);
+    try std.testing.expectEqual(before, state.log_piles.get(pile.lifetime).?);
+    try std.testing.expectEqual(100, state.workbench_food.limited);
+    try std.testing.expectEqual(1, state.warehouses.delivery_state.next_id);
+    try std.testing.expectEqual(null, state.warehouses.haul_work.peek());
+    try std.testing.expectEqual(0, state.warehouses.get(warehouse).?.incoming);
+    try std.testing.expectEqual(0, state.warehouses.get(warehouse).?.obligations);
+
+    _ = try LogPileSaveTest.take(service, pile, .manual);
+    try std.testing.expectError(error.StalePile, service.tryStartLogPileHaul(pile, warehouse));
+    try std.testing.expectEqual(100, state.workbench_food.limited);
+    try std.testing.expectEqual(1, state.warehouses.delivery_state.next_id);
+}
+
+test "log pile freight resumes paid trips and a live cooldown after reopening" {
+    const f = try PersistenceFixture.initWithFoodMode(.{}, false, &.{}, .{}, false);
+    defer f.deinit();
+    const Check = struct {
+        phase: enum { dispatch, reopened, settled, reopened_settled } = .dispatch,
+        final_pile: log_pile.Instance = undefined,
+        live_pile: log_pile.Instance = undefined,
+        receiver_id: workbench.Id = undefined,
+        warehouse_id: u64 = undefined,
+        payer_id: u64 = undefined,
+        paid_balance: u32 = undefined,
+        plans: [2]warehouse_haul_jobs.Schedule = undefined,
+        result: anyerror!void = {},
+
+        fn invoke(self: *@This(), service: *WorldDataService) !void {
+            var call: QuarryWorkloadBenchmark.Call = .{ .context = self, .run = worker };
+            QuarryWorkloadBenchmark.invoke(service, &call);
+            return self.result;
+        }
+
+        fn worker(service: *WorldDataService, raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.result = self.apply(service);
+        }
+
+        fn apply(self: *@This(), service: *WorldDataService) !void {
+            service.admitPendingClock();
+            const state = &service.worker_state;
+            const warehouses = &state.warehouses;
+            if (self.phase == .dispatch) {
+                self.final_pile = try LogPileHaulTest.smallPile(service, .{ 0, 30, 64 });
+                self.live_pile = try LogPileHaulTest.smallPile(service, .{ 8, 33, 65 });
+                _ = try LogPileSaveTest.take(service, self.final_pile, .manual);
+                const bench = try WorkbenchTest.assemble(service, .{ .middle = .{ 39, 64, 49 }, .front = .north });
+                self.receiver_id = bench.id;
+                try service.trySelectWorkbenchRecipe(bench, .sapling);
+                const input = service.workbenchFoodIdentity(bench.id);
+                const destination = try WorkbenchFreightTest.warehouse(service, .{ 25, 35, 49 }, .tree_trunk, .normal, 4);
+                self.warehouse_id = destination.id;
+                const other_payer = try LogPileHaulTest.foodWarehouse(service, .{ 40, 95, 49 });
+                try std.testing.expect(service.canPayAt(.point(.{ 39, 64, 49 }), 100));
+                try std.testing.expectError(error.InsufficientFood, service.tryStartLogPileHaul(self.final_pile, input));
+                try std.testing.expectEqual(1, state.log_piles.get(self.final_pile.lifetime).?.stock);
+                try std.testing.expectEqual(0, state.log_piles.get(self.final_pile.lifetime).?.next_dispatch_ms);
+                try std.testing.expectEqual(1, warehouses.delivery_state.next_id);
+
+                const payer = try LogPileHaulTest.foodWarehouse(service, .{ 4, 34, 49 });
+                self.payer_id = payer.id;
+                self.plans[0] = (try service.tryStartLogPileHaul(self.final_pile, input)).work.log_pile_haul;
+                self.plans[1] = (try service.tryStartLogPileHaul(self.live_pile, destination)).work.log_pile_haul;
+                const total = self.plans[0].food_cost + self.plans[1].food_cost;
+                self.paid_balance = @intCast(500 - total);
+                try std.testing.expectEqual(self.paid_balance, warehouses.get(payer).?.food_stock.units.count());
+                try std.testing.expectEqual(500, warehouses.get(other_payer).?.food_stock.units.count());
+                try service.trySetWorkbenchEnabled(bench, false);
+                _ = try warehouses.getPtr(destination).?.setEnabled(false);
+                return;
+            }
+
+            const destination = warehouses.records.get(self.warehouse_id).?;
+            const receiver = try service.workbenchFreightEntry(service.workbenchFoodIdentity(self.receiver_id));
+            const payer = warehouses.records.get(self.payer_id).?;
+            try std.testing.expectEqual(null, state.log_piles.get(self.final_pile.lifetime));
+            try std.testing.expectEqual(1, state.log_piles.get(self.live_pile.lifetime).?.stock);
+            try std.testing.expectEqual(1000, state.log_piles.get(self.live_pile.lifetime).?.next_dispatch_ms);
+            try std.testing.expectEqual(.stopped, receiver.record.phase);
+            try std.testing.expect(!destination.enabled);
+            try std.testing.expectEqual(self.paid_balance, payer.food_stock.units.count());
+            if (self.phase == .reopened) {
+                try std.testing.expectEqual(300, state.time.milliseconds);
+                try std.testing.expectError(error.DispatchCooldown, service.tryStartLogPileHaul(self.live_pile, destination.identity));
+                try std.testing.expectEqual(0, receiver.record.production.input.len);
+                try std.testing.expectEqual(1, receiver.record.production.inbound.len);
+                try std.testing.expectEqual(1, destination.incoming);
+                for (self.plans, 1..) |plan, id| {
+                    const delivery = warehouses.delivery_state.records.get(id).?;
+                    const observed = state.regional_observation.jobs.get(id).?.record;
+                    try std.testing.expectEqual(plan, delivery.work.log_pile_haul);
+                    try std.testing.expectEqual(plan.pickup, observed.work.log_pile_haul.pickup);
+                    try std.testing.expect(observed.matchesSession(service.world_session));
+                }
+                const live_trip = warehouses.delivery_state.records.getPtr(2).?;
+                live_trip.work.log_pile_haul.pickup[0] += 1;
+                try std.testing.expectError(error.InvalidJobSchedule, service.validateRestoredLogPileHauls());
+                live_trip.work.log_pile_haul = self.plans[1];
+            } else {
+                service.processWarehouseHaulDeadlines();
+                const completed = warehouses.records.get(self.warehouse_id).?;
+                try std.testing.expectEqual(5, completed.stock);
+                try std.testing.expectEqual(0, completed.incoming);
+                try std.testing.expectEqual(0, completed.obligations);
+                try std.testing.expectEqual(1, receiver.record.production.input.count(.tree_trunk));
+                try std.testing.expectEqual(0, receiver.record.production.inbound.len);
+                try std.testing.expectEqual(2, warehouses.delivery_state.retired_count);
+                try std.testing.expectEqual(.replayed, try service.finishLogPileBenchHaul(.{ .id = 1, .at = self.plans[0].arrival_ms }));
+            }
+        }
+    };
+    var check: Check = .{};
+    try check.invoke(f.service);
+    try f.service.advanceTo(.{ .milliseconds = 300 });
+    try QuarryJobAuthorityTest.save(f);
+    try f.reopen();
+    check.phase = .reopened;
+    try check.invoke(f.service);
+
+    const arrival_ms = @max(check.plans[0].arrival_ms, check.plans[1].arrival_ms);
+    try f.service.advanceTo(.{ .milliseconds = arrival_ms });
+    check.phase = .settled;
+    try check.invoke(f.service);
+    try QuarryJobAuthorityTest.save(f);
+    try f.reopen();
+    check.phase = .reopened_settled;
+    try check.invoke(f.service);
 }
 
 test "world clock rejects invalid absolute times before idle running or paused admission and saves remain usable" {

@@ -34,6 +34,12 @@ pub fn directWorkbenchEndpoints(source: Identity, destination: Identity) bool {
         source.lifetime == source.id and destination.lifetime == destination.id;
 }
 
+pub fn logPileEndpoints(source: Identity, destination: Identity) bool {
+    return source.kind == .log_pile and source.id != 0 and source.id == source.lifetime and
+        source.world_session == destination.world_session and destination.id != 0 and destination.lifetime != 0 and
+        (destination.kind == .warehouse or (destination.kind == .workbench and destination.lifetime == destination.id));
+}
+
 pub fn constructionEndpoints(source: Identity, site: Identity) bool {
     return site.kind == .construction and site.id != 0 and site.lifetime != 0 and
         source.world_session == site.world_session and source.id != 0 and source.lifetime != 0 and
@@ -74,6 +80,7 @@ pub const Delivery = struct {
         workbench_haul: warehouse_haul_jobs.Schedule,
         food_haul: FoodHaul,
         direct_workbench_haul: warehouse_haul_jobs.Schedule,
+        log_pile_haul: warehouse_haul_jobs.Schedule,
     } = .transfer,
 
     pub fn warehouseHaulSchedule(self: Delivery) ?warehouse_haul_jobs.Schedule {
@@ -104,7 +111,7 @@ pub const Delivery = struct {
 
     pub fn timedHaulSchedule(self: Delivery) ?warehouse_haul_jobs.Schedule {
         return switch (self.work) {
-            .warehouse_haul, .workbench_haul, .direct_workbench_haul => |schedule| schedule,
+            .warehouse_haul, .workbench_haul, .direct_workbench_haul, .log_pile_haul => |schedule| schedule,
             .food_haul => |haul| haul.schedule,
             else => null,
         };
@@ -143,6 +150,8 @@ pub const Delivery = struct {
             },
             .direct_workbench_haul => if (!directWorkbenchEndpoints(source, destination) or
                 !workbench_production.isProduct(self.intent.material)) return error.InvalidDeliveryState,
+            .log_pile_haul => if (!logPileEndpoints(source, destination) or self.intent.material != .tree_trunk or
+                self.work.log_pile_haul.pickup[2] == 0) return error.InvalidDeliveryState,
             .food_haul => unreachable,
         }
         if (self.cargo != self.intent.quantity or self.remaining_promise != (if (self.work == .construction) @as(u16, 0) else self.intent.quantity)) return error.InvalidDeliveryState;

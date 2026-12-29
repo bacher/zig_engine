@@ -20,6 +20,7 @@ pub const Work = struct {
         workbench_outbound,
         workbench_direct,
         food_freight,
+        log_pile_haul,
     };
 
     object: Identity,
@@ -39,6 +40,7 @@ pub const Operation = union(Work.Kind) {
     workbench_outbound: Route,
     workbench_direct: void,
     food_freight: food_freight.Offer,
+    log_pile_haul: Identity,
 };
 
 pub const Pending = struct {
