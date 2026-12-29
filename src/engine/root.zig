@@ -15,6 +15,7 @@ pub const GameObjectGroup = @import("./game_object_group.zig").GameObjectGroup;
 pub const Scene = @import("./scene.zig").Scene;
 pub const default_directional_light = @import("light.zig").default_directional_light;
 pub const DirectionalDiffuse = @import("light.zig").DirectionalDiffuse;
+pub const ColorGrading = @import("color_grading.zig").ColorGrading;
 pub const VoxelGrid = @import("./voxel/voxel_grid.zig").VoxelGrid;
 pub const voxel_chunk = @import("./voxel/voxel_chunk.zig");
 pub const block_outline = @import("./block_outline.zig");
@@ -47,6 +48,7 @@ test {
     _ = @import("input_controller.zig");
     _ = @import("hierarchy_tests.zig");
     _ = @import("lighting_tests.zig");
+    _ = @import("color_grading.zig");
 }
 
 pub const blueprint_renderer = @import("blueprint_renderer.zig");

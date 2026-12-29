@@ -32,14 +32,30 @@ fn acesApproximation(rgb: vec3f) -> vec3f {
 struct DisplaySettings {
     exposure_ev: f32,
     tone_mapper: u32,
+    grading: ColorGradingUniform,
+}
+
+fn exposeRgb(scene_rgb: vec3f, exposure_ev: f32) -> vec3f {
+    return max(scene_rgb * exp2(exposure_ev), vec3f(0.0));
+}
+
+fn toneMap(rgb: vec3f, mapper: u32) -> vec3f {
+    // ToneMapper in bind_group_layouts/_types.zig.
+    switch mapper {
+        case 1u: { return agxApproximation(rgb); }
+        case 2u: { return acesApproximation(rgb); }
+        default: { return pbrNeutral(rgb); }
+    }
 }
 
 fn displayRgb(scene_rgb: vec3f, settings: DisplaySettings) -> vec3f {
-    let rgb = max(scene_rgb * exp2(settings.exposure_ev), vec3f(0.0));
-    // ToneMapper in bind_group_layouts/_types.zig.
-    switch settings.tone_mapper {
-        case 1u: { return linearToSrgb(agxApproximation(rgb)); }
-        case 2u: { return linearToSrgb(acesApproximation(rgb)); }
-        default: { return linearToSrgb(pbrNeutral(rgb)); }
+    var rgb = exposeRgb(scene_rgb, settings.exposure_ev);
+    if (settings.grading.flags & WHITE_BALANCE_ENABLED) != 0u {
+        rgb *= settings.grading.white_balance;
     }
+    rgb = toneMap(rgb, settings.tone_mapper);
+    if (settings.grading.flags & (COLOR_CONTROLS_ENABLED | SPLIT_TONING_ENABLED)) != 0u {
+        rgb = gradeLinearSdr(rgb, settings.grading);
+    }
+    return linearToSrgb(rgb);
 }

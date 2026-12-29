@@ -112,10 +112,13 @@ pub fn beginFrame(window: *zglfw.Window) void {
 pub fn drawDiagnostics(engine: *Engine) void {
     const scene = engine.active_scene orelse return;
     drawDebugWindow(engine, scene);
-    if (@import("builtin").mode == .debug) drawLightingWindow(engine, scene);
+    if (@import("builtin").mode == .debug) {
+        drawLightingWindow(engine, scene);
+        drawColorGradingWindow(engine);
+    }
 }
 
-const DiagnosticPanel = enum { debug, lighting };
+const DiagnosticPanel = enum { debug, lighting, color_grading };
 
 fn beginDiagnosticWindow(panel: DiagnosticPanel, engine: *Engine) bool {
     const interactive = engine.debug_panels_interactive;
@@ -123,22 +126,33 @@ fn beginDiagnosticWindow(panel: DiagnosticPanel, engine: *Engine) bool {
     const margin = 14 * scale;
     const screen = zgui.io.getDisplaySize();
     const lighting_x = @min(486 * scale, @max(margin, screen[0] - 350 * scale));
+    const lighting_y = if (screen[0] < 400 * scale) 44 * scale else margin;
+    const grading_x = @min(850 * scale, @max(margin, screen[0] - 350 * scale));
+    const grading_y = if (grading_x < lighting_x + 350 * scale) lighting_y + 30 * scale else margin;
     const position: [2]f32 = switch (panel) {
         .debug => .{ margin, margin },
-        .lighting => .{ lighting_x, if (screen[0] < 400 * scale) 44 * scale else margin },
+        .lighting => .{ lighting_x, lighting_y },
+        .color_grading => .{ grading_x, grading_y },
+    };
+    const window_y: ?*?f32 = switch (panel) {
+        .debug => null,
+        .lighting => &engine.lighting_window_y,
+        .color_grading => &engine.color_grading_window_y,
     };
     zgui.setNextWindowPos(.{ .x = position[0], .y = position[1], .cond = .once });
-    if (panel == .lighting) {
+    if (window_y) |y| {
         zgui.setNextWindowCollapsed(.{ .collapsed = true, .cond = .once });
         // Bound the panel on short viewports so its controls can scroll.
-        const available = screen[1] - (engine.lighting_window_y orelse position[1]) - margin;
-        if (available < 670 * scale) {
+        const available = screen[1] - (y.* orelse position[1]) - margin;
+        const auto_height = if (panel == .lighting) 670 * scale else 380 * scale;
+        if (available < auto_height) {
             zgui.setNextWindowSize(.{ .w = 0, .h = @max(60 * scale, available) });
         }
     }
     const expanded = zgui.begin(switch (panel) {
         .debug => "Debug",
         .lighting => "Lighting",
+        .color_grading => "Color Grading",
     }, .{
         .flags = .{
             .always_auto_resize = true,
@@ -151,7 +165,7 @@ fn beginDiagnosticWindow(panel: DiagnosticPanel, engine: *Engine) bool {
             .no_resize = true,
         },
     });
-    if (panel == .lighting) engine.lighting_window_y = zgui.getWindowPos()[1];
+    if (window_y) |y| y.* = zgui.getWindowPos()[1];
     return expanded;
 }
 
@@ -267,6 +281,44 @@ fn drawLightingControls(engine: *Engine, scene: *Scene) void {
     if (zgui.button("Reset lighting defaults", .{})) engine.resetLighting();
 }
 
+fn drawColorGradingWindow(engine: *Engine) void {
+    const expanded = beginDiagnosticWindow(.color_grading, engine);
+    defer zgui.end();
+    if (expanded) drawColorGradingControls(engine);
+}
+
+fn drawColorGradingControls(engine: *Engine) void {
+    zgui.pushItemWidth(190 * zgui.getStyle().font_scale_dpi);
+    defer zgui.popItemWidth();
+    zgui.beginDisabled(.{ .disabled = !engine.debug_panels_interactive });
+    defer zgui.endDisabled();
+
+    const grading = &engine.color_grading;
+    _ = zgui.checkbox("Enabled", .{ .v = &grading.enabled });
+    zgui.setItemTooltip("Toggle grading while keeping your settings.", .{});
+
+    zgui.separatorText("White balance");
+    _ = tuningSlider("Temperature", &grading.temperature, -1, 1);
+    zgui.setItemTooltip("Cool to warm.", .{});
+    _ = tuningSlider("Tint", &grading.tint, -1, 1);
+    zgui.setItemTooltip("Green to magenta.", .{});
+
+    zgui.separatorText("Color");
+    _ = tuningSlider("Contrast", &grading.contrast, 0, 2);
+    _ = tuningSlider("Saturation", &grading.saturation, 0, 2);
+    _ = tuningSlider("Vibrance", &grading.vibrance, -1, 1);
+    zgui.setItemTooltip("Adjusts less saturated colors more strongly.", .{});
+
+    zgui.separatorText("Split Toning");
+    editLinearColor("Shadows", &grading.split_toning.shadows);
+    editLinearColor("Highlights", &grading.split_toning.highlights);
+    _ = tuningSlider("Strength", &grading.split_toning.strength, 0, 1);
+    _ = tuningSlider("Balance", &grading.split_toning.balance, -1, 1);
+    zgui.setItemTooltip("Favor the shadow tint or the highlight tint.", .{});
+
+    if (zgui.button("Reset grading", .{})) engine.resetColorGrading();
+}
+
 fn drawDirectionalDiffuseControls(settings: *DirectionalDiffuse, interactive: bool) void {
     const initial = settings.clamped();
     var diffuse = initial;
@@ -347,12 +399,14 @@ const DiagnosticPanelTest = struct {
     engine: Engine = undefined,
     scene: Scene = undefined,
     reset_center: [2]f32 = undefined,
+    grading_enabled_center: [2]f32 = undefined,
+    grading_reset_center: [2]f32 = undefined,
 
-    fn frame(fixture: *DiagnosticPanelTest, mouse: [2]f32, down: bool) [2]Window {
+    fn frame(fixture: *DiagnosticPanelTest, mouse: [2]f32, down: bool) [std.enums.values(DiagnosticPanel).len]Window {
         zgui.io.addMousePositionEvent(mouse[0], mouse[1]);
         zgui.io.addMouseButtonEvent(.left, down);
         zgui.newFrame();
-        var windows: [2]Window = undefined;
+        var windows: [std.enums.values(DiagnosticPanel).len]Window = undefined;
         for (std.enums.values(DiagnosticPanel), &windows) |panel, *window| {
             const expanded = beginDiagnosticWindow(panel, &fixture.engine);
             defer zgui.end();
@@ -360,9 +414,14 @@ const DiagnosticPanelTest = struct {
                 .debug => zgui.textUnformatted("shadow 2  0 objects  0 chunk layers  0 triangles"),
                 .lighting => {
                     drawLightingControls(&fixture.engine, &fixture.scene);
-                    const min = zgui.getItemRectMin();
-                    const max = zgui.getItemRectMax();
-                    fixture.reset_center = .{ (min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5 };
+                    fixture.reset_center = lastItemCenter();
+                },
+                .color_grading => {
+                    const cursor = zgui.getCursorScreenPos();
+                    const half_height = zgui.getFrameHeight() * 0.5;
+                    fixture.grading_enabled_center = .{ cursor[0] + half_height, cursor[1] + half_height };
+                    drawColorGradingControls(&fixture.engine);
+                    fixture.grading_reset_center = lastItemCenter();
                 },
             };
             window.* = .{
@@ -376,6 +435,18 @@ const DiagnosticPanelTest = struct {
         }
         zgui.render();
         return windows;
+    }
+
+    fn lastItemCenter() [2]f32 {
+        const min = zgui.getItemRectMin();
+        const max = zgui.getItemRectMax();
+        return .{ (min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5 };
+    }
+
+    fn click(fixture: *DiagnosticPanelTest, position: [2]f32) void {
+        _ = fixture.frame(position, false);
+        _ = fixture.frame(position, true);
+        _ = fixture.frame(position, false);
     }
 };
 
@@ -393,9 +464,12 @@ test "diagnostic panels drag and collapse independently in logical mouse units o
     var fixture: DiagnosticPanelTest = .{};
     fixture.engine.debug_panels_interactive = false;
     fixture.engine.lighting_window_y = null;
+    fixture.engine.color_grading_window_y = null;
     fixture.engine.active_scene = &fixture.scene;
     fixture.engine.state = .{};
     fixture.engine.exposure_ev = 0;
+    const grading: @import("color_grading.zig").ColorGrading = .{ .tint = 0.3, .vibrance = 0.15 };
+    fixture.engine.color_grading = grading;
     fixture.scene.directional_light = .init(@import("light.zig").default_directional_light);
     fixture.scene.ambient_light = .{};
     _ = fixture.frame(.{ 0, 0 }, false);
@@ -450,6 +524,7 @@ test "diagnostic panels drag and collapse independently in logical mouse units o
     try std.testing.expectEqual(.pbr_neutral, fixture.engine.state.tone_mapper);
     try std.testing.expectEqual(@as(f32, 1.1), fixture.scene.directional_light.?.params.intensity);
     try std.testing.expectEqualDeep(DirectionalDiffuse.defaults, fixture.scene.directional_light.?.params.diffuse);
+    try std.testing.expectEqualDeep(grading, fixture.engine.color_grading);
 
     zgui.io.setDisplaySize(1280, 320);
     _ = fixture.frame(.{ 0, 0 }, false);
@@ -463,4 +538,73 @@ test "diagnostic panels drag and collapse independently in logical mouse units o
     const scrolled = fixture.frame(wheel, false);
     try std.testing.expectEqual(scrolled[1].scroll_limit, scrolled[1].scroll);
     try std.testing.expect(fixture.reset_center[1] < 320);
+}
+
+test "color grading panel moves independently and bypass and reset preserve lighting" {
+    const ColorGrading = @import("color_grading.zig").ColorGrading;
+    zgui.init(std.testing.allocator);
+    defer zgui.deinit();
+    zgui.io.setIniFilename(null);
+    zgui.io.setBackendFlags(.{ .renderer_has_textures = true });
+    zgui.io.setDisplaySize(1280, 820);
+    zgui.io.setDisplayFramebufferScale(2, 2);
+    zgui.io.setDeltaTime(1.0 / 60.0);
+    var dpi = DpiScaling.init();
+    dpi.update(.{ 1, 1 });
+
+    var fixture: DiagnosticPanelTest = .{};
+    fixture.engine.debug_panels_interactive = true;
+    fixture.engine.lighting_window_y = null;
+    fixture.engine.color_grading_window_y = null;
+    fixture.engine.exposure_ev = 1.5;
+    fixture.engine.state = .{ .tone_mapper = .agx, .ssao_enabled = false, .ssao_strength = 0.72 };
+    const lighting = fixture.engine.state;
+    const original: ColorGrading = .{ .temperature = -0.35, .saturation = 0.7, .split_toning = .{ .strength = 0.5 } };
+    fixture.engine.color_grading = original;
+
+    _ = fixture.frame(.{ 0, 0 }, false);
+    const initial = fixture.frame(.{ 0, 0 }, false);
+    try std.testing.expect(initial[1].collapsed and initial[2].collapsed);
+    try std.testing.expect(initial[1].position[0] + initial[1].size[0] < initial[2].position[0]);
+    fixture.click(initial[2].title(zgui.getStyle().frame_padding[0] + 8));
+    const opened = fixture.frame(.{ 0, 0 }, false);
+    try std.testing.expect(opened[1].collapsed and !opened[2].collapsed);
+
+    const drag_from = opened[2].title(60);
+    const drag_to = [2]f32{ drag_from[0] - 36, drag_from[1] + 78 };
+    _ = fixture.frame(drag_from, false);
+    _ = fixture.frame(drag_from, true);
+    _ = fixture.frame(drag_to, true);
+    const moved = fixture.frame(drag_to, false);
+    try std.testing.expectEqual(opened[0].position, moved[0].position);
+    try std.testing.expectEqual(opened[1].position, moved[1].position);
+    try std.testing.expectEqual([2]f32{ opened[2].position[0] - 36, opened[2].position[1] + 78 }, moved[2].position);
+
+    fixture.engine.debug_panels_interactive = false;
+    fixture.click(fixture.grading_enabled_center);
+    try std.testing.expectEqualDeep(original, fixture.engine.color_grading);
+    fixture.engine.debug_panels_interactive = true;
+    fixture.click(fixture.grading_enabled_center);
+    var bypassed = original;
+    bypassed.enabled = false;
+    try std.testing.expectEqualDeep(bypassed, fixture.engine.color_grading);
+    try std.testing.expectEqual(@as(u32, 0), fixture.engine.displaySettings().grading.flags);
+    fixture.click(fixture.grading_enabled_center);
+    try std.testing.expectEqualDeep(original, fixture.engine.color_grading);
+    try std.testing.expect(fixture.engine.displaySettings().grading.flags != 0);
+
+    zgui.io.setDisplaySize(1280, 320);
+    _ = fixture.frame(.{ 0, 0 }, false);
+    const compact = fixture.frame(.{ 0, 0 }, false)[2];
+    try std.testing.expect(compact.position[1] + compact.size[1] <= 320);
+    try std.testing.expect(compact.scroll_limit > 0);
+    const wheel = [2]f32{ compact.position[0] + 60, compact.position[1] + 50 };
+    _ = fixture.frame(wheel, false);
+    zgui.io.addMouseWheelEvent(0, -24);
+    const scrolled = fixture.frame(wheel, false)[2];
+    try std.testing.expectEqual(scrolled.scroll_limit, scrolled.scroll);
+    fixture.click(fixture.grading_reset_center);
+    try std.testing.expectEqualDeep(ColorGrading.defaults, fixture.engine.color_grading);
+    try std.testing.expectEqual(@as(f32, 1.5), fixture.engine.exposure_ev);
+    try std.testing.expectEqualDeep(lighting, fixture.engine.state);
 }

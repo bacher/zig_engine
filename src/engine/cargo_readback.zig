@@ -108,7 +108,11 @@ fn checkFoodContainers(fixture: *Fixture, world: *const WorldLayout, center: [3]
     const ordinary_held = HeldDraw{ .renderer = &held, .material = .planks };
     const default_hand = try fixture.capture(&camera, .{ .held = ordinary_held });
     defer default_hand.deinit();
-    const bright_hand = try fixture.capture(&camera, .{ .held = ordinary_held, .display = .{ .exposure_ev = 1, .tone_mapper = @backingInt(ToneMapper.aces) } });
+    const bright_hand = try fixture.capture(&camera, .{ .held = ordinary_held, .display = .{
+        .exposure_ev = 1,
+        .tone_mapper = @backingInt(ToneMapper.aces),
+        .grading = .init(.{ .temperature = 0.75, .saturation = 0, .split_toning = .{ .strength = 1 } }),
+    } });
     defer bright_hand.deinit();
     try std.testing.expect(default_hand.coverage() > 100);
     try expectSame(default_hand, bright_hand);
@@ -167,6 +171,32 @@ fn checkFoodExposure(fixture: *Fixture, camera: *const Camera, draw: Options, di
     try std.testing.expect(fill_pixels > 100);
     try std.testing.expect(bright_wood_pixels > 100);
     try std.testing.expect(remapped_pixels > 100);
+
+    options.display.grading = .init(.{ .enabled = false, .temperature = 0.75, .saturation = 0, .split_toning = .{ .strength = 1 } });
+    const bypassed = try fixture.capture(camera, options);
+    defer bypassed.deinit();
+    try expectSame(aces, bypassed);
+
+    options.display.grading = .init(.{ .saturation = 0 });
+    const graded = try fixture.capture(camera, options);
+    defer graded.deinit();
+    try std.testing.expectEqualSlices(f32, aces.depth, graded.depth);
+    var graded_fill: usize = 0;
+    var graded_wood: usize = 0;
+    for (aces.color, graded.color, graded.depth) |neutral, color, depth| {
+        if (depth == 0) {
+            try std.testing.expectEqual(background, color);
+            continue;
+        }
+        try std.testing.expectEqual([4]u8{ color[0], color[0], color[0], 255 }, color);
+        const neutral_luminance = 0.2126 * linearChannel(neutral[0]) + 0.7152 * linearChannel(neutral[1]) + 0.0722 * linearChannel(neutral[2]);
+        // The reference luma is reconstructed from quantized baseline pixels.
+        try std.testing.expectApproxEqAbs(neutral_luminance, linearChannel(color[0]), 0.01);
+        if (isGreenPixel(neutral)) graded_fill += 1 else if (!std.meta.eql(neutral, color)) graded_wood += 1;
+    }
+    try std.testing.expect(graded_fill > 100);
+    try std.testing.expect(graded_wood > 100);
+
     if (directory) |path| {
         try dark.write(path, "basket-ev-minus-one");
         try bright.write(path, "basket-ev-plus-one");

@@ -2,6 +2,7 @@ const zgpu = @import("zgpu");
 const zmath = @import("zmath");
 
 const BindGroup = @import("../bind_group.zig").BindGroup;
+const GPU_ColorGrading = @import("../color_grading.zig").GPU_ColorGrading;
 const GPU_PostEffectShaderRuntimeSettings = @import("./_types.zig").GPU_PostEffectShaderRuntimeSettings;
 const light = @import("../light.zig");
 const utils = @import("../utils.zig");
@@ -41,6 +42,8 @@ pub const GPU_FinalPassUniform = extern struct {
     ambient_ground: [3]f32 align(16) = @splat(0),
     _ground_pad: f32 = 0,
     diffuse: GPU_DirectionalDiffuse align(16) = .{},
+    _diffuse_pad: u32 = 0,
+    grading: GPU_ColorGrading = .{},
 
     pub fn setLighting(
         self: *GPU_FinalPassUniform,
@@ -64,12 +67,14 @@ pub const GPU_FinalPassUniform = extern struct {
 };
 
 comptime {
-    if (@sizeOf(GPU_FinalPassUniform) != 112 or @alignOf(GPU_FinalPassUniform) != 16)
+    if (@sizeOf(GPU_FinalPassUniform) != 176 or @alignOf(GPU_FinalPassUniform) != 16)
         @compileError("Final pass uniform does not match its WGSL layout");
     if (@offsetOf(GPU_FinalPassUniform, "ssao_strength") != 60)
         @compileError("SSAO strength does not match its WGSL offset");
     if (@offsetOf(GPU_FinalPassUniform, "diffuse") != 80 or @sizeOf(GPU_DirectionalDiffuse) != 28)
         @compileError("Directional diffuse parameters do not match their WGSL layout");
+    if (@offsetOf(GPU_FinalPassUniform, "grading") != 112)
+        @compileError("Color grading parameters do not match their WGSL offset");
 }
 
 pub const FinalPassBindGroupLayout = struct {

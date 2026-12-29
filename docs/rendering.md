@@ -35,7 +35,7 @@ flowchart LR
 | Shadows | One depth-only pass per cascade writes directly to its layer of a `depth32_float` texture array. |
 | Geometry | Writes linear RGB albedo and raw directional shadow visibility to `rgba16_float`. The `rgb10_a2_unorm` attachment stores encoded view-space normals and a shading class in alpha. Opaque scene depth uses `depth32_float`. |
 | SSAO | Full-screen pass reconstructs view-space positions from depth and uses the normal texture to estimate occlusion; output is `r16_float`. |
-| Final | Resolves hemispheric ambient and directional diffuse lighting in linear `f32`. SSAO attenuates ambient and shadow visibility attenuates direct sunlight. Applies manual exposure, tone mapping (Khronos PBR Neutral by default), and one sRGB encoding for the `bgra8_unorm` swapchain. |
+| Final | Resolves hemispheric ambient and directional diffuse lighting in linear `f32`. SSAO attenuates ambient and shadow visibility attenuates direct sunlight. Applies manual exposure, HDR white balance, tone mapping (Khronos PBR Neutral by default), linear SDR grading, and one sRGB encoding for the `bgra8_unorm` swapchain. |
 | Block outlines | Loads swapchain color and scene depth. Draws green focus edges and colored translucent cell hints as three-pixel-wide triangle pairs, with faint occluded hints and no depth writes. |
 | World-space overlay | Loads swapchain color and scene depth for blueprint previews, target miniatures, flying cargo cubes, and placed and flying food containers. Opaque terrain hides cargo and food containers behind it. |
 | 3D overlay | If `onRenderOverlay3D` exists, loads swapchain color and clears the reused scene depth attachment for camera-space geometry, including held blocks and empty hands. |
@@ -49,7 +49,7 @@ The voxel atlas, glTF base color, UV fallback, skies, window box, terrain diffus
 
 Procedural material swatches start with sRGB palette values and convert before scene shading. Blueprints, flying cargo, held blocks and empty hands sample the same color textures, shade in linear RGB, and encode their output before writing to the swapchain. GUI colors, world map image pixels, and block-outline colors remain authored in display space. Swapchain overlay blending uses those display values. [Final composite](../src/engine/shaders/quad/fs_final.wgsl)
 
-Placed, flying, and held food containers shade their wood and contents in their respective 3D overlay passes. Both food container shaders use the final pass's display transform to apply the frame's exposure and tone mapper before the single sRGB encoding. Packed warehouse food containers receive the same transform through the G-buffer's final pass. [Display transform](../src/engine/shaders/quad/tone_mapping.wgsl)
+Placed, flying, and held food containers shade their wood and contents in their respective 3D overlay passes. Both food container shaders use the final pass's display transform to apply the frame's exposure, tone mapper, and grading before the single sRGB encoding. Packed warehouse food containers receive the same transform through the G-buffer's final pass. [Display transform](../src/engine/shaders/quad/tone_mapping.wgsl)
 
 ## Geometry paths
 
@@ -443,13 +443,13 @@ scene_rgb = albedo * (hemisphere_ambient * AO + diffuse_response * sun_color * s
 
 Model strength blends the Lambert and selected responses before applying sun color, intensity, and CSM visibility. Strength 0 gives Lambert and 1 gives the full selected response. Toon thresholds apply to `max(d, 0)`. Wrap defaults to 0.35 in a range of 0–1. Toon defaults to three bands with thresholds at 0.30 and 0.65. Thresholds stay within 0.01–0.99 and at least 0.01 apart. Softness is the transition half-width, defaults to 0.08, and ranges from 0–0.25. The renderer limits the effective width to fit within the ends of the angular range and between the thresholds. Hemispheric ambient continues to receive its own SSAO factor.
 
-The final pass evaluates lighting, exposure, and tone mapping in `f32` and writes directly to the SDR swapchain. `engine.exposure_ev` defaults to zero and scales scene RGB by `2^EV` before tone mapping. Skies and window boxes share scene exposure and tone mapping and preserve source alpha. Debug geometry and clear colors go directly through sRGB encoding. Lit geometry writes opaque display alpha. [Khronos PBR Neutral reference](https://github.com/KhronosGroup/ToneMapping/blob/main/PBR_Neutral/pbrNeutral.glsl)
+The final pass evaluates lighting and the display transform in `f32` and writes directly to the SDR swapchain. `engine.exposure_ev` defaults to zero and scales scene RGB by `2^EV` before tone mapping. Skies and window boxes share the display transform and preserve source alpha. Debug geometry and clear colors go directly through sRGB encoding. Lit geometry writes opaque display alpha. [Khronos PBR Neutral reference](https://github.com/KhronosGroup/ToneMapping/blob/main/PBR_Neutral/pbrNeutral.glsl)
 
 The optional weighted 3-by-3 blur filters the SSAO result. Strength scales the darkening from full visibility to the filtered result, using `clamp(1 - (1 - AO) * strength, 0, 1)`. Strength defaults to 1. Ctrl+E, Ctrl+R, and Ctrl+B control enablement, debug display, and blur, respectively.
 
 ## Lighting diagnostics
 
-Debug builds show a separate **Lighting** window alongside **Debug** when GUI rendering is enabled. Lighting starts collapsed. F3 releases the cursor for diagnostics. Drag either title bar to move the window and click its triangle to expand or collapse it. ImGui keeps each window's position and collapse state for the current session. The Lighting controls scroll when there is limited space below the title bar. Debug continues to show frame statistics.
+Debug builds show **Lighting** and **Color Grading** alongside the **Debug** frame statistics when GUI rendering is enabled. Both tuning panels start collapsed. F3 releases the cursor for diagnostics. Drag a title bar to move its panel and click its triangle to expand or collapse it. ImGui keeps each panel's position and collapse state for the current session. The tuning controls scroll on short viewports.
 
 Lighting controls edit the active scene and take effect on the next rendered frame. Sun azimuth runs from −180° to 180°, measured from world +X toward +Y in the direction of the sun. Elevation is limited to 1°–89° to keep the shadow view clear of the horizon and zenith. The edited direction drives both the cascade fit and diffuse lighting. Diffuse model and its controls appear in the Sun section. Color controls use sRGB swatches, which are converted to linear RGB for shading. The sky and ground each have an intensity multiplier. The panel also controls SSAO enablement, blur and strength, and exposure in EV. Reset restores Lambert and the diffuse controls, the shared sun and hemisphere defaults, SSAO settings, zero exposure, the Final view, and the Khronos PBR Neutral mapper.
 
@@ -464,6 +464,21 @@ Lighting controls edit the active scene and take effect on the next rendered fra
 | Ambient lighting | The hemisphere contribution with SSAO, after exposure and tone mapping. |
 
 Unlit surfaces appear black in the normal, CSM, direct, and ambient views. Albedo and visibility views bypass exposure and tone mapping. The two comparison tone mappers are Benjamin Wrensch's fit of Troy Sobotka's AgX and Krzysztof Narkowicz's fit of the ACES RRT + ODT curve. The final pass converts the AgX fit's gamma-2.2 result to linear RGB before applying the common sRGB output transfer function. [AgX approximation](https://iolite-engine.com/blog_posts/minimal_agx_implementation) · [ACES approximation](https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/)
+
+## Color grading
+
+Expand **Color Grading** after pressing F3. Adjustments apply in the **Final** view on the next rendered frame. **Enabled** toggles the look while keeping its settings for comparison. **Reset grading** restores the neutral grading defaults and enables the grade. Lighting and grading have independent resets.
+
+| Control | Range and behavior |
+| --- | --- |
+| Temperature | −1 cool to +1 warm. The default is 0. |
+| Tint | −1 green to +1 magenta. The default is 0. |
+| Contrast | 0–2 around a linear 0.18 mid-gray. The default is 1. |
+| Saturation | 0–2, with 0 giving grayscale. The default is 1. |
+| Vibrance | −1 to +1. Its effect tapers off as colors approach full saturation. The default is 0. |
+| Split Toning | Separate shadow and highlight RGB swatches. Strength ranges from 0 to 1 and defaults to 0. Balance ranges from −1 for more shadow tint to +1 for more highlight tint and defaults to 0. The default swatches give cool shadows and warm highlights when strength increases. Gray swatches contribute zero tint. |
+
+Temperature and tint apply luminance-normalized RGB gains to the exposed HDR scene. Contrast, saturation, vibrance, and split toning operate on linear SDR after the chosen tone mapper. Split toning blends the two tints by luminance and tapers to zero at black and white. The composite and food overlay shaders share the transform and encode sRGB once. Scene grading includes skies and windows and preserves their alpha. Lighting diagnostics, debug geometry, clear colors, ordinary held blocks, and UI bypass grading. The shader skips the grading math for neutral settings and when **Enabled** is off. [Color grading shader](../src/engine/shaders/quad/color_grading.wgsl)
 
 ## Resize and diagnostics
 
