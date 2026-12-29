@@ -2546,11 +2546,7 @@ pub const WorldDataService = struct {
         // that an operation reply follows its observer notifications.
         for ([_]bool{ false, true }) |with_acknowledgment| {
             clients: for (self.clients.items) |client| {
-                var has_acknowledgment = false;
-                for (client.pending.responses.items) |response| {
-                    has_acknowledgment = has_acknowledgment or response.operation != null;
-                }
-                if (has_acknowledgment != with_acknowledgment) continue;
+                if (hasQueuedOperationReply(client) != with_acknowledgment) continue;
                 // A full publication budget still sends any prepared prefix;
                 // releasing that package wakes a fresh-state retry.
                 self.prepareConstructionPublication(client) catch |err| {
@@ -2709,6 +2705,11 @@ pub const WorldDataService = struct {
         return .{ .coords = coords, .subscription_id = token, .chunk_revision = chunk.chunk_revision, .surface_revision = self.worker_state.surfaceRevision(coords), .data = .{ .blocks = .{ .chunk = chunk } } };
     }
 
+    fn hasQueuedOperationReply(client: *const Client) bool {
+        for (client.pending.responses.items) |response| if (response.operation != null) return true;
+        return false;
+    }
+
     fn publishClientPackage(self: *WorldDataService, client: *Client, package: *ResponsePackage) !void {
         package.world_session = self.world_session;
         const replies = &client.responses;
@@ -2779,7 +2780,7 @@ pub const WorldDataService = struct {
         response.data.blocks.neighbors = try self.worker_state.tryNeighborBoundaries(self.allocator, pair.coords);
         try self.composeResponseFor(client, response);
         try self.publishClientPackage(client, &prefix);
-        sub.blocks_pending = false;
+        sub.blocks_pending = hasQueuedOperationReply(client);
         sub.boundaries_pending = false;
         // A fresh pair supersedes earlier payloads for this subscription,
         // including a raw response staged before the ownership handoff.
@@ -2846,7 +2847,10 @@ pub const WorldDataService = struct {
             } else response.data = .{ .boundaries = boundaries };
         }
         try self.publishClientPackage(client, &prefix);
-        if (send_terrain) sub.blocks_pending = false;
+        // The client can replay pending edits onto this early image. Include
+        // a current image in the package that retires their outcomes, including
+        // when an edit in another chunk changes roads here.
+        if (send_terrain) sub.blocks_pending = hasQueuedOperationReply(client);
         if (send_boundaries) sub.boundaries_pending = false;
         sub.composition_pending = false;
 
@@ -2938,7 +2942,7 @@ pub const WorldDataService = struct {
         try self.composeResponseFor(client, response);
         try self.publishClientPackage(client, &prefix);
         if (has_terrain) {
-            sub.blocks_pending = false;
+            sub.blocks_pending = hasQueuedOperationReply(client);
             sub.boundaries_pending = false;
         }
         sub.composition_pending = false;
@@ -17023,16 +17027,18 @@ test "log pile publication leaves room for terrain acknowledgements and boundari
     }
 }
 
-test "log pile publication drains fresh seam projections with queued edit replies under budget pressure" {
+test "log pile publication reconciles fresh seam projections and queued edit replies under budget pressure" {
     const T = TreeChunkSaveTest;
     const Check = struct {
         const io = std.testing.io;
         const a = std.testing.allocator;
         const root = T.tree.descriptor.root;
         const seam: [2]ChunkCoords = .{ .{ 0, 0, 1 }, .{ 3, 0, 1 } };
+        const replacement: rules.BlockType = .limestone;
 
         viewer: *Client,
         same_turn: bool = false,
+        first_chunk: ?usize = null,
         request: ?u64 = null,
         saw_held_edit: bool = false,
         result: anyerror!void = {},
@@ -17051,6 +17057,16 @@ test "log pile publication drains fresh seam projections with queued edit replie
                 }
             }
             service.flushPackages();
+            if (!self.same_turn) {
+                // Exercise the chunk that will be selected for the early
+                // prefix, regardless of subscription map iteration order.
+                self.first_chunk = first: for (self.viewer.pending.responses.items) |response| {
+                    if (response.data != .acknowledgement or response.operation != null) continue;
+                    for (seam, 0..) |coords, i| {
+                        if (@reduce(.And, response.coords == coords)) break :first i;
+                    }
+                } else null;
+            }
         }
 
         fn inspectHeld(service: *WorldDataService, raw: *anyopaque) void {
@@ -17066,38 +17082,51 @@ test "log pile publication drains fresh seam projections with queued edit replie
                     for (seam, &discovery) |coords, *seen| if (@reduce(.And, coords == response.coords)) {
                         seen.* = true;
                     };
-                } else if (response.data == .boundaries and @reduce(.And, response.coords == seam[1])) boundary = true;
+                } else if (response.data == .boundaries and @reduce(.And, response.coords == seam[1 - self.first_chunk.?])) boundary = true;
             }
             self.saw_held_edit = discovery[0] and discovery[1] and operation and boundary;
         }
 
-        fn waitFor(viewer: *Client, tokens: [2]u64, revision: u64, stock: u8, requests: []const u64, require_boundary: bool) !void {
-            var replies: std.ArrayList(ChunkResponse) = .empty;
-            defer replies.deinit(a);
+        fn waitFor(viewer: *Client, replica: *world_module.World, tokens: [2]u64, revision: u64, stock: u8, requests: []const u64, required_boundary: ?usize) !void {
+            var packages: std.ArrayList(ResponsePackage) = .empty;
+            defer packages.deinit(a);
             var seen: [2]bool = @splat(false);
             var next_request: usize = 0;
-            var saw_boundary = !require_boundary;
+            var saw_boundary = required_boundary == null;
             const deadline = persistence.now(io) + 3 * std.time.ns_per_s;
             while (persistence.now(io) < deadline) {
-                viewer.takeResponses(&replies);
+                viewer.takePackages(&packages);
                 defer {
-                    for (replies.items) |response| response.deinit(a);
-                    replies.clearRetainingCapacity();
+                    for (packages.items) |*package| package.deinit(a);
+                    packages.clearRetainingCapacity();
                 }
-                for (replies.items) |response| {
-                    if (response.operation) |operation| {
+                for (packages.items) |*package| {
+                    for (package.responses.items) |response| if (response.log_piles) |records| {
+                        const id = replica.layout.encodeChunkCoords(response.coords);
+                        _ = try replica.installLogPiles(id, response.subscription_id.?, response.log_pile_revision, records);
+                    };
+                    // Match Game.applyPackage's acknowledgement and replay order.
+                    for (package.responses.items) |response| if (response.operation) |operation| {
                         try std.testing.expect(next_request < requests.len);
                         try std.testing.expectEqual(requests[next_request], operation.request_id);
                         try std.testing.expectEqual(.success, operation.status);
+                        replica.acknowledgeOperationResult(operation.request_id, operation.status);
                         next_request += 1;
-                    }
-                    if (response.log_pile_revision != revision or response.log_piles == null) continue;
-                    try std.testing.expectEqual(1, response.log_piles.?.len);
-                    try std.testing.expectEqual(stock, response.log_piles.?[0].stock);
-                    for (tokens, &seen, 0..) |token, *have, index| if (response.subscription_id == token) {
-                        have.* = true;
-                        if (index == 1 and response.data == .boundaries) saw_boundary = true;
                     };
+                    for (package.responses.items) |*response| {
+                        if (response.log_pile_revision == revision and response.log_piles != null) {
+                            try std.testing.expectEqual(1, response.log_piles.?.len);
+                            try std.testing.expectEqual(stock, response.log_piles.?[0].stock);
+                            for (tokens, &seen, 0..) |token, *have, index| if (response.subscription_id == token) {
+                                have.* = true;
+                                if (required_boundary == index and response.data == .boundaries) saw_boundary = true;
+                            };
+                        }
+                        if (response.data == .blocks) {
+                            try replica.insertStreamedTerrain(response.coords, &response.data.blocks.chunk, response.subscription_id.?, response.chunk_revision, response.extraction_zone);
+                            response.data = .acknowledgement;
+                        }
+                    }
                 }
                 if (seen[0] and seen[1] and saw_boundary and next_request == requests.len) return;
                 try Io.sleep(io, .fromMilliseconds(1), .awake);
@@ -17108,11 +17137,13 @@ test "log pile publication drains fresh seam projections with queued edit replie
 
     const f = try PersistenceFixture.initConfigured(.{ .construction_publication_bytes = @sizeOf(log_pile.Record) }, false, &.{}, .{}, true, true);
     defer f.deinit();
+    var replica = try world_module.World.init(Check.a, &f.layout);
+    defer replica.deinit();
     try (T{ .action = .seed }).invoke(f.service);
     try T.fallibleCut(f.service, .fell);
     const viewer = try f.service.createClient();
     const tokens = [_]u64{ viewer.requestChunks(.{ 0, 0 }, 1, 2), viewer.requestChunks(.{ 3, 0 }, 1, 2) };
-    try Check.waitFor(viewer, tokens, 1, 9, &.{}, false);
+    try Check.waitFor(viewer, &replica, tokens, 1, 9, &.{}, null);
 
     const holder = try f.service.createClient();
     const holder_token = holder.requestChunks(.{ 0, 0 }, 1, 2);
@@ -17132,7 +17163,12 @@ test "log pile publication drains fresh seam projections with queued edit replie
     var take: QuarryWorkloadBenchmark.Call = .{ .context = &caught, .run = Check.withdraw };
     QuarryWorkloadBenchmark.invoke(f.service, &take);
     try caught.result;
-    const request = try viewer.trySubmitOperation(.{ .block = .{ 0, 4, 40 }, .action = .remove });
+    const first_chunk = caught.first_chunk orelse return error.TestLogPilePublicationTimeout;
+    const cell: [3]u32 = .{ if (first_chunk == 0) 0 else 127, 4, 40 };
+    const removal: BlockOperation = .{ .block = cell, .action = .remove };
+    try std.testing.expectEqual(.success, replica.tryOperation(removal).status);
+    const request = try viewer.trySubmitOperation(removal);
+    replica.pending_operations.items[0].request_id = request;
     caught.request = request;
     const edit_deadline = persistence.now(Check.io) + 3 * std.time.ns_per_s;
     while (!caught.saw_held_edit and persistence.now(Check.io) < edit_deadline) {
@@ -17141,14 +17177,19 @@ test "log pile publication drains fresh seam projections with queued edit replie
         if (!caught.saw_held_edit) try Io.sleep(Check.io, .fromMilliseconds(1), .awake);
     }
     try std.testing.expect(caught.saw_held_edit);
+    // The optimistic removal would hide this newer block if it replayed after
+    // the early image and was acknowledged without a final terrain snapshot.
+    try std.testing.expectEqual(.success, try PersistenceFixture.operation(holder, .{ .block = cell, .action = .{ .put = Check.replacement } }));
     held.pop().?.deinit(Check.a);
-    try Check.waitFor(viewer, tokens, 2, 8, &.{request}, true);
+    try Check.waitFor(viewer, &replica, tokens, 2, 8, &.{request}, 1 - first_chunk);
+    try std.testing.expectEqual(0, replica.pending_operations.items.len);
+    try std.testing.expectEqual(Check.replacement, replica.physicalBlock(cell).?);
 
     var same_turn: Check = .{ .viewer = viewer, .same_turn = true };
     var update: QuarryWorkloadBenchmark.Call = .{ .context = &same_turn, .run = Check.withdraw };
     QuarryWorkloadBenchmark.invoke(f.service, &update);
     try same_turn.result;
-    try Check.waitFor(viewer, tokens, 3, 7, &.{ 100, 101 }, false);
+    try Check.waitFor(viewer, &replica, tokens, 3, 7, &.{ 100, 101 }, null);
 }
 
 test "tree support protects a cold saved root above a quarry and ordinary terrain edit" {
