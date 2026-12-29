@@ -63,7 +63,11 @@ pub fn size(state: *const workbench.State, schedule: *const scheduler.Scheduler)
 }
 
 pub fn sizeUpperBound(state: *const workbench.State) usize {
-    return if (state.max_id == 0) 0 else header_size + state.records.count() * max_record_size;
+    return sizeUpperBoundWithAdditional(state, 0);
+}
+
+pub fn sizeUpperBoundWithAdditional(state: *const workbench.State, additional: usize) usize {
+    return if (state.max_id == 0 and additional == 0) 0 else header_size + (state.records.count() + additional) * max_record_size;
 }
 
 pub fn recordLimitForBytes(bytes: usize) usize {

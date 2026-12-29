@@ -7,6 +7,7 @@ const shapes = @import("tree_shapes.zig");
 const chunk_size = @import("consts.zig").CHUNK_SIZE;
 
 pub const max_removed_cells = (2 * shapes.max_horizontal_radius + 1) * (2 * shapes.max_horizontal_radius + 1) * shapes.max_height;
+pub const Removals = std.AutoArrayHashMapUnmanaged(shapes.WorldCell, void);
 
 pub const Target = struct {
     /// Canonical storage coordinates. A caller targeting the entire instance
@@ -33,7 +34,7 @@ pub const Target = struct {
 
 /// Append only cells that should become air. Even if this list grows by zero,
 /// the caller must remove the reference from the authoritative chunk image.
-pub fn collectChunkRemovals(target: Target, layout: *const engine.WorldLayout, coords: engine.ChunkCoords, chunk: *const world.WorldChunk, removed: *std.ArrayList(shapes.WorldCell)) !void {
+pub fn collectChunkRemovals(target: Target, layout: *const engine.WorldLayout, coords: engine.ChunkCoords, chunk: *const world.WorldChunk, removed: *Removals) !void {
     if (!target.matches(chunk)) return error.InconsistentTree;
     const origin = @as(@Vector(3, u32), @intCast(coords)) * @as(@Vector(3, u32), @splat(chunk_size));
     var intersection = ownership.intersect(target.descriptor(), layout, coords);
@@ -47,6 +48,6 @@ pub fn collectChunkRemovals(target: Target, layout: *const engine.WorldLayout, c
             },
             .sapling => unreachable,
         }
-        removed.appendAssumeCapacity(cell);
+        removed.putAssumeCapacityNoClobber(cell, {});
     }
 }
