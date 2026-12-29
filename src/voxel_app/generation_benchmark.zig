@@ -303,7 +303,7 @@ fn compareForest(io: std.Io, a: std.mem.Allocator, prepared: *const generation.P
         var roots: usize = 0;
         var shape_turn_counts: [shapes.adult_shapes.len][4]usize = @splat(@splat(0));
         var column_ns: u64 = 0;
-        var fill_and_mesh_ns: u64 = 0;
+        var snapshot_ns: u64 = 0;
         var faces: usize = 0;
         var peak_face_bytes: usize = 0;
         var references: usize = 0;
@@ -333,7 +333,7 @@ fn compareForest(io: std.Io, a: std.mem.Allocator, prepared: *const generation.P
                 highest = @max(highest, e.terrain_height, e.sea_level);
             };
             const top = @min(prepared.layout.size_in_blocks[2], highest + shapes.max_height);
-            const mesh_start = std.Io.Clock.awake.now(io);
+            const snapshot_start = std.Io.Clock.awake.now(io);
             for ((terrain.minimum_height -| 1) / 32..(top - 1) / 32 + 1) |z| {
                 const sample = try snapshot(a, &column, @intCast(z), true);
                 faces += sample.faces;
@@ -343,9 +343,9 @@ fn compareForest(io: std.Io, a: std.mem.Allocator, prepared: *const generation.P
                 peak_reference_bytes = @max(peak_reference_bytes, sample.tree_metadata_bytes);
                 chunk_count += 1;
             }
-            fill_and_mesh_ns += elapsed(io, mesh_start);
+            snapshot_ns += elapsed(io, snapshot_start);
         };
-        std.debug.print("forest_comparison={s} xy_columns=16 chunks={d} roots={d} column_ms={d:.3} fill_and_mesh_ms={d:.3} faces={d} peak_face_bytes={d} tree_references={d} tree_metadata_bytes={d} peak_chunk_tree_metadata_bytes={d}\n", .{ @tagName(version), chunk_count, roots, @as(f64, @floatFromInt(column_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(fill_and_mesh_ns)) / std.time.ns_per_ms, faces, peak_face_bytes, references, reference_bytes, peak_reference_bytes });
+        std.debug.print("forest_comparison={s} xy_columns=16 chunks={d} roots={d} column_ms={d:.3} snapshot_ms={d:.3} faces={d} peak_face_bytes={d} tree_references={d} tree_metadata_bytes={d} peak_chunk_tree_metadata_bytes={d}\n", .{ @tagName(version), chunk_count, roots, @as(f64, @floatFromInt(column_ns)) / std.time.ns_per_ms, @as(f64, @floatFromInt(snapshot_ns)) / std.time.ns_per_ms, faces, peak_face_bytes, references, reference_bytes, peak_reference_bytes });
         if (version == .catalog) for (shapes.adult_shapes, shape_turn_counts) |shape_id, counts| {
             std.debug.print("forest_shape={s} rotation_counts={any}\n", .{ @tagName(shape_id), counts });
         };
