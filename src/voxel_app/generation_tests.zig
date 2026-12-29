@@ -10,6 +10,7 @@ const environment = @import("world_environment.zig");
 
 test {
     _ = @import("generation_temperate_tests.zig");
+    _ = @import("tree_shapes_tests.zig");
 }
 
 test "desert lowlands retain bounded steps at shores islands macro joins and the X seam" {
