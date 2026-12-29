@@ -40,7 +40,7 @@ fn addProblem(hints: *outline.Overlays, contents: *const world.World, cell: rule
     normalized[0] = @mod(normalized[0], contents.layout.size_in_blocks[0]);
     if (hints.contains(normalized)) return;
     const occupied = if (coordinates.fromStorage(contents.layout, normalized)) |block|
-        contents.isBlockSolid(block) catch false
+        contents.logPileAt(block) != null or (contents.isBlockSolid(block) catch false)
     else
         false;
     hints.add(.{ .cell = normalized, .color = problem_color, .occupied = occupied });

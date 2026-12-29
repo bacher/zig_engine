@@ -1,5 +1,6 @@
 const ChunkCoords = @import("engine").ChunkCoords;
 const std = @import("std");
+const log_pile = @import("log_pile.zig");
 
 const BlockType = @import("engine").voxel_chunk.BlockType;
 const Side = @import("engine").voxel_chunk.Side;
@@ -775,6 +776,11 @@ pub fn validateCompletedEdit(allocator: std.mem.Allocator, physical: block_rules
 /// Main-thread cache: authoritative snapshots with unacknowledged local operations replayed
 /// on top. Receiving a failed operation's snapshot rolls it back without losing later edits.
 pub const World = struct {
+    const LogPileSource = struct {
+        subscription_id: u64,
+        revision: u64,
+        records: []const log_pile.Record,
+    };
     const ZoneCells = std.StaticBitSet(CHUNK_SIZE * CHUNK_SIZE * CHUNK_SIZE);
     const ZoneSource = struct {
         subscription_id: u64,
@@ -793,6 +799,7 @@ pub const World = struct {
     warehouses: @import("warehouse_client.zig").Cache = .{},
     workbenches: @import("workbench_client.zig").Cache = .{},
     gatherers: @import("gatherer_client.zig").Cache = .{},
+    log_piles: std.AutoHashMapUnmanaged(ChunkId, LogPileSource) = .empty,
     /// Claim membership only grows during a subscription; mode metadata may change.
     extraction_claims: std.AutoHashMapUnmanaged(ChunkId, []const extraction_zone_state.Record) = .empty,
     extraction_sources: std.AutoHashMapUnmanaged(ChunkId, ZoneSource) = .empty,
@@ -838,6 +845,9 @@ pub const World = struct {
         self.warehouses.deinit(self.allocator);
         self.workbenches.deinit(self.allocator);
         self.gatherers.deinit(self.allocator);
+        var piles = self.log_piles.valueIterator();
+        while (piles.next()) |source| self.allocator.free(source.records);
+        self.log_piles.deinit(self.allocator);
         var claims = self.extraction_claims.valueIterator();
         while (claims.next()) |records| self.allocator.free(records.*);
         self.extraction_claims.deinit(self.allocator);
@@ -1548,6 +1558,76 @@ pub const World = struct {
         return self.workbenches.occupancy(self.layout, self.layout.encodeChunkCoords(coords), block);
     }
 
+    pub fn logPilesInChunk(self: *const World, id: ChunkId) []const log_pile.Record {
+        return if (self.log_piles.get(id)) |source| source.records else &.{};
+    }
+
+    pub fn logPileAt(self: *const World, block: [3]u32) ?log_pile.Instance {
+        const coords, _ = splitBlockCoords(block);
+        for (self.logPilesInChunk(self.layout.encodeChunkCoords(coords))) |record| {
+            if (record.occupies(self.layout.size_in_blocks, block)) return record.identity;
+        }
+        return null;
+    }
+
+    pub fn logPileClaims(self: *const World, block: [3]u32) bool {
+        const coords, _ = splitBlockCoords(block);
+        for (self.logPilesInChunk(self.layout.encodeChunkCoords(coords))) |record| {
+            if (record.occupies(self.layout.size_in_blocks, block) or record.protectsSupport(self.layout.size_in_blocks, block)) return true;
+        }
+        return false;
+    }
+
+    pub fn installLogPiles(self: *World, id: ChunkId, token: u64, revision: u64, records: []const log_pile.Record) !bool {
+        const old = self.log_piles.get(id);
+        if (old) |source| {
+            if (token < source.subscription_id or (token == source.subscription_id and revision <= source.revision)) return false;
+        } else if (revision == 0 and records.len == 0) return false;
+        if (old) |source| if (source.records.len == records.len) {
+            const unchanged = for (source.records, records) |a, b| {
+                if (!std.meta.eql(a, b)) break false;
+            } else true;
+            if (unchanged) {
+                self.log_piles.putAssumeCapacity(id, .{ .subscription_id = token, .revision = revision, .records = source.records });
+                return false;
+            }
+        };
+
+        if (old == null and records.len == 0) {
+            try self.log_piles.put(self.allocator, id, .{ .subscription_id = token, .revision = revision, .records = &.{} });
+            return false;
+        }
+
+        const copy = try self.allocator.dupe(log_pile.Record, records);
+        errdefer self.allocator.free(copy);
+        try self.log_piles.ensureUnusedCapacity(self.allocator, @intFromBool(old == null));
+        const rebase = for (self.pending_operations.items) |pending| {
+            const coords, _ = splitBlockCoords(pending.operation.block);
+            if (self.layout.encodeChunkCoords(coords) == id) break true;
+        } else false;
+        if (rebase) try self.rollbackPending();
+        self.log_piles.putAssumeCapacity(id, .{ .subscription_id = token, .revision = revision, .records = copy });
+        if (old) |source| self.allocator.free(source.records);
+        if (self.chunks.getPtr(id)) |chunk| {
+            self.validation_revision +%= 1;
+            chunk.validation_revision = self.validation_revision;
+        }
+        if (rebase) self.replayPending();
+        return true;
+    }
+
+    pub fn forgetLogPiles(self: *World, id: ChunkId) void {
+        if (self.log_piles.fetchRemove(id)) |entry| self.allocator.free(entry.value.records);
+    }
+
+    pub fn livingTrunkAt(self: *const World, block: [3]u32) ?@import("tree_felling.zig").Target {
+        if (self.physicalBlock(block) != .living_trunk) return null;
+        const coords, _ = splitBlockCoords(block);
+        const chunk = self.getChunk(coords) orelse return null;
+        const member = chunk.metadata.trees.memberAt(self.layout, block, .trunk) orelse return null;
+        return .{ .hit = block, .instance = member.trunk.instance(), .variant = member.trunk.descriptor.variant };
+    }
+
     pub fn gathererAt(self: *const World, block: [3]u32) ?@import("gatherer_stream.zig").Snapshot {
         const coords, const local = splitBlockCoords(block);
         return self.gatherers.at(self.layout.encodeChunkCoords(coords), local);
@@ -1612,6 +1692,12 @@ pub const World = struct {
         const self: *const World = @ptrCast(@alignCast(context));
         const coords, _ = splitBlockCoords(block);
         const id = self.layout.encodeChunkCoords(coords);
+        const cell: block_rules.Cell = .{ block[0], block[1], block[2] };
+        for (self.logPilesInChunk(id)) |record| {
+            if (record.occupies(self.layout.size_in_blocks, block)) return .{ .reason = .would_invalidate_structure, .subject = cell };
+            if (!replacement.canSupportPallet() and record.protectsSupport(self.layout.size_in_blocks, block))
+                return .{ .reason = .would_remove_support, .subject = cell };
+        }
         if (replacement != .none) {
             for (self.extraction_claims.get(id) orelse &.{}) |zone| {
                 if (!zone.bounds.contains(self.layout.size_in_blocks[0], block)) continue;
@@ -1628,6 +1714,13 @@ pub const World = struct {
         if (self.workbenches.blocksMutation(id, self.layout.size_in_blocks[0], block, replacement))
             return .{ .reason = .workbench_claim, .subject = .{ block[0], block[1], block[2] } };
         const above = [3]u32{ block[0], block[1], block[2] + 1 };
+        if (replacement == .none and above[2] < self.layout.size_in_blocks[2]) {
+            const above_coords, const above_local = splitBlockCoords(above);
+            if (self.chunks.getPtr(self.layout.encodeChunkCoords(above_coords))) |chunk| {
+                if (chunk.content.getBlock(above_local) == .living_trunk and chunk.metadata.trees.rootAt(above) != null)
+                    return .{ .reason = .would_remove_support, .subject = cell };
+            }
+        }
         if (self.gathererAt(block) != null or (above[2] < self.layout.size_in_blocks[2] and self.gathererAt(above) != null)) {
             const before = self.physicalBlock(block) orelse return .{ .reason = .missing_data, .subject = .{ block[0], block[1], block[2] } };
             if (before != replacement) return .{ .reason = .gatherer_claim, .subject = .{ block[0], block[1], block[2] } };

@@ -194,6 +194,12 @@ pub const Diagnostics = struct {
         return self.highlights[0..self.highlight_count];
     }
 
+    pub fn invalidContentsAt(cell: LocalCell) Diagnostics {
+        var result: Diagnostics = .{ .code = .invalid_contents };
+        result.add(cell);
+        return result;
+    }
+
     fn add(self: *Diagnostics, cell: LocalCell) void {
         for (self.highlightedCells()) |previous| if (std.mem.eql(u32, &previous, &cell)) return;
         if (self.highlight_count == max_highlights) {
@@ -323,11 +329,7 @@ pub fn compile(allocator: std.mem.Allocator, snapshot: Snapshot, options: Option
     var original_reinforced = false;
     for (snapshot.cells, 0..) |material, i| {
         if (i & 1023 == 0 and options.cancelled()) return .cancelled;
-        if (!allowed(normalized(material))) {
-            var diagnostic: Diagnostics = .{ .code = .invalid_contents };
-            diagnostic.add(cellAtIndex(snapshot.size, i));
-            return .{ .invalid = diagnostic };
-        }
+        if (!allowed(normalized(material))) return .{ .invalid = Diagnostics.invalidContentsAt(cellAtIndex(snapshot.size, i)) };
         original_reinforced = original_reinforced or material.isReinforced();
         if (material == .none) continue;
         target_count += 1;

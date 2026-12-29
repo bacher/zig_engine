@@ -886,6 +886,14 @@ const Game = struct {
                     const local = blueprint.cellAtIndex(size, index);
                     const source = box.min + blueprint_capture.Cell{ local[0], local[1], local[2] };
                     const block = block_coordinates.fromStorage(game.layout(), source) orelse unreachable;
+                    if (world.logPileAt(block) != null) {
+                        game.allocator.free(cells);
+                        game.blueprint_tool.diagnostics = blueprint.Diagnostics.invalidContentsAt(local);
+                        game.blueprint_tool.error_message = "The selection contains a log pile.";
+                        game.blueprint_tool.selection.stage = .invalid;
+                        game.blueprint_tool.source_chunks.clearRetainingCapacity();
+                        return;
+                    }
                     material.* = world.plannedBlock(block) orelse {
                         game.allocator.free(cells);
                         game.blueprint_tool.error_message = "Blueprint source data is unknown.";
@@ -1065,6 +1073,7 @@ const Game = struct {
     fn openWarehouseInView(game: *Game) void {
         const world = if (game.world) |*world| world else return;
         const hit = game.blockHitInReach() orelse return;
+        if (hit.log_pile != null) return;
         switch (world.warehouseOccupancy(hit.block)) {
             .cargo, .member => |record| {
                 game.warehouse_tool.dialog = .{ .management = record.identity };
@@ -1119,13 +1128,17 @@ const Game = struct {
                         game.block_action_error.show(warehouse_tool_module.message(.missing_data), game.engine.time);
                         return false;
                     };
-                    if (world.blueprints.memberAt(cell) != null) {
+                    if (world.blueprints.memberAt(cell) != null or world.logPileClaims(cell)) {
                         game.block_action_error.show(warehouse_tool_module.message(.conflicting_claim), game.engine.time);
                         return false;
                     }
                     if (geometry.containsMember(.{ x, y, z })) {
                         if (material != .pallet) return false;
                         const below = geometry.worldCell(world.layout.size_in_blocks, .{ x, y, -1 }) orelse return false;
+                        if (world.logPileClaims(below)) {
+                            game.block_action_error.show(warehouse_tool_module.message(.conflicting_claim), game.engine.time);
+                            return false;
+                        }
                         const floor = world.reader().getSupport(below) orelse {
                             game.block_action_error.show(warehouse_tool_module.message(.missing_data), game.engine.time);
                             return false;
@@ -1252,7 +1265,7 @@ const Game = struct {
         const world = &game.world.?;
         const interaction = &game.block_interaction;
         if (game.warehouse_tool.pending_player != null) return true;
-        const record: ?@import("warehouse_state.zig").Record = if (hit) |value| switch (world.warehouseOccupancy(value.block)) {
+        const record: ?@import("warehouse_state.zig").Record = if (hit != null and hit.?.log_pile == null) switch (world.warehouseOccupancy(hit.?.block)) {
             .cargo, .member => |record| record,
             else => null,
         } else null;
@@ -1297,6 +1310,7 @@ const Game = struct {
     }
 
     fn editWarehouseInView(game: *Game, hit: block_targeting.Hit, action: BlockAction) bool {
+        if (hit.log_pile != null) return false;
         const record = switch (game.world.?.warehouseOccupancy(hit.block)) {
             .cargo, .member => |value| value,
             .unknown => return true,
@@ -1491,7 +1505,7 @@ const Game = struct {
     fn gathererTarget(game: *const Game, hit: ?block_targeting.Hit) ?gatherer_stream.Snapshot {
         const target = hit orelse return null;
         const world = if (game.world) |*world| world else return null;
-        if (target.planned or world.physicalBlock(target.block) != .basket) return null;
+        if (target.planned or target.log_pile != null or world.physicalBlock(target.block) != .basket) return null;
         return world.gathererAt(target.block);
     }
 
@@ -1695,10 +1709,11 @@ const Game = struct {
     }
 
     fn workbenchTarget(game: *Game, hit: ?block_targeting.Hit) ?workbench_commands.Target {
-        const cell = (hit orelse return null).block;
+        const aim = hit orelse return null;
+        if (aim.log_pile != null) return null;
         const world = if (game.world) |*world| world else return null;
-        const target = world.workbenchOccupancy(cell).target() orelse return null;
-        return .{ .identity = target.identity, .aim_cell = cell };
+        const target = world.workbenchOccupancy(aim.block).target() orelse return null;
+        return .{ .identity = target.identity, .aim_cell = aim.block };
     }
 
     fn openWorkbench(game: *Game, target: workbench_commands.Target) void {
@@ -3013,6 +3028,15 @@ const Game = struct {
                 game.allocator.free(indices);
                 response.pallet_visuals = null;
             }
+            if (response.log_piles) |piles| {
+                const changed = world.installLogPiles(id, token, response.log_pile_revision, piles) catch return false;
+                if (changed) {
+                    game.markPackedChunkDirty(id);
+                    if (game.player) |*player| player.terrainChanged();
+                }
+                game.allocator.free(piles);
+                response.log_piles = null;
+            }
         }
         for (package.warehouse_updates.items) |update| {
             if (world.warehouses.apply(update)) {
@@ -3545,6 +3569,7 @@ const Game = struct {
         game.world.?.workbenches.removeChunk(game.allocator, chunk_id);
         game.world.?.gatherers.remove(game.allocator, chunk_id);
         game.world.?.forgetExtractionClaims(chunk_id);
+        game.world.?.forgetLogPiles(chunk_id);
         game.packed_cache.releaseTerrain(game.allocator, chunk_id);
         game.warehouse_subscriptions_dirty = true;
         if (game.blueprint_renderer) |*renderer| renderer.removeMiniatureChunk(game.engine.gctx, chunk_id);
@@ -3587,6 +3612,11 @@ const Game = struct {
         if (game.updatePlayerWorkbenchTool(hit) or game.updatePlayerWarehouseTool(hit)) return;
         if (game.updatePlayerGathererTool(hit)) return;
         const target = if (aim) |value| value.terrainTarget(world.layout, camera.position, mode, block_targeting.reach) else null;
+        if (target) |block| if (world.logPileAt(block) != null) {
+            interaction.requested = null;
+            interaction.cancelHold();
+            return;
+        };
         if (interaction.requested) |source| {
             interaction.requested = null;
             // Observer edits may still be reconciling when returning to the player.
@@ -4113,27 +4143,29 @@ const Game = struct {
     }
 
     fn updatePackedChunks(game: *Game, updater: anytype) void {
+        const world = &game.world.?;
         game.flushPackedChanges();
-        game.packed_cache.syncWorkbenches(game.allocator, game.layout(), &game.world.?.workbenches);
-        game.packed_extra_pallets.ensureTotalCapacity(game.allocator, game.world.?.pending_operations.items.len) catch return;
+        game.packed_cache.syncWorkbenches(game.allocator, game.layout(), &world.workbenches);
+        game.packed_extra_pallets.ensureTotalCapacity(game.allocator, world.pending_operations.items.len) catch return;
         var iterator = game.packed_cache.chunks.iterator();
         while (iterator.next()) |entry| {
             const id = entry.key_ptr.*;
             const chunk = entry.value_ptr;
-            if (!chunk.hasSources()) {
+            if (!chunk.hasSources() and world.logPilesInChunk(id).len == 0) {
                 if (chunk.uploaded) updater.remove(@as(u64, id) + 1);
                 game.packed_cache.remove(game.allocator, id);
                 continue;
             }
             if (!chunk.dirty) continue;
+            const piles = world.logPilesInChunk(id);
             game.packed_extra_pallets.clearRetainingCapacity();
-            for (game.world.?.pending_operations.items) |pending| {
+            for (world.pending_operations.items) |pending| {
                 if (pending.operation.action != .put or pending.operation.action.put != .pallet) continue;
                 const coords, const local = world_module.splitBlockCoords(pending.operation.block);
                 if (game.layout().encodeChunkCoords(coords) != id) continue;
                 game.packed_extra_pallets.appendAssumeCapacity(transformations.index(local));
             }
-            var geometry = packed_geometry.buildSources(game.allocator, &game.world.?.warehouses, &game.world.?.workbenches, chunk, game.layout(), id, game.packed_extra_pallets.items, .{ .context = &game.world.?, .material_at = packedPalletMaterial }) catch continue;
+            var geometry = packed_geometry.buildSources(game.allocator, &world.warehouses, &world.workbenches, chunk, game.layout(), id, game.packed_extra_pallets.items, .{ .context = world, .material_at = packedPalletMaterial }, piles) catch continue;
             defer geometry.deinit(game.allocator);
             if (geometry.bytes() == 0) {
                 if (chunk.uploaded) updater.remove(@as(u64, id) + 1);
@@ -13973,6 +14005,141 @@ const PackedUpdateTest = struct {
         self.removes += 1;
     }
 };
+
+test "log pile Game updates pick collide and clear stock and floors across wrapped chunks" {
+    const Pile = @import("log_pile.zig");
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const a = std.testing.allocator;
+    const root: Pile.Cell = .{ 0, 37, 64 };
+    const west: Pile.Cell = .{ layout.size_in_blocks[0] - 1, root[1], root[2] };
+    const root_floor: Pile.Cell = .{ root[0], root[1], root[2] - 1 };
+    const west_floor: Pile.Cell = .{ west[0], west[1], west[2] - 1 };
+    const Test = struct {
+        fn baseline(coords: ChunkCoords, token: u64, revision: u64, records: []const Pile.Record) !ChunkResponse {
+            return .{ .coords = coords, .subscription_id = token, .log_piles = try a.dupe(Pile.Record, records), .log_pile_revision = revision, .data = .acknowledgement };
+        }
+    };
+    const root_coords, const root_local = world_module.splitBlockCoords(root);
+    const west_coords, _ = world_module.splitBlockCoords(west);
+    const root_floor_coords, const root_floor_local = world_module.splitBlockCoords(root_floor);
+    const west_floor_coords, const west_floor_local = world_module.splitBlockCoords(west_floor);
+    var fixture: StreamingTest = .{};
+    fixture.initWithLayout(&layout);
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const world = &game.world.?;
+    try fixture.subscribe(root_coords, 1, .blocks);
+    try fixture.subscribe(west_coords, 2, .surface);
+    try fixture.subscribe(root_floor_coords, 3, .blocks);
+    try fixture.subscribe(west_floor_coords, 4, .blocks);
+
+    var root_chunk = WorldChunk.initEmpty();
+    const data = try root_chunk.tryEnsureData(a);
+    data.blocks[root_local[2]][root_local[1]][root_local[0]] = .living_trunk;
+    root_chunk = .initBlocks(data);
+    const tree = @import("tree_ownership.zig").Record.generated(.{ .root = root, .variant = .{ .shape_id = .young, .quarter_turns = 0 } });
+    try root_chunk.metadata.trees.tryAdd(a, tree);
+    try fixture.apply(&.{
+        .{ .coords = root_coords, .subscription_id = 1, .data = .{ .blocks = .{ .chunk = root_chunk } } },
+        .{ .coords = west_coords, .subscription_id = 2, .data = .{ .surface = .{} } },
+        .{ .coords = root_floor_coords, .subscription_id = 3, .chunk_revision = 1, .data = .{ .blocks = .{ .chunk = singleTestBlock(root_floor_local, 1) } } },
+        .{ .coords = west_floor_coords, .subscription_id = 4, .chunk_revision = 1, .data = .{ .blocks = .{ .chunk = singleTestBlock(west_floor_local, 1) } } },
+    });
+
+    const view = RegionalConstructionGameTest.view(&layout, root) - Position{ 0, 2, 0 };
+    fixture.camera.updatePosition(view);
+    const root_removal: world_module.BlockOperation = .{ .block = root_floor, .action = .remove };
+    const west_removal: world_module.BlockOperation = .{ .block = west_floor, .action = .remove };
+    try std.testing.expectEqual(tree.instance(), game.blockHitInReach().?.living_trunk.?.instance);
+    try std.testing.expectEqual(.would_remove_support, world.previewOperation(root_removal).failure.?.reason);
+    try std.testing.expectEqual(.success, world.previewOperation(west_removal).status);
+    const floor_preview = world.validationWindow(west_floor);
+
+    var full: Pile.Record = .{ .identity = .{ .root = root, .lifetime = 1 }, .stock = 10, .root_height = 5, .neighbor = .west };
+    var cut = try Test.baseline(root_coords, 1, 1, &.{full});
+    cut.chunk_revision = 1;
+    var air = WorldChunk.initEmpty();
+    air.chunk_revision = 1;
+    cut.data = .{ .blocks = .{ .chunk = air } };
+    try fixture.apply(&.{
+        cut,
+        try Test.baseline(west_coords, 2, 1, &.{full}),
+        try Test.baseline(root_floor_coords, 3, 1, &.{full}),
+        try Test.baseline(west_floor_coords, 4, 1, &.{full}),
+    });
+    try std.testing.expect(!floor_preview.isCurrent(world));
+    try std.testing.expectEqual(.none, world.physicalBlock(root));
+    try std.testing.expectEqual(full.identity, game.blockHitInReach().?.log_pile.?);
+    try std.testing.expectEqual(.would_invalidate_structure, world.previewOperation(.{ .block = root, .action = .{ .put = .stone } }).failure.?.reason);
+    try std.testing.expectEqual(.would_remove_support, world.previewOperation(west_removal).failure.?.reason);
+    try std.testing.expectEqual(.would_remove_support, world.previewOperation(root_removal).failure.?.reason);
+    var query: terrain_collision.Query = .{ .world = world, .body = .{} };
+    const root_position = RegionalConstructionGameTest.view(&layout, root);
+    try std.testing.expectEqual(.solid, query.overlap(root_position, false));
+    game.openWarehouseInView();
+    try std.testing.expect(game.warehouse_tool.dialog == null);
+    game.control_mode = .player;
+    game.block_interaction.press(.mouse);
+    game.updatePlayerBlockTool();
+    try std.testing.expect(game.block_interaction.holding == null);
+    try std.testing.expect(game.block_interaction.inventory == null);
+    try std.testing.expectEqual(0, world.pending_operations.items.len);
+
+    game.blueprint_tool.mode = .capture;
+    game.blueprint_tool.selection.stage = .loading;
+    const anchor: blueprint_capture.Cell = .{ root[0], root[1], root[2] };
+    game.blueprint_tool.selection.bounds = .{ .min = anchor, .max = anchor };
+    try game.blueprint_tool.source_chunks.append(a, layout.encodeChunkCoords(root_coords));
+    game.updateBlueprintTool();
+    try std.testing.expectEqual(.invalid, game.blueprint_tool.selection.stage);
+    try std.testing.expectEqualDeep(&[_]blueprint.LocalCell{.{ 0, 0, 0 }}, game.blueprint_tool.diagnostics.?.highlightedCells());
+
+    var upload: PackedUpdateTest = .{};
+    game.updatePackedChunks(&upload);
+    try std.testing.expectEqual(2, upload.calls);
+    try std.testing.expectEqual(34, upload.faces);
+    try std.testing.expectEqual(0, upload.pallets + upload.markers);
+
+    const old = full;
+    full.stock = 5;
+    try fixture.apply(&.{
+        try Test.baseline(root_coords, 1, 6, &.{full}),
+        try Test.baseline(west_coords, 2, 6, &.{}),
+        try Test.baseline(root_floor_coords, 3, 6, &.{full}),
+        try Test.baseline(west_floor_coords, 4, 6, &.{}),
+    });
+    try std.testing.expectEqual(null, world.logPileAt(west));
+    try std.testing.expectEqual(.success, world.previewOperation(west_removal).status);
+    try std.testing.expectEqual(.would_remove_support, world.previewOperation(root_removal).failure.?.reason);
+    // A delayed same-token update cannot revive the vacated column or its floor.
+    try fixture.apply(&.{ try Test.baseline(west_coords, 2, 4, &.{old}), try Test.baseline(west_floor_coords, 4, 4, &.{old}) });
+    upload = .{};
+    game.updatePackedChunks(&upload);
+    try std.testing.expectEqual(1, upload.calls);
+    try std.testing.expectEqual(22, upload.faces);
+    try std.testing.expectEqual(1, upload.removes);
+
+    try fixture.apply(&.{ try Test.baseline(root_coords, 1, 11, &.{}), try Test.baseline(root_floor_coords, 3, 11, &.{}) });
+    upload = .{};
+    game.updatePackedChunks(&upload);
+    try std.testing.expectEqual(1, upload.removes);
+    try std.testing.expectEqual(.success, world.previewOperation(root_removal).status);
+    try std.testing.expectEqual(null, world.logPileAt(root));
+
+    const root_id = layout.encodeChunkCoords(root_coords);
+    game.removeChunkByIdIfNeeded(root_id);
+    try std.testing.expect(!world.log_piles.contains(root_id));
+    try fixture.subscribe(root_coords, 5, .surface);
+    const replacement: Pile.Record = .{ .identity = .{ .root = root, .lifetime = 2 }, .stock = 2, .root_height = 2 };
+    var renewed = try Test.baseline(root_coords, 5, 12, &.{replacement});
+    renewed.data = .{ .surface = .{} };
+    try fixture.apply(&.{ renewed, try Test.baseline(root_coords, 1, 11, &.{}) });
+    upload = .{};
+    game.updatePackedChunks(&upload);
+    try std.testing.expectEqual(1, upload.calls);
+    try std.testing.expectEqual(10, upload.faces);
+    try std.testing.expectEqual(replacement.identity, world.logPileAt(root).?);
+}
 
 test "warehouse auxiliary data on delayed unsubscribed operation replies cannot recreate sources" {
     var fixture: StreamingTest = .{};
