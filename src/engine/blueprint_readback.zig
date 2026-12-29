@@ -366,6 +366,11 @@ fn checkCachedMiniatures(gctx: *zgpu.GraphicsContext, mapping: *callbacks.MapRes
         try renderer.replaceMiniatureChunk(gctx, @intCast(index), .{ @intCast(index), 4, 4 }, 1000, dense[0..count]);
     }
     try std.testing.expectEqual(@as(u32, blueprint.capacity), renderer.miniatureCacheStats().cached_instances);
+    var dense_ids: [dense_chunk_count]blueprint.ChunkId = undefined;
+    for (&dense_ids, 0..) |*id, i| id.* = @intCast(i);
+    const fitted = renderer.fitMiniatureChunks(&dense_ids, blueprint.capacity - blueprint.frame_instance_count);
+    try std.testing.expectEqual(dense_chunk_count - 1, fitted.len);
+    for (fitted, 0..) |id, expected| try std.testing.expectEqual(expected, id);
     try std.testing.expectError(error.MiniatureCapacityExceeded, renderer.replaceMiniatureChunk(gctx, dense_chunk_count, .{ 0, 0, 0 }, 1000, &original));
     const last_count = blueprint.capacity - (dense_chunk_count - 1) * chunk_volume;
     try std.testing.expectError(error.MiniatureCapacityExceeded, renderer.replaceMiniatureChunk(gctx, dense_chunk_count - 1, .{ dense_chunk_count - 1, 4, 4 }, 1001, dense));

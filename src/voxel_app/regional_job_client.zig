@@ -7,6 +7,11 @@ pub const Entry = struct {
     references: usize = 0,
     first_seen: FirstSeen,
     observed_at: ?stream.TimeReference,
+
+    /// A terminal entry can retain page references while other interests catch up.
+    pub fn activeCutOrder(self: *const Entry) ?stream.CutOrder {
+        return if (self.record.work == .cut_order and !self.record.terminal()) self.record.work.cut_order else null;
+    }
 };
 pub const Departure = struct {
     identity: stream.Identity,
@@ -368,6 +373,7 @@ pub const Cache = struct {
                 };
                 if (!page.records.contains(record.identity.key())) found.value_ptr.references += 1;
                 const previous = found.value_ptr.record;
+                if (previous.terminal()) continue;
                 if (record.work == .cut_order) {
                     if (record.work.cut_order.revision >= previous.work.cut_order.revision) found.value_ptr.record = record.*;
                 } else if (@backingInt(record.status) >= @backingInt(previous.status)) found.value_ptr.record = record.*;
@@ -481,8 +487,24 @@ test "cutting order replica keeps the newest count across regional memberships a
     try std.testing.expectEqual(@as(usize, 2), latest.references);
     try std.testing.expect(latest.record.work.cut_order.stopped);
     try std.testing.expectEqual(1, latest.record.work.cut_order.waiting_for_food);
+    try applyCurrent(&cache, &index, west);
+    var hauling = delivery;
+    hauling.status = .hauling;
+    try index.upsert(a, hauling, &.{west});
+    // This delta clones an active cut-order row at the same revision as the
+    // upcoming terminal record, even though its only change is to the delivery.
+    const unrelated = try index.publication(a, west, 1, testCursor(cache.regions.get(west).?));
+    defer unrelated.deinit(a);
     try index.cancelCutOrder(a, order.identity);
     try applyCurrent(&cache, &index, east);
+    const terminal = cache.jobs.get(order.identity).?;
+    try std.testing.expectEqual(.cancelled, terminal.record.status);
+    try std.testing.expectEqual(@as(usize, 1), terminal.references);
+    try std.testing.expectEqual(null, terminal.activeCutOrder());
+    try std.testing.expect(try cache.apply(a, unrelated));
+    try std.testing.expectEqual(.cancelled, cache.jobs.get(order.identity).?.record.status);
+    try std.testing.expectEqual(hauling, cache.jobs.get(delivery.identity).?.record);
+    try applyCurrent(&cache, &index, west);
     try std.testing.expect(!cache.jobs.contains(order.identity));
     try std.testing.expect(cache.jobs.contains(delivery.identity));
 }

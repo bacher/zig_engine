@@ -76,7 +76,9 @@ pub fn appendFrame(list: *std.ArrayList(Instance), allocator: std.mem.Allocator,
 
 pub fn appendStyledFrame(list: *std.ArrayList(Instance), allocator: std.mem.Allocator, camera: *const Camera, minimum: Cell, size: [3]u32, style: FrameStyle) !void {
     try list.ensureUnusedCapacity(allocator, frame_instance_count);
-    appendFrameRails(list, frameBase(camera, minimum, size), @floatFromInt(@as(@Vector(3, u32), size)), frame_thickness, .both, style);
+    // Slightly wider draft rails stay visible where they coincide with a confirmed box.
+    const thickness = if (style == .draft) 0.065 else frame_thickness;
+    appendFrameRails(list, frameBase(camera, minimum, size), @floatFromInt(@as(@Vector(3, u32), size)), thickness, .both, style);
 }
 
 pub fn frameVisible(camera: *const Camera, frustum: *const Frustum, minimum: Cell, size: [3]u32, range: f32) bool {
@@ -467,6 +469,20 @@ pub const Renderer = struct {
         result.cached_instances = self.miniature_cached_instances;
         result.cached_chunks = self.miniature_chunks.count();
         return result;
+    }
+
+    /// Compact the visible list to whole chunks fitting the remaining draw budget.
+    pub fn fitMiniatureChunks(self: *const Renderer, ids: []ChunkId, budget: usize) []ChunkId {
+        var remaining = budget;
+        var retained: usize = 0;
+        for (ids) |id| {
+            const count = self.miniatureChunkCount(id);
+            if (count > remaining) continue;
+            remaining -= count;
+            ids[retained] = id;
+            retained += 1;
+        }
+        return ids[0..retained];
     }
 
     /// One draw per visible nonempty chunk; work follows chunk count, never cell

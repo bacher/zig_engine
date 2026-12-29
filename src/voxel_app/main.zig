@@ -2320,6 +2320,7 @@ const Game = struct {
         list.clearRetainingCapacity();
         const scene = game.engine.active_scene orelse return;
         const world = if (game.world) |*world| world else return;
+        defer game.appendWorldIndicators(scene.camera);
         game.blueprint_visible_chunks.clearRetainingCapacity();
         game.blueprint_visible_miniatures = 0;
         if (game.blueprint_renderer) |*renderer| {
@@ -2390,15 +2391,28 @@ const Game = struct {
                 .rotation = preview.rotation,
             };
         };
+    }
+
+    fn appendWorldIndicators(game: *Game, camera: *const Camera) void {
+        const list = &game.blueprint_render_instances;
+        const total_capacity: usize = blueprint_renderer.capacity;
         const coverage = game.foodCoverageShape();
         const preview_count = if (game.blueprint_render_preview) |preview| if (preview.origin != null) preview.target_count else 0 else 0;
         const coverage_reserve = if (coverage != null) blueprint_renderer.coverage_frame_max_instances else 0;
+        defer if (game.blueprint_renderer) |*renderer| {
+            const miniature_capacity = total_capacity -| list.items.len -| preview_count;
+            if (game.blueprint_visible_miniatures > miniature_capacity) {
+                const retained = renderer.fitMiniatureChunks(game.blueprint_visible_chunks.items, miniature_capacity);
+                game.blueprint_visible_chunks.shrinkRetainingCapacity(retained.len);
+                game.blueprintRenderLimit();
+            }
+        };
         // Preserve the draft and visible work indicators under miniature pressure.
         // The miniature draw uses only the capacity left after these batches.
-        game.appendConfirmedWork(scene.camera, total_capacity -| preview_count -| coverage_reserve) catch game.blueprintRenderLimit();
+        game.appendConfirmedWork(camera, total_capacity -| preview_count -| coverage_reserve) catch game.blueprintRenderLimit();
         if (coverage) |shape| {
             if (list.items.len + preview_count + blueprint_renderer.coverage_frame_max_instances > total_capacity) return game.blueprintRenderLimit();
-            game.food_coverage_frame = blueprint_renderer.appendCoverageFrame(list, game.allocator, scene.camera, shape.min, shape.max) catch return game.blueprintRenderLimit();
+            game.food_coverage_frame = blueprint_renderer.appendCoverageFrame(list, game.allocator, camera, shape.min, shape.max) catch return game.blueprintRenderLimit();
         }
     }
     fn appendConfirmedWork(game: *Game, camera: *const Camera, capacity: usize) !void {
@@ -2423,9 +2437,8 @@ const Game = struct {
             };
             var jobs = game.regional_jobs.jobs.valueIterator();
             while (jobs.next()) |entry| {
-                if (entry.record.work != .cut_order) continue;
+                const order = entry.activeCutOrder() orelse continue;
                 if (list.items.len + blueprint_renderer.frame_instance_count > capacity) return error.FrameCapacityExceeded;
-                const order = entry.record.work.cut_order;
                 const min = order.bounds.min;
                 if (!blueprint_renderer.frameVisible(camera, &frustum, .{ min[0], min[1], min[2] }, order.bounds.size, range)) continue;
                 try blueprint_renderer.appendStyledFrame(list, game.allocator, camera, .{ min[0], min[1], min[2] }, order.bounds.size, if (order.stopped) .gray else .green);
@@ -2434,7 +2447,7 @@ const Game = struct {
         const time = game.cargo_clock.sample(game.engine.real_time, game.engine.paused) orelse return;
         var jobs = game.regional_jobs.jobs.valueIterator();
         while (jobs.next()) |entry| {
-            if (entry.record.work != .lumberjack) continue;
+            if (entry.record.work != .lumberjack or entry.record.terminal()) continue;
             if (list.items.len + blueprint_renderer.lumberjack_max_instances > capacity) return error.FrameCapacityExceeded;
             const worker = entry.record.work.lumberjack;
             try blueprint_renderer.appendLumberjack(list, game.allocator, camera, &frustum, .{ worker.root[0], worker.root[1], worker.root[2] }, worker.progressAt(time), range);
@@ -11441,7 +11454,8 @@ test "work frames draw ordinary quarry and wrapped cut bounds alongside the acti
     const quarry: extraction_stream.Record = .{ .id = 1, .bounds = .{ .min = .{ 4, 136, 128 }, .size = .{ 2, 2, 2 } } };
     const coords: ChunkCoords = .{ 0, 4, 4 };
     const region = layout.encodeChunkCoords(coords);
-    const duplicate = layout.encodeChunkCoords(.{ 7, 4, 4 });
+    const west: ChunkCoords = .{ 7, 4, 4 };
+    const duplicate = layout.encodeChunkCoords(west);
     // Permanent quarry metadata with no extraction cells, as for exhaustion.
     try world.installExtractionClaims(region, &.{quarry});
     try world.installExtractionClaims(duplicate, &.{quarry});
@@ -11469,6 +11483,7 @@ test "work frames draw ordinary quarry and wrapped cut bounds alongside the acti
     var index: stream.Index = .{};
     defer index.deinit(a);
     try index.watch(a, region);
+    try index.watch(a, duplicate);
     try index.upsertCutOrder(a, &layout, .fromCutOrder(7, order));
     try index.upsertFlight(a, &layout, .fromLumberjack(7, paid));
     const Feed = struct {
@@ -11490,8 +11505,11 @@ test "work frames draw ordinary quarry and wrapped cut bounds alongside the acti
     try fixture.subscribe(coords, 7, .blocks);
     const stamp: construction_stream.GeometryStamp = .{ .subscription_id = 7, .composition_revision = 1 };
     try std.testing.expect(try game.construction_cache.installChunk(a, region, stamp, .{ .revision = 1 }));
+    try fixture.subscribe(west, 8, .surface);
     var cursor: stream.Cursor = .{};
+    var west_cursor: stream.Cursor = .{};
     try Feed.send(game, &index, region, 7, &cursor);
+    try Feed.send(game, &index, duplicate, 8, &west_cursor);
     game.buildBlueprintRenderInstances();
     const rail_count = blueprint_renderer.frame_instance_count;
     try std.testing.expectEqual(blueprint_renderer.FrameDraw{ .start = 0, .count = 2 * rail_count }, game.confirmed_work_frames.?);
@@ -11512,6 +11530,7 @@ test "work frames draw ordinary quarry and wrapped cut bounds alongside the acti
     try std.testing.expectEqual(@as(?u32, 0), game.blueprint_selection_frame_start);
     try std.testing.expectEqual(@backingInt(blueprint_renderer.FrameStyle.draft), game.blueprint_render_instances.items[0].material[1]);
     try std.testing.expectEqual(blueprint_renderer.FrameDraw{ .start = rail_count, .count = 2 * rail_count }, game.confirmed_work_frames.?);
+    try std.testing.expect(game.blueprint_render_instances.items[0].scale[1] > game.blueprint_render_instances.items[rail_count].scale[1]);
 
     var stopped = order;
     stopped.mode = .stopped;
@@ -11533,8 +11552,12 @@ test "work frames draw ordinary quarry and wrapped cut bounds alongside the acti
     try std.testing.expectEqual(@as(usize, 0), game.blueprint_render_instances.items.len);
 
     camera.clip_from_world_chunked = clip;
-    try index.cancelCutOrder(a, .{ .world_session = 7, .id = 1, .kind = .cut_order });
+    const cut_identity: stream.Identity = .{ .world_session = 7, .id = 1, .kind = .cut_order };
+    try index.cancelCutOrder(a, cut_identity);
     try Feed.send(game, &index, region, 7, &cursor);
+    const cut_row = game.regional_jobs.jobs.get(cut_identity).?;
+    try std.testing.expectEqual(@as(usize, 1), cut_row.references);
+    try std.testing.expectEqual(null, cut_row.activeCutOrder());
     game.buildBlueprintRenderInstances();
     try std.testing.expectEqual(rail_count, game.confirmed_work_frames.?.count);
     try std.testing.expectEqual(rail_count + blueprint_renderer.lumberjack_max_instances, game.blueprint_render_instances.items.len);
@@ -11581,7 +11604,7 @@ test "extraction draft targets the surface, keeps anchor height, and renders bur
     game.buildBlueprintRenderInstances();
     try std.testing.expectEqual(@as(?u32, 0), game.blueprint_selection_frame_start);
     try std.testing.expectEqual(blueprint_renderer.frame_instance_count, game.blueprint_render_instances.items.len);
-    try std.testing.expectApproxEqAbs(@as(f32, 8.035), game.blueprint_render_instances.items[8].scale[2], 0.001);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.065), game.blueprint_render_instances.items[8].scale[2], 0.001);
     fixture.input.cursor_position_delta = .{ 0, -7 * ExtractionDraft.pixels_per_block };
     handleMouseButtonPress(game, left);
     handleMouseButtonRelease(game, left);
