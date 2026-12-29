@@ -256,7 +256,8 @@ Version 25 adds sparse food warehouse balances in `ZGWARE09`. Version 26 uses
 shipments and active food balancing pairs. Version 28 adds direct workbench
 inputs in `ZGWARE12`. Version 29 adds workbench-sourced construction in
 `ZGWARE13`. The delivery record widths are shared with format 27. Format 30
-adds the mandatory tree section in each chunk and global schema 7 for log piles.
+adds the mandatory tree section in each chunk and global schema 7 for log piles,
+growth schedules, and tree cutting orders.
 It requires generator ID 2, version 2. The base and every WAL segment must pass
 the version gate before they can supply gameplay data. Fixed base/WAL header
 sizes remain unchanged. Compatible warehouse component schemas such as
@@ -488,6 +489,42 @@ reopen to derive its current dependency. Keep the next planted lifetime even
 after the last timer retires. Clock-only commits retain the growth section, and
 WAL validation rejects a decreased next lifetime.
 [Tree growth codec](../../src/voxel_app/persistence/tree_growth.zig)
+
+The tree cutting order section uses kind 3, version 1. A format-30 save without
+this section starts with no orders and next order ID 1. The payload starts with
+the next order ID (u64), order count (u32) and total target count (u32). Orders
+appear in increasing ID order below the next ID. Each order has this header
+followed by its target rows.
+
+| Order field, in order | Encoding |
+| --- | --- |
+| Order ID | u64, positive and below 2⁵² |
+| Canonical minimum and inclusive sizes in blocks | [3]u32 each, X wraps |
+| First selected XY corner | [2]u32 |
+| Mode | u8, 0 enabled, 1 stopped, 2 canceled |
+| Target count | u16, 1–4,096 |
+
+| Target field, in order | Encoding |
+| --- | --- |
+| Tree lifetime | u64, zero for a generated tree |
+| Canonical root | [3]u32 |
+| Status | u8, 0 pending, 1 paid, 2 resolved |
+| Paid start and deadline | u64 world milliseconds and u32 sub-millisecond nanoseconds each |
+
+Targets retain their original sweep rank while an order remains. The key is
+the XY diagonal offset from the first corner, then the Y offset, root Z and
+lifetime. Pending and resolved rows store zero timestamps. A paid deadline is
+30 world seconds after the paid start and can be overdue when captured. Each
+pending or paid target retains one exclusive claim to its adult root. Retain
+paid work when stopped or canceled. Cancellation resolves the pending targets
+immediately. Omit orders once every row resolves. The worker checks retained
+claims against adult roots in the saved chunk images or the generator.
+
+Retain the next order ID after the last order retires. Clock-only commits
+retain the section. WAL validation rejects a decreased next ID, reuse of a
+retired ID, changes to an existing order's selection or target identities, and
+changes to the start or deadline of a cut that remains paid.
+[Tree cutting order codec](../../src/voxel_app/persistence/tree_cut_orders.zig)
 
 Each player record has this layout:
 
