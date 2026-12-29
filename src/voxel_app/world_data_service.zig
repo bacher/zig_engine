@@ -1609,7 +1609,7 @@ pub const WorldDataService = struct {
     reader: ?Io.Future(void) = null,
     read_pending: std.AutoHashMapUnmanaged(u32, u64) = .empty,
     /// Only reads without a foreground consumer; these never gate final saves.
-    deferred_reads: std.AutoHashMapUnmanaged(u32, enum { other, quarry, construction_admission, tree_growth, tree_inspection }) = .empty,
+    deferred_reads: std.AutoHashMapUnmanaged(u32, DeferredReadOwner) = .empty,
     read_failed: std.AutoHashMapUnmanaged(u32, anyerror) = .empty,
     loaded_ring: std.ArrayList(LoadedChunk) = .empty,
     loaded_head: usize = 0,
@@ -4890,30 +4890,31 @@ pub const WorldDataService = struct {
                 if (self.blueprint_task) |task| task.waiting_for_data = false;
                 self.blueprint_road_waiting = false;
                 _ = self.read_pending.remove(loaded.id);
-                const deferred = self.deferred_reads.fetchRemove(loaded.id);
-                const deferred_only = deferred != null;
-                const admission_only = deferred != null and deferred.?.value != .other;
-                if (loaded.result) |chunk| {
+                const owner = if (self.deferred_reads.fetchRemove(loaded.id)) |entry| entry.value else null;
+                const failure: ?anyerror = if (loaded.result) |chunk| install: {
                     const current_revision = self.worker_state.modified_chunks.get(loaded.id);
                     if (current_revision != null or (self.catalog.?.revision(loaded.id) orelse 0) != loaded.revision) {
                         chunk.deinit(self.worker_state.liveAllocator(self.allocator));
                     } else {
                         self.installLoaded(loaded.id, loaded.revision, chunk) catch |err| {
                             chunk.deinit(self.worker_state.liveAllocator(self.allocator));
-                            self.read_failed.put(self.allocator, loaded.id, err) catch {};
-                            if (!admission_only) self.noteDeferredWorkFailure(err);
+                            break :install err;
                         };
                     }
-                } else |err| {
+                    break :install null;
+                } else |err| err;
+                // Inspection has no retained waiter to recover a transient
+                // failure. Let the next sample issue a new read.
+                if (failure) |err| if (owner != .tree_inspection or !isRetryableReadFailure(err)) {
                     self.read_failed.put(self.allocator, loaded.id, err) catch {};
-                    if (!admission_only) self.noteDeferredWorkFailure(err);
-                }
+                    if (owner == null or owner == .other) self.noteDeferredWorkFailure(err);
+                };
                 const growth = &self.worker_state.tree_growth;
-                if (self.read_failed.get(loaded.id)) |failure| {
-                    self.recordTreeReadFailure(loaded.id, failure, true);
+                if (self.read_failed.get(loaded.id)) |reason| {
+                    self.recordTreeReadFailure(loaded.id, reason, true);
                 } else growth.notify(.{ .chunk = loaded.id });
                 // Background dependency loads have no foreground publication to wake.
-                if (!deferred_only) {
+                if (owner == null) {
                     const loaded_coords = self.layout.decodeChunkId(loaded.id);
                     self.dirty_surfaces.put(self.allocator, loaded.id, {}) catch self.failPersistence(error.OutOfMemory);
                     for (std.enums.values(Side)) |side| if (world_module.adjacentChunk(self.layout, loaded_coords, side)) |neighbor| {
@@ -13535,27 +13536,40 @@ pub const WorldDataService = struct {
         if (self.processing_deferred_work) self.noteDeferredWorkFailure(err) else self.noteDrainFailure(err);
     }
 
+    const DeferredReadOwner = enum { other, quarry, construction_admission, tree_growth, tree_inspection };
+
     fn requireBase(self: *WorldDataService, id: u32) bool {
         if (self.worker_state.modified_chunks.contains(id)) return true;
         const catalog = if (self.catalog) |*value| value else return true;
         if (catalog.revision(id) == null) return true;
-        const advisory = self.processing_tree_inspection;
-        // Inspection never changes a shared read's owner or the foreground
-        // dependency state. It reports unavailable cells and samples again.
-        if (!advisory) {
-            if (!self.processing_deferred_work and self.deferred_reads.count() != 0) _ = self.deferred_reads.remove(id);
-            if (!self.processing_quarry_work and !self.processing_construction_admission and self.processing_tree_growth == null) {
-                if (self.deferred_reads.getPtr(id)) |owner| owner.* = .other;
-            }
-            self.read_discovered = true;
-        }
-        if (!advisory) if (self.processing_tree_growth) |tree| if (self.tree_growth_pressure_owner) |owner| {
-            if (owner.tree != tree) {
+        const owner: DeferredReadOwner = if (self.processing_tree_inspection)
+            .tree_inspection
+        else if (self.processing_quarry_work)
+            .quarry
+        else if (self.processing_construction_admission)
+            .construction_admission
+        else if (self.processing_tree_growth != null)
+            .tree_growth
+        else
+            .other;
+        const advisory = owner == .tree_inspection;
+        if (!advisory) self.read_discovered = true;
+        if (!advisory) if (self.processing_tree_growth) |tree| if (self.tree_growth_pressure_owner) |pressure| {
+            if (pressure.tree != tree) {
                 self.blocked_dependency_error = error.TreeGrowthReadPressure;
                 self.blocked_dependency_id = id;
                 return false;
             }
         };
+        // A foreground consumer adds the dependency to its save fence.
+        // Deferred work can take over a preview read with its usual retry rules.
+        if (!advisory and self.deferred_reads.count() != 0) {
+            if (!self.processing_deferred_work) {
+                _ = self.deferred_reads.remove(id);
+            } else if (self.deferred_reads.getPtr(id)) |current| {
+                if (current.* == .tree_inspection or owner == .other) current.* = owner;
+            }
+        }
         const tree_failure = if (self.processing_tree_growth != null) self.worker_state.tree_growth.chunkFailure(id) else null;
         const failed: ?anyerror = if (tree_failure) |reason| reason else self.read_failed.get(id);
         if (failed) |err| {
@@ -13594,16 +13608,7 @@ pub const WorldDataService = struct {
                     self.failDependencyRead(id, error.OutOfMemory);
                     return false;
                 };
-                if (deferred) self.deferred_reads.putAssumeCapacity(id, if (advisory)
-                    .tree_inspection
-                else if (self.processing_quarry_work)
-                    .quarry
-                else if (self.processing_construction_admission)
-                    .construction_admission
-                else if (self.processing_tree_growth != null)
-                    .tree_growth
-                else
-                    .other);
+                if (deferred) self.deferred_reads.putAssumeCapacity(id, owner);
                 self.read_requests.tryPush(self.io, self.allocator, handle.*) catch |err| {
                     _ = self.read_pending.remove(id);
                     _ = self.deferred_reads.remove(id);
@@ -28240,6 +28245,20 @@ test "tree inspections leave seam crown reads outside the final Save fence" {
     try std.testing.expectEqual(@as(u32, 0), service.read_pending.count());
     service.read_requests.is_closed = false;
 
+    try service.inspectTree(&planting);
+    try std.testing.expectEqual(.tree_inspection, service.deferred_reads.get(id).?);
+    {
+        var read = service.read_requests.items.pop().?;
+        defer read.deinit();
+        service.processRequest(.{ .chunk_loaded = .{ .id = read.id, .revision = read.revision, .result = error.OutOfMemory } });
+    }
+    try std.testing.expect(!service.read_failed.contains(id));
+    try std.testing.expectEqual(null, service.status.error_name);
+    try service.inspectTree(&planting);
+    try std.testing.expectEqual(id, planting.result.planting.allowed.future.missing_chunk.?);
+    try std.testing.expectEqual(.tree_inspection, service.deferred_reads.get(id).?);
+
+    // Growth joins the preview's second read and takes over failure handling.
     service.worker_state.time = plant.due;
     service.processTreeGrowth();
     try std.testing.expectEqual(id, service.worker_state.tree_growth.waitingChunk(plant.instance.lifetime).?);
