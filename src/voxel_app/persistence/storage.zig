@@ -9,6 +9,7 @@ const deferred_work = @import("../deferred_world_work.zig");
 const workbench_records = @import("workbenches.zig");
 const gatherer_records = @import("gatherers.zig");
 const pile_records = @import("log_piles.zig");
+const cut_orders = @import("tree_cut_orders.zig");
 const growth_records = @import("tree_growth.zig");
 pub const warehouse_records = @import("warehouses.zig");
 pub const zone_records = @import("extraction_zones.zig");
@@ -19,14 +20,14 @@ fn validSnapshotGlobalSize(len: usize, limits: Limits) bool {
     return len >= format.global_size and len <= @min(limits.max_tree_global_bytes, std.math.maxInt(u32));
 }
 
-fn validateGlobal(allocator: std.mem.Allocator, bytes: []const u8, dimensions: [3]u32) !format.GlobalSimulation {
+fn validateGlobal(allocator: std.mem.Allocator, bytes: []const u8, dimensions: [3]u32, limits: Limits) !format.GlobalSimulation {
     const time = try format.decodeGlobal(bytes);
     const simulation = try format.globalSimulation(bytes);
-    try validateGlobalSimulation(allocator, simulation, dimensions, time, false);
+    try validateGlobalSimulation(allocator, simulation, dimensions, time, limits, false);
     return simulation;
 }
 
-fn validateGlobalSimulation(allocator: std.mem.Allocator, simulation: format.GlobalSimulation, dimensions: [3]u32, time: format.WorldTime, retain_simulation: bool) !void {
+fn validateGlobalSimulation(allocator: std.mem.Allocator, simulation: format.GlobalSimulation, dimensions: [3]u32, time: format.WorldTime, limits: Limits, retain_simulation: bool) !void {
     try workbench_records.validate(simulation.workbenches, dimensions, time);
     var records: format.Reader = .{ .bytes = simulation.gatherer_records };
     var previous_id: u64 = 0;
@@ -44,6 +45,13 @@ fn validateGlobalSimulation(allocator: std.mem.Allocator, simulation: format.Glo
         if (retain_simulation) {
             try growth_records.validateRows(simulation.growth, size, time);
         } else try growth_records.validate(allocator, simulation.growth, size, time);
+    }
+    if (simulation.cuts.order_count != 0) {
+        const size = try zoneWorldSize(dimensions);
+        const budgets = limits.zones.zone_budgets;
+        if (retain_simulation) {
+            try cut_orders.validateRows(simulation.cuts, size, budgets, time, simulation.growth.next_id);
+        } else try cut_orders.validate(allocator, simulation.cuts, size, budgets, time, simulation.growth.next_id);
     }
 }
 
@@ -120,7 +128,7 @@ pub const Store = struct {
         const desc = try format.decodeDescriptor(initial.descriptor);
         const codec: format.ChunkCodec = .{ .dimensions = desc.dimensions };
         if (!validSnapshotGlobalSize(initial.global.len, limits)) return error.Capacity;
-        const simulation = try validateGlobal(a, initial.global, desc.dimensions);
+        const simulation = try validateGlobal(a, initial.global, desc.dimensions, limits);
         const captured_tick: food.Tick = .at(try format.decodeGlobal(initial.global));
         try format.validatePlayersAt(initial.players, initial.player_count, captured_tick);
         if (initial.players.len > limits.max_players_bytes) return error.Capacity;
@@ -267,7 +275,7 @@ pub const Store = struct {
         const desc = try format.decodeDescriptor(descriptor);
         const global = try readAlloc(a, base, 120 + descriptor_len, global_len);
         errdefer if (!owned) a.free(global);
-        const simulation = try validateGlobal(a, global, desc.dimensions);
+        const simulation = try validateGlobal(a, global, desc.dimensions, limits);
         const players = try readAlloc(a, base, player_start, player_len);
         errdefer if (!owned) a.free(players);
         const captured_tick: food.Tick = .at(try format.decodeGlobal(global));
@@ -441,11 +449,14 @@ pub const Store = struct {
         const snapshot = if (retain) self.global else global_snapshot;
         if (!validSnapshotGlobalSize(snapshot.len, self.limits)) return error.Capacity;
         const simulation = try format.globalSimulation(snapshot);
-        try validateGlobalSimulation(self.allocator, simulation, self.dimensions, time, retain);
+        try validateGlobalSimulation(self.allocator, simulation, self.dimensions, time, self.limits, retain);
         if (!retain) {
             const prior = try format.globalSimulation(self.global);
             if (simulation.piles.next_id < prior.piles.next_id) return error.InvalidPileLifetime;
             if (simulation.growth.next_id < prior.growth.next_id) return error.InvalidTreeLifetime;
+            if (prior.cuts.next_id != 1 or simulation.cuts.next_id != 1) {
+                try cut_orders.validateAdvance(prior.cuts, simulation.cuts, try format.decodeGlobal(self.global), time);
+            }
         }
         try format.validatePlayersAt(players, player_count, .at(time));
         try deferred_work.validate(pending_work, self.dimensions, self.limits.max_pending_work);
@@ -871,6 +882,7 @@ pub const Store = struct {
         const prior = if (apply) try format.globalSimulation(self.global) else format.GlobalSimulation{};
         var next_pile_id = prior.piles.next_id;
         var next_tree_id = prior.growth.next_id;
+        var next_cut_order_id = prior.cuts.next_id;
         segment.end = 120;
         segment.final = segment.predecessor;
         segment.tail = false;
@@ -907,11 +919,12 @@ pub const Store = struct {
             const global = try readAlloc(self.allocator, file, cursor, glen);
             defer self.allocator.free(global);
             cursor = try add(cursor, glen);
-            const simulation = try validateGlobal(self.allocator, global, self.dimensions);
+            const simulation = try validateGlobal(self.allocator, global, self.dimensions, self.limits);
             const players = try readAlloc(self.allocator, file, cursor, plen);
             defer self.allocator.free(players);
             cursor = try add(cursor, plen);
-            const captured_tick: food.Tick = .at(try format.decodeGlobal(global));
+            const captured_time = try format.decodeGlobal(global);
+            const captured_tick: food.Tick = .at(captured_time);
             try format.validatePlayersAt(players, pcount, captured_tick);
             if (size - cursor < 8) {
                 segment.tail = true;
@@ -1054,6 +1067,12 @@ pub const Store = struct {
             next_pile_id = simulation.piles.next_id;
             if (simulation.growth.next_id < next_tree_id) return error.InvalidTreeLifetime;
             next_tree_id = simulation.growth.next_id;
+            if (simulation.cuts.next_id < next_cut_order_id) return error.InvalidCutOrderLifetime;
+            next_cut_order_id = simulation.cuts.next_id;
+            if (apply and next_cut_order_id != 1) {
+                const previous_time = try format.decodeGlobal(self.global);
+                try cut_orders.validateAdvance((try format.globalSimulation(self.global)).cuts, simulation.cuts, previous_time, captured_time);
+            }
             cursor = try add(cursor, 56);
             previous = .{ .sequence = sequence, .digest = digest };
             if (apply) {
@@ -1544,6 +1563,120 @@ test "retired planted tree lifetimes survive clock-only commits, reopen and comp
     const saved = (try format.globalSimulation(fixture.store.global)).growth;
     try std.testing.expectEqual(2, saved.next_id);
     try std.testing.expectEqual(0, saved.records.len);
+}
+
+test "tree cut order WAL keeps paid terms and prevents an order ID from being resurrected" {
+    const Orders = @import("../tree_cut_orders.zig");
+    const a = std.testing.allocator;
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const time: format.WorldTime = .{ .milliseconds = 101, .sub_ms_ns = 808 };
+    var state = Orders.State.init(try zoneWorldSize(fixture.store.dimensions));
+    defer state.deinit(a);
+    const record = @import("../tree_ownership.zig").Record.generated(.{ .root = .{ 12, 11, 15 }, .variant = .{ .shape_id = .compact, .quarter_turns = 0 } });
+    const selection = try Orders.Selection.fromCorners(state.world_size, record.descriptor.root, .{ 12, 11, 15 });
+    const order = try state.confirm(a, try state.prepareConfirmation(a, selection, .{}, &.{record}, 1));
+    const pending = try testCutGlobal(a, &state, time);
+    defer a.free(pending);
+    const job = try state.preparePaid(order, record.instance(), time);
+    state.commitPaid(job);
+    const paid = try testCutGlobal(a, &state, time);
+    defer a.free(paid);
+
+    const clock = format.encodeGlobal(time);
+    try fixture.store.beginSnapshot(1, &clock, &.{}, 0, 0);
+    _ = try fixture.store.commitSnapshot();
+    const backdated = try a.dupe(u8, paid);
+    defer a.free(backdated);
+    const timing = backdated.len - 2 * (8 + 4);
+    std.mem.writeInt(u64, backdated[timing..][0..8], job.timing.start.milliseconds - 1, .little);
+    std.mem.writeInt(u64, backdated[timing + 12 ..][0..8], job.timing.deadline.milliseconds - 1, .little);
+    try std.testing.expectError(error.InvalidCutOrderTransition, fixture.store.beginSnapshot(2, backdated, &.{}, 0, 0));
+    try fixture.store.beginSnapshot(2, pending, &.{}, 0, 0);
+    _ = try fixture.store.commitSnapshot();
+    try std.testing.expectError(error.InvalidCutOrderTransition, fixture.store.beginSnapshot(3, backdated, &.{}, 0, 0));
+    try fixture.store.beginSnapshot(3, paid, &.{}, 0, 0);
+    _ = try fixture.store.commitSnapshot();
+    try std.testing.expectError(error.InvalidCutOrderTransition, fixture.store.beginSnapshot(4, pending, &.{}, 0, 0));
+    var premature = Orders.State.init(state.world_size);
+    defer premature.deinit(a);
+    premature.next_id = state.next_id;
+    const early = try testCutGlobal(a, &premature, time);
+    defer a.free(early);
+    try std.testing.expectError(error.InvalidCutOrderTransition, fixture.store.beginSnapshot(4, early, &.{}, 0, 0));
+    const later = format.encodeGlobal(job.timing.deadline);
+    try fixture.store.beginSnapshot(4, &later, &.{}, 0, 0);
+    _ = try fixture.store.commitSnapshot();
+    try fixture.reopen();
+    try std.testing.expectEqualSlices(u8, (try format.globalSimulation(paid)).cuts.records, (try format.globalSimulation(fixture.store.global)).cuts.records);
+
+    try state.finishPaid(a, job, job.timing.deadline);
+    const retired = try testCutGlobal(a, &state, job.timing.deadline);
+    defer a.free(retired);
+    try fixture.store.beginSnapshot(5, retired, &.{}, 0, 0);
+    _ = try fixture.store.commitSnapshot();
+    try fixture.reopen();
+    try fixture.store.compact();
+    try fixture.reopen();
+    try std.testing.expectEqual(2, (try format.globalSimulation(fixture.store.global)).cuts.next_id);
+    try std.testing.expectError(error.InvalidCutOrderLifetime, fixture.store.beginSnapshot(6, paid, &.{}, 0, 0));
+}
+
+test "tree cut order WAL enforces the worker cap between captures and allows an equal-time handoff" {
+    const Orders = @import("../tree_cut_orders.zig");
+    const a = std.testing.allocator;
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    var state = Orders.State.init(try zoneWorldSize(fixture.store.dimensions));
+    defer state.deinit(a);
+    const tree = @import("../tree_ownership.zig");
+    const first = tree.Record.generated(.{ .root = .{ 12, 11, 15 }, .variant = .{ .shape_id = .compact, .quarter_turns = 0 } });
+    const second = tree.Record.generated(.{ .root = .{ 13, 11, 15 }, .variant = .{ .shape_id = .compact, .quarter_turns = 0 } });
+    const selection = try Orders.Selection.fromCorners(state.world_size, first.descriptor.root, .{ 13, 11, 15 });
+    const order = try state.confirm(a, try state.prepareConfirmation(a, selection, .{}, &.{ first, second }, 1));
+    const initial = try state.preparePaid(order, first.instance(), .{});
+    state.commitPaid(initial);
+    const previous_time: format.WorldTime = .{ .milliseconds = 10_000 };
+    const previous = try testCutGlobal(a, &state, previous_time);
+    defer a.free(previous);
+    try fixture.store.beginSnapshot(1, previous, &.{}, 0, 0);
+    _ = try fixture.store.commitSnapshot();
+
+    try state.finishPaid(a, initial, initial.timing.deadline);
+    const next = try state.preparePaid(order, second.instance(), initial.timing.deadline);
+    state.commitPaid(next);
+    const handoff = try testCutGlobal(a, &state, next.timing.start);
+    defer a.free(handoff);
+    const overlap = try a.dupe(u8, handoff);
+    defer a.free(overlap);
+    const offset = overlap.len - 2 * (8 + 4);
+    std.mem.writeInt(u64, overlap[offset..][0..8], previous_time.milliseconds, .little);
+    std.mem.writeInt(u64, overlap[offset + 12 ..][0..8], previous_time.milliseconds + Orders.duration_ms, .little);
+    try std.testing.expectError(error.InvalidCutOrderTransition, fixture.store.beginSnapshot(2, overlap, &.{}, 0, 0));
+    try fixture.store.beginSnapshot(2, handoff, &.{}, 0, 0);
+    _ = try fixture.store.commitSnapshot();
+    try fixture.reopen();
+    var restored = try cut_orders.restore(a, (try format.globalSimulation(fixture.store.global)).cuts, state.world_size, .{}, next.timing.start, 1);
+    defer restored.deinit(a);
+    try std.testing.expectEqual(next, restored.nextPaid().?);
+}
+
+fn testCutGlobal(a: std.mem.Allocator, state: *const @import("../tree_cut_orders.zig").State, time: format.WorldTime) ![]u8 {
+    const payload = cut_orders.size(state.orders.count(), state.snapshot_targets);
+    const bytes = try a.alloc(u8, format.global_size + format.gatherer_header_size + format.global_section_header_size + payload);
+    errdefer a.free(bytes);
+    bytes[0..format.global_size].* = format.encodeGlobal(time);
+    std.mem.writeInt(u16, bytes[0..2], format.global_tree_version, .little);
+    var pos: usize = format.global_size;
+    format.put(u32, bytes, &pos, 0);
+    format.put(u64, bytes, &pos, 1);
+    format.put(u32, bytes, &pos, 0);
+    format.put(u8, bytes, &pos, cut_orders.kind);
+    format.put(u16, bytes, &pos, cut_orders.version);
+    format.put(u32, bytes, &pos, @intCast(payload));
+    try cut_orders.write(a, bytes, &pos, state);
+    try std.testing.expectEqual(bytes.len, pos);
+    return bytes;
 }
 
 const test_growth_payload = format.global_size + format.gatherer_header_size + format.global_section_header_size;

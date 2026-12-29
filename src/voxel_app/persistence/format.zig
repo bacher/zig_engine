@@ -9,9 +9,10 @@ const gatherer_state = @import("../gatherer_state.zig");
 const log_piles = @import("log_piles.zig");
 const trees = @import("trees.zig");
 const tree_growth = @import("tree_growth.zig");
+const tree_cut_orders = @import("tree_cut_orders.zig");
 const TreeRecord = @import("../tree_ownership.zig").Record;
 pub const WorldTime = @import("../world_clock.zig").Time;
-// Version 30 requires a tree section in every saved chunk and enables log piles.
+// Version 30 requires a tree section in every saved chunk.
 pub const current_write_version: u32 = 30;
 pub const minimum_readable_version: u32 = 30;
 
@@ -353,6 +354,7 @@ pub const GlobalSimulation = struct {
     next_gatherer: u64 = 1,
     piles: log_piles.Snapshot = .{},
     growth: tree_growth.Snapshot = .{},
+    cuts: tree_cut_orders.Snapshot = .{},
 };
 
 pub fn globalSimulation(bytes: []const u8) Error!GlobalSimulation {
@@ -394,6 +396,10 @@ pub fn globalSimulation(bytes: []const u8) Error!GlobalSimulation {
                         tree_growth.kind => {
                             if (version != tree_growth.version) return error.UnsupportedVersion;
                             simulation.growth = try tree_growth.snapshot(section);
+                        },
+                        tree_cut_orders.kind => {
+                            if (version != tree_cut_orders.version) return error.UnsupportedVersion;
+                            simulation.cuts = try tree_cut_orders.snapshot(section);
                         },
                         else => return error.UnsupportedVersion,
                     }
