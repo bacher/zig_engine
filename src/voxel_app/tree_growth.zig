@@ -87,11 +87,17 @@ pub const Dependency = union(enum) {
     capture: ChunkId,
 };
 
+const FailedRead = struct {
+    reason: anyerror,
+    retry_at: ?i96,
+};
+
 const Group = struct {
     dependency: Dependency,
     first: Id = no_id,
     wake: std.DoublyLinkedList.Node = .{},
     pending: bool = false,
+    failed_read: ?FailedRead = null,
 };
 
 const Link = struct {
@@ -103,6 +109,7 @@ const Link = struct {
 const Entry = struct {
     record: Record,
     link: ?Link = null,
+    read_working_set: u32 = 0,
 };
 
 pub const Advance = struct {
@@ -123,6 +130,9 @@ pub const State = struct {
     deadlines: DeadlineQueue = .{},
     parked: std.AutoHashMapUnmanaged(Dependency, *Group) = .empty,
     waking: std.DoublyLinkedList = .{},
+    read_retries: std.DoublyLinkedList = .{},
+    failed_reads: std.DoublyLinkedList = .{},
+    chunk_wait_groups: u32 = 0,
     retry_first: Id = no_id,
     retry_last: Id = no_id,
 
@@ -134,7 +144,7 @@ pub const State = struct {
         var groups = self.parked.valueIterator();
         while (groups.next()) |group| allocator.destroy(group.*);
         while (self.waking.popFirst()) |node| {
-            const group: *Group = @fieldParentPtr("wake", node);
+            const group: *Group = @alignCast(@fieldParentPtr("wake", node));
             allocator.destroy(group);
         }
         self.parked.deinit(allocator);
@@ -240,6 +250,7 @@ pub const State = struct {
             const group = try allocator.create(Group);
             group.* = .{ .dependency = dependency };
             self.parked.putAssumeCapacityNoClobber(dependency, group);
+            if (dependency == .chunk) self.chunk_wait_groups += 1;
             break :blk group;
         };
         const id = entry.record.instance.lifetime;
@@ -261,8 +272,55 @@ pub const State = struct {
     /// same dependency form a separate group, even during a partial drain.
     pub fn notify(self: *State, dependency: Dependency) void {
         const group = (self.parked.fetchRemove(dependency) orelse return).value;
+        if (dependency == .chunk) self.chunk_wait_groups -= 1;
+        self.unlinkReadFailure(group);
         group.pending = true;
         self.waking.append(&group.wake);
+    }
+
+    pub fn rememberReadWorkingSet(self: *State, id: Id, working_set: u32) void {
+        self.records.getPtr(id).?.read_working_set = working_set;
+    }
+
+    pub fn waitingForChunk(self: *const State, id: ChunkId) ?struct { tree: Record, working_set: u32 } {
+        const group = self.parked.get(.{ .chunk = id }) orelse return null;
+        const entry = self.records.getPtr(group.first).?;
+        return .{ .tree = entry.record, .working_set = entry.read_working_set };
+    }
+
+    pub fn chunkFailure(self: *const State, id: ChunkId) ?anyerror {
+        const group = self.parked.get(.{ .chunk = id }) orelse return null;
+        return if (group.failed_read) |failure| failure.reason else null;
+    }
+
+    /// All waiters share a cooldown measured from the failed read completion.
+    pub fn failRead(self: *State, id: ChunkId, reason: anyerror, retry_at: ?i96, new_completion: bool) void {
+        const group = self.parked.get(.{ .chunk = id }) orelse return;
+        if (group.failed_read != null) {
+            if (!new_completion) return;
+            self.unlinkReadFailure(group);
+        }
+        group.failed_read = .{ .reason = reason, .retry_at = retry_at };
+        const list = if (retry_at != null) &self.read_retries else &self.failed_reads;
+        list.append(&group.wake);
+    }
+
+    pub fn nextReadRetry(self: *const State) ?struct { id: ChunkId, failure: anyerror, at: i96 } {
+        const group: *const Group = @alignCast(@fieldParentPtr("wake", self.read_retries.first orelse return null));
+        const failure = group.failed_read.?;
+        return .{ .id = group.dependency.chunk, .failure = failure.reason, .at = failure.retry_at.? };
+    }
+
+    pub fn readError(self: *const State) ?anyerror {
+        const group: *const Group = @alignCast(@fieldParentPtr("wake", self.failed_reads.first orelse self.read_retries.first orelse return null));
+        return group.failed_read.?.reason;
+    }
+
+    fn unlinkReadFailure(self: *State, group: *Group) void {
+        const failure = group.failed_read orelse return;
+        const list = if (failure.retry_at != null) &self.read_retries else &self.failed_reads;
+        list.remove(&group.wake);
+        group.failed_read = null;
     }
 
     pub fn hasWakeups(self: *const State) bool {
@@ -300,7 +358,7 @@ pub const State = struct {
     pub fn promoteWakeups(self: *State, allocator: std.mem.Allocator, limit: usize) usize {
         var promoted: usize = 0;
         while (promoted < limit) : (promoted += 1) {
-            const group: *Group = @fieldParentPtr("wake", self.waking.first orelse break);
+            const group: *Group = @alignCast(@fieldParentPtr("wake", self.waking.first orelse break));
             self.requeue(allocator, group.first);
         }
         return promoted;
@@ -326,6 +384,8 @@ pub const State = struct {
             if (group.pending) {
                 self.waking.remove(&group.wake);
             } else {
+                self.unlinkReadFailure(group);
+                if (group.dependency == .chunk) self.chunk_wait_groups -= 1;
                 _ = self.parked.remove(group.dependency);
             }
             allocator.destroy(group);
