@@ -1923,7 +1923,7 @@ pub const WorldDataService = struct {
             try self.restoreWorkbenches(saved);
             try self.validateRestoredConstructionJobs(&self.worker_state.warehouses);
             try self.restoreGatherers(saved);
-            try self.ensureGlobalCaptureFits(self.globalCaptureBound(self.worker_state.reserved_gatherers, 0, 0, 0, .admission));
+            try self.ensureGlobalCaptureFits(self.globalCaptureBound(self.worker_state.reserved_gatherers, .{}, 0, .admission));
             try self.restoreFoodHauls();
             try self.validateRestoredWorkbenchHauls();
             try self.restoreDeferredWork(saved);
@@ -11325,10 +11325,15 @@ pub const WorldDataService = struct {
             added_raw_grass += change.raw_grass_growth;
             if (change.zone_grass_growth != 0) try state.zones.by_chunk.getPtr(@bitCast(coords)).?.timed.reserve(live, change.zone_grass_growth);
         }
-        var benches = try self.prepareFellingWorkbenches(&read, &removed, pile);
+        const retires_growth = target.variant.shape_id == .young and if (state.tree_growth.get(target.instance.lifetime)) |active|
+            active.stage == .young and active.instance.eql(target.instance)
+        else
+            false;
+        const save_delta: TreeSaveDelta = .{ .piles = 1, .growth = if (retires_growth) -1 else 0 };
+        var benches = try self.prepareFellingWorkbenches(&read, &removed, pile, self.workbenchSaveRecordLimit(0, save_delta));
         defer benches.deinit(live);
         const added_workbenches = benches.additions.records.count() -| benches.removals.count();
-        try self.ensurePileTransitionSaveCapacity(dirty.items, added_raw_grass, zone_grass_chunks, added_workbenches, 1);
+        try self.ensurePileTransitionSaveCapacity(dirty.items, added_raw_grass, zone_grass_chunks, added_workbenches, save_delta);
         try state.log_piles.prepareInsert(live, pile);
 
         // All semantic writes below are allocation-free and run in this turn.
@@ -11351,7 +11356,10 @@ pub const WorldDataService = struct {
             }
         }
         const result = state.commitLogPile();
-        if (target.variant.shape_id == .young) _ = state.retireTreeGrowth(allocator, target.instance, .young);
+        if (retires_growth) {
+            const retired = state.retireTreeGrowth(allocator, target.instance, .young);
+            std.debug.assert(retired);
+        }
         self.publishLogPileChange(&result);
         self.publishWorkbenchRegistrations(&benches);
         benches.commit(&state.workbenches, live);
@@ -11377,10 +11385,10 @@ pub const WorldDataService = struct {
         return result;
     }
 
-    fn prepareFellingWorkbenches(self: *WorldDataService, read: *ReadContext, removed: *const tree_felling.Removals, pile: log_pile.Record) !workbench.Plan {
+    fn prepareFellingWorkbenches(self: *WorldDataService, read: *ReadContext, removed: *const tree_felling.Removals, pile: log_pile.Record, record_limit: usize) !workbench.Plan {
         const state = &self.worker_state;
         const live = state.liveAllocator(self.allocator);
-        var plan: workbench.Plan = .{ .record_limit = self.workbenchSaveRecordLimit(0, 1) };
+        var plan: workbench.Plan = .{ .record_limit = record_limit };
         errdefer plan.deinit(live);
         var context: WorkbenchView = .{ .state = state, .reader = read, .removed = removed, .incoming_pile = pile };
         var candidates: workbench.Candidates = .empty;
@@ -11541,11 +11549,11 @@ pub const WorldDataService = struct {
         const change = try state.log_piles.prepareTake(expected, kind);
         if (request == .manual and !state.log_piles.get(expected.lifetime).?.occupies(self.layout.size_in_blocks, request.manual.hit)) return error.StalePileSlot;
         const withdrawal = change.withdrawal.?;
-        const pile_delta: i8 = if (withdrawal.retired) -1 else 0;
+        const save_delta: TreeSaveDelta = .{ .piles = if (withdrawal.retired) -1 else 0 };
         var read: ReadContext = .{ .state = state, .allocator = self.allocator };
         defer read.deinit();
 
-        var benches: workbench.Plan = .{ .record_limit = self.workbenchSaveRecordLimit(0, pile_delta) };
+        var benches: workbench.Plan = .{ .record_limit = self.workbenchSaveRecordLimit(0, save_delta) };
         defer benches.deinit(live);
         var view: WorkbenchView = .{ .state = state, .reader = &read, .withdrawn_pile = change.record };
         var candidates: workbench.Candidates = .empty;
@@ -11578,9 +11586,9 @@ pub const WorldDataService = struct {
         try benches.reconsider(&state.workbenches, live, self.allocator, self.layout, &candidates, view.view());
         const extra_benches = benches.additions.records.count() -| benches.removals.count();
         if (grass_chunk) |id| {
-            try self.ensurePileTransitionSaveCapacity(&.{id}, 1, 0, extra_benches, pile_delta);
+            try self.ensurePileTransitionSaveCapacity(&.{id}, 1, 0, extra_benches, save_delta);
         } else if (extra_benches != 0) {
-            try self.ensurePileTransitionSaveCapacity(&.{}, 0, 0, extra_benches, pile_delta);
+            try self.ensurePileTransitionSaveCapacity(&.{}, 0, 0, extra_benches, save_delta);
         }
 
         state.log_piles.commitTake(live, change);
@@ -12047,9 +12055,10 @@ pub const WorldDataService = struct {
         return std.math.add(usize, try std.math.mul(usize, 2, zones.encoded_size), zones.overhead_bytes);
     }
 
-    const GlobalCaptureBound = struct { retained: usize, scratch: usize };
+    const TreeSaveDelta = struct { piles: i8 = 0, growth: i8 = 0 };
+    const GlobalCaptureBound = struct { retained: usize, scratch: usize, growth_validation: usize = 0 };
 
-    fn globalCaptureBound(self: *const WorldDataService, additional_gatherers: usize, pile_delta: i8, additional_workbenches: usize, additional_growth: usize, comptime cut: enum { admission, capture }) GlobalCaptureBound {
+    fn globalCaptureBound(self: *const WorldDataService, additional_gatherers: usize, delta: TreeSaveDelta, additional_workbenches: usize, comptime cut: enum { admission, capture }) GlobalCaptureBound {
         const state = &self.worker_state;
         const workbench_payload = switch (cut) {
             .admission => workbench_wire.sizeUpperBoundWithAdditional(&state.workbenches, additional_workbenches),
@@ -12057,26 +12066,28 @@ pub const WorldDataService = struct {
         };
         const workbench_bytes = if (workbench_payload == 0) 0 else format.global_size + workbench_payload;
         const workbench_scratch = (state.workbenches.records.count() + additional_workbenches) * @sizeOf(workbench.Id);
-        const write_piles = state.log_piles.next_id != 1 or pile_delta > 0;
-        const write_growth = state.tree_growth.next_id != 1 or additional_growth != 0;
+        const write_piles = state.log_piles.next_id != 1 or delta.piles > 0;
+        const write_growth = state.tree_growth.next_id != 1 or delta.growth > 0;
         if (state.gatherers.next_id == 1 and additional_gatherers == 0 and !write_piles and !write_growth) {
             return .{ .retained = 2 * workbench_bytes, .scratch = workbench_scratch };
         }
         const gatherers = state.gatherers.records.count() + additional_gatherers;
-        const piles = if (pile_delta < 0) state.log_piles.records.count() - @abs(pile_delta) else state.log_piles.records.count() + @abs(pile_delta);
+        const piles = if (delta.piles < 0) state.log_piles.records.count() - @abs(delta.piles) else state.log_piles.records.count() + @abs(delta.piles);
         const pile_bytes = if (write_piles) format.global_section_header_size + log_pile_wire.header_size + piles * log_pile_wire.record_size else 0;
-        const trees = state.tree_growth.count() + additional_growth;
+        const trees = if (delta.growth < 0) state.tree_growth.count() - @abs(delta.growth) else state.tree_growth.count() + @abs(delta.growth);
         const growth_bytes = if (write_growth) format.global_section_header_size + tree_growth_wire.header_size + trees * tree_growth_wire.record_size else 0;
         const sort_scratch = @max(gatherers * @sizeOf(gatherer.Id), piles * @sizeOf(log_pile_state.Id), trees * @sizeOf(tree_growth.Id));
+        const growth_validation = tree_growth_wire.validationScratch(trees);
         return .{
             .retained = 2 * (format.global_size + workbench_payload + format.gatherer_header_size + gatherers * gatherer_wire.record_size + pile_bytes + growth_bytes),
-            .scratch = @max(workbench_scratch, workbench_bytes + sort_scratch),
+            .scratch = @max(workbench_scratch, workbench_bytes + sort_scratch, growth_validation),
+            .growth_validation = growth_validation,
         };
     }
 
     fn captureAdmissionOverhead(self: *const WorldDataService, sources: usize, scratch: usize, additional_gatherers: usize) !usize {
         // An accepted site must still fit after handing back all of its baskets.
-        const global = self.globalCaptureBound(self.worker_state.reserved_gatherers + additional_gatherers, 0, 0, 0, .admission);
+        const global = self.globalCaptureBound(self.worker_state.reserved_gatherers + additional_gatherers, .{}, 0, .admission);
         try self.ensureGlobalCaptureFits(global);
         return std.math.add(usize, try self.captureWorkingOverhead(sources, scratch), global.retained + global.scratch);
     }
@@ -12091,9 +12102,9 @@ pub const WorldDataService = struct {
         if (bound.retained / 2 > limit) return error.Capacity;
     }
 
-    fn workbenchSaveRecordLimit(self: *const WorldDataService, additional_gatherers: usize, pile_delta: i8) usize {
+    fn workbenchSaveRecordLimit(self: *const WorldDataService, additional_gatherers: usize, delta: TreeSaveDelta) usize {
         const limit = self.globalStorageLimit() orelse return workbench.max_entries;
-        const global = self.globalCaptureBound(self.worker_state.reserved_gatherers + additional_gatherers, pile_delta, 0, 0, .admission);
+        const global = self.globalCaptureBound(self.worker_state.reserved_gatherers + additional_gatherers, delta, 0, .admission);
         const non_workbench_bytes = @max(format.global_size, global.retained / 2) - workbench_wire.sizeUpperBound(&self.worker_state.workbenches);
         return workbench_wire.recordLimitForBytes(limit -| non_workbench_bytes);
     }
@@ -12112,9 +12123,9 @@ pub const WorldDataService = struct {
         if (required > self.limits.working_bytes) return error.WorkingCapacityExceeded;
     }
 
-    fn ensureTreeSaveCapacity(self: *const WorldDataService, planned_terrain: ?CaptureTerrainBound, additional_zone_chunks: usize, additional_workbenches: usize, pile_delta: i8, additional_growth: usize) !void {
+    fn ensureTreeSaveCapacity(self: *const WorldDataService, planned_terrain: ?CaptureTerrainBound, additional_zone_chunks: usize, additional_workbenches: usize, delta: TreeSaveDelta) !void {
         const store = self.store orelse return;
-        const global = self.globalCaptureBound(self.worker_state.reserved_gatherers, pile_delta, additional_workbenches, additional_growth, .admission);
+        const global = self.globalCaptureBound(self.worker_state.reserved_gatherers, delta, additional_workbenches, .admission);
         try self.ensureGlobalCaptureFits(global);
         // Reserve the global snapshot alongside the existing journal and a
         // conservative terrain bound, without scanning terrain or pile records.
@@ -12135,12 +12146,12 @@ pub const WorldDataService = struct {
         if (required > self.limits.working_bytes) return error.WorkingCapacityExceeded;
     }
 
-    fn ensurePileTransitionSaveCapacity(self: *const WorldDataService, dirty: []const ChunkId, added_raw_grass: usize, additional_zone_chunks: usize, additional_workbenches: usize, pile_delta: i8) !void {
+    fn ensurePileTransitionSaveCapacity(self: *const WorldDataService, dirty: []const ChunkId, added_raw_grass: usize, additional_zone_chunks: usize, additional_workbenches: usize, delta: TreeSaveDelta) !void {
         if (self.store == null) return;
         // Use exact source bounds only when conservative bounds cannot admit
         // the change without a scan of previously changed terrain.
         if (self.worker_state.modified_chunks.count() <= self.limits.manifest_entries and format.max_chunk_record_bytes <= self.limits.output_bytes) {
-            if (self.ensureTreeSaveCapacity(null, additional_zone_chunks, additional_workbenches, pile_delta, 0)) |_| {
+            if (self.ensureTreeSaveCapacity(null, additional_zone_chunks, additional_workbenches, delta)) |_| {
                 return;
             } else |err| if (err != error.WorkingCapacityExceeded) return err;
         }
@@ -12150,7 +12161,7 @@ pub const WorldDataService = struct {
             terrain.output += grass_bytes;
             terrain.scratch += grass_bytes + added_raw_grass * @sizeOf(format.Timer);
         }
-        try self.ensureTreeSaveCapacity(terrain, additional_zone_chunks, additional_workbenches, pile_delta, 0);
+        try self.ensureTreeSaveCapacity(terrain, additional_zone_chunks, additional_workbenches, delta);
     }
 
     fn ensureExtractionZoneSaveCapacity(self: *const WorldDataService, bounds: extraction_zone.Bounds, cells: []const extraction_zone_state.SourceCell, touched: []const ChunkId) !void {
@@ -12243,7 +12254,7 @@ pub const WorldDataService = struct {
         self.blueprint_journal_summary = blueprint_summary;
         const blueprint_prepare_bytes = try blueprint_wire.prepareMemoryBound(blueprint_summary, store.limits.blueprints);
         const journal_capacity_bytes = try std.math.mul(usize, self.blueprint_journal.capacity, @sizeOf(blueprint_wire.Op));
-        const global_bound = self.globalCaptureBound(0, 0, 0, 0, .capture);
+        const global_bound = self.globalCaptureBound(0, .{}, 0, .capture);
         try self.ensureGlobalCaptureFits(global_bound);
         const warehouse_changed = self.worker_state.warehouses.revision != self.durable_warehouse_revision;
         const warehouse_capture_bytes = try self.warehouseCaptureWorkingBytes();
@@ -12339,7 +12350,7 @@ pub const WorldDataService = struct {
         errdefer self.allocator.free(frozen);
         job.* = .{ .allocator = self.allocator, .io = self.io, .store = store, .store_mutex = &self.store_mutex, .limits = job_limits, .notify = .{ .context = self, .send = notifyPersistence }, .epoch = self.capture_epoch, .sequence = try std.math.add(u64, self.status.durable_sequence, 1), .time = self.worker_state.time, .final = final, .sources = frozen, .players = players, .player_count = self.players.count(), .blueprint_changes = blueprint_changes, .blueprint_summary = blueprint_summary, .blueprint_journal_reserved_bytes = journal_capacity_bytes, .pending_work = pending_work, .warehouse_snapshot = warehouse_snapshot, .global_snapshot = global_snapshot, .zone_capture = zone_capture };
         const job_manifest = try std.math.mul(usize, terrain.sources, @sizeOf(persistence.Source) + 2 + @sizeOf([]u8));
-        const job_baseline = try std.math.add(usize, try std.math.add(usize, warehouse_capture_bytes + global_bound.retained, zone_capture_bytes), try std.math.add(usize, try std.math.add(usize, blueprint_prepare_bytes, try persistence.pendingWorkMemoryBound(pending_work.len)), try std.math.add(usize, job_limits.output_bytes, try std.math.add(usize, job_manifest, try std.math.add(usize, players.len + blueprint_changes.len, try std.math.add(usize, terrain.scratch, @sizeOf(persistence.Job)))))));
+        const job_baseline = try std.math.add(usize, try std.math.add(usize, warehouse_capture_bytes + global_bound.retained + global_bound.growth_validation, zone_capture_bytes), try std.math.add(usize, try std.math.add(usize, blueprint_prepare_bytes, try persistence.pendingWorkMemoryBound(pending_work.len)), try std.math.add(usize, job_limits.output_bytes, try std.math.add(usize, job_manifest, try std.math.add(usize, players.len + blueprint_changes.len, try std.math.add(usize, terrain.scratch, @sizeOf(persistence.Job)))))));
         job.extra_working_bytes = @max(bookkeeping, preflight_bytes - job_baseline);
         for (frozen) |source| self.source_holds.putAssumeCapacity(source.id, source.revision);
         errdefer self.source_holds.clearRetainingCapacity();
@@ -13393,7 +13404,7 @@ const WorkerState = struct {
     }
 
     fn prepareLogPile(self: *WorkerState, allocator: std.mem.Allocator, record: log_pile.Record) !void {
-        if (self.persistence_service) |service| try service.ensureTreeSaveCapacity(null, 0, 0, 1, 0);
+        if (self.persistence_service) |service| try service.ensureTreeSaveCapacity(null, 0, 0, .{ .piles = 1 });
         try self.log_piles.prepareInsert(self.liveAllocator(allocator), record);
     }
 
@@ -13404,7 +13415,7 @@ const WorkerState = struct {
     }
 
     fn prepareTreePlant(self: *WorkerState, allocator: std.mem.Allocator, seed: u64, root: [3]i64) !tree_growth.Record {
-        if (self.persistence_service) |service| try service.ensureTreeSaveCapacity(null, 0, 0, 0, 1);
+        if (self.persistence_service) |service| try service.ensureTreeSaveCapacity(null, 0, 0, .{ .growth = 1 });
         return self.tree_growth.preparePlant(self.liveAllocator(allocator), seed, root, self.time);
     }
 
@@ -14044,7 +14055,7 @@ const WorkerState = struct {
     fn prepareEditWorkbenches(self: *WorkerState, read: *ReadContext, write: mutation_guard.Write) !workbench.Plan {
         const allocator = read.allocator;
         const live = self.liveAllocator(allocator);
-        var plan: workbench.Plan = .{ .record_limit = if (self.persistence_service) |service| service.workbenchSaveRecordLimit(@intFromBool(write.material == .basket), 0) else workbench.max_entries };
+        var plan: workbench.Plan = .{ .record_limit = if (self.persistence_service) |service| service.workbenchSaveRecordLimit(@intFromBool(write.material == .basket), .{}) else workbench.max_entries };
         errdefer plan.deinit(live);
         try plan.breakPatterns(&self.workbenches, live, self.layout, write.block, write.material);
         // Removed quarry cargo changes the quarry's contents without releasing its
@@ -14065,7 +14076,7 @@ const WorkerState = struct {
         discovered: *const workbench.Candidates,
     ) !workbench.Plan {
         const live = self.liveAllocator(allocator);
-        var plan: workbench.Plan = .{ .record_limit = if (self.persistence_service) |service| service.workbenchSaveRecordLimit(0, 0) else workbench.max_entries };
+        var plan: workbench.Plan = .{ .record_limit = if (self.persistence_service) |service| service.workbenchSaveRecordLimit(0, .{}) else workbench.max_entries };
         errdefer plan.deinit(live);
         var candidates: workbench.Candidates = .empty;
         defer candidates.deinit(allocator);
@@ -16334,7 +16345,7 @@ const TreeChunkSaveTest = struct {
     const tall = ownership.Record.planted(.{ .root = .{ 0, 28, 64 }, .variant = .{ .shape_id = .tall, .quarter_turns = 0 } }, 12);
     const tall_west_floor: log_pile.Cell = .{ 127, 28, 63 };
 
-    action: enum { seed, fell, check_evicted, seed_floor, seed_young, wait_for_floor, fell_young, seed_young_bench, tighten_bench_limit, check_young_bench, check_young_without_bench, fell_tall_by_quarry, check_tall_pile },
+    action: enum { seed, fell, check_evicted, seed_floor, seed_young, wait_for_floor, fell_young, seed_young_bench, tighten_bench_limit, tighten_growth_limit, check_young_bench, check_young_without_bench, fell_tall_by_quarry, check_tall_pile },
     result: anyerror!void = {},
 
     fn worker(service: *WorldDataService, raw: *anyopaque) void {
@@ -16399,7 +16410,11 @@ const TreeChunkSaveTest = struct {
             return;
         }
         if (self.action == .tighten_bench_limit) {
-            service.store.?.limits.max_tree_global_bytes = service.globalCaptureBound(0, 1, 0, 0, .admission).retained / 2;
+            service.store.?.limits.max_tree_global_bytes = service.globalCaptureBound(0, .{ .piles = 1, .growth = -1 }, 0, .admission).retained / 2;
+            return;
+        }
+        if (self.action == .tighten_growth_limit) {
+            service.store.?.limits.max_tree_global_bytes = service.globalCaptureBound(0, .{}, 0, .capture).retained / 2;
             return;
         }
         if (self.action == .check_young_bench or self.action == .check_young_without_bench) {
@@ -16421,6 +16436,7 @@ const TreeChunkSaveTest = struct {
             try std.testing.expectEqual(2, cut.record.stock);
             try std.testing.expectEqual(null, cut.record.neighbor);
             try std.testing.expectEqual(cut.record.identity, state.log_piles.protectedSupportAt(young.supportCell().?).?);
+            try std.testing.expectEqual(null, state.tree_growth.get(young.lifetime));
             return;
         }
         var chunk_ids: [ownership.max_intersecting_chunks]ChunkId = undefined;
@@ -16750,6 +16766,24 @@ test "tree felling waits for the saved floor below a young tree on a chunk face"
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
     try f.reopen();
     try std.testing.expectEqual(2, try LogPileSaveTest.savedStock(f));
+}
+
+test "tree felling admits a young tree when its pile replaces a larger growth record" {
+    const T = TreeChunkSaveTest;
+    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
+    defer f.deinit();
+    try LogPileSaveTest.invoke(.create, f.service);
+    try (T{ .action = .seed_floor }).invoke(f.service);
+    try (T{ .action = .seed_young }).invoke(f.service);
+    try (T{ .action = .tighten_growth_limit }).invoke(f.service);
+    try T.fallibleCut(f.service, .fell_young);
+    try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
+    try std.testing.expectEqual(f.store.limits.max_tree_global_bytes - 5, f.store.global.len);
+    try f.reopen();
+    const saved = try format.globalSimulation(f.store.global);
+    try std.testing.expectEqual(2 * log_pile_wire.record_size, saved.piles.records.len);
+    try std.testing.expectEqual(T.young.lifetime + 1, saved.growth.next_id);
+    try std.testing.expectEqual(0, saved.growth.records.len);
 }
 
 test "tree felling discards overflow when the only second floor belongs to a quarry across the seam" {
@@ -17270,7 +17304,7 @@ const TreeGrowthSaveTest = struct {
             .seed => {
                 const budget = &service.store.?.limits.max_tree_global_bytes;
                 const prior = budget.*;
-                budget.* = service.globalCaptureBound(0, 0, 0, 1, .admission).retained / 2 - 1;
+                budget.* = service.globalCaptureBound(0, .{ .growth = 1 }, 0, .admission).retained / 2 - 1;
                 try std.testing.expectError(error.Capacity, state.prepareTreePlant(a, 0, .{ -1, 24, 64 }));
                 try std.testing.expectEqual(1, growth.next_id);
                 try std.testing.expectEqual(null, growth.nextDeadline());
@@ -21383,7 +21417,12 @@ test "extraction public material rejection replays without changing mixed terrai
             f.service.destroy();
             service_live = false;
             const index = transformations.index(blocked_local);
-            const tree: tree_ownership.Record = .generated(.{ .root = .{ blocked[0], blocked[1], blocked[2] - 8 }, .variant = .{ .shape_id = .compact, .quarter_turns = 0 } });
+            // Place a corner of the crown in the blocked column while
+            // keeping the neighboring source chunk available for the edit.
+            const tree: tree_ownership.Record = .generated(.{
+                .root = .{ blocked[0] + 2, blocked[1] + 2, blocked[2] - 7 },
+                .variant = .{ .shape_id = .fork, .quarter_turns = 0 },
+            });
             var portions: [tree_ownership.max_intersecting_chunks]ChunkId = undefined;
             const ids = if (material == .leaves) tree_ownership.intersectingChunks(tree.descriptor, &f.layout, &portions) else &.{blocked_id};
             const global = format.encodeGlobal(.{});

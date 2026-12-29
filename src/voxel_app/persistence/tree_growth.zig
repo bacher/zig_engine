@@ -9,6 +9,10 @@ pub const version = 1;
 pub const header_size = 2 + 8 + 4;
 pub const record_size = 8 + 3 * 4 + 4 + 8 + 4;
 
+pub fn validationScratch(count: usize) usize {
+    return if (count > 1) count * @sizeOf(shapes.WorldCell) else 0;
+}
+
 pub const Snapshot = struct {
     next_id: growth.Id = 1,
     records: []const u8 = &.{},
@@ -80,9 +84,24 @@ const Reader = struct {
     }
 };
 
-pub fn validate(saved: Snapshot, size: shapes.WorldCell, time: format.WorldTime) !void {
+pub fn validate(allocator: std.mem.Allocator, saved: Snapshot, size: shapes.WorldCell, time: format.WorldTime) !void {
+    const count = saved.records.len / record_size;
     var reader = Reader.init(saved);
-    while (try reader.next(size, time) != null) {}
+    if (count <= 1) {
+        _ = try reader.next(size, time);
+        return;
+    }
+    const roots = try allocator.alloc(shapes.WorldCell, count);
+    defer allocator.free(roots);
+    for (roots) |*root| root.* = (try reader.next(size, time)).?.instance.root;
+    std.mem.sortUnstable(shapes.WorldCell, roots, {}, struct {
+        fn less(_: void, a: shapes.WorldCell, b: shapes.WorldCell) bool {
+            return std.mem.order(u32, &a, &b) == .lt;
+        }
+    }.less);
+    for (roots[1..], roots[0 .. roots.len - 1]) |root, previous| {
+        if (std.mem.eql(u32, &root, &previous)) return error.DuplicateTreeRoot;
+    }
 }
 
 pub fn restore(allocator: std.mem.Allocator, saved: Snapshot, size: shapes.WorldCell, time: format.WorldTime) !growth.State {
@@ -121,7 +140,7 @@ test "growth wire validates schedule rows and rebuilds waiting trees with one du
     try write(a, &bytes, &pos, &state, test_time);
     try std.testing.expectEqual(bytes.len, pos);
     const saved = try snapshot(&bytes);
-    try validate(saved, test_size, test_time);
+    try validate(a, saved, test_size, test_time);
     try std.testing.checkAllAllocationFailures(a, assertRestored, .{ saved, state.get(1).?, second });
 
     for ([_]struct { offset: usize, value: u8, err: anyerror }{
@@ -144,12 +163,14 @@ test "growth wire validates schedule rows and rebuilds waiting trees with one du
             try std.testing.expectEqual(edit.err, err);
             continue;
         };
-        try std.testing.expectError(edit.err, validate(parsed, test_size, test_time));
+        try std.testing.expectError(edit.err, validate(a, parsed, test_size, test_time));
     }
     try std.testing.expectError(error.InvalidFormat, snapshot(bytes[0 .. bytes.len - 1]));
 
     var duplicate = bytes;
     const root = header_size + 8;
     @memcpy(duplicate[root + record_size ..][0..12], duplicate[root..][0..12]);
-    try std.testing.expectError(error.DuplicateTreeRoot, restore(a, try snapshot(&duplicate), test_size, test_time));
+    const duplicated = try snapshot(&duplicate);
+    try std.testing.expectError(error.DuplicateTreeRoot, validate(a, duplicated, test_size, test_time));
+    try std.testing.expectError(error.DuplicateTreeRoot, restore(a, duplicated, test_size, test_time));
 }

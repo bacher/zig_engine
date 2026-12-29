@@ -13,6 +13,7 @@ const world_clock = @import("../world_clock.zig");
 const Road = @import("../road_data.zig").Road;
 const food = @import("../food.zig");
 const tree_wire = @import("trees.zig");
+const tree_growth_wire = @import("tree_growth.zig");
 const TreeRecord = @import("../tree_ownership.zig").Record;
 
 pub const Limits = struct {
@@ -236,6 +237,11 @@ pub const Job = struct {
         self.working_reserved_bytes = try std.math.add(usize, self.limits.output_bytes, try std.math.add(usize, manifest, try std.math.add(usize, self.players.len + self.blueprint_changes.len, scratch + @sizeOf(Job))));
         self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, blueprint_prepare);
         self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, try std.math.mul(usize, self.global_snapshot.len, 2));
+        if (self.global_snapshot.len != 0) {
+            const simulation = try format.globalSimulation(self.global_snapshot);
+            const growth_validation = tree_growth_wire.validationScratch(simulation.growth.records.len / tree_growth_wire.record_size);
+            self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, growth_validation);
+        }
         if (self.warehouse_snapshot) |bytes| self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, try std.math.add(usize, try std.math.mul(usize, bytes.len, 2), try warehouses.preparationMemoryBound(bytes, self.store.limits.warehouses)));
         if (self.zone_capture) |capture| self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, try std.math.add(usize, try std.math.mul(usize, capture.bytes.len, 2), capture.overhead_bytes));
         self.working_reserved_bytes = try std.math.add(usize, self.working_reserved_bytes, try pendingWorkMemoryBound(self.pending_work.len));

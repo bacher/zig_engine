@@ -19,14 +19,14 @@ fn validSnapshotGlobalSize(len: usize, limits: Limits) bool {
     return len >= format.global_size and len <= @min(limits.max_tree_global_bytes, std.math.maxInt(u32));
 }
 
-fn validateGlobal(bytes: []const u8, dimensions: [3]u32) !format.GlobalSimulation {
+fn validateGlobal(allocator: std.mem.Allocator, bytes: []const u8, dimensions: [3]u32) !format.GlobalSimulation {
     const time = try format.decodeGlobal(bytes);
     const simulation = try format.globalSimulation(bytes);
-    try validateGlobalSimulation(simulation, dimensions, time);
+    try validateGlobalSimulation(allocator, simulation, dimensions, time);
     return simulation;
 }
 
-fn validateGlobalSimulation(simulation: format.GlobalSimulation, dimensions: [3]u32, time: format.WorldTime) !void {
+fn validateGlobalSimulation(allocator: std.mem.Allocator, simulation: format.GlobalSimulation, dimensions: [3]u32, time: format.WorldTime) !void {
     try workbench_records.validate(simulation.workbenches, dimensions, time);
     var records: format.Reader = .{ .bytes = simulation.gatherer_records };
     var previous_id: u64 = 0;
@@ -39,7 +39,7 @@ fn validateGlobalSimulation(simulation: format.GlobalSimulation, dimensions: [3]
         previous_id = record.id;
     }
     if (simulation.piles.records.len != 0) try pile_records.validate(simulation.piles, try zoneWorldSize(dimensions), time);
-    if (simulation.growth.records.len != 0) try growth_records.validate(simulation.growth, try zoneWorldSize(dimensions), time);
+    if (simulation.growth.records.len != 0) try growth_records.validate(allocator, simulation.growth, try zoneWorldSize(dimensions), time);
 }
 
 pub const Limits = struct { max_chunks: usize = 1_000_000, max_segments: usize = 128, max_players_bytes: usize = 16 * 1024 * 1024, max_tree_global_bytes: usize = 64 * 1024 * 1024, max_pending_work: usize = 4096, blueprints: blueprint_records.Limits = .{}, warehouses: warehouse_records.Limits = .{}, zones: zone_records.Limits = .{} };
@@ -115,7 +115,7 @@ pub const Store = struct {
         const desc = try format.decodeDescriptor(initial.descriptor);
         const codec: format.ChunkCodec = .{ .dimensions = desc.dimensions };
         if (!validSnapshotGlobalSize(initial.global.len, limits)) return error.Capacity;
-        const simulation = try validateGlobal(initial.global, desc.dimensions);
+        const simulation = try validateGlobal(a, initial.global, desc.dimensions);
         const captured_tick: food.Tick = .at(try format.decodeGlobal(initial.global));
         try format.validatePlayersAt(initial.players, initial.player_count, captured_tick);
         if (initial.players.len > limits.max_players_bytes) return error.Capacity;
@@ -262,7 +262,7 @@ pub const Store = struct {
         const desc = try format.decodeDescriptor(descriptor);
         const global = try readAlloc(a, base, 120 + descriptor_len, global_len);
         errdefer if (!owned) a.free(global);
-        const simulation = try validateGlobal(global, desc.dimensions);
+        const simulation = try validateGlobal(a, global, desc.dimensions);
         const players = try readAlloc(a, base, player_start, player_len);
         errdefer if (!owned) a.free(players);
         const captured_tick: food.Tick = .at(try format.decodeGlobal(global));
@@ -436,7 +436,7 @@ pub const Store = struct {
         const snapshot = if (retain) self.global else global_snapshot;
         if (!validSnapshotGlobalSize(snapshot.len, self.limits)) return error.Capacity;
         const simulation = try format.globalSimulation(snapshot);
-        try validateGlobalSimulation(simulation, self.dimensions, time);
+        try validateGlobalSimulation(self.allocator, simulation, self.dimensions, time);
         if (!retain) {
             const prior = try format.globalSimulation(self.global);
             if (simulation.piles.next_id < prior.piles.next_id) return error.InvalidPileLifetime;
@@ -902,7 +902,7 @@ pub const Store = struct {
             const global = try readAlloc(self.allocator, file, cursor, glen);
             defer self.allocator.free(global);
             cursor = try add(cursor, glen);
-            const simulation = try validateGlobal(global, self.dimensions);
+            const simulation = try validateGlobal(self.allocator, global, self.dimensions);
             const players = try readAlloc(self.allocator, file, cursor, plen);
             defer self.allocator.free(players);
             cursor = try add(cursor, plen);
@@ -1522,22 +1522,12 @@ test "retired planted tree lifetimes survive clock-only commits, reopen and comp
     const first = try state.preparePlant(a, 1, .{ 12, 11, 15 }, time);
     state.commitPlant(first);
     try std.testing.expect(state.retire(a, first.instance, .sapling));
-    var bytes: [format.global_size + format.gatherer_header_size + format.global_section_header_size + growth_records.header_size]u8 = undefined;
-    bytes[0..format.global_size].* = format.encodeGlobal(time);
-    std.mem.writeInt(u16, bytes[0..2], format.global_tree_version, .little);
-    var pos: usize = format.global_size;
-    format.put(u32, &bytes, &pos, 0);
-    format.put(u64, &bytes, &pos, 1);
-    format.put(u32, &bytes, &pos, 0);
-    format.put(u8, &bytes, &pos, growth_records.kind);
-    format.put(u16, &bytes, &pos, growth_records.version);
-    format.put(u32, &bytes, &pos, growth_records.header_size);
-    const payload = pos;
-    try growth_records.write(a, &bytes, &pos, &state, time);
+    var bytes: [test_growth_payload + growth_records.header_size]u8 = undefined;
+    try writeTestGrowthGlobal(a, &bytes, &state, time);
     try fixture.store.beginSnapshot(1, &bytes, &.{}, 0, 0);
     _ = try fixture.store.commitSnapshot();
     var reset = bytes;
-    reset[payload + 2] = 1;
+    reset[test_growth_payload + 2] = 1;
     try std.testing.expectError(error.InvalidTreeLifetime, fixture.store.beginSnapshot(2, &reset, &.{}, 0, 0));
 
     const later = format.encodeGlobal(.{ .milliseconds = 800_000 });
@@ -1549,6 +1539,42 @@ test "retired planted tree lifetimes survive clock-only commits, reopen and comp
     const saved = (try format.globalSimulation(fixture.store.global)).growth;
     try std.testing.expectEqual(2, saved.next_id);
     try std.testing.expectEqual(0, saved.records.len);
+}
+
+const test_growth_payload = format.global_size + format.gatherer_header_size + format.global_section_header_size;
+
+fn writeTestGrowthGlobal(a: std.mem.Allocator, bytes: []u8, state: *const @import("../tree_growth.zig").State, time: format.WorldTime) !void {
+    bytes[0..format.global_size].* = format.encodeGlobal(time);
+    std.mem.writeInt(u16, bytes[0..2], format.global_tree_version, .little);
+    var pos: usize = format.global_size;
+    format.put(u32, bytes, &pos, 0);
+    format.put(u64, bytes, &pos, 1);
+    format.put(u32, bytes, &pos, 0);
+    format.put(u8, bytes, &pos, growth_records.kind);
+    format.put(u16, bytes, &pos, growth_records.version);
+    format.put(u32, bytes, &pos, @intCast(bytes.len - test_growth_payload));
+    try growth_records.write(a, bytes, &pos, state, time);
+    try std.testing.expectEqual(bytes.len, pos);
+}
+
+test "tree growth storage rejects duplicate roots before opening a WAL transaction" {
+    const a = std.testing.allocator;
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const time: format.WorldTime = .{};
+    var state = @import("../tree_growth.zig").State.init(try zoneWorldSize(fixture.store.dimensions));
+    defer state.deinit(a);
+    for ([_][3]i64{ .{ 12, 11, 15 }, .{ 13, 11, 15 } }) |root| {
+        const plant = try state.preparePlant(a, 1, root, time);
+        state.commitPlant(plant);
+    }
+    var bytes: [test_growth_payload + growth_records.header_size + 2 * growth_records.record_size]u8 = undefined;
+    try writeTestGrowthGlobal(a, &bytes, &state, time);
+    const first_root = test_growth_payload + growth_records.header_size + @sizeOf(u64);
+    @memcpy(bytes[first_root + growth_records.record_size ..][0..12], bytes[first_root..][0..12]);
+    try std.testing.expectError(error.DuplicateTreeRoot, fixture.store.beginSnapshot(1, &bytes, &.{}, 0, 0));
+    try std.testing.expectEqual(.ready, fixture.store.phase);
+    try std.testing.expectEqual(0, fixture.store.sequence);
 }
 
 test "format 30 snapshots without growth reject sapling young and mature planted trees" {
