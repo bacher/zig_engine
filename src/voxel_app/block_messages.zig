@@ -32,6 +32,10 @@ pub fn draw(preview: ?placement_preview.Preview, action_error: *const TimedError
 }
 
 pub fn drawAbove(preview: ?placement_preview.Preview, action_error: *const TimedError, now: f64, bottom_inset: f32) void {
+    drawWithHint(preview, null, action_error, now, bottom_inset);
+}
+
+pub fn drawWithHint(preview: ?placement_preview.Preview, hint: ?[]const u8, action_error: *const TimedError, now: f64, bottom_inset: f32) void {
     const screen = zgui.io.getDisplaySize();
     if (screen[0] <= 0 or screen[1] <= 0) return;
     // Layout uses GUI display units; font sizes are scaled by zgui itself.
@@ -40,13 +44,14 @@ pub fn drawAbove(preview: ?placement_preview.Preview, action_error: *const Timed
     if (preview) |current| if (current.errorMessage(&buffer)) |message| {
         drawMessage("##placement-preview-error", message, screen, scale, .preview, bottom_inset);
     };
+    if (hint) |message| drawMessage("##tree-inspection", message, screen, scale, .hint, bottom_inset);
     if (action_error.message(now)) |message| {
         drawMessage("##block-action-error", message, screen, scale, .action, 0);
     }
 }
 
-fn drawMessage(name: [:0]const u8, message: []const u8, screen: [2]f32, scale: f32, kind: enum { preview, action }, bottom_inset: f32) void {
-    const is_preview = kind == .preview;
+fn drawMessage(name: [:0]const u8, message: []const u8, screen: [2]f32, scale: f32, kind: enum { preview, hint, action }, bottom_inset: f32) void {
+    const is_preview = kind != .action;
     // Transparent gutters keep the outline and glyph antialiasing inside the clip rect.
     const padding: [2]f32 = if (is_preview) .{ 12 * scale, 8 * scale } else .{ 4 * scale, 4 * scale };
     const margin = @min(24 * scale, screen[0] * 0.1);
@@ -90,7 +95,11 @@ fn drawMessage(name: [:0]const u8, message: []const u8, screen: [2]f32, scale: f
         zgui.pushTextWrapPos(padding[0] + max_width);
         defer zgui.popTextWrapPos();
         if (!is_preview) drawTextOutline(message, max_width, action_outline_width * scale);
-        zgui.textUnformattedColored(if (is_preview) .{ 1, 0.65, 0.1, 1 } else .{ 1, 0.15, 0.1, 1 }, message);
+        zgui.textUnformattedColored(switch (kind) {
+            .hint => .{ 1, 1, 1, 1 },
+            .preview => .{ 1, 0.65, 0.1, 1 },
+            .action => .{ 1, 0.15, 0.1, 1 },
+        }, message);
     }
 }
 

@@ -64,7 +64,7 @@ The subsystem documents describe the current implementation, extracted from exis
 | [Simulation open questions](docs/simulation-open-questions.md) | Resolved warehouse contracts, remaining simulation decisions, and feature-specific follow-ups. |
 | [Blueprint specification](specs/features/blueprints.md) | Capture/application, isolated and composed validation, five-neighbor assembly, and the 100×100×32 workload; see [implementation validation](docs/blueprints-validation.md). |
 | [Extraction zone specification](specs/features/resource-extraction-zones.md) | Quarry designation, automatic delivery, manual mining, streaming, and persistence. |
-| [Tree lifecycle specification](specs/features/tree-lifecycle.md) | Natural trees, player felling and log piles, with planned planting and automatic harvesting. |
+| [Tree lifecycle specification](specs/features/tree-lifecycle.md) | Natural trees, planting, player felling and log piles, with planned automatic harvesting. |
 | [Warehouse specification](specs/features/warehouses.md) | Pallet-storage behavior, implementation contracts, acceptance criteria, rendering choices and remaining validation. |
 | [Food specification](specs/features/food.md) | Gatherers, perishable stock, local NPC payment and food freight. See the [acceptance evidence](docs/validation/food.md) and [workload measurements](docs/food-workloads.md). |
 | [Direct workbench deliveries](specs/features/direct-workbench-deliveries.md) | Workbench output deliveries to nearby benches and construction sites, with warehouse fallback. [Acceptance evidence](docs/validation/direct-workbench-deliveries.md) · [Workload measurements](docs/validation/direct-delivery-workloads.md) |
@@ -105,12 +105,19 @@ In the voxel app, M toggles the [world map](docs/world-map.md). The inset map sh
 
 Debug builds let you teleport the active player or spectator by clicking the map with Mouse1. A successful teleport closes the map. Player destinations use the current safe standing surface; spectator destinations are four metres above the generated land or water. Release builds keep the map view-only.
 
-In player mode, inventory holds one block. Hold E or the left mouse button to extract a block with empty hands, or for one second to place the carried block. Extraction takes 0.5–6 seconds depending on the source material: sand takes one second, soil and crushed stone 1.5 seconds, and natural stone six seconds. The [material timing table](specs/features/resource-extraction-zones.md#material-yields-and-extraction-duration) lists the initial values. Bare and grassy soil provide the same support. Soil needs at least six supports in the layer of 3×3 cells below it, including the center. Any gaps must share one outer edge. Exposed ordinary soil grows grass after 30 minutes. Construction soil stays bare until the whole site has materialized. Releasing early, changing target, or moving out of reach cancels work. Each action requires a fresh press, and the next action waits for the world service's acknowledgment. Leaves can be cleared without receiving an item. Metal ore, limestone, clay, and coal each yield one item of their own type, can be stored in warehouses, and can be placed with their original structural rules. Their material, mining yield, and geological support behavior remain the same before mining and after placement. Deeprock cannot be changed. Mining preserves material conversions: stone yields crushed stone, earth yields dirt, and adaptive roads yield their placeable item. Inventory and terrain update optimistically together and reconcile together on rejection.
+In player mode, inventory holds one block. Hold E or the left mouse button to extract a block with empty hands, or for one second to place the carried block. Extraction takes 0.5–6 seconds depending on the source material: sand takes one second, soil and crushed stone 1.5 seconds, and natural stone six seconds. The [material timing table](specs/features/resource-extraction-zones.md#material-yields-and-extraction-duration) lists the initial values. Bare and grassy soil provide the same support. Soil needs at least six supports in the layer of 3×3 cells below it, including the center. Any gaps must share one outer edge. Exposed ordinary soil grows grass after 30 minutes. Construction soil stays bare until the whole site has materialized. Releasing early, changing target, or moving out of reach cancels work. Each action requires a fresh press, and the next action waits for the world service's acknowledgment. Leaves can be cleared without receiving an item. Metal ore, limestone, clay, and coal each yield one item of their own type, can be stored in warehouses, and can be placed with their original structural rules. Their material, mining yield, and geological support behavior remain the same before mining and after placement. Deeprock cannot be changed. Mining preserves material conversions: stone yields crushed stone, earth yields dirt, and adaptive roads yield their placeable item. Ordinary single-block edits update inventory and terrain optimistically and restore them together on rejection.
 
-With empty hands, hold extraction on a living trunk for 10 seconds to fell the whole tree.
-The logs collect in a pile at the root and, when there is room, on one adjacent column.
-Aim at a log in the pile and hold extraction to take one log. Placed logs take three
-seconds to extract. [Tree lifecycle](specs/features/tree-lifecycle.md)
+Hold E or Mouse1 for one second with a sapling in hand to plant it on top of bare or
+grassy soil in a temperate or steppe region. The preview warns about obstacles in the
+future crown. A sapling grows into a young tree after 10 world minutes and becomes an
+adult 20 world minutes later. Aim at the tree to see its stage, remaining time and any
+obstruction delaying its growth. Hold extraction with an empty hand for half a second
+to recover a sapling.
+
+With empty hands, hold extraction on a living trunk for 10 seconds to fell a young or
+adult tree. The logs collect at the root and, when there is room, on one adjacent column.
+Aim at a packed log and hold extraction to take one. Placed logs take three seconds
+to extract. [Tree lifecycle](specs/features/tree-lifecycle.md)
 
 Press Tab in ordinary player control to craft the carried block. A log makes one block of
 planks or one sapling in 10 world seconds, or one toolbox in 20. One block of planks makes
@@ -175,7 +182,7 @@ player or 30 for an NPC. The basket recipe makes one basket in the same time.
 One log makes one toolbox or one sapling in 10 world seconds for the player or 30 for an NPC.
 One block of planks makes one toolbox in 5 world seconds for the player or 15 for an NPC. Each
 of these NPC batches costs 50 food. Carry saplings by hand or let workbenches deliver them
-to matching warehouses. Planting is planned for a later update.
+to matching warehouses.
 
 The menu shows the two base ranges, `Direct delivery: 50 m` and `Warehouse delivery: 100 m`,
 along with buffer contents, recipe quantities, duration, batch progress and output waits.

@@ -32,6 +32,10 @@ pub fn tryExtractChunkSurfaceDataWithClimate(allocator: std.mem.Allocator, conte
                     .coords = voxel.makeInteriorBlockCoords(x, y, z),
                     .material = .basket,
                 });
+                if (block == .sapling) try result.custom_blocks.append(allocator, .{
+                    .coords = .{ @intCast(x), @intCast(y), @intCast(z) },
+                    .shape = .sapling,
+                });
                 if (!block.occludesFaces()) continue;
                 const local = [3]u5{ @intCast(x), @intCast(y), @intCast(z) };
                 for (std.enums.values(voxel.Side)) |side| {
@@ -75,7 +79,7 @@ pub fn tryExtractChunkGeometryWithClimate(allocator: std.mem.Allocator, chunk: @
     errdefer result.deinit(allocator);
     for (chunk.metadata.roads.items) |road| {
         const local = transformations.coordinates(road.index);
-        try result.custom_blocks.append(allocator, .{ .coords = .{ local[0], local[1], local[2] }, .shape = road.shape() });
+        try result.custom_blocks.append(allocator, .{ .coords = .{ local[0], local[1], local[2] }, .shape = .road(road.shape()) });
     }
     for (chunk.metadata.food_crates.keys(), chunk.metadata.food_crates.values()) |index, placed| {
         const local = transformations.coordinates(index);

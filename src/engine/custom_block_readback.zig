@@ -1,4 +1,4 @@
-//! Execute production custom geometry on Dawn; check slopes and tileable visual bumps.
+//! Execute production custom geometry on Dawn, including planted saplings.
 const std = @import("std");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
@@ -15,15 +15,22 @@ const compute_body =
     \\fn main(@builtin(global_invocation_id) id: vec3u) {
     \\    let block = id.x / ADAPTIVE_VERTEX_COUNT;
     \\    let index = id.x % ADAPTIVE_VERTEX_COUNT;
-    \\    if (custom_blocks[block].adaptive == 0u && index >= 36u) { return; }
+    \\    let kind = custom_blocks[block].kind;
+    \\    if ((kind == 0u && index >= 36u) || (kind == 2u && index >= SAPLING_VERTEX_COUNT)) { return; }
     \\    let vertex = customVertex(block, index);
     \\    results[id.x] = GPU_VertexReadback(vertex.position, vec4f(vertex.normal, 0.0), vec4f(vertex.uv, 0.0, 0.0));
-    \\    if (custom_blocks[block].adaptive != 0u) {
+    \\    if (kind == 1u) {
     \\        let preview = blockVertex(index, 14u);
     \\        let custom_preview = blockVertex(index, 255u);
     \\        let position = chunkOffset(custom_blocks[block].chunk_origin, origin_chunk) + custom_blocks[block].local_origin + preview.position.xyz;
     \\        results[id.x].normal.w = select(0.0, 1.0, all(position == vertex.position.xyz) && all(preview.position == custom_preview.position));
     \\        results[id.x].uv.w = select(0.0, 1.0, all(preview.normal == vertex.normal) && all(preview.uv == vertex.uv) && all(preview.normal == custom_preview.normal) && all(preview.uv == custom_preview.uv));
+    \\    }
+    \\    if (kind == 2u) {
+    \\        let item = saplingVertex(index);
+    \\        let position = chunkOffset(custom_blocks[block].chunk_origin, origin_chunk) + custom_blocks[block].local_origin + item.position.xyz;
+    \\        results[id.x].normal.w = select(0.0, 1.0, all(position == vertex.position.xyz) && all(item.normal == vertex.normal));
+    \\        results[id.x].uv.w = select(0.0, 1.0, all(item.uv == vertex.uv) && all(item.material_and_side == vertex.material_and_side));
     \\    }
     \\}
 ;
@@ -33,7 +40,8 @@ pub fn check(device: wgpu.Device, layout: *const WorldLayout, mapping: *coordina
     // Include every first/interior/final section, including the zero-height end.
     const lengths = [_]u32{ 4, 7, 12 };
     const slope_count = 4 * (4 + 7 + 12);
-    var inputs: [slope_count + 4]custom.GPU_CustomBlock = undefined;
+    const sapling = slope_count + 4;
+    var inputs: [sapling + 1]custom.GPU_CustomBlock = undefined;
     var next: usize = 0;
     for (std.enums.values(custom.Direction)) |direction| for (lengths) |length| {
         for (0..length) |section| {
@@ -42,7 +50,7 @@ pub fn check(device: wgpu.Device, layout: *const WorldLayout, mapping: *coordina
                 .chunk_origin = .{ layout.size_in_chunks[0] - 1, 0, 0 },
                 .direction = @backingInt(direction),
                 .local_origin = .{ 2, 3, 4 },
-                .adaptive = 0,
+                .kind = .slope,
                 .high = 1 - @as(f32, @floatFromInt(section)) / n,
                 .low = 1 - @as(f32, @floatFromInt(section + 1)) / n,
             };
@@ -54,11 +62,19 @@ pub fn check(device: wgpu.Device, layout: *const WorldLayout, mapping: *coordina
         .chunk_origin = .{ if (i % 2 == 0) (if (WorldLayout.wrap_x) layout.size_in_chunks[0] - 1 else 0) else (if (WorldLayout.wrap_x) 0 else 1), @intCast(i / 2), 0 },
         .direction = 0,
         .local_origin = .{ if (i % 2 == 0) 31 else 0, if (i / 2 == 0) 31 else 0, 4 },
-        .adaptive = 1,
+        .kind = .adaptive,
         .high = 1,
         .low = 1,
     };
-    const source = try layout.shaderSource(std.testing.allocator, @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/custom_geometry.wgsl") ++ compute_body);
+    inputs[sapling] = .{
+        .chunk_origin = inputs[slope_count].chunk_origin,
+        .direction = 0,
+        .local_origin = .{ 3, 5, 7 },
+        .kind = .sapling,
+        .high = 1,
+        .low = 1,
+    };
+    const source = try layout.shaderSource(std.testing.allocator, @embedFile("shaders/voxel/block_geometry.wgsl") ++ @embedFile("shaders/voxel/adaptive_geometry.wgsl") ++ @embedFile("shaders/voxel/sapling_geometry.wgsl") ++ @embedFile("shaders/voxel/custom_geometry.wgsl") ++ compute_body);
     defer std.testing.allocator.free(source);
     const shader = zgpu.createWgslShaderModule(device, source.ptr, "custom_geometry_readback");
     defer shader.release();
@@ -102,7 +118,15 @@ pub fn check(device: wgpu.Device, layout: *const WorldLayout, mapping: *coordina
     for (results, 0..) |result, i| {
         const block = i / stride;
         const index = i % stride;
-        const adaptive = inputs[block].adaptive == 1;
+        if (inputs[block].kind == .sapling) {
+            if (index < custom.vertex_counts[@backingInt(custom.DrawKind.sapling)]) {
+                try std.testing.expectEqual(@as(f32, 1), result.normal[3]);
+                try std.testing.expectEqual(@as(f32, 1), result.uv[3]);
+                try std.testing.expect(result.position[2] >= 7 and result.position[2] <= 7.80001);
+            }
+            continue;
+        }
+        const adaptive = inputs[block].kind == .adaptive;
         if (!adaptive and index >= custom.slope_vertex_count) continue;
         const side = if (!adaptive) index / 6 else if (index < 96) 5 else if (index < 192) (index - 96) / 24 else 4;
         const chunk_delta = layout.getChunkDelta(inputs[block].chunk_origin, .{ 0, 0, 0 });
@@ -153,7 +177,7 @@ pub fn check(device: wgpu.Device, layout: *const WorldLayout, mapping: *coordina
             }
         }
     }
-    for (slope_count..inputs.len) |block| {
+    for (slope_count..sapling) |block| {
         var min: @Vector(3, f32) = @splat(std.math.inf(f32));
         var max: @Vector(3, f32) = @splat(-std.math.inf(f32));
         const delta = layout.getChunkDelta(inputs[block].chunk_origin, .{ 0, 0, 0 });

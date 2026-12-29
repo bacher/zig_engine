@@ -191,7 +191,7 @@ fn checkInstancedBatch(gctx: *zgpu.GraphicsContext, layout: outline.BindGroupLay
         transform[0][0] = 0.13;
         transform[1][1] = 0.13;
         transform[2] = .{ 0.025, 0.025, -0.1, 0 };
-        transform[3] = .{ -0.85 + @as(f32, @floatFromInt(index % 8)) * 0.2, -0.85 + @as(f32, @floatFromInt(index / 8)) * 0.2, if (index % 3 == 0) 0.2 else 0.7, 1 };
+        transform[3] = .{ -0.85 + @as(f32, @floatFromInt(index % 8)) * 0.2, -0.85 + @as(f32, @floatFromInt(index / 8 % 8)) * 0.2, if (index % 3 == 0) 0.2 else 0.7, 1 };
         instance.* = .{
             .clip_from_block = GPU_Mat.init(transform),
             .block_from_clip = GPU_Mat.init(zmath.inverse(transform)),
@@ -203,6 +203,10 @@ fn checkInstancedBatch(gctx: *zgpu.GraphicsContext, layout: outline.BindGroupLay
     for ([_]u32{ 20, 34, outline.instance_capacity }) |count| for ([_]bool{ false, true }) |focus_hidden| {
         const last = instances[count - 1];
         instances[count - 1].color = .{ 0, 1, 0, 1 };
+        // Keep the focus in a vacant corner even when the diagnostics repeat
+        // across the viewport at full buffer capacity.
+        instances[count - 1].clip_from_block.columns[3][0] = 0.72;
+        instances[count - 1].clip_from_block.columns[3][1] = 0.72;
         instances[count - 1].clip_from_block.columns[3][2] = if (focus_hidden) 0.2 else 0.7;
         instances[count - 1].block_from_clip = GPU_Mat.init(zmath.inverse(@as(zmath.Mat, instances[count - 1].clip_from_block.toMath())));
         queue.writeBuffer(storage, 0, outline.GPU_Instance, instances[0..count]);

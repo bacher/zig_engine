@@ -267,6 +267,8 @@ pub const OperationResult = struct {
     command: ?commands.Identity = null,
     status: OperationStatus,
     failure: ?rules.Failure = null,
+    tree_blocker: ?tree_edits.Blocker = null,
+    tree_terrain: ?tree_commands.TerrainRevision = null,
     mined_type: ?@import("engine").voxel_chunk.BlockType = null,
     mined_crate: ?food_items.CrateState = null,
     counted: bool = false,
@@ -658,6 +660,7 @@ const Request = union(enum) {
     evict_chunk: struct { client: *Client, position: ChunkId, subscription_id: u64 },
     operation: struct { client: *Client, request_id: u64, operation: BlockOperation, counted: bool = false, command: ?commands.Identity = null, target: ?construction_stream.Identity = null },
     tree_action: struct { client: *Client, request_id: u64, payload: tree_commands.Payload, counted: bool = false, command: ?commands.Identity = null },
+    inspect_tree: struct { client: *Client, target: tree_edits.InspectionTarget },
     standing_space: struct { client: *Client, request_id: u64, query: StandingSpaceRequest },
     inspect_food_wait: struct { client: *Client, request_id: u64, object: warehouse_state.Identity },
     restore_position: struct { client: *Client, request_id: u64, feet: [3]f64, body: @import("terrain_collision.zig").Body },
@@ -712,6 +715,9 @@ pub const Client = struct {
     responses: Mailbox(ResponsePackage) = .{},
     /// Value-only query replies never consume chunk packages or create subscriptions.
     space_responses: Mailbox(StandingSpaceResponse) = .{},
+    tree_inspection_mutex: Io.Mutex = .init,
+    tree_inspection_pending: bool = false,
+    tree_inspection: ?tree_edits.Inspection = null,
     food_wait_responses: Mailbox(FoodWaitResponse) = .{},
     // Owned by the worker and scoped to this client's selected object.
     food_wait_inspection: FoodWaitInspection = .{},
@@ -933,6 +939,40 @@ pub const Client = struct {
             .request_id = self.next_request_id,
             .payload = payload,
         } });
+    }
+
+    /// One advisory read per endpoint, in a separate bounded queue budget.
+    /// The caller can retry a busy endpoint on a later frame.
+    pub fn tryInspectTree(self: *Client, target: tree_edits.InspectionTarget) SubmitError!void {
+        const root = switch (target) {
+            .planting => |root| root,
+            .growth => |tree| tree.instance.root,
+        };
+        const service = self.service;
+        for (root, @as([3]u32, service.layout.size_in_blocks)) |coordinate, limit| {
+            if (coordinate >= limit) return error.InvalidCommandSession;
+        }
+        if (!self.tree_inspection_mutex.tryLock()) return error.Busy;
+        defer self.tree_inspection_mutex.unlock(service.io);
+        if (self.tree_inspection_pending) return error.Busy;
+        const queue = &service.requests;
+        if (!queue.mutex.tryLock()) return error.Busy;
+        defer queue.mutex.unlock(service.io);
+        if (queue.is_closed or service.is_shutting_down.load(.acquire)) return error.ServiceStopped;
+        if (service.outstanding_tree_inspections.load(.monotonic) >= 8) return error.Busy;
+        try queue.items.append(service.allocator, .{ .inspect_tree = .{ .client = self, .target = target } });
+        _ = service.outstanding_tree_inspections.fetchAdd(1, .acq_rel);
+        self.tree_inspection_pending = true;
+        queue.not_empty.signal(service.io);
+    }
+
+    pub fn pollTreeInspection(self: *Client) ?tree_edits.Inspection {
+        if (!self.tree_inspection_mutex.tryLock()) return null;
+        defer self.tree_inspection_mutex.unlock(self.service.io);
+        const reply = self.tree_inspection orelse return null;
+        self.tree_inspection = null;
+        self.tree_inspection_pending = false;
+        return reply;
     }
 
     pub fn tryRegisterExtractionZone(self: *Client, registration: extraction_zone_commands.Registration) !commands.Submission {
@@ -1569,7 +1609,7 @@ pub const WorldDataService = struct {
     reader: ?Io.Future(void) = null,
     read_pending: std.AutoHashMapUnmanaged(u32, u64) = .empty,
     /// Only reads without a foreground consumer; these never gate final saves.
-    deferred_reads: std.AutoHashMapUnmanaged(u32, enum { other, quarry, construction_admission, tree_growth }) = .empty,
+    deferred_reads: std.AutoHashMapUnmanaged(u32, DeferredReadOwner) = .empty,
     read_failed: std.AutoHashMapUnmanaged(u32, anyerror) = .empty,
     loaded_ring: std.ArrayList(LoadedChunk) = .empty,
     loaded_head: usize = 0,
@@ -1725,12 +1765,14 @@ pub const WorldDataService = struct {
     processing_quarry_work: bool = false,
     processing_construction_admission: bool = false,
     processing_tree_growth: ?tree_growth.Id = null,
+    processing_tree_inspection: bool = false,
     non_quarry_work_error_name: ?[]const u8 = null,
     deferred_work_log: DeferredWorkLog = .{},
     /// Retained mutations stay FIFO without shifting request payloads on drain/retry.
     pending: std.Deque(Pending) = .empty,
     next_intent: std.atomic.Value(u64) = .init(1),
     outstanding_operations: std.atomic.Value(usize) = .init(0),
+    outstanding_tree_inspections: std.atomic.Value(usize) = .init(0),
     outstanding_loads: std.atomic.Value(usize) = .init(0),
     simulation_paused: std.atomic.Value(bool) = .init(false),
     watchdog_worker: ?Io.Future(void) = null,
@@ -4775,6 +4817,7 @@ pub const WorldDataService = struct {
         switch (request) {
             .hand_craft => |craft| self.processHandCraft(craft),
             .tree_action => |edit| self.processTreeAction(edit),
+            .inspect_tree => |read| self.processTreeInspection(read),
             .regional_jobs_resync => |read| {
                 if (read.client.subscriptions.getPtr(read.region)) |sub| if (sub.id == read.token) {
                     sub.job_cursor.resync();
@@ -4847,30 +4890,31 @@ pub const WorldDataService = struct {
                 if (self.blueprint_task) |task| task.waiting_for_data = false;
                 self.blueprint_road_waiting = false;
                 _ = self.read_pending.remove(loaded.id);
-                const deferred = self.deferred_reads.fetchRemove(loaded.id);
-                const deferred_only = deferred != null;
-                const admission_only = deferred != null and deferred.?.value != .other;
-                if (loaded.result) |chunk| {
+                const owner = if (self.deferred_reads.fetchRemove(loaded.id)) |entry| entry.value else null;
+                const failure: ?anyerror = if (loaded.result) |chunk| install: {
                     const current_revision = self.worker_state.modified_chunks.get(loaded.id);
                     if (current_revision != null or (self.catalog.?.revision(loaded.id) orelse 0) != loaded.revision) {
                         chunk.deinit(self.worker_state.liveAllocator(self.allocator));
                     } else {
                         self.installLoaded(loaded.id, loaded.revision, chunk) catch |err| {
                             chunk.deinit(self.worker_state.liveAllocator(self.allocator));
-                            self.read_failed.put(self.allocator, loaded.id, err) catch {};
-                            if (!admission_only) self.noteDeferredWorkFailure(err);
+                            break :install err;
                         };
                     }
-                } else |err| {
+                    break :install null;
+                } else |err| err;
+                // Inspection has no retained waiter to recover a transient
+                // failure. Let the next sample issue a new read.
+                if (failure) |err| if (owner != .tree_inspection or !isRetryableReadFailure(err)) {
                     self.read_failed.put(self.allocator, loaded.id, err) catch {};
-                    if (!admission_only) self.noteDeferredWorkFailure(err);
-                }
+                    if (owner == null or owner == .other) self.noteDeferredWorkFailure(err);
+                };
                 const growth = &self.worker_state.tree_growth;
-                if (self.read_failed.get(loaded.id)) |failure| {
-                    self.recordTreeReadFailure(loaded.id, failure, true);
+                if (self.read_failed.get(loaded.id)) |reason| {
+                    self.recordTreeReadFailure(loaded.id, reason, true);
                 } else growth.notify(.{ .chunk = loaded.id });
                 // Background dependency loads have no foreground publication to wake.
-                if (!deferred_only) {
+                if (owner == null) {
                     const loaded_coords = self.layout.decodeChunkId(loaded.id);
                     self.dirty_surfaces.put(self.allocator, loaded.id, {}) catch self.failPersistence(error.OutOfMemory);
                     for (std.enums.values(Side)) |side| if (world_module.adjacentChunk(self.layout, loaded_coords, side)) |neighbor| {
@@ -11351,6 +11395,38 @@ pub const WorldDataService = struct {
         };
     }
 
+    fn processTreeInspection(self: *WorldDataService, request: @FieldType(Request, "inspect_tree")) void {
+        defer _ = self.outstanding_tree_inspections.fetchSub(1, .release);
+        var reply: tree_edits.Inspection = .{ .target = request.target };
+        if (!self.is_shutting_down.load(.acquire)) self.inspectTree(&reply) catch {};
+        const client = request.client;
+        client.tree_inspection_mutex.lockUncancelable(self.io);
+        defer client.tree_inspection_mutex.unlock(self.io);
+        client.tree_inspection = reply;
+    }
+
+    fn inspectTree(self: *WorldDataService, reply: *tree_edits.Inspection) !void {
+        const previous_inspection = self.processing_tree_inspection;
+        self.processing_tree_inspection = true;
+        defer self.processing_tree_inspection = previous_inspection;
+        // A mask walk can append each cell at most once. This list owns no heap
+        // storage and is large enough for every pair in the versioned catalog.
+        var blockers = std.ArrayList(tree_edits.Blocker).initBuffer(&reply.blockers);
+        switch (reply.target) {
+            .planting => |root| reply.result = .{ .planting = try self.checkTreePlanting(.{ root[0], root[1], root[2] }, &blockers) },
+            .growth => |target| {
+                const active = self.worker_state.tree_growth.get(target.instance.lifetime) orelse return error.StaleTree;
+                if (!active.instance.eql(target.instance) or active.stage != target.stage) return error.StaleTree;
+                const result = if (world_clock.Time.order(self.worker_state.time, active.due) == .lt)
+                    tree_edits.GrowthCheck{ .record = active, .masks = .{} }
+                else
+                    try self.checkTreeGrowth(target.instance, &blockers);
+                reply.result = .{ .growth = result };
+            },
+        }
+        reply.blocker_count = blockers.items.len;
+    }
+
     fn treeInventory(self: *WorldDataService, actor: tree_edits.Player, before: ?u8, after: ?u8) !*format.Player {
         self.settleHandCraft(actor.id);
         const player = self.players.getPtr(actor.id) orelse return error.InventoryMismatch;
@@ -12131,9 +12207,29 @@ pub const WorldDataService = struct {
         }
     };
 
-    fn tryPlayerTreeAction(self: *WorldDataService, edit: @FieldType(Request, "tree_action")) !?rules.BlockType {
+    fn tryPlayerTreeAction(self: *WorldDataService, edit: @FieldType(Request, "tree_action"), reply: *OperationResult) !?rules.BlockType {
         const payload = edit.payload;
         if (!@import("block_targeting.zig").withinReach(self.layout, payload.viewpoint, payload.action.hit())) return error.OutOfReach;
+        if (payload.action == .plant or payload.action == .uproot) {
+            const actor = payload.player orelse return error.InventoryMismatch;
+            if (edit.client.registeredPlayerId() != actor.id) return error.InventoryMismatch;
+            const player: tree_edits.Player = .{ .id = actor.id, .inventory_revision = actor.inventory_revision };
+            switch (payload.action) {
+                .plant => |root| switch (try self.tryPlantTree(.{ root[0], root[1], root[2] }, player)) {
+                    .blocked => |blocker| {
+                        reply.tree_blocker = blocker;
+                        return error.BlockedPlanting;
+                    },
+                    .planted => {},
+                },
+                .uproot => |instance| try self.tryUprootTree(instance, player),
+                else => unreachable,
+            }
+            const root = payload.action.hit();
+            const coords, _ = world_module.splitBlockCoords(root);
+            reply.tree_terrain = .{ .root = root, .revision = self.worker_state.modified_chunks.getPtr(self.layout.encodeChunkCoords(coords)).?.chunk_revision };
+            return if (payload.action == .uproot) .sapling else null;
+        }
         const player = if (payload.player) |actor| player: {
             if (edit.client.registeredPlayerId() != actor.id) return error.InventoryMismatch;
             self.settleHandCraft(actor.id);
@@ -12142,6 +12238,7 @@ pub const WorldDataService = struct {
             break :player hand;
         } else null;
         return switch (payload.action) {
+            .plant, .uproot => unreachable,
             .fell => |target| fell: {
                 if (payload.body_position) |body| {
                     if (edit.client.registeredPlayerId() != body.player_id or !self.players.contains(body.player_id)) return error.InventoryMismatch;
@@ -12184,7 +12281,7 @@ pub const WorldDataService = struct {
         };
         const hit = edit.payload.action.hit();
         var reply: OperationResult = .{ .request_id = edit.request_id, .command = edit.command, .status = .success, .counted = edit.counted };
-        if (self.tryPlayerTreeAction(edit)) |mined| {
+        if (self.tryPlayerTreeAction(edit, &reply)) |mined| {
             reply.mined_type = mined;
         } else |err| {
             if ((err == error.DependencyPending and !self.terminal_read_failure) or err == error.CapturePending or err == error.JournalBackpressure or err == error.FoodExpiryPending) {
@@ -12196,10 +12293,10 @@ pub const WorldDataService = struct {
                 error.StaleTree, error.StalePile, error.StalePileSlot => .target_changed,
                 error.InventoryMismatch => .inventory_mismatch,
                 error.DependencyPending, error.MissingData => .missing_data,
-                error.ConflictingClaim, error.BlockedRoot, error.PlayerInPile, error.OutOfReach => .constraint_violation,
+                error.ConflictingClaim, error.BlockedRoot, error.BlockedPlanting, error.PlayerInPile, error.OutOfReach => .constraint_violation,
                 else => .resource_exhausted,
             };
-            if (reply.status == .constraint_violation) reply.failure = .{
+            if (reply.status == .constraint_violation and reply.tree_blocker == null) reply.failure = .{
                 .reason = switch (err) {
                     error.OutOfReach => .out_of_reach,
                     error.PlayerInPile => .player_overlap,
@@ -12215,6 +12312,8 @@ pub const WorldDataService = struct {
         self.completeExternal(edit.client, edit.command, .{ .tree_action = .{
             .status = reply.status,
             .failure = reply.failure,
+            .blocker = reply.tree_blocker,
+            .terrain = reply.tree_terrain,
             .mined_type = reply.mined_type,
             .player_inventory = reply.player_inventory,
         } });
@@ -13430,35 +13529,55 @@ pub const WorldDataService = struct {
     }
 
     fn failDependencyRead(self: *WorldDataService, id: u32, err: anyerror) void {
+        if (self.processing_tree_inspection) return;
         self.blocked_dependency_error = err;
         self.blocked_dependency_id = id;
         if (self.processing_quarry_work or self.processing_construction_admission or self.processing_tree_growth != null) return;
         if (self.processing_deferred_work) self.noteDeferredWorkFailure(err) else self.noteDrainFailure(err);
     }
 
+    const DeferredReadOwner = enum { other, quarry, construction_admission, tree_growth, tree_inspection };
+
     fn requireBase(self: *WorldDataService, id: u32) bool {
         if (self.worker_state.modified_chunks.contains(id)) return true;
         const catalog = if (self.catalog) |*value| value else return true;
         if (catalog.revision(id) == null) return true;
-        // A foreground consumer promotes a shared dependency into its save fence.
-        if (!self.processing_deferred_work and self.deferred_reads.count() != 0) _ = self.deferred_reads.remove(id);
-        if (!self.processing_quarry_work and !self.processing_construction_admission and self.processing_tree_growth == null) {
-            if (self.deferred_reads.getPtr(id)) |owner| owner.* = .other;
-        }
-        self.read_discovered = true;
-        if (self.processing_tree_growth) |tree| if (self.tree_growth_pressure_owner) |owner| {
-            if (owner.tree != tree) {
+        const owner: DeferredReadOwner = if (self.processing_tree_inspection)
+            .tree_inspection
+        else if (self.processing_quarry_work)
+            .quarry
+        else if (self.processing_construction_admission)
+            .construction_admission
+        else if (self.processing_tree_growth != null)
+            .tree_growth
+        else
+            .other;
+        const advisory = owner == .tree_inspection;
+        if (!advisory) self.read_discovered = true;
+        if (!advisory) if (self.processing_tree_growth) |tree| if (self.tree_growth_pressure_owner) |pressure| {
+            if (pressure.tree != tree) {
                 self.blocked_dependency_error = error.TreeGrowthReadPressure;
                 self.blocked_dependency_id = id;
                 return false;
             }
         };
+        // A foreground consumer adds the dependency to its save fence.
+        // Deferred work can take over a preview read with its usual retry rules.
+        if (!advisory and self.deferred_reads.count() != 0) {
+            if (!self.processing_deferred_work) {
+                _ = self.deferred_reads.remove(id);
+            } else if (self.deferred_reads.getPtr(id)) |current| {
+                if (current.* == .tree_inspection or owner == .other) current.* = owner;
+            }
+        }
         const tree_failure = if (self.processing_tree_growth != null) self.worker_state.tree_growth.chunkFailure(id) else null;
         const failed: ?anyerror = if (tree_failure) |reason| reason else self.read_failed.get(id);
         if (failed) |err| {
-            self.terminal_read_failure = true;
-            self.blocked_dependency_error = err;
-            self.blocked_dependency_id = id;
+            if (!advisory) {
+                self.terminal_read_failure = true;
+                self.blocked_dependency_error = err;
+                self.blocked_dependency_id = id;
+            }
             return false;
         }
         if (!self.read_pending.contains(id) and self.read_pending.count() < self.limits.pending_commands) {
@@ -13478,7 +13597,8 @@ pub const WorldDataService = struct {
                 return false;
             };
             if (read) |*handle| {
-                if (self.processing_deferred_work) self.deferred_reads.ensureUnusedCapacity(self.allocator, 1) catch {
+                const deferred = advisory or self.processing_deferred_work;
+                if (deferred) self.deferred_reads.ensureUnusedCapacity(self.allocator, 1) catch {
                     handle.deinit();
                     self.failDependencyRead(id, error.OutOfMemory);
                     return false;
@@ -13488,7 +13608,7 @@ pub const WorldDataService = struct {
                     self.failDependencyRead(id, error.OutOfMemory);
                     return false;
                 };
-                if (self.processing_deferred_work) self.deferred_reads.putAssumeCapacity(id, if (self.processing_quarry_work) .quarry else if (self.processing_construction_admission) .construction_admission else if (self.processing_tree_growth != null) .tree_growth else .other);
+                if (deferred) self.deferred_reads.putAssumeCapacity(id, owner);
                 self.read_requests.tryPush(self.io, self.allocator, handle.*) catch |err| {
                     _ = self.read_pending.remove(id);
                     _ = self.deferred_reads.remove(id);
@@ -19164,6 +19284,8 @@ pub const TreePlayerFixture = if (@import("builtin").is_test) struct {
     pub const tree = TreeChunkSaveTest.tree;
     pub const branch = TreeChunkSaveTest.target.hit;
     pub const young = TreeChunkSaveTest.young;
+    pub const planting_root: tree_shapes.WorldCell = .{ 0, 21, 48 };
+    pub const planting_floor: tree_shapes.WorldCell = .{ 0, 21, 47 };
 
     pub fn seed(service: *WorldDataService) !void {
         try (TreeChunkSaveTest{ .action = .seed }).invoke(service);
@@ -19176,6 +19298,35 @@ pub const TreePlayerFixture = if (@import("builtin").is_test) struct {
     pub fn seedYoung(service: *WorldDataService) !void {
         try (TreeChunkSaveTest{ .action = .seed_floor }).invoke(service);
         try (TreeChunkSaveTest{ .action = .seed_young }).invoke(service);
+    }
+
+    pub fn seedPlanting(service: *WorldDataService, player_id: u64) !tree_shapes.WorldCell {
+        const Seed = struct {
+            player_id: u64,
+            wall: anyerror!tree_shapes.WorldCell = error.TestSeedNotRun,
+
+            fn run(service_: *WorldDataService, raw: *anyopaque) void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                self.wall = self.seedScene(service_);
+            }
+
+            fn seedScene(self: *@This(), service_: *WorldDataService) !tree_shapes.WorldCell {
+                const state = &service_.worker_state;
+                try TreeGrowthTransactionTest.giveSapling(service_, self.player_id);
+                service_.players.getPtr(self.player_id).?.inventory_revision = 1;
+                try WorkbenchTest.raw(state, planting_floor, .remove);
+                try WorkbenchTest.raw(state, planting_floor, .{ .put = .grass });
+                const size = service_.layout.size_in_blocks;
+                const adult = tree_shapes.choosePlantedAdult(state.generator.seed(), .{ planting_root[0], planting_root[1], planting_root[2] }, size).?;
+                const wall = TreeGrowthTransactionTest.remoteLeaf(adult, size);
+                try WorkbenchTest.raw(state, wall, .{ .put = .stone });
+                return wall;
+            }
+        };
+        var seed_scene: Seed = .{ .player_id = player_id };
+        var call: QuarryWorkloadBenchmark.Call = .{ .context = &seed_scene, .run = Seed.run };
+        QuarryWorkloadBenchmark.invoke(service, &call);
+        return seed_scene.wall;
     }
 } else void;
 
@@ -19310,13 +19461,14 @@ test "the cutting endpoint's feet at completion decide clearance for the only se
         var spectator: Client = .{ .service = service };
         var forged = payload;
         forged.player = null;
-        try std.testing.expectError(error.InventoryMismatch, service.tryPlayerTreeAction(.{ .client = &spectator, .request_id = 1, .payload = forged }));
+        var reply: OperationResult = .{ .request_id = 1, .status = .success };
+        try std.testing.expectError(error.InventoryMismatch, service.tryPlayerTreeAction(.{ .client = &spectator, .request_id = 1, .payload = forged }, &reply));
         const request: @FieldType(Request, "tree_action") = .{ .client = &fixture.player, .request_id = 1, .payload = payload };
         const root_chunk = F.T.tree.rootChunk(&F.layout);
         try service.source_holds.put(F.a, root_chunk, 1);
-        try std.testing.expectError(error.CapturePending, service.tryPlayerTreeAction(request));
+        try std.testing.expectError(error.CapturePending, service.tryPlayerTreeAction(request, &reply));
         try std.testing.expect(service.source_holds.remove(root_chunk));
-        try std.testing.expectEqual(null, try service.tryPlayerTreeAction(request));
+        try std.testing.expectEqual(null, try service.tryPlayerTreeAction(request, &reply));
         try std.testing.expectEqualDeep(recorded, service.players.get(player_id).?.feet);
         const pile = service.worker_state.log_piles.get(1).?;
         try std.testing.expectEqual(if (stepping_onto_pallet) @as(u8, 6) else 9, pile.stock);
@@ -28029,6 +28181,106 @@ test "final Save excludes background road reads until a foreground consumer shar
     try std.testing.expect(!service.requireBase(id));
     try std.testing.expect(!service.deferred_reads.contains(id));
     try std.testing.expectEqual(@as(usize, 1), service.read_requests.items.items.len);
+    _ = lifecycle.request(.{ .id = 101, .final = true }, 0);
+    try std.testing.expect(lifecycle.takeReady(service.lifecycleObservations()) == null);
+}
+
+test "tree inspections leave seam crown reads outside the final Save fence" {
+    const a = std.testing.allocator;
+    const saved = try savedDependencyFixture();
+    defer saved.deinit();
+    const layout = &saved.layout;
+    var service: WorldDataService = .{
+        .layout = layout,
+        .io = std.testing.io,
+        .allocator = a,
+        .worker = undefined,
+        .worker_state = .{
+            .layout = layout,
+            .generator = try WorldGenerator.prepare(.flat, a, layout),
+            .tree_growth = .init(layout.size_in_blocks),
+        },
+        .catalog = try saved.store.snapshotCatalog(),
+    };
+    defer service.worker_state.deinit(a);
+    defer service.catalog.?.deinit();
+    defer service.players.deinit(a);
+    defer service.dirty_surfaces.deinit(a);
+    defer service.read_pending.deinit(a);
+    defer service.deferred_reads.deinit(a);
+    defer service.read_failed.deinit(a);
+    defer service.loaded_ring.deinit(a);
+    defer {
+        for (service.read_requests.items.items) |*read| read.deinit();
+        service.read_requests.deinit(a);
+    }
+    service.worker_state.persistence_service = &service;
+    const id = layout.encodeChunkCoords(.{ 0, 0, 1 });
+    const x = layout.size_in_blocks[0] - 1;
+    const root: tree_shapes.WorldCell = .{ x, 16, 48 };
+    const preview: tree_shapes.WorldCell = .{ x, 24, 48 };
+    for ([_]tree_shapes.WorldCell{ root, preview }) |cell| {
+        const floor: tree_shapes.WorldCell = .{ cell[0], cell[1], cell[2] - 1 };
+        try WorkbenchTest.raw(&service.worker_state, floor, .remove);
+        try WorkbenchTest.raw(&service.worker_state, floor, .{ .put = .dirt });
+    }
+    try TreeGrowthTransactionTest.giveSapling(&service, 1);
+    const plant = (try service.tryPlantTree(.{ root[0], root[1], root[2] }, .{ .id = 1, .inventory_revision = 0 })).planted;
+
+    // Request setup can fail after discovering a persisted dependency. It
+    // must leave the earlier authority diagnostics and save state alone.
+    var planting: tree_edits.Inspection = .{ .target = .{ .planting = preview } };
+    service.read_requests.is_closed = true;
+    service.read_discovered = true;
+    service.terminal_read_failure = true;
+    service.blocked_dependency_error = error.ChecksumMismatch;
+    service.blocked_dependency_id = id + 1;
+    try service.inspectTree(&planting);
+    try std.testing.expectEqual(id, planting.result.planting.allowed.future.missing_chunk.?);
+    try std.testing.expect(service.read_discovered and service.terminal_read_failure);
+    try std.testing.expectEqual(error.ChecksumMismatch, service.blocked_dependency_error.?);
+    try std.testing.expectEqual(id + 1, service.blocked_dependency_id.?);
+    try std.testing.expectEqual(null, service.status.error_name);
+    try std.testing.expect(!service.internal_capture_suspended);
+    try std.testing.expectEqual(@as(u32, 0), service.read_pending.count());
+    service.read_requests.is_closed = false;
+
+    try service.inspectTree(&planting);
+    try std.testing.expectEqual(.tree_inspection, service.deferred_reads.get(id).?);
+    {
+        var read = service.read_requests.items.pop().?;
+        defer read.deinit();
+        service.processRequest(.{ .chunk_loaded = .{ .id = read.id, .revision = read.revision, .result = error.OutOfMemory } });
+    }
+    try std.testing.expect(!service.read_failed.contains(id));
+    try std.testing.expectEqual(null, service.status.error_name);
+    try service.inspectTree(&planting);
+    try std.testing.expectEqual(id, planting.result.planting.allowed.future.missing_chunk.?);
+    try std.testing.expectEqual(.tree_inspection, service.deferred_reads.get(id).?);
+
+    // Growth joins the preview's second read and takes over failure handling.
+    service.worker_state.time = plant.due;
+    service.processTreeGrowth();
+    try std.testing.expectEqual(id, service.worker_state.tree_growth.waitingChunk(plant.instance.lifetime).?);
+    try std.testing.expectEqual(.tree_growth, service.deferred_reads.get(id).?);
+
+    try service.inspectTree(&planting);
+    try std.testing.expectEqual(id, planting.result.planting.allowed.future.missing_chunk.?);
+    var growing: tree_edits.Inspection = .{ .target = .{ .growth = .{ .instance = plant.instance, .stage = .sapling } } };
+    try service.inspectTree(&growing);
+    try std.testing.expectEqual(id, growing.result.growth.masks.missing_chunk.?);
+    try std.testing.expectEqual(.tree_growth, service.deferred_reads.get(id).?);
+    try std.testing.expectEqual(@as(usize, 1), service.read_requests.items.items.len);
+    try std.testing.expectEqual(@as(usize, 0), service.lifecycleObservations().pending_reads);
+    try std.testing.expect(!service.read_discovered and !service.terminal_read_failure);
+    try std.testing.expect(!service.processing_tree_inspection);
+
+    var lifecycle: save_lifecycle.Lifecycle = .{};
+    _ = lifecycle.request(.{ .id = 100, .final = true }, 0);
+    try std.testing.expectEqual(@as(u64, 100), lifecycle.takeReady(service.lifecycleObservations()).?.id);
+    // A real foreground edit can still acquire the outstanding dependency.
+    try std.testing.expect(!service.requireBase(id));
+    try std.testing.expectEqual(@as(usize, 1), service.lifecycleObservations().pending_reads);
     _ = lifecycle.request(.{ .id = 101, .final = true }, 0);
     try std.testing.expect(lifecycle.takeReady(service.lifecycleObservations()) == null);
 }

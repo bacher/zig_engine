@@ -8,6 +8,7 @@ const food = @import("food.zig");
 const tree_commands = @import("tree_commands.zig");
 
 pub const placement_seconds: f64 = 1;
+pub const uproot_seconds: f64 = 0.5;
 pub const Source = enum { key, mouse };
 
 pub const Interaction = struct {
@@ -19,6 +20,7 @@ pub const Interaction = struct {
         request_id: ?u64 = null,
         resolved: bool = false,
         tree_action: ?tree_commands.Payload = null,
+        tree_terrain: ?tree_commands.TerrainRevision = null,
     } = null,
     requested: ?Source = null,
     key_down: bool = false,
@@ -42,6 +44,8 @@ pub const Interaction = struct {
                     .put => placement_seconds,
                 },
                 .tree => |tree| switch (tree.action) {
+                    .plant => placement_seconds,
+                    .uproot => uproot_seconds,
                     .fell => extraction_timing.player_felling_seconds,
                     .take => @import("warehouse_commands.zig").transfer_seconds,
                 },
@@ -127,13 +131,14 @@ pub const Interaction = struct {
             self.observeInventory(inventory);
         };
         pending.resolved = true;
+        pending.tree_terrain = result.tree_terrain;
         return true;
     }
 
     /// Release the action gate only after both authority and terrain have settled.
     pub fn finishReconciliation(self: *Interaction, operations: []const world.PendingOperation) void {
         const pending = self.pending orelse return;
-        if (!pending.resolved) return;
+        if (!pending.resolved or pending.tree_terrain != null) return;
         for (operations) |operation| {
             if (operation.request_id == pending.request_id) return;
         }
