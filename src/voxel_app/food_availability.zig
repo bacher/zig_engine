@@ -21,6 +21,7 @@ pub const Work = struct {
         workbench_direct,
         food_freight,
         log_pile_haul,
+        tree_cut,
     };
 
     object: Identity,
@@ -41,6 +42,7 @@ pub const Operation = union(Work.Kind) {
     workbench_direct: void,
     food_freight: food_freight.Offer,
     log_pile_haul: Identity,
+    tree_cut: @import("tree_cut_orders.zig").Ref,
 };
 
 pub const Pending = struct {
