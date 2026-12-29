@@ -273,10 +273,24 @@ pub const WorldChunk = struct {
         self.writePrepared(allocator, local, .none, false);
     }
 
+    pub fn writeTreeMemberPrepared(self: *WorldChunk, allocator: std.mem.Allocator, local: [3]u5, material: BlockType) void {
+        const before = self.content.getBlock(local);
+        std.debug.assert(isTreeMaterial(before) and isTreeMaterial(material));
+        if (before != material) self.writePrepared(allocator, local, material, false);
+    }
+
+    fn isTreeMaterial(material: BlockType) bool {
+        return switch (material) {
+            .none, .sapling, .living_trunk, .leaves => true,
+            else => false,
+        };
+    }
+
     fn writePrepared(self: *WorldChunk, allocator: std.mem.Allocator, local: [3]u5, block_type: BlockType, retain_empty: bool) void {
         std.debug.assert(self.content == .blocks);
         const data = self.content.blocks;
         const was_unreachable = self.flags.is_unreachable;
+        const before = data.blocks[local[2]][local[1]][local[0]];
         data.blocks[local[2]][local[1]][local[0]] = block_type;
         self.cell_changes.record(transformations.index(local));
         boundary_mask.update(&self.boundaries, local, block_type.occludesFaces());
@@ -284,7 +298,7 @@ pub const WorldChunk = struct {
             self.metadata.remove(transformations.index(local));
             self.solid_block_count -= 1;
         } else {
-            self.solid_block_count += 1;
+            self.solid_block_count += @intFromBool(before == .none);
             if (block_type == .custom) self.metadata.roads.appendAssumeCapacity(.{ .index = transformations.index(local) });
         }
         if (self.solid_block_count == 0) {
@@ -1717,7 +1731,8 @@ pub const World = struct {
         if (replacement == .none and above[2] < self.layout.size_in_blocks[2]) {
             const above_coords, const above_local = splitBlockCoords(above);
             if (self.chunks.getPtr(self.layout.encodeChunkCoords(above_coords))) |chunk| {
-                if (chunk.content.getBlock(above_local) == .living_trunk and chunk.metadata.trees.rootAt(above) != null)
+                const material = chunk.content.getBlock(above_local);
+                if ((material == .living_trunk or material == .sapling) and chunk.metadata.trees.rootAt(above) != null)
                     return .{ .reason = .would_remove_support, .subject = cell };
             }
         }

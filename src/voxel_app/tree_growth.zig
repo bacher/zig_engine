@@ -153,9 +153,13 @@ pub const State = struct {
     /// Call after the authority checks planting and before any semantic writes.
     /// The returned plan is valid only within the same worker turn.
     pub fn preparePlant(self: *State, allocator: std.mem.Allocator, seed: u64, root: [3]i64, now: Time) !Record {
+        const adult = shapes.choosePlantedAdult(seed, root, self.world_size) orelse return error.NoFittingTree;
+        return self.prepareChosenPlant(allocator, adult, now);
+    }
+
+    pub fn prepareChosenPlant(self: *State, allocator: std.mem.Allocator, adult: shapes.Descriptor, now: Time) !Record {
         if (self.count() >= max_records) return error.TreeGrowthCapacity;
         if (self.next_id == std.math.maxInt(Id)) return error.TreeLifetimeExhausted;
-        const adult = shapes.choosePlantedAdult(seed, root, self.world_size) orelse return error.NoFittingTree;
         const record: Record = .{
             .instance = .{ .root = adult.root, .lifetime = self.next_id },
             .adult = adult.variant,
@@ -217,6 +221,10 @@ pub const State = struct {
         return entry;
     }
 
+    pub fn ready(self: *State, expected: Record, now: Time) !Record {
+        return (try self.matchDue(expected, now)).record;
+    }
+
     /// A failed allocation leaves the due event ready. Register a dependency
     /// in the same worker turn as the failed growth check.
     pub fn park(self: *State, allocator: std.mem.Allocator, expected: Record, now: Time, dependency: Dependency) !bool {
@@ -233,7 +241,7 @@ pub const State = struct {
         if (group.first != no_id) self.records.getPtr(group.first).?.link.?.previous = id;
         group.first = id;
         self.deadlines.remove(id);
-        if (entry.record.waiting) return false;
+        if (dependency == .chunk or entry.record.waiting) return false;
         entry.record.waiting = true;
         self.revision +%= 1;
         return true;
@@ -377,7 +385,7 @@ fn exerciseWakeups(a: std.mem.Allocator) !void {
     }
     const final = plants[3];
     const time = final.due;
-    const blocker: Dependency = .{ .chunk = 7 };
+    const blocker: Dependency = .{ .cell = .{ 0, 30, 35 } };
     for (plants[0..3]) |plant| {
         const revision = state.revision;
         const waiting = state.park(a, plant, time, blocker) catch |err| {

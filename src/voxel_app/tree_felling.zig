@@ -35,18 +35,23 @@ pub const Target = struct {
 /// Append only cells that should become air. Even if this list grows by zero,
 /// the caller must remove the reference from the authoritative chunk image.
 pub fn collectChunkRemovals(target: Target, layout: *const engine.WorldLayout, coords: engine.ChunkCoords, chunk: *const world.WorldChunk, removed: *Removals) !void {
-    if (!target.matches(chunk)) return error.InconsistentTree;
+    try collectMembers(.{ .descriptor = target.descriptor(), .lifetime = target.instance.lifetime }, layout, coords, chunk, removed);
+}
+
+pub fn collectMembers(record: ownership.Record, layout: *const engine.WorldLayout, coords: engine.ChunkCoords, chunk: *const world.WorldChunk, removed: *Removals) !void {
+    const current = chunk.metadata.trees.find(record.instance()) orelse return error.InconsistentTree;
+    if (!std.meta.eql(current, record)) return error.InconsistentTree;
     const origin = @as(@Vector(3, u32), @intCast(coords)) * @as(@Vector(3, u32), @splat(chunk_size));
-    var intersection = ownership.intersect(target.descriptor(), layout, coords);
+    var intersection = ownership.intersect(record.descriptor, layout, coords);
     while (intersection.next()) |member| {
         const cell: shapes.WorldCell = origin + @as(@Vector(3, u32), member.local);
         const material = chunk.content.getBlock(member.local);
         switch (member.role) {
             .trunk => if (material != .living_trunk) return error.InconsistentTree,
+            .sapling => if (material != .sapling) return error.InconsistentTree,
             .leaf => {
-                if (material != .leaves or !chunk.metadata.trees.shouldClearLeaf(layout, cell, .leaf, &.{target.instance})) continue;
+                if (material != .leaves or !chunk.metadata.trees.shouldClearLeaf(layout, cell, .leaf, &.{record.instance()})) continue;
             },
-            .sapling => unreachable,
         }
         removed.putAssumeCapacityNoClobber(cell, {});
     }
