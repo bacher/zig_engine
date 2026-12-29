@@ -304,7 +304,7 @@ pub const ColumnGenerator = struct {
         };
     }
 
-    /// The caller owns the block data of the returned chunk.
+    /// The caller owns the returned chunk, including block data and metadata.
     pub fn generateChunk(self: *const ColumnGenerator, allocator: std.mem.Allocator, chunk_z: i32) WorldChunk {
         return self.tryGenerateChunk(allocator, chunk_z) catch @panic("OOM");
     }
@@ -317,7 +317,7 @@ pub const ColumnGenerator = struct {
         var chunk = switch (self.column) {
             .flat => try generateFlatChunk(self.layout, allocator, chunk_z),
             .terrain => |*terrain| try terrain.generateChunk(allocator, chunk_z),
-            .natural => |*natural| if (@as(u32, @intCast(chunk_z)) * CHUNK_SIZE >= natural.maximum_occupancy) WorldChunk.initEmpty() else try allocateChunk(allocator, natural.generateData(chunk_z)),
+            .natural => |*natural| try natural.tryGenerateChunk(allocator, chunk_z),
         };
         errdefer chunk.deinit(allocator);
         if (chunk_z == 0) if (self.prepared) |prepared| if (prepared.kind != .terrain) {

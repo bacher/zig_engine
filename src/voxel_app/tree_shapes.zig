@@ -17,7 +17,7 @@ pub const ShapeId = enum(u8) {
 pub const adult_shapes = [_]ShapeId{ .compact, .fork, .broad, .spreading, .tall };
 pub const max_horizontal_radius = 3;
 const side = 2 * max_horizontal_radius + 1;
-const max_height = 13;
+pub const max_height = 13;
 const volume = side * side * max_height;
 
 pub const WorldCell = [3]u32;
