@@ -91,10 +91,15 @@ pub fn validate(reader: *format.Reader, blocks: []const u8, dimensions: [3]u32, 
         const record = try readRecord(reader);
         if (previous) |prior| if (!rootLess({}, prior, record)) return error.InvalidMetadata;
         previous = record;
-        // Roots always have a support cell, even when its chunk is unloaded.
-        if (record.supportCell() == null) return error.InvalidMetadata;
+        const support = record.supportCell() orelse return error.InvalidMetadata;
         var intersection = ownership.intersect(record.descriptor, &layout, coords);
         var hit = intersection.next() orelse return error.InvalidMetadata;
+        // Both generation and planting leave bare dirt under a living root.
+        // A root on the bottom face depends on the chunk below.
+        if (record.descriptor.root[2] % chunk_size != 0 and record.rootChunk(&layout) == id) {
+            const local: [3]u5 = .{ @truncate(support[0]), @truncate(support[1]), @truncate(support[2]) };
+            if (blocks[transformations.index(local)] != @backingInt(BlockType.dirt)) return error.InvalidMetadata;
+        }
         while (true) {
             const cell = transformations.index(hit.local);
             switch (hit.role) {

@@ -1139,6 +1139,50 @@ test "tree chunk codec rejects malformed records, geometry and living occupancy"
     try checkInvalidTreeChunk(chunk, error.InvalidMetadata);
 }
 
+test "tree chunk codec requires bare soil beneath a root when its support is local" {
+    const allocator = std.testing.allocator;
+    const BlockType = @import("engine").voxel_chunk.BlockType;
+    const index = @import("../block_transformations.zig").index;
+    const record = TreeRecord.planted(.{
+        .root = .{ 40, 16, 35 },
+        .variant = .{ .shape_id = .compact, .quarter_turns = 0 },
+    }, 83);
+    var blocks = treeChunkFixture(&.{record});
+    const root_index = index(.{ 8, 16, 3 });
+    const support_index = index(.{ 8, 16, 2 });
+    try std.testing.expectEqual(trees.trunk_material, blocks[root_index]);
+    const metadata = try encodeMetadata(allocator, .{ .tree_records = &.{record} });
+    defer allocator.free(metadata);
+    const chunk: ChunkView = .{
+        .id = tree_test_layout.encodeChunkCoords(tree_test_coords),
+        .revision = 2,
+        .is_unreachable = false,
+        .blocks = &blocks,
+        .metadata = metadata,
+    };
+    blocks[support_index] = @backingInt(BlockType.dirt);
+    const bytes = try tree_test_codec.encode(allocator, tree_test_uuid, chunk);
+    defer allocator.free(bytes);
+    try tree_test_codec.validate(tree_test_uuid, bytes);
+    for ([_]BlockType{ .none, .stone, .tree_trunk, .grass }) |material| {
+        blocks[support_index] = @backingInt(material);
+        try checkInvalidTreeChunk(chunk, error.InvalidMetadata);
+    }
+
+    // A stem at local Z zero has no support cell in this image.
+    var boundary = record;
+    boundary.descriptor.root[2] = 32;
+    const boundary_blocks = treeChunkFixture(&.{boundary});
+    const boundary_metadata = try encodeMetadata(allocator, .{ .tree_records = &.{boundary} });
+    defer allocator.free(boundary_metadata);
+    var boundary_chunk = chunk;
+    boundary_chunk.blocks = &boundary_blocks;
+    boundary_chunk.metadata = boundary_metadata;
+    const boundary_bytes = try tree_test_codec.encode(allocator, tree_test_uuid, boundary_chunk);
+    defer allocator.free(boundary_bytes);
+    try tree_test_codec.validate(tree_test_uuid, boundary_bytes);
+}
+
 test "tree chunk codec requires an explicit empty image and preserves format 29 rules" {
     const allocator = std.testing.allocator;
     var blocks: [cell_count]u8 = @splat(0);
