@@ -252,23 +252,84 @@ pub fn restore(allocator: std.mem.Allocator, saved: Snapshot, world_size: orders
     return state;
 }
 
-fn validatePaidResolution(target: []const u8, now: Time) !void {
+fn validatePaidResolution(target: []const u8, now: Time) !Time {
     const deadline_offset = identity_size + 1 + 8 + 4;
     var reader: format.Reader = .{ .bytes = target[deadline_offset..] };
-    if (Time.order(now, try readTime(&reader)) == .lt) return error.InvalidCutOrderTransition;
+    const deadline = try readTime(&reader);
+    if (Time.order(now, deadline) == .lt) return error.InvalidCutOrderTransition;
+    return deadline;
 }
 
-fn validatePaidStart(target: []const u8, previous_time: Time) !void {
+fn validatePaidStart(target: []const u8, previous_time: Time) !Time {
     const start_offset = identity_size + 1;
     var reader: format.Reader = .{ .bytes = target[start_offset..] };
-    if (Time.order(try readTime(&reader), previous_time) == .lt) return error.InvalidCutOrderTransition;
+    const start = try readTime(&reader);
+    if (Time.order(start, previous_time) == .lt) return error.InvalidCutOrderTransition;
+    return start;
 }
 
 fn validateRetirement(row: Row, now: Time) !void {
     var i: usize = 0;
     while (i < row.targets.len) : (i += target_size) {
         const target = row.targets[i..][0..target_size];
-        if (target[identity_size] == @backingInt(Tag.paid)) try validatePaidResolution(target, now);
+        if (target[identity_size] == @backingInt(Tag.paid)) _ = try validatePaidResolution(target, now);
+    }
+}
+
+const PaidChange = struct {
+    time: Time,
+    starts: bool,
+
+    fn before(_: void, a: PaidChange, b: PaidChange) bool {
+        return switch (Time.order(a.time, b.time)) {
+            .lt => true,
+            .eq => !a.starts and b.starts,
+            .gt => false,
+        };
+    }
+};
+
+fn validateSurvivingOrder(prior: Row, new: Row, previous_time: Time, now: Time) !void {
+    if (!std.meta.eql(prior.selection, new.selection) or prior.targets.len != new.targets.len or
+        (prior.mode == .canceled and new.mode != .canceled)) return error.InvalidCutOrderTransition;
+    if (std.mem.eql(u8, prior.targets, new.targets)) return;
+
+    var buffer: [orders.max_targets]PaidChange = undefined;
+    var changes = std.ArrayList(PaidChange).initBuffer(&buffer);
+    var active: usize = 0;
+    var starts: usize = 0;
+    var i: usize = 0;
+    while (i < new.targets.len) : (i += target_size) {
+        const old_target = prior.targets[i..][0..target_size];
+        const new_target = new.targets[i..][0..target_size];
+        if (!std.mem.eql(u8, old_target[0..identity_size], new_target[0..identity_size])) return error.InvalidCutOrderTransition;
+        const next_status: Tag = @fromBackingInt(@intCast(new_target[identity_size]));
+        switch (@as(Tag, @fromBackingInt(@intCast(old_target[identity_size])))) {
+            .pending => if (next_status == .paid) {
+                changes.appendAssumeCapacity(.{ .time = try validatePaidStart(new_target, previous_time), .starts = true });
+                starts += 1;
+            },
+            .paid => {
+                active += 1;
+                if (next_status == .resolved) {
+                    changes.appendAssumeCapacity(.{ .time = try validatePaidResolution(old_target, now), .starts = false });
+                } else if (!std.mem.eql(u8, old_target, new_target)) return error.InvalidCutOrderTransition;
+            },
+            .resolved => if (next_status != .resolved) return error.InvalidCutOrderTransition,
+        }
+    }
+    if (starts == 0) return;
+    const limit = new.selection.workerLimit();
+    if (active + starts <= limit) return;
+
+    // Place observed finishes at their earliest legal times. Any overflow
+    // even with those early finishes was impossible for the authority.
+    std.mem.sortUnstable(PaidChange, changes.items, {}, PaidChange.before);
+    for (changes.items) |change| {
+        if (change.starts) {
+            active += 1;
+            if (active > limit) return error.InvalidCutOrderTransition;
+        } else active -= 1;
     }
 }
 
@@ -285,7 +346,7 @@ pub fn validateAdvance(previous: Snapshot, current: Snapshot, previous_time: Tim
             var i: usize = 0;
             while (i < new.targets.len) : (i += target_size) {
                 const target = new.targets[i..][0..target_size];
-                if (target[identity_size] == @backingInt(Tag.paid)) try validatePaidStart(target, previous_time);
+                if (target[identity_size] == @backingInt(Tag.paid)) _ = try validatePaidStart(target, previous_time);
             }
             continue;
         }
@@ -295,24 +356,7 @@ pub fn validateAdvance(previous: Snapshot, current: Snapshot, previous_time: Tim
         }
         const prior = old orelse return error.InvalidCutOrderLifetime;
         if (prior.id != new.id) return error.InvalidCutOrderLifetime;
-        if (!std.meta.eql(prior.selection, new.selection) or prior.targets.len != new.targets.len or
-            (prior.mode == .canceled and new.mode != .canceled)) return error.InvalidCutOrderTransition;
-        var i: usize = 0;
-        while (i < new.targets.len) : (i += target_size) {
-            const old_target = prior.targets[i..][0..target_size];
-            const new_target = new.targets[i..][0..target_size];
-            if (!std.mem.eql(u8, old_target[0..identity_size], new_target[0..identity_size])) return error.InvalidCutOrderTransition;
-            switch (@as(Tag, @fromBackingInt(@intCast(old_target[identity_size])))) {
-                .pending => if (new_target[identity_size] == @backingInt(Tag.paid)) try validatePaidStart(new_target, previous_time),
-                .paid => {
-                    const next_status: Tag = @fromBackingInt(@intCast(new_target[identity_size]));
-                    if (next_status == .resolved) {
-                        try validatePaidResolution(old_target, now);
-                    } else if (!std.mem.eql(u8, old_target, new_target)) return error.InvalidCutOrderTransition;
-                },
-                .resolved => if (new_target[identity_size] != @backingInt(Tag.resolved)) return error.InvalidCutOrderTransition,
-            }
-        }
+        try validateSurvivingOrder(prior, new, previous_time, now);
         old = try older.next();
     }
     while (old) |retired| {

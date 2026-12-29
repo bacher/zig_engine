@@ -1622,6 +1622,45 @@ test "tree cut order WAL keeps paid terms and prevents an order ID from being re
     try std.testing.expectError(error.InvalidCutOrderLifetime, fixture.store.beginSnapshot(6, paid, &.{}, 0, 0));
 }
 
+test "tree cut order WAL enforces the worker cap between captures and allows an equal-time handoff" {
+    const Orders = @import("../tree_cut_orders.zig");
+    const a = std.testing.allocator;
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    var state = Orders.State.init(try zoneWorldSize(fixture.store.dimensions));
+    defer state.deinit(a);
+    const tree = @import("../tree_ownership.zig");
+    const first = tree.Record.generated(.{ .root = .{ 12, 11, 15 }, .variant = .{ .shape_id = .compact, .quarter_turns = 0 } });
+    const second = tree.Record.generated(.{ .root = .{ 13, 11, 15 }, .variant = .{ .shape_id = .compact, .quarter_turns = 0 } });
+    const selection = try Orders.Selection.fromCorners(state.world_size, first.descriptor.root, .{ 13, 11, 15 });
+    const order = try state.confirm(a, try state.prepareConfirmation(a, selection, .{}, &.{ first, second }, 1));
+    const initial = try state.preparePaid(order, first.instance(), .{});
+    state.commitPaid(initial);
+    const previous_time: format.WorldTime = .{ .milliseconds = 10_000 };
+    const previous = try testCutGlobal(a, &state, previous_time);
+    defer a.free(previous);
+    try fixture.store.beginSnapshot(1, previous, &.{}, 0, 0);
+    _ = try fixture.store.commitSnapshot();
+
+    try state.finishPaid(a, initial, initial.timing.deadline);
+    const next = try state.preparePaid(order, second.instance(), initial.timing.deadline);
+    state.commitPaid(next);
+    const handoff = try testCutGlobal(a, &state, next.timing.start);
+    defer a.free(handoff);
+    const overlap = try a.dupe(u8, handoff);
+    defer a.free(overlap);
+    const offset = overlap.len - 2 * (8 + 4);
+    std.mem.writeInt(u64, overlap[offset..][0..8], previous_time.milliseconds, .little);
+    std.mem.writeInt(u64, overlap[offset + 12 ..][0..8], previous_time.milliseconds + Orders.duration_ms, .little);
+    try std.testing.expectError(error.InvalidCutOrderTransition, fixture.store.beginSnapshot(2, overlap, &.{}, 0, 0));
+    try fixture.store.beginSnapshot(2, handoff, &.{}, 0, 0);
+    _ = try fixture.store.commitSnapshot();
+    try fixture.reopen();
+    var restored = try cut_orders.restore(a, (try format.globalSimulation(fixture.store.global)).cuts, state.world_size, .{}, next.timing.start, 1);
+    defer restored.deinit(a);
+    try std.testing.expectEqual(next, restored.nextPaid().?);
+}
+
 fn testCutGlobal(a: std.mem.Allocator, state: *const @import("../tree_cut_orders.zig").State, time: format.WorldTime) ![]u8 {
     const payload = cut_orders.size(state.orders.count(), state.snapshot_targets);
     const bytes = try a.alloc(u8, format.global_size + format.gatherer_header_size + format.global_section_header_size + payload);

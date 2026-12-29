@@ -529,6 +529,9 @@ retired ID, changes to an existing order's selection or target identities, and
 changes to the start or deadline of a cut that remains paid. A later commit can
 resolve a paid cut or omit its order only once that cut's deadline has elapsed.
 Newly paid rows must start at or after the previous committed world time.
+Their start times cannot exceed the worker limit even if prior cuts finished
+at their earliest legal deadlines. A slot freed at a deadline can start new
+work at that same time.
 [Tree cutting order codec](../../src/voxel_app/persistence/tree_cut_orders.zig)
 
 Each player record has this layout:
