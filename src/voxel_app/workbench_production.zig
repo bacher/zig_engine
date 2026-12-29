@@ -66,6 +66,7 @@ pub const RecipeId = enum(u8) {
     pallets = 4,
     basket = 5,
     toolbox_from_planks = 6,
+    sapling = 7,
 
     pub fn recipe(self: RecipeId) Recipe {
         return switch (self) {
@@ -109,6 +110,12 @@ pub const RecipeId = enum(u8) {
                 .inputs = &.{.{ .material = .planks, .count = 1 }},
                 .products = &.{.{ .material = .toolbox, .count = 1 }},
                 .player_duration_ms = 5_000,
+                .npc_food = 50,
+            },
+            .sapling => .{
+                .inputs = &.{.{ .material = .tree_trunk, .count = 1 }},
+                .products = &.{.{ .material = .sapling, .count = 1 }},
+                .player_duration_ms = 10_000,
                 .npc_food = 50,
             },
         };
@@ -448,6 +455,7 @@ test "workbench catalog pays and commits one batch for the eligible worker" {
         .{ .id = .pallets, .inputs = &.{.planks}, .products = &.{ .pallet, .pallet, .pallet, .pallet }, .duration = 10_000, .cost = 50 },
         .{ .id = .basket, .inputs = &.{.planks}, .products = &.{.basket}, .duration = 10_000, .cost = 50 },
         .{ .id = .toolbox_from_planks, .inputs = &.{.planks}, .products = &.{.toolbox}, .duration = 5_000, .cost = 50 },
+        .{ .id = .sapling, .inputs = &.{.tree_trunk}, .products = &.{.sapling}, .duration = 10_000, .cost = 50 },
     };
     const now: Time = .{ .milliseconds = 2, .sub_ms_ns = 42 };
     for (cases) |case| {

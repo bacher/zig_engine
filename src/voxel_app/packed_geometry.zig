@@ -115,7 +115,7 @@ const WorkbenchSources = struct {
 };
 
 fn irregular(material: voxel.BlockType) bool {
-    return material == .country_road_adaptive or material == .pallet;
+    return material == .country_road_adaptive or material == .pallet or material == .sapling;
 }
 
 fn appendIrregular(allocator: std.mem.Allocator, result: *Geometry, local: [3]u32, material: voxel.BlockType) !void {
@@ -424,8 +424,8 @@ fn testWarehouse(allocator: std.mem.Allocator, material: voxel.BlockType, stock:
 
 test "packed external faces cull across chunks and keep irregular cargo in two batches" {
     const allocator = std.testing.allocator;
-    for ([_]voxel.BlockType{ .dirt, .toolbox, .cement, .plain_concrete, .country_road_adaptive, .pallet }) |material| {
-        const cube = material != .country_road_adaptive and material != .pallet;
+    for ([_]voxel.BlockType{ .dirt, .toolbox, .cement, .plain_concrete, .country_road_adaptive, .pallet, .sapling }) |material| {
+        const cube = !irregular(material);
         var cache = try testWarehouse(allocator, material, 150, 25);
         defer cache.deinit(allocator);
         var faces: usize = 0;

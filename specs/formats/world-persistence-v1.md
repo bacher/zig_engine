@@ -86,6 +86,10 @@ Raw-resource IDs 16–19 qualify as carried items and warehouse cargo using the 
 material bytes and inventory schema 1. The extension originally landed in format 9;
 format 15 retains those values and the certified-quarry guarantees introduced in format 10.
 
+Format 30 assigns material ID 31 to the sapling in player inventory, workbench output
+and paid batches, warehouse stock and freight cargo. These records store the ID in
+their existing one-byte material fields.
+
 Validate material membership before publishing a typed chunk. Accepted raw IDs are
 0–6, 8–20, 23–28, 30 (living trunk), and 255 (custom cell). Living trunks and
 leaves require matching tree metadata. ID 9 is the ordinary log material. Raw and RLE decoding must yield exactly 32,768 bytes
@@ -404,7 +408,7 @@ deferred patterns. The count and payload tags determine exact record lengths.
 | Accepted products | Four material bytes |
 
 Recipe IDs from zero are planks, toolbox from a log, cement, plain concrete, pallets,
-basket and toolbox from planks. Buffers
+basket, toolbox from planks and sapling. Sapling uses ID 7. Buffers
 store one byte per material unit in buffer order, followed by zeros for unused
 slots. Repeated units and mixed output retain their order. Readers check the
 record limit, exact payload consumption, valid recipe and materials, projected
@@ -484,7 +488,7 @@ and 102-byte total record. Its fields are:
 | Carried material, 0 for empty | u8 |
 | Inventory revision | u64 |
 | Latest accepted craft generation | u64 |
-| Recipe | u8, 0 none, 1 planks, 2 toolbox from a log, 3 pallet, 4 basket, 5 toolbox from planks |
+| Recipe | u8, 0 none, 1 planks, 2 toolbox from a log, 3 pallet, 4 basket, 5 toolbox from planks, 6 sapling |
 | Craft input revision | u64 |
 | Craft accepted start milliseconds and nanosecond remainder | u64, u32 |
 | Craft deadline milliseconds and nanosecond remainder | u64, u32 |

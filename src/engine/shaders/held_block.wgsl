@@ -22,6 +22,7 @@ struct HeldVertex {
         vertex = foodContainerVertex(index, held.material.x, held.material.y);
     }
     else if held.material.x == 23u { vertex = palletVertex(index); }
+    else if held.material.x == SAPLING_MATERIAL { vertex = saplingVertex(index); }
     else { vertex = blockVertex(index, held.material.x); }
     return HeldVertex(
         held.clip_from_block * vertex.position,

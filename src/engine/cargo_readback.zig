@@ -99,7 +99,7 @@ fn checkFoodContainers(fixture: *Fixture, world: *const WorldLayout, center: [3]
     const empty = try fixture.capture(&camera, .{ .cargo_values = &.{cargo.foodContainerInstance(&camera, center, .basket, 0)} });
     defer empty.deinit();
     try std.testing.expect(empty.coverage() > 100);
-    try std.testing.expectEqual(null, firstFoodPixel(empty));
+    try std.testing.expectEqual(null, firstGreenRow(empty));
 
     const filled_basket = cargo.foodContainerInstance(&camera, center, .basket, 10);
     try checkFoodExposure(fixture, &camera, .{ .cargo_values = &.{filled_basket} }, directory);
@@ -113,12 +113,16 @@ fn checkFoodContainers(fixture: *Fixture, world: *const WorldLayout, center: [3]
     try std.testing.expect(default_hand.coverage() > 100);
     try expectSame(default_hand, bright_hand);
 
+    const sapling = try fixture.capture(&camera, .{ .held = .{ .renderer = &held, .material = .sapling } });
+    defer sapling.deinit();
+    try std.testing.expect(firstGreenRow(sapling) != null);
+
     var previous_row: ?usize = null;
     for (1..11) |level| {
         const crate = cargo.foodContainerInstance(&camera, center, .food_crate, @intCast(level));
         const frame = try fixture.capture(&camera, .{ .cargo_values = &.{crate} });
         defer frame.deinit();
-        const row = firstFoodPixel(frame) orelse return error.CrateFillNotVisible;
+        const row = firstGreenRow(frame) orelse return error.CrateFillNotVisible;
         if (previous_row) |lower| try std.testing.expect(row < lower);
         previous_row = row;
     }
@@ -148,7 +152,7 @@ fn checkFoodExposure(fixture: *Fixture, camera: *const Camera, draw: Options, di
             continue;
         }
         if (!std.meta.eql(high, remapped)) remapped_pixels += 1;
-        if (isFoodPixel(low)) {
+        if (isGreenPixel(low)) {
             // On the fill, both exposures keep the peak below the Neutral shoulder.
             // The linear G-R difference cancels the common black offset. Two stops
             // must multiply it by four, within 8-bit output quantization error.
@@ -174,13 +178,13 @@ fn linearChannel(encoded: u8) f32 {
     return if (value <= 0.04045) value / 12.92 else std.math.pow(f32, (value + 0.055) / 1.055, 2.4);
 }
 
-fn isFoodPixel(color: [4]u8) bool {
+fn isGreenPixel(color: [4]u8) bool {
     return color[1] > @as(u16, color[0]) * 2 and color[1] > @as(u16, color[2]) * 2;
 }
 
-fn firstFoodPixel(frame: Snapshot) ?usize {
+fn firstGreenRow(frame: Snapshot) ?usize {
     for (frame.color, 0..) |color, i| {
-        if (isFoodPixel(color)) return i / frame.width;
+        if (isGreenPixel(color)) return i / frame.width;
     }
     return null;
 }

@@ -9,17 +9,18 @@ pub const Recipe = enum(u8) {
     pallet = 3,
     basket = 4,
     toolbox_from_planks = 5,
+    sapling = 6,
 
     pub fn input(self: Recipe) BlockType {
         return switch (self) {
-            .planks, .toolbox => .tree_trunk,
+            .planks, .toolbox, .sapling => .tree_trunk,
             .pallet, .basket, .toolbox_from_planks => .planks,
         };
     }
 
     pub fn durationMilliseconds(self: Recipe) u64 {
         return switch (self) {
-            .planks, .pallet, .toolbox_from_planks => 10_000,
+            .planks, .pallet, .toolbox_from_planks, .sapling => 10_000,
             .toolbox, .basket => 20_000,
         };
     }
@@ -29,6 +30,7 @@ pub const Recipe = enum(u8) {
             .toolbox, .toolbox_from_planks => .toolbox,
             .pallet => .pallet,
             .basket => .basket,
+            .sapling => .sapling,
         };
     }
 };

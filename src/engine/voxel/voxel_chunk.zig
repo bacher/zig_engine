@@ -80,11 +80,13 @@ pub const BlockType = enum(u8) {
     // 29 is reserved for the basket in quarry records.
     /// Stem or woody branch belonging to a living tree.
     living_trunk = 30,
+    /// Crafted tree starter. Ordinary terrain placement cannot plant it.
+    sapling = 31,
     custom = 255,
 
     pub fn occludesFaces(self: BlockType) bool {
         return switch (self) {
-            .none, .custom, .country_road_adaptive, .pallet, .basket, .food_crate => false,
+            .none, .custom, .country_road_adaptive, .pallet, .basket, .food_crate, .sapling => false,
             else => true,
         };
     }
@@ -131,14 +133,14 @@ pub const BlockType = enum(u8) {
 
     pub fn canStoreAsWarehouseBlock(self: BlockType) bool {
         return switch (self) {
-            .dirt, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet, .toolbox, .cement, .plain_concrete, .basket => true,
+            .dirt, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .metal_ore, .limestone, .clay, .coal, .pallet, .toolbox, .cement, .plain_concrete, .basket, .sapling => true,
             else => false,
         };
     }
 
     /// Item eligibility used by extraction and the player's carried slot.
     pub fn canCarryInInventory(self: BlockType) bool {
-        return self.isPlaceable();
+        return self == .sapling or self.isPlaceable();
     }
 
     /// Floor-dependent fixtures use one real, eligible material directly below them.
@@ -155,7 +157,7 @@ pub const BlockType = enum(u8) {
 
     /// Occupied cells that cannot support other blocks.
     pub fn providesNoStructuralSupport(self: BlockType) bool {
-        return self.requiresDirectFloor() or self == .living_trunk or self == .leaves;
+        return self.requiresDirectFloor() or self == .living_trunk or self == .leaves or self == .sapling;
     }
 
     pub fn isPlaceable(self: BlockType) bool {
@@ -222,6 +224,7 @@ pub const RenderMaterial = enum(u8) {
     plain_concrete = 26,
     basket = 27,
     food_crate = 28,
+    sapling = 31,
     custom = 255,
 
     pub fn fromBlock(block: BlockType) RenderMaterial {

@@ -528,7 +528,7 @@ const Game = struct {
                 zgui.textUnformatted(hand_craft_no_recipes_message);
             } else {
                 zgui.textUnformatted(switch (input) {
-                    .tree_trunk => "One log makes one block:",
+                    .tree_trunk => "One log makes one item:",
                     .planks => "One plank makes one item:",
                     else => "Choose a recipe.",
                 });
@@ -6394,6 +6394,7 @@ fn handRecipeName(recipe: hand_crafting.Recipe) [:0]const u8 {
         .toolbox, .toolbox_from_planks => "Toolbox",
         .pallet => "Pallet",
         .basket => "Basket",
+        .sapling => "Sapling",
     };
 }
 
@@ -7028,14 +7029,14 @@ test "hand crafting Tab and ImGui clicks select recipes cancel escape and show p
         try HandCraftUITest.acquire(game, recipe.input());
         try HandCraftUITest.open(game);
         const log_recipe = recipe.input() == .tree_trunk;
-        const recipe_count: usize = if (log_recipe) 2 else 3;
+        const recipe_count = 3;
         const recipe_index: usize = switch (recipe) {
             .planks, .pallet => 0,
             .toolbox, .basket => 1,
-            .toolbox_from_planks => 2,
+            .toolbox_from_planks, .sapling => 2,
         };
         const recipe_text = if (log_recipe)
-            "Hand crafting\nOne log makes one block:\nPlanks — 10 s\nToolbox — 20 s"
+            "Hand crafting\nOne log makes one item:\nPlanks — 10 s\nToolbox — 20 s\nSapling — 10 s"
         else
             plank_recipe_text;
         try HandCraftUITest.expectDrawnText(hand_craft_title, .{ 1, 1, 1, 1 }, recipe_text, 16);
@@ -7155,7 +7156,7 @@ test "hand crafting retained command retries a dropped result without reopening 
     game.world_client = client;
     try HandCraftUITest.acquire(game, .tree_trunk);
     try HandCraftUITest.open(game);
-    try HandCraftUITest.click(game, 1, 2);
+    try HandCraftUITest.click(game, 1, 3);
     const pending = game.hand_craft_pending.?;
     // Lose only the notification, after authority has retained its bounded result.
     for (0..5000) |_| {
@@ -7210,7 +7211,7 @@ test "hand crafting failure and rejected cancel remain visible in the open dialo
     const limit = service.limits.pending_commands;
     service.limits.pending_commands = 0;
     service.requests.mutex.unlock(std.testing.io);
-    try HandCraftUITest.click(game, 0, 2);
+    try HandCraftUITest.click(game, 0, 3);
     try std.testing.expect(game.hand_craft_open and game.hand_craft_pending == null);
     try std.testing.expectEqualStrings(hand_craft_unavailable_message, game.hand_craft_error.?);
     HandCraftUITest.frame(game);
@@ -7219,7 +7220,7 @@ test "hand crafting failure and rejected cancel remain visible in the open dialo
     service.limits.pending_commands = limit;
     client.command_session_ready = false; // A distinct admission error, requiring session resync.
     service.requests.mutex.unlock(std.testing.io);
-    try HandCraftUITest.click(game, 1, 2);
+    try HandCraftUITest.click(game, 1, 3);
     try std.testing.expect(game.hand_craft_open and game.hand_craft_pending == null);
     HandCraftUITest.frame(game);
     try HandCraftUITest.expectDialogError();
@@ -7229,7 +7230,7 @@ test "hand crafting failure and rejected cancel remain visible in the open dialo
     service.requests.mutex.lockUncancelable(std.testing.io);
     client.command_session_ready = true;
     service.requests.mutex.unlock(std.testing.io);
-    try HandCraftUITest.click(game, 0, 2);
+    try HandCraftUITest.click(game, 0, 3);
     try std.testing.expectEqual(null, game.hand_craft_error);
     try HandCraftUITest.settle(game, true);
     const deadline = game.hand_craft_state.?.craft.?.deadline;
@@ -7271,7 +7272,7 @@ test "hand crafting predicted terrain and warehouse acquisitions wait for confir
         }
         try HandCraftUITest.open(game);
         try std.testing.expect(!game.handCraftInventoryReady());
-        try HandCraftUITest.click(game, 0, 2);
+        try HandCraftUITest.click(game, 0, 3);
         try std.testing.expect(game.hand_craft_open and game.hand_craft_pending == null);
         // Once an actual authority owns the matching item/revision, the same
         // open dialog enables recipes; delayed predicted input was never queued.
@@ -7286,7 +7287,7 @@ test "hand crafting predicted terrain and warehouse acquisitions wait for confir
         try HandCraftUITest.acquire(game, .tree_trunk);
         try std.testing.expect(game.handCraftInventoryReady());
         try std.testing.expectEqual(null, game.hand_craft_pending);
-        try HandCraftUITest.click(game, 0, 2);
+        try HandCraftUITest.click(game, 0, 3);
         try HandCraftUITest.settle(game, true);
         try std.testing.expect(!game.hand_craft_open);
     }
@@ -7347,7 +7348,7 @@ test "hand crafting completion clears an obsolete real E placement hold until a 
     game.world_client = try service.createClient();
     try HandCraftUITest.acquire(game, .tree_trunk);
     try HandCraftUITest.open(game);
-    try HandCraftUITest.click(game, 0, 2);
+    try HandCraftUITest.click(game, 0, 3);
     try HandCraftUITest.settle(game, true);
     handleKeyPress(game, .{ .key = .e, .mods = .{} });
     game.updateBlockTool();

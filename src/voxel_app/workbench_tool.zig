@@ -98,6 +98,7 @@ pub fn recipeLabel(recipe: production.RecipeId) [:0]const u8 {
         .plain_concrete => "Plain concrete",
         .pallets => "Pallets",
         .basket => "Basket",
+        .sapling => "Sapling",
     };
 }
 
@@ -112,6 +113,7 @@ pub fn materialLabel(material: BlockType) []const u8 {
         .plain_concrete => "Plain concrete",
         .pallet => "Pallet",
         .basket => "Basket",
+        .sapling => "Sapling",
         else => unreachable, // Only materials from the workbench recipe catalog can enter a buffer.
     };
 }

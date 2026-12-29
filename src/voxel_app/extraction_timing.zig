@@ -18,7 +18,7 @@ pub fn speedModifier(material: BlockType) ?f64 {
         .tree_trunk, .rebar, .country_road_solid, .country_road_adaptive, .custom, .pallet, .toolbox, .cement, .coal, .basket, .food_crate => 1,
         .limestone => 2.0 / 3.0,
         .stone, .reinforced_concrete, .plain_concrete, .metal_ore => 0.5,
-        .none, .packed_dirt, .deeprock, .living_trunk => null,
+        .none, .packed_dirt, .deeprock, .living_trunk, .sapling => null,
     };
 }
 
@@ -79,7 +79,7 @@ test "raw resource extraction uses configured timing and invalid sources stay fo
         try std.testing.expect(playerSeconds(material) != null);
         try std.testing.expectEqual(material, material.minedType().?);
     }
-    for ([_]BlockType{ .none, .packed_dirt, .deeprock }) |material| {
+    for ([_]BlockType{ .none, .packed_dirt, .deeprock, .sapling }) |material| {
         try std.testing.expectEqual(null, speedModifier(material));
         try std.testing.expectEqual(null, playerSeconds(material));
         try std.testing.expectEqual(null, npcSeconds(material));

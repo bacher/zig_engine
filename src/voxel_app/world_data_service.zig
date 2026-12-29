@@ -38554,6 +38554,13 @@ test "hand craft recipes retain input until the exact fractional world deadline 
         try std.testing.expectEqual(null, canceled.state.?.craft);
         const held: BlockOperation = .{ .block = .{ 11, 10, 48 }, .action = .{ .put = recipe.input() }, .player = .{ .id = 1, .expected_sequence = 0, .inventory_revision = revision } };
         try std.testing.expectEqual(.inventory_mismatch, try PersistenceFixture.operation(client, held));
+        if (recipe == .sapling) {
+            var placement = held;
+            placement.action = .{ .put = .sapling };
+            placement.player.?.inventory_revision = revision + 1;
+            try std.testing.expectEqual(.constraint_violation, try PersistenceFixture.operation(client, placement));
+            try std.testing.expectEqual(revision + 1, client.playerState().?.inventory_revision);
+        }
         // Retry returns the accepted old schedule, and never schedules another craft.
         const replay = try client.tryHandCraftCommand(submission.command, payload);
         try std.testing.expectEqual(.replayed, replay.disposition);
@@ -39305,6 +39312,73 @@ test "workbench commands handle manual food gating and preserve blocked output a
     try std.testing.expectEqual(rules.BlockType.toolbox, released.player_inventory.?.material.?);
     try std.testing.expectEqual(null, released.workbench.?.record.production.batch);
     try std.testing.expectEqualSlices(rules.BlockType, &@as([4]rules.BlockType, @splat(.plain_concrete)), released.workbench.?.record.production.output.items());
+}
+
+test "player sapling batch waits for output space and can be taken into the carried slot" {
+    var fixture: WarehouseAuthorityFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const geometry: workbench.Geometry = .{ .middle = .{ 30, 30, 113 }, .front = .north };
+    const identity = try WorkbenchTest.assemble(service, geometry);
+    const management = WorkbenchCommandTest.target(identity, geometry.middle);
+    const input = WorkbenchCommandTest.target(identity, geometry.input(service.layout));
+    const output_cell = geometry.output(service.layout);
+    const output = WorkbenchCommandTest.target(identity, output_cell);
+    const observer: workbench_commands.Actor = .{ .viewpoint = WarehouseAuthorityFixture.view(geometry.middle) };
+    var player = observer;
+    player.player_id = 1;
+    player.inventory_revision = 0;
+
+    service.setWorkbenchFood(.{ .limited = 49 });
+    try std.testing.expectEqual(.success, (try WorkbenchCommandTest.execute(&fixture, observer, .{ .select_recipe = .{ .target = management, .recipe = .sapling } })).status);
+    const entry = try service.activeWorkbench(identity);
+    var production = entry.record.production;
+    production.output = .{ .materials = @splat(.toolbox), .len = 4 };
+    service.commitWorkbenchProduction(entry, production);
+    try std.testing.expectEqual(.success, (try WorkbenchCommandTest.execute(&fixture, observer, .{ .transfer = .{ .target = input, .buffer = .input, .direction = .put, .material = .tree_trunk } })).status);
+    const started = try WorkbenchCommandTest.execute(&fixture, player, .{ .work_one_batch = management });
+    try std.testing.expectEqual(.success, started.status);
+    const batch = started.workbench.?.record.production.batch.?;
+    try std.testing.expectEqual(.player, batch.worker);
+    try std.testing.expectEqual(world_clock.Time{ .milliseconds = 10_000 }, batch.deadline);
+    try std.testing.expectEqualSlices(rules.BlockType, &.{}, entry.record.production.input.items());
+    try std.testing.expectEqual(@as(u64, 49), service.worker_state.workbench_food.limited);
+
+    try service.advanceTo(batch.deadline);
+    service.admitPendingClock();
+    service.processWorkbenchDeadlines();
+    try std.testing.expect(entry.record.production.batch.?.waiting_for_output);
+    try std.testing.expectEqual(@as(u8, 0), entry.record.production.output.count(.sapling));
+
+    const cleared = try WorkbenchCommandTest.execute(&fixture, observer, .{ .transfer = .{ .target = output, .buffer = .output, .direction = .take, .material = .toolbox } });
+    try std.testing.expectEqual(.success, cleared.status);
+    try std.testing.expectEqual(null, entry.record.production.batch);
+    try std.testing.expectEqualSlices(rules.BlockType, &.{ .toolbox, .toolbox, .toolbox, .sapling }, entry.record.production.output.items());
+    const top = WorkbenchCommandTest.target(identity, .{ output_cell[0], output_cell[1], output_cell[2] + 3 });
+    const taken = try WorkbenchCommandTest.execute(&fixture, player, .{ .transfer = .{ .target = top, .buffer = .output, .direction = .take, .material = .sapling } });
+    try std.testing.expectEqual(.success, taken.status);
+    try std.testing.expectEqual(@as(?rules.BlockType, .sapling), taken.player_inventory.?.material);
+    try std.testing.expectEqual(@as(u64, 1), taken.player_inventory.?.revision);
+    try std.testing.expectEqual(@as(u8, 0), entry.record.production.output.count(.sapling));
+
+    const warehouse_cell: [3]u32 = .{ 48, 30, 113 };
+    const storage_geometry = try fixture.base(warehouse_cell, .{ 1, 1 });
+    const storage_record = try service.worker_state.warehouses.register(service.allocator, storage_geometry, .sapling);
+    for ([_]@FieldType(warehouse_commands.Transfer, "direction"){ .put, .take }, 1..) |direction, revision| {
+        const payload: warehouse_commands.Payload = .{
+            .actor = .{ .player_id = 1, .inventory_revision = revision, .viewpoint = WarehouseAuthorityFixture.view(warehouse_cell) },
+            .action = .{ .transfer = .{ .identity = storage_record.identity, .aim_cell = warehouse_cell, .direction = direction, .material = .sapling } },
+        };
+        const command = fixture.client.nextExternalCommand();
+        _ = try fixture.client.tryWarehouseCommand(command, payload);
+        fixture.drainRequests();
+        const result = (try fixture.client.tryWarehouseCommand(command, payload)).outcome.?.warehouse;
+        try std.testing.expectEqual(.success, result.status);
+        try std.testing.expectEqual(@as(u16, if (direction == .put) 1 else 0), result.warehouse.?.stock);
+        try std.testing.expectEqual(@as(?rules.BlockType, if (direction == .put) null else .sapling), result.player_inventory.?.material);
+        try std.testing.expectEqual(revision + 1, result.player_inventory.?.revision);
+    }
 }
 
 test "workbench initial terrain and later changes publish across the wrapped seam under a one-snapshot budget" {
@@ -41386,6 +41460,57 @@ const AutomaticWorkbenchFreightTest = struct {
         try std.testing.expectEqual(world_clock.Time{ .milliseconds = deadline_ms }, batch.deadline);
     }
 };
+
+test "automatic workbench freight saves a paid sapling batch and delivers one sapling to matching stock" {
+    const T = AutomaticWorkbenchFreightTest;
+    const a = std.testing.allocator;
+    const f = try PersistenceFixture.initAutomatic(.{});
+    defer f.deinit();
+    f.service.setClockPaused(true);
+    const client = try f.service.createClient();
+    const destination = try T.A.warehouse(client, .{ 58, 82, 49 }, .sapling, .requesting);
+    const geometry: workbench.Geometry = .{ .middle = .{ 60, 60, 49 }, .front = .north };
+    const bench = try T.assemble(f, client, geometry);
+    const input: workbench_commands.Target = .{ .identity = bench.identity, .aim_cell = geometry.input(&f.layout) };
+    T.setFood(f.service, .{ .limited = 50 });
+    _ = try T.command(client, .{ .select_recipe = .{ .target = bench, .recipe = .sapling } });
+    _ = try T.command(client, .{ .transfer = .{ .target = input, .buffer = .input, .direction = .put, .material = .tree_trunk } });
+    f.service.setClockPaused(false);
+    try std.testing.expectEqual(@as(u64, 0), (try T.settledFood(f.service)).limited);
+    var started = try T.capture(f);
+    defer started.deinit(a);
+    const running = try T.record(f);
+    try T.expectBatch(running, .sapling, 0, 30_000);
+    try std.testing.expectEqualSlices(rules.BlockType, &.{.sapling}, running.production.batch.?.products.items());
+    try std.testing.expectEqual(@as(u8, 0), running.production.input.len);
+    try std.testing.expectEqual(@as(u32, 0), started.delivery_state.records.count());
+
+    try f.reopen();
+    try f.service.advanceTo(.{ .milliseconds = 30_000 });
+    var shipped = try T.capture(f);
+    defer shipped.deinit(a);
+    try std.testing.expectEqual(@as(u32, 1), shipped.delivery_state.records.count());
+    const cargo = shipped.delivery_state.records.get(1).?;
+    try std.testing.expectEqual(.outbound, cargo.intent.workbenchDirection().?);
+    try std.testing.expectEqual(bench.identity.id, cargo.intent.source.id);
+    try std.testing.expectEqual(destination.identity.id, cargo.intent.destination.id);
+    try std.testing.expectEqual(rules.BlockType.sapling, cargo.intent.material);
+    try std.testing.expectEqual(@as(u16, 1), cargo.cargo);
+    try std.testing.expectEqual(@as(u16, 1), shipped.records.get(destination.identity.id).?.incoming);
+    try std.testing.expectEqual(@as(u8, 0), (try T.record(f)).production.output.len);
+    const arrival = cargo.work.workbench_haul.arrival_ms;
+
+    try f.reopen();
+    try f.service.advanceTo(.{ .milliseconds = arrival });
+    var delivered = try T.capture(f);
+    defer delivered.deinit(a);
+    try std.testing.expectEqual(@as(u64, 1), delivered.delivery_state.retired_count);
+    const stored = delivered.records.get(destination.identity.id).?;
+    try std.testing.expectEqual(rules.BlockType.sapling, stored.material);
+    try std.testing.expectEqual(@as(u16, 1), stored.stock);
+    try std.testing.expectEqual(@as(u16, 0), stored.incoming);
+    try std.testing.expectEqual(@as(u32, 0), (try T.record(f)).production.outbound_count);
+}
 
 test "automatic workbench freight concrete orders one batch and ships four products on a restored departure schedule" {
     const T = AutomaticWorkbenchFreightTest;

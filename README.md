@@ -112,9 +112,9 @@ The logs collect in a pile at the root and, when there is room, on one adjacent 
 Aim at a log in the pile and hold extraction to take one log. Placed logs take three
 seconds to extract. [Tree lifecycle](specs/features/tree-lifecycle.md)
 
-Press Tab in ordinary player control to craft the carried block. A log offers one block of
-planks in 10 world seconds or one toolbox in 20. One block of planks makes one pallet or
-one toolbox in 10 world seconds, or one basket in 20. Recipes wait for a newly acquired
+Press Tab in ordinary player control to craft the carried block. A log makes one block of
+planks or one sapling in 10 world seconds, or one toolbox in 20. One block of planks makes
+one pallet or one toolbox in 10 world seconds, or one basket in 20. Recipes wait for a newly acquired
 block to be confirmed. Selecting a recipe closes the dialog. You can keep walking, looking
 around and using the input while the long bottom bar advances.
 Tab reopens the active craft with its remaining time and **Cancel**. Cancellation discards
@@ -172,9 +172,10 @@ demand allow. Each bench sends one block at a time with at least one world secon
 between departures across all destinations.
 The pallet recipe makes four pallets from one block of planks in 10 world seconds for the
 player or 30 for an NPC. The basket recipe makes one basket in the same time.
-One log makes one toolbox in 10 world seconds for the player or 30 for an NPC. One block of
-planks makes one toolbox in 5 world seconds for the player or 15 for an NPC. Each of these
-NPC batches costs 50 food.
+One log makes one toolbox or one sapling in 10 world seconds for the player or 30 for an NPC.
+One block of planks makes one toolbox in 5 world seconds for the player or 15 for an NPC. Each
+of these NPC batches costs 50 food. Carry saplings by hand or let workbenches deliver them
+to matching warehouses. Planting is planned for a later update.
 
 The menu shows the two base ranges, `Direct delivery: 50 m` and `Warehouse delivery: 100 m`,
 along with buffer contents, recipe quantities, duration, batch progress and output waits.

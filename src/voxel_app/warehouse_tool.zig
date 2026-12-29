@@ -6,7 +6,7 @@ const layout = @import("warehouse_layout.zig");
 const interaction = @import("player_interaction.zig");
 const BlockType = @import("engine").voxel_chunk.BlockType;
 pub const transfer_seconds = commands.transfer_seconds;
-pub const materials = [_]BlockType{ .dirt, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet, .metal_ore, .limestone, .clay, .coal, .toolbox, .cement, .plain_concrete, .basket, .food_crate };
+pub const materials = [_]BlockType{ .dirt, .sand, .snow, .crushed_stone, .tree_trunk, .planks, .rebar, .reinforced_concrete, .country_road_solid, .country_road_adaptive, .pallet, .metal_ore, .limestone, .clay, .coal, .toolbox, .cement, .plain_concrete, .basket, .food_crate, .sapling };
 pub const roles = [_]state.Role{ .normal, .requesting, .providing };
 pub const Tool = struct {
     pub const Dialog = union(enum) {
@@ -102,6 +102,7 @@ pub fn materialLabel(material: BlockType) [:0]const u8 {
         .plain_concrete => "Plain concrete",
         .basket => "Basket",
         .food_crate => "Food crate",
+        .sapling => "Sapling",
         else => unreachable,
     };
 }

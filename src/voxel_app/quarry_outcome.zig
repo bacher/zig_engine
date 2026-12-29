@@ -45,7 +45,7 @@ test "quarry outcomes retain mining conversions and source material duration" {
 }
 
 test "quarry outcomes reject living wood, no-item clearing, non-cargo yields, and immutable sources" {
-    for ([_]BlockType{ .living_trunk, .leaves, .water, .deeprock, .packed_dirt, .none, .food_crate }) |source| {
+    for ([_]BlockType{ .living_trunk, .leaves, .water, .deeprock, .packed_dirt, .none, .food_crate, .sapling }) |source| {
         try std.testing.expectEqual(null, forSource(source));
     }
 }
