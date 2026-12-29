@@ -102,12 +102,72 @@ pub const SunAngles = struct {
     }
 };
 
+pub const DiffuseModel = enum(u32) {
+    lambert = 0,
+    half_lambert = 1,
+    wrap = 2,
+    toon = 3,
+    smooth_toon = 4,
+};
+
+pub const ToonBands = enum(u32) {
+    two = 2,
+    three = 3,
+};
+
+pub const DirectionalDiffuse = struct {
+    model: DiffuseModel = .lambert,
+    /// 0 gives Lambert and 1 gives the full selected response.
+    strength: f32 = 1,
+    wrap: f32 = 0.35,
+    bands: ToonBands = .three,
+    lower_threshold: f32 = 0.3,
+    upper_threshold: f32 = 0.65,
+    /// Half-width of a Smooth Toon transition in N dot L units.
+    softness: f32 = 0.08,
+
+    pub const defaults: DirectionalDiffuse = .{};
+    pub const max_wrap: f32 = 1;
+    pub const min_threshold: f32 = 0.01;
+    pub const max_threshold: f32 = 0.99;
+    pub const min_band_gap: f32 = 0.01;
+    pub const max_softness: f32 = 0.25;
+
+    pub fn clamped(input: DirectionalDiffuse) DirectionalDiffuse {
+        var result = input;
+        result.strength = clampFinite(input.strength, defaults.strength, 0, 1);
+        result.wrap = clampFinite(input.wrap, defaults.wrap, 0, max_wrap);
+        result.lower_threshold = clampFinite(input.lower_threshold, defaults.lower_threshold, min_threshold, max_threshold);
+        result.upper_threshold = clampFinite(input.upper_threshold, defaults.upper_threshold, min_threshold, max_threshold);
+        if (result.bands == .three) {
+            result.lower_threshold = @min(result.lower_threshold, max_threshold - min_band_gap);
+            result.upper_threshold = @max(result.upper_threshold, result.lower_threshold + min_band_gap);
+        }
+        result.softness = clampFinite(input.softness, defaults.softness, 0, max_softness);
+        return result;
+    }
+
+    pub fn transitionHalfWidth(settings: DirectionalDiffuse) f32 {
+        // Keep the endpoints at full band values and preserve ordered transitions.
+        const limit = switch (settings.bands) {
+            .two => @min(settings.lower_threshold, 1 - settings.lower_threshold),
+            .three => @min(settings.lower_threshold, 1 - settings.upper_threshold, (settings.upper_threshold - settings.lower_threshold) * 0.5),
+        };
+        return @min(settings.softness, limit);
+    }
+
+    fn clampFinite(value: f32, default: f32, min: f32, max: f32) f32 {
+        return if (std.math.isFinite(value)) std.math.clamp(value, min, max) else default;
+    }
+};
+
 pub const DirectionalLightParams = struct {
     /// World-space direction in which sunlight travels.
     direction: zmath.Vec,
     /// Linear RGB. The fourth component is unused.
     color: [4]f32,
     intensity: f32,
+    diffuse: DirectionalDiffuse = .{},
 };
 
 pub const default_directional_light: DirectionalLightParams = light: {

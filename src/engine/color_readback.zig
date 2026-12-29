@@ -3,8 +3,11 @@ const std = @import("std");
 const zgpu = @import("zgpu");
 const wgpu = zgpu.wgpu;
 const zstbi = @import("zstbi");
+const zmath = @import("zmath");
+const light = @import("light.zig");
 const load = @import("load_texture.zig");
 const callbacks = @import("world_coordinate_readback.zig");
+const screen_quad = @import("pipelines/screen_quad_pipeline.zig");
 const GPU_FinalPassUniform = @import("bind_group_layouts/final_pass.zig").GPU_FinalPassUniform;
 const GPU_PostEffectShaderRuntimeSettings = @import("bind_group_layouts/_types.zig").GPU_PostEffectShaderRuntimeSettings;
 
@@ -83,16 +86,28 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
     defer sampler.release();
     const vs = zgpu.createWgslShaderModule(device, @embedFile("shaders/quad/vs.wgsl"), "final vertex");
     defer vs.release();
-    const fs = zgpu.createWgslShaderModule(device, @import("pipelines/screen_quad_pipeline.zig").fragment_source, "final fragment");
-    defer fs.release();
     const format = zgpu.GraphicsContext.swapchain_format;
-    const pipeline = device.createRenderPipeline(.{
-        .vertex = .{ .module = vs, .entry_point = "main" },
-        .fragment = &.{ .module = fs, .entry_point = "main", .target_count = 1, .targets = &.{.{ .format = format }} },
-    });
-    defer pipeline.release();
-    const layout = pipeline.getBindGroupLayout(0);
-    defer layout.release();
+    const Variant = enum { debug, release };
+    var pipelines: std.EnumArray(Variant, wgpu.RenderPipeline) = undefined;
+    var layouts: std.EnumArray(Variant, wgpu.BindGroupLayout) = undefined;
+    for (std.enums.values(Variant)) |variant| {
+        const source = switch (variant) {
+            .debug => screen_quad.fragment_source,
+            .release => screen_quad.release_fragment_source,
+        };
+        const fs = zgpu.createWgslShaderModule(device, source, "final fragment");
+        defer fs.release();
+        const pipeline = device.createRenderPipeline(.{
+            .vertex = .{ .module = vs, .entry_point = "main" },
+            .fragment = &.{ .module = fs, .entry_point = "main", .target_count = 1, .targets = &.{.{ .format = format }} },
+        });
+        pipelines.set(variant, pipeline);
+        layouts.set(variant, pipeline.getBindGroupLayout(0));
+    }
+    defer for (std.enums.values(Variant)) |variant| {
+        layouts.get(variant).release();
+        pipelines.get(variant).release();
+    };
     const output = device.createTexture(.{ .size = pixel_extent, .format = format, .usage = .{ .render_attachment = true, .copy_src = true } });
     defer output.release();
     const output_view = output.createView(.{});
@@ -103,8 +118,14 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
         settings: GPU_PostEffectShaderRuntimeSettings = .{ .ssao_enabled = false },
         exposure_ev: f32 = 0,
         ssao_strength: f32 = 1,
+        to_sun_z: f32 = 1,
+        diffuse: light.DirectionalDiffuse = .{},
+        variant: Variant = .debug,
         expected: Pixel,
     };
+    const direct: GPU_PostEffectShaderRuntimeSettings = .{ .ssao_blur_enabled = false, .lighting_view = .direct };
+    const toon: light.DirectionalDiffuse = .{ .model = .toon, .lower_threshold = 0.25, .upper_threshold = 0.7 };
+    const smooth_toon: light.DirectionalDiffuse = .{ .model = .smooth_toon, .lower_threshold = 0.25, .upper_threshold = 0.7, .softness = 0.1 };
     // Expected BGRA values from the hemisphere and diffuse equations followed
     // by the reference PBR Neutral curve and the sRGB transfer function.
     const probes = [_]Probe{
@@ -120,24 +141,45 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
         .{ .color_index = 4, .expected = .{ 184, 208, 254, 255 } },
         .{ .color_index = 4, .exposure_ev = 1, .expected = .{ 213, 226, 254, 255 } },
         .{ .exposure_ev = -1, .expected = .{ 140, 112, 93, 255 } },
-        .{ .color_index = 0, .normal_index = 0, .exposure_ev = 1, .expected = .{ 255, 10, 118, 102 } },
-        .{ .color_index = 0, .normal_index = 4, .expected = .{ 248, 76, 116, 102 } },
+        .{ .color_index = 0, .normal_index = 0, .exposure_ev = 1, .diffuse = smooth_toon, .expected = .{ 255, 10, 118, 102 } },
+        .{ .color_index = 0, .normal_index = 4, .diffuse = smooth_toon, .expected = .{ 248, 76, 116, 102 } },
         .{ .color_index = 0, .normal_index = 4, .exposure_ev = 1, .expected = .{ 252, 131, 152, 102 } },
         .{ .settings = .{ .ssao_blur_enabled = false }, .ssao_strength = 0.5, .expected = .{ 188, 156, 134, 255 } },
-        .{ .settings = .{ .ssao_blur_enabled = false, .lighting_view = .ambient_occlusion }, .ssao_strength = 0.5, .expected = .{ 191, 191, 191, 255 } },
+        .{ .settings = .{ .ssao_blur_enabled = false, .lighting_view = .ambient_occlusion }, .ssao_strength = 0.5, .diffuse = smooth_toon, .expected = .{ 191, 191, 191, 255 } },
         .{ .settings = .{ .ssao_enabled = false, .lighting_view = .ambient_occlusion }, .expected = .{ 255, 255, 255, 255 } },
-        .{ .settings = .{ .lighting_view = .albedo, .tone_mapper = .agx }, .exposure_ev = 2, .expected = .{ 179, 142, 118, 255 } },
-        .{ .settings = .{ .lighting_view = .normal }, .expected = .{ 255, 128, 128, 255 } },
+        .{ .settings = .{ .lighting_view = .albedo, .tone_mapper = .agx }, .exposure_ev = 2, .diffuse = smooth_toon, .expected = .{ 179, 142, 118, 255 } },
+        .{ .settings = .{ .lighting_view = .normal }, .diffuse = smooth_toon, .expected = .{ 255, 128, 128, 255 } },
         .{ .normal_index = 4, .settings = .{ .lighting_view = .normal }, .expected = .{ 0, 0, 0, 255 } },
-        .{ .color_index = 2, .settings = .{ .lighting_view = .shadow_visibility }, .expected = .{ 102, 102, 102, 255 } },
+        .{ .color_index = 2, .settings = .{ .lighting_view = .shadow_visibility }, .diffuse = smooth_toon, .expected = .{ 102, 102, 102, 255 } },
         .{ .color_index = 2, .settings = .{ .lighting_view = .direct }, .expected = .{ 87, 74, 63, 255 } },
         .{ .color_index = 3, .settings = .{ .lighting_view = .direct }, .expected = .{ 0, 0, 0, 255 } },
-        .{ .settings = .{ .ssao_blur_enabled = false, .lighting_view = .ambient }, .expected = .{ 92, 56, 22, 255 } },
+        .{ .settings = .{ .ssao_blur_enabled = false, .lighting_view = .ambient }, .diffuse = smooth_toon, .expected = .{ 92, 56, 22, 255 } },
         .{ .settings = .{ .ssao_blur_enabled = false, .lighting_view = .ambient }, .ssao_strength = 3, .expected = .{ 0, 0, 0, 255 } },
         .{ .settings = .{ .ssao_enabled = false, .tone_mapper = .agx }, .exposure_ev = 1, .expected = .{ 209, 194, 183, 255 } },
         .{ .settings = .{ .ssao_enabled = false, .tone_mapper = .aces }, .exposure_ev = 1, .expected = .{ 236, 225, 214, 255 } },
         .{ .color_index = 0, .normal_index = 0, .settings = .{ .tone_mapper = .aces }, .expected = .{ 255, 10, 118, 102 } },
         .{ .color_index = 0, .normal_index = 4, .settings = .{ .tone_mapper = .agx }, .expected = .{ 225, 100, 144, 102 } },
+
+        // The +Z normal makes to_sun_z approximately N dot L. CSM and AO
+        // samples stay independent of the toon thresholds and model blend.
+        .{ .settings = direct, .to_sun_z = -0.2, .expected = .{ 0, 0, 0, 255 } },
+        .{ .settings = direct, .to_sun_z = -0.2, .diffuse = .{ .model = .half_lambert }, .expected = .{ 45, 33, 22, 255 } },
+        .{ .settings = direct, .to_sun_z = -0.2, .diffuse = .{ .model = .wrap, .wrap = 0.5 }, .expected = .{ 53, 41, 30, 255 } },
+        .{ .settings = direct, .to_sun_z = 0.4, .diffuse = .{ .model = .wrap, .wrap = 0 }, .expected = .{ 87, 74, 63, 255 } },
+        .{ .settings = direct, .to_sun_z = 0.2, .diffuse = .{ .model = .half_lambert, .strength = 0.5 }, .expected = .{ 67, 55, 44, 255 } },
+        .{ .settings = direct, .to_sun_z = 0.15, .diffuse = toon, .expected = .{ 0, 0, 0, 255 } },
+        .{ .settings = direct, .to_sun_z = 0.4, .diffuse = toon, .expected = .{ 100, 87, 76, 255 } },
+        .{ .settings = direct, .to_sun_z = 0.85, .diffuse = toon, .expected = .{ 148, 132, 119, 255 } },
+        .{ .settings = direct, .to_sun_z = 0.4, .diffuse = .{ .model = .toon, .lower_threshold = 0.25, .bands = .two }, .expected = .{ 148, 132, 119, 255 } },
+        .{ .settings = direct, .to_sun_z = 0.26, .diffuse = smooth_toon, .expected = .{ 69, 56, 46, 255 } },
+        .{ .settings = direct, .to_sun_z = 0.71, .diffuse = smooth_toon, .expected = .{ 131, 116, 104, 255 } },
+        .{ .settings = direct, .to_sun_z = 0.21, .diffuse = .{ .model = .smooth_toon, .lower_threshold = 0.25, .softness = 0.1, .bands = .two }, .expected = .{ 57, 44, 34, 255 } },
+        .{ .settings = direct, .to_sun_z = 0.4, .diffuse = .{ .model = .smooth_toon, .lower_threshold = 0.25, .upper_threshold = 0.7, .softness = 0 }, .expected = .{ 100, 87, 76, 255 } },
+        .{ .color_index = 2, .settings = direct, .to_sun_z = 0.4, .diffuse = toon, .expected = .{ 53, 40, 30, 255 } },
+        .{ .color_index = 3, .settings = direct, .to_sun_z = 0.4, .diffuse = toon, .expected = .{ 0, 0, 0, 255 } },
+        .{ .variant = .release, .to_sun_z = 0.4, .diffuse = toon, .expected = .{ 169, 132, 106, 255 } },
+        .{ .variant = .release, .to_sun_z = 0.4, .diffuse = .{ .model = .toon, .strength = 0 }, .expected = .{ 163, 124, 98, 255 } },
+        .{ .variant = .release, .color_index = 2, .settings = .{ .ssao_blur_enabled = false }, .to_sun_z = 0.4, .diffuse = .{ .model = .wrap, .wrap = 0.5, .strength = 0.5 }, .expected = .{ 112, 81, 57, 255 } },
     };
     const frame_count = probes.len + 3 + faces.len;
     const bytes = frame_count * offset_alignment;
@@ -168,15 +210,17 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
     for (views, 0..) |view, i| {
         const offset = i * offset_alignment;
         const probe: Probe = if (i < probes.len) probes[i] else .{ .normal_index = 0, .expected = undefined };
-        const uniform: GPU_FinalPassUniform = .{
+        var uniform: GPU_FinalPassUniform = .{
             .settings = probe.settings,
             .exposure_ev = probe.exposure_ev,
             .ssao_strength = probe.ssao_strength,
-            .sun_color = .{ 1, 0.8, 0.6 },
-            .sun_intensity = 1.25,
-            .ambient_sky = .{ 0.4, 0.5, 0.6 },
-            .ambient_ground = .{ 0.2, 0.25, 0.3 },
         };
+        uniform.setLighting(zmath.identity(), .{
+            .direction = .{ -@sqrt(1 - probe.to_sun_z * probe.to_sun_z), 0, -probe.to_sun_z, 0 },
+            .color = .{ 1, 0.8, 0.6, 1 },
+            .intensity = 1.25,
+            .diffuse = probe.diffuse,
+        }, .{ .sky = .{ 0.4, 0.5, 0.6 }, .ground = .{ 0.2, 0.25, 0.3 } });
         gctx.queue.writeBuffer(uniforms, offset, GPU_FinalPassUniform, &.{uniform});
         const entries = [_]wgpu.BindGroupEntry{
             .{ .binding = 0, .texture_view = view, .size = 0 },
@@ -185,11 +229,11 @@ pub fn check(device: wgpu.Device, mapping: *callbacks.MapResponse) !void {
             .{ .binding = 3, .sampler = sampler, .size = 0 },
             .{ .binding = 4, .buffer = uniforms, .offset = offset, .size = @sizeOf(GPU_FinalPassUniform) },
         };
-        const bindings = device.createBindGroup(.{ .layout = layout, .entries = &entries, .entry_count = entries.len });
+        const bindings = device.createBindGroup(.{ .layout = layouts.get(probe.variant), .entries = &entries, .entry_count = entries.len });
         defer bindings.release();
         const pass = encoder.beginRenderPass(.{ .color_attachment_count = 1, .color_attachments = &.{.{ .view = output_view, .load_op = .clear, .store_op = .store }} });
         defer pass.release();
-        pass.setPipeline(pipeline);
+        pass.setPipeline(pipelines.get(probe.variant));
         pass.setBindGroup(0, bindings, null);
         pass.draw(6, 1, 0, 0);
         pass.end();

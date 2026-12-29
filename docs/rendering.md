@@ -428,8 +428,20 @@ SSAO uses a 16-sample kernel and a repeated 4-by-4 noise pattern. Depth is recon
 The final pass interpolates from ground to sky irradiance using `0.5 + 0.5 * dot(N, up)`. The world Z-up vector and sun direction are transformed by the same camera rotation as the geometry normals. Lighting in view space stays tied to world orientation when the camera moves.
 
 ```text
-scene_rgb = albedo * (hemisphere_ambient * AO + max(dot(N, L), 0) * sun_color * sun_intensity * shadow_visibility)
+scene_rgb = albedo * (hemisphere_ambient * AO + diffuse_response * sun_color * sun_intensity * shadow_visibility)
 ```
+
+`scene.directional_light.?.params.diffuse` selects the directional diffuse response in both debug and production builds. Let `d = dot(N, L)` and `saturate(x) = clamp(x, 0, 1)`.
+
+| Model | Angular response |
+| --- | --- |
+| Lambert (default) | `max(d, 0)` |
+| Half-Lambert | `saturate(0.5 * d + 0.5)^2` |
+| Wrap | `saturate((d + wrap) / (1 + wrap))` |
+| Toon | Steps at the selected thresholds. Two bands use levels 0 and 1. Three use levels 0, 0.5, and 1. |
+| Smooth Toon | The same thresholds and levels with a `smoothstep` transition around each threshold. Zero softness gives hard steps. |
+
+Model strength blends the Lambert and selected responses before applying sun color, intensity, and CSM visibility. Strength 0 gives Lambert and 1 gives the full selected response. Toon thresholds apply to `max(d, 0)`. Wrap defaults to 0.35 in a range of 0–1. Toon defaults to three bands with thresholds at 0.30 and 0.65. Thresholds stay within 0.01–0.99 and at least 0.01 apart. Softness is the transition half-width, defaults to 0.08, and ranges from 0–0.25. The renderer limits the effective width to fit within the ends of the angular range and between the thresholds. Hemispheric ambient continues to receive its own SSAO factor.
 
 The final pass evaluates lighting, exposure, and tone mapping in `f32` and writes directly to the SDR swapchain. `engine.exposure_ev` defaults to zero and scales scene RGB by `2^EV` before tone mapping. Skies and window boxes share scene exposure and tone mapping and preserve source alpha. Debug geometry and clear colors go directly through sRGB encoding. Lit geometry writes opaque display alpha. [Khronos PBR Neutral reference](https://github.com/KhronosGroup/ToneMapping/blob/main/PBR_Neutral/pbrNeutral.glsl)
 
@@ -439,7 +451,7 @@ The optional weighted 3-by-3 blur filters the SSAO result. Strength scales the d
 
 Debug builds show a separate **Lighting** window alongside **Debug** when GUI rendering is enabled. Lighting starts collapsed. F3 releases the cursor for diagnostics. Drag either title bar to move the window and click its triangle to expand or collapse it. ImGui keeps each window's position and collapse state for the current session. The Lighting controls scroll when there is limited space below the title bar. Debug continues to show frame statistics.
 
-Lighting controls edit the active scene and take effect on the next rendered frame. Sun azimuth runs from −180° to 180°, measured from world +X toward +Y in the direction of the sun. Elevation is limited to 1°–89° to keep the shadow view clear of the horizon and zenith. The edited direction drives both the cascade fit and diffuse lighting. Color controls use sRGB swatches, which are converted to linear RGB for shading. The sky and ground each have an intensity multiplier. The panel also controls SSAO enablement, blur and strength, and exposure in EV. Reset restores the shared sun and hemisphere defaults, SSAO settings, zero exposure, the Final view, and the Khronos PBR Neutral mapper.
+Lighting controls edit the active scene and take effect on the next rendered frame. Sun azimuth runs from −180° to 180°, measured from world +X toward +Y in the direction of the sun. Elevation is limited to 1°–89° to keep the shadow view clear of the horizon and zenith. The edited direction drives both the cascade fit and diffuse lighting. Diffuse model and its controls appear in the Sun section. Color controls use sRGB swatches, which are converted to linear RGB for shading. The sky and ground each have an intensity multiplier. The panel also controls SSAO enablement, blur and strength, and exposure in EV. Reset restores Lambert and the diffuse controls, the shared sun and hemisphere defaults, SSAO settings, zero exposure, the Final view, and the Khronos PBR Neutral mapper.
 
 | View | Output |
 | --- | --- |
@@ -448,7 +460,7 @@ Lighting controls edit the active scene and take effect on the next rendered fra
 | View-space normals | Lit surface normals mapped from [−1, 1] to [0, 1] per channel. |
 | CSM visibility | Directional shadow visibility from G-buffer alpha, displayed as grayscale. |
 | SSAO | The ambient visibility factor after the blur and strength settings, displayed as grayscale. |
-| Direct lighting | The sun contribution with diffuse angle and shadowing, after exposure and tone mapping. |
+| Direct lighting | The sun contribution with the selected diffuse response and shadowing, after exposure and tone mapping. |
 | Ambient lighting | The hemisphere contribution with SSAO, after exposure and tone mapping. |
 
 Unlit surfaces appear black in the normal, CSM, direct, and ambient views. Albedo and visibility views bypass exposure and tone mapping. The two comparison tone mappers are Benjamin Wrensch's fit of Troy Sobotka's AgX and Krzysztof Narkowicz's fit of the ACES RRT + ODT curve. The final pass converts the AgX fit's gamma-2.2 result to linear RGB before applying the common sRGB output transfer function. [AgX approximation](https://iolite-engine.com/blog_posts/minimal_agx_implementation) · [ACES approximation](https://knarkowicz.wordpress.com/2016/01/06/aces-filmic-tone-mapping-curve/)
@@ -468,13 +480,14 @@ Frame statistics include candidate object count, uploaded instance-range size, v
 ## Sources and verification
 
 - [`engine.zig`](../src/engine/engine.zig): `draw`, `drawGameObject`, `drawGameObjectToShadowMap`, transform adjustment, and resize handling.
-- [`light.zig`](../src/engine/light.zig): cascade fitting and camera-relative origins.
-- [`lighting_tests.zig`](../src/engine/lighting_tests.zig): single-light setup, angle limits and shared cascade/lighting direction, hemisphere intensity, and reset behavior.
+- [`light.zig`](../src/engine/light.zig): directional diffuse settings, cascade fitting, and camera-relative origins.
+- [`lighting_tests.zig`](../src/engine/lighting_tests.zig): single-light setup, angle limits and shared cascade/lighting direction, hemisphere intensity, diffuse parameter bounds and shader uniform values, and reset behavior.
 - [`zgui_utils.zig`](../src/engine/zgui_utils.zig): headless ImGui drag, collapse, and reset clicks using a 1280×820 logical display at 2× framebuffer density.
 - [`pipelines.zig`](../src/engine/pipelines.zig), [`pipelines/`](../src/engine/pipelines), and [`bind_group_layouts/`](../src/engine/bind_group_layouts): pipeline and binding configuration.
 - [`shaders/basic/`](../src/engine/shaders/basic), [`shaders/voxel/`](../src/engine/shaders/voxel), [`shaders/shadow_map/`](../src/engine/shaders/shadow_map), and [`shaders/quad/`](../src/engine/shaders/quad): vertex generation, shadow comparisons, and post-processing.
 - [`render_coordinates_tests.zig`](../src/engine/render_coordinates_tests.zig): agreement of camera/shadow projections and translation invariance across all cascades.
 - [`world_shader_tests.zig`](../src/engine/world_shader_tests.zig), [`world_coordinate_readback.zig`](../src/engine/world_coordinate_readback.zig): headless production-pipeline validation, cache lifetimes, and numerical GPU/CPU coordinate comparison through compute/readback.
+- [`color_readback.zig`](../src/engine/color_readback.zig): SDR readback of all diffuse curves, two- and three-band transitions, Lambert blending, independent CSM and SSAO, and release composite output.
 - [`material_readback.zig`](../src/engine/material_readback.zig): production WGSL color/UV readback with a transparent atlas sample, checking opaque water/leaves, the steppe top tint, and frozen top/soil UVs.
 - [`world_engine_glue.zig`](../src/voxel_app/world_engine_glue.zig), [`persistence/format.zig`](../src/voxel_app/persistence/format.zig): climate appearance selection without changing saved materials, and rejection of render-only IDs from saved blocks and inventories.
 - [`voxel_tests.zig`](../src/engine/voxel_tests.zig): face/upload data and allocator behavior without creating a GPU device.
