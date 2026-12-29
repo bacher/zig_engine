@@ -16983,6 +16983,10 @@ pub const TreePlayerFixture = if (@import("builtin").is_test) struct {
         try (TreeChunkSaveTest{ .action = .seed }).invoke(service);
     }
 
+    pub fn createWithOneCommandSlot(layout: *const WorldLayout) !*WorldDataService {
+        return WorldDataService.createConfigured(std.testing.io, std.testing.allocator, layout, .flat, null, .{ .pending_commands = 1 }, .controlled, .manual_fixture, false);
+    }
+
     pub fn seedYoung(service: *WorldDataService) !void {
         try (TreeChunkSaveTest{ .action = .seed_floor }).invoke(service);
         try (TreeChunkSaveTest{ .action = .seed_young }).invoke(service);

@@ -21,8 +21,8 @@ pub const Payload = struct {
 
     action: Action,
     viewpoint: [3]f64,
-    /// A cut can finish in the same frame as movement. Preserve that body
-    /// position across authority waits, including for an attached spectator.
+    /// Sample at the admission attempt and preserve the accepted position
+    /// across authority waits, including for an attached spectator.
     body_position: ?BodyPosition = null,
     /// A spectator may fell a tree. A take always requires an authoritative hand.
     player: ?struct { id: u64, inventory_revision: u64 } = null,

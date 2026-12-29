@@ -2913,8 +2913,14 @@ const Game = struct {
         }
         const pending = game.block_interaction.pending orelse return;
         if (pending.request_id != null) return;
-        const action = pending.tree_action orelse return;
+        var action = pending.tree_action orelse return;
+        // Movement continues while admission is busy. Refresh only the body
+        // witness, then freeze it with the original aimed hit on admission.
+        if (action.action == .fell) if (game.player) |body| {
+            action.body_position = .{ .player_id = game.player_id, .feet = body.position };
+        };
         const submission = client.trySubmitTreeAction(action) catch return;
+        game.block_interaction.pending.?.tree_action = action;
         game.block_interaction.markSubmitted(submission.request_id);
     }
 
@@ -3621,14 +3627,9 @@ const Game = struct {
 
     fn queueTreeAction(game: *Game, action: tree_commands.Action, inventory_revision: ?u64) void {
         const position = game.engine.active_scene.?.camera.position;
-        const body_position: ?tree_commands.Payload.BodyPosition = if (action == .fell) (if (game.player) |body| .{
-            .player_id = game.player_id,
-            .feet = body.position,
-        } else null) else null;
         game.block_interaction.queueTreeAction(.{
             .action = action,
             .viewpoint = .{ position[0], position[1], position[2] },
-            .body_position = body_position,
             .player = if (inventory_revision) |revision| .{ .id = game.player_id, .inventory_revision = revision } else null,
         });
         game.clearBlockFocus();
@@ -14147,10 +14148,10 @@ test "Game fells a reachable seam branch after ten seconds and takes one packed 
     try std.testing.expectEqual(.living_trunk, world.physicalBlock(branch).?);
     fixture.engine.frame_delta = 0.001;
     game.updateBlockTool();
+    game.flushBlockOperations();
     const cut_body = game.block_interaction.pending.?.tree_action.?.body_position.?;
     try std.testing.expectEqualDeep(@as([3]f64, game.player.?.position), cut_body.feet);
     try std.testing.expectEqual(game.player_id, cut_body.player_id);
-    game.flushBlockOperations();
     try std.testing.expectEqual(sequence + 1, client.nextExternalCommand().sequence);
     try std.testing.expectEqual(null, game.heldMaterial());
     try std.testing.expectEqual(.living_trunk, world.physicalBlock(branch).?);
@@ -14198,6 +14199,80 @@ test "Game fells a reachable seam branch after ten seconds and takes one packed 
     try std.testing.expectEqual(take_sequence + 1, client.nextExternalCommand().sequence);
     try std.testing.expectEqual(.tree_trunk, game.heldMaterial().?);
     try std.testing.expectEqual(8, world.logPilesInChunk(layout.encodeChunkCoords(root_coords))[0].stock);
+}
+
+test "Game refreshes cut clearance when the player steps onto the only spare pallet while admission is busy" {
+    const T = world_data_service.TreePlayerFixture;
+    const layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
+    const service = try T.createWithOneCommandSlot(&layout);
+    defer service.destroy();
+    try T.seed(service);
+    var fixture: StreamingTest = .{};
+    fixture.initWithLayout(&layout);
+    defer fixture.deinit();
+    const game = &fixture.game;
+    const client = try service.createClient();
+    game.world_client = client;
+
+    const root = T.tree.descriptor.root;
+    const coords, _ = world_module.splitBlockCoords(root);
+    const viewpoint = RegionalConstructionGameTest.view(&layout, root) - Position{ 0, 2, 0 };
+    fixture.camera.updatePosition(viewpoint);
+    game.player = PlayerController.init(game.allocator, viewpoint - Position{ 0, 0, 1.6 });
+    game.checkpoint();
+    const token = client.requestChunks(.{ coords[0], coords[1] }, coords[2], coords[2] + 1);
+    try fixture.subscribe(coords, token, .blocks);
+    try fixture.waitAndApplyPackages();
+    try std.testing.expectEqualDeep(root, game.blockHitInReach().?.living_trunk.?.hit);
+
+    // Retain the only command slot until the other client consumes its reply.
+    const blocker = try service.createClient();
+    const blocked_by = try blocker.trySubmitOperation(.{ .block = .{ 12, 12, 90 }, .action = .remove });
+    handleKeyPress(game, .{ .key = .e, .mods = .{} });
+    game.updateBlockTool();
+    fixture.engine.frame_delta = @import("extraction_timing.zig").player_felling_seconds;
+    game.updateBlockTool();
+    game.flushBlockOperations();
+    try std.testing.expectEqual(null, game.block_interaction.pending.?.request_id);
+
+    // The checkpoint can advance while this completed cut is still local.
+    const west: [3]u32 = .{ layout.size_in_blocks[0] - 1, root[1], root[2] };
+    const feet = RegionalConstructionGameTest.view(&layout, west) - Position{ 0, 0, 0.5 };
+    game.player.?.position = feet;
+    fixture.camera.updatePosition(.{ 0, 0, 100 });
+    game.checkpoint();
+    var replies: std.ArrayList(ChunkResponse) = .empty;
+    defer replies.deinit(std.testing.allocator);
+    for (0..5000) |_| {
+        blocker.takeResponses(&replies);
+        defer {
+            for (replies.items) |response| response.deinit(std.testing.allocator);
+            replies.clearRetainingCapacity();
+        }
+        for (replies.items) |response| {
+            if (response.operation) |result| {
+                if (result.request_id == blocked_by) break;
+            }
+        } else {
+            try std.Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
+            continue;
+        }
+        break;
+    } else return error.TestBlockReconciliationTimeout;
+
+    game.flushBlockOperations();
+    try std.testing.expect(game.block_interaction.pending.?.request_id != null);
+    const admitted = game.block_interaction.pending.?.tree_action.?;
+    try std.testing.expectEqualDeep(@as([3]f64, feet), admitted.body_position.?.feet);
+    try std.testing.expectEqualDeep(@as([3]f64, viewpoint), admitted.viewpoint);
+    try std.testing.expectEqualDeep(root, admitted.action.fell.hit);
+    try fixture.waitForBlockReconciliation();
+    const world = &game.world.?;
+    try std.testing.expectEqual(.none, world.physicalBlock(root).?);
+    const pile = world.logPilesInChunk(layout.encodeChunkCoords(coords))[0];
+    try std.testing.expectEqual(6, pile.stock);
+    try std.testing.expectEqual(null, pile.neighbor);
+    try std.testing.expectEqual(null, game.heldMaterial());
 }
 
 test "Game spectator shortcut fells a young tree without a hold or inventory transfer" {
