@@ -2497,6 +2497,7 @@ test "warehouse haul canonical route validation cost at 100000 live jobs" {
 test {
     _ = @import("warehouse_recognition.zig");
     _ = @import("warehouse_claims.zig");
+    _ = @import("log_pile_tests.zig");
     _ = @import("persistence/warehouses.zig");
 }
 
