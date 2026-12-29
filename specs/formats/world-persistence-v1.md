@@ -91,8 +91,11 @@ and paid batches, warehouse stock and freight cargo. These records store the ID 
 their existing one-byte material fields.
 
 Validate material membership before publishing a typed chunk. Accepted raw IDs are
-0–6, 8–20, 23–28, 30 (living trunk), and 255 (custom cell). Living trunks and
-leaves require matching tree metadata. ID 9 is the ordinary log material. Raw and RLE decoding must yield exactly 32,768 bytes
+0–6, 8–20, 23–28, 30 (living trunk), 31 (planted sapling), and 255 (custom cell).
+Living trunks, saplings and leaves require matching tree metadata. The chunk use
+of ID 31 requires a sapling descriptor with a nonzero planted lifetime. Material
+ID 31 remains available as a carried or stored item. ID 9 is the ordinary log material.
+Raw and RLE decoding must yield exactly 32,768 bytes
 including implicit trailing air, then metadata validation scans every material byte.
 Checksums and version compatibility do not replace material membership validation.
 
@@ -461,6 +464,30 @@ root height (u8), remaining stock (u8), and next dispatch time (u64 milliseconds
 Rows use increasing lifetime IDs below the next ID. Retain the next ID after the
 last pile is emptied. Clock-only commits retain this section when present.
 [Log pile codec](../../src/voxel_app/persistence/log_piles.zig)
+
+The tree growth section uses kind 2, version 1. Format-30 saves without this
+section start with an empty growth schedule and next planted lifetime 1.
+The payload begins with the tree catalog version (u16), next planted lifetime
+(u64) and active record count (u32). Each record is 36 bytes.
+
+| Field, in order | Encoding |
+| --- | --- |
+| Planted lifetime | u64 |
+| Canonical root | [3]u32 |
+| Current stage | u8, 0 sapling or 1 young |
+| Adult shape ID | u8, catalog adult IDs |
+| Quarter-turns shared by both stages and adult | u8, 0–3 |
+| Waiting for a dependency | u8, 0 or 1 |
+| Next transition deadline | u64 world milliseconds, u32 sub-millisecond nanoseconds |
+
+Rows use increasing nonzero lifetimes below the next lifetime and unique roots.
+Every planted chunk record must also have a lifetime below the next lifetime
+in the same snapshot. The worker validates each scheduled stage against its saved root chunk. A
+waiting row keeps its elapsed deadline and gets one eligibility check after
+reopen to derive its current dependency. Keep the next planted lifetime even
+after the last timer retires. Clock-only commits retain the growth section, and
+WAL validation rejects a decreased next lifetime.
+[Tree growth codec](../../src/voxel_app/persistence/tree_growth.zig)
 
 Each player record has this layout:
 

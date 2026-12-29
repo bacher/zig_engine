@@ -9,6 +9,7 @@ const deferred_work = @import("../deferred_world_work.zig");
 const workbench_records = @import("workbenches.zig");
 const gatherer_records = @import("gatherers.zig");
 const pile_records = @import("log_piles.zig");
+const growth_records = @import("tree_growth.zig");
 pub const warehouse_records = @import("warehouses.zig");
 pub const zone_records = @import("extraction_zones.zig");
 pub const Uuid = [16]u8;
@@ -38,6 +39,7 @@ fn validateGlobalSimulation(simulation: format.GlobalSimulation, dimensions: [3]
         previous_id = record.id;
     }
     if (simulation.piles.records.len != 0) try pile_records.validate(simulation.piles, try zoneWorldSize(dimensions), time);
+    if (simulation.growth.records.len != 0) try growth_records.validate(simulation.growth, try zoneWorldSize(dimensions), time);
 }
 
 pub const Limits = struct { max_chunks: usize = 1_000_000, max_segments: usize = 128, max_players_bytes: usize = 16 * 1024 * 1024, max_tree_global_bytes: usize = 64 * 1024 * 1024, max_pending_work: usize = 4096, blueprints: blueprint_records.Limits = .{}, warehouses: warehouse_records.Limits = .{}, zones: zone_records.Limits = .{} };
@@ -48,6 +50,8 @@ const Segment = struct { name: [:0]u8, file: io.File, header: [120]u8, predecess
 pub const Phase = enum { ready, appending, committing, repair_required };
 const Transaction = struct {
     sequence: u64,
+    captured_tick: food.Tick,
+    next_tree_lifetime: u64,
     global: []u8,
     players: []u8,
     player_count: u64,
@@ -111,7 +115,7 @@ pub const Store = struct {
         const desc = try format.decodeDescriptor(initial.descriptor);
         const codec: format.ChunkCodec = .{ .dimensions = desc.dimensions };
         if (!validSnapshotGlobalSize(initial.global.len, limits)) return error.Capacity;
-        _ = try validateGlobal(initial.global, desc.dimensions);
+        const simulation = try validateGlobal(initial.global, desc.dimensions);
         const captured_tick: food.Tick = .at(try format.decodeGlobal(initial.global));
         try format.validatePlayersAt(initial.players, initial.player_count, captured_tick);
         if (initial.players.len > limits.max_players_bytes) return error.Capacity;
@@ -143,7 +147,7 @@ pub const Store = struct {
         if (initial.chunks.len > limits.max_chunks) return error.Capacity;
         var last_id: ?u32 = null;
         for (initial.chunks) |bytes| {
-            _ = try codec.validateAt(initial.world_uuid, bytes, captured_tick);
+            _ = try codec.validateSnapshot(initial.world_uuid, bytes, captured_tick, simulation.growth.next_id);
             const id = get(u32, bytes, 4);
             if (last_id != null and id <= last_id.?) return error.Corruption;
             last_id = id;
@@ -181,7 +185,7 @@ pub const Store = struct {
         var source_offset: u64 = 0;
         for (initial.chunks) |bytes| {
             try source.write(bytes, source_offset);
-            const expiry = try codec.validateAt(initial.world_uuid, bytes, captured_tick);
+            const expiry = try codec.validateSnapshot(initial.world_uuid, bytes, captured_tick, simulation.growth.next_id);
             try self.index.put(get(u32, bytes, 4), .{ .file = source, .offset = source_offset, .length = @intCast(bytes.len), .revision = get(u64, bytes, 8), .food_expiry = expiry });
             source_offset = try add(source_offset, bytes.len);
         }
@@ -258,7 +262,7 @@ pub const Store = struct {
         const desc = try format.decodeDescriptor(descriptor);
         const global = try readAlloc(a, base, 120 + descriptor_len, global_len);
         errdefer if (!owned) a.free(global);
-        _ = try validateGlobal(global, desc.dimensions);
+        const simulation = try validateGlobal(global, desc.dimensions);
         const players = try readAlloc(a, base, player_start, player_len);
         errdefer if (!owned) a.free(players);
         const captured_tick: food.Tick = .at(try format.decodeGlobal(global));
@@ -310,7 +314,7 @@ pub const Store = struct {
             if (previous != null and id <= previous.?) return error.Corruption;
             if (get(u64, &entry, 4) != cursor) return error.Corruption;
             var expiry: ?food.Time = null;
-            const encoded = try self.record(base, cursor, size - 32, captured_tick, &expiry);
+            const encoded = try self.record(base, cursor, size - 32, captured_tick, simulation.growth.next_id, &expiry);
             defer a.free(encoded);
             if (get(u32, encoded, 4) != id) return error.Corruption;
             if (self.sequence == 0) anchor.update(encoded);
@@ -433,7 +437,11 @@ pub const Store = struct {
         if (!validSnapshotGlobalSize(snapshot.len, self.limits)) return error.Capacity;
         const simulation = try format.globalSimulation(snapshot);
         try validateGlobalSimulation(simulation, self.dimensions, time);
-        if (!retain and simulation.piles.next_id < (try format.globalSimulation(self.global)).piles.next_id) return error.InvalidPileLifetime;
+        if (!retain) {
+            const prior = try format.globalSimulation(self.global);
+            if (simulation.piles.next_id < prior.piles.next_id) return error.InvalidPileLifetime;
+            if (simulation.growth.next_id < prior.growth.next_id) return error.InvalidTreeLifetime;
+        }
         try format.validatePlayersAt(players, player_count, .at(time));
         try deferred_work.validate(pending_work, self.dimensions, self.limits.max_pending_work);
         if (warehouses) |replacement| {
@@ -464,7 +472,7 @@ pub const Store = struct {
         errdefer if (self.transaction == null) if (warehouse_copy) |bytes| self.allocator.free(bytes);
         var zone_prepared = if (zones) |bytes| try self.zones.prepare(bytes, try zoneWorldSize(self.dimensions), self.limits.zones) else null;
         errdefer if (self.transaction == null) if (zone_prepared) |*prepared_zones| prepared_zones.deinit();
-        var tx: Transaction = .{ .sequence = sequence, .global = global, .players = p, .player_count = player_count, .expected = changed_count, .start = s.end, .cursor = s.end, .hash = hasher("ZGW-WALTX-1\x00"), .chunks = std.AutoHashMap(u32, Location).init(self.allocator), .blueprint_changes = prepared, .pending_work = work, .warehouses = warehouse_copy, .zones = zone_prepared };
+        var tx: Transaction = .{ .sequence = sequence, .captured_tick = .at(time), .next_tree_lifetime = simulation.growth.next_id, .global = global, .players = p, .player_count = player_count, .expected = changed_count, .start = s.end, .cursor = s.end, .hash = hasher("ZGW-WALTX-1\x00"), .chunks = std.AutoHashMap(u32, Location).init(self.allocator), .blueprint_changes = prepared, .pending_work = work, .warehouses = warehouse_copy, .zones = zone_prepared };
         tx.hash.update(&s.header);
         var header: [84]u8 = @splat(0);
         @memcpy(header[0..8], "ZGTXBEG1");
@@ -501,7 +509,7 @@ pub const Store = struct {
     pub fn appendChunk(self: *Store, bytes: []const u8) !void {
         if (self.phase != .appending) return error.WriterBusy;
         const tx = &self.transaction.?;
-        const expiry = try self.chunkCodec().validateAt(self.world_uuid, bytes, .at(try format.decodeGlobal(tx.global)));
+        const expiry = try self.chunkCodec().validateSnapshot(self.world_uuid, bytes, tx.captured_tick, tx.next_tree_lifetime);
         if (tx.count >= tx.expected) return error.Corruption;
         const id = get(u32, bytes, 4);
         if (tx.chunks.contains(id)) return error.Corruption;
@@ -773,7 +781,7 @@ pub const Store = struct {
         const location = self.index.get(id) orelse return null;
         return if (location.file.fd == self.base.fd) location.revision else null;
     }
-    fn record(self: *Store, file: io.File, offset: u64, end: u64, captured_tick: food.Tick, expiry: *?food.Time) ![]u8 {
+    fn record(self: *Store, file: io.File, offset: u64, end: u64, captured_tick: food.Tick, next_tree_lifetime: u64, expiry: *?food.Time) ![]u8 {
         if (offset > end or end - offset < 4) return error.UnexpectedEof;
         var prefix: [4]u8 = undefined;
         try file.read(&prefix, offset);
@@ -783,7 +791,7 @@ pub const Store = struct {
         if (length > end - offset) return error.UnexpectedEof;
         const bytes = try readAlloc(self.allocator, file, offset, length);
         errdefer self.allocator.free(bytes);
-        expiry.* = try codec.validateAt(self.world_uuid, bytes, captured_tick);
+        expiry.* = try codec.validateSnapshot(self.world_uuid, bytes, captured_tick, next_tree_lifetime);
         return bytes;
     }
     fn recover(self: *Store) !void {
@@ -855,7 +863,9 @@ pub const Store = struct {
         }
         var cursor: u64 = 120;
         var previous = segment.predecessor;
-        var next_pile_id = if (apply) (try format.globalSimulation(self.global)).piles.next_id else 1;
+        const prior = if (apply) try format.globalSimulation(self.global) else format.GlobalSimulation{};
+        var next_pile_id = prior.piles.next_id;
+        var next_tree_id = prior.growth.next_id;
         segment.end = 120;
         segment.final = segment.predecessor;
         segment.tail = false;
@@ -998,7 +1008,7 @@ pub const Store = struct {
             while (n < count) : (n += 1) {
                 try self.checkpoint();
                 var expiry: ?food.Time = null;
-                const bytes = self.record(file, cursor, size, captured_tick, &expiry) catch |err| switch (err) {
+                const bytes = self.record(file, cursor, size, captured_tick, simulation.growth.next_id, &expiry) catch |err| switch (err) {
                     error.UnexpectedEof => {
                         segment.tail = true;
                         break;
@@ -1037,6 +1047,8 @@ pub const Store = struct {
             if (!std.mem.eql(u8, &digest, footer[24..56])) return error.Corruption;
             if (simulation.piles.next_id < next_pile_id) return error.InvalidPileLifetime;
             next_pile_id = simulation.piles.next_id;
+            if (simulation.growth.next_id < next_tree_id) return error.InvalidTreeLifetime;
+            next_tree_id = simulation.growth.next_id;
             cursor = try add(cursor, 56);
             previous = .{ .sequence = sequence, .digest = digest };
             if (apply) {
@@ -1181,11 +1193,12 @@ pub const Store = struct {
         try output.write(zone_bytes, zone_start + 8);
         var cursor = chunk_start;
         const captured_tick: food.Tick = .at(try format.decodeGlobal(self.global));
+        const simulation = try format.globalSimulation(self.global);
         for (ids, 0..) |id, i| {
             try self.checkpoint();
             const location = self.index.get(id).?;
             var expiry: ?food.Time = null;
-            const bytes = try self.record(location.file, location.offset, try location.file.size(), captured_tick, &expiry);
+            const bytes = try self.record(location.file, location.offset, try location.file.size(), captured_tick, simulation.growth.next_id, &expiry);
             defer self.allocator.free(bytes);
             if (get(u32, bytes, 4) != id or get(u64, bytes, 8) != location.revision or bytes.len != location.length or !std.meta.eql(expiry, location.food_expiry)) return error.Corruption;
             var entry: [12]u8 = undefined;
@@ -1495,6 +1508,92 @@ test "log pile global section validates version counts times and lifetime and re
     try std.testing.expectEqual(500, (try format.decodeGlobal(tree.store.global)).milliseconds);
     try std.testing.expectEqual(3, (try format.globalSimulation(tree.store.global)).piles.next_id);
     try std.testing.expectEqualSlices(u8, bytes[row..], (try format.globalSimulation(tree.store.global)).piles.records);
+    try std.testing.expectEqual(growth_records.Snapshot{}, (try format.globalSimulation(tree.store.global)).growth);
+}
+
+test "retired planted tree lifetimes survive clock-only commits, reopen and compaction" {
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const a = std.testing.allocator;
+    const time: format.WorldTime = .{ .milliseconds = 13 };
+    const growth = @import("../tree_growth.zig");
+    var state = growth.State.init(try zoneWorldSize(fixture.store.dimensions));
+    defer state.deinit(a);
+    const first = try state.preparePlant(a, 1, .{ 12, 11, 15 }, time);
+    state.commitPlant(first);
+    try std.testing.expect(state.retire(a, first.instance, .sapling));
+    var bytes: [format.global_size + format.gatherer_header_size + format.global_section_header_size + growth_records.header_size]u8 = undefined;
+    bytes[0..format.global_size].* = format.encodeGlobal(time);
+    std.mem.writeInt(u16, bytes[0..2], format.global_tree_version, .little);
+    var pos: usize = format.global_size;
+    format.put(u32, &bytes, &pos, 0);
+    format.put(u64, &bytes, &pos, 1);
+    format.put(u32, &bytes, &pos, 0);
+    format.put(u8, &bytes, &pos, growth_records.kind);
+    format.put(u16, &bytes, &pos, growth_records.version);
+    format.put(u32, &bytes, &pos, growth_records.header_size);
+    const payload = pos;
+    try growth_records.write(a, &bytes, &pos, &state, time);
+    try fixture.store.beginSnapshot(1, &bytes, &.{}, 0, 0);
+    _ = try fixture.store.commitSnapshot();
+    var reset = bytes;
+    reset[payload + 2] = 1;
+    try std.testing.expectError(error.InvalidTreeLifetime, fixture.store.beginSnapshot(2, &reset, &.{}, 0, 0));
+
+    const later = format.encodeGlobal(.{ .milliseconds = 800_000 });
+    try fixture.store.beginSnapshot(2, &later, &.{}, 0, 0);
+    _ = try fixture.store.commitSnapshot();
+    try fixture.reopen();
+    try fixture.store.compact();
+    try fixture.reopen();
+    const saved = (try format.globalSimulation(fixture.store.global)).growth;
+    try std.testing.expectEqual(2, saved.next_id);
+    try std.testing.expectEqual(0, saved.records.len);
+}
+
+test "format 30 snapshots without growth reject sapling young and mature planted trees" {
+    const a = std.testing.allocator;
+    const ownership = @import("../tree_ownership.zig");
+    const shapes = @import("../tree_shapes.zig");
+    const materials = @import("trees.zig");
+    const index = @import("../block_transformations.zig").index;
+    var fixture = try Fixture.init();
+    defer fixture.deinit();
+    const layout = try @import("engine").WorldLayout.init(.{ .size_in_chunks = fixture.store.dimensions });
+    const coords: @import("engine").ChunkCoords = .{ 0, 0, 1 };
+    const id = layout.encodeChunkCoords(coords);
+    const global = format.encodeGlobal(.{});
+    try fixture.store.beginSnapshot(1, &global, &.{}, 0, 1);
+    for ([_]shapes.ShapeId{ .sapling, .young, .compact, .compact }, [_]u64{ 1, 1, 1, 0 }) |shape_id, lifetime| {
+        const record: ownership.Record = .{
+            .descriptor = .{ .root = .{ 10, 10, 38 }, .variant = .{ .shape_id = shape_id, .quarter_turns = 0 } },
+            .lifetime = lifetime,
+        };
+        var blocks: [format.cell_count]u8 = @splat(0);
+        blocks[index(.{ 10, 10, 5 })] = 2;
+        var cells = ownership.intersect(record.descriptor, &layout, coords);
+        while (cells.next()) |cell| blocks[index(cell.local)] = switch (cell.role) {
+            .sapling => materials.sapling_material,
+            .trunk => materials.trunk_material,
+            .leaf => materials.leaf_material,
+        };
+        const metadata = try format.encodeMetadata(a, .{ .tree_records = &.{record} });
+        defer a.free(metadata);
+        const encoded = try fixture.store.chunkCodec().encode(a, fixture.store.world_uuid, .{
+            .id = id,
+            .revision = 1,
+            .is_unreachable = false,
+            .blocks = &blocks,
+            .metadata = metadata,
+        });
+        defer a.free(encoded);
+        if (lifetime != 0) {
+            try std.testing.expectError(error.InvalidMetadata, fixture.store.appendChunk(encoded));
+        } else try fixture.store.appendChunk(encoded);
+    }
+    _ = try fixture.store.commitSnapshot();
+    try fixture.reopen();
+    try std.testing.expectEqual(1, fixture.store.index.count());
 }
 
 test "workbench production global survives clock-only commits WAL reopen and compaction" {
