@@ -160,10 +160,9 @@ pub const Builtin = enum {
                 };
                 look.diffuse = .{ .model = .toon, .bands = .two, .lower_threshold = 0.48 };
                 look.ssao_strength = 0.82;
-                look.exposure_ev = -0.32;
+                look.exposure_ev = -0.14;
                 look.tone_mapper = .aces;
                 look.grading = .{
-                    .contrast = 1.12,
                     .saturation = 1.06,
                     .vibrance = 0.22,
                 };
