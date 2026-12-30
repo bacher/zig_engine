@@ -109,6 +109,10 @@ const PublicationBudget = @import("construction_publication_budget.zig").Budget;
 pub const commands = @import("construction_commands.zig");
 const client_module = @import("world_service_client.zig");
 const world_restore = @import("world_service_restore.zig");
+const save_capacity = @import("world_save_capacity.zig");
+const tree_terrain_plan = @import("tree_terrain_plan.zig");
+const TreeTerrainPlan = tree_terrain_plan.Plan;
+const TreeSaveDelta = save_capacity.TreeSaveDelta;
 const protocol = @import("world_service_protocol.zig");
 const Mailbox = @import("world_service_mailbox.zig").Mailbox;
 const Request = protocol.Request;
@@ -839,7 +843,8 @@ pub const WorldDataService = struct {
         try self.restoreWorkbenches(saved);
         try world_restore.validateConstructionJobs(&self.worker_state.warehouses, &self.worker_state.blueprints, &self.worker_state.workbenches, self.worker_state.time, self.layout, self.world_session);
         try self.restoreGatherers(saved);
-        try self.ensureGlobalCaptureFits(self.globalCaptureBound(self.worker_state.reserved_gatherers, .{}, 0, .admission));
+        const capacity = self.saveCapacity();
+        try capacity.ensureGlobalCaptureFits(capacity.globalCaptureBound(self.worker_state.reserved_gatherers, .{}, 0, .admission));
         try world_restore.restoreFoodHauls(&self.worker_state.warehouses, &self.worker_state.gatherers);
         try self.validateRestoredWorkbenchHauls();
         try self.restoreDeferredWork(saved);
@@ -2429,8 +2434,7 @@ pub const WorldDataService = struct {
     }
 
     fn playerEncodedBytes(self: *const WorldDataService) usize {
-        const baseline = std.math.mul(usize, self.players.count(), 53) catch return std.math.maxInt(usize);
-        return std.math.add(usize, baseline, self.player_expansion_bytes) catch std.math.maxInt(usize);
+        return save_capacity.playerEncodedBytes(self.players.count(), self.player_expansion_bytes);
     }
 
     fn canEncodePlayer(self: *const WorldDataService, player: format.Player, next: format.Player) bool {
@@ -4847,7 +4851,7 @@ pub const WorldDataService = struct {
         while (chunks.next()) |coords| try touched.append(self.allocator, self.layout.encodeChunkCoords(@bitCast(coords)));
         // Retain before any acquisition, including a partially promoted prefix.
         for (touched.items) |id| try quarry_support.retainDependency(self.allocator, &self.extraction_dependencies, id, self.limits.extraction_zone_support.max_dependency_chunks);
-        try self.extractionZoneTerrainCapacity(touched.items);
+        try self.saveCapacity().extractionZoneTerrainCapacity(touched.items);
         for (touched.items) |id| if (self.source_holds.contains(id)) {
             if (self.job) |job| job.prioritize(touched.items);
             return error.CapturePending;
@@ -4886,7 +4890,7 @@ pub const WorldDataService = struct {
             }
         }
         try self.extractionZoneRegistrationAllowed(registration);
-        try self.ensureExtractionZoneSaveCapacity(bounds, cells.items, touched.items);
+        try self.saveCapacity().ensureExtractionZoneSaveCapacity(bounds, cells.items, touched.items);
         try state.surface_revisions.ensureUnusedCapacity(self.allocator, @intCast(touched.items.len));
         try self.dirty_surfaces.ensureUnusedCapacity(self.allocator, @intCast(touched.items.len));
         const revision = try std.math.add(u64, state.next_surface_revision, 1);
@@ -5063,23 +5067,6 @@ pub const WorldDataService = struct {
             }
         }
         return roots;
-    }
-
-    fn extractionZoneTerrainCapacity(self: *const WorldDataService, touched: []const ChunkId) !void {
-        if (self.store == null) return;
-        if (touched.len > self.limits.manifest_entries) return error.Capacity;
-        var dirty: usize = 0;
-        var chunks = self.worker_state.modified_chunks.iterator();
-        while (chunks.next()) |entry| {
-            const revision = entry.value_ptr.chunk_revision;
-            if (revision != 0 and self.wal_revisions.get(entry.key_ptr.*) != revision) dirty += 1;
-        }
-        if (dirty > self.limits.manifest_entries) return error.Capacity;
-        for (touched) |id| {
-            const revision = if (self.worker_state.modified_chunks.getPtr(id)) |chunk| chunk.chunk_revision else 0;
-            if (revision == 0 or self.wal_revisions.get(id) == revision) dirty += 1;
-        }
-        if (dirty > self.limits.manifest_entries) return error.JournalBackpressure;
     }
 
     fn finishExtractionGrassInitialization(self: *WorldDataService, bounds: extraction_zone.Bounds, id: ChunkId) !void {
@@ -8471,44 +8458,6 @@ pub const WorldDataService = struct {
         } else try summary.addOperationWithGroups(operation, 0, 0);
     }
 
-    fn blueprintJournalMemory(self: *const WorldDataService, summary: blueprint_wire.PrepareSummary, capacity: usize) !usize {
-        const limits = if (self.store) |store| store.limits.blueprints else blueprint_wire.Limits{};
-        return std.math.add(usize, try blueprint_wire.prepareMemoryBound(summary, limits), try std.math.add(usize, summary.encoded_bytes, try std.math.mul(usize, capacity, @sizeOf(blueprint_wire.Op))));
-    }
-
-    fn captureWorkingOverhead(self: *const WorldDataService, source_count: usize, scratch: usize) !usize {
-        var bytes = try std.math.add(usize, @sizeOf(persistence.Job), scratch);
-        const work_count = @min(blueprint_road_updates.capacity, self.blueprint_road_queue.count + 10);
-        bytes = try std.math.add(usize, bytes, try persistence.pendingWorkMemoryBound(try deferred_work.encodedSize(work_count)));
-        bytes = try std.math.add(usize, bytes, try std.math.mul(usize, work_count, @sizeOf(deferred_work.Key)));
-        bytes = try std.math.add(usize, bytes, try std.math.add(usize, self.playerEncodedBytes(), try std.math.mul(usize, self.players.count(), @sizeOf(u64))));
-        bytes = try std.math.add(usize, bytes, try std.math.mul(usize, source_count, 2 * @sizeOf(persistence.Source) + 2 + @sizeOf([]u8)));
-        const ring_target = try std.math.add(usize, source_count, 4);
-        const ring_peak = try std.math.add(usize, self.completion_ring.capacity, @max(self.completion_ring.capacity, ring_target));
-        bytes = try std.math.add(usize, bytes, try std.math.mul(usize, ring_peak, @sizeOf(persistence.Event)));
-        const hold_target = @max(@as(usize, self.source_holds.capacity()), try std.math.mul(usize, source_count, 4));
-        const wal_target = @max(@as(usize, self.wal_revisions.capacity()), try std.math.mul(usize, try std.math.add(usize, self.wal_revisions.count(), source_count), 4));
-        const hash_peak = try std.math.add(usize, try std.math.add(usize, hold_target, self.source_holds.capacity()), try std.math.add(usize, wal_target, self.wal_revisions.capacity()));
-        return std.math.add(usize, bytes, try std.math.add(usize, try std.math.mul(usize, hash_peak, @sizeOf(u32) + @sizeOf(u64) + 16), 512));
-    }
-
-    /// Count every resident modified chunk as potentially dirty and reserve the
-    /// largest legal metadata scratch. A fill can additionally dirty its target
-    /// chunk. No chunk or journal scan is needed here.
-    fn blueprintJournalAllowance(self: *const WorldDataService) !usize {
-        return self.blueprintJournalTerrainAllowance(1, 0);
-    }
-
-    fn blueprintJournalTerrainAllowance(self: *const WorldDataService, additional_chunks: usize, additional_gatherers: usize) !usize {
-        const sources = @min(self.limits.manifest_entries, try std.math.add(usize, self.worker_state.modified_chunks.count(), additional_chunks));
-        var overhead = try self.captureAdmissionOverhead(sources, persistence.maximumScratchBound(), additional_gatherers);
-        if (additional_gatherers != 0) {
-            overhead = try std.math.add(usize, overhead, try self.warehouseCaptureWorkingBytes(0));
-            overhead = try std.math.add(usize, overhead, try zoneCaptureWorkingBytes(try self.currentZoneCapturePlan()));
-        }
-        return self.limits.working_bytes -| self.limits.output_bytes -| overhead;
-    }
-
     /// Constant-time journal admission precedes terrain/inventory changes. Never
     /// inspect writer-owned persisted state or rescan the journal on a fill.
     fn reserveBlueprintJournal(self: *WorldDataService, operation: blueprint_wire.Op) !void {
@@ -8520,18 +8469,19 @@ pub const WorldDataService = struct {
         const limits = self.store.?.limits.blueprints;
         var one: blueprint_wire.PrepareSummary = .{};
         try self.addBlueprintSummary(&one, operation);
-        const allowance = try self.blueprintJournalTerrainAllowance(additional_chunks, additional_gatherers);
+        const capacity = self.saveCapacity();
+        const allowance = try capacity.blueprintJournalTerrainAllowance(additional_chunks, additional_gatherers);
         const initial_capacity = std.ArrayList(blueprint_wire.Op).growCapacity(1);
         if (one.operation_count > limits.max_operations or one.encoded_bytes > limits.max_changes_bytes or
             (operation == .definition and operation.definition.cells.len > limits.max_cells) or
-            try self.blueprintJournalMemory(one, initial_capacity) > allowance) return error.Capacity;
+            try capacity.blueprintJournalMemory(one, initial_capacity) > allowance) return error.Capacity;
         var next = self.blueprint_journal_summary;
         try self.addBlueprintSummary(&next, operation);
         if (next.operation_count > limits.max_operations or next.encoded_bytes > limits.max_changes_bytes) return error.JournalBackpressure;
         const current_capacity = self.blueprint_journal.capacity;
         const next_capacity = if (current_capacity >= next.operation_count) current_capacity else std.ArrayList(blueprint_wire.Op).growCapacity(next.operation_count);
         const growth_peak = try std.math.mul(usize, try std.math.add(usize, next_capacity, if (next_capacity > current_capacity) current_capacity else 0), @sizeOf(blueprint_wire.Op));
-        if (@max(try self.blueprintJournalMemory(next, next_capacity), growth_peak) > allowance) return error.JournalBackpressure;
+        if (@max(try capacity.blueprintJournalMemory(next, next_capacity), growth_peak) > allowance) return error.JournalBackpressure;
         if (self.job) |job| {
             // The committed prefix's encoded/prepared storage lives until the
             // writer finishes. Replace only its journal-capacity reservation.
@@ -10330,7 +10280,7 @@ pub const WorldDataService = struct {
         if (site == .blocked) return .{ .blocked = site.blocked };
         const plant = try state.tree_growth.prepareChosenPlant(state.liveAllocator(self.allocator), site.allowed.adult, state.time);
         var plan: TreeTerrainPlan = .{};
-        defer plan.deinit(self);
+        defer plan.deinit(self.allocator, self.worker_state.liveAllocator(self.allocator));
         try self.prepareTreeTerrain(&read, &plan, null, plant.current(), &.empty, .{ .growth = 1 });
 
         state.commitTreePlant(plant);
@@ -10351,7 +10301,7 @@ pub const WorldDataService = struct {
         defer removed.deinit(self.allocator);
         try self.collectOutgoingTree(&read, plant.current(), &removed);
         var plan: TreeTerrainPlan = .{};
-        defer plan.deinit(self);
+        defer plan.deinit(self.allocator, self.worker_state.liveAllocator(self.allocator));
         try self.prepareTreeTerrain(&read, &plan, plant.current(), null, &removed, .{ .growth = -1 });
 
         std.debug.assert(state.retireTreeGrowth(self.allocator, instance, .sapling));
@@ -10518,7 +10468,7 @@ pub const WorldDataService = struct {
         }
         const advance = try state.tree_growth.prepareAdvance(active, state.time);
         var plan: TreeTerrainPlan = .{};
-        defer plan.deinit(self);
+        defer plan.deinit(self.allocator, self.worker_state.liveAllocator(self.allocator));
         self.prepareTreeTerrain(&read, &plan, before, after, &removed, .{ .growth = if (advance.next_due == null) -1 else 0 }) catch |err| {
             if (err == error.CapturePending) {
                 const id = plan.held_chunk.?;
@@ -10601,38 +10551,6 @@ pub const WorldDataService = struct {
         self.worker_state.tree_growth.notify(.read_pressure);
     }
 
-    const TreeWrites = std.AutoArrayHashMapUnmanaged(tree_shapes.WorldCell, rules.BlockType);
-    const TreeChunkChange = struct {
-        image: ?WorldChunk = null,
-        boundary_pending: bool = false,
-        checked_faces: std.EnumSet(Side) = .empty,
-    };
-    const TreeChunks = std.AutoArrayHashMapUnmanaged(ChunkId, TreeChunkChange);
-    const TreeTerrainPlan = struct {
-        writes: TreeWrites = .empty,
-        chunks: TreeChunks = .empty,
-        zone_grass: std.ArrayList(struct { cell: tree_shapes.WorldCell, covered: bool }) = .empty,
-        benches: workbench.Plan = .{},
-        surface_revision: u64 = 0,
-        held_chunk: ?ChunkId = null,
-
-        fn deinit(self: *TreeTerrainPlan, service: *const WorldDataService) void {
-            const allocator = service.allocator;
-            const live = service.worker_state.liveAllocator(allocator);
-            for (self.chunks.values()) |change| if (change.image) |chunk| chunk.deinit(live);
-            self.chunks.deinit(allocator);
-            self.writes.deinit(allocator);
-            self.zone_grass.deinit(allocator);
-            self.benches.deinit(live);
-        }
-
-        fn chunkChange(self: *TreeTerrainPlan, allocator: std.mem.Allocator, id: ChunkId) !*TreeChunkChange {
-            const change = try self.chunks.getOrPut(allocator, id);
-            if (!change.found_existing) change.value_ptr.* = .{};
-            return change.value_ptr;
-        }
-    };
-
     fn stageTreeChunk(self: *WorldDataService, read: *ReadContext, plan: *TreeTerrainPlan, coords: ChunkCoords) !*WorldChunk {
         const id = self.layout.encodeChunkCoords(coords);
         const change = try plan.chunkChange(self.allocator, id);
@@ -10697,12 +10615,12 @@ pub const WorldDataService = struct {
             if (cell[2] != 0 and (before == .none or material == .none)) try self.prepareTreeGrass(read, plan, cell, material != .none);
         }
 
-        try self.prepareTreeWorkbenches(read, plan, self.workbenchSaveRecordLimit(0, delta));
+        try self.prepareTreeWorkbenches(read, plan, self.saveCapacity().workbenchSaveRecordLimit(0, delta));
         var dirty_count: u32 = 0;
         for (plan.chunks.values()) |change| dirty_count += @intFromBool(change.image != null);
         const zone_chunks = try self.reserveTreeZoneGrass(plan);
         const benches = plan.benches.additions.records.count() -| plan.benches.removals.count();
-        try self.ensureTreeTerrainSaveCapacity(plan, dirty_count, zone_chunks, benches, delta);
+        try self.saveCapacity().ensureTreeTerrainSaveCapacity(&plan.chunks, dirty_count, zone_chunks, benches, delta);
         try state.modified_chunks.ensureUnusedCapacity(allocator, dirty_count);
         try state.surface_revisions.ensureUnusedCapacity(allocator, @intCast(plan.chunks.count()));
         try state.timed_chunks.ensureUnusedCapacity(allocator, dirty_count);
@@ -10814,19 +10732,6 @@ pub const WorldDataService = struct {
         try plan.benches.reconsider(&state.workbenches, live, self.allocator, self.layout, &candidates, context.view());
     }
 
-    fn ensureTreeTerrainSaveCapacity(self: *const WorldDataService, plan: *const TreeTerrainPlan, dirty_count: u32, zone_chunks: usize, benches: usize, delta: TreeSaveDelta) !void {
-        if (self.store == null) return;
-        const sources = self.worker_state.modified_chunks.count() + @as(usize, dirty_count);
-        if (sources <= self.limits.manifest_entries and format.max_chunk_record_bytes <= self.limits.output_bytes) {
-            const bound: CaptureTerrainBound = .{ .sources = sources, .scratch = persistence.maximumScratchBound(), .output = format.max_chunk_record_bytes };
-            if (self.ensureTreeSaveCapacity(bound, zone_chunks, benches, delta)) |_| return else |err| {
-                if (err != error.WorkingCapacityExceeded) return err;
-            }
-        }
-        const bound = try self.captureTerrainBoundWithTreePlan(&.{}, null, &plan.chunks);
-        try self.ensureTreeSaveCapacity(bound, zone_chunks, benches, delta);
-    }
-
     fn commitTreeTerrain(self: *WorldDataService, plan: *TreeTerrainPlan) void {
         const state = &self.worker_state;
         const layout = self.layout;
@@ -10891,7 +10796,7 @@ pub const WorldDataService = struct {
         if (self.store) |store| try selection.validate(self.layout.size_in_blocks, store.limits.zones.zone_budgets);
         const order = try state.cut_orders.prepareConfirmation(live, selection, self.limits.extraction_zone_budgets, discovered, state.tree_growth.next_id);
         errdefer live.free(order.targets);
-        try self.ensureTreeSaveCapacity(null, 0, 0, .{ .cut_order_targets = @intCast(order.targets.len) });
+        try self.saveCapacity().ensureTreeSaveCapacity(null, 0, 0, .{ .cut_order_targets = @intCast(order.targets.len) });
         const id = try state.cut_orders.confirm(live, order);
         self.observeCutOrder(id);
         self.lifecycle.unsaved_work = true;
@@ -10927,7 +10832,7 @@ pub const WorldDataService = struct {
         const state = &self.worker_state;
         const paid = try state.cut_orders.preparePaid(id, instance, state.time);
         const extra = state.cut_orders.get(id).?.extraPilesForStart();
-        try self.ensureTreeSaveCapacity(null, 0, 0, .{ .reserved_piles = @intCast(extra) });
+        try self.saveCapacity().ensureTreeSaveCapacity(null, 0, 0, .{ .reserved_piles = @intCast(extra) });
         return .{ .paid = paid };
     }
 
@@ -11257,10 +11162,10 @@ pub const WorldDataService = struct {
             if (order.remaining() == 1) save_delta.cut_order_targets = -@as(isize, @intCast(order.targets.len));
             save_delta.reserved_piles = -@as(isize, @intCast(order.releasedPilesForResolution(paid != null)));
         }
-        var benches = try self.prepareFellingWorkbenches(&read, &removed, pile, self.workbenchSaveRecordLimit(0, save_delta));
+        var benches = try self.prepareFellingWorkbenches(&read, &removed, pile, self.saveCapacity().workbenchSaveRecordLimit(0, save_delta));
         defer benches.deinit(live);
         const added_workbenches = benches.additions.records.count() -| benches.removals.count();
-        try self.ensurePileTransitionSaveCapacity(dirty.items, added_raw_grass, zone_grass_chunks, added_workbenches, save_delta);
+        try self.saveCapacity().ensurePileTransitionSaveCapacity(dirty.items, added_raw_grass, zone_grass_chunks, added_workbenches, save_delta);
         try self.prepareNewLogPile(pile);
 
         // All semantic writes below are allocation-free and run in this turn.
@@ -11585,7 +11490,7 @@ pub const WorldDataService = struct {
         var read: ReadContext = .{ .state = state, .allocator = self.allocator };
         defer read.deinit();
 
-        var benches: workbench.Plan = .{ .record_limit = self.workbenchSaveRecordLimit(0, save_delta) };
+        var benches: workbench.Plan = .{ .record_limit = self.saveCapacity().workbenchSaveRecordLimit(0, save_delta) };
         defer benches.deinit(live);
         var view: WorkbenchView = .{ .state = state, .reader = &read, .piles = .{ .withdrawn = change.record } };
         var candidates: workbench.Candidates = .empty;
@@ -11619,9 +11524,9 @@ pub const WorldDataService = struct {
         try benches.reconsider(&state.workbenches, live, self.allocator, self.layout, &candidates, view.view());
         const extra_benches = benches.additions.records.count() -| benches.removals.count();
         if (grass_chunk) |id| {
-            try self.ensurePileTransitionSaveCapacity(&.{id}, 1, 0, extra_benches, save_delta);
+            try self.saveCapacity().ensurePileTransitionSaveCapacity(&.{id}, 1, 0, extra_benches, save_delta);
         } else if (extra_benches != 0 or additional_deliveries != 0) {
-            try self.ensurePileTransitionSaveCapacity(&.{}, 0, 0, extra_benches, save_delta);
+            try self.saveCapacity().ensurePileTransitionSaveCapacity(&.{}, 0, 0, extra_benches, save_delta);
         }
 
         state.log_piles.commitTake(live, change);
@@ -12056,193 +11961,32 @@ pub const WorldDataService = struct {
         self.requests.not_empty.signal(self.io);
     }
 
-    const CaptureTerrainBound = struct { sources: usize = 0, scratch: usize = 0, output: usize = 0 };
-
-    fn captureTerrainBound(self: *const WorldDataService, touched: []const ChunkId, basket_chunk: ?ChunkId) !CaptureTerrainBound {
-        return self.captureTerrainBoundWithTreePlan(touched, basket_chunk, null);
-    }
-
-    fn captureTerrainBoundWithTreePlan(self: *const WorldDataService, touched: []const ChunkId, basket_chunk: ?ChunkId, planned: ?*const TreeChunks) !CaptureTerrainBound {
-        var bound: CaptureTerrainBound = .{};
-        var modified = self.worker_state.modified_chunks.iterator();
-        while (modified.next()) |entry| {
-            const id = entry.key_ptr.*;
-            if (planned) |changes| if (changes.get(id)) |change| {
-                if (change.image != null) continue;
-            };
-            const chunk = entry.value_ptr;
-            const dirty = chunk.chunk_revision != 0 and self.wal_revisions.get(id) != chunk.chunk_revision;
-            if (!dirty and std.mem.indexOfScalar(ChunkId, touched, id) == null) continue;
-            bound.sources += 1;
-            if (bound.sources > self.limits.manifest_entries) return error.ManifestCapacityExceeded;
-            const source = persistence.Source.freeze(id, 0, chunk);
-            const constructed_growth: usize = if (basket_chunk == id) 2 + @as(usize, if (source.constructed.len == 0) 9 else 0) else 0;
-            bound.scratch = @max(bound.scratch, try persistence.scratchBound(source) + constructed_growth + @as(usize, if (basket_chunk == id) @sizeOf(u16) else 0));
-            bound.output = @max(bound.output, try persistence.outputBound(source) + constructed_growth);
-        }
-        if (planned) |changes| for (changes.keys(), changes.values()) |id, *change| {
-            const chunk = if (change.image != null) &change.image.? else continue;
-            bound.sources += 1;
-            if (bound.sources > self.limits.manifest_entries) return error.ManifestCapacityExceeded;
-            const source = persistence.Source.freeze(id, 0, chunk);
-            bound.scratch = @max(bound.scratch, try persistence.scratchBound(source));
-            bound.output = @max(bound.output, try persistence.outputBound(source));
-        };
-        if (bound.output > self.limits.output_bytes) return error.OutputCapacityTooSmall;
-        return bound;
-    }
-
-    fn warehouseCaptureWorkingBytes(self: *const WorldDataService, additional_deliveries: usize) !usize {
-        const state = &self.worker_state.warehouses;
-        if (state.revision == self.durable_warehouse_revision and additional_deliveries == 0) return 0;
-        const warehouses = state.records.count();
-        const deliveries = state.delivery_state.records.count() + additional_deliveries;
-        const pairs = state.balance_state.count();
-        const snapshot = try warehouse_wire.encodedSizeWithBalanceAndFood(warehouses, deliveries, pairs, state.food_count);
-        const scratch = try warehouse_wire.preparationMemoryBoundCountsWithBalanceAndFood(warehouses, deliveries, pairs, state.food_count, self.store.?.limits.warehouses);
-        return std.math.add(usize, try std.math.mul(usize, 2, snapshot), scratch);
-    }
-
-    fn currentZoneCapturePlan(self: *const WorldDataService) !?zone_wire.CapturePlan {
-        if (self.worker_state.zones.revision == self.durable_zone_revision) return null;
-        return try zone_wire.CapturePlan.init(&self.worker_state.zones, self.store.?.limits.zones);
-    }
-
-    fn zoneCaptureWorkingBytes(plan: ?zone_wire.CapturePlan) !usize {
-        const zones = plan orelse return 0;
-        return std.math.add(usize, try std.math.mul(usize, 2, zones.encoded_size), zones.overhead_bytes);
-    }
-
-    const TreeSaveDelta = struct { piles: i8 = 0, growth: i8 = 0, deliveries: usize = 0, cut_order_targets: isize = 0, reserved_piles: isize = 0 };
-    const GlobalCaptureBound = struct { retained: usize, scratch: usize, validation: usize = 0 };
-
-    fn globalCaptureBound(self: *const WorldDataService, additional_gatherers: usize, delta: TreeSaveDelta, additional_workbenches: usize, comptime cut: enum { admission, capture }) GlobalCaptureBound {
+    inline fn saveCapacity(self: *const WorldDataService) save_capacity.View {
         const state = &self.worker_state;
-        const workbench_payload = switch (cut) {
-            .admission => workbench_wire.sizeUpperBoundWithAdditional(&state.workbenches, additional_workbenches),
-            .capture => workbench_wire.size(&state.workbenches, &state.workbench_schedule),
-        };
-        const workbench_bytes = if (workbench_payload == 0) 0 else format.global_size + workbench_payload;
-        const workbench_scratch = (state.workbenches.records.count() + additional_workbenches) * @sizeOf(workbench.Id);
-        const reserved_piles = switch (cut) {
-            .admission => if (delta.reserved_piles < 0)
-                state.cut_orders.reserved_piles - @abs(delta.reserved_piles)
-            else
-                state.cut_orders.reserved_piles + @abs(delta.reserved_piles),
-            .capture => 0,
-        };
-        const write_piles = state.log_piles.next_id != 1 or delta.piles > 0 or reserved_piles != 0;
-        const write_growth = state.tree_growth.next_id != 1 or delta.growth > 0;
-        const write_cuts = state.cut_orders.next_id != 1 or delta.cut_order_targets > 0;
-        if (state.gatherers.next_id == 1 and additional_gatherers == 0 and !write_piles and !write_growth and !write_cuts) {
-            return .{ .retained = 2 * workbench_bytes, .scratch = workbench_scratch };
-        }
-        const gatherers = state.gatherers.records.count() + additional_gatherers;
-        const live_piles = if (delta.piles < 0) state.log_piles.records.count() - @abs(delta.piles) else state.log_piles.records.count() + @abs(delta.piles);
-        const piles = live_piles + reserved_piles;
-        const pile_bytes = if (write_piles) format.global_section_header_size + log_pile_wire.header_size + piles * log_pile_wire.record_size else 0;
-        const trees = if (delta.growth < 0) state.tree_growth.count() - @abs(delta.growth) else state.tree_growth.count() + @abs(delta.growth);
-        const growth_bytes = if (write_growth) format.global_section_header_size + tree_growth_wire.header_size + trees * tree_growth_wire.record_size else 0;
-        const live_orders: usize = state.cut_orders.orders.count();
-        const live_targets = state.cut_orders.snapshot_targets;
-        const orders = if (delta.cut_order_targets < 0) live_orders - 1 else live_orders + @intFromBool(delta.cut_order_targets > 0);
-        const targets = if (delta.cut_order_targets < 0) live_targets - @abs(delta.cut_order_targets) else live_targets + @abs(delta.cut_order_targets);
-        const cut_bytes = if (write_cuts) format.global_section_header_size + cut_order_wire.size(orders, targets) else 0;
-        const sort_scratch = @max(gatherers * @sizeOf(gatherer.Id), piles * @sizeOf(log_pile_state.Id), trees * @sizeOf(tree_growth.Id), orders * @sizeOf(tree_cut_orders.Id));
-        const validation = @max(tree_growth_wire.validationScratch(trees), cut_order_wire.validationScratch(targets));
         return .{
-            .retained = 2 * (format.global_size + workbench_payload + format.gatherer_header_size + gatherers * gatherer_wire.record_size + pile_bytes + growth_bytes + cut_bytes),
-            .scratch = @max(workbench_scratch, workbench_bytes + sort_scratch, validation),
-            .validation = validation,
+            .limits = &self.limits,
+            .storage_limits = if (self.store) |store| &store.limits else null,
+            .modified_chunks = &state.modified_chunks,
+            .wal_revisions = &self.wal_revisions,
+            .source_holds = &self.source_holds,
+            .completion_ring_capacity = &self.completion_ring.capacity,
+            .players = &self.players,
+            .player_expansion_bytes = &self.player_expansion_bytes,
+            .road_work_count = &self.blueprint_road_queue.count,
+            .blueprint_journal = &self.blueprint_journal,
+            .blueprint_journal_summary = &self.blueprint_journal_summary,
+            .warehouses = &state.warehouses,
+            .durable_warehouse_revision = &self.durable_warehouse_revision,
+            .zones = &state.zones,
+            .durable_zone_revision = &self.durable_zone_revision,
+            .workbenches = &state.workbenches,
+            .workbench_schedule = &state.workbench_schedule,
+            .gatherers = &state.gatherers,
+            .reserved_gatherers = &state.reserved_gatherers,
+            .log_piles = &state.log_piles,
+            .tree_growth = &state.tree_growth,
+            .cut_orders = &state.cut_orders,
         };
-    }
-
-    fn captureAdmissionOverhead(self: *const WorldDataService, sources: usize, scratch: usize, additional_gatherers: usize) !usize {
-        // An accepted site must still fit after handing back all of its baskets.
-        const global = self.globalCaptureBound(self.worker_state.reserved_gatherers + additional_gatherers, .{}, 0, .admission);
-        try self.ensureGlobalCaptureFits(global);
-        return std.math.add(usize, try self.captureWorkingOverhead(sources, scratch), global.retained + global.scratch);
-    }
-
-    fn globalStorageLimit(self: *const WorldDataService) ?usize {
-        const store = self.store orelse return null;
-        return @min(store.limits.max_tree_global_bytes, std.math.maxInt(u32));
-    }
-
-    fn ensureGlobalCaptureFits(self: *const WorldDataService, bound: GlobalCaptureBound) !void {
-        const limit = self.globalStorageLimit() orelse return;
-        if (bound.retained / 2 > limit) return error.Capacity;
-    }
-
-    fn workbenchSaveRecordLimit(self: *const WorldDataService, additional_gatherers: usize, delta: TreeSaveDelta) usize {
-        const limit = self.globalStorageLimit() orelse return workbench.max_entries;
-        const global = self.globalCaptureBound(self.worker_state.reserved_gatherers + additional_gatherers, delta, 0, .admission);
-        const non_workbench_bytes = @max(format.global_size, global.retained / 2) - workbench_wire.sizeUpperBound(&self.worker_state.workbenches);
-        return workbench_wire.recordLimitForBytes(limit -| non_workbench_bytes);
-    }
-
-    fn captureAdmissionWorkingBytes(self: *const WorldDataService, terrain: CaptureTerrainBound, additional_gatherers: usize) !usize {
-        var required = try self.captureAdmissionOverhead(terrain.sources, terrain.scratch, additional_gatherers);
-        required = try std.math.add(usize, required, terrain.output);
-        required = try std.math.add(usize, required, try self.blueprintJournalMemory(self.blueprint_journal_summary, self.blueprint_journal.capacity));
-        return std.math.add(usize, required, try self.warehouseCaptureWorkingBytes(0));
-    }
-
-    fn ensureGathererPlacementSaveCapacity(self: *const WorldDataService, chunk: ChunkId, touched: []const ChunkId) !void {
-        if (self.store == null) return;
-        const base = try self.captureAdmissionWorkingBytes(try self.captureTerrainBound(touched, chunk), 1);
-        const required = try std.math.add(usize, base, try zoneCaptureWorkingBytes(try self.currentZoneCapturePlan()));
-        if (required > self.limits.working_bytes) return error.WorkingCapacityExceeded;
-    }
-
-    fn ensureTreeSaveCapacity(self: *const WorldDataService, planned_terrain: ?CaptureTerrainBound, additional_zone_chunks: usize, additional_workbenches: usize, delta: TreeSaveDelta) !void {
-        const store = self.store orelse return;
-        const global = self.globalCaptureBound(self.worker_state.reserved_gatherers, delta, additional_workbenches, .admission);
-        try self.ensureGlobalCaptureFits(global);
-        // Reserve the global snapshot alongside the existing journal and a
-        // conservative terrain bound, without scanning terrain or pile records.
-        const sources = @min(self.limits.manifest_entries, self.worker_state.modified_chunks.count());
-        const terrain = planned_terrain orelse CaptureTerrainBound{
-            .sources = sources,
-            .scratch = if (sources == 0) 0 else persistence.maximumScratchBound(),
-            .output = if (sources == 0) 0 else format.max_chunk_record_bytes,
-        };
-        if (planned_terrain != null and terrain.output > self.limits.output_bytes) return error.OutputCapacityTooSmall;
-        var required = try self.captureWorkingOverhead(terrain.sources, terrain.scratch);
-        required = try std.math.add(usize, required, global.retained + global.scratch + terrain.output);
-        required = try std.math.add(usize, required, try self.blueprintJournalMemory(self.blueprint_journal_summary, self.blueprint_journal.capacity));
-        required = try std.math.add(usize, required, try self.warehouseCaptureWorkingBytes(delta.deliveries));
-        if (self.worker_state.zones.revision != self.durable_zone_revision or additional_zone_chunks != 0) {
-            required = try std.math.add(usize, required, try zone_wire.captureWorkingUpperBound(&self.worker_state.zones, store.limits.zones, additional_zone_chunks));
-        }
-        if (required > self.limits.working_bytes) return error.WorkingCapacityExceeded;
-    }
-
-    fn ensurePileTransitionSaveCapacity(self: *const WorldDataService, dirty: []const ChunkId, added_raw_grass: usize, additional_zone_chunks: usize, additional_workbenches: usize, delta: TreeSaveDelta) !void {
-        if (self.store == null) return;
-        // Use exact source bounds only when conservative bounds cannot admit
-        // the change without a scan of previously changed terrain.
-        if (self.worker_state.modified_chunks.count() <= self.limits.manifest_entries and format.max_chunk_record_bytes <= self.limits.output_bytes) {
-            if (self.ensureTreeSaveCapacity(null, additional_zone_chunks, additional_workbenches, delta)) |_| {
-                return;
-            } else |err| if (err != error.WorkingCapacityExceeded) return err;
-        }
-        var terrain = try self.captureTerrainBound(dirty, null);
-        if (added_raw_grass != 0) {
-            const grass_bytes = 9 + added_raw_grass * 11;
-            terrain.output += grass_bytes;
-            terrain.scratch += grass_bytes + added_raw_grass * @sizeOf(format.Timer);
-        }
-        try self.ensureTreeSaveCapacity(terrain, additional_zone_chunks, additional_workbenches, delta);
-    }
-
-    fn ensureExtractionZoneSaveCapacity(self: *const WorldDataService, bounds: extraction_zone.Bounds, cells: []const extraction_zone_state.SourceCell, touched: []const ChunkId) !void {
-        const store = self.store orelse return;
-        const zone = try zone_wire.admissionBound(&self.worker_state.zones, bounds, cells, store.limits.zones);
-        var required = try self.captureAdmissionWorkingBytes(try self.captureTerrainBound(touched, null), 0);
-        required = try std.math.add(usize, required, try std.math.mul(usize, 2, zone.changes_size));
-        required = try std.math.add(usize, required, zone.scratch);
-        if (required > self.limits.working_bytes) return error.WorkingCapacityExceeded;
     }
 
     fn captureGlobal(self: *WorldDataService) ![]u8 {
@@ -12335,13 +12079,14 @@ pub const WorldDataService = struct {
         self.blueprint_journal_summary = blueprint_summary;
         const blueprint_prepare_bytes = try blueprint_wire.prepareMemoryBound(blueprint_summary, store.limits.blueprints);
         const journal_capacity_bytes = try std.math.mul(usize, self.blueprint_journal.capacity, @sizeOf(blueprint_wire.Op));
-        const global_bound = self.globalCaptureBound(0, .{}, 0, .capture);
-        try self.ensureGlobalCaptureFits(global_bound);
+        const capacity = self.saveCapacity();
+        const global_bound = capacity.globalCaptureBound(0, .{}, 0, .capture);
+        try capacity.ensureGlobalCaptureFits(global_bound);
         const warehouse_changed = self.worker_state.warehouses.revision != self.durable_warehouse_revision;
-        const warehouse_capture_bytes = try self.warehouseCaptureWorkingBytes(0);
-        const zone_plan = try self.currentZoneCapturePlan();
+        const warehouse_capture_bytes = try capacity.warehouseCaptureWorkingBytes(0);
+        const zone_plan = try capacity.currentZoneCapturePlan();
         const zone_changed = zone_plan != null;
-        const zone_capture_bytes = try zoneCaptureWorkingBytes(zone_plan);
+        const zone_capture_bytes = try save_capacity.zoneCaptureWorkingBytes(zone_plan);
         for (self.clients.items) |client| {
             client.checkpoint_mutex.lockUncancelable(self.io);
             if (client.latest_checkpoint) |latest| {
@@ -12354,25 +12099,18 @@ pub const WorldDataService = struct {
                 if (self.players.contains(checkpoint.player.id) and client.resolved_request >= checkpoint.after_request) return error.OutOfMemory;
             }
         }
-        const terrain = try self.captureTerrainBound(&.{}, null);
-        // Before allocating any capture manifest or growing bookkeeping, reserve
-        // a conservative peak including old/new hash-table and ring overlap.
-        var preflight_bytes = try std.math.add(usize, self.limits.output_bytes, try self.captureWorkingOverhead(terrain.sources, terrain.scratch));
-        preflight_bytes = try std.math.add(usize, preflight_bytes, blueprint_change_bytes);
-        preflight_bytes = try std.math.add(usize, preflight_bytes, blueprint_prepare_bytes);
-        preflight_bytes = try std.math.add(usize, preflight_bytes, journal_capacity_bytes);
-        preflight_bytes = try std.math.add(usize, preflight_bytes, warehouse_capture_bytes);
-        preflight_bytes = try std.math.add(usize, preflight_bytes, global_bound.retained + global_bound.scratch);
-        preflight_bytes = try std.math.add(usize, preflight_bytes, zone_capture_bytes);
-        // A bounded smaller queue lets an admitted journal drain without
-        // dropping operations or separating blueprint progress from terrain.
+        const terrain = try capacity.captureTerrainBound(.{});
+        const preflight = try capacity.capturePreflight(.{
+            .terrain = terrain,
+            .global = global_bound,
+            .blueprint_change_bytes = blueprint_change_bytes,
+            .blueprint_prepare_bytes = blueprint_prepare_bytes,
+            .journal_capacity_bytes = journal_capacity_bytes,
+            .warehouse_capture_bytes = warehouse_capture_bytes,
+            .zone_capture_bytes = zone_capture_bytes,
+        });
         var job_limits = self.limits;
-        if (preflight_bytes > self.limits.working_bytes) {
-            const excess = preflight_bytes - self.limits.working_bytes;
-            if (excess > job_limits.output_bytes -| terrain.output) return error.WorkingCapacityExceeded;
-            job_limits.output_bytes -= excess;
-            preflight_bytes -= excess;
-        }
+        job_limits.output_bytes = preflight.output_bytes;
         const blueprint_changes = if (blueprint_change_bytes != 0)
             try blueprint_wire.encodeOps(self.allocator, self.blueprint_journal.items)
         else
@@ -12432,7 +12170,7 @@ pub const WorldDataService = struct {
         job.* = .{ .allocator = self.allocator, .io = self.io, .store = store, .store_mutex = &self.store_mutex, .limits = job_limits, .notify = .{ .context = self, .send = notifyPersistence }, .epoch = self.capture_epoch, .sequence = try std.math.add(u64, self.status.durable_sequence, 1), .time = self.worker_state.time, .final = final, .sources = frozen, .players = players, .player_count = self.players.count(), .blueprint_changes = blueprint_changes, .blueprint_summary = blueprint_summary, .blueprint_journal_reserved_bytes = journal_capacity_bytes, .pending_work = pending_work, .warehouse_snapshot = warehouse_snapshot, .global_snapshot = global_snapshot, .zone_capture = zone_capture };
         const job_manifest = try std.math.mul(usize, terrain.sources, @sizeOf(persistence.Source) + 2 + @sizeOf([]u8));
         const job_baseline = try std.math.add(usize, try std.math.add(usize, warehouse_capture_bytes + global_bound.retained + global_bound.validation, zone_capture_bytes), try std.math.add(usize, try std.math.add(usize, blueprint_prepare_bytes, try persistence.pendingWorkMemoryBound(pending_work.len)), try std.math.add(usize, job_limits.output_bytes, try std.math.add(usize, job_manifest, try std.math.add(usize, players.len + blueprint_changes.len, try std.math.add(usize, terrain.scratch, @sizeOf(persistence.Job)))))));
-        job.extra_working_bytes = @max(bookkeeping, preflight_bytes - job_baseline);
+        job.extra_working_bytes = @max(bookkeeping, preflight.working_bytes - job_baseline);
         for (frozen) |source| self.source_holds.putAssumeCapacity(source.id, source.revision);
         errdefer self.source_holds.clearRetainingCapacity();
         try job.start();
@@ -13524,7 +13262,7 @@ const WorkbenchView = struct {
     reader: ?*ReadContext = null,
     write: ?mutation_guard.Write = null,
     removed: ?*const tree_felling.Removals = null,
-    tree_writes: ?*const WorldDataService.TreeWrites = null,
+    tree_writes: ?*const tree_terrain_plan.Writes = null,
     piles: space_queries.PileOverlay = .{},
     completing_site: ?u64 = null,
 
@@ -13612,7 +13350,7 @@ const WorkerState = struct {
 
     fn prepareLogPile(self: *WorkerState, allocator: std.mem.Allocator, record: log_pile.Record) !void {
         if (self.persistence_service) |service| {
-            try service.ensureTreeSaveCapacity(null, 0, 0, .{ .piles = 1 });
+            try service.saveCapacity().ensureTreeSaveCapacity(null, 0, 0, .{ .piles = 1 });
             try service.prepareNewLogPile(record);
         } else try self.log_piles.prepareInsert(self.liveAllocator(allocator), record);
     }
@@ -13624,7 +13362,7 @@ const WorkerState = struct {
     }
 
     fn prepareTreePlant(self: *WorkerState, allocator: std.mem.Allocator, seed: u64, root: [3]i64) !tree_growth.Record {
-        if (self.persistence_service) |service| try service.ensureTreeSaveCapacity(null, 0, 0, .{ .growth = 1 });
+        if (self.persistence_service) |service| try service.saveCapacity().ensureTreeSaveCapacity(null, 0, 0, .{ .growth = 1 });
         return self.tree_growth.preparePlant(self.liveAllocator(allocator), seed, root, self.time);
     }
 
@@ -14132,7 +13870,7 @@ const WorkerState = struct {
 
         if (self.persistence_service) |service| {
             if (operation.action.replacement() == .basket) {
-                service.ensureGathererPlacementSaveCapacity(position, changed_ids.items) catch |err| switch (err) {
+                service.saveCapacity().ensureGathererPlacementSaveCapacity(position, changed_ids.items) catch |err| switch (err) {
                     error.WorkingCapacityExceeded, error.ManifestCapacityExceeded, error.OutputCapacityTooSmall, error.Capacity => {
                         reply.deinit(allocator);
                         reply = WorldChunk.initEmpty();
@@ -14260,7 +13998,7 @@ const WorkerState = struct {
     fn prepareEditWorkbenches(self: *WorkerState, read: *ReadContext, write: mutation_guard.Write) !workbench.Plan {
         const allocator = read.allocator;
         const live = self.liveAllocator(allocator);
-        var plan: workbench.Plan = .{ .record_limit = if (self.persistence_service) |service| service.workbenchSaveRecordLimit(@intFromBool(write.material == .basket), .{}) else workbench.max_entries };
+        var plan: workbench.Plan = .{ .record_limit = if (self.persistence_service) |service| service.saveCapacity().workbenchSaveRecordLimit(@intFromBool(write.material == .basket), .{}) else workbench.max_entries };
         errdefer plan.deinit(live);
         try plan.breakPatterns(&self.workbenches, live, self.layout, write.block, write.material);
         // Removed quarry cargo changes the quarry's contents without releasing its
@@ -14281,7 +14019,7 @@ const WorkerState = struct {
         discovered: *const workbench.Candidates,
     ) !workbench.Plan {
         const live = self.liveAllocator(allocator);
-        var plan: workbench.Plan = .{ .record_limit = if (self.persistence_service) |service| service.workbenchSaveRecordLimit(0, .{}) else workbench.max_entries };
+        var plan: workbench.Plan = .{ .record_limit = if (self.persistence_service) |service| service.saveCapacity().workbenchSaveRecordLimit(0, .{}) else workbench.max_entries };
         errdefer plan.deinit(live);
         var candidates: workbench.Candidates = .empty;
         defer candidates.deinit(allocator);
@@ -16371,11 +16109,11 @@ const TreeChunkSaveTest = struct {
             return;
         }
         if (self.action == .tighten_bench_limit) {
-            service.store.?.limits.max_tree_global_bytes = service.globalCaptureBound(0, .{ .piles = 1, .growth = -1 }, 0, .admission).retained / 2;
+            service.store.?.limits.max_tree_global_bytes = service.saveCapacity().globalCaptureBound(0, .{ .piles = 1, .growth = -1 }, 0, .admission).retained / 2;
             return;
         }
         if (self.action == .tighten_growth_limit) {
-            service.store.?.limits.max_tree_global_bytes = service.globalCaptureBound(0, .{}, 0, .capture).retained / 2;
+            service.store.?.limits.max_tree_global_bytes = service.saveCapacity().globalCaptureBound(0, .{}, 0, .capture).retained / 2;
             return;
         }
         if (self.action == .check_young_bench or self.action == .check_young_without_bench) {
@@ -17221,7 +16959,7 @@ test "tree cut order reopens stopped and canceled, protects paid work and trades
                     {
                         const limit = saved.limits.max_tree_global_bytes;
                         defer saved.limits.max_tree_global_bytes = limit;
-                        saved.limits.max_tree_global_bytes = service.globalCaptureBound(0, .{}, 0, .capture).retained / 2;
+                        saved.limits.max_tree_global_bytes = service.saveCapacity().globalCaptureBound(0, .{}, 0, .capture).retained / 2;
                         try std.testing.expectError(error.Capacity, service.confirmTreeCutOrder(selection, &.{ second, first }));
                         try std.testing.expectEqual(0, state.cut_orders.orders.count());
                         try std.testing.expectEqual(0, state.cut_orders.roots.count());
@@ -17229,14 +16967,14 @@ test "tree cut order reopens stopped and canceled, protects paid work and trades
                     }
                     const id = try service.confirmTreeCutOrder(selection, &.{ second, first });
                     if (self.phase == .seed_both) {
-                        const actual = service.globalCaptureBound(0, .{}, 0, .capture).retained / 2;
+                        const actual = service.saveCapacity().globalCaptureBound(0, .{}, 0, .capture).retained / 2;
                         saved.limits.max_tree_global_bytes = actual;
                         try std.testing.expectError(error.Capacity, service.preparePaidTreeCut(id, first.instance()));
                         try std.testing.expectEqual(2, state.cut_orders.get(id).?.pending);
                         try std.testing.expectEqual(0, state.cut_orders.reserved_piles);
                         saved.limits.max_tree_global_bytes = actual + format.global_section_header_size + log_pile_wire.header_size + log_pile_wire.record_size;
                         service.commitPaidTreeCut(try service.preparePaidTreeCut(id, first.instance()));
-                        try std.testing.expectError(error.Capacity, service.ensureTreeSaveCapacity(null, 0, 0, .{ .piles = 1 }));
+                        try std.testing.expectError(error.Capacity, service.saveCapacity().ensureTreeSaveCapacity(null, 0, 0, .{ .piles = 1 }));
                         service.commitPaidTreeCut(try service.preparePaidTreeCut(id, second.instance()));
                         try std.testing.expectEqual(2, state.cut_orders.get(id).?.active);
                         try std.testing.expectEqual(1, state.cut_orders.reserved_piles);
@@ -17273,14 +17011,14 @@ test "tree cut order reopens stopped and canceled, protects paid work and trades
                     }
                     const paid = state.cut_orders.nextPaid().?;
                     const saved = service.store.?;
-                    saved.limits.max_tree_global_bytes = service.globalCaptureBound(0, .{}, 0, .capture).retained / 2;
+                    saved.limits.max_tree_global_bytes = service.saveCapacity().globalCaptureBound(0, .{}, 0, .capture).retained / 2;
                     _ = try service.tryFellPaidTree(target(first), paid);
                     try std.testing.expectError(error.StalePaidCut, service.tryFellPaidTree(target(first), paid));
                     try std.testing.expectEqual(0, state.cut_orders.orders.count());
                     try std.testing.expectEqual(2, state.log_piles.records.count());
                 },
                 .finish_both => {
-                    service.store.?.limits.max_tree_global_bytes = service.globalCaptureBound(0, .{}, 0, .admission).retained / 2;
+                    service.store.?.limits.max_tree_global_bytes = service.saveCapacity().globalCaptureBound(0, .{}, 0, .admission).retained / 2;
                     while (state.cut_orders.nextPaid()) |paid| {
                         const record = if (paid.instance.eql(first.instance())) first else second;
                         _ = try service.tryFellPaidTree(target(record), paid);
@@ -18296,7 +18034,7 @@ const LogPileSaveTest = struct {
                 try std.testing.expectEqual(1, piles.next_id);
                 try std.testing.expectEqual(0, piles.records.count());
             },
-            .check_site_limit => try std.testing.expectError(error.Capacity, service.blueprintJournalTerrainAllowance(0, 1)),
+            .check_site_limit => try std.testing.expectError(error.Capacity, service.saveCapacity().blueprintJournalTerrainAllowance(0, 1)),
             .check_bench_limit => {
                 try WorkbenchTest.floor(state, bench, null);
                 try WorkbenchTest.members(state, bench, 1);
@@ -18347,7 +18085,7 @@ const TreeGrowthSaveTest = struct {
             .seed => {
                 const budget = &service.store.?.limits.max_tree_global_bytes;
                 const prior = budget.*;
-                budget.* = service.globalCaptureBound(0, .{ .growth = 1 }, 0, .admission).retained / 2 - 1;
+                budget.* = service.saveCapacity().globalCaptureBound(0, .{ .growth = 1 }, 0, .admission).retained / 2 - 1;
                 try std.testing.expectError(error.Capacity, state.prepareTreePlant(a, 0, .{ -1, 24, 64 }));
                 try std.testing.expectEqual(1, growth.next_id);
                 try std.testing.expectEqual(null, growth.nextDeadline());
@@ -18867,7 +18605,7 @@ const TreeGrowthTransactionSaveTest = struct {
                 try WorkbenchTest.raw(state, wall, .{ .put = .stone });
                 const budget = &service.store.?.limits.max_tree_global_bytes;
                 const original = budget.*;
-                budget.* = service.globalCaptureBound(0, .{ .growth = 1 }, 0, .admission).retained / 2 - 1;
+                budget.* = service.saveCapacity().globalCaptureBound(0, .{ .growth = 1 }, 0, .admission).retained / 2 - 1;
                 const actor: tree_edits.Player = .{ .id = 1, .inventory_revision = 0 };
                 try std.testing.expectError(error.Capacity, service.tryPlantTree(T.position, actor));
                 try std.testing.expectEqual(.grass, try T.material(service, T.floor));
@@ -19292,18 +19030,18 @@ test "tree crown cover admits quarry soil save costs and invalidates stale minin
                 var removed: tree_felling.Removals = .empty;
                 defer removed.deinit(T.a);
                 try service.collectOutgoingTree(&read, active.current(), &removed);
-                var plan: WorldDataService.TreeTerrainPlan = .{};
-                defer plan.deinit(service);
+                var plan: TreeTerrainPlan = .{};
+                defer plan.deinit(service.allocator, state.liveAllocator(service.allocator));
                 try service.prepareTreeTerrain(&read, &plan, active.current(), active.next(), &removed, .{});
                 try std.testing.expectEqual(1, plan.zone_grass.items.len);
                 try std.testing.expectEqual(grass, plan.zone_grass.items[0].cell);
                 try std.testing.expect(plan.zone_grass.items[0].covered);
                 try std.testing.expectEqual(0, plan.benches.additions.records.count());
-                const terrain = try service.captureTerrainBoundWithTreePlan(&.{}, null, &plan.chunks);
+                const terrain = try service.saveCapacity().captureTerrainBound(.{ .planned = &plan.chunks });
                 const previous_limit = service.limits.working_bytes;
                 defer service.limits.working_bytes = previous_limit;
-                service.limits.working_bytes = try service.captureAdmissionWorkingBytes(terrain, 0);
-                try service.ensureTreeSaveCapacity(terrain, 0, 0, .{});
+                service.limits.working_bytes = try service.saveCapacity().captureAdmissionWorkingBytes(terrain, 0);
+                try service.saveCapacity().ensureTreeSaveCapacity(terrain, 0, 0, .{});
                 try std.testing.expectError(error.WorkingCapacityExceeded, service.tryAdvanceTreeGrowth(active));
                 try std.testing.expectEqual(active, service.dueTreeGrowth().?);
                 try std.testing.expectEqual(.grass, state.zones.cellAt(grass).?.material);
@@ -27558,14 +27296,14 @@ const BlueprintJournalBudgetTest = struct {
         var low: usize = 0;
         var high: usize = 64 * 1024 * 1024;
         service.limits.working_bytes = high;
-        if (try service.blueprintJournalAllowance() < wanted) return error.TestBudgetTooLarge;
+        if (try service.saveCapacity().blueprintJournalTerrainAllowance(1, 0) < wanted) return error.TestBudgetTooLarge;
         while (low < high) {
             const middle = low + (high - low) / 2;
             service.limits.working_bytes = middle;
-            if (try service.blueprintJournalAllowance() >= wanted) high = middle else low = middle + 1;
+            if (try service.saveCapacity().blueprintJournalTerrainAllowance(1, 0) >= wanted) high = middle else low = middle + 1;
         }
         service.limits.working_bytes = low;
-        try std.testing.expectEqual(wanted, try service.blueprintJournalAllowance());
+        try std.testing.expectEqual(wanted, try service.saveCapacity().blueprintJournalTerrainAllowance(1, 0));
     }
 
     fn seed(fixture: *BlueprintSaveFixture) !void {
@@ -27659,7 +27397,7 @@ test "blueprint journal memory backpressure preserves physical inventory and pro
     const operation: blueprint_wire.Op = .{ .fulfill = .{ .instance_id = 1, .cell_index = 0 } };
     var one: blueprint_wire.PrepareSummary = .{};
     try one.addOperation(operation, 0);
-    const one_bytes = try fixture.service.blueprintJournalMemory(one, std.ArrayList(blueprint_wire.Op).growCapacity(1));
+    const one_bytes = try fixture.service.saveCapacity().blueprintJournalMemory(one, std.ArrayList(blueprint_wire.Op).growCapacity(1));
     try BlueprintJournalBudgetTest.allowance(&fixture.service, one_bytes + 128);
     // An existing writer makes the deferred command wait instead of starting
     // I/O against this deliberately minimal Store fixture.
@@ -27694,7 +27432,7 @@ test "blueprint journal reservations include old new growth and the in flight en
     try next.addOperation(operation, 0);
     const next_capacity = std.ArrayList(blueprint_wire.Op).growCapacity(capacity + 1);
     const growth_peak = (capacity + next_capacity) * @sizeOf(blueprint_wire.Op);
-    try std.testing.expect(growth_peak > try fixture.service.blueprintJournalMemory(next, next_capacity));
+    try std.testing.expect(growth_peak > try fixture.service.saveCapacity().blueprintJournalMemory(next, next_capacity));
     try BlueprintJournalBudgetTest.allowance(&fixture.service, growth_peak - 1);
     try std.testing.expectError(error.JournalBackpressure, fixture.service.reserveBlueprintJournal(operation));
     try std.testing.expectEqual(@as(usize, capacity), fixture.service.blueprint_journal.capacity);
@@ -27719,6 +27457,37 @@ test "blueprint journal reservations include old new growth and the in flight en
     try fixture.service.reserveBlueprintJournal(operation);
     fixture.service.appendBlueprintJournal(operation);
     try std.testing.expectEqual(before.operation_count + 1, fixture.service.blueprint_journal_summary.operation_count);
+}
+
+test "capture capacity uses current player bytes at the minimum output queue" {
+    var fixture: BlueprintSaveFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const terrain: save_capacity.CaptureTerrainBound = .{ .sources = 1, .scratch = 512, .output = 1024 };
+    const input: save_capacity.CapturePreflightInput = .{
+        .terrain = terrain,
+        .global = .{ .retained = 0, .scratch = 0 },
+        .blueprint_change_bytes = 0,
+        .blueprint_prepare_bytes = 0,
+        .journal_capacity_bytes = 0,
+        .warehouse_capture_bytes = 0,
+        .zone_capture_bytes = 0,
+    };
+    const capacity = service.saveCapacity();
+    const old_overhead = try capacity.captureWorkingOverhead(terrain.sources, terrain.scratch);
+    const player = service.players.getPtr(1).?;
+    const old_size = format.encodedPlayerSize(player.*);
+    service.changePlayerInventory(player, @backingInt(rules.BlockType.dirt));
+    const growth = format.encodedPlayerSize(player.*) - old_size;
+    try std.testing.expect(growth > 0);
+
+    service.limits.working_bytes = old_overhead + growth + terrain.output;
+    const preflight = try capacity.capturePreflight(input);
+    try std.testing.expectEqual(terrain.output, preflight.output_bytes);
+    try std.testing.expectEqual(service.limits.working_bytes, preflight.working_bytes);
+    service.limits.working_bytes -= 1;
+    try std.testing.expectError(error.WorkingCapacityExceeded, capacity.capturePreflight(input));
 }
 
 test "budgeted blueprint writer drains prefixes retries fills and restores an atomic suffix" {
@@ -27748,7 +27517,7 @@ test "budgeted blueprint writer drains prefixes retries fills and restores an at
     try std.testing.expectEqual(OperationStatus.success, fixture.client.pending.responses.items[0].operation.?.status);
     const prefix = fixture.service.blueprint_journal_summary;
     const source = persistence.Source.freeze(test_layout.encodeChunkCoords(.{ 0, 0, 2 }), 0, fixture.service.worker_state.modified_chunks.getPtr(test_layout.encodeChunkCoords(.{ 0, 0, 2 })).?);
-    const full_capture = fixture.service.limits.output_bytes + try fixture.service.captureWorkingOverhead(1, try persistence.scratchBound(source)) + prefix.encoded_bytes + try blueprint_wire.prepareMemoryBound(prefix, store.limits.blueprints) + fixture.service.blueprint_journal.capacity * @sizeOf(blueprint_wire.Op);
+    const full_capture = fixture.service.limits.output_bytes + try fixture.service.saveCapacity().captureWorkingOverhead(1, try persistence.scratchBound(source)) + prefix.encoded_bytes + try blueprint_wire.prepareMemoryBound(prefix, store.limits.blueprints) + fixture.service.blueprint_journal.capacity * @sizeOf(blueprint_wire.Op);
     // Simulate a tighter capture budget after admission. The queue can shrink
     // by one byte while the complete atomic blueprint prefix remains intact.
     fixture.service.limits.working_bytes = full_capture - 1;
@@ -27778,7 +27547,7 @@ test "budgeted blueprint writer drains prefixes retries fills and restores an at
     const fill_last: blueprint_wire.Op = .{ .fulfill = .{ .instance_id = 1, .cell_index = 2 } };
     var one: blueprint_wire.PrepareSummary = .{};
     try one.addOperation(fill_last, 0);
-    try BlueprintJournalBudgetTest.allowance(&fixture.service, (try fixture.service.blueprintJournalMemory(one, std.ArrayList(blueprint_wire.Op).growCapacity(1))) + 128);
+    try BlueprintJournalBudgetTest.allowance(&fixture.service, (try fixture.service.saveCapacity().blueprintJournalMemory(one, std.ArrayList(blueprint_wire.Op).growCapacity(1))) + 128);
     BlueprintJournalBudgetTest.fill(&fixture, 4, 2, .planks);
     try std.testing.expect(fixture.service.operation_deferred);
     try std.testing.expectEqual(@as(usize, 1), fixture.service.pending.len);
@@ -41514,8 +41283,8 @@ test "gatherer and quarry admission retain enough working memory for the next sa
             const chunk = service.layout.encodeChunkCoords(coords);
             try service.worker_state.ensureResident(service.allocator, coords);
             const upcoming_basket = probe.phase == .basket;
-            const terrain = try service.captureTerrainBound(&.{chunk}, if (upcoming_basket) chunk else null);
-            var required = try service.captureAdmissionWorkingBytes(terrain, @intFromBool(upcoming_basket));
+            const terrain = try service.saveCapacity().captureTerrainBound(.{ .touched = &.{chunk}, .basket_chunk = if (upcoming_basket) chunk else null });
+            var required = try service.saveCapacity().captureAdmissionWorkingBytes(terrain, @intFromBool(upcoming_basket));
             if (!upcoming_basket) {
                 const zone = try zone_wire.admissionBound(&service.worker_state.zones, quarry.bounds, &.{}, service.store.?.limits.zones);
                 required += 2 * zone.changes_size + zone.scratch;
