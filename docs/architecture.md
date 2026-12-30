@@ -137,6 +137,8 @@ The warehouse implementation shares the world-service executor while retaining s
 
 GPU operations run on the application thread. The service generates data and face records without accessing GPU resources.
 
+For a saved world, `WorldDataService` owns startup and installs restored state before launching any background tasks. `world_service_restore.zig` reads terrain on demand and checks saved records against terrain and the records they depend on. Startup restores construction claims before quarries and warehouses, then checks log-pile and tree state and restores workbench and gatherer registrations before completing delivery validation. Chunk loads validate the protected floor and tree-growth records before installing the chunk.
+
 Each producer/consumer thread uses its own `Client` endpoint and controls its request-ID counter. The service owns the endpoint and its queued replies until teardown. The worker owns subscription state and packages under construction. Client methods use the shared request mailbox for submission and command-ledger accounting, and the worker uses that same queue to order requests with helper completions. The service allocator must support concurrent allocation.
 
 Submission transfers owned request payloads to the queue on acceptance. The worker publishes owned reply packages, which move to the caller when it takes or waits for them. The caller then consumes or frees them using the service allocator. This ownership includes publication leases until their corresponding payloads are released. The service cleans up unclaimed replies after callers stop using the endpoints and the worker exits.

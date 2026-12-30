@@ -5,8 +5,15 @@ const warehouses = @import("warehouse_layout.zig");
 const workbenches = @import("workbench_registration.zig");
 const Schedule = @import("warehouse_haul_jobs.zig").Schedule;
 const Cell = geometry.Cell;
+const ObjectIdentity = @import("construction_state.zig").Identity;
 
 pub const Error = error{ InvalidJobSchedule, SourceOutOfRange, Overflow };
+
+/// Resolve the live registration for an accepted source or destination.
+pub fn freightEntry(state: *const workbenches.State, world_session: u64, identity: ObjectIdentity) error{InvalidWorkbenchJob}!*workbenches.Entry {
+    if (identity.kind != .workbench or identity.lifetime != identity.id) return error.InvalidWorkbenchJob;
+    return state.activeEntry(world_session, .{ .world_session = identity.world_session, .id = identity.id }) orelse error.InvalidWorkbenchJob;
+}
 
 pub const Direction = enum {
     inbound,

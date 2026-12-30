@@ -108,6 +108,7 @@ pub const extraction_zone_commands = @import("extraction_zone_commands.zig");
 const PublicationBudget = @import("construction_publication_budget.zig").Budget;
 pub const commands = @import("construction_commands.zig");
 const client_module = @import("world_service_client.zig");
+const world_restore = @import("world_service_restore.zig");
 const protocol = @import("world_service_protocol.zig");
 const Mailbox = @import("world_service_mailbox.zig").Mailbox;
 const Request = protocol.Request;
@@ -660,21 +661,7 @@ pub const WorldDataService = struct {
     fn createConfigured(io: Io, allocator: std.mem.Allocator, layout: *const WorldLayout, generator: WorldGenerator, store: ?*storage.Store, limits: persistence.Limits, clock_mode: @FieldType(WorldDataService, "clock_mode"), quarry_scheduling: @FieldType(WorldDataService, "quarry_scheduling"), test_food_fixture: bool) !*WorldDataService {
         if (!@import("builtin").is_test and test_food_fixture) return error.InvalidFixture;
         // Reject mismatched descriptors before preparing terrain or launching work.
-        if (store) |saved| {
-            const descriptor = try format.decodeDescriptor(saved.descriptor);
-            const seed: u64 = switch (generator) {
-                .flat => 0,
-                .flat_seeded => |value| value,
-                .natural => |value| value.seed,
-                .terrain => return error.UnsupportedGenerator,
-            };
-            const settings: format.GeneratorSettings = switch (generator) {
-                .flat, .flat_seeded => .flat,
-                .natural => |value| .{ .natural = value.settings },
-                .terrain => unreachable,
-            };
-            try format.validateRuntimeIdentity(descriptor, .{ @intCast(layout.size_in_chunks[0]), @intCast(layout.size_in_chunks[1]), @intCast(layout.size_in_chunks[2]) }, seed, settings);
-        }
+        if (store) |saved| try world_restore.validateDescriptor(saved, layout, generator);
         const owned_layout = try allocator.create(WorldLayout);
         errdefer allocator.destroy(owned_layout);
         owned_layout.* = layout.*;
@@ -753,57 +740,7 @@ pub const WorldDataService = struct {
         try self.waiting_reads.ensureTotalCapacityPrecise(allocator, read_capacity);
         try self.retry_reads.ensureTotalCapacityPrecise(allocator, read_capacity);
         self.lifecycle.last_success_ns = persistence.now(io);
-        if (store) |saved| {
-            self.catalog = try saved.snapshotCatalog();
-            self.initial_time = try format.decodeGlobal(saved.global);
-            self.worker_state.time = self.initial_time;
-            self.clock_driver.time = self.initial_time;
-            self.clock_presentation_milliseconds.store(self.initial_time.milliseconds, .monotonic);
-            self.pending_time = self.initial_time;
-            self.worker_state.persistence_service = self;
-            self.status.sequence = saved.sequence;
-            self.status.durable_sequence = saved.sequence;
-            var player_reader: format.Reader = .{ .bytes = saved.players };
-            for (0..@intCast(saved.player_count)) |_| {
-                const player = try format.readPlayerAt(&player_reader, .at(self.initial_time));
-                try self.players.put(allocator, player.id, player);
-                self.player_expansion_bytes = try std.math.add(usize, self.player_expansion_bytes, format.encodedPlayerSize(player) - 53);
-                if (player.craft) |craft| try self.hand_craft_deadlines.insert(allocator, .{ .id = player.id, .deadline = craft.deadline });
-                if (player.crate) |crate| if (crate.expiry()) |expiry| {
-                    try self.hand_food_deadlines.insert(allocator, .{ .id = player.id, .deadline = expiry });
-                };
-                try self.restored_players.put(allocator, player.id, player);
-            }
-            var chunk_locations = saved.index.iterator();
-            while (chunk_locations.next()) |entry| if (entry.value_ptr.food_expiry) |expiry| {
-                try self.reserveFoodExpiry(entry.key_ptr.*);
-                self.placed_food_deadlines.setAssumeCapacity(.{ .id = entry.key_ptr.*, .deadline = expiry });
-            };
-            try self.restoreBlueprints(saved);
-            try self.restoreExtractionZones(saved);
-            try self.restoreWarehouses(saved);
-            try self.warehouse_food_deadlines.ensureTotalCapacity(allocator, self.worker_state.warehouses.food_count);
-            var warehouses = self.worker_state.warehouses.records.valueIterator();
-            while (warehouses.next()) |record| if (record.food_stock.expiry()) |deadline| {
-                try self.warehouse_food_deadlines.insert(allocator, .{ .id = record.identity.id, .deadline = deadline });
-            };
-            const simulation = try format.globalSimulation(saved.global);
-            const live = self.worker_state.liveAllocator(allocator);
-            self.worker_state.log_piles = try log_pile_wire.restore(live, simulation.piles, self.layout.size_in_blocks, self.initial_time);
-            try self.validateRestoredLogPiles(saved);
-            try self.validateRestoredLogPileHauls();
-            self.worker_state.tree_growth = try tree_growth_wire.restore(live, simulation.growth, self.layout.size_in_blocks, self.initial_time);
-            try self.validateRestoredGrowthRoots(saved);
-            self.worker_state.cut_orders = try cut_order_wire.restore(live, simulation.cuts, self.layout.size_in_blocks, saved.limits.zones.zone_budgets, self.initial_time, simulation.growth.next_id);
-            try self.validateRestoredCutRoots(saved);
-            try self.restoreWorkbenches(saved);
-            try self.validateRestoredConstructionJobs(&self.worker_state.warehouses);
-            try self.restoreGatherers(saved);
-            try self.ensureGlobalCaptureFits(self.globalCaptureBound(self.worker_state.reserved_gatherers, .{}, 0, .admission));
-            try self.restoreFoodHauls();
-            try self.validateRestoredWorkbenchHauls();
-            try self.restoreDeferredWork(saved);
-        }
+        if (store) |saved| try self.restorePersistentState(saved);
         self.observeWarehouseCapacity();
         // A one-time restore projection, independent of persistence validation.
         // Observation allocation failure cannot refuse an otherwise valid world.
@@ -853,6 +790,59 @@ pub const WorldDataService = struct {
         self.published_status = self.status;
         self.worker = try io.concurrent(runWorker, .{self});
         return self;
+    }
+
+    fn restorePersistentState(self: *WorldDataService, saved: *storage.Store) !void {
+        const allocator = self.allocator;
+        self.catalog = try saved.snapshotCatalog();
+        self.initial_time = try format.decodeGlobal(saved.global);
+        self.worker_state.time = self.initial_time;
+        self.clock_driver.time = self.initial_time;
+        self.clock_presentation_milliseconds.store(self.initial_time.milliseconds, .monotonic);
+        self.pending_time = self.initial_time;
+        self.status.sequence = saved.sequence;
+        self.status.durable_sequence = saved.sequence;
+        var player_reader: format.Reader = .{ .bytes = saved.players };
+        for (0..@intCast(saved.player_count)) |_| {
+            const player = try format.readPlayerAt(&player_reader, .at(self.initial_time));
+            try self.players.put(allocator, player.id, player);
+            self.player_expansion_bytes = try std.math.add(usize, self.player_expansion_bytes, format.encodedPlayerSize(player) - 53);
+            if (player.craft) |craft| try self.hand_craft_deadlines.insert(allocator, .{ .id = player.id, .deadline = craft.deadline });
+            if (player.crate) |crate| if (crate.expiry()) |expiry| {
+                try self.hand_food_deadlines.insert(allocator, .{ .id = player.id, .deadline = expiry });
+            };
+            try self.restored_players.put(allocator, player.id, player);
+        }
+        var chunk_locations = saved.index.iterator();
+        while (chunk_locations.next()) |entry| if (entry.value_ptr.food_expiry) |expiry| {
+            try self.reserveFoodExpiry(entry.key_ptr.*);
+            self.placed_food_deadlines.setAssumeCapacity(.{ .id = entry.key_ptr.*, .deadline = expiry });
+        };
+        try self.restoreBlueprints(saved);
+        try self.restoreExtractionZones(saved);
+        try self.restoreWarehouses(saved);
+        try self.warehouse_food_deadlines.ensureTotalCapacity(allocator, self.worker_state.warehouses.food_count);
+        var warehouses = self.worker_state.warehouses.records.valueIterator();
+        while (warehouses.next()) |record| if (record.food_stock.expiry()) |deadline| {
+            try self.warehouse_food_deadlines.insert(allocator, .{ .id = record.identity.id, .deadline = deadline });
+        };
+        const simulation = try format.globalSimulation(saved.global);
+        const live = self.worker_state.liveAllocator(allocator);
+        const source = self.restoreSource(saved);
+        self.worker_state.log_piles = try log_pile_wire.restore(live, simulation.piles, self.layout.size_in_blocks, self.initial_time);
+        try source.validateLogPiles(self.worker_state.spaceQueries());
+        try self.validateRestoredLogPileHauls();
+        self.worker_state.tree_growth = try tree_growth_wire.restore(live, simulation.growth, self.layout.size_in_blocks, self.initial_time);
+        try source.validateGrowthRoots(&self.worker_state.tree_growth);
+        self.worker_state.cut_orders = try cut_order_wire.restore(live, simulation.cuts, self.layout.size_in_blocks, saved.limits.zones.zone_budgets, self.initial_time, simulation.growth.next_id);
+        try source.validateCutRoots(&self.worker_state.cut_orders);
+        try self.restoreWorkbenches(saved);
+        try world_restore.validateConstructionJobs(&self.worker_state.warehouses, &self.worker_state.blueprints, &self.worker_state.workbenches, self.worker_state.time, self.layout, self.world_session);
+        try self.restoreGatherers(saved);
+        try self.ensureGlobalCaptureFits(self.globalCaptureBound(self.worker_state.reserved_gatherers, .{}, 0, .admission));
+        try world_restore.restoreFoodHauls(&self.worker_state.warehouses, &self.worker_state.gatherers);
+        try self.validateRestoredWorkbenchHauls();
+        try self.restoreDeferredWork(saved);
     }
 
     /// Immutable after creation; the service must outlive every borrowing client.
@@ -6270,8 +6260,7 @@ pub const WorldDataService = struct {
     }
 
     fn workbenchFreightEntry(self: *const WorldDataService, identity: warehouse_state.Identity) !*workbench.Entry {
-        if (identity.kind != .workbench or identity.lifetime != identity.id) return error.InvalidWorkbenchJob;
-        return self.worker_state.workbenches.activeEntry(self.world_session, .{ .world_session = identity.world_session, .id = identity.id }) orelse error.InvalidWorkbenchJob;
+        return workbench_jobs.freightEntry(&self.worker_state.workbenches, self.world_session, identity);
     }
 
     fn tryStartDirectWorkbenchHaul(self: *WorldDataService, offer: direct_workbench_allocation.Offer) !void {
@@ -8453,9 +8442,7 @@ pub const WorldDataService = struct {
     }
 
     fn restoreDeferredWork(self: *WorldDataService, saved: *const storage.Store) !void {
-        const keys = try deferred_work.decode(self.allocator, saved.pending_work, saved.dimensions, @min(saved.limits.max_pending_work, blueprint_road_updates.capacity));
-        defer self.allocator.free(keys);
-        try self.blueprint_road_queue.restore(self.allocator, keys);
+        try world_restore.restoreDeferredWork(self.allocator, saved, &self.blueprint_road_queue);
         self.captured_work_generation = self.blueprint_road_queue.generation;
     }
 
@@ -8699,118 +8686,14 @@ pub const WorldDataService = struct {
         self.applyEligibleCheckpoint(save.client);
     }
 
-    const RestoreTerrain = struct {
-        const BottomRoots = std.StaticBitSet(CHUNK_SIZE * CHUNK_SIZE);
-
-        service: *WorldDataService,
-        store: *storage.Store,
-        blocks: std.AutoHashMapUnmanaged(ChunkId, *[32768]u8) = .empty,
-        bottom_roots: std.AutoHashMapUnmanaged(ChunkId, BottomRoots) = .empty,
-
-        fn get(context: *@This(), block: [3]u32) !u8 {
-            const coords, const local = world_module.splitBlockCoords(block);
-            const id = context.service.layout.encodeChunkCoords(coords);
-            const data = context.blocks.get(id) orelse blk: {
-                var source_bytes = context.blocks.count() *| @sizeOf([32768]u8) +|
-                    blueprint_runtime.estimatedMapBytes(ChunkId, *[32768]u8, context.blocks.capacity());
-                if (@sizeOf([32768]u8) > blueprint_admission.default_max_snapshot_bytes -| source_bytes) {
-                    // Validation streams across arbitrarily many saved chunks;
-                    // cache capacity cannot make an admitted world unopenable.
-                    context.clearBlocks();
-                    source_bytes = 0;
-                }
-                var source_window: @import("construction_allocation_window.zig").Window = .{ .backing = context.service.allocator, .limit = blueprint_admission.default_max_snapshot_bytes, .used = source_bytes, .peak = source_bytes };
-                const owned = try source_window.allocator().create([32768]u8);
-                errdefer context.service.allocator.destroy(owned);
-                if (try context.store.readChunk(context.service.allocator, id)) |encoded| {
-                    defer context.service.allocator.free(encoded);
-                    var decoded = try context.store.chunkCodec().decode(context.service.allocator, context.store.world_uuid, encoded);
-                    defer decoded.deinit(context.service.allocator);
-                    @memcpy(owned, decoded.blocks);
-                } else {
-                    const generator = ColumnGenerator.init(&context.service.worker_state.generator, .{ coords[0], coords[1] });
-                    const chunk = try generator.tryGenerateChunk(context.service.allocator, coords[2]);
-                    defer chunk.deinit(context.service.allocator);
-                    const raw = chunk.content.toData();
-                    @memcpy(owned, std.mem.asBytes(&raw.blocks));
-                }
-                try context.blocks.put(source_window.allocator(), id, owned);
-                break :blk owned;
-            };
-            return data[transformations.index(local)];
-        }
-        fn clearBlocks(context: *@This()) void {
-            var values = context.blocks.valueIterator();
-            while (values.next()) |value| context.service.allocator.destroy(value.*);
-            context.blocks.deinit(context.service.allocator);
-            context.blocks = .empty;
-        }
-
-        fn hasTreeRootAbove(context: *@This(), bounds: extraction_zone.Bounds, coords: ChunkCoords) !bool {
-            const service = context.service;
-            const layout = service.layout;
-            const id = layout.encodeChunkCoords(coords);
-            const roots = context.bottom_roots.get(id) orelse find: {
-                // Nearby zones often share one upper chunk. Cache a bit per XY
-                // coordinate on the bottom face and bound storage across the world.
-                if (context.bottom_roots.count() == 512) context.bottom_roots.clearRetainingCapacity();
-                const roots = try context.loadBottomFaceRoots(id, coords);
-                context.bottom_roots.put(service.allocator, id, roots) catch {};
-                break :find roots;
-            };
-            var occupied = roots.iterator(.{});
-            while (occupied.next()) |index| {
-                var floor = absoluteCell(coords, @intCast(index));
-                floor[2] -= 1;
-                if (bounds.contains(layout.size_in_blocks[0], floor)) return true;
-            }
-            return false;
-        }
-
-        fn loadBottomFaceRoots(context: *@This(), id: ChunkId, coords: ChunkCoords) !BottomRoots {
-            const service = context.service;
-            const a = service.allocator;
-            if (try context.store.readChunk(a, id)) |encoded| {
-                defer a.free(encoded);
-                const codec = context.store.chunkCodec();
-                var decoded = try codec.decode(a, context.store.world_uuid, encoded);
-                defer decoded.deinit(a);
-                var metadata = try codec.decodeMetadata(a, decoded.view());
-                defer metadata.deinit(a);
-                return bottomFaceRoots(service.layout, id, metadata.tree_records);
-            }
-            if (service.worker_state.generator.profile() != .natural) return .empty;
-            const generator = ColumnGenerator.init(&service.worker_state.generator, .{ coords[0], coords[1] });
-            const chunk = try generator.tryGenerateChunk(a, coords[2]);
-            defer chunk.deinit(a);
-            return bottomFaceRoots(service.layout, id, chunk.metadata.trees.entries.items);
-        }
-
-        fn bottomFaceRoots(layout: *const WorldLayout, id: ChunkId, records: []const tree_ownership.Record) BottomRoots {
-            var roots: BottomRoots = .empty;
-            for (records) |record| {
-                if (record.rootChunk(layout) != id) continue;
-                _, const local = world_module.splitBlockCoords(record.descriptor.root);
-                if (local[2] == 0) roots.set(@as(usize, local[1]) * CHUNK_SIZE + local[0]);
-            }
-            return roots;
-        }
-
-        fn deinit(context: *@This()) void {
-            context.clearBlocks();
-            context.bottom_roots.deinit(context.service.allocator);
-        }
-    };
+    fn restoreSource(self: *const WorldDataService, saved: *storage.Store) world_restore.Source {
+        return .{ .saved = saved, .allocator = self.allocator, .layout = self.layout, .prepared = &self.worker_state.generator };
+    }
 
     fn restoreBlueprints(self: *WorldDataService, saved: *storage.Store) !void {
-        var restore: RestoreTerrain = .{ .service = self, .store = saved };
-        defer restore.deinit();
-        try saved.blueprints.validateTerrain(&restore, RestoreTerrain.get, saved.dimensions);
-        var accepted_instances = saved.blueprints.instances.valueIterator();
-        while (accepted_instances.next()) |instance| for (instance.portions) |portion| {
-            const raw_revision = if (saved.index.get(portion.chunk_id)) |location| location.revision else 0;
-            if (portion.terrain_revision > raw_revision) return error.InvalidBlueprintTerrain;
-        };
+        var terrain = self.restoreSource(saved).openTerrain();
+        defer terrain.deinit();
+        try terrain.validateBlueprints();
         const state = &self.worker_state.blueprints;
         var definitions = saved.blueprints.definitions.valueIterator();
         while (definitions.next()) |definition| {
@@ -8830,19 +8713,7 @@ pub const WorldDataService = struct {
             var native = try self.constructionWindow(0);
             var value = try state.prepareInstance(native.allocator(), self.layout, instance.id, instance.definition_id, instance.owner, instance.origin, @intCast(instance.rotation));
             errdefer value.deinit(self.allocator);
-            if (value.fulfilled.len != instance.fulfilled.len) return error.InvalidBlueprint;
-            @memcpy(value.fulfilled, instance.fulfilled);
-            value.remaining = instance.remaining;
-            value.phase = instance.phase;
-            value.revision = instance.revision;
-            for (instance.portions) |portion| {
-                const slot = value.groupIndex(portion.chunk_id) orelse return error.InvalidBlueprint;
-                if (portion.terrain_revision != 0) {
-                    value.target_groups[slot].transferred = true;
-                    value.target_groups[slot].terrain_revision = portion.terrain_revision;
-                    value.remaining_groups -= 1;
-                }
-            }
+            try world_restore.applyBlueprintProgress(&value, instance);
             if (value.phase == .materializing) try self.construction_work.append(self.allocator, .{ .instance_id = value.id });
             try state.reserveInstance(native.allocator(), self.layout, value);
             if (self.constructionOwnedBytes() +| value.estimatedOwnedBytes() > self.limits.construction_state_bytes) return error.Capacity;
@@ -8859,226 +8730,39 @@ pub const WorldDataService = struct {
     }
 
     fn restoreExtractionZones(self: *WorldDataService, saved: *storage.Store) !void {
-        const world_size = self.layout.size_in_blocks;
         const live = self.worker_state.liveAllocator(self.allocator);
-        var zones = try saved.zones.restore(live, world_size, saved.limits.zones);
-        errdefer zones.deinit(live);
-        if (zones.records.items.len != 0) {
-            const constructions = &self.worker_state.blueprints;
-            var instances = constructions.instances.valueIterator();
-            while (instances.next()) |instance| {
-                if (!instance.active) continue;
-                const definition = constructions.definitions.get(instance.definition_id) orelse return error.InvalidExtractionZoneTerrain;
-                if (zones.intersects(space_queries.constructionBounds(definition.definition.size, instance.origin, instance.rotation))) return error.InvalidExtractionZoneTerrain;
-            }
-            var terrain: RestoreTerrain = .{ .service = self, .store = saved };
-            defer terrain.deinit();
-            var chunks = zones.by_chunk.keyIterator();
-            while (chunks.next()) |coords| {
-                if (!saved.index.contains(self.layout.encodeChunkCoords(@bitCast(coords.*)))) return error.InvalidExtractionZoneTerrain;
-            }
-            for (zones.records.items) |zone| {
-                var cells = zone.bounds.cells(world_size[0]);
-                while (cells.next()) |cell| {
-                    const raw: rules.BlockType = @fromBackingInt(@intCast(try terrain.get(cell)));
-                    const immutable = self.worker_state.generator.isCanonicalDeeprock(cell);
-                    if (immutable or raw != .none) return error.InvalidExtractionZoneTerrain;
-                }
-                // Same-chunk root soil is checked by the decoder. A permanent
-                // quarry still claims its entire top face after exhaustion.
-                const end = zone.bounds.min[2] + zone.bounds.size[2];
-                if (end < world_size[2] and end % CHUNK_SIZE == 0) {
-                    const above: extraction_zone.Bounds = .{ .min = .{ zone.bounds.min[0], zone.bounds.min[1], end }, .size = .{ zone.bounds.size[0], zone.bounds.size[1], 1 } };
-                    var upper = above.chunks(world_size);
-                    while (upper.next()) |coords| if (try terrain.hasTreeRootAbove(zone.bounds, @bitCast(coords))) return error.InvalidExtractionZoneTerrain;
-                }
-            }
-        }
+        const zones = try self.restoreSource(saved).extractionZones(live, &self.worker_state.blueprints);
         self.worker_state.zones.deinit(live);
         self.worker_state.zones = zones;
         self.durable_zone_revision = zones.revision;
     }
 
     fn restoreWarehouses(self: *WorldDataService, saved: *storage.Store) !void {
-        var state = try warehouse_wire.decodeStateAt(self.allocator, saved.warehouses, @bitCast(self.layout.size_in_blocks), self.world_session, saved.limits.warehouses, .at(try format.decodeGlobal(saved.global)));
-        errdefer state.deinit(self.allocator);
-        const claims = self.worker_state.spaceQueries();
-        var terrain: RestoreTerrain = .{ .service = self, .store = saved };
-        defer terrain.deinit();
-        var records = state.records.valueIterator();
-        while (records.next()) |record| {
-            const geometry = record.geometry;
-            if (claims.warehouseEnvelopeIntersectsQuarry(geometry)) return error.InvalidWarehouseTerrain;
-            const inset = self.worker_state.generator.playableYInset();
-            const ymin = @as(i64, geometry.origin[1]) + geometry.bounds.ymin - 1;
-            const ymax = @as(i64, geometry.origin[1]) + geometry.bounds.ymax + 1;
-            if (ymin < inset or ymax >= self.layout.size_in_blocks[1] - inset) return error.InvalidWarehouseTerrain;
-            var y = geometry.bounds.ymin;
-            while (y <= geometry.bounds.ymax) : (y += 1) {
-                var x = geometry.bounds.xmin;
-                while (x <= geometry.bounds.xmax) : (x += 1) {
-                    const cell = geometry.worldCell(self.layout.size_in_blocks, .{ x, y, -1 }) orelse return error.InvalidWarehouseTerrain;
-                    if (claims.quarryClaimed(cell) or !(try self.restoredWarehouseMaterial(&terrain, cell)).canSupportPallet()) return error.InvalidWarehouseTerrain;
-                }
-            }
-            var z: i8 = 0;
-            while (z < warehouse_layout.levels) : (z += 1) {
-                y = geometry.bounds.ymin - 1;
-                while (y <= geometry.bounds.ymax + 1) : (y += 1) {
-                    var x = geometry.bounds.xmin - 1;
-                    while (x <= geometry.bounds.xmax + 1) : (x += 1) {
-                        const cell = geometry.worldCell(self.layout.size_in_blocks, .{ x, y, z }) orelse return error.InvalidWarehouseTerrain;
-                        if (claims.isBlueprintMember(cell)) return error.InvalidWarehouseTerrain;
-                        const expected: rules.BlockType = if (geometry.containsMember(.{ x, y, z })) .pallet else .none;
-                        if (try self.restoredWarehouseMaterial(&terrain, cell) != expected) return error.InvalidWarehouseTerrain;
-                    }
-                }
-            }
-        }
-        try self.validateRestoredQuarryJobs(&state);
-        try self.validateRestoredWarehouseHaulJobs(&state);
-        self.worker_state.warehouses.deinit(self.allocator);
-        self.worker_state.warehouses = state;
-        self.durable_warehouse_revision = state.revision;
-    }
-
-    fn validateRestoredLogPiles(self: *WorldDataService, saved: *storage.Store) !void {
         const state = &self.worker_state;
-        const world_size = self.layout.size_in_blocks;
-        const claims = state.spaceQueries();
-        var terrain: RestoreTerrain = .{ .service = self, .store = saved };
+        const source = self.restoreSource(saved);
+        var warehouses = try source.decodeWarehouses(self.world_session);
+        errdefer warehouses.deinit(self.allocator);
+        var terrain = source.openTerrain();
         defer terrain.deinit();
-        var records = state.log_piles.records.valueIterator();
-        while (records.next()) |record| for ([_]?log_pile.Column{
-            record.occupiedColumn(world_size, .root), record.occupiedColumn(world_size, .neighbor),
-        }) |occupied| {
-            const column = occupied orelse continue;
-            const inset = state.generator.playableYInset();
-            if (column.base[1] < inset or column.base[1] >= world_size[1] - inset) return error.InvalidPileTerrain;
-            var cell = column.supportCell();
-            while (cell[2] < column.base[2] + column.height) : (cell[2] += 1) {
-                if (claims.blocksRestoredPileCell(cell)) return error.InvalidPileTerrain;
-                const material: rules.BlockType = @fromBackingInt(@intCast(try terrain.get(cell)));
-                if (cell[2] < column.base[2]) {
-                    if (!material.canSupportPallet()) return error.InvalidPileTerrain;
-                } else if (material != .none) return error.InvalidPileTerrain;
-            }
-        };
-    }
-
-    fn validateRestoredGrowthRoots(self: *WorldDataService, saved: *storage.Store) !void {
-        const growth = &self.worker_state.tree_growth;
-        if (growth.count() == 0) return;
-        const a = self.allocator;
-        const root_chunks = try a.alloc(ChunkId, growth.count());
-        defer a.free(root_chunks);
-        var roots = growth.roots.keyIterator();
-        for (root_chunks) |*id| {
-            const coords, _ = world_module.splitBlockCoords(roots.next().?.*);
-            id.* = self.layout.encodeChunkCoords(coords);
-        }
-        std.mem.sortUnstable(ChunkId, root_chunks, {}, std.sort.asc(ChunkId));
-        const codec = saved.chunkCodec();
-        var matched: usize = 0;
-        for (root_chunks, 0..) |id, i| {
-            if (i != 0 and root_chunks[i - 1] == id) continue;
-            const encoded = (try saved.readChunk(a, id)) orelse return error.InvalidTreeGrowthTerrain;
-            defer a.free(encoded);
-            var chunk = try codec.decode(a, saved.world_uuid, encoded);
-            defer chunk.deinit(a);
-            var metadata = try codec.decodeMetadata(a, chunk.view());
-            defer metadata.deinit(a);
-            try self.validateSavedGrowthRecords(metadata.tree_records);
-            for (metadata.tree_records) |record| {
-                if (record.rootChunk(self.layout) == id and growth.at(record.descriptor.root) != null) matched += 1;
-            }
-        }
-        if (matched != growth.count()) return error.InvalidTreeGrowthTerrain;
-    }
-
-    fn validateSavedGrowthRecords(self: *const WorldDataService, records: []const tree_ownership.Record) !void {
-        const growth = &self.worker_state.tree_growth;
-        for (records) |record| {
-            if (growth.at(record.descriptor.root)) |active| {
-                if (!std.meta.eql(record, active.current())) return error.InvalidTreeGrowthTerrain;
-            } else switch (record.descriptor.variant.shape_id) {
-                .sapling, .young => return error.InvalidTreeGrowthTerrain,
-                else => if (record.lifetime >= growth.next_id) return error.InvalidTreeGrowthTerrain,
-            }
-        }
-    }
-
-    fn validateRestoredCutRoots(self: *WorldDataService, saved: *storage.Store) !void {
-        const state = &self.worker_state;
-        if (state.cut_orders.roots.count() == 0) return;
-        const a = self.allocator;
-        const root_chunks = try a.alloc(ChunkId, state.cut_orders.roots.count());
-        defer a.free(root_chunks);
-        var roots = state.cut_orders.roots.keyIterator();
-        for (root_chunks) |*id| {
-            const coords, _ = world_module.splitBlockCoords(roots.next().?.*);
-            id.* = self.layout.encodeChunkCoords(coords);
-        }
-        std.mem.sortUnstable(ChunkId, root_chunks, {}, std.sort.asc(ChunkId));
-        const codec = saved.chunkCodec();
-        var matched: usize = 0;
-        for (root_chunks, 0..) |id, i| {
-            if (i != 0 and root_chunks[i - 1] == id) continue;
-            if (try saved.readChunk(a, id)) |encoded| {
-                defer a.free(encoded);
-                var chunk = try codec.decode(a, saved.world_uuid, encoded);
-                defer chunk.deinit(a);
-                var metadata = try codec.decodeMetadata(a, chunk.view());
-                defer metadata.deinit(a);
-                matched += self.countRestoredCutRoots(id, metadata.tree_records);
-            } else if (state.generator.profile() == .natural) {
-                const coords = self.layout.decodeChunkId(id);
-                const generator = ColumnGenerator.init(&state.generator, .{ coords[0], coords[1] });
-                const column = &generator.column.natural;
-                for (column.trees[0..column.tree_count]) |tree| {
-                    const record = tree_ownership.Record.generated(tree.descriptor());
-                    if (record.rootChunk(self.layout) == id and state.cut_orders.claim(record.instance()) != null) matched += 1;
-                }
-            }
-        }
-        if (matched != root_chunks.len) return error.InvalidCutTargetTerrain;
-    }
-
-    fn countRestoredCutRoots(self: *const WorldDataService, id: ChunkId, records: []const tree_ownership.Record) usize {
-        var matched: usize = 0;
-        for (records) |record| {
-            switch (record.descriptor.variant.shape_id) {
-                .sapling, .young => continue,
-                else => {},
-            }
-            if (record.rootChunk(self.layout) == id and self.worker_state.cut_orders.claim(record.instance()) != null) matched += 1;
-        }
-        return matched;
+        try terrain.validateWarehouses(&warehouses, state.time, state.spaceQueries());
+        state.warehouses.deinit(self.allocator);
+        state.warehouses = warehouses;
+        self.durable_warehouse_revision = warehouses.revision;
     }
 
     fn restoreWorkbenches(self: *WorldDataService, saved: *storage.Store) !void {
-        const simulation = try format.globalSimulation(saved.global);
-        var reader = try workbench_wire.Reader.init(simulation.workbenches);
         const state = &self.worker_state.workbenches;
         const live = self.worker_state.liveAllocator(self.allocator);
-        var terrain: RestoreTerrain = .{ .service = self, .store = saved };
-        defer terrain.deinit();
-        var context: WorkbenchView = .{ .state = &self.worker_state, .restore = &terrain };
-        while (try reader.next(self.layout)) |snapshot| {
+        var reader = try self.restoreSource(saved).workbenches(self.worker_state.spaceQueries());
+        defer reader.deinit();
+        while (try reader.next()) |snapshot| {
             const record = snapshot.record;
-            if (record.registered()) {
-                const geometry = record.geometry;
-                if (!WorkbenchView.compatible(&context, geometry) or self.worker_state.spaceQueries().workbenchHitsConstructionTarget(geometry) or
-                    !try workbench.matches(self.layout, geometry, context.view())) return error.InvalidWorkbench;
-            } else if (record.phase == .deferred and !WorkbenchView.deferred(&context, record.geometry)) {
-                return error.InvalidWorkbench;
-            }
             try state.restoreEntry(live, self.layout, record);
             if (record.production.recipe != null) {
                 const schedule = &self.worker_state.workbench_schedule;
                 try schedule.addConfigured(live);
                 const entry = state.records.get(record.id).?;
-                if (reader.schema < workbench_wire.global_version) entry.arrival_eligible_since = self.worker_state.time;
+                if (reader.decoded.schema < workbench_wire.global_version) entry.arrival_eligible_since = self.worker_state.time;
                 if (snapshot.arrival == .eligible_since) entry.arrival_eligible_since = snapshot.arrival.eligible_since;
                 if (record.production.deadline() != null) schedule.addDeadline(entry);
                 self.refreshWorkbenchStart(entry);
@@ -9091,256 +8775,23 @@ pub const WorldDataService = struct {
                 if (snapshot.arrival == .delivered) schedule.recordReadyArrival(entry, snapshot.arrival.delivered, self.worker_state.workbench_food);
             }
         }
-        state.max_id = reader.max_id;
+        state.max_id = reader.decoded.max_id;
     }
 
     fn restoreGatherers(self: *WorldDataService, saved: *storage.Store) !void {
-        const simulation = try format.globalSimulation(saved.global);
         const state = &self.worker_state;
-        if (simulation.next_gatherer == 1) {
-            if (!state.gathererSlotsFit(0)) return error.GathererCapacity;
-            return;
-        }
-        const claims = state.spaceQueries();
-        var terrain: RestoreTerrain = .{ .service = self, .store = saved };
-        defer terrain.deinit();
-        var reader: format.Reader = .{ .bytes = simulation.gatherer_records };
-        const records = try self.allocator.alloc(gatherer.Record, reader.bytes.len / gatherer_wire.record_size);
-        defer self.allocator.free(records);
-        const inset = state.generator.playableYInset();
-        for (records) |*record| {
-            record.* = try gatherer_wire.read(&reader, state.time);
-            const basket = record.position;
-            for (basket, @as([3]u32, self.layout.size_in_blocks)) |coordinate, size| {
-                if (coordinate >= size) return error.InvalidGatherer;
-            }
-            const coords, _ = world_module.splitBlockCoords(basket);
-            if (!saved.index.contains(self.layout.encodeChunkCoords(coords))) return error.InvalidGatherer;
-            if (basket[1] < inset or basket[1] >= self.layout.size_in_blocks[1] - inset) return error.InvalidGatherer;
-            const floor: [3]u32 = .{ basket[0], basket[1], basket[2] - 1 };
-            if (claims.blocksRestoredGatherer(basket, floor) or
-                try terrain.get(basket) != @backingInt(rules.BlockType.basket)) return error.InvalidGatherer;
-            const support: rules.BlockType = switch (state.blueprints.physicalAt(floor)) {
-                .unknown => return error.InvalidGatherer,
-                .material => |material| material,
-                .unowned => @fromBackingInt(@intCast(try terrain.get(floor))),
-            };
-            if (!support.canSupportPallet()) return error.InvalidGatherer;
-        }
-        try state.gatherers.restore(state.liveAllocator(self.allocator), state.gathererClimate(), records, simulation.next_gatherer, state.time);
+        try self.restoreSource(saved).restoreGatherers(state.liveAllocator(self.allocator), state.time, state.gathererClimate(), state.spaceQueries(), &state.gatherers);
         if (!state.gathererSlotsFit(0)) return error.GathererCapacity;
     }
 
-    fn validateRestoredQuarryJobs(self: *WorldDataService, state: *const warehouse_state.State) !void {
-        const zones = &self.worker_state.zones;
-        const now = self.worker_state.time.milliseconds;
-        var sources: std.AutoHashMapUnmanaged([3]u32, void) = .empty;
-        defer sources.deinit(self.allocator);
-        var jobs = state.delivery_state.records.valueIterator();
-        while (jobs.next()) |delivery| {
-            const job = delivery.quarrySchedule() orelse continue;
-            const quarry = zones.recordAt(job.source_cell) orelse return error.InvalidQuarryJob;
-            if (quarry.id != delivery.intent.source.id or zones.cellAt(job.source_cell) != null or
-                (if (zones.highestOccupiedLayer(quarry.id)) |highest| highest > job.source_cell[2] else false) or
-                job.actual_start_ms > now or (job.phase == .hauling and job.extraction_due_ms > now) or
-                state.quarry_work.get(quarry.id).extracting > quarry_jobs.slotLimit(quarry.bounds)) return error.InvalidQuarryJob;
-            const previous = try sources.getOrPut(self.allocator, job.source_cell);
-            if (previous.found_existing) return error.InvalidQuarryJob;
-            const travel = try quarry_supply.haul(state.world_size, job.source_cell, job.endpoint);
-            if (travel.milliseconds != job.haul_ms or quarry_jobs.foodCost(travel.food) != job.food_cost) return error.InvalidQuarryJob;
-            const destination = state.get(delivery.intent.destination) orelse return error.InvalidQuarryJob;
-            if (!quarry_supply.inSupplyRange(state.world_size, quarry.bounds, destination.geometry)) return error.InvalidQuarryJob;
-            const endpoint = try quarry_supply.bestEndpoint(state.world_size, job.source_cell, destination.geometry);
-            if (!std.meta.eql(endpoint.cell, job.endpoint)) return error.InvalidQuarryJob;
-        }
-    }
-
-    fn validateRestoredConstructionJobs(self: *const WorldDataService, state: *const warehouse_state.State) !void {
-        const sites = &self.worker_state.blueprints;
-        var jobs = state.delivery_state.records.valueIterator();
-        while (jobs.next()) |delivery| {
-            const job = delivery.constructionSchedule() orelse continue;
-            if (job.dispatch_ms > self.worker_state.time.milliseconds or delivery.intent.destination.id > sites.max_instance_id) return error.InvalidConstructionJob;
-            const instance = sites.instances.get(delivery.intent.destination.id) orelse return error.InvalidConstructionJob;
-            if (instance.lifetime != delivery.intent.destination.lifetime or !instance.active or instance.phase != .building) return error.InvalidConstructionJob;
-            const definition = (sites.definitions.get(instance.definition_id) orelse return error.InvalidConstructionJob).definition;
-            if (job.cell_index >= definition.cells.len or definition.cells[job.cell_index] != delivery.intent.material or
-                state.construction_work.count(delivery.intent.destination) > construction_jobs.slotLimit(definition.size)) return error.InvalidConstructionJob;
-            const cell = blueprint_runtime.worldCell(self.layout, instance.origin, definition.size, instance.rotation, blueprint.cellAtIndex(definition.size, job.cell_index)) orelse return error.InvalidConstructionJob;
-            const target = sites.targetAt(cell) orelse return error.InvalidConstructionJob;
-            if (!std.meta.eql(cell, job.target_cell) or target.instance_id != instance.id or target.cell_index != job.cell_index) return error.InvalidConstructionJob;
-            const bounds: extraction_zone.Bounds = .{ .min = instance.origin, .size = blueprint.rotatedSize(definition.size, instance.rotation) };
-            if (delivery.intent.source.kind == .workbench) {
-                if (delivery.intent.source.id > self.worker_state.workbenches.max_id) return error.InvalidConstructionJob;
-                // An issued but no longer present registration can still have
-                // paid cargo in flight. Only a live original can have a refund.
-                const source = self.workbenchFreightEntry(delivery.intent.source) catch continue;
-                const range = direct_workbench_geometry.SiteRange.init(state.world_size[0], bounds);
-                const route = direct_workbench_geometry.siteRoute(state.world_size, source.record.geometry, range, cell) catch return error.InvalidConstructionJob;
-                if (!std.meta.eql(try route.schedule(job.cell_index, job.dispatch_ms), job)) return error.InvalidConstructionJob;
-            } else if (state.get(delivery.intent.source)) |source| {
-                if (!supply_geometry.inSupplyRange(state.world_size, bounds, source.geometry)) return error.InvalidConstructionJob;
-                const pickup = try supply_geometry.bestPickup(state.world_size, cell, source.geometry);
-                if (!std.meta.eql(pickup.cell, job.pickup)) return error.InvalidConstructionJob;
-            }
-        }
-    }
-
-    fn validateRestoredWarehouseHaulJobs(self: *const WorldDataService, state: *const warehouse_state.State) !void {
-        const now = self.worker_state.time.milliseconds;
-        var records = state.records.valueIterator();
-        while (records.next()) |record| {
-            if (record.next_warehouse_dispatch_ms > now and record.next_warehouse_dispatch_ms - now > warehouse_haul_jobs.dispatch_interval_ms) return error.InvalidWarehouseHaulJob;
-        }
-        var jobs = state.delivery_state.records.valueIterator();
-        while (jobs.next()) |delivery| {
-            // The codec checks immutable geometry, travel cost and promises.
-            // Only the service owns the saved simulation time for this cut.
-            const job = if (delivery.work == .food_haul) delivery.work.food_haul.schedule else delivery.warehouseHaulSchedule() orelse continue;
-            if (job.dispatch_ms > now) return error.InvalidWarehouseHaulJob;
-        }
-    }
-
     fn validateRestoredLogPileHauls(self: *const WorldDataService) !void {
-        const Delivery = warehouse_state.deliveries.Delivery;
         const state = &self.worker_state;
-        const now = state.time.milliseconds;
-        const inset = state.generator.playableYInset();
-        var trips: std.ArrayList(*const Delivery) = .empty;
-        defer trips.deinit(self.allocator);
-        var records = state.warehouses.delivery_state.records.valueIterator();
-        while (records.next()) |delivery| {
-            if (delivery.work != .log_pile_haul) continue;
-            const source = delivery.intent.source.id;
-            const job = delivery.work.log_pile_haul;
-            if (source >= state.log_piles.next_id or job.dispatch_ms > now or
-                job.pickup[1] < inset or job.pickup[1] >= state.warehouses.world_size[1] - inset) return error.InvalidJobSchedule;
-            try trips.append(self.allocator, delivery);
-        }
-        const Order = struct {
-            fn less(_: void, first: *const Delivery, second: *const Delivery) bool {
-                const a = first.intent.source.id;
-                const b = second.intent.source.id;
-                return a < b or (a == b and first.work.log_pile_haul.dispatch_ms < second.work.log_pile_haul.dispatch_ms);
-            }
-        };
-        std.mem.sortUnstable(*const Delivery, trips.items, {}, Order.less);
-        const interval = warehouse_haul_jobs.dispatch_interval_ms;
-        var first: usize = 0;
-        while (first < trips.items.len) {
-            const source = trips.items[first].intent.source.id;
-            const pickup = trips.items[first].work.log_pile_haul.pickup;
-            var last = first;
-            while (last + 1 < trips.items.len and trips.items[last + 1].intent.source.id == source) : (last += 1) {
-                const previous = trips.items[last].work.log_pile_haul;
-                const following = trips.items[last + 1].work.log_pile_haul;
-                if (following.dispatch_ms - previous.dispatch_ms < interval or
-                    !std.meta.eql(following.pickup, pickup)) return error.InvalidJobSchedule;
-            }
-            const count = last - first + 1;
-            const after_last = std.math.add(u64, trips.items[last].work.log_pile_haul.dispatch_ms, interval) catch return error.InvalidJobSchedule;
-            if (state.log_piles.get(source)) |pile| {
-                if (!std.meta.eql(pickup, pile.identity.root) or pile.next_dispatch_ms < after_last) return error.InvalidJobSchedule;
-                // A later deadline proves another departure, even if that log arrived before these.
-                const later = pile.next_dispatch_ms - after_last;
-                if (later != 0 and later < interval) return error.InvalidJobSchedule;
-                if (pile.stock + count + @intFromBool(later != 0) > pile.maxInitialStock()) return error.InvalidJobSchedule;
-            } else if (count > log_pile.max_yield) return error.InvalidJobSchedule;
-            first = last + 1;
-        }
-    }
-
-    fn restoreFoodHauls(self: *WorldDataService) !void {
-        const state = &self.worker_state;
-        var jobs = state.warehouses.delivery_state.records.valueIterator();
-        while (jobs.next()) |delivery| {
-            if (delivery.work != .food_haul or delivery.intent.source.kind != .gatherer) continue;
-            const id = delivery.intent.source.id;
-            const record = state.gatherers.get(id) orelse return error.InvalidGatherer;
-            if (!std.meta.eql(record.position, delivery.work.food_haul.schedule.pickup) or
-                record.outstanding_trips == std.math.maxInt(u32)) return error.InvalidGatherer;
-            state.gatherers.beginExport(id);
-        }
+        try world_restore.validateLogPileHauls(self.allocator, &state.warehouses, &state.log_piles, state.time, state.generator.playableYInset());
     }
 
     fn validateRestoredWorkbenchHauls(self: *const WorldDataService) !void {
-        const Accounting = struct { inbound: std.StaticBitSet(workbench_production.buffer_capacity) = .empty, outbound: u32 = 0 };
-        const a = self.allocator;
-        const state = &self.worker_state.warehouses;
-        const now = self.worker_state.time.milliseconds;
-        var accounting: std.AutoHashMapUnmanaged(workbench.Id, Accounting) = .empty;
-        defer accounting.deinit(a);
-        var dispatches: std.ArrayList(warehouse_haul_jobs.ValidationDispatch) = .empty;
-        defer dispatches.deinit(a);
-        var deliveries = state.delivery_state.records.valueIterator();
-        while (deliveries.next()) |delivery| {
-            const workbench_construction = delivery.work == .construction and delivery.intent.source.kind == .workbench;
-            const pile_inbound = delivery.work == .log_pile_haul and delivery.intent.destination.kind == .workbench;
-            const haul = if (pile_inbound) delivery.work.log_pile_haul else delivery.workbenchHaulSchedule() orelse delivery.directWorkbenchHaulSchedule();
-            const dispatch_ms = if (workbench_construction) delivery.work.construction.dispatch_ms else (haul orelse continue).dispatch_ms;
-            if (dispatch_ms > now) return error.InvalidWorkbenchJob;
-            var source: ?*const workbench.Entry = null;
-            var destination: ?*const workbench.Entry = null;
-            if (workbench_construction) {
-                // Construction validation checked the source's issued ID and
-                // route. Its cooldown participates alongside all bench freight.
-                source = self.workbenchFreightEntry(delivery.intent.source) catch null;
-            } else if (pile_inbound) {
-                destination = try self.workbenchFreightEntry(delivery.intent.destination);
-                const expected = log_pile_haul.workbenchSchedule(state.world_size, haul.?.pickup, destination.?.record.geometry, dispatch_ms) catch return error.InvalidWorkbenchJob;
-                if (!std.meta.eql(expected, haul.?)) return error.InvalidWorkbenchJob;
-            } else if (delivery.work == .direct_workbench_haul) {
-                delivery.validate(state.delivery_state.next_id) catch return error.InvalidWorkbenchJob;
-                source = try self.workbenchFreightEntry(delivery.intent.source);
-                destination = try self.workbenchFreightEntry(delivery.intent.destination);
-                const expected = direct_workbench_geometry.benchSchedule(state.world_size, source.?.record.geometry, destination.?.record.geometry, dispatch_ms) catch return error.InvalidWorkbenchJob;
-                if (!std.meta.eql(expected, haul.?)) return error.InvalidWorkbenchJob;
-            } else {
-                const direction = delivery.intent.workbenchDirection() orelse return error.InvalidWorkbenchJob;
-                const inbound = direction == .inbound;
-                const entry = try self.workbenchFreightEntry(if (inbound) delivery.intent.destination else delivery.intent.source);
-                const warehouse = state.get(if (inbound) delivery.intent.source else delivery.intent.destination) orelse return error.InvalidWorkbenchJob;
-                workbench_jobs.validateSchedule(state.world_size, entry.record.geometry, warehouse.geometry, direction, haul.?) catch return error.InvalidWorkbenchJob;
-                if (inbound) destination = entry else source = entry;
-            }
-            if (destination) |entry| {
-                const found = try accounting.getOrPut(a, entry.record.id);
-                if (!found.found_existing) found.value_ptr.* = .{};
-                // Match one distinct saved slot for every live delivery, including
-                // repeated ingredients in the same recipe.
-                for (entry.record.production.inbound.items(), 0..) |material, index| {
-                    if (material != delivery.intent.material or found.value_ptr.inbound.isSet(index)) continue;
-                    found.value_ptr.inbound.set(index);
-                    break;
-                } else return error.InvalidWorkbenchJob;
-            }
-            if (source) |entry| {
-                const found = try accounting.getOrPut(a, entry.record.id);
-                if (!found.found_existing) found.value_ptr.* = .{};
-                if (!workbench_production.isProduct(delivery.intent.material)) return error.InvalidWorkbenchJob;
-                const accepted_next = std.math.add(u64, dispatch_ms, workbench_production.outbound_interval_ms) catch return error.InvalidWorkbenchJob;
-                const saved_next = entry.record.production.next_outbound.milliseconds;
-                if (saved_next < accepted_next or (saved_next != accepted_next and saved_next - accepted_next < workbench_production.outbound_interval_ms)) return error.InvalidWorkbenchJob;
-                found.value_ptr.outbound += 1;
-            }
-            if (delivery.intent.source.kind == .workbench) try dispatches.append(a, .{ .source = delivery.intent.source.id, .dispatch_ms = dispatch_ms });
-        }
-        warehouse_haul_jobs.validateDispatches(dispatches.items) catch return error.InvalidWorkbenchJob;
-        var benches = self.worker_state.workbenches.records.valueIterator();
-        while (benches.next()) |entry| {
-            const counts = accounting.get(entry.*.record.id) orelse Accounting{};
-            const production = &entry.*.record.production;
-            if (counts.inbound.count() != production.inbound.len or counts.outbound != production.outbound_count) return error.InvalidWorkbenchJob;
-        }
-    }
-
-    fn restoredWarehouseMaterial(self: *WorldDataService, terrain: *RestoreTerrain, cell: [3]u32) !rules.BlockType {
-        if (self.worker_state.zones.cellAt(cell)) |owned| return owned.material;
-        return switch (self.worker_state.blueprints.physicalAt(cell)) {
-            .unknown => error.InvalidWarehouseTerrain,
-            .material => |material| material,
-            .unowned => @fromBackingInt(@intCast(try terrain.get(cell))),
-        };
+        const state = &self.worker_state;
+        try world_restore.validateWorkbenchHauls(self.allocator, &state.warehouses, &state.workbenches, state.time, self.world_session);
     }
 
     fn beginBlueprintApplication(self: *WorldDataService, apply: BlueprintApplyRequest) void {
@@ -13295,7 +12746,7 @@ pub const WorldDataService = struct {
         defer decoded.deinit(self.allocator);
         var decoded_metadata = try read.codec.decodeMetadata(self.allocator, decoded.view());
         defer decoded_metadata.deinit(self.allocator);
-        try validateRestoredFloor(&self.worker_state.generator, self.layout.decodeChunkId(decoded.id), decoded.blocks, decoded_metadata);
+        try world_restore.validateFloor(&self.worker_state.generator, self.layout.decodeChunkId(decoded.id), decoded.blocks, decoded_metadata);
         const live = self.worker_state.liveAllocator(self.allocator);
         var chunk = WorldChunk.initEmpty();
         if (!std.mem.allEqual(u8, decoded.blocks, 0)) {
@@ -13335,7 +12786,7 @@ pub const WorldDataService = struct {
         return chunk;
     }
     fn installLoaded(self: *WorldDataService, id: u32, revision: u64, chunk: WorldChunk) !void {
-        try self.validateSavedGrowthRecords(chunk.metadata.trees.entries.items);
+        try world_restore.validateGrowthRecords(&self.worker_state.tree_growth, chunk.metadata.trees.entries.items);
         try self.worker_state.modified_chunks.ensureUnusedCapacity(self.allocator, 1);
         try self.base_revisions.ensureUnusedCapacity(self.allocator, 1);
         const capture_spare: usize = if (self.job) |job| job.sources.len else 0;
@@ -13760,28 +13211,6 @@ fn absoluteCell(coords: ChunkCoords, index: transformations.BlockIndex) [3]u32 {
     };
 }
 
-/// A decoded record must preserve the complete canonical mask before it can
-/// enter resident state. This applies equally to base and WAL-backed reads.
-fn validateRestoredFloor(generator: *const PreparedWorldGenerator, coords: ChunkCoords, blocks: []const u8, metadata: format.Metadata) !void {
-    const floor_id = @backingInt(@import("engine").voxel_chunk.BlockType.deeprock);
-    if (coords[2] != 0) {
-        if (std.mem.indexOfScalar(u8, blocks, floor_id) != null) return error.InvalidWorldData;
-        return;
-    }
-    for (0..CHUNK_SIZE) |y| for (0..CHUNK_SIZE) |x| {
-        const gx = @as(u32, @intCast(coords[0])) * CHUNK_SIZE + @as(u32, @intCast(x));
-        const gy = @as(u32, @intCast(coords[1])) * CHUNK_SIZE + @as(u32, @intCast(y));
-        const thickness = generator.deeprockThickness(gx, gy);
-        for (0..CHUNK_SIZE) |z| {
-            if ((blocks[(z * CHUNK_SIZE + y) * CHUNK_SIZE + x] == floor_id) != (z < thickness)) return error.InvalidWorldData;
-        }
-    };
-    // Construction and timers on an otherwise valid protected material are
-    // corruption too; restoration never repairs or silently regenerates records.
-    for (metadata.construction) |index| if (blocks[index] == @backingInt(@import("engine").voxel_chunk.BlockType.deeprock)) return error.InvalidWorldData;
-    for (metadata.timers) |timer| if (blocks[timer.cell] == @backingInt(@import("engine").voxel_chunk.BlockType.deeprock)) return error.InvalidWorldData;
-}
-
 const TreeReadWorkingSet = struct {
     center: ChunkCoords,
     chunks: u32 = 0,
@@ -14093,7 +13522,6 @@ const SiteWorkbenchScan = struct {
 const WorkbenchView = struct {
     state: *const WorkerState,
     reader: ?*ReadContext = null,
-    restore: ?*WorldDataService.RestoreTerrain = null,
     write: ?mutation_guard.Write = null,
     removed: ?*const tree_felling.Removals = null,
     tree_writes: ?*const WorldDataService.TreeWrites = null,
@@ -14109,16 +13537,14 @@ const WorkbenchView = struct {
         if (self.write) |write| if (std.meta.eql(write.block, cell)) return write.material;
         if (self.removed) |removed| if (removed.contains(cell)) return .none;
         if (self.tree_writes) |writes| if (writes.get(cell)) |material| return material;
-        if (self.reader) |context| {
-            if (ReadContext.read(context, cell)) |material| return material;
-            if (context.failure) |failure| return failure;
-            if (context.state.persistence_service) |service| {
-                if (service.terminal_read_failure) return error.MissingData;
-                if (service.read_discovered) return error.DependencyPending;
-            }
-            return error.MissingData;
+        const context = self.reader.?;
+        if (ReadContext.read(context, cell)) |material| return material;
+        if (context.failure) |failure| return failure;
+        if (context.state.persistence_service) |service| {
+            if (service.terminal_read_failure) return error.MissingData;
+            if (service.read_discovered) return error.DependencyPending;
         }
-        return self.restore.?.service.restoredWarehouseMaterial(self.restore.?, cell);
+        return error.MissingData;
     }
 
     fn compatible(raw: *anyopaque, geometry: workbench.Geometry) bool {
@@ -18964,7 +18390,7 @@ const TreeGrowthSaveTest = struct {
                 try std.testing.expectEqualDeep(adult, plant.adultDescriptor());
                 try std.testing.expectEqual(due, plant.due);
                 try std.testing.expect(plant.waiting);
-                try std.testing.expectError(error.InvalidTreeGrowthTerrain, service.validateSavedGrowthRecords(&.{plant.next()}));
+                try std.testing.expectError(error.InvalidTreeGrowthTerrain, world_restore.validateGrowthRecords(&service.worker_state.tree_growth, &.{plant.next()}));
                 try std.testing.expectEqual(0, growth.revision);
                 try std.testing.expectEqual(.young, growth.at(peer).?.stage);
             },
@@ -23523,22 +22949,22 @@ test "restored chunks preserve exact canonical floor and reject protected metada
     var blocks: [format.cell_count]u8 = undefined;
     @memcpy(&blocks, std.mem.asBytes(&original.content.blocks.blocks));
     const metadata: format.Metadata = .{ .roads = &.{}, .construction = &.{}, .timers = &.{} };
-    try validateRestoredFloor(&prepared, .{ 0, 0, 0 }, &blocks, metadata);
+    try world_restore.validateFloor(&prepared, .{ 0, 0, 0 }, &blocks, metadata);
     // Valid edits above the mask survive; corrupt records are never repaired.
     blocks[4 * 32 * 32] = @backingInt(@import("engine").voxel_chunk.BlockType.none);
-    try validateRestoredFloor(&prepared, .{ 0, 0, 0 }, &blocks, metadata);
+    try world_restore.validateFloor(&prepared, .{ 0, 0, 0 }, &blocks, metadata);
     const original_floor = blocks[0];
     blocks[0] = @backingInt(@import("engine").voxel_chunk.BlockType.stone);
-    try std.testing.expectError(error.InvalidWorldData, validateRestoredFloor(&prepared, .{ 0, 0, 0 }, &blocks, metadata));
+    try std.testing.expectError(error.InvalidWorldData, world_restore.validateFloor(&prepared, .{ 0, 0, 0 }, &blocks, metadata));
     blocks[0] = original_floor;
     blocks[3 * 32 * 32] = original_floor;
-    try std.testing.expectError(error.InvalidWorldData, validateRestoredFloor(&prepared, .{ 0, 0, 0 }, &blocks, metadata));
+    try std.testing.expectError(error.InvalidWorldData, world_restore.validateFloor(&prepared, .{ 0, 0, 0 }, &blocks, metadata));
     @memcpy(&blocks, std.mem.asBytes(&original.content.blocks.blocks));
     var construction = [_]u16{0};
     var invalid_metadata = metadata;
     invalid_metadata.construction = &construction;
-    try std.testing.expectError(error.InvalidWorldData, validateRestoredFloor(&prepared, .{ 0, 0, 0 }, &blocks, invalid_metadata));
-    try std.testing.expectError(error.InvalidWorldData, validateRestoredFloor(&prepared, .{ 0, 0, 1 }, &blocks, metadata));
+    try std.testing.expectError(error.InvalidWorldData, world_restore.validateFloor(&prepared, .{ 0, 0, 0 }, &blocks, invalid_metadata));
+    try std.testing.expectError(error.InvalidWorldData, world_restore.validateFloor(&prepared, .{ 0, 0, 1 }, &blocks, metadata));
 }
 
 test "persistent runtime identity mismatches fail before generator preparation" {
@@ -39114,13 +38540,13 @@ test "warehouse haul restore time rejects future departures and cooldowns after 
     try state.records.getPtr(1).?.put(.planks, 1);
     service.worker_state.time.milliseconds = 1234;
     try std.testing.expectEqual(.applied, try service.tryStartWarehouseHaulJob(T.request(service, 1)));
-    try service.validateRestoredWarehouseHaulJobs(state);
+    try world_restore.validateWarehouseHaulJobs(state, service.worker_state.time);
     const delivery = state.delivery_state.records.getPtr(1).?;
     delivery.work.warehouse_haul.dispatch_ms += 1;
     delivery.work.warehouse_haul.arrival_ms += 1;
     state.records.getPtr(1).?.next_warehouse_dispatch_ms += 1;
     try state.validate(a);
-    try std.testing.expectError(error.InvalidWarehouseHaulJob, service.validateRestoredWarehouseHaulJobs(state));
+    try std.testing.expectError(error.InvalidWarehouseHaulJob, world_restore.validateWarehouseHaulJobs(state, service.worker_state.time));
     delivery.work.warehouse_haul.dispatch_ms -= 1;
     delivery.work.warehouse_haul.arrival_ms -= 1;
     state.records.getPtr(1).?.next_warehouse_dispatch_ms -= 1;
@@ -39128,7 +38554,7 @@ test "warehouse haul restore time rejects future departures and cooldowns after 
     service.processWarehouseHaulDeadlines();
     state.records.getPtr(1).?.next_warehouse_dispatch_ms = service.worker_state.time.milliseconds + warehouse_haul_jobs.dispatch_interval_ms + 1;
     try state.validate(a);
-    try std.testing.expectError(error.InvalidWarehouseHaulJob, service.validateRestoredWarehouseHaulJobs(state));
+    try std.testing.expectError(error.InvalidWarehouseHaulJob, world_restore.validateWarehouseHaulJobs(state, service.worker_state.time));
 }
 
 test "warehouse haul departure wakes a sleeping real quarry when its source warehouse gains demand" {
