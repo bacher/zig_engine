@@ -6,6 +6,10 @@ pub const Identity = @import("construction_state.zig").Identity;
 pub const Phase = runtime.Phase;
 pub const ChunkId = @import("consts.zig").ChunkId;
 
+pub fn instanceIdentity(world_session: u64, instance: runtime.Instance) Identity {
+    return .{ .world_session = world_session, .id = instance.id, .lifetime = instance.lifetime };
+}
+
 pub const Snapshot = struct {
     identity: Identity,
     id: u64,

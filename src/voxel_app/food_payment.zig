@@ -48,6 +48,19 @@ pub const Debit = struct {
     distance: u64,
 };
 
+/// Borrowed inputs for a payment preview at the current executor cut.
+pub const Preview = struct {
+    warehouses: *const storage.State,
+    baskets: *const gatherers.State,
+    time: food.Time,
+    fixture_food: ?@import("workbench_production.zig").Food = null,
+
+    pub fn canPayAt(self: Preview, location: coverage.Shape, cost: u64) bool {
+        if (self.fixture_food) |fixture| return fixture.canPay(cost);
+        return canPay(self.warehouses, self.baskets, self.time, location, cost);
+    }
+};
+
 /// A preview needs no sorted plan or temporary storage.
 pub fn canPay(warehouses: *const storage.State, baskets: *const gatherers.State, now: food.Time, location: coverage.Shape, cost: u64) bool {
     if (cost == 0) return true;
