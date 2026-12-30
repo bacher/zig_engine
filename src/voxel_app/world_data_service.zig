@@ -27580,7 +27580,7 @@ test "interleaved fulfillment across 128 sites keeps bounded support work and co
     defer client.pending.deinit(a);
     defer deinitConstructionTestClient(&client);
     defer client.subscriptions.deinit(a);
-    defer client_module.deinitRegionalObservation(client);
+    defer client_module.deinitRegionalObservation(&client);
     defer client.responses.deinit(a);
     try service.clients.append(a, &client);
     service.worker_state.persistence_service = &service;
@@ -27738,7 +27738,7 @@ const BlueprintRoadThroughputTest = struct {
         var client: Client = .{ .service = &service };
         defer client.pending.deinit(a);
         defer deinitConstructionTestClient(&client);
-        defer client_module.deinitRegionalObservation(client);
+        defer client_module.deinitRegionalObservation(&client);
         defer client.responses.deinit(a);
         var npc: Client = .{ .service = &service, .simulation = true };
         defer npc.pending.deinit(a);
