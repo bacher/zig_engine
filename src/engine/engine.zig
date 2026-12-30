@@ -803,7 +803,7 @@ pub const Engine = struct {
 
         // The dedicated cubemap remains separate and draws first.
         if (scene.skybox_object) |skybox_object| {
-            engine.drawGameObject(pass, scene, skybox_object);
+            engine.drawSpecialModel(pass, scene, skybox_object);
         }
 
         // Foreground fills the front of the reserved rest buffer; backgrounds
@@ -850,15 +850,13 @@ pub const Engine = struct {
         // skies sharing one cell. Draw every sky in the exact flat-registry order.
         const backgrounds = rest_storage[background_start..];
         std.mem.sort(*GameObject, backgrounds, {}, backgroundRegistryOrder);
-        for (backgrounds) |background| engine.drawGameObject(pass, scene, background);
+        for (backgrounds) |background| engine.drawSpecialModel(pass, scene, background);
 
         pass.setPipeline(scene.pipelines.voxel_pipeline.pipeline_gpu);
         pass.setBindGroup(1, engine.bind_group_minecraft_texture.wgpu_bind_group, &.{});
 
-        const global_light_clip_matrix_array = getGlobalLightClipMatrixArray(gctx, &scene.directional_light.?);
-        pass.setBindGroup(2, engine.bind_group_shadow_map.wgpu_bind_group, &.{
-            global_light_clip_matrix_array.offset,
-        });
+        const shadow_map_offset = getGlobalLightClipMatrixArray(gctx, &scene.directional_light.?).offset;
+        pass.setBindGroup(2, engine.bind_group_shadow_map.wgpu_bind_group, &.{shadow_map_offset});
 
         pass.setBindGroup(3, scene.voxel_bind_group.wgpu_bind_group, &.{});
 
@@ -880,20 +878,21 @@ pub const Engine = struct {
             _ = info.drawFaces(pass, view_index);
         }
 
+        // The regular and skinned pipelines share the voxel pipeline's shadow binding.
         pass.setPipeline(scene.pipelines.basic.pipeline_gpu);
         for (engine.temp_buffers.regular_objects.items) |game_object| {
-            engine.drawGameObject(pass, scene, game_object);
+            engine.drawRegularModel(pass, game_object);
         }
 
         if (engine.temp_buffers.skinned_objects.items.len > 0) {
             pass.setPipeline(scene.pipelines.basic_skinned.pipeline_gpu);
             for (engine.temp_buffers.skinned_objects.items) |game_object| {
-                engine.drawGameObject(pass, scene, game_object);
+                engine.drawRegularModel(pass, game_object);
             }
         }
 
         for (engine.temp_buffers.rest_objects.items) |game_object| {
-            engine.drawGameObject(pass, scene, game_object);
+            engine.drawSpecialModel(pass, scene, game_object);
         }
 
         pass.setPipeline(scene.pipelines.custom_blocks.pipeline_gpu);
@@ -903,7 +902,7 @@ pub const Engine = struct {
             camera_chunk_uniform.offset,
         });
         pass.setBindGroup(1, engine.bind_group_minecraft_texture.wgpu_bind_group, &.{});
-        pass.setBindGroup(2, engine.bind_group_shadow_map.wgpu_bind_group, &.{global_light_clip_matrix_array.offset});
+        pass.setBindGroup(2, engine.bind_group_shadow_map.wgpu_bind_group, &.{shadow_map_offset});
         pass.setBindGroup(3, scene.voxel_bind_group.wgpu_bind_group, &.{});
         _ = scene.voxel_grid.drawCustomBlocks(pass, visible_chunks);
         _ = scene.packed_renderer.draw(gctx, pass, false);
@@ -1304,94 +1303,45 @@ pub const Engine = struct {
         return gctx_state;
     }
 
-    fn drawGameObject(
+    fn drawRegularModel(engine: *Engine, pass: wgpu.RenderPassEncoder, game_object: *GameObject) void {
+        const model = game_object.model.regular_model;
+        const model_descriptor = model.model_descriptor;
+
+        model_descriptor.position.applyVertexBuffer(pass, 0);
+        model_descriptor.normal.applyVertexBuffer(pass, 1);
+        model_descriptor.texcoord.applyVertexBuffer(pass, 2);
+        if (model_descriptor.has_skin) {
+            model_descriptor.joints.applyVertexBuffer(pass, 3);
+            model_descriptor.weights.applyVertexBuffer(pass, 4);
+
+            game_object.updateAnimation(engine.gctx, @floatCast(engine.time));
+        }
+        model_descriptor.index.applyIndexBuffer(pass);
+
+        pass.setBindGroup(1, model.bind_group.wgpu_bind_group, &.{});
+        if (game_object.joints_bind_group) |joints_bind_group| {
+            pass.setBindGroup(3, joints_bind_group.wgpu_bind_group, &.{});
+        }
+
+        pass.drawIndexed(model_descriptor.index.elements_count, 1, 0, 0, game_object.instance_index orelse 0);
+    }
+
+    fn drawSpecialModel(
         engine: *Engine,
         pass: wgpu.RenderPassEncoder,
         scene: *const Scene,
-        game_object: *GameObject,
+        game_object: *const GameObject,
     ) void {
         switch (game_object.model) {
-            .regular_model => |model| {
-                const model_descriptor = model.model_descriptor;
-
-                model_descriptor.position.applyVertexBuffer(pass, 0);
-                model_descriptor.normal.applyVertexBuffer(pass, 1);
-                model_descriptor.texcoord.applyVertexBuffer(pass, 2);
-                if (model_descriptor.has_skin) {
-                    model_descriptor.joints.applyVertexBuffer(pass, 3);
-                    model_descriptor.weights.applyVertexBuffer(pass, 4);
-
-                    game_object.updateAnimation(engine.gctx, @floatCast(engine.time));
-                }
-                model_descriptor.index.applyIndexBuffer(pass);
-            },
-            .terrain_height_map_model => {
-                pass.setPipeline(engine.pipelines.terrain_height_map.pipeline_gpu);
-            },
-            .window_box_model => |window_box_model| {
-                pass.setPipeline(engine.pipelines.window_box.pipeline_gpu);
-
-                const model_descriptor = window_box_model.model_descriptor;
-                model_descriptor.position.applyVertexBuffer(pass, 0);
-            },
-            .primitive_colorized => |primitive_colorized_model| {
-                pass.setPipeline(engine.pipelines.primitive_colorized.pipeline_gpu);
-
-                const model_descriptor = primitive_colorized_model.model_descriptor;
-                model_descriptor.position.applyVertexBuffer(pass, 0);
-            },
-            .skybox_model => |skybox_model| {
-                pass.setPipeline(engine.pipelines.skybox.pipeline_gpu);
-
-                const model_descriptor = skybox_model.model_descriptor;
-                model_descriptor.position.applyVertexBuffer(pass, 0);
-                model_descriptor.uvs.applyVertexBuffer(pass, 1);
-                model_descriptor.index.applyIndexBuffer(pass);
-            },
-            .skybox_cubemap_model => |skybox_cubemap_model| {
-                pass.setPipeline(engine.pipelines.skybox_cubemap.pipeline_gpu);
-
-                const model_descriptor = skybox_cubemap_model.model_descriptor;
-                model_descriptor.position.applyVertexBuffer(pass, 0);
-                model_descriptor.index.applyIndexBuffer(pass);
-            },
-        }
-
-        const transform = getRenderTransform(game_object, scene.camera);
-        const camera_chunk_from_model = transform.relativeTo(scene.layout, scene.camera.chunk);
-
-        var clip_from_object = utils.matMul(scene.camera.clip_from_world_chunked, camera_chunk_from_model);
-        if (game_object.model == .skybox_model or game_object.model == .skybox_cubemap_model) {
-            clip_from_object = utils.matMul(
-                scene.camera.clip_from_view,
-                scene.camera.view_from_camera,
-            );
-            if (game_object.model == .skybox_cubemap_model) {
-                clip_from_object = utils.matMul(clip_from_object, xRotate);
-            }
-        }
-
-        const clip_from_object_uniform = engine.gctx.uniformsAllocate(zmath.Mat, 1);
-        clip_from_object_uniform.slice[0] = clip_from_object;
-
-        const camera_position_in_model_space_uniform = engine.gctx.uniformsAllocate(zmath.Vec, 1);
-        camera_position_in_model_space_uniform.slice[0] = .{ 0, 0, 0, 1 };
-
-        switch (game_object.model) {
-            .regular_model => |model| {
-                pass.setBindGroup(1, model.bind_group.wgpu_bind_group, &.{});
-
-                pass.setBindGroup(2, engine.bind_group_shadow_map.wgpu_bind_group, &.{
-                    getGlobalLightClipMatrixArray(engine.gctx, &scene.directional_light.?).offset,
-                });
-
-                if (game_object.joints_bind_group) |joints_bind_group| {
-                    pass.setBindGroup(3, joints_bind_group.wgpu_bind_group, &.{});
-                }
-
-                pass.drawIndexed(model.model_descriptor.index.elements_count, 1, 0, 0, game_object.instance_index orelse 0);
-            },
+            .regular_model => unreachable,
             .terrain_height_map_model => |model| {
+                pass.setPipeline(engine.pipelines.terrain_height_map.pipeline_gpu);
+
+                const transform = getRenderTransform(game_object, scene.camera);
+                const camera_chunk_from_model = transform.relativeTo(scene.layout, scene.camera.chunk);
+                const clip_from_object_uniform = engine.gctx.uniformsAllocate(zmath.Mat, 1);
+                clip_from_object_uniform.slice[0] = utils.matMul(scene.camera.clip_from_world_chunked, camera_chunk_from_model);
+
                 const light_clip_from_object_array_uniform = getLightClipMatrixArray(scene.layout, engine.gctx, &scene.directional_light.?, transform);
                 const time_uniform = engine.gctx.uniformsAllocate(u32, 1);
                 time_uniform.slice[0] = @intFromFloat(engine.time * 1000);
@@ -1412,6 +1362,14 @@ pub const Engine = struct {
                 pass.draw(getTerrainHeightMapElementsCountForSide(64), 1, 0, 0);
             },
             .window_box_model => |window_box_model| {
+                pass.setPipeline(engine.pipelines.window_box.pipeline_gpu);
+                const model_descriptor = window_box_model.model_descriptor;
+                model_descriptor.position.applyVertexBuffer(pass, 0);
+
+                const camera_chunk_from_model = getRenderTransform(game_object, scene.camera).relativeTo(scene.layout, scene.camera.chunk);
+                const clip_from_object_uniform = engine.gctx.uniformsAllocate(zmath.Mat, 1);
+                clip_from_object_uniform.slice[0] = utils.matMul(scene.camera.clip_from_world_chunked, camera_chunk_from_model);
+
                 const camera_position = scene.camera.getLocalPosition();
 
                 // TODO:
@@ -1419,39 +1377,51 @@ pub const Engine = struct {
                 // rotation matrix and negative position shift (and scale if needed).
                 // inverse is much more compute intensive than listed below operations.
                 const model_from_camera_chunk = zmath.inverse(camera_chunk_from_model);
-                const camera_position_in_model_space = utils.matApply(
+                const camera_position_in_model_space_uniform = engine.gctx.uniformsAllocate(zmath.Vec, 1);
+                camera_position_in_model_space_uniform.slice[0] = utils.matApply(
                     model_from_camera_chunk,
                     camera_position,
                 );
-
-                camera_position_in_model_space_uniform.slice[0] = camera_position_in_model_space;
 
                 pass.setBindGroup(0, window_box_model.bind_group.wgpu_bind_group, &.{
                     clip_from_object_uniform.offset,
                     camera_position_in_model_space_uniform.offset,
                 });
 
-                const elements_count = window_box_model.model_descriptor.position.elements_count;
-
-                pass.draw(elements_count, 1, 0, 0);
+                pass.draw(model_descriptor.position.elements_count, 1, 0, 0);
             },
-            .skybox_model => |skybox_model| {
-                pass.setBindGroup(1, skybox_model.bind_group.wgpu_bind_group, &.{
+            inline .skybox_model, .skybox_cubemap_model => |model, tag| {
+                const is_cubemap = tag == .skybox_cubemap_model;
+                pass.setPipeline(if (is_cubemap) engine.pipelines.skybox_cubemap.pipeline_gpu else engine.pipelines.skybox.pipeline_gpu);
+
+                const model_descriptor = model.model_descriptor;
+                model_descriptor.position.applyVertexBuffer(pass, 0);
+                if (!is_cubemap) model_descriptor.uvs.applyVertexBuffer(pass, 1);
+                model_descriptor.index.applyIndexBuffer(pass);
+
+                const clip_from_camera = utils.matMul(scene.camera.clip_from_view, scene.camera.view_from_camera);
+                const clip_from_object_uniform = engine.gctx.uniformsAllocate(zmath.Mat, 1);
+                clip_from_object_uniform.slice[0] = if (is_cubemap) utils.matMul(clip_from_camera, xRotate) else clip_from_camera;
+
+                const camera_position_in_model_space_uniform = engine.gctx.uniformsAllocate(zmath.Vec, 1);
+                camera_position_in_model_space_uniform.slice[0] = .{ 0, 0, 0, 1 };
+
+                pass.setBindGroup(1, model.bind_group.wgpu_bind_group, &.{
                     clip_from_object_uniform.offset,
                     camera_position_in_model_space_uniform.offset,
                 });
 
-                pass.drawIndexed(skybox_model.model_descriptor.index.elements_count, 1, 0, 0, 0);
-            },
-            .skybox_cubemap_model => |skybox_cubemap_model| {
-                pass.setBindGroup(1, skybox_cubemap_model.bind_group.wgpu_bind_group, &.{
-                    clip_from_object_uniform.offset,
-                    camera_position_in_model_space_uniform.offset,
-                });
-
-                pass.drawIndexed(skybox_cubemap_model.model_descriptor.index.elements_count, 1, 0, 0, 0);
+                pass.drawIndexed(model_descriptor.index.elements_count, 1, 0, 0, 0);
             },
             .primitive_colorized => |primitive_colorized_model| {
+                pass.setPipeline(engine.pipelines.primitive_colorized.pipeline_gpu);
+                const model_descriptor = primitive_colorized_model.model_descriptor;
+                model_descriptor.position.applyVertexBuffer(pass, 0);
+
+                const camera_chunk_from_model = getRenderTransform(game_object, scene.camera).relativeTo(scene.layout, scene.camera.chunk);
+                const clip_from_object_uniform = engine.gctx.uniformsAllocate(zmath.Mat, 1);
+                clip_from_object_uniform.slice[0] = utils.matMul(scene.camera.clip_from_world_chunked, camera_chunk_from_model);
+
                 const solid_color_uniform = engine.gctx.uniformsAllocate(zmath.Vec, 1);
                 solid_color_uniform.slice[0] = game_object.debug.color;
 
@@ -1460,9 +1430,7 @@ pub const Engine = struct {
                     solid_color_uniform.offset,
                 });
 
-                const elements_count = primitive_colorized_model.model_descriptor.position.elements_count;
-
-                pass.draw(elements_count, 1, 0, 0);
+                pass.draw(model_descriptor.position.elements_count, 1, 0, 0);
             },
         }
     }
