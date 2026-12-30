@@ -71,7 +71,8 @@ quarry admission and phase completion run locally on the executor.
 | [`world_service_regional_publication.zig`](../src/voxel_app/world_service_regional_publication.zig) | Bounded regional job pages, revision checks, and time references for each observer. |
 | [`world_service_restore.zig`](../src/voxel_app/world_service_restore.zig) | Saved-world readers and validation across records and terrain. |
 | [`world_save_capacity.zig`](../src/voxel_app/world_save_capacity.zig) | Read-only save admission checks and capture memory bounds. |
-| [`tree_terrain_plan.zig`](../src/voxel_app/tree_terrain_plan.zig) | Prepared tree terrain changes and their staged chunk images. |
+| [`tree_lifecycle.zig`](../src/voxel_app/tree_lifecycle.zig) | Planting and growth validation, tree inspections, pile placement checks, and spatial growth wakes. |
+| [`tree_terrain_plan.zig`](../src/voxel_app/tree_terrain_plan.zig), [`tree_felling.zig`](../src/voxel_app/tree_felling.zig) | Staged tree ownership, block and grass changes for planting, uprooting and growth, and exact outgoing membership and terrain edits for felling. |
 | [`world_generator.zig`](../src/voxel_app/world_generator.zig), [`perlin_noise.zig`](../src/voxel_app/perlin_noise.zig) | Deterministic heightmap terrain and flat test terrain. |
 | [`persistence/`](../src/voxel_app/persistence) | Versioned codecs, bounded encoding, WAL, recovery, compaction, macOS durability adapter, and crash model. |
 | [`timer_kernel.zig`](../src/voxel_app/timer_kernel.zig) | Fallible local block-timer planning and allocation-free commit through a fixed cutoff. |
@@ -145,6 +146,8 @@ GPU operations run on the application thread. The service generates data and fac
 For a saved world, `WorldDataService` owns startup and installs restored state before launching any background tasks. The restore module reads terrain on demand and checks saved records against terrain and the records they depend on. Startup restores construction claims before quarries and warehouses, then checks log-pile and tree state and restores workbench and gatherer registrations before completing delivery validation. Chunk loads validate the protected floor and tree-growth records before installing the chunk.
 
 Save capacity checks borrow state from the executor. Admission reserves capacity for planned records, including unreturned construction baskets and reserved log piles, and uses conservative terrain bounds where possible. After applying eligible player checkpoints, the service checks the terrain and final working memory requirements and sets the encoder queue budget. The service applies admitted mutations, freezes sources, starts the persistence job, and tracks its completion.
+
+Tree validation borrows the worker's terrain reads, spatial claims, and eligible player bodies. An inspection can report known mask blockers while a saved chunk is still loading. The worker owns read and capture waits and save admission. Once all preparation succeeds, it commits tree terrain, inventory, growth records, log piles, cut progress and workbench changes together as required by the edit.
 
 Each producer/consumer thread uses its own `Client` endpoint and controls its request-ID counter. The service owns the endpoint and its queued replies until teardown. The worker owns subscription state and packages under construction. Client methods use the shared request mailbox for submission and command-ledger accounting, and the worker uses that same queue to order requests with helper completions. The service allocator must support concurrent allocation.
 
