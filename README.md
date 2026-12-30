@@ -42,7 +42,7 @@ zig build benchmark-generation -Doptimize=ReleaseFast -- 12345 3
 zig build test-gpu    # Optional headless Dawn GPU checks (requires graphics adapter)
 ```
 
-The applications load installed content relative to the executable directory. See [architecture](docs/architecture.md) for the build and startup flow.
+The applications load installed content relative to the executable directory. See [architecture](docs/architecture.md) for the build and startup flow. For headless authority scenarios, see [world service test fixtures](docs/world-service-testing.md).
 
 The voxel app requires world save format 30 and generator ID 2, version 2 for both
 natural and flat worlds. Earlier worlds are rejected without migration.

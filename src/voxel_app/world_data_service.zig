@@ -12,6 +12,9 @@ const BlockOperation = world_module.BlockOperation;
 const OperationStatus = world_module.OperationStatus;
 const WorldLayout = @import("engine").WorldLayout;
 const test_layout = @import("test_world.zig").layout;
+const test_world_fixture = @import("testing/world_fixture.zig");
+const PersistenceFixture = test_world_fixture.PersistenceFixture;
+const test_worker = @import("testing/worker.zig");
 const world_generator = @import("./world_generator.zig");
 const WorldGenerator = world_generator.WorldGenerator;
 const PreparedWorldGenerator = world_generator.PreparedWorldGenerator;
@@ -1769,9 +1772,8 @@ pub const WorldDataService = struct {
     published_quarry_stats: quarry_scheduler.Stats = .{},
     quarry_retry_deadline: ?i96 = null,
     test_before_automatic_start: if (@import("builtin").is_test) ?struct { context: *anyopaque, call: *const fn (*anyopaque) void } else void = if (@import("builtin").is_test) null else {},
-    /// Opt-in benchmark calls run between complete executor turns. No live state
-    /// escapes to the measuring thread, and applications contain no probe.
-    test_workload_call: if (@import("builtin").is_test) std.atomic.Value(?*QuarryWorkloadBenchmark.Call) else void = if (@import("builtin").is_test) .init(null) else {},
+    /// Fixture probes run between complete executor turns.
+    test_workload_call: if (@import("builtin").is_test) std.atomic.Value(?*test_worker.Call) else void = if (@import("builtin").is_test) .init(null) else {},
     test_workload_metrics: if (@import("builtin").is_test) ?*QuarryWorkloadBenchmark.Metrics else void = if (@import("builtin").is_test) null else {},
     test_direct_workload: if (@import("builtin").is_test) ?*DirectDeliveryWorkloadBenchmark.Metrics else void = if (@import("builtin").is_test) null else {},
     test_runnable_capacity: if (@import("builtin").is_test) ?QuarryWorkloadBenchmark.Capacity else void = if (@import("builtin").is_test) null else {},
@@ -18428,114 +18430,9 @@ test "refilling an underground hole keeps bare soil without a growth deadline un
     }
 }
 
-const PersistenceFixture = struct {
-    // Legacy logistics fixtures isolate timing and routing from local payment.
-    // Food tests use ordinary service creation or the local-food fixture.
-    path: [:0]u8,
-    store: storage.Store,
-    service: *WorldDataService,
-    layout: WorldLayout,
-    automatic_quarries: bool = false,
-    test_food_fixture: bool = true,
-    fn init(limits: persistence.Limits) !*PersistenceFixture {
-        return initMode(limits, false);
-    }
-    fn initAutomatic(limits: persistence.Limits) !*PersistenceFixture {
-        return initMode(limits, true);
-    }
-    fn initMode(limits: persistence.Limits, automatic: bool) !*PersistenceFixture {
-        return initWithPlayers(limits, automatic, &.{}, .{});
-    }
-    fn initWithPlayers(limits: persistence.Limits, automatic: bool, initial_players: []const format.Player, now: world_clock.Time) !*PersistenceFixture {
-        return initWithFoodMode(limits, automatic, initial_players, now, true);
-    }
-    fn initWithFoodMode(limits: persistence.Limits, automatic: bool, initial_players: []const format.Player, now: world_clock.Time, test_food_fixture: bool) !*PersistenceFixture {
-        const a = std.testing.allocator;
-        const self = try a.create(PersistenceFixture);
-        errdefer a.destroy(self);
-        var uuid: [16]u8 = undefined;
-        std.c.arc4random_buf(&uuid, uuid.len);
-        self.path = try std.fmt.allocPrintSentinel(a, "/private/tmp/world-service-persistence-{x}", .{uuid}, 0);
-        errdefer a.free(self.path);
-        self.layout = try WorldLayout.init(.{ .size_in_chunks = .{ 4, 4, 4 } });
-        self.automatic_quarries = automatic;
-        self.test_food_fixture = test_food_fixture;
-        const descriptor = try format.encodeDescriptor(a, .{ .dimensions = .{ 4, 4, 4 }, .generator_id = format.generator_id, .seed = 0, .settings = &format.flat_settings });
-        defer a.free(descriptor);
-        const global = format.encodeGlobal(now);
-        var player_bytes: std.ArrayList(u8) = .empty;
-        defer player_bytes.deinit(a);
-        for (initial_players) |player| {
-            const encoded = try player_bytes.addManyAsSlice(a, format.encodedPlayerSize(player));
-            try format.writePlayerAt(player, encoded, .at(now));
-        }
-        const initial: storage.Initial = .{ .world_uuid = uuid, .descriptor = descriptor, .global = &global, .players = player_bytes.items, .player_count = initial_players.len };
-        self.store = try storage.Store.create(a, self.path, initial, .{});
-        errdefer self.store.deinit();
-        self.service = try WorldDataService.createConfigured(std.testing.io, a, &self.layout, .flat, &self.store, limits, .controlled, if (automatic) .automatic else .manual_fixture, test_food_fixture);
-        return self;
-    }
-    fn deinit(self: *PersistenceFixture) void {
-        self.service.destroy();
-        self.deinitStopped();
-    }
-    fn deinitStopped(self: *PersistenceFixture) void {
-        self.store.deinit();
-        std.Io.Dir.cwd().deleteTree(std.testing.io, self.path) catch {};
-        std.testing.allocator.free(self.path);
-        std.testing.allocator.destroy(self);
-    }
-    fn waitSave(self: *PersistenceFixture, intent: u64) !persistence.Status {
-        return waitForSave(self.service, intent);
-    }
-    fn waitForSave(service: *WorldDataService, intent: u64) !persistence.Status {
-        const deadline = persistence.now(std.testing.io) + 10 * std.time.ns_per_s;
-        while (persistence.now(std.testing.io) < deadline) {
-            const status = service.persistenceStatus();
-            if (status.intent_id == intent and !status.active and (status.phase == .complete or status.phase == .failed)) return status;
-            try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-        }
-        return error.TestSaveTimeout;
-    }
-    fn registerZone(client: *Client, request: extraction_zone_commands.Registration) !void {
-        const registered = try client.tryRegisterExtractionZone(request);
-        const result = try waitZoneResult(client, registered.command, request);
-        try std.testing.expectEqual(.success, result.status);
-        _ = client.acknowledgeExternalCommand(registered.command);
-    }
-    fn waitZoneResult(client: *Client, command: commands.Identity, request: extraction_zone_commands.Registration) !extraction_zone_commands.Result {
-        const limit = persistence.now(std.testing.io) + 10 * std.time.ns_per_s;
-        while (true) {
-            const retry = try client.tryRegisterExtractionZoneCommand(command, request);
-            if (retry.outcome) |outcome| return outcome.extraction_zone;
-            if (persistence.now(std.testing.io) > limit) return error.TestRegistrationTimeout;
-            try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
-        }
-    }
-    fn reopen(self: *PersistenceFixture) !void {
-        return self.reopenWithLimits(.{});
-    }
-    fn reopenWithLimits(self: *PersistenceFixture, limits: persistence.Limits) !void {
-        self.service.destroy();
-        self.store.deinit();
-        self.store = try storage.Store.open(std.testing.allocator, self.path, .{});
-        self.service = try WorldDataService.createConfigured(std.testing.io, std.testing.allocator, &self.layout, .flat, &self.store, limits, .controlled, if (self.automatic_quarries) .automatic else .manual_fixture, self.test_food_fixture);
-    }
-    fn operation(client: *Client, command: BlockOperation) !OperationStatus {
-        return (try operationResult(client, command)).status;
-    }
-    fn operationResult(client: *Client, command: BlockOperation) !OperationResult {
-        const id = try client.trySubmitOperation(command);
-        var replies: std.ArrayList(ChunkResponse) = .empty;
-        defer deinitResponses(&replies);
-        while (try client.waitResponses(&replies)) {
-            for (replies.items) |reply| if (reply.operation) |result| if (result.request_id == id) return result;
-            for (replies.items) |reply| reply.deinit(std.testing.allocator);
-            replies.clearRetainingCapacity();
-        }
-        return error.ServiceStopped;
-    }
-};
+test {
+    _ = test_world_fixture;
+}
 
 const TreeChunkSaveTest = struct {
     const ownership = @import("tree_ownership.zig");
@@ -18920,7 +18817,7 @@ test "tree chunk source bounds include empty images, retained records and encode
 test "tree chunk images preserve an edited seam crown through WAL recovery eviction and felling" {
     const T = TreeChunkSaveTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
+    const f = try PersistenceFixture.init(.{});
     defer f.deinit();
     try (T{ .action = .seed }).invoke(f.service);
     const key = f.layout.encodeChunkCoords(T.crown);
@@ -18983,7 +18880,7 @@ test "tree chunk images preserve an edited seam crown through WAL recovery evict
 
 test "tree felling waits for the saved floor below a young tree on a chunk face" {
     const T = TreeChunkSaveTest;
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
+    const f = try PersistenceFixture.init(.{});
     defer f.deinit();
     try (T{ .action = .seed_floor }).invoke(f.service);
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
@@ -18998,7 +18895,7 @@ test "tree felling waits for the saved floor below a young tree on a chunk face"
 
 test "tree felling admits a young tree when its pile replaces a larger growth record" {
     const T = TreeChunkSaveTest;
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
+    const f = try PersistenceFixture.init(.{});
     defer f.deinit();
     try LogPileSaveTest.invoke(.create, f.service);
     try (T{ .action = .seed_floor }).invoke(f.service);
@@ -19016,7 +18913,7 @@ test "tree felling admits a young tree when its pile replaces a larger growth re
 
 test "tree felling discards overflow when the only second floor belongs to a quarry across the seam" {
     const T = TreeChunkSaveTest;
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
+    const f = try PersistenceFixture.init(.{});
     defer f.deinit();
     try (T{ .action = .fell_tall_by_quarry }).invoke(f.service);
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
@@ -19028,7 +18925,7 @@ test "tree felling discards overflow when the only second floor belongs to a qua
 test "tree felling captures a newly registered bench and pile together within the world record limit" {
     const T = TreeChunkSaveTest;
     for ([_]bool{ false, true }) |tight_limit| {
-        const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
+        const f = try PersistenceFixture.init(.{});
         defer f.deinit();
         try (T{ .action = .seed_young_bench }).invoke(f.service);
         if (tight_limit) try (T{ .action = .tighten_bench_limit }).invoke(f.service);
@@ -19330,17 +19227,14 @@ test "tree cut order discovery evicts cold images even with management queued be
     const T = TreeCutDiscoveryTest;
     const io = std.testing.io;
     const f = try PersistenceFixture.init(.{});
-    var stopped = false;
-    defer if (stopped) f.deinitStopped() else f.deinit();
+    defer f.deinit();
     try (T.FixtureCall{ .check = .seed }).invoke(f.service);
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-    f.service.destroy();
-    stopped = true;
+    f.stop();
     var gate: ServiceWriteGate = .{ .operation = .read, .armed = .init(false) };
     var faults: storage.io.Faults = .{ .enabled = false, .context = &gate, .hook = ServiceWriteGate.hook };
     f.store.setFaults(&faults);
-    f.service = try WorldDataService.createPersistentManualFixture(io, T.a, &f.layout, .flat, &f.store, .{});
-    stopped = false;
+    try f.start(.{});
     defer gate.released.set(io);
     const client = try f.service.createClient();
     gate.armed.store(true, .release);
@@ -19399,17 +19293,14 @@ test "tree cut order cold preview leaves other reads and saves runnable and drai
     const T = TreeCutDiscoveryTest;
     const io = std.testing.io;
     const f = try PersistenceFixture.init(.{});
-    var stopped = false;
-    defer if (stopped) f.deinitStopped() else f.deinit();
+    defer f.deinit();
     try (T.FixtureCall{ .check = .seed }).invoke(f.service);
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-    f.service.destroy();
-    stopped = true;
+    f.stop();
     var gate: ServiceWriteGate = .{ .operation = .read, .armed = .init(false) };
     var faults: storage.io.Faults = .{ .enabled = false, .context = &gate, .hook = ServiceWriteGate.hook };
     f.store.setFaults(&faults);
-    f.service = try WorldDataService.createPersistentManualFixture(io, T.a, &f.layout, .flat, &f.store, .{});
-    stopped = false;
+    try f.start(.{});
     defer gate.released.set(io);
     const cold = try f.service.createClient();
     const warm = try f.service.createClient();
@@ -19437,11 +19328,10 @@ test "tree cut order cold preview leaves other reads and saves runnable and drai
         if (persistence.now(io) - started >= timeout) return error.TestCutOrderTimeout;
         try Io.sleep(io, .fromMilliseconds(1), .awake);
     }
-    var shutdown = try io.concurrent(WorldDataService.destroy, .{f.service});
+    var shutdown = try io.concurrent(PersistenceFixture.stop, .{f});
     defer {
         gate.released.set(io);
         shutdown.await(io);
-        stopped = true;
         f.store.setFaults(null);
     }
     const deadline = persistence.now(io) + timeout;
@@ -19576,7 +19466,7 @@ test "tree cut order reopens stopped and canceled, protects paid work and trades
             return error.TestLoadTimeout;
         }
     };
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, Test.start);
+    const f = try PersistenceFixture.init(.{ .time = Test.start });
     defer f.deinit();
     try (Test{ .phase = .seed_and_stop }).invoke(f.service);
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
@@ -19595,7 +19485,7 @@ test "tree cut order reopens stopped and canceled, protects paid work and trades
     try std.testing.expectEqual(0, saved.cuts.order_count);
     try std.testing.expectEqual(2 * log_pile_wire.record_size, saved.piles.records.len);
 
-    const tight = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, Test.start);
+    const tight = try PersistenceFixture.init(.{ .time = Test.start });
     defer tight.deinit();
     try (Test{ .phase = .seed_both }).invoke(tight.service);
     try std.testing.expectEqual(.complete, (try tight.waitSave(tight.service.requestSave(false))).phase);
@@ -19642,7 +19532,7 @@ const LumberjackTest = struct {
     }
 
     fn init() !*PersistenceFixture {
-        return PersistenceFixture.initWithFoodMode(.{}, true, &.{player}, .{}, false);
+        return PersistenceFixture.init(.{ .scheduling = .automatic, .food = .local_payment, .players = &.{player} });
     }
 
     fn confirm(client: *Client, selection: tree_cut_orders.Selection, count: usize) !tree_cut_orders.Id {
@@ -21235,13 +21125,13 @@ const TreeGrowthTransactionSaveTest = struct {
 
 test "tree growth worker survives cold reads, a saved wait and seam crown reload without observers" {
     const S = TreeGrowthTransactionSaveTest;
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{.{
+    const f = try PersistenceFixture.init(.{ .players = &.{.{
         .id = 1,
         .feet = .{ 0, 0, 0 },
         .yaw = 0,
         .pitch = 0,
         .inventory = S.T.sapling,
-    }}, .{});
+    }} });
     defer f.deinit();
     var step: S = .{ .action = .plant };
     try step.invoke(f.service);
@@ -21610,13 +21500,13 @@ test "tree crown cover admits quarry soil save costs and invalidates stale minin
             try std.testing.expectEqual(null, service.players.get(1).?.inventory);
         }
     };
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{.{
+    const f = try PersistenceFixture.init(.{ .players = &.{.{
         .id = 1,
         .feet = .{ 0, 0, 0 },
         .yaw = 0,
         .pitch = 0,
         .inventory = Cover.T.sapling,
-    }}, .{});
+    }} });
     defer f.deinit();
     var cover: Cover = .{ .action = .plant };
     try cover.invoke(f.service);
@@ -21631,7 +21521,7 @@ test "tree crown cover admits quarry soil save costs and invalidates stale minin
 
 test "tree growth save captures sapling occupancy and preserves waits changed after capture" {
     const T = TreeGrowthSaveTest;
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{ .milliseconds = 100, .sub_ms_ns = 987 });
+    const f = try PersistenceFixture.init(.{ .time = .{ .milliseconds = 100, .sub_ms_ns = 987 } });
     defer f.deinit();
     try T.invoke(.seed, f.service);
 
@@ -21722,7 +21612,7 @@ test "player tree actions fence identity, stage, reach and inventory through sav
     const T = TreePlayerFixture;
     const root = T.tree.descriptor.root;
     const player_id = 1;
-    const f = try PersistenceFixture.initWithPlayers(.{ .pending_commands = 1 }, false, &.{}, .{});
+    const f = try PersistenceFixture.init(.{ .limits = .{ .pending_commands = 1 } });
     defer f.deinit();
     try T.seed(f.service);
     const client = try f.service.createClient();
@@ -21917,7 +21807,7 @@ test "tree felling waits for food expiry in a candidate pallet chunk and fails c
     for ([_]bool{ false, true }) |terminal| {
         var player = T.player;
         player.crate.?.crate.units = .init(50);
-        const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{player}, .{});
+        const f = try PersistenceFixture.init(.{ .players = &.{player} });
         defer f.deinit();
         try TreePlayerFixture.seed(f.service);
         const builder = try T.connect(f);
@@ -21931,7 +21821,7 @@ test "tree felling waits for food expiry in a candidate pallet chunk and fails c
 
 test "log pile global snapshots restore partial and retired stock through WAL and base" {
     const T = LogPileSaveTest;
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{ .milliseconds = 100 });
+    const f = try PersistenceFixture.init(.{ .time = .{ .milliseconds = 100 } });
     defer f.deinit();
     const client = try f.service.createClient();
     try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = GathererAuthorityTest.cell, .action = .{ .put = .basket } }));
@@ -21968,7 +21858,7 @@ test "log pile global snapshots restore partial and retired stock through WAL an
 test "log pile and basket admission share the global byte limit in either order" {
     const T = LogPileSaveTest;
     inline for ([_]bool{ true, false }) |pile_first| {
-        const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
+        const f = try PersistenceFixture.init(.{});
         defer f.deinit();
         try T.invoke(.tighten_limit, f.service);
         if (pile_first) try T.invoke(.create, f.service);
@@ -21987,7 +21877,7 @@ test "log pile and basket admission share the global byte limit in either order"
 
 test "log pile take at the capture time stays dirty after the held save commits" {
     const T = LogPileSaveTest;
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
+    const f = try PersistenceFixture.init(.{});
     defer f.deinit();
     try T.invoke(.create, f.service);
     try T.invoke(.hold_save_and_take, f.service);
@@ -22073,7 +21963,7 @@ test "log pile publication pairs felling with terrain and replaces seam claims a
         }
     };
 
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
+    const f = try PersistenceFixture.init(.{});
     defer f.deinit();
     try (T{ .action = .seed }).invoke(f.service);
     const near = try f.service.createClient();
@@ -22107,7 +21997,7 @@ test "log pile publication leaves room for terrain acknowledgements and boundari
     const T = TreeChunkSaveTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const f = try PersistenceFixture.initWithPlayers(.{ .construction_publication_bytes = @sizeOf(log_pile.Record) }, false, &.{}, .{});
+    const f = try PersistenceFixture.init(.{ .limits = .{ .construction_publication_bytes = @sizeOf(log_pile.Record) } });
     defer f.deinit();
     try (T{ .action = .seed }).invoke(f.service);
     const viewer = try f.service.createClient();
@@ -22287,7 +22177,7 @@ test "log pile publication reconciles fresh seam projections and queued edit rep
         }
     };
 
-    const f = try PersistenceFixture.initWithPlayers(.{ .construction_publication_bytes = @sizeOf(log_pile.Record) }, false, &.{}, .{});
+    const f = try PersistenceFixture.init(.{ .limits = .{ .construction_publication_bytes = @sizeOf(log_pile.Record) } });
     defer f.deinit();
     var replica = try world_module.World.init(Check.a, &f.layout);
     defer replica.deinit();
@@ -22346,7 +22236,7 @@ test "log pile publication reconciles fresh seam projections and queued edit rep
 
 test "tree support protects a cold saved root above a quarry and ordinary terrain edit" {
     const T = TreeChunkSaveTest;
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
+    const f = try PersistenceFixture.init(.{});
     defer f.deinit();
     // Both the young tree above the face and its bare floor below it enter the save.
     try (T{ .action = .seed_young_bench }).invoke(f.service);
@@ -22368,7 +22258,7 @@ test "tree support protects a cold saved root above a quarry and ordinary terrai
 }
 
 test "quarry admission of air ending at a chunk face needs only its one selected dependency" {
-    const f = try PersistenceFixture.initWithPlayers(.{ .extraction_zone_support = .{ .max_dependency_chunks = 1 } }, false, &.{}, .{});
+    const f = try PersistenceFixture.init(.{ .limits = .{ .extraction_zone_support = .{ .max_dependency_chunks = 1 } } });
     defer f.deinit();
     // The upper chunk does contain a tree, outside the selected columns.
     try (TreeChunkSaveTest{ .action = .seed_young_bench }).invoke(f.service);
@@ -22386,15 +22276,8 @@ test "quarry admission of air ending at a chunk face needs only its one selected
 
 test "extraction restore rejects air exhausted and mineral claims under a tree across a chunk face" {
     const T = TreeChunkSaveTest;
-    const a = std.testing.allocator;
     const Seed = struct {
         material: rules.BlockType,
-        result: anyerror!void = {},
-
-        fn worker(service: *WorldDataService, raw: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.result = self.apply(service);
-        }
 
         fn apply(self: *@This(), service: *WorldDataService) !void {
             const state = &service.worker_state;
@@ -22410,22 +22293,12 @@ test "extraction restore rejects air exhausted and mineral claims under a tree a
         }
     };
     for ([_]rules.BlockType{ .none, .dirt, .limestone }) |material| {
-        const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{}, .{});
-        var stopped = false;
-        defer if (stopped) f.deinitStopped() else f.deinit();
+        const f = try PersistenceFixture.init(.{});
+        defer f.deinit();
         var seed: Seed = .{ .material = material };
-        var call: QuarryWorkloadBenchmark.Call = .{ .context = &seed, .run = Seed.worker };
-        QuarryWorkloadBenchmark.invoke(f.service, &call);
-        try seed.result;
+        try test_worker.run(f.service, &seed, Seed.apply);
         try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-        f.service.destroy();
-        stopped = true;
-
-        const reopened = WorldDataService.createConfigured(std.testing.io, a, &f.layout, .flat, &f.store, .{}, .controlled, .manual_fixture, true);
-        if (reopened) |unexpected| {
-            unexpected.destroy();
-            return error.ExpectedInvalidExtractionZoneTerrain;
-        } else |err| try std.testing.expectEqual(error.InvalidExtractionZoneTerrain, err);
+        try std.testing.expectError(error.InvalidExtractionZoneTerrain, f.reopen());
     }
 }
 
@@ -22730,32 +22603,6 @@ test "log pile authority preserves manual winner and rolls back a failed departu
 }
 
 const LogPileDispatchTest = struct {
-    fn onWorker(service: *WorldDataService, context: anytype, comptime apply: anytype) !void {
-        var invocation: struct { context: @TypeOf(context), result: anyerror!void = {} } = .{ .context = context };
-        const Worker = struct {
-            fn run(worker: *WorldDataService, raw: *anyopaque) void {
-                const call: *@TypeOf(invocation) = @ptrCast(@alignCast(raw));
-                call.result = apply(call.context, worker);
-            }
-        };
-        var call: QuarryWorkloadBenchmark.Call = .{ .context = &invocation, .run = Worker.run };
-        QuarryWorkloadBenchmark.invoke(service, &call);
-        try invocation.result;
-    }
-
-    fn waitForTerrain(service: *WorldDataService, context: anytype, comptime apply: anytype) !void {
-        const deadline = persistence.now(service.io) + 10 * std.time.ns_per_s;
-        while (persistence.now(service.io) < deadline) {
-            onWorker(service, context, apply) catch |err| {
-                if (err != error.DependencyPending) return err;
-                try Io.sleep(service.io, .fromMilliseconds(1), .awake);
-                continue;
-            };
-            return;
-        }
-        return error.TestTreeTerrainTimeout;
-    }
-
     fn wait(service: *WorldDataService) !void {
         const Check = struct {
             fn apply(_: void, worker: *WorldDataService) !void {
@@ -22766,7 +22613,7 @@ const LogPileDispatchTest = struct {
             }
         };
         for (0..1024) |_| {
-            onWorker(service, {}, Check.apply) catch |err| {
+            test_worker.run(service, {}, Check.apply) catch |err| {
                 if (err == error.Pending) continue;
                 return err;
             };
@@ -22787,7 +22634,7 @@ const LogPileDispatchTest = struct {
 
 test "automatic log pile pickup without observers wakes on food and restored warehouse capacity" {
     const T = LogPileDispatchTest;
-    const f = try PersistenceFixture.initWithFoodMode(.{}, true, &.{}, .{}, false);
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic, .food = .local_payment });
     defer f.deinit();
     const Scenario = struct {
         first: log_pile.Instance = undefined,
@@ -22873,32 +22720,32 @@ test "automatic log pile pickup without observers wakes on food and restored war
         }
     };
     var scenario: Scenario = .{};
-    try T.onWorker(f.service, &scenario, Scenario.seed);
+    try test_worker.run(f.service, &scenario, Scenario.seed);
     try T.wait(f.service);
-    try T.onWorker(f.service, &scenario, Scenario.feed);
+    try test_worker.run(f.service, &scenario, Scenario.feed);
     try T.wait(f.service);
-    try T.onWorker(f.service, &scenario, Scenario.dispatched);
+    try test_worker.run(f.service, &scenario, Scenario.dispatched);
     try f.service.advanceTo(.{ .milliseconds = 300 });
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try f.reopen();
-    try T.onWorker(f.service, &scenario, Scenario.cooling);
+    try test_worker.run(f.service, &scenario, Scenario.cooling);
     f.service.setClockPaused(true);
     try f.service.advanceTo(.{ .milliseconds = 1000 });
-    try T.onWorker(f.service, &scenario, Scenario.cooling);
+    try test_worker.run(f.service, &scenario, Scenario.cooling);
     f.service.setClockPaused(false);
     try f.service.advanceTo(.{ .milliseconds = 999 });
     try T.wait(f.service);
-    try T.onWorker(f.service, &scenario, Scenario.cooling);
+    try test_worker.run(f.service, &scenario, Scenario.cooling);
     try f.service.advanceTo(.{ .milliseconds = scenario.arrival });
     try T.wait(f.service);
-    try T.onWorker(f.service, &scenario, Scenario.freeSlot);
+    try test_worker.run(f.service, &scenario, Scenario.freeSlot);
     try T.wait(f.service);
-    try T.onWorker(f.service, &scenario, Scenario.refilled);
+    try test_worker.run(f.service, &scenario, Scenario.refilled);
 }
 
 test "automatic log pile matching falls back from unfunded benches and shares one split cooldown" {
     const T = LogPileDispatchTest;
-    const f = try PersistenceFixture.initWithFoodMode(.{}, true, &.{}, .{}, false);
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic, .food = .local_payment });
     defer f.deinit();
     const Scenario = struct {
         pile: log_pile.Instance = undefined,
@@ -22975,20 +22822,20 @@ test "automatic log pile matching falls back from unfunded benches and shares on
         }
     };
     var scenario: Scenario = .{};
-    try T.onWorker(f.service, &scenario, Scenario.seed);
+    try test_worker.run(f.service, &scenario, Scenario.seed);
     try T.wait(f.service);
-    try T.onWorker(f.service, &scenario, Scenario.fundWarehouseOnly);
+    try test_worker.run(f.service, &scenario, Scenario.fundWarehouseOnly);
     try T.wait(f.service);
     try f.service.advanceTo(.{ .milliseconds = 500 });
-    try T.onWorker(f.service, &scenario, Scenario.midCooldown);
+    try test_worker.run(f.service, &scenario, Scenario.midCooldown);
     try T.wait(f.service);
-    try T.onWorker(f.service, &scenario, Scenario.cooling);
+    try test_worker.run(f.service, &scenario, Scenario.cooling);
     try f.service.advanceTo(.{ .milliseconds = 1000 });
     try T.wait(f.service);
-    try T.onWorker(f.service, &scenario, Scenario.firstBench);
+    try test_worker.run(f.service, &scenario, Scenario.firstBench);
     try f.service.advanceTo(.{ .milliseconds = 2000 });
     try T.wait(f.service);
-    try T.onWorker(f.service, &scenario, Scenario.secondBench);
+    try test_worker.run(f.service, &scenario, Scenario.secondBench);
 }
 
 test "automatic log pile pickup prefers a log deficit before using nearer overflow space" {
@@ -23030,12 +22877,12 @@ test "automatic log pile pickup prefers a log deficit before using nearer overfl
         }
     };
     var scenario: Scenario = .{};
-    try T.onWorker(service, &scenario, Scenario.seed);
+    try test_worker.run(service, &scenario, Scenario.seed);
     for (0..4) |index| {
         try service.advanceTo(.{ .milliseconds = index * 1000 });
         try T.wait(service);
         scenario.expected = index + 1;
-        try T.onWorker(service, &scenario, Scenario.check);
+        try test_worker.run(service, &scenario, Scenario.check);
     }
 }
 
@@ -23104,19 +22951,19 @@ test "automatic log pile picks a current receiver after food and capacity waits"
         const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &TreeFellingTest.layout, .flat);
         defer service.destroy();
         var scenario: Scenario = .{ .change = change };
-        try T.onWorker(service, &scenario, Scenario.seed);
+        try test_worker.run(service, &scenario, Scenario.seed);
         try T.wait(service);
         if (change == .food_replenished) {
-            try T.onWorker(service, &scenario, Scenario.makeRoom);
+            try test_worker.run(service, &scenario, Scenario.makeRoom);
             try T.wait(service);
         }
-        try T.onWorker(service, &scenario, Scenario.check);
+        try test_worker.run(service, &scenario, Scenario.check);
     }
 }
 
 test "automatic log pile last log remains assigned to a stopped bench across reopen" {
     const T = LogPileDispatchTest;
-    const f = try PersistenceFixture.initWithFoodMode(.{}, true, &.{}, .{}, false);
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic, .food = .local_payment });
     defer f.deinit();
     const Scenario = struct {
         pile: log_pile.Instance = undefined,
@@ -23159,20 +23006,20 @@ test "automatic log pile last log remains assigned to a stopped bench across reo
         }
     };
     var scenario: Scenario = .{};
-    try T.onWorker(f.service, &scenario, Scenario.seed);
+    try test_worker.run(f.service, &scenario, Scenario.seed);
     try T.wait(f.service);
-    try T.onWorker(f.service, &scenario, Scenario.stop);
+    try test_worker.run(f.service, &scenario, Scenario.stop);
     try f.service.advanceTo(.{ .milliseconds = 300 });
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try f.reopen();
-    try T.onWorker(f.service, &scenario, Scenario.check);
+    try test_worker.run(f.service, &scenario, Scenario.check);
     try f.service.advanceTo(.{ .milliseconds = scenario.arrival });
     try T.wait(f.service);
-    try T.onWorker(f.service, &scenario, Scenario.check);
+    try test_worker.run(f.service, &scenario, Scenario.check);
 }
 
 test "log pile freight resumes paid trips and a live cooldown after reopening" {
-    const f = try PersistenceFixture.initWithFoodMode(.{}, false, &.{}, .{}, false);
+    const f = try PersistenceFixture.init(.{ .food = .local_payment });
     defer f.deinit();
     const Check = struct {
         phase: enum { dispatch, reopened, settled, reopened_settled } = .dispatch,
@@ -23292,7 +23139,7 @@ test "log pile freight resumes paid trips and a live cooldown after reopening" {
     var check: Check = .{};
     try check.invoke(f.service);
     try f.service.advanceTo(.{ .milliseconds = 300 });
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try f.reopen();
     check.phase = .reopened;
     try check.invoke(f.service);
@@ -23301,7 +23148,7 @@ test "log pile freight resumes paid trips and a live cooldown after reopening" {
     try f.service.advanceTo(.{ .milliseconds = arrival_ms });
     check.phase = .settled;
     try check.invoke(f.service);
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try f.reopen();
     check.phase = .reopened_settled;
     try check.invoke(f.service);
@@ -23419,40 +23266,40 @@ test "one save cut restores blocked growth, paid felling, a partial pile and its
         }
     };
 
-    const f = try PersistenceFixture.initWithFoodMode(.{}, true, &.{.{
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic, .food = .local_payment, .players = &.{.{
         .id = 1,
         .feet = .{ 0, 0, 0 },
         .yaw = 0,
         .pitch = 0,
         .inventory = Growth.sapling,
-    }}, .{}, false);
+    }} });
     defer f.deinit();
     const T = LogPileDispatchTest;
     var scenario: Scenario = .{};
-    try T.onWorker(f.service, &scenario, Scenario.seed);
+    try test_worker.run(f.service, &scenario, Scenario.seed);
     try f.service.advanceTo(due);
-    try T.waitForTerrain(f.service, &scenario, Scenario.start);
+    try test_worker.waitForTerrain(f.service, &scenario, Scenario.start);
     scenario.paid = (try Cut.wait(f.service, scenario.order, 1, 0, 0)).jobs[0];
     try std.testing.expectEqual(completion, scenario.paid.timing.deadline);
     try f.service.advanceTo(dispatch);
-    try T.onWorker(f.service, &scenario, Scenario.depart);
+    try test_worker.run(f.service, &scenario, Scenario.depart);
     try f.service.advanceTo(saved);
-    try T.waitForTerrain(f.service, &scenario, Scenario.check);
-    try QuarryJobAuthorityTest.save(f);
+    try test_worker.waitForTerrain(f.service, &scenario, Scenario.check);
+    try f.save();
     try f.reopen();
-    try T.waitForTerrain(f.service, &scenario, Scenario.check);
+    try test_worker.waitForTerrain(f.service, &scenario, Scenario.check);
 
     try f.service.advanceTo(.{ .milliseconds = completion.milliseconds - 1 });
     try T.wait(f.service);
     scenario.landed = true;
-    try T.waitForTerrain(f.service, &scenario, Scenario.check);
+    try test_worker.waitForTerrain(f.service, &scenario, Scenario.check);
     try f.service.advanceTo(completion);
     _ = try Cut.wait(f.service, scenario.order, 0, 0, 2);
     scenario.felled = true;
-    try T.waitForTerrain(f.service, &scenario, Scenario.check);
+    try test_worker.waitForTerrain(f.service, &scenario, Scenario.check);
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
     try f.reopen();
-    try T.waitForTerrain(f.service, &scenario, Scenario.check);
+    try test_worker.waitForTerrain(f.service, &scenario, Scenario.check);
 }
 
 test "cutting snapshots leave new tree lifetimes and log pile freight independent through reopen" {
@@ -23586,25 +23433,25 @@ test "cutting snapshots leave new tree lifetimes and log pile freight independen
     const f = try Cut.init();
     defer f.deinit();
     var scenario: Scenario = .{};
-    try T.onWorker(f.service, &scenario, Scenario.seed);
+    try test_worker.run(f.service, &scenario, Scenario.seed);
     try T.wait(f.service);
-    try T.onWorker(f.service, &scenario, Scenario.replant);
-    try QuarryJobAuthorityTest.save(f);
+    try test_worker.run(f.service, &scenario, Scenario.replant);
+    try f.save();
     try std.testing.expect(f.store.base_sequence != f.store.sequence);
     try f.reopen();
-    try T.waitForTerrain(f.service, &scenario, Scenario.check);
+    try test_worker.waitForTerrain(f.service, &scenario, Scenario.check);
 
     try f.service.advanceTo(.{ .milliseconds = tree_growth.Stage.sapling.durationMs() });
-    try T.waitForTerrain(f.service, &scenario, Scenario.waitYoung);
+    try test_worker.waitForTerrain(f.service, &scenario, Scenario.waitYoung);
     try f.service.advanceTo(.{ .milliseconds = tree_growth.Stage.sapling.durationMs() + tree_growth.Stage.young.durationMs() });
-    try T.waitForTerrain(f.service, &scenario, Scenario.grown);
+    try test_worker.waitForTerrain(f.service, &scenario, Scenario.grown);
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
     try std.testing.expectEqual(f.store.sequence, f.store.base_sequence);
     try f.reopen();
-    try T.waitForTerrain(f.service, &scenario, Scenario.grown);
-    try T.waitForTerrain(f.service, &scenario, Scenario.harvestNew);
+    try test_worker.waitForTerrain(f.service, &scenario, Scenario.grown);
+    try test_worker.waitForTerrain(f.service, &scenario, Scenario.harvestNew);
     try T.wait(f.service);
-    try T.onWorker(f.service, &scenario, Scenario.dispatched);
+    try test_worker.run(f.service, &scenario, Scenario.dispatched);
 }
 
 test "world clock rejects invalid absolute times before idle running or paused admission and saves remain usable" {
@@ -24185,7 +24032,7 @@ test "world clock overload retains a complete capture reset between adjacent liv
 test "world clock WAL capture freezes time terrain deadlines and inventory before later progress" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const f = try PersistenceFixture.init(.{ .capture_wait_ns = 10 * std.time.ns_per_s, .player_wait_ns = 10 * std.time.ns_per_s });
+    const f = try PersistenceFixture.init(.{ .limits = .{ .capture_wait_ns = 10 * std.time.ns_per_s, .player_wait_ns = 10 * std.time.ns_per_s } });
     defer f.deinit();
     const client = try f.service.createClient();
     const block: [3]u32 = .{ 10, 10, 48 };
@@ -24297,7 +24144,7 @@ test "public service commits ordered players and reloads exact base revisions wi
 }
 
 test "public service live budget rejection preserves terrain and final save remains usable" {
-    const f = try PersistenceFixture.init(.{ .live_bytes = 0 });
+    const f = try PersistenceFixture.init(.{ .limits = .{ .live_bytes = 0 } });
     defer f.deinit();
     const client = try f.service.createClient();
     try std.testing.expectEqual(OperationStatus.resource_exhausted, try PersistenceFixture.operation(client, .{ .block = .{ 10, 10, 48 }, .action = .{ .put = .snow } }));
@@ -24307,7 +24154,7 @@ test "public service live budget rejection preserves terrain and final save rema
 }
 
 test "public service bounds unread terminal operations and reopens admission when consumed" {
-    const f = try PersistenceFixture.init(.{ .pending_commands = 1 });
+    const f = try PersistenceFixture.init(.{ .limits = .{ .pending_commands = 1 } });
     defer f.deinit();
     const client = try f.service.createClient();
     const first = try client.trySubmitOperation(.{ .block = .{ 10, 10, 48 }, .action = .{ .put = .snow } });
@@ -24320,7 +24167,7 @@ test "public service bounds unread terminal operations and reopens admission whe
 }
 
 test "public batches validate preceding physical edits and release each result slot on wait" {
-    const f = try PersistenceFixture.init(.{ .pending_commands = 7 });
+    const f = try PersistenceFixture.init(.{ .limits = .{ .pending_commands = 7 } });
     defer f.deinit();
     const client = try f.service.createClient();
     const other = try f.service.createClient();
@@ -24357,7 +24204,7 @@ test "public batches validate preceding physical edits and release each result s
 }
 
 test "batch checkpoint and final Save include every command while unread results retain slots" {
-    const f = try PersistenceFixture.init(.{ .pending_commands = 3 });
+    const f = try PersistenceFixture.init(.{ .limits = .{ .pending_commands = 3 } });
     defer f.deinit();
     const client = try f.service.createClient();
     client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
@@ -24399,10 +24246,10 @@ test "public service restore reports failed persisted dependency instead of hang
     const client = try f.service.createClient();
     try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = .{ 10, 10, 48 }, .action = .{ .put = .snow } }));
     try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-    f.service.destroy();
+    f.stop();
     var faults: @import("persistence/io.zig").Faults = .{ .operation = .read };
     f.store.setFaults(&faults);
-    f.service = try WorldDataService.createPersistent(std.testing.io, std.testing.allocator, &f.layout, .flat, &f.store, .{});
+    try f.startUsing(.{}, WorldDataService.createPersistent);
     const restored = try f.service.createClient();
     const origin = f.layout.origin_chunk * @as(ChunkCoords, @splat(CHUNK_SIZE));
     const feet = [3]f64{ @floatFromInt(10 - origin[0]), @floatFromInt(10 - origin[1]), @floatFromInt(49 - origin[2]) };
@@ -24435,12 +24282,12 @@ fn waitServiceSources(service: *WorldDataService, released: bool) !persistence.S
 }
 
 fn exerciseServiceCapturePolicy(mode: enum { capture_deadline, player_deadline, final_exempt, overdue_exempt }) !void {
-    const f = try PersistenceFixture.init(.{
+    const f = try PersistenceFixture.init(.{ .limits = .{
         .output_bytes = 33000,
         .capture_wait_ns = if (mode == .capture_deadline or mode == .final_exempt or mode == .overdue_exempt) 200 * std.time.ns_per_ms else 10 * std.time.ns_per_s,
         .player_wait_ns = 200 * std.time.ns_per_ms,
         .overdue_ns = if (mode == .overdue_exempt) 100 * std.time.ns_per_ms else 60 * std.time.ns_per_s,
-    });
+    } });
     defer f.deinit();
     const client = try f.service.createClient();
     for ([_]u32{ 10, 42, 74, 106 }) |x| try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = .{ x, 10, 48 }, .action = .{ .put = .snow } }));
@@ -24492,7 +24339,7 @@ test "public service overdue capture ignores gameplay cancellation deadlines" {
 }
 
 test "public service early capture failure retains requested intent identity" {
-    const f = try PersistenceFixture.init(.{ .output_bytes = 1 });
+    const f = try PersistenceFixture.init(.{ .limits = .{ .output_bytes = 1 } });
     defer f.deinit();
     const client = try f.service.createClient();
     try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = .{ 10, 10, 48 }, .action = .{ .put = .snow } }));
@@ -24539,11 +24386,11 @@ test "public service final save retries transient persisted dependency once thro
     const block = [3]u32{ 10, 10, 48 };
     try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(original, .{ .block = block, .action = .{ .put = .snow } }));
     try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-    f.service.destroy();
+    f.stop();
     var gate: ServiceWriteGate = .{ .operation = .read };
     var faults: @import("persistence/io.zig").Faults = .{ .operation = .read, .context = &gate, .hook = ServiceWriteGate.hook };
     f.store.setFaults(&faults);
-    f.service = try WorldDataService.createPersistent(std.testing.io, std.testing.allocator, &f.layout, .flat, &f.store, .{});
+    try f.startUsing(.{}, WorldDataService.createPersistent);
     defer gate.released.set(std.testing.io);
     const client = try f.service.createClient();
     _ = try client.trySubmitOperation(.{ .block = block, .action = .remove });
@@ -24657,10 +24504,10 @@ fn waitDependencyFailure(service: *WorldDataService) !void {
 test "final save restarts an edit dependency that failed before the save request" {
     const f = try savedDependencyFixture();
     defer f.deinit();
-    f.service.destroy();
+    f.stop();
     var faults: @import("persistence/io.zig").Faults = .{ .operation = .read };
     f.store.setFaults(&faults);
-    f.service = try WorldDataService.createPersistent(std.testing.io, std.testing.allocator, &f.layout, .flat, &f.store, .{});
+    try f.startUsing(.{}, WorldDataService.createPersistent);
     const client = try f.service.createClient();
     _ = try client.trySubmitOperation(.{ .block = .{ 10, 10, 48 }, .action = .remove });
     try waitDependencyFailure(f.service);
@@ -24695,12 +24542,12 @@ const RepeatedReadFailure = struct {
 test "final dependency drain has one automatic retry and explicit retry resumes the same edit" {
     const f = try savedDependencyFixture();
     defer f.deinit();
-    f.service.destroy();
+    f.stop();
     var failure: RepeatedReadFailure = .{};
     failure.faults.context = &failure;
     failure.faults.hook = RepeatedReadFailure.hook;
     f.store.setFaults(&failure.faults);
-    f.service = try WorldDataService.createPersistent(std.testing.io, std.testing.allocator, &f.layout, .flat, &f.store, .{});
+    try f.startUsing(.{}, WorldDataService.createPersistent);
     const client = try f.service.createClient();
     _ = try client.trySubmitOperation(.{ .block = .{ 10, 10, 48 }, .action = .remove });
     try waitDependencyFailure(f.service);
@@ -24722,7 +24569,7 @@ test "final dependency drain has one automatic retry and explicit retry resumes 
 test "final dependency drain reports permanent corruption without automatic retry" {
     const f = try savedDependencyFixture();
     defer f.deinit();
-    f.service.destroy();
+    f.stop();
     var catalog = try f.store.snapshotCatalog();
     defer catalog.deinit();
     var read = (try catalog.prepareRead(f.layout.encodeChunkCoords(.{ 0, 0, 1 }))).?;
@@ -24731,7 +24578,7 @@ test "final dependency drain reports permanent corruption without automatic retr
     defer std.testing.allocator.free(record);
     record[record.len - 1] ^= 1;
     try read.file.write(record[record.len - 1 ..], read.offset + record.len - 1);
-    f.service = try WorldDataService.createPersistent(std.testing.io, std.testing.allocator, &f.layout, .flat, &f.store, .{});
+    try f.startUsing(.{}, WorldDataService.createPersistent);
     const client = try f.service.createClient();
     _ = try client.trySubmitOperation(.{ .block = .{ 10, 10, 48 }, .action = .remove });
     try waitDependencyFailure(f.service);
@@ -24750,7 +24597,7 @@ test "final dependency drain reports permanent corruption without automatic retr
 test "public service restores a dense timer chunk in deadline and cell order" {
     const f = try PersistenceFixture.init(.{});
     defer f.deinit();
-    f.service.destroy();
+    f.stop();
     const a = std.testing.allocator;
     const timers = try a.alloc(format.Timer, format.cell_count);
     defer a.free(timers);
@@ -24765,7 +24612,7 @@ test "public service restores a dense timer chunk in deadline and cell order" {
     try f.store.appendChunk(record);
     _ = try f.store.commitSnapshot();
     try f.store.compact();
-    f.service = try WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, .{});
+    try f.startUsing(.{}, WorldDataService.createPersistent);
     const client = try f.service.createClient();
     _ = client.requestChunks(.{ 0, 0 }, 1, 2);
     var replies: std.ArrayList(ChunkResponse) = .empty;
@@ -24806,9 +24653,9 @@ fn waitAnyDependencyFailure(service: *WorldDataService) !void {
 test "final save reports permanent dependency failure with only waiting read queries" {
     const f = try savedDependencyFixture();
     defer f.deinit();
-    f.service.destroy();
+    f.stop();
     try corruptDependencyRecord(f);
-    f.service = try WorldDataService.createPersistent(std.testing.io, std.testing.allocator, &f.layout, .flat, &f.store, .{});
+    try f.startUsing(.{}, WorldDataService.createPersistent);
     const client = try f.service.createClient();
     _ = client.requestChunks(.{ 0, 0 }, 1, 2);
     try waitAnyDependencyFailure(f.service);
@@ -24821,9 +24668,9 @@ test "final save reports permanent dependency failure with only waiting read que
 fn queuedFinalDependencyFailure(read_only: bool) !void {
     const f = try savedDependencyFixture();
     defer f.deinit();
-    f.service.destroy();
+    f.stop();
     try corruptDependencyRecord(f);
-    f.service = try WorldDataService.createPersistent(std.testing.io, std.testing.allocator, &f.layout, .flat, &f.store, .{});
+    try f.startUsing(.{}, WorldDataService.createPersistent);
     var gate: ServiceWriteGate = .{};
     var faults: @import("persistence/io.zig").Faults = .{ .enabled = false, .context = &gate, .hook = ServiceWriteGate.hook };
     f.store.setFaults(&faults);
@@ -24901,20 +24748,16 @@ test "player transfers own inventory across checkpoints saves and game restarts"
     const saved = try f.waitSave(f.service.requestSave(true));
     try std.testing.expectEqual(persistence.Phase.complete, saved.phase);
     try std.testing.expectEqual(@as(?u8, 8), (try format.decodePlayer(f.store.players)).inventory);
-    f.service.destroy();
-    f.store.deinit();
-    f.store = try storage.Store.open(std.testing.allocator, f.path, .{});
-    f.service = try WorldDataService.createPersistent(std.testing.io, std.testing.allocator, &f.layout, .flat, &f.store, .{});
+    try f.reopenStore();
+    try f.startUsing(.{}, WorldDataService.createPersistent);
     try std.testing.expectEqual(@as(?u8, 8), f.service.restoredPlayer(1).?.inventory);
     client = try f.service.createClient();
     const placed = try PersistenceFixture.operationResult(client, .{ .block = source, .action = .{ .put = .crushed_stone }, .player = .{ .id = 1, .expected_sequence = 1 } });
     try std.testing.expectEqual(OperationStatus.success, placed.status);
     try std.testing.expectEqual(null, placed.player_inventory.?.material);
     try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-    f.service.destroy();
-    f.store.deinit();
-    f.store = try storage.Store.open(std.testing.allocator, f.path, .{});
-    f.service = try WorldDataService.createPersistent(std.testing.io, std.testing.allocator, &f.layout, .flat, &f.store, .{});
+    try f.reopenStore();
+    try f.startUsing(.{}, WorldDataService.createPersistent);
     try std.testing.expectEqual(null, f.service.restoredPlayer(1).?.inventory);
     const encoded = (try f.store.readChunk(std.testing.allocator, f.layout.encodeChunkCoords(.{ 0, 0, 1 }))).?;
     defer std.testing.allocator.free(encoded);
@@ -24928,7 +24771,7 @@ test "raw resources and workbench materials preserve same type through mining pl
     for ([_]rules.BlockType{ .metal_ore, .limestone, .clay, .coal, .cement, .plain_concrete }) |resource| {
         const f = try PersistenceFixture.init(.{});
         defer f.deinit();
-        f.service.destroy();
+        f.stop();
         var blocks = @as([format.cell_count]u8, @splat(0));
         const ordinary: [3]u32 = .{ 4, 5, 40 };
         const zoned: [3]u32 = .{ 5, 5, 40 };
@@ -24955,7 +24798,7 @@ test "raw resources and workbench materials preserve same type through mining pl
         try f.store.appendChunk(encoded);
         _ = try f.store.commitSnapshot();
         try f.store.compact();
-        f.service = try WorldDataService.createPersistentManualFixture(std.testing.io, a, &f.layout, .flat, &f.store, .{});
+        try f.start(.{});
         var client = try f.service.createClient();
         client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
         var viewpoint: [3]f64 = undefined;
@@ -25140,7 +24983,7 @@ fn writeFixtureTreeChunk(blocks: *[format.cell_count]u8, tree: tree_ownership.Re
 test "no-item foliage clearing preserves inventory and saved edits" {
     const f = try PersistenceFixture.init(.{});
     defer f.deinit();
-    f.service.destroy();
+    f.stop();
     const a = std.testing.allocator;
     var blocks = @as([format.cell_count]u8, @splat(0));
     const leaf = [3]u32{ 3, 3, 40 };
@@ -25159,7 +25002,7 @@ test "no-item foliage clearing preserves inventory and saved edits" {
     try f.store.appendChunk(record);
     _ = try f.store.commitSnapshot();
     try f.store.compact();
-    f.service = try WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, .{});
+    try f.startUsing(.{}, WorldDataService.createPersistent);
     var client = try f.service.createClient();
     client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
     const acquired = try PersistenceFixture.operationResult(client, .{ .block = snow, .action = .remove, .player = .{ .id = 1, .expected_sequence = 0 } });
@@ -25174,10 +25017,8 @@ test "no-item foliage clearing preserves inventory and saved edits" {
     try std.testing.expectEqual(@as(?rules.BlockType, null), cleared.mined_type);
     try std.testing.expectEqual(@as(?rules.BlockType, null), cleared.player_inventory.?.material);
     try std.testing.expectEqual(persistence.Phase.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-    f.service.destroy();
-    f.store.deinit();
-    f.store = try storage.Store.open(a, f.path, .{});
-    f.service = try WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, .{});
+    try f.reopenStore();
+    try f.startUsing(.{}, WorldDataService.createPersistent);
     try std.testing.expectEqual(@as(?u8, null), f.service.restoredPlayer(1).?.inventory);
     client = try f.service.createClient();
     const gone = try PersistenceFixture.operationResult(client, .{ .block = leaf, .action = .remove });
@@ -25781,7 +25622,6 @@ test "extraction intermediate support reports a clipped independent route as inc
 }
 
 test "extraction intermediate support shares cold retry read root and dependency ceilings" {
-    const a = std.testing.allocator;
     for (0..4) |budget| {
         const fixture = try PersistenceFixture.init(.{});
         defer fixture.deinit();
@@ -25791,7 +25631,7 @@ test "extraction intermediate support shares cold retry read root and dependency
         try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ 10, 10, 63 }, .action = .{ .put = .limestone } }));
         try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = root, .action = .{ .put = .pallet } }));
         try std.testing.expectEqual(.complete, (try fixture.waitSave(fixture.service.requestSave(true))).phase);
-        fixture.service.destroy();
+        fixture.stop();
         var limits: persistence.Limits = .{};
         switch (budget) {
             0 => {},
@@ -25804,7 +25644,7 @@ test "extraction intermediate support shares cold retry read root and dependency
             },
             else => unreachable,
         }
-        fixture.service = try WorldDataService.createPersistent(std.testing.io, a, &fixture.layout, .flat, &fixture.store, limits);
+        try fixture.startUsing(limits, WorldDataService.createPersistent);
         client = try fixture.service.createClient();
         const command = try client.tryRegisterExtractionZone(registration);
         const result = try PersistenceFixture.waitZoneResult(client, command.command, registration);
@@ -25988,7 +25828,6 @@ test "quarry neighboring support public authority combines independent claims an
 }
 
 test "quarry neighboring support shares read root and dependency ceilings across an older root's cold retry" {
-    const a = std.testing.allocator;
     for (0..4) |budget| {
         const f = try PersistenceFixture.init(.{});
         defer f.deinit();
@@ -25996,7 +25835,7 @@ test "quarry neighboring support shares read root and dependency ceilings across
         for ([_][3]u32{ .{ 10, 10, 63 }, .{ 10, 10, 64 }, .{ 10, 10, 65 }, .{ 11, 10, 64 } }, [_]rules.BlockType{ .limestone, .tree_trunk, .tree_trunk, .limestone }) |cell, material| try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = material } }));
         try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = .{ 10, 10, 64 }, .size = .{ 1, 1, 2 } } });
         try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-        f.service.destroy();
+        f.stop();
         const registration: extraction_zone_commands.Registration = .{ .bounds = .{ .min = .{ 11, 10, 64 }, .size = .{ 1, 1, 1 } } };
         var limits: persistence.Limits = .{};
         switch (budget) {
@@ -26010,7 +25849,7 @@ test "quarry neighboring support shares read root and dependency ceilings across
             },
             else => unreachable,
         }
-        f.service = try WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, limits);
+        try f.startUsing(limits, WorldDataService.createPersistent);
         client = try f.service.createClient();
         const command = try client.tryRegisterExtractionZone(registration);
         const result = try PersistenceFixture.waitZoneResult(client, command.command, registration);
@@ -26487,7 +26326,6 @@ test "extraction external support cannot treat a hidden clipped baseline as a pr
 }
 
 test "extraction external support public cold read failure leaves no claim and an explicit retry resolves it" {
-    const a = std.testing.allocator;
     const fixture = try PersistenceFixture.init(.{});
     defer fixture.deinit();
     var client = try fixture.service.createClient();
@@ -26495,10 +26333,10 @@ test "extraction external support public cold read failure leaves no claim and a
     try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = root, .action = .remove }));
     try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = root, .action = .{ .put = .dirt } }));
     try std.testing.expectEqual(.complete, (try fixture.waitSave(fixture.service.requestSave(true))).phase);
-    fixture.service.destroy();
+    fixture.stop();
     var faults: @import("persistence/io.zig").Faults = .{ .operation = .read };
     fixture.store.setFaults(&faults);
-    fixture.service = try WorldDataService.createPersistent(std.testing.io, a, &fixture.layout, .flat, &fixture.store, .{});
+    try fixture.startUsing(.{}, WorldDataService.createPersistent);
     client = try fixture.service.createClient();
     const registration: extraction_zone_commands.Registration = .{ .bounds = .{ .min = .{ 127, 31, 31 }, .size = .{ 2, 1, 1 } } };
     const first = try client.tryRegisterExtractionZone(registration);
@@ -26519,7 +26357,6 @@ test "extraction external support public cold read failure leaves no claim and a
 }
 
 test "extraction external support retains the command read budget across an outside cold baseline dependency" {
-    const a = std.testing.allocator;
     const fixture = try PersistenceFixture.init(.{});
     defer fixture.deinit();
     var client = try fixture.service.createClient();
@@ -26528,8 +26365,8 @@ test "extraction external support retains the command read budget across an outs
     const floor: [3]u32 = .{ 10, 10, 63 };
     for ([_][3]u32{ floor, source, root }, [_]rules.BlockType{ .limestone, .tree_trunk, .tree_trunk }) |cell, material| try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = material } }));
     try std.testing.expectEqual(.complete, (try fixture.waitSave(fixture.service.requestSave(true))).phase);
-    fixture.service.destroy();
-    fixture.service = try WorldDataService.createPersistent(std.testing.io, a, &fixture.layout, .flat, &fixture.store, .{ .extraction_zone_support = .{ .max_reads = 8 } });
+    fixture.stop();
+    try fixture.startUsing(.{ .extraction_zone_support = .{ .max_reads = 8 } }, WorldDataService.createPersistent);
     client = try fixture.service.createClient();
     const region = try quarry_support.rootRegion(&fixture.layout, .{ .min = source, .size = .{ 1, 1, 1 } }, 1024);
     try std.testing.expect(!region.contains(fixture.layout.size_in_blocks[0], floor));
@@ -26745,8 +26582,7 @@ test "extraction public material rejection replays without changing mixed terrai
     for ([_]rules.BlockType{ .leaves, .water, .deeprock }) |material| for ([_]bool{ false, true }) |constructed| {
         if (material == .deeprock and constructed) continue;
         const f = try PersistenceFixture.init(.{});
-        var service_live = true;
-        defer if (service_live) f.deinit() else f.deinitStopped();
+        defer f.deinit();
         const width = f.layout.size_in_blocks[0];
         const bottom: u32 = if (material == .deeprock) 0 else 63;
         const source: [3]u32 = .{ width - 1, 31, if (material == .deeprock) 3 else bottom };
@@ -26757,8 +26593,7 @@ test "extraction public material rejection replays without changing mixed terrai
         if (material != .deeprock) {
             // Seed either generated or constructed provenance in persisted terrain;
             // neither provenance exempts the same unsupported physical material.
-            f.service.destroy();
-            service_live = false;
+            f.stop();
             const index = transformations.index(blocked_local);
             // Place a corner of the crown in the blocked column while
             // keeping the neighboring source chunk available for the edit.
@@ -26787,8 +26622,7 @@ test "extraction public material rejection replays without changing mixed terrai
                 try f.store.appendChunk(record);
             }
             _ = try f.store.commitSnapshot();
-            f.service = try WorldDataService.createPersistent(std.testing.io, a, &f.layout, .flat, &f.store, .{});
-            service_live = true;
+            try f.startUsing(.{}, WorldDataService.createPersistent);
         }
         const client = try f.service.createClient();
         client.publishCheckpoint(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 });
@@ -26835,7 +26669,7 @@ test "extraction public material rejection replays without changing mixed terrai
 
 test "extraction rejected cold zones release clean sources including partial promotion under a small live budget" {
     const block_bytes = @sizeOf(@import("world_chunk_data.zig").WorldChunkData);
-    const f = try PersistenceFixture.init(.{ .live_bytes = 3 * block_bytes + 8192 });
+    const f = try PersistenceFixture.init(.{ .limits = .{ .live_bytes = 3 * block_bytes + 8192 } });
     defer f.deinit();
     const client = try f.service.createClient();
     const dirty: [3]u32 = .{ 10, 10, 65 };
@@ -30716,12 +30550,12 @@ test "ordinary Save handoff and explicit FIFO retry preserve idle drain ordering
 
 fn exerciseReadySaveAfterOlderCaptureFailure(mode: enum { watchdog_cancel, io_failure }, queued_final: bool) !void {
     const io = std.testing.io;
-    const f = try PersistenceFixture.init(.{
+    const f = try PersistenceFixture.init(.{ .limits = .{
         .output_bytes = if (mode == .watchdog_cancel) 33000 else 256 * 1024,
         .capture_wait_ns = if (mode == .watchdog_cancel) 200 * std.time.ns_per_ms else 60 * std.time.ns_per_s,
         .player_wait_ns = 60 * std.time.ns_per_s,
         .overdue_ns = 60 * std.time.ns_per_s,
-    });
+    } });
     defer f.deinit();
     const client = try f.service.createClient();
     for ([_]u32{ 10, 42, 74, 106 }) |x| try std.testing.expectEqual(OperationStatus.success, try PersistenceFixture.operation(client, .{ .block = .{ x, 10, 48 }, .action = .{ .put = .snow } }));
@@ -35756,8 +35590,8 @@ fn waitForExtractionClientView(client: *Client, view: *world_module.World, coord
 test "extraction restore rejects fabricated immutable floor claims without changing saved data" {
     const a = std.testing.allocator;
     const f = try PersistenceFixture.init(.{});
-    f.service.destroy();
-    defer f.deinitStopped();
+    defer f.deinit();
+    f.stop();
     const bounds: extraction_zone.Bounds = .{ .min = .{ 10, 10, 0 }, .size = .{ 3, 1, 5 } };
     const stone: [3]u32 = .{ 10, 10, 4 };
     var zones = extraction_zone_state.State.init(f.layout.size_in_blocks);
@@ -36331,6 +36165,28 @@ pub const DirectDeliveryWorkloadBenchmark = if (@import("builtin").is_test) stru
     };
 } else struct {};
 
+/// Keep fixture-only access to construction and the worker turn boundary
+/// alongside the private service implementation.
+pub const Testing = if (@import("builtin").is_test) struct {
+    pub const Scheduling = enum { manual, automatic };
+    pub const Food = enum { logistics_fixture, local_payment };
+
+    pub fn createPersistent(io: Io, allocator: std.mem.Allocator, layout: *const WorldLayout, store: *storage.Store, limits: persistence.Limits, scheduling: Scheduling, food: Food) !*WorldDataService {
+        return WorldDataService.createConfigured(io, allocator, layout, .flat, store, limits, .controlled, switch (scheduling) {
+            .manual => .manual_fixture,
+            .automatic => .automatic,
+        }, food == .logistics_fixture);
+    }
+
+    /// One calling thread, at most one outstanding call, and a running worker.
+    pub fn invoke(service: *WorldDataService, call: *test_worker.Call) void {
+        const previous = service.test_workload_call.swap(call, .acq_rel);
+        std.debug.assert(previous == null);
+        service.requests.push(service.io, service.allocator, .watchdog);
+        call.done.waitUncancelable(service.io);
+    }
+} else struct {};
+
 /// Small test-only bridge for the opt-in workload driver. Automatic starts,
 /// deadlines, publication, capture and restore still use the ordinary service.
 pub const QuarryWorkloadBenchmark = if (@import("builtin").is_test) struct {
@@ -36420,11 +36276,7 @@ pub const QuarryWorkloadBenchmark = if (@import("builtin").is_test) struct {
             self.max_event_overdue_ms = @max(self.max_event_overdue_ms, now_ms -| event.at);
         }
     };
-    pub const Call = struct {
-        context: *anyopaque,
-        run: *const fn (*WorldDataService, *anyopaque) void,
-        done: Io.Event = .unset,
-    };
+    pub const Call = test_worker.Call;
     pub const Capture = struct {
         intent: u64,
         started_wall_ns: i96,
@@ -36439,14 +36291,7 @@ pub const QuarryWorkloadBenchmark = if (@import("builtin").is_test) struct {
     };
     pub const TaskImage = struct { cpu_ns: i96, bytes: usize, preparation_bound_bytes: usize };
 
-    /// One measuring thread, with at most one outstanding call. This is a
-    /// sampling/setup boundary, never the automatic per-start path.
-    pub fn invoke(service: *WorldDataService, call: *Call) void {
-        const previous = service.test_workload_call.swap(call, .acq_rel);
-        std.debug.assert(previous == null);
-        service.requests.push(service.io, service.allocator, .watchdog);
-        call.done.waitUncancelable(service.io);
-    }
+    pub const invoke = Testing.invoke;
 
     pub fn quiescent(service: *WorldDataService, admitted: world_clock.Time) bool {
         return world_clock.Time.order(service.worker_state.time, admitted) != .lt and
@@ -36696,11 +36541,7 @@ const QuarryJobAuthorityTest = struct {
     const cell: [3]u32 = .{ 10, 10, 20 };
     const pallet: [3]u32 = .{ 25, 10, 49 };
 
-    fn view(layout: *const WorldLayout, at: [3]u32) [3]f64 {
-        var result: [3]f64 = undefined;
-        inline for (0..3) |axis| result[axis] = @as(f64, @floatFromInt(at[axis])) - @as(f64, @floatFromInt(layout.origin_chunk[axis] * CHUNK_SIZE)) + 0.5;
-        return result;
-    }
+    const view = PersistenceFixture.viewpoint;
 
     fn seed(f: *PersistenceFixture, bounds: extraction_zone.Bounds) !void {
         return seedMaterial(f, bounds, .crushed_stone);
@@ -36723,9 +36564,7 @@ const QuarryJobAuthorityTest = struct {
         return completion.result;
     }
 
-    fn save(f: *PersistenceFixture) !void {
-        try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
-    }
+    const save = PersistenceFixture.save;
 
     fn cut(f: *PersistenceFixture, phase: ?quarry_jobs.Phase, stock: u16, incoming: u16, slots: u32, removed: bool) !void {
         const a = std.testing.allocator;
@@ -37184,7 +37023,7 @@ test "durable quarry job cold wrapped road removal keeps formed-road publication
 test "quarry mode public saves retain later toggles and same-chunk mining while background WAL IO is blocked" {
     const a = std.testing.allocator;
     const io = std.testing.io;
-    const f = try PersistenceFixture.init(.{ .capture_wait_ns = 10 * std.time.ns_per_s, .player_wait_ns = 10 * std.time.ns_per_s });
+    const f = try PersistenceFixture.init(.{ .limits = .{ .capture_wait_ns = 10 * std.time.ns_per_s, .player_wait_ns = 10 * std.time.ns_per_s } });
     defer f.deinit();
     const first = try f.service.createClient();
     const second = try f.service.createClient();
@@ -37510,7 +37349,7 @@ test "quarry mode near deltas and surface metadata stay small and leaving rejoin
     try Observe.wait(near, near_coords, renewed, true, true, .blocks);
     try Observe.wait(far, far_coords, far_token, true, false, .surface);
     _ = try M.set(manager, 1, false, cell);
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try f.reopen();
     near = try f.service.createClient();
     manager = try f.service.createClient();
@@ -37568,7 +37407,7 @@ const AutomaticQuarryTest = struct {
 test "automatic quarry ordinary registration starts and restores both real phases without observers" {
     const A = AutomaticQuarryTest;
     const T = QuarryJobAuthorityTest;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     try T.seed(f, .{ .min = T.cell, .size = .{ 1, 1, 1 } });
@@ -37604,7 +37443,7 @@ test "automatic quarry ordinary registration starts and restores both real phase
 test "automatic quarry scarce demand has one winner and restored stopped or full work wakes on stock removal" {
     const A = AutomaticQuarryTest;
     const T = QuarryJobAuthorityTest;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     var client = try f.service.createClient();
@@ -37652,7 +37491,7 @@ test "automatic quarry scarce demand has one winner and restored stopped or full
 test "automatic quarry leaves undesired top material and serves another material before deeper demand" {
     const A = AutomaticQuarryTest;
     const T = QuarryJobAuthorityTest;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -37693,7 +37532,7 @@ test "automatic quarry sparse retirement wakes capacity behind an older haul and
     const A = AutomaticQuarryTest;
     const T = QuarryJobAuthorityTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     f.service.worker_state.warehouses.delivery_state.record_limit = 2;
@@ -37756,7 +37595,7 @@ test "automatic quarry active capacity pressure sleeps until handover opens head
     const A = AutomaticQuarryTest;
     const T = QuarryJobAuthorityTest;
     for ([_]bool{ false, true }) |encoded_limit| {
-        const f = try PersistenceFixture.initAutomatic(.{});
+        const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
         defer f.deinit();
         f.service.setClockPaused(true);
         if (!encoded_limit) f.service.worker_state.warehouses.delivery_state.record_limit = 1;
@@ -37786,7 +37625,7 @@ test "automatic quarry active capacity pressure sleeps until handover opens head
 test "automatic quarry new destination material Enable and capacity reopen wake retained work" {
     const A = AutomaticQuarryTest;
     const T = QuarryJobAuthorityTest;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     const client = try f.service.createClient();
     try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = T.cell, .size = .{ 1, 1, 1 } } });
@@ -37816,7 +37655,7 @@ test "automatic quarry new destination material Enable and capacity reopen wake 
 test "automatic quarry many registered sites include a quiet region and do no idle work on clock ticks" {
     const A = AutomaticQuarryTest;
     const T = QuarryJobAuthorityTest;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -37846,7 +37685,7 @@ test "automatic quarry pause fences a start preempted before admission and final
     const A = AutomaticQuarryTest;
     const T = QuarryJobAuthorityTest;
     const io = std.testing.io;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     try T.seed(f, .{ .min = T.cell, .size = .{ 1, 1, 1 } });
@@ -37893,9 +37732,8 @@ fn exerciseAutomaticQuarryReadStall(same_quarry: bool) !void {
     const T = QuarryJobAuthorityTest;
     const io = std.testing.io;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
-    var stopped = false;
-    defer if (stopped) f.deinitStopped() else f.deinit();
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
+    defer f.deinit();
     f.service.setClockPaused(true);
     var client = try f.service.createClient();
     const destination = try A.warehouse(client, T.pallet, .crushed_stone);
@@ -37908,13 +37746,11 @@ fn exerciseAutomaticQuarryReadStall(same_quarry: bool) !void {
         for ([_][3]u32{ T.cell, ready }) |cell| try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = cell, .size = .{ 1, 1, 1 } } });
     }
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-    f.service.destroy();
-    stopped = true;
+    f.stop();
     var gate: ServiceWriteGate = .{ .operation = .read, .armed = .init(false) };
     var faults: storage.io.Faults = .{ .enabled = false, .context = &gate, .hook = ServiceWriteGate.hook };
     f.store.setFaults(&faults);
-    f.service = try WorldDataService.createPersistentAutomationTestFixture(io, a, &f.layout, .flat, &f.store, .{});
-    stopped = false;
+    try f.start(.{});
     defer gate.released.set(io);
     _ = try A.settle(f.service);
     client = try f.service.createClient();
@@ -37945,12 +37781,11 @@ fn exerciseAutomaticQuarryReadStall(same_quarry: bool) !void {
     } else try std.testing.expectEqual(ready, accepted);
     try std.testing.expectEqual(@as(u16, 1), saved.records.get(1).?.incoming);
     // Teardown joins an outstanding read without admitting its still-present source.
-    var destroying = try io.concurrent(WorldDataService.destroy, .{f.service});
+    var destroying = try io.concurrent(PersistenceFixture.stop, .{f});
     var joined = false;
     defer if (!joined) {
         gate.released.set(io);
         destroying.await(io);
-        stopped = true;
     };
     const until = persistence.now(io) + 5 * std.time.ns_per_s;
     while (!f.service.is_shutting_down.load(.acquire)) {
@@ -37960,7 +37795,6 @@ fn exerciseAutomaticQuarryReadStall(same_quarry: bool) !void {
     gate.released.set(io);
     destroying.await(io);
     joined = true;
-    stopped = true;
     f.store.setFaults(null);
     var zones = try f.store.zones.restore(a, f.layout.size_in_blocks, .{});
     defer zones.deinit(a);
@@ -37971,23 +37805,20 @@ fn exerciseAutomaticQuarryReadStall(same_quarry: bool) !void {
 test "automatic quarry transient cold read failure retries without losing the source or reservation" {
     const A = AutomaticQuarryTest;
     const T = QuarryJobAuthorityTest;
-    const f = try PersistenceFixture.initAutomatic(.{});
-    var stopped = false;
-    defer if (stopped) f.deinitStopped() else f.deinit();
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
+    defer f.deinit();
     f.service.setClockPaused(true);
     var client = try f.service.createClient();
     const destination = try A.warehouse(client, T.pallet, .crushed_stone);
     _ = try A.command(client, T.pallet, .{ .stop = destination.identity });
     try PersistenceFixture.registerZone(client, .{ .bounds = .{ .min = T.cell, .size = .{ 1, 1, 1 } } });
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-    f.service.destroy();
-    stopped = true;
+    f.stop();
     var failure: RepeatedReadFailure = .{ .enabled = .init(false) };
     failure.faults.context = &failure;
     failure.faults.hook = RepeatedReadFailure.hook;
     f.store.setFaults(&failure.faults);
-    f.service = try WorldDataService.createPersistentAutomationTestFixture(std.testing.io, std.testing.allocator, &f.layout, .flat, &f.store, .{});
-    stopped = false;
+    try f.start(.{});
     _ = try A.settle(f.service);
     failure.enabled.store(true, .release);
     client = try f.service.createClient();
@@ -38014,13 +37845,10 @@ test "automatic quarry transient cold read failure retries without losing the so
 test "automatic quarry realtime game constructor fences startup and starts ordinary demand after resume" {
     const A = AutomaticQuarryTest;
     const T = QuarryJobAuthorityTest;
-    const f = try PersistenceFixture.initAutomatic(.{});
-    f.service.destroy();
-    f.service = WorldDataService.createPersistentRealtimeAutomationTestFixture(std.testing.io, std.testing.allocator, &f.layout, .flat, &f.store, .{}) catch |err| {
-        f.deinitStopped();
-        return err;
-    };
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
+    f.stop();
+    try f.startUsing(.{}, WorldDataService.createPersistentRealtimeAutomationTestFixture);
     try std.testing.expect(f.service.automaticStartsPaused());
     try T.seed(f, .{ .min = T.cell, .size = .{ 1, 1, 1 } });
     try Io.sleep(std.testing.io, .fromMilliseconds(60), .awake);
@@ -38037,7 +37865,7 @@ test "automatic quarry realtime game constructor fences startup and starts ordin
 test "automatic quarry player and scheduler commits retain one cargo owner through manual deposit and duplicate mining" {
     const A = AutomaticQuarryTest;
     const T = QuarryJobAuthorityTest;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -38117,7 +37945,7 @@ test "automatic quarry diagnostic recovery preserves an unrelated outstanding ba
 test "automatic quarry source road footprint capacity yields to a healthy same-layer peer without polling" {
     const A = AutomaticQuarryTest;
     const T = QuarryJobAuthorityTest;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -38259,7 +38087,7 @@ test "regional quarry real automatic subscriptions publish both phases, overlap,
     const A = AutomaticQuarryTest;
     const T = QuarryJobAuthorityTest;
     const R = RegionalJobTest;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     try T.seed(f, .{ .min = T.cell, .size = .{ 1, 1, 1 } });
@@ -38350,7 +38178,7 @@ test "regional quarry real automatic subscriptions publish both phases, overlap,
 test "regional quarry lost final packet resync and stale controls converge while remote work stays unobserved" {
     const R = RegionalJobTest;
     const T = QuarryJobAuthorityTest;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     try T.seed(f, .{ .min = T.cell, .size = .{ 1, 1, 1 } });
@@ -38409,7 +38237,7 @@ test "regional quarry zero and slow observers preserve identical automatic resou
     const T = QuarryJobAuthorityTest;
     const R = RegionalJobTest;
     for ([_]bool{ false, true }) |observed| {
-        const f = try PersistenceFixture.initAutomatic(.{});
+        const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
         defer f.deinit();
         f.service.setClockPaused(true);
         try T.seed(f, .{ .min = T.cell, .size = .{ 1, 1, 1 } });
@@ -38690,7 +38518,7 @@ const ConstructionJobAuthorityTest = struct {
         try std.testing.expectEqual(.success, definition.status);
         const applied = try waitQuarryTestBlueprint(client, try client.tryApplyBlueprint(1, definition.definition_id.?, public_cell, 0));
         try std.testing.expectEqual(.success, applied.status);
-        try QuarryJobAuthorityTest.save(f);
+        try f.save();
     }
 
     fn cut(f: *PersistenceFixture, stock: u16, active: bool, fulfilled: bool) !void {
@@ -38715,28 +38543,28 @@ test "construction job real executor saves dispatch arrival installation pause a
     try std.testing.expectEqual(.replayed, try T.start(f.service, T.request(f.service, 1, 1, 0)));
     const job = f.service.worker_state.warehouses.delivery_state.records.get(1).?.work.construction;
     try std.testing.expectEqual(job.arrival_ms + 3000, job.finish_ms);
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try T.cut(f, 2, true, false);
     try f.reopen();
     try std.testing.expectEqualDeep(job, f.service.worker_state.warehouses.delivery_state.records.get(1).?.work.construction);
     try std.testing.expectEqual(@as(usize, 0), f.service.clients.items.len);
     try std.testing.expectEqual(.replayed, try T.start(f.service, T.request(f.service, 1, 1, 0)));
     try f.service.advanceTo(.{ .milliseconds = job.arrival_ms });
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try T.cut(f, 2, true, false);
     f.service.setClockPaused(true);
     try f.service.advanceTo(.{ .milliseconds = job.finish_ms + 5000 });
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try std.testing.expectEqual(job.arrival_ms, (try format.decodeGlobal(f.store.global)).milliseconds);
     try T.cut(f, 2, true, false);
     try f.reopen();
     try std.testing.expectEqual(job.arrival_ms, f.service.worldTime().milliseconds);
     try f.service.advanceTo(.{ .milliseconds = job.finish_ms - 1 });
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try T.cut(f, 2, true, false);
     try f.service.advanceTo(.{ .milliseconds = job.finish_ms });
     try T.waitFinished(f.service, T.request(f.service, 1, 1, 0));
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try T.cut(f, 2, false, true);
     try f.reopen();
     try std.testing.expectError(error.RetiredDelivery, T.start(f.service, T.request(f.service, 1, 1, 0)));
@@ -38961,7 +38789,7 @@ test "construction job torn WAL keeps cargo refund hold and progress in one cut 
         _ = try T.start(f.service, T.request(f.service, 1, 1, 0));
         const job = f.service.worker_state.warehouses.delivery_state.records.get(1).?.work.construction;
         if (finishing) {
-            try QuarryJobAuthorityTest.save(f);
+            try f.save();
             try f.service.advanceTo(.{ .milliseconds = job.finish_ms });
             try T.waitFinished(f.service, T.request(f.service, 1, 1, 0));
         }
@@ -38969,7 +38797,7 @@ test "construction job torn WAL keeps cargo refund hold and progress in one cut 
         f.store.setFaults(&faults);
         try std.testing.expectEqual(.failed, (try f.waitSave(f.service.requestSave(false))).phase);
         f.store.setFaults(null);
-        if (retry_capture) try QuarryJobAuthorityTest.save(f);
+        if (retry_capture) try f.save();
         try f.reopen();
         const completed = finishing and retry_capture;
         const active = if (retry_capture) !finishing else finishing;
@@ -38978,7 +38806,7 @@ test "construction job torn WAL keeps cargo refund hold and progress in one cut 
             try std.testing.expectEqualDeep(job, f.service.worker_state.warehouses.delivery_state.records.get(1).?.work.construction);
             try f.service.advanceTo(.{ .milliseconds = job.finish_ms });
             try T.waitFinished(f.service, T.request(f.service, 1, 1, 0));
-            try QuarryJobAuthorityTest.save(f);
+            try f.save();
             try T.cut(f, 2, false, true);
         }
     };
@@ -39057,16 +38885,16 @@ test "construction job ordinary support removal restores and distinguishes plann
         // target; that miniature is not physical support for this paid trip.
         const removed = try PersistenceFixture.operationResult(client, .{ .block = .{ 11, 10, 48 }, .action = .remove });
         try std.testing.expectEqual(.success, removed.status);
-        try QuarryJobAuthorityTest.save(f);
+        try f.save();
         try f.reopen();
         try f.service.advanceTo(.{ .milliseconds = job.arrival_ms + 1500 });
-        try QuarryJobAuthorityTest.save(f);
+        try f.save();
         try f.reopen();
         try std.testing.expectEqualDeep(job, f.service.worker_state.warehouses.delivery_state.records.get(1).?.work.construction);
         const resumed = T.request(f.service, 1, 1, 1);
         try f.service.advanceTo(.{ .milliseconds = job.finish_ms });
         try T.waitFinished(f.service, resumed);
-        try QuarryJobAuthorityTest.save(f);
+        try f.save();
         var state = try warehouse_wire.decodeState(a, f.store.warehouses, f.layout.size_in_blocks, 99, .{});
         defer state.deinit(a);
         try std.testing.expectEqual(@as(u16, if (real_side) 2 else 3), state.records.get(1).?.stock);
@@ -39131,7 +38959,7 @@ test "construction job recovery rejects changed target lifetime cell and future 
     defer f.deinit();
     try T.seed(f);
     _ = try T.start(f.service, T.request(f.service, 1, 1, 0));
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try f.reopen();
     const original = f.store.warehouses;
     for (0..4) |corruption| {
@@ -39346,7 +39174,7 @@ const AutomaticConstructionTest = struct {
 
     fn capture(f: *PersistenceFixture) !warehouse_state.State {
         try settle(f.service);
-        try QuarryJobAuthorityTest.save(f);
+        try f.save();
         return warehouse_wire.decodeState(std.testing.allocator, f.store.warehouses, f.layout.size_in_blocks, 99, .{});
     }
 
@@ -39370,7 +39198,7 @@ const AutomaticConstructionTest = struct {
     fn waitComplete(f: *PersistenceFixture, site_id: u64) !void {
         const deadline = persistence.now(std.testing.io) + 10 * std.time.ns_per_s;
         while (true) {
-            try QuarryJobAuthorityTest.save(f);
+            try f.save();
             if (!f.store.blueprints.instances.contains(site_id)) return;
             if (persistence.now(std.testing.io) >= deadline) return error.TestAutomaticConstructionMaterializationTimeout;
             try Io.sleep(std.testing.io, .fromMilliseconds(1), .awake);
@@ -39382,7 +39210,7 @@ test "automatic construction ordinary blueprint dispatches without observers and
     const A = AutomaticConstructionTest;
     const W = AutomaticQuarryTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     const client = try f.service.createClient();
     const source = try W.warehouse(client, ConstructionJobAuthorityTest.public_pallet, .planks);
@@ -39423,7 +39251,7 @@ test "automatic construction ordinary blueprint dispatches without observers and
     try A.progress(f, site, 8, false);
     f.service.setClockPaused(true);
     try f.service.advanceTo(.{ .milliseconds = first.finish_ms + 5000 });
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try std.testing.expectEqual(first.arrival_ms, (try format.decodeGlobal(f.store.global)).milliseconds);
     try A.progress(f, site, 0, false);
     try f.reopen();
@@ -39463,7 +39291,7 @@ test "automatic construction dispatches one toolbox after its target floor becom
     const A = AutomaticConstructionTest;
     const W = AutomaticQuarryTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     const client = try f.service.createClient();
     const source = try W.warehouse(client, ConstructionJobAuthorityTest.public_pallet, .toolbox);
@@ -39512,7 +39340,7 @@ test "automatic construction waiting blueprint consumes quarry stock when handov
     const W = AutomaticQuarryTest;
     const Q = QuarryJobAuthorityTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -39584,7 +39412,7 @@ test "automatic construction physical neighbor completion wakes a waiting site a
     const A = AutomaticConstructionTest;
     const W = AutomaticQuarryTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -39600,7 +39428,7 @@ test "automatic construction physical neighbor completion wakes a waiting site a
     const waiting_site = try A.apply(client, definition_id, waiting_cell);
     const neighbor_site = try A.apply(client, definition_id, neighbor_cell);
     try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = .{ waiting_cell[0], waiting_cell[1], waiting_cell[2] - 1 }, .action = .remove }));
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try f.reopen();
     try std.testing.expectEqual(@as(usize, 0), f.service.clients.items.len);
     try A.waitStarts(f.service, 1);
@@ -39648,7 +39476,7 @@ test "automatic construction upper target uses physical side support while its l
     const A = AutomaticConstructionTest;
     const W = AutomaticQuarryTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     const client = try f.service.createClient();
     const source = try W.warehouse(client, ConstructionJobAuthorityTest.public_pallet, .planks);
@@ -39703,7 +39531,7 @@ test "automatic construction and quarry zero-delivery capacity waits wake when u
     const A = AutomaticConstructionTest;
     const W = AutomaticQuarryTest;
     for ([_]bool{ false, true }) |quarry| {
-        const f = try PersistenceFixture.initAutomatic(.{});
+        const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
         defer f.deinit();
         f.service.setClockPaused(true);
         const client = try f.service.createClient();
@@ -39740,7 +39568,7 @@ test "automatic warehouse haul zero-delivery capacity waits wake when management
     const W = AutomaticQuarryTest;
     const a = std.testing.allocator;
     for ([_]enum { stop, role, pallet, take, put }{ .stop, .role, .pallet, .take, .put }) |change| {
-        const f = try PersistenceFixture.initAutomatic(.{});
+        const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
         defer f.deinit();
         f.service.setClockPaused(true);
         const client = try f.service.createClient();
@@ -40045,7 +39873,7 @@ test "cargo transit ordinary quarry middle subscriptions use positive half X ove
     const a = std.testing.allocator;
     const A = AutomaticQuarryTest;
     const R = RegionalJobTest;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const editor = try f.service.createClient();
@@ -40116,7 +39944,7 @@ test "cargo transit ordinary quarry middle subscriptions use positive half X ove
     try std.testing.expectEqual(@as(u32, 0), remote.cache.jobs.count());
     try std.testing.expectEqual(@as(usize, 0), remote.cache.departure_count);
 
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try f.reopen();
     observer.deinit();
     client = try f.service.createClient();
@@ -40139,7 +39967,7 @@ test "cargo transit ordinary quarry middle subscriptions use positive half X ove
     try std.testing.expectEqual(restored.record.identity, terminal.identity);
     try std.testing.expectEqual(.completed, terminal.reason);
     try std.testing.expectEqual(@as(u16, 0), terminal.record.cargo);
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     var saved = try warehouse_wire.decodeState(a, f.store.warehouses, f.layout.size_in_blocks, 99, .{});
     defer saved.deinit(a);
     try std.testing.expectEqual(@as(u16, 1), saved.records.get(1).?.stock);
@@ -40154,7 +39982,7 @@ test "cargo transit ordinary construction middle observers join shortest wrap an
     const W = AutomaticQuarryTest;
     const R = RegionalJobTest;
     for ([_]bool{ false, true }) |cancel| {
-        const f = try PersistenceFixture.initAutomatic(.{});
+        const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
         defer f.deinit();
         f.service.setClockPaused(true);
         const editor = try f.service.createClient();
@@ -40238,7 +40066,7 @@ test "cargo transit ordinary construction middle observers join shortest wrap an
         try std.testing.expectEqual(.mounting, late.cache.jobs.get(identity).?.record.phaseAt(late.cache.time_reference.?.time.milliseconds));
         try std.testing.expectEqualDeep(initial.record, late.cache.jobs.get(identity).?.record);
 
-        try QuarryJobAuthorityTest.save(f);
+        try f.save();
         try f.reopen();
         late.deinit();
         late_client = try f.service.createClient();
@@ -40264,7 +40092,7 @@ test "cargo transit ordinary construction middle observers join shortest wrap an
         try std.testing.expectEqual(@as(u16, 0), terminal.record.cargo);
         try std.testing.expectEqual(@as(?regional_job_stream.CancellationRefund, if (cancel) .returned_to_source else null), terminal.record.work.construction.refund);
         try std.testing.expect(terminal.record.work.construction.resolved_ms.? >= job.finish_ms);
-        try QuarryJobAuthorityTest.save(f);
+        try f.save();
         var saved = try warehouse_wire.decodeState(a, f.store.warehouses, f.layout.size_in_blocks, 99, .{});
         defer saved.deinit(a);
         try std.testing.expectEqual(@as(u16, @intFromBool(cancel)), saved.records.get(source.identity.id).?.stock);
@@ -40313,7 +40141,7 @@ const WarehouseHaulJobAuthorityTest = struct {
         }
         const put: warehouse_commands.Payload = .{ .actor = .{ .viewpoint = QuarryJobAuthorityTest.view(&f.layout, source_cell) }, .action = .{ .transfer = .{ .identity = request(f.service, 1).source, .aim_cell = source_cell, .material = .planks, .direction = .put } } };
         for (0..3) |_| try std.testing.expectEqual(.success, (try waitWarehouseCommand(client, try client.trySubmitWarehouse(put), put)).status);
-        try QuarryJobAuthorityTest.save(f);
+        try f.save();
     }
 
     fn cut(f: *PersistenceFixture, pending: bool) !void {
@@ -40423,12 +40251,12 @@ test "warehouse haul real executor saves pause and midway restart and preserves 
     const job = f.service.worker_state.warehouses.delivery_state.records.get(1).?.work.warehouse_haul;
     try std.testing.expectEqual(@as(u64, 1234), job.dispatch_ms);
     try std.testing.expect(job.arrival_ms > job.dispatch_ms);
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try T.cut(f, true);
     try f.reopen();
     try std.testing.expectEqualDeep(job, f.service.worker_state.warehouses.delivery_state.records.get(1).?.work.warehouse_haul);
     try f.service.advanceTo(.{ .milliseconds = job.arrival_ms - 1 });
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try T.cut(f, true);
     const manager = try f.service.createClient();
     for ([_][3]u32{ T.source_cell, T.destination_cell }, [_]warehouse_state.Identity{ T.request(f.service, 1).source, T.request(f.service, 1).destination }, [_]warehouse_state.Role{ .requesting, .providing }) |cell, identity, role| {
@@ -40437,19 +40265,19 @@ test "warehouse haul real executor saves pause and midway restart and preserves 
             try std.testing.expectEqual(.success, (try waitWarehouseCommand(manager, try manager.trySubmitWarehouse(payload), payload)).status);
         }
     }
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try f.reopen();
     try std.testing.expectEqual(.replayed, try T.start(f.service, T.request(f.service, 1)));
     try std.testing.expectEqual(@as(usize, 0), f.service.clients.items.len);
     f.service.setClockPaused(true);
     try f.service.advanceTo(.{ .milliseconds = job.arrival_ms + 1000 });
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try T.cut(f, true);
     try std.testing.expectEqual(job.arrival_ms - 1, (try format.decodeGlobal(f.store.global)).milliseconds);
     f.service.setClockPaused(false);
     try f.service.advanceTo(.{ .milliseconds = job.arrival_ms });
     try T.waitFinished(f.service, 1);
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try T.cut(f, false);
     try f.reopen();
     try std.testing.expectError(error.RetiredDelivery, T.start(f.service, T.request(f.service, 1)));
@@ -40625,7 +40453,7 @@ test "warehouse haul service rejects encoded capacity before payment and accepts
     try std.testing.expectEqual(@as(u64, 1), f.service.worker_state.warehouses.delivery_state.next_id);
     f.store.limits.warehouses.max_bytes = try warehouse_wire.encodedSize(2, 1);
     try std.testing.expectEqual(.applied, try T.start(f.service, T.request(f.service, 1)));
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try std.testing.expectEqual(f.store.limits.warehouses.max_bytes, f.store.warehouses.len);
     try f.reopen();
     try std.testing.expectEqual(.replayed, try T.start(f.service, T.request(f.service, 1)));
@@ -40778,14 +40606,14 @@ test "automatic warehouse haul ordinary registrations restore without observers 
     const A = AutomaticWarehouseHaulTest;
     const W = AutomaticQuarryTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     var client = try f.service.createClient();
     const source = try A.warehouse(client, .{ 10, 10, 49 }, .planks, .providing);
     const destination = try A.warehouse(client, .{ 30, 10, 49 }, .planks, .requesting);
     try W.put(client, source, 2);
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try f.reopen();
     try std.testing.expectEqual(@as(usize, 0), f.service.clients.items.len);
     try A.waitStarts(f.service, 1);
@@ -40843,7 +40671,7 @@ test "automatic warehouse haul paces overlapping routes and manual stock wakes a
     const A = AutomaticWarehouseHaulTest;
     const W = AutomaticQuarryTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -40911,7 +40739,7 @@ test "automatic warehouse haul follows normal relay neighbors and handover stock
     const A = AutomaticWarehouseHaulTest;
     const W = AutomaticQuarryTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -40977,7 +40805,7 @@ test "automatic warehouse haul selects known requesters and nearest admissible s
     // The requester has one missing block. A closer stopped provider cannot
     // offer, and a farther provider has no priority over a ready normal source.
     for ([_]warehouse_state.Role{ .requesting, .normal }) |receiver_role| {
-        const f = try PersistenceFixture.initAutomatic(.{});
+        const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
         defer f.deinit();
         f.service.setClockPaused(true);
         const client = try f.service.createClient();
@@ -41007,7 +40835,7 @@ test "automatic warehouse haul selects known requesters and nearest admissible s
         try std.testing.expectEqual(@as(u16, 1), accepted.records.get(stopped.identity.id).?.stock);
     }
     {
-        const f = try PersistenceFixture.initAutomatic(.{});
+        const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
         defer f.deinit();
         f.service.setClockPaused(true);
         const client = try f.service.createClient();
@@ -41031,7 +40859,7 @@ test "automatic warehouse haul zero active normal source drains to lower fill be
     const A = AutomaticWarehouseHaulTest;
     const W = AutomaticQuarryTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -41066,7 +40894,7 @@ test "automatic warehouse haul connects real quarry handover to a waiting constr
     const C = AutomaticConstructionTest;
     const Q = QuarryJobAuthorityTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -41235,7 +41063,7 @@ test "automatic shared stock gives a ten cell site and requester two of four sep
     const A = AutomaticWarehouseHaulTest;
     const C = AutomaticConstructionTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -41282,7 +41110,7 @@ test "automatic shared stock rotates by site and requester object before normal 
     const A = AutomaticWarehouseHaulTest;
     const C = AutomaticConstructionTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -41334,7 +41162,7 @@ test "automatic shared stock skips unsupported stopped removed and satisfied con
     const W = AutomaticQuarryTest;
     const a = std.testing.allocator;
     for (0..4) |scenario| {
-        const f = try PersistenceFixture.initAutomatic(.{});
+        const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
         defer f.deinit();
         f.service.setClockPaused(true);
         const client = try f.service.createClient();
@@ -41375,7 +41203,7 @@ test "automatic shared stock skips unsupported stopped removed and satisfied con
 
     // A rejected construction attempt cannot spend its object's turn. Make
     // both objects ready together after that rejection, with the block retained.
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -41417,7 +41245,7 @@ test "automatic shared stock releases a cooling warehouse turn to ready construc
     const A = AutomaticWarehouseHaulTest;
     const C = AutomaticConstructionTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -41467,7 +41295,7 @@ test "automatic shared stock preserves the actual nearest supplier with overlapp
     const W = AutomaticQuarryTest;
     const a = std.testing.allocator;
     for ([_]bool{ true, false }) |requester_has_nearer_source| {
-        const f = try PersistenceFixture.initAutomatic(.{});
+        const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
         defer f.deinit();
         f.service.setClockPaused(true);
         const client = try f.service.createClient();
@@ -41563,7 +41391,7 @@ test "automatic shared stock rotates two persistent requesters across separate s
     const T = AutomaticSharedStockTest;
     const A = AutomaticWarehouseHaulTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -41632,7 +41460,7 @@ test "automatic shared stock resumed constructor reselects a nearer restocked su
     const C = AutomaticConstructionTest;
     const W = AutomaticQuarryTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -41937,7 +41765,7 @@ const AutomaticArrivalPreferenceTest = struct {
     }
 
     fn prepareMaterial(provider_y: u32, availability: Availability, material: rules.BlockType, source_material: rules.BlockType) !World {
-        const f = try PersistenceFixture.initAutomatic(.{});
+        const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
         errdefer f.deinit();
         f.service.setClockPaused(true);
         const client = try f.service.createClient();
@@ -42357,7 +42185,7 @@ fn exerciseArrivalPreferenceColdClaim(budget: usize) !void {
         try W.put(world.client, receiver, 4);
     }
     for ([_]warehouse_state.Record{ world.provider, world.receiver }) |record| _ = try W.command(world.client, record.geometry.origin, .{ .stop = record.identity });
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try f.reopen();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -42466,7 +42294,7 @@ fn exerciseArrivalPreferenceSecondQuarry(budget: usize, ready_second: bool, same
     const first_cell: [3]u32 = if (same_quarry) .{ 60, 91, 47 } else T.source_cell;
     const second_cell: [3]u32 = if (same_quarry) T.source_cell else .{ 92, 120, 47 };
     const world = if (!same_quarry) try T.prepare(6, .both) else prepared: {
-        const fixture = try PersistenceFixture.initAutomatic(.{});
+        const fixture = try PersistenceFixture.init(.{ .scheduling = .automatic });
         errdefer fixture.deinit();
         fixture.service.setClockPaused(true);
         const client = try fixture.service.createClient();
@@ -42490,7 +42318,7 @@ fn exerciseArrivalPreferenceSecondQuarry(budget: usize, ready_second: bool, same
         try PersistenceFixture.registerZone(world.client, .{ .bounds = .{ .min = second_cell, .size = .{ 1, 1, 1 } } });
     }
     for ([_]warehouse_state.Record{ world.provider, world.receiver }) |record| _ = try W.command(world.client, record.geometry.origin, .{ .stop = record.identity });
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try f.reopen();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -42610,7 +42438,7 @@ fn exerciseArrivalPreferenceSecondQuarry(budget: usize, ready_second: bool, same
 test "automatic arrival preference mixed quarry materials preserve independent finite provider passes" {
     const A = AutomaticWarehouseHaulTest;
     const W = AutomaticQuarryTest;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -42861,7 +42689,7 @@ test "regional warehouse haul automatic middle observers unload rejoin and resto
     const A = AutomaticWarehouseHaulTest;
     const W = AutomaticQuarryTest;
     const R = RegionalJobTest;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     var editor = try f.service.createClient();
@@ -42977,7 +42805,7 @@ test "regional warehouse haul slow observer preserves identical paced automatic 
     };
     var outcomes: [2]Outcome = undefined;
     for ([_]bool{ false, true }, 0..) |observed, index| {
-        const f = try PersistenceFixture.initAutomatic(.{});
+        const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
         defer f.deinit();
         f.service.setClockPaused(true);
         const editor = try f.service.createClient();
@@ -43037,7 +42865,7 @@ test "regional warehouse haul automatic zero duration acceptance and completion 
     const a = std.testing.allocator;
     const A = AutomaticWarehouseHaulTest;
     const W = AutomaticQuarryTest;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const editor = try f.service.createClient();
@@ -43451,7 +43279,7 @@ const GathererAuthorityTest = struct {
 test "gatherer public hand placement harvests without observers and replays pickup across a coherent save" {
     const T = GathererAuthorityTest;
     const player: format.Player = .{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = @backingInt(rules.BlockType.basket), .inventory_revision = 4 };
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{player}, .{});
+    const f = try PersistenceFixture.init(.{ .players = &.{player} });
     defer f.deinit();
     var client = try f.service.createClient();
     client.publishCheckpoint(player);
@@ -43520,7 +43348,7 @@ test "gatherer stopped basket refuses the return of its 650-unit crate" {
     const T = GathererAuthorityTest;
     const a = std.testing.allocator;
     const player: format.Player = .{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0 };
-    const f = try PersistenceFixture.initWithFoodMode(.{}, false, &.{player}, .{}, false);
+    const f = try PersistenceFixture.init(.{ .food = .local_payment, .players = &.{player} });
     defer f.deinit();
     const client = try f.service.createClient();
     client.publishCheckpoint(player);
@@ -43555,7 +43383,7 @@ test "gatherer stopped basket refuses the return of its 650-unit crate" {
     put.player.?.expected_sequence = snapshot.cell_changes.sequence;
     const returned = try PersistenceFixture.operationResult(client, put);
     try std.testing.expect(returned.status == .constraint_violation or returned.status == .already_exists);
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     const now = try format.decodeGlobal(f.store.global);
     const global = try format.globalSimulation(f.store.global);
     var records: format.Reader = .{ .bytes = global.gatherer_records };
@@ -43653,7 +43481,7 @@ test "gatherer and quarry admission retain enough working memory for the next sa
 
 test "dense gatherer chunks publish beside later subscriptions under a tight construction budget" {
     const T = GathererAuthorityTest;
-    const f = try PersistenceFixture.init(.{ .construction_publication_bytes = @sizeOf(gatherer_stream.Snapshot) });
+    const f = try PersistenceFixture.init(.{ .limits = .{ .construction_publication_bytes = @sizeOf(gatherer_stream.Snapshot) } });
     defer f.deinit();
     const client = try f.service.createClient();
     for ([_][3]u32{ T.cell, .{ 11, 10, 48 }, .{ 40, 10, 48 } }) |cell| {
@@ -43860,7 +43688,7 @@ test "food warehouse manual commands replay and stopped stock spoils after save 
     second.id = 2;
     second.crate.?.crate.units = .init(300);
     const initial: world_clock.Time = .{ .milliseconds = 29_999, .sub_ms_ns = 999_999 };
-    const f = try PersistenceFixture.initWithPlayers(.{}, true, &.{ first, second }, initial);
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic, .players = &.{ first, second }, .time = initial });
     defer f.deinit();
     const builder = try FoodCrateTest.connect(f);
     const second_player = try f.service.createClient();
@@ -43936,7 +43764,7 @@ test "food warehouse manual commands replay and stopped stock spoils after save 
 test "food crate transfers settle exact boundaries and reconcile stale requests and saves" {
     const T = FoodCrateTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{T.player}, .{ .milliseconds = 29_999, .sub_ms_ns = 999_999 });
+    const f = try PersistenceFixture.init(.{ .players = &.{T.player}, .time = .{ .milliseconds = 29_999, .sub_ms_ns = 999_999 } });
     defer f.deinit();
     const cell: [3]u32 = .{ 10, 10, 48 };
     var client = try T.connect(f);
@@ -44018,7 +43846,7 @@ test "food crate expiry recognizes a workbench with no clients after opening its
     const T = FoodCrateTest;
     var player = T.player;
     player.crate.?.crate.units = .init(50);
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{player}, .{});
+    const f = try PersistenceFixture.init(.{ .players = &.{player} });
     defer f.deinit();
     const builder = try T.connect(f);
     const geometry: workbench.Geometry = .{ .middle = .{ 31, 30, 49 }, .front = .north };
@@ -44086,7 +43914,7 @@ test "food crate expiry isolates a cold failure, retries allocation pressure, an
         var players = [2]format.Player{ T.player, T.player };
         players[1].id = 2;
         for (&players) |*player| player.crate.?.crate.units = .init(50);
-        const f = try PersistenceFixture.initWithPlayers(.{}, false, &players, .{});
+        const f = try PersistenceFixture.init(.{ .players = &players });
         defer f.deinit();
         const cells = [2][3]u32{ .{ 10, 10, 48 }, .{ 80, 10, 48 } };
         for (players, cells) |player, cell| {
@@ -44137,7 +43965,7 @@ test "food crate expiry precedes warehouse registration across a chunk edge" {
     const T = FoodCrateTest;
     var player = T.player;
     player.crate.?.crate.units = .init(50);
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{player}, .{});
+    const f = try PersistenceFixture.init(.{ .players = &.{player} });
     defer f.deinit();
     const pallet = [3]u32{ 31, 10, 48 };
     const obstruction = [3]u32{ 32, 10, 48 };
@@ -44178,7 +44006,7 @@ test "food crate expiry exhausts repeated cold read failures without stranding l
     faults.context = &faults;
     var player = T.player;
     player.crate.?.crate.units = .init(50);
-    const f = try PersistenceFixture.initWithPlayers(.{}, false, &.{player}, .{});
+    const f = try PersistenceFixture.init(.{ .players = &.{player} });
     defer f.deinit();
     const cell = [3]u32{ 10, 10, 48 };
     const pallet = [3]u32{ 80, 10, 48 };
@@ -44553,13 +44381,13 @@ test "hand craft internal capture defers past due inputs and resumes after bound
 test "hand craft untouched legacy inventory stays within existing player byte limit through save and reopen" {
     const f = try PersistenceFixture.init(.{});
     defer f.deinit();
-    f.service.destroy();
+    f.stop();
     var legacy: [53]u8 = undefined;
     try format.writePlayer(.{ .id = 1, .feet = .{ 0, 0, 0 }, .yaw = 0, .pitch = 0, .inventory = 9 }, &legacy);
     try f.store.beginSnapshot(1, &format.encodeGlobal(.{}), &legacy, 1, 0);
     _ = try f.store.commitSnapshot();
     f.store.limits.max_players_bytes = 64;
-    f.service = try WorldDataService.createPersistent(std.testing.io, std.testing.allocator, &f.layout, .flat, &f.store, .{});
+    try f.startUsing(.{}, WorldDataService.createPersistent);
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(false))).phase);
     try std.testing.expectEqual(@as(usize, 53), f.store.players.len);
     try f.reopen();
@@ -45418,23 +45246,12 @@ test "workbench production retains ready work across pause and observes the admi
 }
 
 test "workbench production rebuilds stocked idle work on reopen and starts once after resume" {
-    const a = std.testing.allocator;
     const io = std.testing.io;
     const fixture = try PersistenceFixture.init(.{});
-    var service: ?*WorldDataService = fixture.service;
-    var store_open = true;
-    defer {
-        if (service) |running| running.destroy();
-        if (store_open) fixture.store.deinit();
-        Io.Dir.cwd().deleteTree(io, fixture.path) catch {};
-        a.free(fixture.path);
-        a.destroy(fixture);
-    }
+    defer fixture.deinit();
     const Probe = struct {
         const geometry: workbench.Geometry = .{ .middle = .{ 31, 30, 49 }, .front = .north };
         setup: bool = true,
-        result: anyerror!void = {},
-        bench: ?workbench.Record = null,
         deadlines: usize = 0,
 
         fn stock(running: *WorldDataService) !void {
@@ -45443,39 +45260,30 @@ test "workbench production rebuilds stocked idle work on reopen and starts once 
             for (0..4) |_| try running.tryDepositWorkbenchInput(identity, .tree_trunk);
         }
 
-        fn run(running: *WorldDataService, raw: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            if (self.setup) self.result = stock(running);
-            self.bench = WorkbenchTest.record(&running.worker_state, geometry);
+        fn read(self: *@This(), running: *WorldDataService) !workbench.Record {
+            if (self.setup) try stock(running);
             self.deadlines = running.worker_state.workbench_schedule.deadlines.items.len;
+            return WorkbenchTest.record(&running.worker_state, geometry) orelse error.WorkbenchMissing;
         }
 
         fn inspect(self: *@This(), running: *WorldDataService) !workbench.Record {
-            var call: QuarryWorkloadBenchmark.Call = .{ .context = self, .run = run };
-            QuarryWorkloadBenchmark.invoke(running, &call);
-            self.setup = false;
-            try self.result;
-            return self.bench orelse error.WorkbenchMissing;
+            defer self.setup = false;
+            return test_worker.run(running, self, read);
         }
     };
     const stopped_at: world_clock.Time = .{ .milliseconds = 12_000, .sub_ms_ns = 750_000 };
-    try service.?.advanceTo(stopped_at);
-    service.?.setClockPaused(true);
+    try fixture.service.advanceTo(stopped_at);
+    fixture.service.setClockPaused(true);
     var probe: Probe = .{};
-    const idle = try probe.inspect(service.?);
+    const idle = try probe.inspect(fixture.service);
     try std.testing.expectEqual(.enabled, idle.phase);
     try std.testing.expectEqual(@as(u8, 4), idle.production.input.len);
     try std.testing.expectEqual(null, idle.production.batch);
-    try std.testing.expectEqual(.complete, (try fixture.waitSave(service.?.requestSave(true))).phase);
+    try std.testing.expectEqual(.complete, (try fixture.waitSave(fixture.service.requestSave(true))).phase);
 
-    service.?.destroy();
-    service = null;
-    fixture.store.deinit();
-    store_open = false;
-    fixture.store = try storage.Store.open(a, fixture.path, .{});
-    store_open = true;
-    const reopened = try WorldDataService.createPersistentRealtimeAutomationTestFixture(io, a, &fixture.layout, .flat, &fixture.store, .{});
-    service = reopened;
+    try fixture.reopenStore();
+    try fixture.startUsing(.{}, WorldDataService.createPersistentRealtimeAutomationTestFixture);
+    const reopened = fixture.service;
     // The real constructor starts paused. Keep the sampler still so the resume
     // signal alone exposes ready work at the exact saved clock time.
     reopened.clock_worker.?.cancel(io);
@@ -45819,7 +45627,7 @@ test "direct workbench construction and input cargo reopen with original deadlin
     const T = DirectConstructionPersistenceTest;
     const A = AutomaticConstructionTest;
     for ([_]bool{ false, true }) |cancel| {
-        const f = try PersistenceFixture.initWithFoodMode(.{}, false, &.{}, .{}, false);
+        const f = try PersistenceFixture.init(.{ .food = .local_payment });
         defer f.deinit();
         const client = try f.service.createClient();
         for (0..rules.Platform.depth) |depth| {
@@ -45828,7 +45636,7 @@ test "direct workbench construction and input cargo reopen with original deadlin
         const site = try A.apply(client, try A.definition(client, .{ 2, 1, 1 }, &.{ .planks, .rebar }), T.target);
         var recovery: T = .{ .site_id = site, .cancel = cancel };
         try recovery.perform(f.service, .assemble);
-        try QuarryJobAuthorityTest.save(f);
+        try f.save();
         try f.service.advanceTo(.{ .milliseconds = 1_000 });
         try recovery.perform(f.service, .build);
         try f.service.advanceTo(.{ .milliseconds = recovery.construction.arrival_ms - 1000 });
@@ -45839,7 +45647,7 @@ test "direct workbench construction and input cargo reopen with original deadlin
             try f.service.advanceTo(recovery.refill_due);
             try recovery.perform(f.service, .refilled);
         }
-        try QuarryJobAuthorityTest.save(f);
+        try f.save();
         try std.testing.expect(warehouse_wire.hasWorkbenchConstruction(f.store.warehouses));
         try f.reopen();
         if (!cancel) try recovery.perform(f.service, .restored);
@@ -45853,14 +45661,14 @@ test "direct workbench construction and input cargo reopen with original deadlin
             };
             break;
         }
-        try QuarryJobAuthorityTest.save(f);
+        try f.save();
         try f.reopen();
         try recovery.perform(f.service, .finished);
     }
 }
 
 test "direct workbench freight restores stopped endpoints exact cooldown and paid cargo" {
-    const f = try PersistenceFixture.initWithFoodMode(.{}, false, &.{}, .{}, false);
+    const f = try PersistenceFixture.init(.{ .food = .local_payment });
     defer f.deinit();
     const Recovery = struct {
         const source_geometry: workbench.Geometry = .{ .middle = .{ 31, 30, 49 }, .front = .north };
@@ -46198,18 +46006,8 @@ test "workbench freight keeps SIM-05 timing across saves on either side of hando
         }
 
         fn compareCut(cut: Cut, reopen: bool) !workbench_production.Batch {
-            const a = std.testing.allocator;
-            const io = std.testing.io;
             const f = try PersistenceFixture.init(.{});
-            defer {
-                std.Io.Dir.cwd().deleteTree(io, f.path) catch {};
-                a.free(f.path);
-                a.destroy(f);
-            }
-            var store_open = true;
-            defer if (store_open) f.store.deinit();
-            var service_open = true;
-            defer if (service_open) f.service.destroy();
+            defer f.deinit();
             var trial: @This() = .{ .cut = cut };
             try trial.perform(f.service, .dispatch);
             if (cut == .in_flight) {
@@ -46223,14 +46021,7 @@ test "workbench freight keeps SIM-05 timing across saves on either side of hando
             try trial.perform(f.service, .inspect_cut);
             if (reopen) {
                 try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-                f.service.destroy();
-                service_open = false;
-                f.store.deinit();
-                store_open = false;
-                f.store = try storage.Store.open(a, f.path, .{});
-                store_open = true;
-                f.service = try WorldDataService.createPersistentManualFixture(io, a, &f.layout, .flat, &f.store, .{});
-                service_open = true;
+                try f.reopen();
             }
             try trial.perform(f.service, .admit);
             const assigned: world_clock.Time = switch (cut) {
@@ -46303,15 +46094,7 @@ test "workbench freight outbound withdrawal releases the whole blocked batch on 
 test "workbench freight persists both stopped obligations and the shared outbound cooldown" {
     const T = WorkbenchFreightTest;
     const f = try PersistenceFixture.init(.{});
-    defer {
-        std.Io.Dir.cwd().deleteTree(std.testing.io, f.path) catch {};
-        std.testing.allocator.free(f.path);
-        std.testing.allocator.destroy(f);
-    }
-    var store_open = true;
-    defer if (store_open) f.store.deinit();
-    var service_open = true;
-    defer if (service_open) f.service.destroy();
+    defer f.deinit();
     const Midflight = struct {
         const Step = enum { prepare, start, restore, depart, arrivals, settle };
         const base: u64 = 180_000;
@@ -46460,14 +46243,7 @@ test "workbench freight persists both stopped obligations and the shared outboun
     try mid.perform(f.service, .start);
     try f.service.advanceTo(.{ .milliseconds = Midflight.base + 500 });
     try std.testing.expectEqual(.complete, (try f.waitSave(f.service.requestSave(true))).phase);
-    f.service.destroy();
-    service_open = false;
-    f.store.deinit();
-    store_open = false;
-    f.store = try storage.Store.open(std.testing.allocator, f.path, .{});
-    store_open = true;
-    f.service = try WorldDataService.createPersistentManualFixture(std.testing.io, std.testing.allocator, &f.layout, .flat, &f.store, .{});
-    service_open = true;
+    try f.reopen();
     try mid.perform(f.service, .restore);
     for (1..4) |second| {
         try f.service.advanceTo(.{ .milliseconds = Midflight.base + second * 1_000, .sub_ms_ns = 250 });
@@ -47113,7 +46889,7 @@ const AutomaticWorkbenchFreightTest = struct {
             const cell = geometry.cell(&f.layout, right, 0, 0).?;
             try std.testing.expectEqual(.success, try PersistenceFixture.operation(client, .{ .block = cell, .action = .{ .put = material } }));
         }
-        try QuarryJobAuthorityTest.save(f);
+        try f.save();
         const registered = try record(f);
         try std.testing.expectEqual(geometry, registered.geometry);
         try std.testing.expectEqual(.enabled, registered.phase);
@@ -47184,7 +46960,7 @@ const AutomaticWorkbenchFreightTest = struct {
 
     fn capture(f: *PersistenceFixture) !warehouse_state.State {
         _ = try settledFood(f.service);
-        try QuarryJobAuthorityTest.save(f);
+        try f.save();
         const a = std.testing.allocator;
         var stock = try warehouse_wire.decodeState(a, f.store.warehouses, f.layout.size_in_blocks, f.service.world_session, .{});
         errdefer stock.deinit(a);
@@ -47211,7 +46987,7 @@ const AutomaticWorkbenchFreightTest = struct {
 test "automatic workbench freight saves a paid sapling batch and delivers one sapling to matching stock" {
     const T = AutomaticWorkbenchFreightTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -47264,7 +47040,7 @@ test "automatic workbench freight concrete orders one batch and ships four produ
     const A = T.A;
     const W = T.W;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -47421,7 +47197,7 @@ test "automatic workbench freight uses every warehouse role and Stop settles pai
     const W = T.W;
     const a = std.testing.allocator;
     for ([_]warehouse_state.Role{ .normal, .requesting, .providing }) |role| {
-        const f = try PersistenceFixture.initAutomatic(.{});
+        const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
         defer f.deinit();
         f.service.setClockPaused(true);
         var client = try f.service.createClient();
@@ -47474,7 +47250,7 @@ test "automatic workbench freight uses every warehouse role and Stop settles pai
             break :resumed delivery.work.workbench_haul.arrival_ms;
         };
         _ = try T.command(client, .{ .stop = bench });
-        try QuarryJobAuthorityTest.save(f);
+        try f.save();
         try f.reopen();
         try std.testing.expectEqual(@as(usize, 0), f.service.clients.items.len);
 
@@ -47531,7 +47307,7 @@ test "automatic workbench freight shares one-block stone restocks with a site an
     const W = T.W;
     const C = AutomaticConstructionTest;
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initAutomatic(.{});
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
     defer f.deinit();
     f.service.setClockPaused(true);
     const client = try f.service.createClient();
@@ -47625,7 +47401,7 @@ test "automatic workbench freight awards the last plank demand to the faster rea
         .{ .bench_seconds = 8, .provider_seconds = 12, .competition_ms = 29_000, .winner = .provider },
     };
     for (cases) |scenario| for (std.enums.values(Resume.Class)) |first| {
-        const f = try PersistenceFixture.initAutomatic(.{});
+        const f = try PersistenceFixture.init(.{ .scheduling = .automatic });
         defer f.deinit();
         const client = try f.service.createClient();
         const bench = try T.assemble(f, client, geometry);
@@ -49496,7 +49272,7 @@ test "local worker food debits a quarry once through replay save reopen and hand
     const a = std.testing.allocator;
     var player = FoodCrateTest.player;
     player.crate.?.crate.units = .init(1000);
-    const f = try PersistenceFixture.initWithFoodMode(.{}, false, &.{player}, .{}, false);
+    const f = try PersistenceFixture.init(.{ .food = .local_payment, .players = &.{player} });
     defer f.deinit();
     try T.seed(f, .{ .min = T.cell, .size = .{ 1, 1, 1 } });
     const client = try FoodCrateTest.connect(f);
@@ -50002,7 +49778,7 @@ test "food freight checks other balance pairs after payment and reservation toge
 
 test "food freight resumes a paid basket departure and gates unregister across reopen" {
     const a = std.testing.allocator;
-    const f = try PersistenceFixture.initWithFoodMode(.{}, true, &.{}, .{}, false);
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic, .food = .local_payment });
     defer f.deinit();
     const client = try f.service.createClient();
     const basket_cell = [3]u32{ 10, 10, 48 };
@@ -50069,7 +49845,7 @@ test "food freight resumes a paid basket departure and gates unregister across r
     const retired = try GathererAuthorityTest.command(reopened, .{ .actor = actor, .action = .{ .unregister = target } });
     try std.testing.expectEqual(.success, retired.status);
     try std.testing.expectEqual(target.identity, retired.retired.?);
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     const global = try format.globalSimulation(f.store.global);
     try std.testing.expectEqual(@as(usize, 0), global.gatherer_records.len);
     try f.reopen();
@@ -50093,7 +49869,7 @@ test "food mixed save restores the hand, harvest, freight, and paid construction
         .inventory = @backingInt(rules.BlockType.food_crate),
         .crate = .{ .crate = try .init(.init(775)), .settled_tick = .zero },
     };
-    const f = try PersistenceFixture.initWithFoodMode(.{}, true, &.{player}, .{}, false);
+    const f = try PersistenceFixture.init(.{ .scheduling = .automatic, .food = .local_payment, .players = &.{player} });
     defer f.deinit();
     const client = try f.service.createClient();
     const harvest_cell: [3]u32 = .{ 72, 12, 48 };
@@ -50228,7 +50004,7 @@ test "food mixed save restores the hand, harvest, freight, and paid construction
     try std.testing.expectEqual(@as(u32, 1), before.material_obligations);
     try std.testing.expect(before.target_claimed);
     try std.testing.expectEqual(@as(u64, 500), before.payer_balance.count() + before.construction.food_cost);
-    try QuarryJobAuthorityTest.save(f);
+    try f.save();
     try f.reopen();
     probe.fund = false;
     try std.testing.expectEqualDeep(before, try probe.inspect(f.service));

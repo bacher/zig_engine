@@ -5,7 +5,8 @@ The acceptance criteria are defined in [the feature specification](../../specs/f
 ## Acceptance evidence
 
 Each row names the fixtures that exercise the criteria. Rows with a narrower fixture
-state the remaining verification gap.
+state the remaining verification gap. World service links point to the source
+revision used for this report.
 
 | Criteria | Evidence |
 | --- | --- |
@@ -173,48 +174,48 @@ and skipped five.
 
 [catalog]: ../../src/voxel_app/tree_shapes_tests.zig
 [generation]: ../../src/voxel_app/generation_tree_pipeline_tests.zig#L94
-[support]: ../../src/voxel_app/world_data_service.zig#L22432
+[support]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L22432
 [capture]: ../../src/voxel_app/blueprint.zig#L466
-[cold-root]: ../../src/voxel_app/world_data_service.zig#L22347
-[crafting]: ../../src/voxel_app/world_data_service.zig#L44229
-[player-bench]: ../../src/voxel_app/world_data_service.zig#L45064
-[npc-bench]: ../../src/voxel_app/world_data_service.zig#L47211
-[growth]: ../../src/voxel_app/world_data_service.zig#L20742
-[cold-growth]: ../../src/voxel_app/world_data_service.zig#L21236
+[cold-root]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L22347
+[crafting]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L44229
+[player-bench]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L45064
+[npc-bench]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L47211
+[growth]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L20742
+[cold-growth]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L21236
 [game-fell]: ../../src/voxel_app/main.zig#L14812
 [game-overflow]: ../../src/voxel_app/main.zig#L14942
 [game-plant]: ../../src/voxel_app/main.zig#L14662
 [timing]: ../../src/voxel_app/extraction_timing.zig#L35
 [pile]: ../../src/voxel_app/log_pile_tests.zig
-[ledge]: ../../src/voxel_app/world_data_service.zig#L19751
-[quarry-floor]: ../../src/voxel_app/world_data_service.zig#L19017
-[withdrawal]: ../../src/voxel_app/world_data_service.zig#L22520
-[depart]: ../../src/voxel_app/world_data_service.zig#L22701
+[ledge]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L19751
+[quarry-floor]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L19017
+[withdrawal]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L22520
+[depart]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L22701
 [menu]: ../../src/voxel_app/main.zig#L16072
-[discovery]: ../../src/voxel_app/world_data_service.zig#L19149
-[snapshot-race]: ../../src/voxel_app/world_data_service.zig#L19228
-[pickup]: ../../src/voxel_app/world_data_service.zig#L22788
+[discovery]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L19149
+[snapshot-race]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L19228
+[pickup]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L22788
 [frames]: ../../src/voxel_app/main.zig#L11771
-[regional]: ../../src/voxel_app/world_data_service.zig#L19956
-[quarry-resubscribe]: ../../src/voxel_app/world_data_service.zig#L37440
-[independent]: ../../src/voxel_app/world_data_service.zig#L23458
+[regional]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L19956
+[quarry-resubscribe]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L37440
+[independent]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L23458
 [hud]: ../../src/voxel_app/main.zig#L15847
 [targeting-hud]: ../../src/voxel_app/main.zig#L15907
 [simulation-shortcut]: ../../src/voxel_app/main.zig#L15983
-[combined]: ../../src/voxel_app/world_data_service.zig#L23310
-[natural-save]: ../../src/voxel_app/world_data_service.zig#L18834
-[pruned]: ../../src/voxel_app/world_data_service.zig#L18920
+[combined]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L23310
+[natural-save]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L18834
+[pruned]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L18920
 [codec]: ../../src/voxel_app/persistence/format.zig#L1079
 [gates]: ../../src/voxel_app/persistence/storage.zig#L3182
-[shared-grow]: ../../src/voxel_app/world_data_service.zig#L20858
-[shared-cut]: ../../src/voxel_app/world_data_service.zig#L20333
-[dispatch]: ../../src/voxel_app/world_data_service.zig#L22613
-[matching]: ../../src/voxel_app/world_data_service.zig#L22899
-[cooldown]: ../../src/voxel_app/world_data_service.zig#L23174
-[last-cargo]: ../../src/voxel_app/world_data_service.zig#L23117
-[climate]: ../../src/voxel_app/world_data_service.zig#L21066
+[shared-grow]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L20858
+[shared-cut]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L20333
+[dispatch]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L22613
+[matching]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L22899
+[cooldown]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L23174
+[last-cargo]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L23117
+[climate]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L21066
 [movement]: ../../src/voxel_app/player_climb_tests.zig#L116
-[concurrency]: ../../src/voxel_app/world_data_service.zig#L19887
-[sweep]: ../../src/voxel_app/world_data_service.zig#L20066
+[concurrency]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L19887
+[sweep]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L20066
 [benchmark]: ../../src/voxel_app/generation_benchmark.zig
-[growth-batch]: ../../src/voxel_app/world_data_service.zig#L21391
+[growth-batch]: https://github.com/bacher/zig_engine/blob/70500e1888492c2ff6c3428d33903be12113ad88/src/voxel_app/world_data_service.zig#L21391
