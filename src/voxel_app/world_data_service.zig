@@ -107,6 +107,40 @@ pub const extraction_zone_stream = @import("extraction_zone_stream.zig");
 pub const extraction_zone_commands = @import("extraction_zone_commands.zig");
 const PublicationBudget = @import("construction_publication_budget.zig").Budget;
 pub const commands = @import("construction_commands.zig");
+const client_module = @import("world_service_client.zig");
+const protocol = @import("world_service_protocol.zig");
+const Mailbox = @import("world_service_mailbox.zig").Mailbox;
+const Request = protocol.Request;
+const BlueprintApplyRequest = protocol.BlueprintApplyRequest;
+const ExtractionZoneRequest = protocol.ExtractionZoneRequest;
+const GathererRequest = protocol.GathererRequest;
+const JobStartCompletion = protocol.JobStartCompletion;
+const LoadedChunk = protocol.LoadedChunk;
+const QuarryModeRequest = protocol.QuarryModeRequest;
+const TreeCutOrderRequest = protocol.TreeCutOrderRequest;
+const TreeCutPreviewRequest = protocol.TreeCutPreviewRequest;
+const WarehouseControl = protocol.WarehouseControl;
+const WarehouseRequest = protocol.WarehouseRequest;
+const WorkbenchRequest = protocol.WorkbenchRequest;
+const ConstructionSubscription = client_module.ConstructionSubscription;
+const FoodWaitInspection = client_module.FoodWaitInspection;
+const Subscription = client_module.Subscription;
+const tree_cut_preview_slots = client_module.tree_cut_preview_slots;
+const ChunkSurfaceData = @import("engine").voxel_chunk.ChunkSurfaceData;
+
+pub const Client = client_module.Client;
+pub const BlockSnapshot = protocol.BlockSnapshot;
+pub const BoundaryMasks = protocol.BoundaryMasks;
+pub const ChunkResponse = protocol.ChunkResponse;
+pub const FoodWait = protocol.FoodWait;
+pub const FoodWaitResponse = protocol.FoodWaitResponse;
+pub const OperationResult = protocol.OperationResult;
+pub const Representation = protocol.Representation;
+pub const ResponsePackage = protocol.ResponsePackage;
+pub const StandingSpaceError = protocol.StandingSpaceError;
+pub const StandingSpaceRequest = protocol.StandingSpaceRequest;
+pub const StandingSpaceResponse = protocol.StandingSpaceResponse;
+
 const background_work_log = std.log.scoped(.background_world_work);
 const WarehouseBenchCompetition = error{ MissingWarehouse, InvalidCell, Overflow, OutOfMemory }!workbench_freight_scheduler.CompetitionStep;
 const QuarryArrivalKey = struct { quarry: extraction_zone_state.Id, material: rules.BlockType };
@@ -119,23 +153,6 @@ const QuarryArrivalQuery = struct {
 };
 pub const BlueprintRejection = @import("blueprint_result.zig").Rejection;
 pub const BlueprintResult = @import("blueprint_result.zig").Result;
-pub const StandingSpaceRequest = standing_space.Request;
-pub const StandingSpaceError = standing_space.Error || error{ServiceStopped};
-pub const StandingSpaceResponse = struct {
-    request_id: u64,
-    result: StandingSpaceError!standing_space.Position,
-};
-pub const FoodWait = struct {
-    kind: FoodWork.Kind,
-    shortage: food_payment.Shortage,
-    from_workbench: bool = false,
-};
-pub const FoodWaitResponse = struct {
-    request_id: u64,
-    object: warehouse_state.Identity,
-    wait: ?FoodWait,
-};
-
 /// One representative for each recipient and one for each payer.
 const DirectWorkbenchShortfalls = struct {
     const Identity = warehouse_state.Identity;
@@ -153,348 +170,7 @@ const DirectWorkbenchShortfalls = struct {
     }
 };
 
-const FoodWaitInspection = struct {
-    witness: ?struct {
-        query: warehouse_state.balance.WitnessQuery,
-        neighbors: ?bool = null,
-    } = null,
-    site: ?warehouse_state.Identity = null,
-    construction: construction_scheduler.Scheduler.FoodWaitCursor = .{},
-    construction_producers: ?struct {
-        query: direct_workbench_discovery.SiteProducers,
-        selected: ?warehouse_state.Identity = null,
-    } = null,
-
-    /// Continue a single retained route check across inspection requests.
-    fn confirmNeighbors(self: *FoodWaitInspection, topology: *const warehouse_state.balance.Index, source: warehouse_state.Record, destination: warehouse_state.Record, known_generation: ?u64) bool {
-        if (source.role != .normal or destination.role != .normal or known_generation == topology.generation) return true;
-        const current = if (self.witness) |*retained| retained else fresh: {
-            self.witness = .{ .query = topology.witnesses(.fromRecord(source), .fromRecord(destination)) };
-            break :fresh &self.witness.?;
-        };
-        if (current.query.query.generation != topology.generation or
-            !current.query.a.identity.eql(source.identity) or !current.query.c.identity.eql(destination.identity))
-        {
-            current.* = .{ .query = topology.witnesses(.fromRecord(source), .fromRecord(destination)) };
-        }
-        if (current.neighbors) |neighbors| return neighbors;
-        for (0..128) |_| {
-            switch (current.query.step()) {
-                .pending => continue,
-                .done => current.neighbors = true,
-                .suppressed => current.neighbors = false,
-                .invalidated => unreachable,
-            }
-            return current.neighbors.?;
-        }
-        return false;
-    }
-};
-
-/// Unbounded multi-producer queue. Queue access is serialized; the consumer
-/// takes all queued items at once. Apply can reserve a result slot through commit.
-fn Mailbox(comptime T: type) type {
-    return struct {
-        const Self = @This();
-
-        mutex: Io.Mutex = .init,
-        not_empty: Io.Condition = .init,
-        items: std.ArrayList(T) = .empty,
-        is_closed: bool = false,
-
-        fn deinit(self: *Self, allocator: std.mem.Allocator) void {
-            self.items.deinit(allocator);
-        }
-
-        fn push(self: *Self, io: Io, allocator: std.mem.Allocator, item: T) void {
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-
-            std.debug.assert(!self.is_closed);
-            self.items.append(allocator, item) catch @panic("OOM");
-            self.not_empty.signal(io);
-        }
-
-        fn tryPush(self: *Self, io: Io, allocator: std.mem.Allocator, item: T) !void {
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-            if (self.is_closed) return error.ServiceStopped;
-            try self.items.append(allocator, item);
-            self.not_empty.signal(io);
-        }
-
-        /// Moves all queued items into `out`, which must be empty. Doesn't wait for new items.
-        fn takeAll(self: *Self, io: Io, out: *std.ArrayList(T)) void {
-            std.debug.assert(out.items.len == 0);
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-
-            std.mem.swap(std.ArrayList(T), &self.items, out);
-        }
-
-        /// Same as `takeAll`, but waits until there is at least one item.
-        /// Returns false once the mailbox is closed and drained.
-        fn waitAndTakeAll(self: *Self, io: Io, out: *std.ArrayList(T)) bool {
-            std.debug.assert(out.items.len == 0);
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-
-            while (self.items.items.len == 0) {
-                if (self.is_closed) {
-                    return false;
-                }
-                self.not_empty.waitUncancelable(io, &self.mutex);
-            }
-
-            std.mem.swap(std.ArrayList(T), &self.items, out);
-            return true;
-        }
-
-        fn waitAndTakeAllCancelable(self: *Self, io: Io, out: *std.ArrayList(T)) Io.Cancelable!bool {
-            std.debug.assert(out.items.len == 0);
-            try self.mutex.lock(io);
-            defer self.mutex.unlock(io);
-            while (self.items.items.len == 0) {
-                if (self.is_closed) return false;
-                try self.not_empty.wait(io, &self.mutex);
-            }
-            std.mem.swap(std.ArrayList(T), &self.items, out);
-            return true;
-        }
-
-        fn close(self: *Self, io: Io) void {
-            self.mutex.lockUncancelable(io);
-            defer self.mutex.unlock(io);
-
-            self.is_closed = true;
-            self.not_empty.broadcast(io);
-        }
-    };
-}
-
-pub const OperationResult = struct {
-    request_id: u64,
-    command: ?commands.Identity = null,
-    status: OperationStatus,
-    failure: ?rules.Failure = null,
-    tree_blocker: ?tree_edits.Blocker = null,
-    tree_terrain: ?tree_commands.TerrainRevision = null,
-    mined_type: ?@import("engine").voxel_chunk.BlockType = null,
-    mined_crate: ?food_items.CrateState = null,
-    counted: bool = false,
-    player_inventory: ?hand_crafting.Inventory = null,
-};
-
-pub const Representation = enum {
-    /// Complete block contents and metadata for local queries and edits.
-    blocks,
-    /// Exposed block faces grouped by side, plus custom block draw records.
-    surface,
-};
-const ChunkSurfaceData = @import("engine").voxel_chunk.ChunkSurfaceData;
 const surface_extractor = @import("./world_engine_glue.zig");
-pub const BoundaryMasks = @import("./boundary_mask.zig").BoundaryMasks;
-
-pub const BlockSnapshot = struct {
-    chunk: WorldChunk,
-    /// Final authoritative neighbor planes, attached when the package is published.
-    /// Absent for unsubscribed operation replies and superseded snapshots in a batch.
-    neighbors: ?BoundaryMasks = null,
-};
-
-pub const ChunkResponse = struct {
-    subscription_id: ?u64,
-    coords: ChunkCoords,
-    operation: ?OperationResult = null,
-    chunk_revision: u64 = 0,
-    surface_revision: u64 = 0,
-    warehouse_refs: ?[]warehouse_stream.Reference = null,
-    workbench_refs: ?[]workbench_stream.Snapshot = null,
-    workbench_revision: u64 = 0,
-    gatherer_refs: ?[]gatherer_stream.Snapshot = null,
-    gatherer_revision: u64 = 0,
-    gatherer_budget: ?*PublicationBudget = null,
-    extraction_zone_refs: ?[]extraction_zone_state.Record = null,
-    zone_modes_revision: u64 = 0,
-    zone_modes_only: bool = false,
-    extraction_zone: ?extraction_zone_stream.Update = null,
-    zone_cell_changes: ?@import("cell_changes.zig").History = null,
-    zone_budget: ?*PublicationBudget = null,
-    zone_bytes: usize = 0,
-    warehouse_revision: u64 = 0,
-    /// Complete independent base-pallet source for this chunk, including loose
-    /// pallets. Indices use the canonical x + 32*y + 1024*z block ordering.
-    /// A present empty slice clears the source; null carries no replacement.
-    pallet_visuals: ?[]const u16 = null,
-    pallet_visual_revision: u64 = 0,
-    /// Current pile projection for this subscription. A present empty slice
-    /// clears retired claims and cargo independently of the terrain revision.
-    log_piles: ?[]const log_pile.Record = null,
-    log_pile_revision: u64 = 0,
-    composition: ?construction_stream.ChunkComposition = null,
-    composition_budget: ?*PublicationBudget = null,
-    composition_bytes: usize = 0,
-    /// Owned by the receiver. A zero-face surface does not imply empty block contents.
-    data: union(enum) {
-        blocks: BlockSnapshot,
-        boundaries: BoundaryMasks,
-        surface: ChunkSurfaceData,
-        /// Surface subscription is current, but enclosure makes geometry unnecessary.
-        unreachable_chunk,
-        acknowledgement,
-    },
-
-    pub fn deinit(self: ChunkResponse, allocator: std.mem.Allocator) void {
-        if (self.warehouse_refs) |refs| allocator.free(refs);
-        if (self.workbench_refs) |refs| allocator.free(refs);
-        if (self.extraction_zone_refs) |refs| allocator.free(refs);
-        var owned_zone = self;
-        owned_zone.clearGatherers(allocator);
-        owned_zone.clearExtraction(allocator);
-        if (self.pallet_visuals) |cells| allocator.free(cells);
-        if (self.log_piles) |piles| allocator.free(piles);
-        if (self.composition) |value| {
-            var owned = value;
-            owned.deinit(allocator);
-        }
-        if (self.composition_budget) |budget| {
-            budget.releaseBytes(self.composition_bytes);
-            budget.release();
-        }
-        switch (self.data) {
-            .blocks => |snapshot| snapshot.chunk.deinit(allocator),
-            .surface => |surface| {
-                var owned = surface;
-                owned.deinit(allocator);
-            },
-            .boundaries, .unreachable_chunk, .acknowledgement => {},
-        }
-    }
-
-    fn clearGatherers(self: *ChunkResponse, allocator: std.mem.Allocator) void {
-        if (self.takeGathererRefs()) |refs| allocator.free(refs);
-    }
-
-    pub fn takeGathererRefs(self: *ChunkResponse) ?[]gatherer_stream.Snapshot {
-        const refs = self.gatherer_refs orelse return null;
-        if (self.gatherer_budget) |budget| {
-            budget.releaseBytes(refs.len * @sizeOf(gatherer_stream.Snapshot));
-            budget.release();
-        }
-        self.gatherer_refs = null;
-        self.gatherer_budget = null;
-        return refs;
-    }
-
-    fn clearExtraction(self: *ChunkResponse, allocator: std.mem.Allocator) void {
-        if (self.extraction_zone) |*update| update.deinit(allocator);
-        self.extraction_zone = null;
-        self.zone_cell_changes = null;
-        if (self.zone_budget) |budget| {
-            budget.releaseBytes(self.zone_bytes);
-            budget.release();
-        }
-        self.zone_budget = null;
-        self.zone_bytes = 0;
-    }
-};
-
-/// One mailbox item is an indivisible update. The renderer applies every response before
-/// rebuilding/uploading, so an edit and its neighboring surfaces cannot straddle frames.
-pub const ResponsePackage = struct {
-    world_session: u64 = 0,
-    responses: std.ArrayList(ChunkResponse) = .empty,
-    blueprint_changes: std.ArrayList(blueprint_runtime.Change) = .empty,
-    construction_updates: std.ArrayList(construction_stream.Update) = .empty,
-    warehouse_updates: std.ArrayList(warehouse_stream.Update) = .empty,
-    regional_jobs: std.ArrayList(regional_job_stream.Update) = .empty,
-    regional_time: ?regional_job_stream.TimeReference = null,
-    /// A separate one-package lease per observer. Slow task consumption never
-    /// reserves gameplay/terrain publication capacity or gates a transition.
-    regional_gate: ?*PublicationBudget = null,
-    publication_budget: ?*PublicationBudget = null,
-    publication_bytes: usize = 0,
-
-    pub fn deinit(self: *ResponsePackage, allocator: std.mem.Allocator) void {
-        for (self.responses.items) |response| response.deinit(allocator);
-        self.responses.deinit(allocator);
-        for (self.blueprint_changes.items) |*change| change.deinit(allocator);
-        self.blueprint_changes.deinit(allocator);
-        for (self.construction_updates.items) |*update| update.deinit(allocator);
-        self.construction_updates.deinit(allocator);
-        self.warehouse_updates.deinit(allocator);
-        self.releaseRegionalJobs(allocator);
-        self.releasePublication();
-    }
-
-    pub fn releaseRegionalJobs(self: *ResponsePackage, allocator: std.mem.Allocator) void {
-        for (self.regional_jobs.items) |update| update.deinit(allocator);
-        self.regional_jobs.deinit(allocator);
-        self.regional_jobs = .empty;
-        self.regional_time = null;
-        if (self.regional_gate) |gate| {
-            gate.releaseLease();
-            gate.release();
-        }
-        self.regional_gate = null;
-    }
-
-    /// Release publication accounting after a consumer has moved or destroyed
-    /// every definition/update payload. Chunk discovery has separate ownership.
-    pub fn releasePublication(self: *ResponsePackage) void {
-        if (self.publication_budget) |budget| {
-            budget.releaseBytes(self.publication_bytes);
-            budget.release();
-        }
-        self.publication_budget = null;
-        self.publication_bytes = 0;
-    }
-};
-
-const Subscription = struct {
-    id: u64,
-    mode: Representation,
-    surface_pending: bool = false,
-    boundaries_pending: bool = false,
-    blocks_pending: bool = false,
-    composition_pending: bool = true,
-    /// Cleared only once this token's workbench snapshot belongs to a package.
-    workbench_pending: bool = true,
-    /// Initial interest or a pile transition needs a projection. Keep this
-    /// pending until the matching token's package is queued.
-    log_piles_pending: bool = true,
-    gatherer_pending: bool = true,
-    gatherer_seen: bool = false,
-    terrain_sent: ?u64 = null,
-    zone_sent: u64 = 0,
-    zone_modes_sent: u64 = 0,
-    zone_pallets_sent: usize = 0,
-    job_cursor: regional_job_stream.Cursor = .{},
-};
-
-const WarehouseSubscription = struct {
-    identity: warehouse_stream.Identity,
-    token: u64,
-    revision: ?u64 = null,
-    resync: bool = true,
-    pending_index: ?usize = null,
-};
-const WarehouseControl = struct { client: *Client, identity: warehouse_stream.Identity, token: u64, counted: bool = false };
-const WarehouseRequest = struct { client: *Client, request_id: u64, payload: warehouse_commands.Payload, command: ?commands.Identity = null };
-const WorkbenchRequest = struct { client: *Client, request_id: u64, payload: workbench_commands.Payload, command: ?commands.Identity = null, counted: bool = false };
-const GathererRequest = struct { client: *Client, request_id: u64, payload: gatherer_commands.Payload, command: ?commands.Identity = null, counted: bool = false };
-const ExtractionZoneRequest = struct { client: *Client, request_id: u64, registration: extraction_zone_commands.Registration, command: ?commands.Identity = null, counted: bool = false };
-const QuarryModeRequest = struct { client: *Client, request_id: u64, payload: extraction_zone_commands.SetEnabled, command: ?commands.Identity = null, counted: bool = false };
-const TreeCutOrderRequest = struct { client: *Client, request_id: u64, payload: tree_cut_order_commands.Payload, command: ?commands.Identity = null, counted: bool = false };
-const TreeCutPreviewRequest = struct { client: *Client, selection: tree_cut_orders.Selection };
-const tree_cut_preview_slots = 8;
-
-const ConstructionSubscription = struct {
-    identity: construction_stream.Identity,
-    revision: u64 = 0,
-    explicit: bool = false,
-    resync: bool = true,
-};
 
 const ConstructionPublication = struct {
     sequence: u64,
@@ -503,22 +179,6 @@ const ConstructionPublication = struct {
     phase: blueprint_runtime.Phase,
     fulfilled_index: ?u32,
     transfer: ?blueprint_runtime.Transfer,
-};
-
-const LoadedChunk = struct { id: u32, revision: u64, result: anyerror!WorldChunk };
-const BlueprintApplyRequest = struct {
-    client: *Client,
-    request_id: u64,
-    owner: u64,
-    definition_id: u64,
-    origin: [3]u32,
-    rotation: u2,
-    command: ?commands.Identity = null,
-};
-const ConstructionSiteRequest = struct {
-    client: *Client,
-    identity: construction_stream.Identity,
-    counted: bool = false,
 };
 
 const BlueprintAdmissionTask = struct {
@@ -612,84 +272,6 @@ const BlueprintAdmissionTask = struct {
     }
 };
 
-const JobStartResult = anyerror!warehouse_state.Transition;
-const JobStartCompletion = struct { ready: Io.Event = .unset, result: JobStartResult = error.Busy };
-/// Internal simulation request, with an owned completion supplied by its caller.
-/// This is deliberately absent from Client and the external command protocol.
-const QuarryStartRequest = struct {
-    start: quarry_jobs.Start,
-    completion: *JobStartCompletion,
-};
-
-const ConstructionStartRequest = struct {
-    start: construction_jobs.Start,
-    completion: *JobStartCompletion,
-};
-
-const WarehouseHaulStartRequest = struct {
-    start: warehouse_haul_jobs.Start,
-    completion: *JobStartCompletion,
-};
-
-const Request = union(enum) {
-    register: *Client,
-    register_player: struct { player: format.Player, client: ?*Client = null },
-    blueprint_save: struct {
-        client: *Client,
-        request_id: u64,
-        idempotency_key: ?u64 = null,
-        owner: u64,
-        name: []const u8,
-        candidate: blueprint.CertifiedDefinition,
-        command: ?commands.Identity = null,
-    },
-    blueprint_apply: BlueprintApplyRequest,
-    blueprint_prepared: *BlueprintAdmissionTask,
-    blueprint_definition: struct { client: *Client, id: u64, counted: bool = false },
-    warehouse: WarehouseRequest,
-    workbench: WorkbenchRequest,
-    gatherer: GathererRequest,
-    register_extraction_zone: ExtractionZoneRequest,
-    quarry_mode: QuarryModeRequest,
-    quarry_start: QuarryStartRequest,
-    construction_start: ConstructionStartRequest,
-    warehouse_haul_start: WarehouseHaulStartRequest,
-    regional_jobs_resync: struct { client: *Client, region: ChunkId, token: u64, counted: bool = false },
-    warehouse_subscribe: WarehouseControl,
-    warehouse_resync: WarehouseControl,
-    warehouse_unsubscribe: WarehouseControl,
-    construction_subscribe: ConstructionSiteRequest,
-    construction_resync: ConstructionSiteRequest,
-    construction_unsubscribe: ConstructionSiteRequest,
-    load_chunks: struct {
-        client: *Client,
-        request_id: u64,
-        column: @Vector(2, i32),
-        z_start: i32,
-        z_end: i32,
-        mode: Representation,
-        counted: bool = false,
-    },
-    evict_chunk: struct { client: *Client, position: ChunkId, subscription_id: u64 },
-    operation: struct { client: *Client, request_id: u64, operation: BlockOperation, counted: bool = false, command: ?commands.Identity = null, target: ?construction_stream.Identity = null },
-    tree_action: struct { client: *Client, request_id: u64, payload: tree_commands.Payload, counted: bool = false, command: ?commands.Identity = null },
-    inspect_tree: struct { client: *Client, target: tree_edits.InspectionTarget },
-    tree_cut_preview: TreeCutPreviewRequest,
-    tree_cut_order: TreeCutOrderRequest,
-    standing_space: struct { client: *Client, request_id: u64, query: StandingSpaceRequest },
-    inspect_food_wait: struct { client: *Client, request_id: u64, object: warehouse_state.Identity },
-    restore_position: struct { client: *Client, request_id: u64, feet: [3]f64, body: @import("terrain_collision.zig").Body },
-    checkpoint: *Client,
-    hand_craft: struct { client: *Client, request_id: u64, command: ?commands.Identity = null, payload: hand_crafting.Payload, counted: bool = false },
-    save: struct { id: u64, final: bool },
-    cancel_save: u64,
-    persistence_event: persistence.Event,
-    watchdog,
-    compact,
-    compaction_done: *CompactionTask,
-    chunk_loaded: LoadedChunk,
-};
-
 fn jobStartCompletion(request: Request) ?*JobStartCompletion {
     return switch (request) {
         .quarry_start => |start| start.completion,
@@ -717,913 +299,36 @@ fn requestClient(request: Request) *Client {
     };
 }
 
-/// One endpoint per producer/consumer thread. Endpoints and their queued replies are owned
-/// by the service and remain alive until it is destroyed. Stop all clients' tasks first.
-pub const Client = struct {
-    const BlueprintSaveKey = struct { explicit: bool, value: u64, client_session: u64 = 0 };
-
-    service: *WorldDataService,
-    client_session: u64 = 0,
-    command_session_ready: bool = true,
-    command_ledger: commands.Ledger = .{},
-    command_save_keys: std.AutoHashMapUnmanaged(u64, u64) = .empty,
-    command_save_key_bytes: usize = 0,
-    responses: Mailbox(ResponsePackage) = .{},
-    /// Value-only query replies never consume chunk packages or create subscriptions.
-    space_responses: Mailbox(StandingSpaceResponse) = .{},
-    tree_inspection_mutex: Io.Mutex = .init,
-    tree_inspection_pending: bool = false,
-    tree_inspection: ?tree_edits.Inspection = null,
-    tree_cut_preview_mutex: Io.Mutex = .init,
-    tree_cut_preview_pending: bool = false,
-    tree_cut_preview: ?tree_cut_order_commands.Review = null,
-    food_wait_responses: Mailbox(FoodWaitResponse) = .{},
-    // Owned by the worker and scoped to this client's selected object.
-    food_wait_inspection: FoodWaitInspection = .{},
-    blueprint_results: Mailbox(BlueprintResult) = .{},
-    warehouse_results: Mailbox(warehouse_commands.Result) = .{},
-    workbench_results: Mailbox(workbench_commands.Result) = .{},
-    gatherer_results: Mailbox(gatherer_commands.Result) = .{},
-    craft_results: Mailbox(hand_crafting.Result) = .{},
-    player_state_mutex: Io.Mutex = .init,
-    player_state: ?hand_crafting.State = null,
-    extraction_zone_results: Mailbox(extraction_zone_commands.Result) = .{},
-    /// Worker-owned successful Save identities, scoped to this endpoint's
-    /// lifetime. Automatic transport identities and explicit retry keys differ.
-    blueprint_save_keys: std.AutoHashMapUnmanaged(BlueprintSaveKey, u64) = .empty,
-    /// Worker-owned package under construction.
-    pending: ResponsePackage = .{},
-    regional_gate: ?*PublicationBudget = null,
-    regional_time_sent: ?regional_job_stream.TimeReference = null,
-    regional_check_cursor: usize = 0,
-    regional_publish_cursor: usize = 0,
-    regional_check_time_ms: ?u64 = null,
-    regional_check_deadline: ?i96 = null,
-    regional_retry_deadline: ?i96 = null,
-    regional_scan_passes: u64 = 0,
-    next_request_id: u64 = 1,
-    simulation: bool = false,
-    resolved_request: u64 = 0,
-    last_operation_id: u64 = 0,
-    checkpoint_mutex: Io.Mutex = .init,
-    checkpoint_queued: bool = false,
-    registered_player_id: ?u64 = null,
-    registered_player_ready: bool = false,
-    registered_player_queued: bool = false,
-    /// Accepted authority registration. The producer can queue another ID
-    /// before the worker has finished replacing the old body's presence.
-    body_player: ?u64 = null,
-    latest_checkpoint: ?PlayerCheckpoint = null,
-    eligible_checkpoint: ?PlayerCheckpoint = null,
-
-    /// Only accessed by the service worker. Values identify subscription generations.
-    subscriptions: std.AutoHashMapUnmanaged(ChunkId, Subscription) = .empty,
-    construction_subscriptions: std.AutoHashMapUnmanaged(u64, ConstructionSubscription) = .empty,
-    warehouse_subscriptions: std.AutoHashMapUnmanaged(u64, WarehouseSubscription) = .empty,
-    construction_definitions: std.AutoHashMapUnmanaged(u64, void) = .empty,
-    blueprint_library_pending: bool = false,
-
-    const PlayerCheckpoint = struct { player: format.Player, after_request: u64 };
-
-    fn deinitRegionalObservation(self: *Client) void {
-        if (self.regional_gate) |gate| {
-            gate.detach();
-            gate.release();
-        }
-        self.regional_gate = null;
-    }
-
-    fn registeredPlayerId(self: *Client) ?u64 {
-        self.checkpoint_mutex.lockUncancelable(self.service.io);
-        defer self.checkpoint_mutex.unlock(self.service.io);
-        return self.registered_player_id;
-    }
-
-    fn nextRequestId(self: *Client) u64 {
-        const id = self.next_request_id;
-        self.next_request_id += 1;
-        return id;
-    }
-
-    fn ensureCommandSession(self: *Client) void {
-        if (self.client_session != 0) return;
-        self.client_session = self.service.next_client_session;
-        self.service.next_client_session = std.math.add(u64, self.client_session, 1) catch @panic("client sessions exhausted");
-    }
-
-    fn deinitCommandSaveKeys(self: *Client) void {
-        self.command_save_keys.deinit(self.service.allocator);
-        self.command_save_keys = .empty;
-        self.service.command_budget.bytes -= self.command_save_key_bytes;
-        self.command_save_key_bytes = 0;
-    }
-
-    fn automaticTarget(self: *const Client, operation: BlockOperation) ?construction_stream.Identity {
-        const target = operation.blueprint orelse return null;
-        return .{ .world_session = self.service.world_session, .id = target.instance_id, .lifetime = target.instance_id };
-    }
-
-    /// Identity reservation does not enqueue or advance the sequence. Retain it
-    /// across a retryable enqueue failure; a successful admission advances it.
-    pub fn nextExternalCommand(self: *Client) commands.Identity {
-        const service = self.service;
-        service.requests.mutex.lockUncancelable(service.io);
-        defer service.requests.mutex.unlock(service.io);
-        self.ensureCommandSession();
-        return .{ .world_session = service.world_session, .client_session = self.client_session, .sequence = self.command_ledger.next_sequence };
-    }
-
-    fn submitExternalLocked(self: *Client, requested: ?commands.Identity, intent: commands.Intent, request: Request) !commands.Submission {
-        const service = self.service;
-        if (service.requests.is_closed or service.is_shutting_down.load(.acquire)) return error.ServiceStopped;
-        // Malformed floating-point payloads never consume an identity. NaNs
-        // would otherwise make an identical retry compare unequal to itself.
-        if (intent == .warehouse) {
-            for (intent.warehouse.actor.viewpoint) |coordinate| {
-                if (!std.math.isFinite(coordinate) or @abs(coordinate) >= 0x1p62) return error.InvalidCommandSession;
-            }
-            const aimed = switch (intent.warehouse.action) {
-                .register => |value| value.aim_cell,
-                .transfer => |value| value.aim_cell,
-                else => null,
-            };
-            if (aimed) |cell| for (0..3) |axis| {
-                if (cell[axis] >= service.layout.size_in_blocks[axis]) return error.InvalidCommandSession;
-            };
-        }
-        if (intent == .quarry_mode) for (intent.quarry_mode.viewpoint) |coordinate| {
-            if (!std.math.isFinite(coordinate) or @abs(coordinate) >= 0x1p62) return error.InvalidCommandSession;
-        };
-        if (intent == .tree_cut_order and intent.tree_cut_order == .manage) for (intent.tree_cut_order.manage.viewpoint) |coordinate| {
-            if (!std.math.isFinite(coordinate) or @abs(coordinate) >= 0x1p62) return error.InvalidCommandSession;
-        };
-        if (intent == .workbench or intent == .gatherer) {
-            const actor = if (intent == .workbench) intent.workbench.actor else intent.gatherer.actor;
-            const aimed = if (intent == .workbench) intent.workbench.action.target().aim_cell else intent.gatherer.action.target().aim_cell;
-            for (actor.viewpoint) |coordinate| {
-                if (!std.math.isFinite(coordinate) or @abs(coordinate) >= 0x1p62) return error.InvalidCommandSession;
-            }
-            for (aimed, @as([3]u32, service.layout.size_in_blocks)) |coordinate, limit| {
-                if (coordinate >= limit) return error.InvalidCommandSession;
-            }
-        }
-        if (intent == .tree_action) {
-            for (intent.tree_action.viewpoint) |coordinate| {
-                if (!std.math.isFinite(coordinate) or @abs(coordinate) >= 0x1p62) return error.InvalidCommandSession;
-            }
-            if (intent.tree_action.body_position) |body| for (body.feet) |coordinate| {
-                if (!std.math.isFinite(coordinate) or @abs(coordinate) >= 0x1p62) return error.InvalidCommandSession;
-            };
-            for (intent.tree_action.action.hit(), @as([3]u32, service.layout.size_in_blocks)) |coordinate, limit| {
-                if (coordinate >= limit) return error.InvalidCommandSession;
-            }
-        }
-        const counted_operation = request == .operation or request == .tree_action or request == .tree_cut_order or request == .register_extraction_zone or request == .quarry_mode or request == .hand_craft or request == .workbench or request == .gatherer;
-        const external = requested != null or request == .tree_cut_order or (!self.simulation and service.world_session != 0);
-        var owned = request;
-        var submission: commands.Submission = undefined;
-        if (external) {
-            self.ensureCommandSession();
-            if (!self.command_session_ready) return error.CommandResyncRequired;
-            const identity = requested orelse commands.Identity{ .world_session = service.world_session, .client_session = self.client_session, .sequence = self.command_ledger.next_sequence };
-            if (identity.world_session != service.world_session or identity.client_session != self.client_session or identity.sequence == 0) return error.InvalidCommandSession;
-            if (intent == .operation) {
-                if (intent.operation.operation.blueprint) |target| {
-                    const typed = intent.operation.target orelse return error.InvalidCommandSession;
-                    if (typed.kind != .construction or typed.world_session != service.world_session or typed.id != target.instance_id or typed.lifetime == 0) return error.InvalidCommandSession;
-                } else if (intent.operation.target != null) return error.InvalidCommandSession;
-            }
-            if (try self.command_ledger.existing(identity, intent)) |existing| return existing;
-            if (counted_operation and service.outstanding_operations.load(.monotonic) >= service.limits.pending_commands) return error.Busy;
-            try service.requests.items.ensureUnusedCapacity(service.allocator, 1);
-            service.command_budget.record_limit = service.limits.pending_commands;
-            service.command_budget.byte_limit = service.limits.command_intent_bytes;
-            submission = self.command_ledger.admit(service.allocator, &service.command_budget, identity, self.next_request_id, intent) catch |err| {
-                self.command_ledger.trimEmpty(service.allocator, &service.command_budget);
-                return err;
-            };
-            switch (owned) {
-                .operation => |*edit| edit.command = identity,
-                .tree_action => |*edit| edit.command = identity,
-                .tree_cut_order => |*edit| edit.command = identity,
-                .blueprint_save => |*save| save.command = identity,
-                .blueprint_apply => |*apply| apply.command = identity,
-                .warehouse => |*edit| edit.command = identity,
-                .workbench => |*edit| edit.command = identity,
-                .gatherer => |*edit| edit.command = identity,
-                .register_extraction_zone => |*registration| registration.command = identity,
-                .quarry_mode => |*mode| mode.command = identity,
-                .hand_craft => |*craft| craft.command = identity,
-                else => unreachable,
-            }
-        } else {
-            if (counted_operation and service.outstanding_operations.load(.monotonic) >= service.limits.pending_commands) return error.Busy;
-            try service.requests.items.ensureUnusedCapacity(service.allocator, 1);
-            submission = .{ .request_id = self.next_request_id, .command = .{ .world_session = service.world_session, .client_session = self.client_session, .sequence = 0 }, .disposition = .queued };
-        }
-        switch (owned) {
-            .operation => |*edit| edit.counted = true,
-            .tree_action => |*edit| edit.counted = true,
-            .tree_cut_order => |*edit| edit.counted = true,
-            .register_extraction_zone => |*registration| registration.counted = true,
-            .quarry_mode => |*mode| mode.counted = true,
-            .hand_craft => |*craft| craft.counted = true,
-            .workbench => |*edit| edit.counted = true,
-            .gatherer => |*edit| edit.counted = true,
-            else => {},
-        }
-        if (counted_operation) _ = service.outstanding_operations.fetchAdd(1, .acq_rel);
-        service.requests.items.appendAssumeCapacity(owned);
-        self.next_request_id = std.math.add(u64, self.next_request_id, 1) catch @panic("request IDs exhausted");
-        self.last_operation_id = submission.request_id;
-        service.requests.not_empty.signal(service.io);
-        return submission;
-    }
-
-    pub fn trySubmitOperationCommand(self: *Client, command: commands.Identity, operation: BlockOperation, target: ?construction_stream.Identity) !commands.Submission {
-        operation.validate(self.service.layout);
-        self.service.requests.mutex.lockUncancelable(self.service.io);
-        defer self.service.requests.mutex.unlock(self.service.io);
-        return self.submitExternalLocked(command, .{ .operation = .{ .operation = operation, .target = target } }, .{ .operation = .{ .client = self, .request_id = self.next_request_id, .operation = operation, .target = target } });
-    }
-
-    pub fn trySubmitTreeAction(self: *Client, payload: tree_commands.Payload) !commands.Submission {
-        return self.submitTreeAction(null, payload);
-    }
-
-    pub fn tryTreeActionCommand(self: *Client, command: commands.Identity, payload: tree_commands.Payload) !commands.Submission {
-        return self.submitTreeAction(command, payload);
-    }
-
-    fn submitTreeAction(self: *Client, command: ?commands.Identity, payload: tree_commands.Payload) !commands.Submission {
-        self.service.requests.mutex.lockUncancelable(self.service.io);
-        defer self.service.requests.mutex.unlock(self.service.io);
-        return self.submitExternalLocked(command, .{ .tree_action = payload }, .{ .tree_action = .{
-            .client = self,
-            .request_id = self.next_request_id,
-            .payload = payload,
-        } });
-    }
-
-    /// One advisory read per endpoint, in a separate bounded queue budget.
-    /// The caller can retry a busy endpoint on a later frame.
-    pub fn tryInspectTree(self: *Client, target: tree_edits.InspectionTarget) SubmitError!void {
-        const root = switch (target) {
-            .planting => |root| root,
-            .growth => |tree| tree.instance.root,
-        };
-        const service = self.service;
-        for (root, @as([3]u32, service.layout.size_in_blocks)) |coordinate, limit| {
-            if (coordinate >= limit) return error.InvalidCommandSession;
-        }
-        if (!self.tree_inspection_mutex.tryLock()) return error.Busy;
-        defer self.tree_inspection_mutex.unlock(service.io);
-        if (self.tree_inspection_pending) return error.Busy;
-        const queue = &service.requests;
-        if (!queue.mutex.tryLock()) return error.Busy;
-        defer queue.mutex.unlock(service.io);
-        if (queue.is_closed or service.is_shutting_down.load(.acquire)) return error.ServiceStopped;
-        if (service.outstanding_tree_inspections.load(.monotonic) >= 8) return error.Busy;
-        try queue.items.append(service.allocator, .{ .inspect_tree = .{ .client = self, .target = target } });
-        _ = service.outstanding_tree_inspections.fetchAdd(1, .acq_rel);
-        self.tree_inspection_pending = true;
-        queue.not_empty.signal(service.io);
-    }
-
-    pub fn pollTreeInspection(self: *Client) ?tree_edits.Inspection {
-        if (!self.tree_inspection_mutex.tryLock()) return null;
-        defer self.tree_inspection_mutex.unlock(self.service.io);
-        const reply = self.tree_inspection orelse return null;
-        self.tree_inspection = null;
-        self.tree_inspection_pending = false;
-        return reply;
-    }
-
-    /// One advisory request per endpoint. A reply is matched by its full
-    /// selection and can be discarded when the player changes the draft.
-    pub fn tryPreviewTreeCutOrder(self: *Client, selection: tree_cut_orders.Selection) SubmitError!void {
-        const service = self.service;
-        if (!self.tree_cut_preview_mutex.tryLock()) return error.Busy;
-        defer self.tree_cut_preview_mutex.unlock(service.io);
-        if (self.tree_cut_preview_pending) return error.Busy;
-        const queue = &service.requests;
-        if (!queue.mutex.tryLock()) return error.Busy;
-        defer queue.mutex.unlock(service.io);
-        if (queue.is_closed or service.is_shutting_down.load(.acquire)) return error.ServiceStopped;
-        if (service.outstanding_tree_cut_previews.load(.monotonic) >= tree_cut_preview_slots) return error.Busy;
-        try queue.items.append(service.allocator, .{ .tree_cut_preview = .{ .client = self, .selection = selection } });
-        _ = service.outstanding_tree_cut_previews.fetchAdd(1, .acq_rel);
-        self.tree_cut_preview_pending = true;
-        queue.not_empty.signal(service.io);
-    }
-
-    pub fn pollTreeCutOrderPreview(self: *Client) ?tree_cut_order_commands.Review {
-        if (!self.tree_cut_preview_mutex.tryLock()) return null;
-        defer self.tree_cut_preview_mutex.unlock(self.service.io);
-        const reply = self.tree_cut_preview orelse return null;
-        self.tree_cut_preview = null;
-        self.tree_cut_preview_pending = false;
-        return reply;
-    }
-
-    pub fn tryTreeCutOrder(self: *Client, payload: tree_cut_order_commands.Payload) !commands.Submission {
-        return self.submitTreeCutOrder(null, payload);
-    }
-
-    pub fn tryTreeCutOrderCommand(self: *Client, command: commands.Identity, payload: tree_cut_order_commands.Payload) !commands.Submission {
-        return self.submitTreeCutOrder(command, payload);
-    }
-
-    fn submitTreeCutOrder(self: *Client, command: ?commands.Identity, payload: tree_cut_order_commands.Payload) !commands.Submission {
-        self.service.requests.mutex.lockUncancelable(self.service.io);
-        defer self.service.requests.mutex.unlock(self.service.io);
-        return self.submitExternalLocked(command, .{ .tree_cut_order = payload }, .{ .tree_cut_order = .{
-            .client = self,
-            .request_id = self.next_request_id,
-            .payload = payload,
-        } });
-    }
-
-    /// Collect and acknowledge completed commands in one step. The ledger
-    /// also serves retries, so explicit acknowledgments retire the same copy.
-    pub fn takeTreeCutOrderResults(self: *Client, out: *std.ArrayList(tree_cut_order_commands.Result)) !void {
-        std.debug.assert(out.items.len == 0);
-        const service = self.service;
-        service.requests.mutex.lockUncancelable(service.io);
-        defer service.requests.mutex.unlock(service.io);
-        const ledger = &self.command_ledger;
-        var count: usize = 0;
-        for (ledger.records.items) |record| {
-            if (!record.acknowledged and record.outcome != null and record.outcome.? == .tree_cut_order) count += 1;
-        }
-        try out.ensureUnusedCapacity(service.allocator, count);
-        for (ledger.records.items) |record| if (!record.acknowledged) {
-            if (record.outcome) |outcome| if (outcome == .tree_cut_order) out.appendAssumeCapacity(outcome.tree_cut_order);
-        };
-        for (out.items) |result| _ = ledger.acknowledge(service.allocator, &service.command_budget, result.command.?.sequence);
-    }
-
-    pub fn tryRegisterExtractionZone(self: *Client, registration: extraction_zone_commands.Registration) !commands.Submission {
-        return self.submitExtractionZone(null, registration);
-    }
-
-    pub fn tryRegisterExtractionZoneCommand(self: *Client, command: commands.Identity, registration: extraction_zone_commands.Registration) !commands.Submission {
-        return self.submitExtractionZone(command, registration);
-    }
-
-    fn submitExtractionZone(self: *Client, command: ?commands.Identity, registration: extraction_zone_commands.Registration) !commands.Submission {
-        self.service.requests.mutex.lockUncancelable(self.service.io);
-        defer self.service.requests.mutex.unlock(self.service.io);
-        return self.submitExternalLocked(command, .{ .register_extraction_zone = registration }, .{ .register_extraction_zone = .{ .client = self, .request_id = self.next_request_id, .registration = registration } });
-    }
-
-    pub fn trySetQuarryEnabled(self: *Client, payload: extraction_zone_commands.SetEnabled) !commands.Submission {
-        return self.submitQuarryMode(null, payload);
-    }
-
-    pub fn trySetQuarryEnabledCommand(self: *Client, command: commands.Identity, payload: extraction_zone_commands.SetEnabled) !commands.Submission {
-        return self.submitQuarryMode(command, payload);
-    }
-
-    fn submitQuarryMode(self: *Client, command: ?commands.Identity, payload: extraction_zone_commands.SetEnabled) !commands.Submission {
-        self.service.requests.mutex.lockUncancelable(self.service.io);
-        defer self.service.requests.mutex.unlock(self.service.io);
-        return self.submitExternalLocked(command, .{ .quarry_mode = payload }, .{ .quarry_mode = .{ .client = self, .request_id = self.next_request_id, .payload = payload } });
-    }
-
-    pub fn takeExtractionZoneResults(self: *Client, out: *std.ArrayList(extraction_zone_commands.Result)) void {
-        self.extraction_zone_results.takeAll(self.service.io, out);
-        for (out.items) |result| if (result.command) |identity| {
-            _ = self.acknowledgeExternalCommand(identity);
-        };
-    }
-
-    pub fn tryWarehouseCommand(self: *Client, command: commands.Identity, payload: warehouse_commands.Payload) !commands.Submission {
-        self.service.requests.mutex.lockUncancelable(self.service.io);
-        defer self.service.requests.mutex.unlock(self.service.io);
-        return self.submitExternalLocked(command, .{ .warehouse = payload }, .{ .warehouse = .{ .client = self, .request_id = self.next_request_id, .payload = payload } });
-    }
-
-    pub fn trySubmitWarehouse(self: *Client, payload: warehouse_commands.Payload) !commands.Submission {
-        self.service.requests.mutex.lockUncancelable(self.service.io);
-        defer self.service.requests.mutex.unlock(self.service.io);
-        return self.submitExternalLocked(null, .{ .warehouse = payload }, .{ .warehouse = .{ .client = self, .request_id = self.next_request_id, .payload = payload } });
-    }
-
-    pub fn trySubmitWorkbench(self: *Client, payload: workbench_commands.Payload) !commands.Submission {
-        return self.tryWorkbenchCommand(null, payload);
-    }
-
-    pub fn tryWorkbenchCommand(self: *Client, command: ?commands.Identity, payload: workbench_commands.Payload) !commands.Submission {
-        self.service.requests.mutex.lockUncancelable(self.service.io);
-        defer self.service.requests.mutex.unlock(self.service.io);
-        return self.submitExternalLocked(command, .{ .workbench = payload }, .{ .workbench = .{ .client = self, .request_id = self.next_request_id, .payload = payload } });
-    }
-
-    pub fn takeWorkbenchResults(self: *Client, out: *std.ArrayList(workbench_commands.Result)) void {
-        self.workbench_results.takeAll(self.service.io, out);
-        for (out.items) |result| if (result.command) |identity| {
-            _ = self.acknowledgeExternalCommand(identity);
-        };
-    }
-
-    pub fn trySubmitGatherer(self: *Client, payload: gatherer_commands.Payload) !commands.Submission {
-        return self.tryGathererCommand(null, payload);
-    }
-
-    pub fn tryGathererCommand(self: *Client, command: ?commands.Identity, payload: gatherer_commands.Payload) !commands.Submission {
-        self.service.requests.mutex.lockUncancelable(self.service.io);
-        defer self.service.requests.mutex.unlock(self.service.io);
-        return self.submitExternalLocked(command, .{ .gatherer = payload }, .{ .gatherer = .{ .client = self, .request_id = self.next_request_id, .payload = payload } });
-    }
-
-    pub fn takeGathererResults(self: *Client, out: *std.ArrayList(gatherer_commands.Result)) void {
-        self.gatherer_results.takeAll(self.service.io, out);
-        for (out.items) |result| if (result.command) |identity| {
-            _ = self.acknowledgeExternalCommand(identity);
-        };
-    }
-
-    /// The UI reads this coalesced replica, never the synchronous world owner.
-    /// It includes the inventory, schedule and authority clock from one cut.
-    pub fn playerState(self: *Client) ?hand_crafting.State {
-        self.checkpoint_mutex.lockUncancelable(self.service.io);
-        defer self.checkpoint_mutex.unlock(self.service.io);
-        self.player_state_mutex.lockUncancelable(self.service.io);
-        defer self.player_state_mutex.unlock(self.service.io);
-        const value = self.player_state orelse return null;
-        return if (self.registered_player_id == value.player_id) value else null;
-    }
-
-    pub fn tryHandCraft(self: *Client, payload: hand_crafting.Payload) !commands.Submission {
-        return self.tryHandCraftCommand(null, payload);
-    }
-
-    pub fn tryHandCraftCommand(self: *Client, command: ?commands.Identity, payload: hand_crafting.Payload) !commands.Submission {
-        self.service.requests.mutex.lockUncancelable(self.service.io);
-        defer self.service.requests.mutex.unlock(self.service.io);
-        return self.submitExternalLocked(command, .{ .hand_craft = payload }, .{ .hand_craft = .{ .client = self, .request_id = self.next_request_id, .payload = payload } });
-    }
-
-    pub fn takeHandCraftResults(self: *Client, out: *std.ArrayList(hand_crafting.Result)) void {
-        self.craft_results.takeAll(self.service.io, out);
-        for (out.items) |result| if (result.command) |identity| {
-            _ = self.acknowledgeExternalCommand(identity);
-        };
-    }
-
-    pub fn takeWarehouseResults(self: *Client, out: *std.ArrayList(warehouse_commands.Result)) void {
-        self.warehouse_results.takeAll(self.service.io, out);
-        for (out.items) |result| {
-            if (result.command) |identity| _ = self.acknowledgeExternalCommand(identity);
-        }
-    }
-
-    pub fn trySubscribeWarehouse(self: *Client, identity: warehouse_stream.Identity) SubmitError!u64 {
-        self.service.requests.mutex.lockUncancelable(self.service.io);
-        defer self.service.requests.mutex.unlock(self.service.io);
-        const token = self.next_request_id;
-        try self.enqueueWarehouseControlLocked(.{ .warehouse_subscribe = .{ .client = self, .identity = identity, .token = token } });
-        self.next_request_id = std.math.add(u64, token, 1) catch @panic("subscription IDs exhausted");
-        return token;
-    }
-
-    pub fn tryResyncWarehouse(self: *Client, identity: warehouse_stream.Identity, token: u64) SubmitError!void {
-        self.service.requests.mutex.lockUncancelable(self.service.io);
-        defer self.service.requests.mutex.unlock(self.service.io);
-        try self.enqueueWarehouseControlLocked(.{ .warehouse_resync = .{ .client = self, .identity = identity, .token = token } });
-    }
-
-    pub fn tryUnsubscribeWarehouse(self: *Client, identity: warehouse_stream.Identity, token: u64) SubmitError!void {
-        self.service.requests.mutex.lockUncancelable(self.service.io);
-        defer self.service.requests.mutex.unlock(self.service.io);
-        try self.enqueueWarehouseControlLocked(.{ .warehouse_unsubscribe = .{ .client = self, .identity = identity, .token = token } });
-    }
-
-    fn enqueueWarehouseControlLocked(self: *Client, request: Request) SubmitError!void {
-        const service = self.service;
-        if (service.requests.is_closed or service.is_shutting_down.load(.acquire)) return error.ServiceStopped;
-        // Releases have their own bounded allowance: retained subscribes must
-        // never consume the admission needed to free a live subscription slot.
-        const outstanding = service.warehouseControlCounter(std.meta.activeTag(request));
-        if (outstanding.load(.monotonic) >= service.limits.pending_commands) return error.Busy;
-        var owned = request;
-        switch (owned) {
-            .warehouse_subscribe, .warehouse_resync, .warehouse_unsubscribe => |*control| control.counted = true,
-            else => unreachable,
-        }
-        try service.requests.items.append(service.allocator, owned);
-        _ = outstanding.fetchAdd(1, .acq_rel);
-        service.requests.not_empty.signal(service.io);
-    }
-
-    pub fn tryApplyBlueprintCommand(self: *Client, command: commands.Identity, owner: u64, definition_id: u64, origin: [3]u32, rotation: u2) !commands.Submission {
-        self.service.requests.mutex.lockUncancelable(self.service.io);
-        defer self.service.requests.mutex.unlock(self.service.io);
-        return self.submitExternalLocked(command, .{ .apply = .{ .owner = owner, .definition_id = definition_id, .origin = origin, .rotation = rotation } }, .{ .blueprint_apply = .{ .client = self, .request_id = self.next_request_id, .owner = owner, .definition_id = definition_id, .origin = origin, .rotation = rotation } });
-    }
-
-    /// Every successful disposition consumes the candidate. Replay returns only
-    /// scalar outcome and never republishes an old mutable world snapshot.
-    pub fn trySaveBlueprintCommand(self: *Client, command: commands.Identity, owner: u64, name: []const u8, candidate: *blueprint.CertifiedDefinition) !commands.Submission {
-        return self.submitBlueprintSaveCommand(command, owner, name, candidate, null);
-    }
-
-    fn submitBlueprintSaveCommand(self: *Client, requested: ?commands.Identity, owner: u64, name: []const u8, candidate: *blueprint.CertifiedDefinition, legacy_key: ?u64) !commands.Submission {
-        const service = self.service;
-        const canonical = try blueprint_wire.trimmedName(name);
-        const owned_name = try service.allocator.dupe(u8, canonical);
-        errdefer service.allocator.free(owned_name);
-        service.requests.mutex.lockUncancelable(service.io);
-        defer service.requests.mutex.unlock(service.io);
-        var command = requested;
-        if (legacy_key) |key| if (!self.simulation and service.world_session != 0) {
-            self.ensureCommandSession();
-            if (self.command_save_keys.get(key)) |sequence| {
-                command = .{ .world_session = service.world_session, .client_session = self.client_session, .sequence = sequence };
-            } else {
-                const limit = if (service.store) |store| store.limits.blueprints.max_definitions else (blueprint_wire.Limits{}).max_definitions;
-                if (self.command_save_keys.count() >= limit) return error.Busy;
-                var window: @import("construction_allocation_window.zig").Window = .{ .backing = service.allocator, .limit = service.limits.command_intent_bytes, .used = service.command_budget.bytes, .peak = service.command_budget.bytes };
-                defer {
-                    self.command_save_key_bytes += window.used - service.command_budget.bytes;
-                    service.command_budget.bytes = window.used;
-                }
-                self.command_save_keys.ensureUnusedCapacity(window.allocator(), 1) catch |err| {
-                    if (window.rejected) return error.Busy;
-                    return err;
-                };
-            }
-        };
-        const submission = try self.submitExternalLocked(command, .{ .save = .{ .owner = owner, .name = canonical, .definition = candidate.definition } }, .{ .blueprint_save = .{ .client = self, .request_id = self.next_request_id, .owner = owner, .name = owned_name, .candidate = candidate.*, .idempotency_key = legacy_key } });
-        if (legacy_key) |key| if (submission.command.sequence != 0) self.command_save_keys.putAssumeCapacity(key, submission.command.sequence);
-        if (submission.disposition != .queued) {
-            service.allocator.free(owned_name);
-            candidate.deinit(service.allocator);
-        }
-        candidate.* = undefined;
-        return submission;
-    }
-
-    pub fn acknowledgeExternalCommand(self: *Client, identity: commands.Identity) bool {
-        const service = self.service;
-        service.requests.mutex.lockUncancelable(service.io);
-        defer service.requests.mutex.unlock(service.io);
-        if (identity.world_session != service.world_session or identity.client_session != self.client_session) return false;
-        return self.command_ledger.acknowledge(service.allocator, &service.command_budget, identity.sequence);
-    }
-
-    /// Accepted old-session work must finish and be collected before rotation.
-    /// The new session remains fenced until its caller resynchronizes state.
-    pub fn rotateExternalSession(self: *Client) !u64 {
-        const service = self.service;
-        service.requests.mutex.lockUncancelable(service.io);
-        defer service.requests.mutex.unlock(service.io);
-        if (self.command_ledger.records.items.len != 0) return error.Busy;
-        self.client_session = 0;
-        self.ensureCommandSession();
-        self.command_ledger.next_sequence = 1;
-        self.command_ledger.retired_through = 0;
-        self.deinitCommandSaveKeys();
-        self.command_session_ready = false;
-        return self.client_session;
-    }
-
-    pub fn acknowledgeExternalResync(self: *Client, client_session: u64) bool {
-        self.service.requests.mutex.lockUncancelable(self.service.io);
-        defer self.service.requests.mutex.unlock(self.service.io);
-        if (client_session != self.client_session) return false;
-        self.command_session_ready = true;
-        return true;
-    }
-
-    /// The operation owns the checked contents only after successful enqueue.
-    pub fn trySaveBlueprint(self: *Client, owner: u64, name: []const u8, candidate: *blueprint.CertifiedDefinition) !u64 {
-        return self.submitBlueprintSave(owner, name, candidate, null);
-    }
-
-    /// Reusing a key on this endpoint returns the original definition only for
-    /// the same owner, canonical name, and immutable contents.
-    pub fn trySaveBlueprintWithKey(self: *Client, owner: u64, name: []const u8, candidate: *blueprint.CertifiedDefinition, idempotency_key: u64) !u64 {
-        return self.submitBlueprintSave(owner, name, candidate, idempotency_key);
-    }
-
-    fn submitBlueprintSave(self: *Client, owner: u64, name: []const u8, candidate: *blueprint.CertifiedDefinition, idempotency_key: ?u64) !u64 {
-        return (try self.submitBlueprintSaveCommand(null, owner, name, candidate, idempotency_key)).request_id;
-    }
-
-    pub fn tryApplyBlueprint(self: *Client, owner: u64, definition_id: u64, origin: [3]u32, rotation: u2) !u64 {
-        self.service.requests.mutex.lockUncancelable(self.service.io);
-        defer self.service.requests.mutex.unlock(self.service.io);
-        return (try self.submitExternalLocked(null, .{ .apply = .{ .owner = owner, .definition_id = definition_id, .origin = origin, .rotation = rotation } }, .{ .blueprint_apply = .{ .client = self, .request_id = self.next_request_id, .owner = owner, .definition_id = definition_id, .origin = origin, .rotation = rotation } })).request_id;
-    }
-
-    pub fn takeBlueprintResults(self: *Client, out: *std.ArrayList(BlueprintResult)) void {
-        self.blueprint_results.takeAll(self.service.io, out);
-        for (out.items) |result| {
-            if (result.command) |identity| _ = self.acknowledgeExternalCommand(identity);
-        }
-    }
-
-    pub fn tryRequestBlueprintDefinition(self: *Client, id: u64) SubmitError!void {
-        try self.enqueueConstructionControl(.{ .blueprint_definition = .{ .client = self, .id = id } });
-    }
-
-    pub fn trySubscribeConstruction(self: *Client, identity: construction_stream.Identity) SubmitError!void {
-        try self.enqueueConstructionControl(.{ .construction_subscribe = .{ .client = self, .identity = identity } });
-    }
-
-    /// Refresh existing explicit or visible-chunk interest, or resolve a stale
-    /// retired reference. Subscribe first to retain a live site outside visibility.
-    pub fn tryResyncConstruction(self: *Client, identity: construction_stream.Identity) SubmitError!void {
-        try self.enqueueConstructionControl(.{ .construction_resync = .{ .client = self, .identity = identity } });
-    }
-
-    pub fn tryUnsubscribeConstruction(self: *Client, identity: construction_stream.Identity) SubmitError!void {
-        try self.enqueueConstructionControl(.{ .construction_unsubscribe = .{ .client = self, .identity = identity } });
-    }
-
-    /// Refresh task data for an existing terrain subscription only. Old tokens
-    /// cannot resubscribe an evicted region or replace a newer generation.
-    pub fn tryResyncRegionalJobs(self: *Client, region: ChunkId, token: u64) SubmitError!void {
-        try self.enqueueConstructionControl(.{ .regional_jobs_resync = .{ .client = self, .region = region, .token = token } });
-    }
-
-    /// Bound queued control intents independently of terrain or mutation slots.
-    fn enqueueConstructionControl(self: *Client, request: Request) SubmitError!void {
-        const service = self.service;
-        const queue = &service.requests;
-        queue.mutex.lockUncancelable(service.io);
-        defer queue.mutex.unlock(service.io);
-        if (queue.is_closed or service.is_shutting_down.load(.acquire)) return error.ServiceStopped;
-        if (service.outstanding_construction_controls.load(.monotonic) >= service.limits.pending_commands) return error.Busy;
-        var owned = request;
-        switch (owned) {
-            .blueprint_definition => |*read| read.counted = true,
-            .construction_subscribe, .construction_resync, .construction_unsubscribe => |*read| read.counted = true,
-            .regional_jobs_resync => |*read| read.counted = true,
-            else => unreachable,
-        }
-        try queue.items.append(service.allocator, owned);
-        _ = service.outstanding_construction_controls.fetchAdd(1, .acq_rel);
-        queue.not_empty.signal(service.io);
-    }
-
-    /// Ordered with edits from all clients; searches current authoritative blocks.
-    /// Only a position/error crosses the endpoint. No chunks or subscriptions escape.
-    pub fn requestStandingSpace(self: *Client, query: StandingSpaceRequest) u64 {
-        const id = self.nextRequestId();
-        self.service.requests.push(self.service.io, self.service.allocator, .{ .standing_space = .{
-            .client = self,
-            .request_id = id,
-            .query = query,
-        } });
-        return id;
-    }
-
-    /// One outstanding search per endpoint. Cancellation stops waiting; an in-flight
-    /// worker search can finish, and a later wait discards its small value-only reply.
-    /// Existing terrain subscriptions and their queued packages remain untouched.
-    pub fn waitStandingSpace(self: *Client, request_id: u64) (Io.Cancelable || StandingSpaceError)!standing_space.Position {
-        var replies: std.ArrayList(StandingSpaceResponse) = .empty;
-        defer replies.deinit(self.service.allocator);
-        while (try self.space_responses.waitAndTakeAllCancelable(self.service.io, &replies)) {
-            for (replies.items) |reply|
-                if (reply.request_id == request_id) return reply.result;
-            replies.clearRetainingCapacity();
-        }
-        return error.ServiceStopped;
-    }
-
-    /// Poll only the latest outstanding search. Discard older value-only replies
-    /// without waiting for a result or consuming terrain packages/subscriptions.
-    pub fn pollStandingSpace(self: *Client, request_id: u64) ?StandingSpaceResponse {
-        self.space_responses.mutex.lockUncancelable(self.service.io);
-        defer self.space_responses.mutex.unlock(self.service.io);
-        defer self.space_responses.items.clearRetainingCapacity();
-        for (self.space_responses.items.items) |reply|
-            if (reply.request_id == request_id) return reply;
-        return null;
-    }
-
-    pub fn findStandingSpace(self: *Client, query: StandingSpaceRequest) (Io.Cancelable || StandingSpaceError)!standing_space.Position {
-        return self.waitStandingSpace(self.requestStandingSpace(query));
-    }
-
-    /// Value-only inspection scoped to a concrete object lifetime.
-    pub fn tryInspectFoodWait(self: *Client, object: warehouse_state.Identity) !u64 {
-        const request_id = self.nextRequestId();
-        try self.service.requests.tryPush(self.service.io, self.service.allocator, .{ .inspect_food_wait = .{
-            .client = self,
-            .request_id = request_id,
-            .object = object,
-        } });
-        return request_id;
-    }
-
-    /// The receiver owns the resulting array, allocated by the service allocator.
-    pub fn takeFoodWaitResponses(self: *Client, out: *std.ArrayList(FoodWaitResponse)) void {
-        self.food_wait_responses.takeAll(self.service.io, out);
-    }
-
-    /// Ordered after this endpoint's earlier edits, including capture-pending edits.
-    pub fn publishCheckpoint(self: *Client, player: format.Player) void {
-        self.checkpoint_mutex.lockUncancelable(self.service.io);
-        defer self.checkpoint_mutex.unlock(self.service.io);
-        if (self.registered_player_id != player.id) {
-            self.registered_player_id = player.id;
-            self.registered_player_ready = false;
-            self.registered_player_queued = false;
-            self.player_state_mutex.lockUncancelable(self.service.io);
-            self.player_state = null;
-            self.player_state_mutex.unlock(self.service.io);
-        }
-        if (!self.registered_player_ready and !self.registered_player_queued) {
-            // Registration precedes the first transfer and remains one ordered
-            // request through transient allocation retries. Movement may coalesce.
-            self.service.requests.tryPush(self.service.io, self.service.allocator, .{ .register_player = .{ .player = player, .client = self } }) catch return;
-            self.registered_player_queued = true;
-        }
-        self.latest_checkpoint = .{ .player = player, .after_request = self.last_operation_id };
-        if (!self.checkpoint_queued) {
-            self.service.requests.tryPush(self.service.io, self.service.allocator, .{ .checkpoint = self }) catch return;
-            self.checkpoint_queued = true;
-        }
-    }
-
-    pub fn resolveRestoredPosition(self: *Client, feet: [3]f64, body: @import("terrain_collision.zig").Body) (Io.Cancelable || StandingSpaceError)!standing_space.Position {
-        const id = self.nextRequestId();
-        self.service.requests.push(self.service.io, self.service.allocator, .{ .restore_position = .{ .client = self, .request_id = id, .feet = feet, .body = body } });
-        return self.waitStandingSpace(id);
-    }
-
-    /// Loading subscribes to changes until eviction. A new load replaces the old token.
-    pub fn requestChunks(self: *Client, column: @Vector(2, i32), z_start: i32, z_end: i32) u64 {
-        return self.requestChunksInMode(column, z_start, z_end, .blocks);
-    }
-
-    pub fn requestChunksInMode(self: *Client, column: @Vector(2, i32), z_start: i32, z_end: i32, mode: Representation) u64 {
-        return self.tryRequestChunksInMode(column, z_start, z_end, mode) catch @panic("terrain load admission exhausted");
-    }
-
-    pub fn tryRequestChunksInMode(self: *Client, column: @Vector(2, i32), z_start: i32, z_end: i32, mode: Representation) SubmitError!u64 {
-        std.debug.assert(column[0] >= 0 and column[0] < self.service.layout.size_in_chunks[0] and column[1] >= 0 and column[1] < self.service.layout.size_in_chunks[1]);
-        std.debug.assert(z_start >= 0 and z_start < z_end and z_end <= self.service.layout.size_in_chunks[2]);
-        if (self.service.is_shutting_down.load(.acquire)) return error.ServiceStopped;
-        const previous = self.service.outstanding_loads.fetchAdd(1, .acq_rel);
-        if (previous >= self.service.limits.pending_commands) {
-            _ = self.service.outstanding_loads.fetchSub(1, .release);
-            return error.Busy;
-        }
-        errdefer _ = self.service.outstanding_loads.fetchSub(1, .release);
-        const id = self.nextRequestId();
-        try self.service.requests.tryPush(self.service.io, self.service.allocator, .{ .load_chunks = .{
-            .client = self,
-            .request_id = id,
-            .column = column,
-            .z_start = z_start,
-            .z_end = z_end,
-            .mode = mode,
-            .counted = true,
-        } });
-        return id;
-    }
-
-    pub fn evictChunk(self: *Client, position: ChunkId, subscription_id: u64) void {
-        self.service.requests.push(self.service.io, self.service.allocator, .{ .evict_chunk = .{
-            .client = self,
-            .position = position,
-            .subscription_id = subscription_id,
-        } });
-    }
-
-    /// Sends only intent. Terrain commands give block subscribers an authoritative
-    /// snapshot. Extraction-zone commands acknowledge separately from layer updates.
-    /// Commands from this endpoint are processed in submission order.
-    pub const SubmitError = commands.Error || error{ServiceStopped};
-    /// Transport bound only; every constituent still uses one admission slot and
-    /// the existing authoritative validation, retry, result, and publication path.
-    pub const max_operation_batch = 64;
-    pub const BatchSubmitError = SubmitError || error{ EmptyBatch, BatchTooLarge, RequestIdExhausted };
-    pub const SubmittedOperations = struct {
-        first_request_id: u64,
-        count: usize,
-
-        pub fn requestId(self: SubmittedOperations, index: usize) u64 {
-            std.debug.assert(index < self.count);
-            return self.first_request_id + @as(u64, @intCast(index));
-        }
+fn registeredPlayerId(self: *Client) ?u64 {
+    self.checkpoint_mutex.lockUncancelable(self.service.io);
+    defer self.checkpoint_mutex.unlock(self.service.io);
+    return self.registered_player_id;
+}
+
+/// Continue a single retained route check across inspection requests.
+fn confirmFoodWaitNeighbors(inspection: *FoodWaitInspection, topology: *const warehouse_state.balance.Index, source: warehouse_state.Record, destination: warehouse_state.Record, known_generation: ?u64) bool {
+    if (source.role != .normal or destination.role != .normal or known_generation == topology.generation) return true;
+    const current = if (inspection.witness) |*retained| retained else fresh: {
+        inspection.witness = .{ .query = topology.witnesses(.fromRecord(source), .fromRecord(destination)) };
+        break :fresh &inspection.witness.?;
     };
-
-    pub fn trySubmitOperation(self: *Client, operation: BlockOperation) SubmitError!u64 {
-        operation.validate(self.service.layout);
-        const id = self.next_request_id;
-        const next = std.math.add(u64, id, 1) catch @panic("endpoint request IDs exhausted");
-        try self.enqueueOperations(&.{operation}, next);
-        return id;
+    if (current.query.query.generation != topology.generation or
+        !current.query.a.identity.eql(source.identity) or !current.query.c.identity.eql(destination.identity))
+    {
+        current.* = .{ .query = topology.witnesses(.fromRecord(source), .fromRecord(destination)) };
     }
-
-    /// Copies 1..max_operation_batch intents before returning. Enqueue admission
-    /// is all-or-nothing; execution is ordered, per-operation, and not atomic as a
-    /// batch. A failed submission changes no IDs, slots, or queued requests.
-    /// This endpoint still belongs to one producer/consumer thread.
-    pub fn trySubmitOperations(self: *Client, operations: []const BlockOperation) BatchSubmitError!SubmittedOperations {
-        if (operations.len == 0) return error.EmptyBatch;
-        if (operations.len > max_operation_batch) return error.BatchTooLarge;
-        for (operations) |operation| operation.validate(self.service.layout);
-        const first = self.next_request_id;
-        const next = std.math.add(u64, first, @intCast(operations.len)) catch return error.RequestIdExhausted;
-        try self.enqueueOperations(operations, next);
-        return .{ .first_request_id = first, .count = operations.len };
-    }
-
-    fn enqueueOperations(self: *Client, operations: []const BlockOperation, next: u64) SubmitError!void {
-        const service = self.service;
-        const queue = &service.requests;
-        queue.mutex.lockUncancelable(service.io);
-        defer queue.mutex.unlock(service.io);
-        if (queue.is_closed or service.is_shutting_down.load(.acquire)) return error.ServiceStopped;
-        // All operation reservations share this mailbox lock. Concurrent result
-        // collection only subtracts, so neither the check nor addition can wrap.
-        const used = service.outstanding_operations.load(.monotonic);
-        if (operations.len > service.limits.pending_commands -| used) return error.Busy;
-        // Complete all fallible work before reserving slots or exposing requests.
-        try queue.items.ensureUnusedCapacity(service.allocator, operations.len);
-        const external = !self.simulation and service.world_session != 0;
-        if (external) {
-            self.ensureCommandSession();
-            if (!self.command_session_ready) return error.CommandResyncRequired;
-            if (operations.len > std.math.maxInt(u64) - self.command_ledger.next_sequence) return error.CommandSequenceExhausted;
-            service.command_budget.record_limit = service.limits.pending_commands;
-            service.command_budget.byte_limit = service.limits.command_intent_bytes;
-            try self.command_ledger.reserve(service.allocator, &service.command_budget, operations.len);
+    if (current.neighbors) |neighbors| return neighbors;
+    for (0..128) |_| {
+        switch (current.query.step()) {
+            .pending => continue,
+            .done => current.neighbors = true,
+            .suppressed => current.neighbors = false,
+            .invalidated => unreachable,
         }
-        _ = service.outstanding_operations.fetchAdd(operations.len, .acq_rel);
-        for (operations, 0..) |operation, index| {
-            const request_id = self.next_request_id + @as(u64, @intCast(index));
-            const target = self.automaticTarget(operation);
-            const identity: ?commands.Identity = if (external) .{ .world_session = service.world_session, .client_session = self.client_session, .sequence = self.command_ledger.next_sequence } else null;
-            if (identity) |command| _ = self.command_ledger.admit(service.allocator, &service.command_budget, command, request_id, .{ .operation = .{ .operation = operation, .target = target } }) catch unreachable;
-            queue.items.appendAssumeCapacity(.{ .operation = .{ .client = self, .request_id = request_id, .operation = operation, .counted = true, .command = identity, .target = target } });
-        }
-        self.next_request_id = next;
-        self.last_operation_id = next - 1;
-        queue.not_empty.signal(service.io);
+        return current.neighbors.?;
     }
-    pub fn submitOperation(self: *Client, operation: BlockOperation) u64 {
-        return self.trySubmitOperation(operation) catch @panic("operation submission requires available endpoint capacity");
-    }
-
-    fn consumeSlots(self: *Client, packages: []const ResponsePackage) void {
-        for (packages) |package| for (package.responses.items) |response| if (response.operation) |operation| {
-            if (operation.counted) _ = self.service.outstanding_operations.fetchSub(1, .release);
-            if (operation.command) |identity| _ = self.acknowledgeExternalCommand(identity);
-        };
-    }
-    pub fn takePackages(self: *Client, out: *std.ArrayList(ResponsePackage)) void {
-        self.responses.takeAll(self.service.io, out);
-        self.consumeSlots(out.items);
-    }
-
-    pub fn waitPackages(self: *Client, out: *std.ArrayList(ResponsePackage)) Io.Cancelable!bool {
-        const available = try self.responses.waitAndTakeAllCancelable(self.service.io, out);
-        self.consumeSlots(out.items);
-        return available;
-    }
-
-    /// Block-only consumers can flatten packages; renderers must use takePackages.
-    pub fn takeResponses(self: *Client, out: *std.ArrayList(ChunkResponse)) void {
-        var packages: std.ArrayList(ResponsePackage) = .empty;
-        self.takePackages(&packages);
-        self.flattenPackages(&packages, out);
-    }
-
-    pub fn waitResponses(self: *Client, out: *std.ArrayList(ChunkResponse)) Io.Cancelable!bool {
-        var packages: std.ArrayList(ResponsePackage) = .empty;
-        const available = try self.waitPackages(&packages);
-        self.flattenPackages(&packages, out);
-        return available;
-    }
-
-    fn flattenPackages(self: *Client, packages: *std.ArrayList(ResponsePackage), out: *std.ArrayList(ChunkResponse)) void {
-        for (packages.items) |*package| {
-            out.appendSlice(self.service.allocator, package.responses.items) catch @panic("OOM");
-            package.responses.deinit(self.service.allocator);
-            for (package.blueprint_changes.items) |*change| change.deinit(self.service.allocator);
-            package.blueprint_changes.deinit(self.service.allocator);
-            for (package.construction_updates.items) |*update| update.deinit(self.service.allocator);
-            package.construction_updates.deinit(self.service.allocator);
-            package.warehouse_updates.deinit(self.service.allocator);
-            package.releaseRegionalJobs(self.service.allocator);
-            package.releasePublication();
-        }
-        packages.deinit(self.service.allocator);
-    }
-
-    fn append(self: *Client, response: ChunkResponse) void {
-        self.pending.responses.append(self.service.allocator, response) catch @panic("OOM");
-    }
-};
+    return false;
+}
 
 /// One warning budget for the service, retained across errors and recoveries.
 /// Recovery is reported only for an episode with a visible warning, bounding
@@ -2576,25 +1281,7 @@ pub const WorldDataService = struct {
         if (self.reader) |*reader| reader.await(self.io);
         self.requests.close(self.io);
         for (self.clients.items) |client| {
-            client.deinitRegionalObservation();
-            for (client.responses.items.items) |*package| package.deinit(self.allocator);
-            client.pending.deinit(self.allocator);
-            client.responses.deinit(self.allocator);
-            client.space_responses.deinit(self.allocator);
-            client.food_wait_responses.deinit(self.allocator);
-            client.blueprint_results.deinit(self.allocator);
-            client.warehouse_results.deinit(self.allocator);
-            client.workbench_results.deinit(self.allocator);
-            client.gatherer_results.deinit(self.allocator);
-            client.craft_results.deinit(self.allocator);
-            client.extraction_zone_results.deinit(self.allocator);
-            client.warehouse_subscriptions.deinit(self.allocator);
-            client.blueprint_save_keys.deinit(self.allocator);
-            client.subscriptions.deinit(self.allocator);
-            client.construction_subscriptions.deinit(self.allocator);
-            client.construction_definitions.deinit(self.allocator);
-            client.command_ledger.deinit(self.allocator, &self.command_budget);
-            client.deinitCommandSaveKeys();
+            client_module.deinit(client);
             self.allocator.destroy(client);
         }
         if (self.job) |job| job.deinit();
@@ -3202,7 +1889,7 @@ pub const WorldDataService = struct {
                 response.deinit(self.allocator);
                 continue;
             }
-            response.clearExtraction(self.allocator);
+            protocol.clearExtraction(response, self.allocator);
             client.pending.responses.items[retained] = response.*;
             retained += 1;
         }
@@ -4057,7 +2744,7 @@ pub const WorldDataService = struct {
                         const destination = state.warehouses.get(offer.destination) orelse continue;
                         const proof = offer.proof orelse continue;
                         const index = &state.warehouses.balance_topology;
-                        if (!inspection.confirmNeighbors(index, source, destination, proof.generation)) continue;
+                        if (!confirmFoodWaitNeighbors(inspection, index, source, destination, proof.generation)) continue;
                         offer.proof.?.generation = index.generation;
                     }
                     break :freight food_freight.inspectShortfall(&state.warehouses, &state.gatherers, state.time, offer);
@@ -4275,7 +2962,7 @@ pub const WorldDataService = struct {
                 if (source.stock == 0 or source.material != job.route.material or source.next_warehouse_dispatch_ms > state.time.milliseconds or
                     !destination.canAdd(1) or !warehouse_state.balance.eligiblePair(warehouses.world_size[0], .fromRecord(source), .fromRecord(destination))) return false;
                 if (source.role != .normal or destination.role != .normal) return destination.demand() != 0;
-                if (!inspection.confirmNeighbors(&warehouses.balance_topology, source, destination, job.topology)) return false;
+                if (!confirmFoodWaitNeighbors(inspection, &warehouses.balance_topology, source, destination, job.topology)) return false;
                 _ = warehouses.normalHaulDecision(source, destination, true) catch return false;
                 return true;
             },
@@ -4819,7 +3506,7 @@ pub const WorldDataService = struct {
         };
         self.settleHandCraft(request.payload.player_id);
         var result: hand_crafting.Result = .{ .request_id = request.request_id, .command = request.command, .status = .rejected, .rejection = .invalid_actor };
-        if (request.client.registeredPlayerId() == request.payload.player_id) if (self.players.getPtr(request.payload.player_id)) |player| transition: {
+        if (registeredPlayerId(request.client) == request.payload.player_id) if (self.players.getPtr(request.payload.player_id)) |player| transition: {
             switch (request.payload.action) {
                 .start => |start| {
                     if (start.inventory_revision != player.inventory_revision or player.inventory != @as(?u8, @backingInt(start.recipe.input()))) {
@@ -4872,7 +3559,7 @@ pub const WorldDataService = struct {
             result.status = .success;
             result.rejection = null;
         };
-        if (request.client.registeredPlayerId() == request.payload.player_id) if (self.players.get(request.payload.player_id)) |player| {
+        if (registeredPlayerId(request.client) == request.payload.player_id) if (self.players.get(request.payload.player_id)) |player| {
             result.state = self.playerStateAt(player);
         };
         self.completeExternal(request.client, request.command, .{ .hand_craft = result });
@@ -5207,7 +3894,7 @@ pub const WorldDataService = struct {
                     else
                         false);
                 const invalid_owner = if (edit.operation.player) |actor|
-                    uses_food and edit.client.registeredPlayerId() != actor.id
+                    uses_food and registeredPlayerId(edit.client) != actor.id
                 else
                     false;
                 const expiry_failed = self.foodExpiryRequestGate(request) == .failed;
@@ -5660,7 +4347,7 @@ pub const WorldDataService = struct {
     fn prepareGathererPublication(self: *WorldDataService, client: *Client) !void {
         const state = &self.worker_state.gatherers;
         for (client.pending.responses.items) |*response| {
-            if (response.gatherer_revision != self.gatherer_revision) response.clearGatherers(self.allocator);
+            if (response.gatherer_revision != self.gatherer_revision) protocol.clearGatherers(response, self.allocator);
         }
         var subscriptions = client.subscriptions.iterator();
         while (subscriptions.next()) |entry| {
@@ -5801,7 +4488,7 @@ pub const WorldDataService = struct {
         } else if (result.status == .success and edit.payload.action == .unregister) {
             result.retired = identity;
         }
-        if (edit.payload.actor.player_id) |id| if (edit.client.registeredPlayerId() == id) if (self.players.get(id)) |player| {
+        if (edit.payload.actor.player_id) |id| if (registeredPlayerId(edit.client) == id) if (self.players.get(id)) |player| {
             result.player_inventory = playerInventory(player);
         };
         self.completeExternal(edit.client, edit.command, .{ .gatherer = result });
@@ -5823,7 +4510,7 @@ pub const WorldDataService = struct {
         if (!std.mem.eql(u32, &target.aim_cell, &record.position)) return error.InvalidTarget;
         if (!self.warehouseCellInReach(actor.viewpoint, record.position)) return error.OutOfReach;
         if (actor.player_id) |id| {
-            if (edit.client.registeredPlayerId() != id or !self.players.contains(id)) return error.InvalidActor;
+            if (registeredPlayerId(edit.client) != id or !self.players.contains(id)) return error.InvalidActor;
             self.settleHandCraft(id);
         } else {
             if (action == .take or actor.inventory_revision != null) return error.InvalidActor;
@@ -5903,7 +4590,7 @@ pub const WorldDataService = struct {
         } else if (self.worker_state.workbenches.activeEntry(self.world_session, identity)) |entry| {
             result.workbench = self.workbenchSnapshot(entry.record);
         }
-        if (edit.payload.actor.player_id) |id| if (edit.client.registeredPlayerId() == id) if (self.players.get(id)) |player| {
+        if (edit.payload.actor.player_id) |id| if (registeredPlayerId(edit.client) == id) if (self.players.get(id)) |player| {
             result.player_inventory = playerInventory(player);
         };
         self.completeExternal(edit.client, edit.command, .{ .workbench = result });
@@ -5922,7 +4609,7 @@ pub const WorldDataService = struct {
         const target = action.target();
         const entry = try self.activeWorkbench(target.identity);
         const player = if (actor.player_id) |id| blk: {
-            if (edit.client.registeredPlayerId() != id) return error.InvalidActor;
+            if (registeredPlayerId(edit.client) != id) return error.InvalidActor;
             break :blk self.players.getPtr(id) orelse return error.InvalidActor;
         } else null;
         if (player == null and (actor.inventory_revision != null or action == .work_one_batch)) return error.InvalidActor;
@@ -6590,7 +5277,7 @@ pub const WorldDataService = struct {
                 result.warehouse = self.projectWarehouseFoodAtCurrentTime(record);
             };
         }
-        if (edit.payload.actor.player_id) |id| if (edit.client.registeredPlayerId() == id) if (self.players.get(id)) |player| {
+        if (edit.payload.actor.player_id) |id| if (registeredPlayerId(edit.client) == id) if (self.players.get(id)) |player| {
             result.player_inventory = playerInventory(player);
         };
         if (result.status == .success) self.lifecycle.unsaved_work = true;
@@ -6713,7 +5400,7 @@ pub const WorldDataService = struct {
         const state = &self.worker_state.warehouses;
         var result: warehouse_commands.Result = .{ .request_id = edit.request_id, .command = edit.command, .status = .success };
         if (payload.actor.player_id) |id| {
-            if (edit.client.registeredPlayerId() != id or !self.players.contains(id)) return error.InvalidActor;
+            if (registeredPlayerId(edit.client) != id or !self.players.contains(id)) return error.InvalidActor;
         }
         if (payload.action == .register) {
             const candidate = geometry orelse return error.InvalidGeometry;
@@ -6890,19 +5577,9 @@ pub const WorldDataService = struct {
         retained = true;
     }
 
-    fn warehouseControlCounter(self: *WorldDataService, kind: std.meta.Tag(Request)) *std.atomic.Value(usize) {
-        return switch (kind) {
-            .warehouse_subscribe => &self.outstanding_warehouse_subscriptions,
-            // Resync stays transient, independently of retained subscriptions.
-            .warehouse_resync => &self.outstanding_construction_controls,
-            .warehouse_unsubscribe => &self.outstanding_warehouse_unsubscribes,
-            else => unreachable,
-        };
-    }
-
     fn releaseWarehouseControl(self: *WorldDataService, control: WarehouseControl, kind: std.meta.Tag(Request)) void {
         if (!control.counted) return;
-        const outstanding = self.warehouseControlCounter(kind);
+        const outstanding = client_module.warehouseControlCounter(self, kind);
         const previous = outstanding.fetchSub(1, .release);
         std.debug.assert(previous != 0);
     }
@@ -6993,7 +5670,7 @@ pub const WorldDataService = struct {
                         (value.material == .food_crate and self.worker_state.warehouses.nextFoodArrival(value.identity, self.worker_state.time.milliseconds) != null)) continue;
                     if (resolved_sequence == null) resolved_sequence = self.evaluatedCommandPrefix(client);
                     var snapshot: warehouse_stream.Snapshot = .{ .identity = value.identity, .record = self.projectWarehouseFoodAtCurrentTime(value), .subscription_id = known.token, .resolved_sequence = resolved_sequence.? };
-                    if (client.registeredPlayerId()) |id| if (self.players.get(id)) |player| {
+                    if (registeredPlayerId(client)) |id| if (self.players.get(id)) |player| {
                         snapshot.player_inventory = playerInventory(player);
                     };
                     try self.queueWarehouseUpdate(client, .{ .snapshot = snapshot });
@@ -9961,7 +8638,7 @@ pub const WorldDataService = struct {
         const state = &self.worker_state.blueprints;
         if (!self.players.contains(save.owner)) return error.UnknownPlayer;
         const definition = save.candidate.definition;
-        const key: Client.BlueprintSaveKey = .{ .explicit = save.idempotency_key != null, .value = save.idempotency_key orelse save.request_id, .client_session = if (save.command) |command| command.client_session else 0 };
+        const key: client_module.BlueprintSaveKey = .{ .explicit = save.idempotency_key != null, .value = save.idempotency_key orelse save.request_id, .client_session = if (save.command) |command| command.client_session else 0 };
         if (save.client.blueprint_save_keys.get(key)) |existing_id| {
             const existing = state.definitions.get(existing_id) orelse return error.ConflictingBlueprintSave;
             if (existing.owner != save.owner or !std.mem.eql(u8, existing.name, save.name) or
@@ -13306,7 +11983,7 @@ pub const WorldDataService = struct {
         if (!@import("block_targeting.zig").withinReach(self.layout, payload.viewpoint, payload.action.hit())) return error.OutOfReach;
         if (payload.action == .plant or payload.action == .uproot) {
             const actor = payload.player orelse return error.InventoryMismatch;
-            if (edit.client.registeredPlayerId() != actor.id) return error.InventoryMismatch;
+            if (registeredPlayerId(edit.client) != actor.id) return error.InventoryMismatch;
             const player: tree_edits.Player = .{ .id = actor.id, .inventory_revision = actor.inventory_revision };
             switch (payload.action) {
                 .plant => |root| switch (try self.tryPlantTree(.{ root[0], root[1], root[2] }, player)) {
@@ -13325,7 +12002,7 @@ pub const WorldDataService = struct {
             return if (payload.action == .uproot) .sapling else null;
         }
         const player = if (payload.player) |actor| player: {
-            if (edit.client.registeredPlayerId() != actor.id) return error.InventoryMismatch;
+            if (registeredPlayerId(edit.client) != actor.id) return error.InventoryMismatch;
             self.settleHandCraft(actor.id);
             const hand = self.players.getPtr(actor.id) orelse return error.InventoryMismatch;
             if (hand.inventory != null or hand.inventory_revision != actor.inventory_revision) return error.InventoryMismatch;
@@ -13335,7 +12012,7 @@ pub const WorldDataService = struct {
             .plant, .uproot => unreachable,
             .fell => |target| fell: {
                 if (payload.body_position) |body| {
-                    if (edit.client.registeredPlayerId() != body.player_id or !self.players.contains(body.player_id)) return error.InventoryMismatch;
+                    if (registeredPlayerId(edit.client) != body.player_id or !self.players.contains(body.player_id)) return error.InventoryMismatch;
                 }
                 _ = try self.fellTree(target, payload.body_position, null, null);
                 break :fell null;
@@ -13400,7 +12077,7 @@ pub const WorldDataService = struct {
             };
         }
         self.read_discovered = false;
-        if (edit.payload.player) |actor| if (edit.client.registeredPlayerId() == actor.id) {
+        if (edit.payload.player) |actor| if (registeredPlayerId(edit.client) == actor.id) {
             if (self.players.get(actor.id)) |player| reply.player_inventory = playerInventory(player);
         };
         self.completeExternal(edit.client, edit.command, .{ .tree_action = .{
@@ -17056,110 +15733,6 @@ fn deinitResponses(responses: *std.ArrayList(ChunkResponse)) void {
     responses.deinit(std.testing.allocator);
 }
 
-fn pushNumbers(mailbox: *Mailbox(u32), io: Io, first: u32, count: u32) void {
-    for (first..first + count) |number| {
-        mailbox.push(io, std.testing.allocator, @intCast(number));
-    }
-}
-
-fn waitUntilClosed(mailbox: *Mailbox(u32), io: Io) bool {
-    var out: std.ArrayList(u32) = .empty;
-    defer out.deinit(std.testing.allocator);
-    return mailbox.waitAndTakeAll(io, &out);
-}
-
-test "mailbox gives out items in push order without waiting" {
-    const io = std.testing.io;
-    var mailbox: Mailbox(u32) = .{};
-    defer mailbox.deinit(std.testing.allocator);
-
-    var out: std.ArrayList(u32) = .empty;
-    defer out.deinit(std.testing.allocator);
-
-    mailbox.takeAll(io, &out);
-    try std.testing.expectEqual(0, out.items.len);
-
-    mailbox.push(io, std.testing.allocator, 1);
-    mailbox.push(io, std.testing.allocator, 2);
-    mailbox.push(io, std.testing.allocator, 3);
-    mailbox.takeAll(io, &out);
-    try std.testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, out.items);
-
-    out.clearRetainingCapacity();
-    mailbox.takeAll(io, &out);
-    try std.testing.expectEqual(0, out.items.len);
-}
-
-test "closed mailbox gives out the remaining items before reporting that it's closed" {
-    const io = std.testing.io;
-    var mailbox: Mailbox(u32) = .{};
-    defer mailbox.deinit(std.testing.allocator);
-
-    var out: std.ArrayList(u32) = .empty;
-    defer out.deinit(std.testing.allocator);
-
-    mailbox.push(io, std.testing.allocator, 1);
-    mailbox.push(io, std.testing.allocator, 2);
-    mailbox.close(io);
-
-    try std.testing.expect(mailbox.waitAndTakeAll(io, &out));
-    try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, out.items);
-
-    out.clearRetainingCapacity();
-    try std.testing.expect(!mailbox.waitAndTakeAll(io, &out));
-    try std.testing.expectEqual(0, out.items.len);
-}
-
-test "closing an empty mailbox releases the waiting consumer" {
-    const io = std.testing.io;
-    var mailbox: Mailbox(u32) = .{};
-    defer mailbox.deinit(std.testing.allocator);
-
-    var consumer = try io.concurrent(waitUntilClosed, .{ &mailbox, io });
-    mailbox.close(io);
-    try std.testing.expect(!consumer.await(io));
-}
-
-test "items pushed by concurrent producers are received exactly once and in order per producer" {
-    const io = std.testing.io;
-    const producer_count = 4;
-    const items_per_producer = 1000;
-
-    var mailbox: Mailbox(u32) = .{};
-    defer mailbox.deinit(std.testing.allocator);
-
-    var producers: Io.Group = .init;
-    defer producers.cancel(io);
-    for (0..producer_count) |producer| {
-        try producers.concurrent(io, pushNumbers, .{ &mailbox, io, @intCast(producer * items_per_producer), items_per_producer });
-    }
-
-    var next_numbers: [producer_count]u32 = undefined;
-    for (&next_numbers, 0..) |*next_number, producer| {
-        next_number.* = @intCast(producer * items_per_producer);
-    }
-
-    var batch: std.ArrayList(u32) = .empty;
-    defer batch.deinit(std.testing.allocator);
-
-    var received_count: usize = 0;
-    while (received_count < producer_count * items_per_producer) {
-        try std.testing.expect(mailbox.waitAndTakeAll(io, &batch));
-        for (batch.items) |number| {
-            try std.testing.expect(number < producer_count * items_per_producer);
-            const producer = number / items_per_producer;
-            try std.testing.expectEqual(next_numbers[producer], number);
-            next_numbers[producer] += 1;
-        }
-        received_count += batch.items.len;
-        batch.clearRetainingCapacity();
-    }
-    try producers.await(io);
-
-    mailbox.close(io);
-    try std.testing.expect(!mailbox.waitAndTakeAll(io, &batch));
-}
-
 test "loaded chunks match generation and subscribe with the load token" {
     const generator = WorldGenerator{ .terrain = .{ .seed = 12345 } };
     const service = try WorldDataService.create(std.testing.io, std.testing.allocator, &test_layout, generator);
@@ -17587,7 +16160,7 @@ test "worker coalesces boundary surfaces while preserving all operation acknowle
         .{ .block = .{ 2 * CHUNK_SIZE + 8, 2 * CHUNK_SIZE + 8, 3 * CHUNK_SIZE + 8 }, .action = .remove },
     };
     for (operations) |operation| service.requests.items.append(allocator, .{
-        .operation = .{ .client = client, .request_id = client.nextRequestId(), .operation = operation },
+        .operation = .{ .client = client, .request_id = client_module.nextRequestId(client), .operation = operation },
     }) catch @panic("OOM");
     service.requests.not_empty.signal(service.io);
     service.requests.mutex.unlock(service.io);
@@ -17692,7 +16265,7 @@ test "block subscriptions receive coalesced neighbor masks with surface updates 
     for (8..10) |y| {
         service.requests.items.append(allocator, .{ .operation = .{
             .client = client,
-            .request_id = client.nextRequestId(),
+            .request_id = client_module.nextRequestId(client),
             .operation = .{ .block = .{ WORLD_SIZE[0] * CHUNK_SIZE - 1, 2 * CHUNK_SIZE + @as(u32, @intCast(y)), 3 * CHUNK_SIZE + 8 }, .action = .remove },
         } }) catch @panic("OOM");
     }
@@ -18283,6 +16856,10 @@ test "refilling an underground hole keeps bare soil without a growth deadline un
         try std.testing.expectEqual(rules.BlockType.dirt, readStateBlock(&state, block));
         try std.testing.expectEqual(@as(usize, 0), filled.chunk.metadata.timed.events.items.len);
     }
+}
+
+test {
+    _ = @import("world_service_mailbox.zig");
 }
 
 test {
@@ -25207,7 +23784,7 @@ fn deinitConstructionTestState(service: *WorldDataService) void {
 }
 
 fn deinitConstructionTestClient(client: *Client) void {
-    client.deinitRegionalObservation();
+    client_module.deinitRegionalObservation(client);
     client.construction_subscriptions.deinit(client.service.allocator);
     client.construction_definitions.deinit(client.service.allocator);
 }
@@ -25239,13 +23816,13 @@ const BlueprintSaveFixture = struct {
         self.client.pending.deinit(a);
         deinitConstructionTestClient(&self.client);
         for (self.client.responses.items.items) |*package| package.deinit(a);
-        self.client.deinitRegionalObservation();
+        client_module.deinitRegionalObservation(&self.client);
         self.client.responses.deinit(a);
         self.client.blueprint_results.deinit(a);
         self.client.extraction_zone_results.deinit(a);
         self.client.blueprint_save_keys.deinit(a);
         self.client.command_ledger.deinit(a, &self.service.command_budget);
-        self.client.deinitCommandSaveKeys();
+        client_module.deinitCommandSaveKeys(&self.client);
         self.client.subscriptions.deinit(a);
         self.service.clients.deinit(a);
         self.service.players.deinit(a);
@@ -28046,7 +26623,7 @@ const ConstructionTransportFixture = struct {
         for (&self.clients) |*client| {
             client.pending.deinit(a);
             for (client.responses.items.items) |*package| package.deinit(a);
-            client.deinitRegionalObservation();
+            client_module.deinitRegionalObservation(client);
             client.responses.deinit(a);
             client.blueprint_results.deinit(a);
             client.blueprint_save_keys.deinit(a);
@@ -28054,7 +26631,7 @@ const ConstructionTransportFixture = struct {
             client.construction_subscriptions.deinit(a);
             client.construction_definitions.deinit(a);
             client.command_ledger.deinit(a, &self.service.command_budget);
-            client.deinitCommandSaveKeys();
+            client_module.deinitCommandSaveKeys(client);
         }
         self.service.clients.deinit(a);
         self.service.construction_publications.deinit(a);
@@ -29003,7 +27580,7 @@ test "interleaved fulfillment across 128 sites keeps bounded support work and co
     defer client.pending.deinit(a);
     defer deinitConstructionTestClient(&client);
     defer client.subscriptions.deinit(a);
-    defer client.deinitRegionalObservation();
+    defer client_module.deinitRegionalObservation(client);
     defer client.responses.deinit(a);
     try service.clients.append(a, &client);
     service.worker_state.persistence_service = &service;
@@ -29161,7 +27738,7 @@ const BlueprintRoadThroughputTest = struct {
         var client: Client = .{ .service = &service };
         defer client.pending.deinit(a);
         defer deinitConstructionTestClient(&client);
-        defer client.deinitRegionalObservation();
+        defer client_module.deinitRegionalObservation(client);
         defer client.responses.deinit(a);
         var npc: Client = .{ .service = &service, .simulation = true };
         defer npc.pending.deinit(a);
@@ -33953,7 +32530,7 @@ const WarehouseAuthorityFixture = struct {
         }
         self.client.pending.deinit(a);
         for (self.client.responses.items.items) |*package| package.deinit(a);
-        self.client.deinitRegionalObservation();
+        client_module.deinitRegionalObservation(&self.client);
         self.client.responses.deinit(a);
         self.client.subscriptions.deinit(a);
         self.client.warehouse_results.deinit(a);
@@ -35866,7 +34443,7 @@ test "extraction far surfaces coalesce ten removals and expose either owner acro
         for (0..10) |offset| {
             service.processAdmitted(.{ .operation = .{
                 .client = &fixture.client,
-                .request_id = fixture.client.nextRequestId(),
+                .request_id = client_module.nextRequestId(&fixture.client),
                 .operation = .{ .block = .{ x, first_y + @as(u32, @intCast(offset)), z }, .action = .remove },
             } });
         }
