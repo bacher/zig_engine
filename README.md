@@ -25,6 +25,7 @@ zig build test-direct-workbench # Check direct route geometry, discovery and all
 zig build test-world-service -Dtest-filter='direct workbench' # Exercise direct inputs and save recovery
 zig build test-world-service -Dtest-filter='direct construction' # Exercise direct builders and site order
 zig build bench-direct-workload -Doptimize=ReleaseFast # Measure direct delivery, warehouse competition and idle scheduling
+zig build bench-tree-workload -Doptimize=ReleaseFast # Measure forest simulation, food contention and save/reload
 zig build test-quarry-supply # Run whole-quarry supply geometry and live destination selection tests
 zig build test-quarry-scheduler # Run bounded opportunity matching and fairness tests
 zig build test-construction-scheduler # Check warehouse matching and construction work scheduling
@@ -64,7 +65,7 @@ The subsystem documents describe the current implementation, extracted from exis
 | [Simulation open questions](docs/simulation-open-questions.md) | Resolved warehouse contracts, remaining simulation decisions, and feature-specific follow-ups. |
 | [Blueprint specification](specs/features/blueprints.md) | Capture/application, isolated and composed validation, five-neighbor assembly, and the 100×100×32 workload; see [implementation validation](docs/blueprints-validation.md). |
 | [Extraction zone specification](specs/features/resource-extraction-zones.md) | Quarry designation, automatic delivery, manual mining, streaming, and persistence. |
-| [Tree lifecycle specification](specs/features/tree-lifecycle.md) | Natural trees, planting, player felling, one-time NPC cutting orders and automatic log pickup. [Validation](docs/validation/tree-lifecycle.md) |
+| [Tree lifecycle specification](specs/features/tree-lifecycle.md) | Natural trees, planting, player felling, one-time NPC cutting orders and automatic log pickup. [Validation](docs/validation/tree-lifecycle.md) · [Workload benchmark](docs/validation/tree-workload.md) |
 | [Warehouse specification](specs/features/warehouses.md) | Pallet-storage behavior, implementation contracts, acceptance criteria, rendering choices and remaining validation. |
 | [Food specification](specs/features/food.md) | Gatherers, perishable stock, local NPC payment and food freight. See the [acceptance evidence](docs/validation/food.md) and [workload measurements](docs/food-workloads.md). |
 | [Direct workbench deliveries](specs/features/direct-workbench-deliveries.md) | Workbench output deliveries to nearby benches and construction sites, with warehouse fallback. [Acceptance evidence](docs/validation/direct-workbench-deliveries.md) · [Workload measurements](docs/validation/direct-delivery-workloads.md) |

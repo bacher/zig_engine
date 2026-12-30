@@ -48,6 +48,10 @@ supplement the committed regression tests.
 
 ## Forest generation workload
 
+The [forest authority benchmark](tree-workload.md) reproduces the matched save
+and reload with the current generator and format, the forest simulation with
+and without an observer, and the order subdivision and food contention cases.
+
 Seed 12345, three rounds, beaches disabled, using the same 16 XY columns for the
 generator comparison. Column time sums cold column initialization. Snapshot time
 sums chunk and surface extraction. Tree memory is retained descriptor storage,

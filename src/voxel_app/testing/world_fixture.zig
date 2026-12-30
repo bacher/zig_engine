@@ -1,4 +1,4 @@
-//! A flat persistent test world with a caller-controlled clock.
+//! A persistent test world with a caller-controlled clock.
 const std = @import("std");
 const service_module = @import("../world_data_service.zig");
 const WorldDataService = service_module.WorldDataService;
@@ -7,6 +7,7 @@ const persistence = service_module.persistence;
 const format = @import("../persistence/format.zig");
 const storage = @import("../persistence/storage.zig");
 const world = @import("../world.zig");
+const WorldGenerator = @import("../world_generator.zig").WorldGenerator;
 const WorldLayout = @import("engine").WorldLayout;
 const world_clock = service_module.world_clock;
 const zone_commands = service_module.extraction_zone_commands;
@@ -26,6 +27,7 @@ pub const PersistenceFixture = struct {
         players: []const format.Player = &.{},
         time: world_clock.Time = .{},
         dimensions: [3]u32 = .{ 4, 4, 4 },
+        generator: WorldGenerator = .flat,
     };
 
     /// The store and service borrow pointers into this fixture. Keep its
@@ -35,6 +37,7 @@ pub const PersistenceFixture = struct {
     store: storage.Store = undefined,
     service: *WorldDataService = undefined,
     layout: WorldLayout,
+    generator: WorldGenerator,
     scheduling: service_module.Testing.Scheduling,
     food: service_module.Testing.Food,
     state: enum { closed, stopped, running } = .closed,
@@ -51,6 +54,7 @@ pub const PersistenceFixture = struct {
             .directory = directory,
             .path = path,
             .layout = layout,
+            .generator = options.generator,
             .scheduling = options.scheduling,
             .food = options.food,
         };
@@ -58,11 +62,21 @@ pub const PersistenceFixture = struct {
 
         var uuid: format.Uuid = undefined;
         try io.randomSecure(&uuid);
+        const natural_settings = if (options.generator == .natural)
+            format.encodeNaturalSettings(options.generator.natural.settings)
+        else
+            undefined;
+        const seed, const settings: []const u8 = switch (options.generator) {
+            .flat => .{ 0, &format.flat_settings },
+            .flat_seeded => |seed| .{ seed, &format.flat_settings },
+            .natural => |natural| .{ natural.seed, &natural_settings },
+            .terrain => return error.UnsupportedGenerator,
+        };
         const descriptor = try format.encodeDescriptor(allocator, .{
             .dimensions = options.dimensions,
             .generator_id = format.generator_id,
-            .seed = 0,
-            .settings = &format.flat_settings,
+            .seed = seed,
+            .settings = settings,
         });
         defer allocator.free(descriptor);
         const global = format.encodeGlobal(options.time);
@@ -102,14 +116,14 @@ pub const PersistenceFixture = struct {
 
     pub fn start(self: *PersistenceFixture, limits: persistence.Limits) !void {
         std.debug.assert(self.state == .stopped);
-        self.service = try service_module.Testing.createPersistent(io, allocator, &self.layout, &self.store, limits, self.scheduling, self.food);
+        self.service = try service_module.Testing.createPersistent(io, allocator, &self.layout, self.generator, &self.store, limits, self.scheduling, self.food);
         self.state = .running;
     }
 
     /// Let tests of a particular constructor restart on the same store.
     pub fn startUsing(self: *PersistenceFixture, limits: persistence.Limits, comptime create: anytype) !void {
         std.debug.assert(self.state == .stopped);
-        self.service = try create(io, allocator, &self.layout, .flat, &self.store, limits);
+        self.service = try create(io, allocator, &self.layout, self.generator, &self.store, limits);
         self.state = .running;
     }
 

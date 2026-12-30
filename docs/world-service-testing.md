@@ -2,9 +2,10 @@
 
 Use [PersistenceFixture](../src/voxel_app/testing/world_fixture.zig) for
 headless scenarios that exercise the authority and its disk store. The fixture
-creates a flat world and uses a controlled clock. Set `.dimensions`, `.players`
-and `.time` to seed the layout, player records and initial world time. Advance
-time through `fixture.service.advanceTo` or `advanceBy`.
+uses a controlled clock and defaults to a flat world. Set `.dimensions`,
+`.players` and `.time` to seed the layout, player records and initial world
+time. Set `.generator` to choose a seeded flat or natural world. Advance time
+through `fixture.service.advanceTo` or `advanceBy`.
 
 The defaults preserve the legacy logistics tests. Manual scheduling suppresses
 automatic quarry, construction, warehouse haul and log pile admissions while
@@ -42,7 +43,7 @@ test "placed terrain survives the save cut" {
 `save` waits for a successful ordinary save. Use `waitSave` with the returned
 intent ID to inspect failures or exercise final-save fencing. `reopen` shuts down
 the authority, recovers the disk store and starts a fresh service with the
-fixture's original scheduling and food options and default service limits. Use
+fixture's original generator, scheduling and food options and default service limits. Use
 `reopenWithLimits` for other limits. Create new clients after reopen.
 
 Use `stop` and `start` to install I/O faults on the open store between worker

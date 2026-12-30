@@ -1730,6 +1730,7 @@ pub const WorldDataService = struct {
     tree_cut_retry_error: ?anyerror = null,
     tree_cut_terminal_error: ?anyerror = null,
     test_tree_growth_attempts: if (@import("builtin").is_test) u64 else void = if (@import("builtin").is_test) 0 else {},
+    test_tree_cut_peak_batch: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
     test_tree_growth_reads: if (@import("builtin").is_test) u64 else void = if (@import("builtin").is_test) 0 else {},
     test_tree_read_fault: if (@import("builtin").is_test) std.atomic.Value(?*TreeReadFault) else void = if (@import("builtin").is_test) .init(null) else {},
     quarry_opportunities: quarry_scheduler.Scheduler = .{},
@@ -13006,6 +13007,10 @@ pub const WorldDataService = struct {
             self.blocked_dependency_error = null;
             self.terminal_read_failure = false;
         }
+        var committed: usize = 0;
+        defer if (@import("builtin").is_test) {
+            self.test_tree_cut_peak_batch = @max(self.test_tree_cut_peak_batch, committed);
+        };
         for (0..tree_cut_completion_budget) |_| {
             const paid = self.dueTreeCut() orelse break;
             self.clock_mutex.lockUncancelable(self.io);
@@ -13043,6 +13048,7 @@ pub const WorldDataService = struct {
                 if (retry != null) self.scheduleWatchdog();
                 continue;
             };
+            if (@import("builtin").is_test) committed += 1;
             if (self.tree_cut_pressure_owner) |owner| {
                 if (std.meta.eql(owner.cut, paid.ref)) self.tree_cut_pressure_owner = null;
             }
@@ -18990,16 +18996,7 @@ const TreeCutDiscoveryTest = struct {
         return reply;
     }
 
-    fn seedTree(service: *WorldDataService, record: tree_ownership.Record) !void {
-        const state = &service.worker_state;
-        try WorkbenchTest.raw(state, record.supportCell().?, .{ .put = .dirt });
-        try TreeFellingTest.addTree(state, record);
-        var buffer: [tree_ownership.max_intersecting_chunks]ChunkId = undefined;
-        for (tree_ownership.intersectingChunks(record.descriptor, service.layout, &buffer)) |id| {
-            state.modified_chunks.getPtr(id).?.chunk_revision += 1;
-        }
-        service.lifecycle.unsaved_work = true;
-    }
+    const seedTree = Testing.seedTree;
 
     const FixtureCall = struct {
         check: union(enum) {
@@ -19518,7 +19515,7 @@ const LumberjackTest = struct {
 
     action: union(enum) {
         seed: []const tree_ownership.Record,
-        warehouse: struct { cell: [3]u32, width: u8 = 1, material: rules.BlockType = .food_crate, stock: u32 = 0 },
+        warehouse: Testing.WarehouseSetup,
         deposit: struct { id: u64, stock: u32 },
         sample: struct { order: tree_cut_orders.Id, payer: u64 = 1 },
         fell: tree_ownership.Record,
@@ -19527,9 +19524,7 @@ const LumberjackTest = struct {
     },
     result: anyerror!Snapshot = error.TestLumberjackNotExecuted,
 
-    fn adult(root: [3]u32, shape: tree_shapes.ShapeId) tree_ownership.Record {
-        return .generated(.{ .root = root, .variant = .{ .shape_id = shape, .quarter_turns = 0 } });
-    }
+    const adult = Testing.adultTree;
 
     fn init() !*PersistenceFixture {
         return PersistenceFixture.init(.{ .scheduling = .automatic, .food = .local_payment, .players = &.{player} });
@@ -19552,14 +19547,7 @@ const LumberjackTest = struct {
         try std.testing.expectEqual(.success, result.status);
     }
 
-    fn deposit(service: *WorldDataService, payer: warehouse_state.Identity, total: u32) !void {
-        var remaining = total;
-        while (remaining != 0) {
-            const units = @min(remaining, food_items.units_per_crate);
-            try LocalWorkerFoodTest.deposit(service, payer, units);
-            remaining -= units;
-        }
-    }
+    const deposit = Testing.depositFood;
 
     fn run(self: *@This(), service: *WorldDataService) !Snapshot {
         const state = &service.worker_state;
@@ -19575,23 +19563,7 @@ const LumberjackTest = struct {
         switch (self.action) {
             .seed => |trees| for (trees) |tree| try T.seedTree(service, tree),
             .support => |cell| try WorkbenchTest.raw(state, cell, .{ .put = .dirt }),
-            .warehouse => |setup| {
-                for (0..setup.width) |offset| {
-                    const cell: [3]u32 = .{ setup.cell[0] + @as(u32, @intCast(offset)), setup.cell[1], setup.cell[2] };
-                    try WorkbenchTest.raw(state, .{ cell[0], cell[1], cell[2] - 1 }, .{ .put = .stone });
-                    try QuarryWorkloadBenchmark.pallet(service, cell);
-                }
-                var reader: ReadContext = .{ .state = state, .allocator = service.allocator };
-                defer reader.deinit();
-                const geometry = try service.currentWarehouseCandidate(&reader, setup.cell);
-                var client: Client = .{ .service = service };
-                const result = try service.tryWarehouseAction(.{ .client = &client, .request_id = 0, .payload = .{
-                    .actor = .{ .viewpoint = QuarryJobAuthorityTest.view(service.layout, setup.cell) },
-                    .action = .{ .register = .{ .aim_cell = setup.cell, .material = setup.material } },
-                } }, geometry);
-                try deposit(service, result.warehouse.?.identity, setup.stock);
-                service.lifecycle.unsaved_work = true;
-            },
+            .warehouse => |setup| _ = try Testing.seedWarehouse(service, setup),
             .deposit => |input| try deposit(service, state.warehouses.records.get(input.id).?.identity, input.stock),
             .sample => |query| {
                 if (state.warehouses.records.get(query.payer)) |payer| sample.stock = LocalWorkerFoodTest.stock(service, payer.identity);
@@ -36171,8 +36143,8 @@ pub const Testing = if (@import("builtin").is_test) struct {
     pub const Scheduling = enum { manual, automatic };
     pub const Food = enum { logistics_fixture, local_payment };
 
-    pub fn createPersistent(io: Io, allocator: std.mem.Allocator, layout: *const WorldLayout, store: *storage.Store, limits: persistence.Limits, scheduling: Scheduling, food: Food) !*WorldDataService {
-        return WorldDataService.createConfigured(io, allocator, layout, .flat, store, limits, .controlled, switch (scheduling) {
+    pub fn createPersistent(io: Io, allocator: std.mem.Allocator, layout: *const WorldLayout, generator: WorldGenerator, store: *storage.Store, limits: persistence.Limits, scheduling: Scheduling, food: Food) !*WorldDataService {
+        return WorldDataService.createConfigured(io, allocator, layout, generator, store, limits, .controlled, switch (scheduling) {
             .manual => .manual_fixture,
             .automatic => .automatic,
         }, food == .logistics_fixture);
@@ -36184,6 +36156,79 @@ pub const Testing = if (@import("builtin").is_test) struct {
         std.debug.assert(previous == null);
         service.requests.push(service.io, service.allocator, .watchdog);
         call.done.waitUncancelable(service.io);
+    }
+
+    pub const RegionalObserver = RegionalJobTest;
+    pub const giveSapling = TreeGrowthTransactionTest.giveSapling;
+    pub const seedBlock = WorkbenchTest.raw;
+    pub const admitClock = WorldDataService.admitPendingClock;
+    pub const tree_cut_batch_budget = WorldDataService.tree_cut_completion_budget;
+
+    pub fn adultTree(root: [3]u32, shape: tree_shapes.ShapeId) tree_ownership.Record {
+        return .generated(.{ .root = root, .variant = .{ .shape_id = shape, .quarter_turns = 0 } });
+    }
+
+    pub fn seedTree(service: *WorldDataService, record: tree_ownership.Record) !void {
+        const state = &service.worker_state;
+        try seedBlock(state, record.supportCell().?, .{ .put = .dirt });
+        try TreeFellingTest.addTree(state, record);
+        var buffer: [tree_ownership.max_intersecting_chunks]ChunkId = undefined;
+        for (tree_ownership.intersectingChunks(record.descriptor, service.layout, &buffer)) |id| {
+            state.modified_chunks.getPtr(id).?.chunk_revision += 1;
+        }
+        service.lifecycle.unsaved_work = true;
+    }
+
+    pub const WarehouseSetup = struct {
+        cell: [3]u32,
+        width: u8 = 1,
+        material: rules.BlockType = .food_crate,
+        stock: u32 = 0,
+    };
+
+    /// Build a supported pallet row, then use ordinary recognition and registration.
+    pub fn seedWarehouse(service: *WorldDataService, setup: WarehouseSetup) !warehouse_state.Identity {
+        for (0..setup.width) |offset| {
+            const cell: [3]u32 = .{ setup.cell[0] + @as(u32, @intCast(offset)), setup.cell[1], setup.cell[2] };
+            try seedBlock(&service.worker_state, .{ cell[0], cell[1], cell[2] - 1 }, .{ .put = .stone });
+            try QuarryWorkloadBenchmark.pallet(service, cell);
+        }
+        var reader: ReadContext = .{ .state = &service.worker_state, .allocator = service.allocator };
+        defer reader.deinit();
+        const geometry = try service.currentWarehouseCandidate(&reader, setup.cell);
+        var client: Client = .{ .service = service };
+        const result = try service.tryWarehouseAction(.{ .client = &client, .request_id = 0, .payload = .{
+            .actor = .{ .viewpoint = PersistenceFixture.viewpoint(service.layout, setup.cell) },
+            .action = .{ .register = .{ .aim_cell = setup.cell, .material = setup.material } },
+        } }, geometry);
+        const registered = result.warehouse orelse return error.TestWarehouseNotRegistered;
+        try depositFood(service, registered.identity, setup.stock);
+        service.lifecycle.unsaved_work = true;
+        return registered.identity;
+    }
+
+    /// Issue ordinary crate deposits through fixture player 1.
+    pub fn depositFood(service: *WorldDataService, payer: warehouse_state.Identity, total: u32) !void {
+        var remaining = total;
+        while (remaining != 0) {
+            const units = @min(remaining, food_items.units_per_crate);
+            try LocalWorkerFoodTest.deposit(service, payer, units);
+            remaining -= units;
+        }
+    }
+
+    pub fn removeBlock(service: *WorldDataService, cell: [3]u32) !void {
+        const mutation = try service.worker_state.tryApplyOperationCommit(service.allocator, .{ .block = cell, .action = .remove }, false, null);
+        defer mutation.chunk.deinit(service.allocator);
+        try std.testing.expectEqual(.success, mutation.status);
+        service.publishPhysicalEdit(cell, mutation, null);
+    }
+
+    /// Consume each borrowed image before the next lookup can invalidate it.
+    pub fn visitChunks(service: *WorldDataService, coords: []const ChunkCoords, context: anytype, comptime visit: anytype) !void {
+        var reader: ReadContext = .{ .state = &service.worker_state, .allocator = service.allocator };
+        defer reader.deinit();
+        for (coords, 0..) |cell, index| try visit(context, index, try reader.chunkAt(cell));
     }
 } else struct {};
 
@@ -38002,16 +38047,16 @@ const RegionalJobTest = struct {
     const a = std.testing.allocator;
     cache: Cache = .{},
     row_packages: usize = 0,
-    fn deinit(self: *@This()) void {
+    pub fn deinit(self: *@This()) void {
         self.cache.deinit(a);
     }
-    fn subscribe(self: *@This(), client: *Client, coords: ChunkCoords, mode: Representation) !u64 {
+    pub fn subscribe(self: *@This(), client: *Client, coords: ChunkCoords, mode: Representation) !u64 {
         _ = self.cache.acceptSession(client.service.world_session);
         const token = client.requestChunksInMode(.{ coords[0], coords[1] }, coords[2], coords[2] + 1, mode);
         try self.cache.subscribe(a, client.service.layout.encodeChunkCoords(coords), token);
         return token;
     }
-    fn pump(self: *@This(), client: *Client, drop: bool) !usize {
+    pub fn pump(self: *@This(), client: *Client, drop: bool) !usize {
         var packages: std.ArrayList(ResponsePackage) = .empty;
         client.takePackages(&packages);
         defer deinitTestPackages(&packages);
@@ -38074,7 +38119,7 @@ const RegionalJobTest = struct {
         try client.service.publishClientPackage(client, &client.pending);
         _ = try self.pump(client, false);
     }
-    fn resync(self: *@This(), client: *Client) !void {
+    pub fn resync(self: *@This(), client: *Client) !void {
         var regions = self.cache.regions.iterator();
         while (regions.next()) |entry| if (entry.value_ptr.resync) {
             try client.tryResyncRegionalJobs(entry.key_ptr.*, entry.value_ptr.token);
