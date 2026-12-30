@@ -206,6 +206,7 @@ The voxel app fences the common clock and new automatic starts, submits remainin
 - [Rendering](rendering.md): passes, geometry paths, shadows, and post-processing.
 - [Assets and animation](assets-animation.md): asset import, model instances, playback, and resource limitations.
 - [Voxel world](voxel-world.md): generation, protocol, cache reconciliation, streaming, and GPU capacity.
+- [World change notifications](world-change-notifications.md): executor-local spatial and logistics wakes.
 - [Coordinates and rendering precision](coordinates.md): CPU/GPU conversion rules and range guarantees.
 - [World configuration](world-configuration.md): runtime dimensions, compile-time topology, validation, immutable ownership, and specialized pipelines.
 

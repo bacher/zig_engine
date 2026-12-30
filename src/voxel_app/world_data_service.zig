@@ -2115,7 +2115,7 @@ pub const WorldDataService = struct {
             // are built incrementally by the executor, with no terrain search.
             var destinations = self.worker_state.warehouses.records.valueIterator();
             while (destinations.next()) |record| {
-                if (record.material != .food_crate) self.notifyWarehouseChanged(record.*);
+                if (record.material != .food_crate) self.notifyLogisticsChange(.{ .warehouse_changed = record.* });
             }
             if (!self.worker_state.test_food_fixture) try self.rebuildFoodFreightIndex();
             var sites = self.worker_state.blueprints.instances.valueIterator();
@@ -4327,8 +4327,7 @@ pub const WorldDataService = struct {
                 for (plan.debits.items) |debit| if (debit.source == .basket) {
                     const basket = state.gatherers.get(debit.source.basket).?;
                     if (debit.expected.count() - debit.units.count() > basket.units.count()) {
-                        self.food_supply_revision +%= 1;
-                        self.food_availability.changedNotify(self.layout.size_in_blocks, .point(basket.position), self, stockPaymentChanged);
+                        self.notifyLogisticsChange(.{ .food_stock_replenished = .point(basket.position) });
                     }
                 };
                 if (freight) |delivery| {
@@ -4342,12 +4341,12 @@ pub const WorldDataService = struct {
                     .warehouse => |id| {
                         const source = state.warehouses.get(id).?;
                         self.setWarehouseFoodExpiry(id.id, source.food_stock.expiry());
-                        self.foodWarehouseChanged(source, false);
+                        self.notifyLogisticsChange(.{ .food_warehouse_changed = .{ .record = source, .replenished = false } });
                     },
                     .basket => |id| {
                         const position = state.gatherers.get(id).?.position;
                         gathererChanged(self, position);
-                        self.foodSourceChanged(.point(position), false);
+                        self.notifyLogisticsChange(.{ .food_source_changed = .{ .shape = .point(position), .replenished = false } });
                     },
                 };
                 if (self.foodPermission(work)) self.food_admitted = null;
@@ -4365,13 +4364,6 @@ pub const WorldDataService = struct {
                 self.lifecycle.unsaved_work = true;
             },
         }
-    }
-
-    fn foodWarehouseChanged(self: *WorldDataService, record: warehouse_state.Record, replenished: bool) void {
-        // Stock changes at a stopped warehouse can affect nearby payers, but
-        // only configuration changes can make it a freight endpoint again.
-        if (record.enabled) self.notifyWarehouseChanged(record);
-        self.foodSourceChanged(.warehouse(self.worker_state.warehouses.world_size, record.geometry), replenished);
     }
 
     fn foodFreightEnabled(self: *const WorldDataService) bool {
@@ -4410,20 +4402,16 @@ pub const WorldDataService = struct {
         }
     }
 
-    fn foodSourceChanged(self: *WorldDataService, source: food_coverage.Shape, replenished: bool) void {
-        if (self.worker_state.test_food_fixture) return;
-        self.directWorkbenchPayerChanged(source);
-        if (self.foodFreightEnabled() and !self.food_freight_index_invalid) {
-            self.food_freight_schedule.payerChanged(self.worker_state.liveAllocator(self.allocator), source) catch |err| self.invalidateFoodFreightIndex(err);
-        }
-        const size = self.layout.size_in_blocks;
-        if (replenished) {
-            self.food_supply_revision +%= 1;
-            self.food_availability.changedNotify(size, source, self, stockPaymentChanged);
-        }
+    fn foodFreightPayerChanged(self: *WorldDataService, source: food_coverage.Shape) void {
+        if (!self.foodFreightEnabled() or self.food_freight_index_invalid) return;
+        self.food_freight_schedule.payerChanged(self.worker_state.liveAllocator(self.allocator), source) catch |err| self.invalidateFoodFreightIndex(err);
+    }
+
+    fn foodDiscoveryChanged(self: *WorldDataService, source: food_coverage.Shape) void {
         if (self.clients.items.len == 0) return;
 
         self.workbench_discovery_revision +%= 1;
+        const size = self.layout.size_in_blocks;
         var nearby = source.expanded(size, food_coverage.radius + 4).chunks(size);
         while (nearby.next()) |coords| {
             const id = self.layout.encodeChunkCoords(@bitCast(coords));
@@ -4436,26 +4424,13 @@ pub const WorldDataService = struct {
         }
     }
 
-    fn stockPaymentChanged(self: *WorldDataService, work: FoodWork, operation: food_availability.Operation) void {
-        const source = switch (operation) {
-            .tree_cut => |ref| {
-                // One delivery can wake many roots of a single order. Publish
-                // its final count once, alongside any starts this turn admits.
-                if (self.worker_state.cut_orders.foodChanged(ref) and self.worker_state.regional_observation.valid) {
-                    self.cut_food_publications.put(self.allocator, ref.order, {}) catch
-                        self.worker_state.regional_observation.invalidate(self.allocator);
-                }
-                return;
-            },
-            .construction => |job| job.route.warehouse,
-            .workbench_inbound => |route| route.warehouse,
-            .warehouse_haul => work.object,
-            else => return,
-        };
-        self.stock_turns.foodChanged(source);
-        self.construction_opportunities.foodStockChanged(source);
-        self.warehouse_haul_opportunities.foodStockChanged(source);
-        self.workbench_freight.foodStockChanged(source);
+    fn cutOrderFoodChanged(self: *WorldDataService, ref: tree_cut_orders.Ref) void {
+        // One delivery can wake many roots of a single order. Publish
+        // its final count once, alongside any starts this turn admits.
+        if (self.worker_state.cut_orders.foodChanged(ref) and self.worker_state.regional_observation.valid) {
+            self.cut_food_publications.put(self.allocator, ref.order, {}) catch
+                self.worker_state.regional_observation.invalidate(self.allocator);
+        }
     }
 
     fn wakeFoodWork(self: *WorldDataService, work: FoodWork) void {
@@ -4525,7 +4500,7 @@ pub const WorldDataService = struct {
         state.commitChanged();
         // Reanchoring a surviving balance preserves its original expiry.
         if (record.food_stock.units == .zero) self.warehouse_food_deadlines.remove(record.identity.id);
-        self.foodWarehouseChanged(record.*, false);
+        self.notifyLogisticsChange(.{ .food_warehouse_changed = .{ .record = record.*, .replenished = false } });
         self.lifecycle.unsaved_work = true;
     }
 
@@ -5358,7 +5333,7 @@ pub const WorldDataService = struct {
                 entry.arrival_eligible_since = self.worker_state.time;
             }
             self.workbenchDiscoveryChanged(entry.record.geometry);
-            if (entry.record.production.canReserveInbound(true, .tree_trunk)) self.wakeLogPilesNearWorkbench(entry.record.geometry);
+            if (entry.record.production.canReserveInbound(true, .tree_trunk)) self.notifyLogisticsChange(.{ .workbench_log_receiver_changed = entry.record.geometry });
             self.workbench_freight.benchAvailabilityChanged(entry, entry.record.production.output.items());
             self.notifyDirectWorkbenchChanged(entry);
             self.lifecycle.unsaved_work = true;
@@ -5372,7 +5347,7 @@ pub const WorldDataService = struct {
         const configured = entry.record.production.recipe != null;
         const was_log_receiver = entry.record.production.canReserveInbound(true, .tree_trunk);
         try self.worker_state.workbenches.unregister(self.world_session, identity);
-        if (was_log_receiver) self.wakeLogPilesNearWorkbench(entry.record.geometry);
+        if (was_log_receiver) self.notifyLogisticsChange(.{ .workbench_log_receiver_changed = entry.record.geometry });
         self.forgetFoodObject(self.workbenchFoodIdentity(identity.id));
         self.workbench_freight.remove(self.worker_state.liveAllocator(self.allocator), entry);
         self.removeDirectWorkbenchRetry(entry);
@@ -5380,7 +5355,7 @@ pub const WorldDataService = struct {
         if (configured) self.worker_state.workbench_schedule.removeConfigured();
         self.notifySpatialChange(.{ .occupancy_released = .{ .workbench = entry.record.geometry } });
         self.workbenchDiscoveryChanged(entry.record.geometry);
-        self.log_pile_dispatch.wakeCapacity();
+        self.notifyLogisticsChange(.log_pile_capacity_released);
         self.lifecycle.unsaved_work = true;
     }
 
@@ -5443,7 +5418,7 @@ pub const WorldDataService = struct {
         if (entry.record.production.batch != null and next.batch == null) entry.arrival_eligible_since = self.worker_state.time;
         const enabled = entry.record.phase == .enabled;
         if (next.canReserveInbound(enabled, .tree_trunk) and !entry.record.production.canReserveInbound(enabled, .tree_trunk)) {
-            self.wakeLogPilesNearWorkbench(entry.record.geometry);
+            self.notifyLogisticsChange(.{ .workbench_log_receiver_changed = entry.record.geometry });
         }
         self.workbench_freight.outputChanged(entry, &next);
         entry.record.production = next;
@@ -5753,7 +5728,7 @@ pub const WorldDataService = struct {
 
     fn gathererFoodChanged(raw: *anyopaque, position: [3]u32, increased: bool) void {
         const self: *WorldDataService = @ptrCast(@alignCast(raw));
-        self.foodSourceChanged(.point(position), increased);
+        self.notifyLogisticsChange(.{ .food_source_changed = .{ .shape = .point(position), .replenished = increased } });
     }
 
     fn gathererConfigurationChanged(raw: *anyopaque, position: [3]u32) void {
@@ -5779,7 +5754,7 @@ pub const WorldDataService = struct {
             const settled = state.settleNextChanged(self.worker_state.time) orelse break;
             const position = state.get(settled.id).?.position;
             gathererChanged(self, position);
-            if (settled.changed) self.foodSourceChanged(.point(position), settled.increased);
+            if (settled.changed) self.notifyLogisticsChange(.{ .food_source_changed = .{ .shape = .point(position), .replenished = settled.increased } });
         }
     }
 
@@ -5864,7 +5839,7 @@ pub const WorldDataService = struct {
                 self.basketFreightChanged(record.id, record.position);
                 gathererChanged(self, record.position);
                 self.notifySpatialChange(.{ .occupancy_released = .{ .gatherer = record.position } });
-                self.foodSourceChanged(.point(record.position), false);
+                self.notifyLogisticsChange(.{ .food_source_changed = .{ .shape = .point(record.position), .replenished = false } });
             },
             .take => {
                 const player = self.players.getPtr(actor.player_id.?).?;
@@ -5879,7 +5854,7 @@ pub const WorldDataService = struct {
                 std.debug.assert(std.meta.eql(crate, taken));
                 self.changePlayerItem(player, material, taken);
                 gathererChanged(self, record.position);
-                self.foodSourceChanged(.point(record.position), false);
+                self.notifyLogisticsChange(.{ .food_source_changed = .{ .shape = .point(record.position), .replenished = false } });
             },
         }
     }
@@ -6716,57 +6691,16 @@ pub const WorldDataService = struct {
         };
     }
 
-    /// Coalesced retained-opportunity wakes. Every authority inventory or
-    /// configuration transition publishes here; no matcher scans on mutation.
-    fn notifyWarehouseChanged(self: *WorldDataService, record: warehouse_state.Record) void {
-        if (record.enabled and record.material == .tree_trunk and record.canAdd(1)) {
-            self.log_pile_dispatch.notifyDestination(self.layout.size_in_blocks, supply_geometry.warehouseCenter(self.layout.size_in_blocks[0], record.geometry));
-        }
-        self.notifyWarehouseWorkChanged(record);
-    }
-
-    fn notifyWarehouseWorkChanged(self: *WorldDataService, record: warehouse_state.Record) void {
-        if (record.material == .food_crate) {
-            if (!record.enabled or record.role == .requesting) self.forgetFoodWork(.{ .object = record.identity, .kind = .food_freight });
-            self.warehouseFreightChanged(null, record);
-            return;
-        }
-        if (!record.enabled or record.stock == 0) self.forgetFoodWork(.{ .object = record.identity, .kind = .warehouse_haul });
-        if (self.provider_arrival_lookup) |*lookup| lookup.nearest.warehouseChanged(record);
-        if (!record.enabled or record.role != .providing or record.stock == 0) {
-            _ = self.provider_arrival_queries.remove(record.identity.id);
-            if (self.provider_arrival_lookup) |lookup| if (lookup.provider.start.source.eql(record.identity)) {
-                self.provider_arrival_lookup = null;
-            };
-        }
-        self.quarry_opportunities.warehouseChanged(record);
-        self.construction_opportunities.warehouseChanged(record);
-        self.workbench_freight.warehouseChanged(record, self.warehouse_haul_opportunities.knownWarehouse(record.identity));
-        self.warehouse_haul_opportunities.warehouseChanged(record);
-    }
-
-    fn notifyWarehouseRemoved(self: *WorldDataService, identity: warehouse_state.Identity) void {
-        self.forgetFoodObject(identity);
-        _ = self.provider_arrival_queries.remove(identity.id);
-        if (self.provider_arrival_lookup) |lookup| if (lookup.provider.start.source.eql(identity)) {
-            self.provider_arrival_lookup = null;
-        };
-        self.stock_turns.removed(identity);
-        self.workbench_freight.warehouseRemoved(identity, self.warehouse_haul_opportunities.knownWarehouse(identity));
-        self.quarry_opportunities.warehouseRemoved(identity);
-        self.construction_opportunities.warehouseRemoved(identity);
-        self.warehouse_haul_opportunities.warehouseRemoved(identity);
-        self.notifyDeliveryCapacity();
-    }
-
-    fn notifyDeliveryCapacity(self: *WorldDataService) void {
-        self.log_pile_dispatch.wakeCapacity();
-        self.quarry_opportunities.wakeWaiters(.capacity);
-        self.construction_opportunities.wakeCapacity();
-        self.warehouse_haul_opportunities.wakeCapacity();
-        self.workbench_freight.wakeCapacity();
-        self.direct_workbench.wakeCapacity();
-        self.food_freight_schedule.wakeCapacity();
+    inline fn notifyLogisticsChange(self: *WorldDataService, change: world_change.LogisticsChange) void {
+        world_change.routeLogistics(self, change, .{
+            .cut_order_food_changed = cutOrderFoodChanged,
+            .direct_workbench_payer_changed = directWorkbenchPayerChanged,
+            .food_discovery_changed = foodDiscoveryChanged,
+            .food_freight_payer_changed = foodFreightPayerChanged,
+            .forget_food_object = forgetFoodObject,
+            .forget_food_work = forgetFoodWork,
+            .warehouse_freight_changed = warehouseFreightChanged,
+        });
     }
 
     /// Warehouse records and retained directions share the encoded task limit.
@@ -6783,7 +6717,7 @@ pub const WorldDataService = struct {
         if (before) |known| if (known.warehouses == warehouses and known.pairs == pairs and known.food == food_count) return;
         const bytes = warehouse_wire.encodedSizeWithBalanceAndFood(warehouses, 0, pairs, food_count) catch return;
         self.warehouse_capacity_footprint = .{ .warehouses = warehouses, .pairs = pairs, .food = food_count, .bytes = bytes };
-        if (before) |known| if (bytes < known.bytes) self.notifyDeliveryCapacity();
+        if (before) |known| if (bytes < known.bytes) self.notifyLogisticsChange(.delivery_capacity_released);
     }
 
     fn checkFoodWarehouseCapacity(self: *WorldDataService, warehouses: usize, food_count: usize) !void {
@@ -6812,7 +6746,7 @@ pub const WorldDataService = struct {
             const registration = payload.action.register;
             try self.checkFoodWarehouseCapacity(@as(usize, state.records.count()) + 1, state.food_count + @as(usize, @intFromBool(registration.material == .food_crate)));
             const record = try state.registerWithRole(self.allocator, candidate, registration.material, registration.role);
-            self.notifyWarehouseChanged(record);
+            self.notifyLogisticsChange(.{ .warehouse_changed = record });
             self.warehouseDiscoveryChanged(record.geometry);
             result.warehouse = record;
             result.registration_discovery_revision = self.warehouse_discovery_revision;
@@ -6878,11 +6812,8 @@ pub const WorldDataService = struct {
             .unregister => {
                 if (!record.canManage()) return if (record.enabled) error.NotStopped else if (record.packedStock() != 0) error.NotEmpty else error.Obligations;
                 const removed = try state.unregister(self.allocator, identity);
-                if (removed.material == .food_crate) {
-                    self.warehouse_food_deadlines.remove(identity.id);
-                    self.warehouseFreightChanged(removed, null);
-                    self.forgetFoodObject(identity);
-                } else self.notifyWarehouseRemoved(identity);
+                if (removed.material == .food_crate) self.warehouse_food_deadlines.remove(identity.id);
+                self.notifyLogisticsChange(.{ .warehouse_removed = removed });
                 self.notifySpatialChange(.{ .occupancy_released = .{ .warehouse = removed.geometry } });
                 self.warehouseDiscoveryChanged(removed.geometry);
                 result.retired = identity;
@@ -6891,15 +6822,9 @@ pub const WorldDataService = struct {
         }
         if (record.revision != before) state.commitChanged();
         state.warehouseChanged(before_record);
-        if (before_record.material != .food_crate and record.material == .food_crate) {
-            if (self.provider_arrival_lookup) |*lookup| lookup.nearest.warehouseChanged(record.*);
-            self.notifyWarehouseRemoved(identity);
-        }
-        if (before_record.material == .food_crate and record.material != .food_crate) {
-            self.warehouseFreightChanged(before_record, null);
-            self.forgetFoodWork(.{ .object = identity, .kind = .food_freight });
-        }
-        self.notifyWarehouseChanged(record.*);
+        if (record.material != before_record.material) {
+            self.notifyLogisticsChange(.{ .warehouse_material_changed = .{ .before = before_record, .after = record.* } });
+        } else self.notifyLogisticsChange(.{ .warehouse_changed = record.* });
         result.warehouse = record.*;
         return result;
     }
@@ -6945,7 +6870,7 @@ pub const WorldDataService = struct {
         warehouses.commitChanged();
         self.setWarehouseFoodExpiry(record.identity.id, expiry);
         if (owner) |player| self.changePlayerItem(player, received_material, received);
-        self.foodWarehouseChanged(record.*, direction == .put);
+        self.notifyLogisticsChange(.{ .food_warehouse_changed = .{ .record = record.*, .replenished = direction == .put } });
     }
 
     fn processWarehouseControl(self: *WorldDataService, request: Request, control: WarehouseControl) void {
@@ -7468,7 +7393,7 @@ pub const WorldDataService = struct {
         state.warehouses.commitQuarryDelivery(delivery);
         self.commitWorkerPayment(work, &payment, null);
         self.observeDelivery(delivery);
-        self.notifyWarehouseChanged(state.warehouses.get(selected.destination).?);
+        self.notifyLogisticsChange(.{ .warehouse_changed = state.warehouses.get(selected.destination).? });
         self.lifecycle.unsaved_work = true;
         self.publishPhysicalEdit(start.cell, removed, null);
         return .applied;
@@ -7530,7 +7455,7 @@ pub const WorldDataService = struct {
         storage_state.commitConstructionDelivery(self.allocator, delivery);
         self.commitWorkerPayment(work, &payment, null);
         self.observeDelivery(delivery);
-        self.notifyWarehouseChanged(storage_state.get(start.source).?);
+        self.notifyLogisticsChange(.{ .warehouse_changed = storage_state.get(start.source).? });
         self.lifecycle.unsaved_work = true;
         return .applied;
     }
@@ -7631,7 +7556,7 @@ pub const WorldDataService = struct {
         // These are authoritative inventory changes even without task observers.
         for ([_]warehouse_state.Identity{ start.source, start.destination }) |identity| {
             const record = state.get(identity).?;
-            self.notifyWarehouseChanged(record);
+            self.notifyLogisticsChange(.{ .warehouse_changed = record });
         }
         self.lifecycle.unsaved_work = true;
         return .applied;
@@ -7686,7 +7611,7 @@ pub const WorldDataService = struct {
         self.commitWorkerPayment(work, &payment, null);
         self.commitWorkbenchProduction(entry, next);
         self.observeDelivery(delivery);
-        self.notifyWarehouseChanged(state.get(warehouse).?);
+        self.notifyLogisticsChange(.{ .warehouse_changed = state.get(warehouse).? });
         if (direction == .outbound) self.direct_workbench.finishWarehouseDeparture(self.worker_state.time, supply_revision != self.food_supply_revision);
         return .applied;
     }
@@ -7836,13 +7761,13 @@ pub const WorldDataService = struct {
             state.gatherers.finishExport(record.id);
             gathererChanged(self, record.position);
         } else if (state.warehouses.get(origin)) |record| {
-            self.notifyWarehouseChanged(record);
+            self.notifyLogisticsChange(.{ .warehouse_changed = record });
         }
         const receiver = state.warehouses.get(destination).?;
         self.setWarehouseFoodExpiry(destination.id, receiver.food_stock.expiry());
-        self.foodWarehouseChanged(receiver, true);
+        self.notifyLogisticsChange(.{ .food_warehouse_changed = .{ .record = receiver, .replenished = true } });
         state.regional_observation.complete(self.allocator, event.id) catch {};
-        self.notifyDeliveryCapacity();
+        self.notifyLogisticsChange(.delivery_capacity_released);
         self.lifecycle.unsaved_work = true;
         return changed;
     }
@@ -7899,12 +7824,12 @@ pub const WorldDataService = struct {
                 if (state.get(identity)) |record| {
                     if (accepted.work == .log_pile_haul) {
                         // This handover converts one incoming slot to stock.
-                        self.notifyWarehouseWorkChanged(record);
-                    } else self.notifyWarehouseChanged(record);
+                        self.notifyLogisticsChange(.{ .warehouse_log_pile_delivery_changed = record });
+                    } else self.notifyLogisticsChange(.{ .warehouse_changed = record });
                 }
             };
             if (state.delivery_state.records.count() < retained) {
-                self.notifyDeliveryCapacity();
+                self.notifyLogisticsChange(.delivery_capacity_released);
             }
         }
     }
@@ -8031,7 +7956,7 @@ pub const WorldDataService = struct {
         }) catch {};
         if (installed) self.recordBlueprintFulfillment(operation);
         if (updated_warehouse) |updated| {
-            self.notifyWarehouseChanged(updated);
+            self.notifyLogisticsChange(.{ .warehouse_changed = updated });
         }
         if (state.blueprints.instances.get(delivery.intent.destination.id)) |site| {
             const coords, _ = world_module.splitBlockCoords(job.target_cell);
@@ -8039,7 +7964,7 @@ pub const WorldDataService = struct {
             self.construction_opportunities.releaseSite(site.id, site.phase != .building);
             if (site.phase != .building) self.forgetFoodObject(self.constructionIdentity(site));
         }
-        self.notifyDeliveryCapacity();
+        self.notifyLogisticsChange(.delivery_capacity_released);
         self.lifecycle.unsaved_work = true;
         return .applied;
     }
@@ -8073,10 +7998,10 @@ pub const WorldDataService = struct {
                 if (event.kind == .extraction) self.quarry_opportunities.wakeQuarry(quarry, false);
                 if (event.kind == .arrival) if (destination) |identity| if (state.get(identity)) |record| {
                     // I -> C preserves quarry demand but creates usable supply.
-                    self.notifyWarehouseChanged(record);
+                    self.notifyLogisticsChange(.{ .warehouse_changed = record });
                 };
                 if (state.delivery_state.records.count() < retained) {
-                    self.notifyDeliveryCapacity();
+                    self.notifyLogisticsChange(.delivery_capacity_released);
                 }
             }
         }
@@ -8615,8 +8540,8 @@ pub const WorldDataService = struct {
         try food_freight.preparePair(self.allocator, warehouses, prepared.pair);
         self.commitWorkerPayment(work, &.{ .local = plan.* }, delivery);
         food_freight.commitPair(warehouses, prepared.pair);
-        if (offer.origin == .basket) state.gatherers.beginExport(offer.origin.basket) else self.notifyWarehouseChanged(warehouses.get(work.object).?);
-        self.notifyWarehouseChanged(warehouses.get(offer.destination).?);
+        if (offer.origin == .basket) state.gatherers.beginExport(offer.origin.basket) else self.notifyLogisticsChange(.{ .warehouse_changed = warehouses.get(work.object).? });
+        self.notifyLogisticsChange(.{ .warehouse_changed = warehouses.get(offer.destination).? });
         self.observeDelivery(delivery);
         self.lifecycle.unsaved_work = true;
     }
@@ -8685,10 +8610,6 @@ pub const WorldDataService = struct {
         try state.log_piles.prepareInsert(live, record);
         errdefer state.log_piles.cancelInsert(live);
         if (self.log_pile_dispatch_enabled) try self.log_pile_dispatch.add(live, record, state.time.milliseconds);
-    }
-
-    fn wakeLogPilesNearWorkbench(self: *WorldDataService, geometry: workbench.Geometry) void {
-        self.log_pile_dispatch.notifyDestination(self.layout.size_in_blocks, supply_geometry.cellCenter(geometry.middle));
     }
 
     fn logPileSchedulingReady(self: *const WorldDataService) bool {
@@ -9552,18 +9473,18 @@ pub const WorldDataService = struct {
                 .start => |start| state.startDelivery(self.allocator, start.id, start.source, start.destination, start.material, start.quantity),
                 .handover => |id| state.handover(id),
             };
-            if (destination) |identity| if (state.get(identity)) |record| self.notifyWarehouseChanged(record);
+            if (destination) |identity| if (state.get(identity)) |record| self.notifyLogisticsChange(.{ .warehouse_changed = record });
         }
         if (state.revision != before) {
             // These explicit fixture/internal transfers can open source demand
             // or release active delivery headroom as well as reserve a target.
             for (transitions) |transition| switch (transition) {
                 .start => |start| {
-                    if (state.get(start.source)) |record| self.notifyWarehouseChanged(record);
-                    if (state.get(start.destination)) |record| self.notifyWarehouseChanged(record);
+                    if (state.get(start.source)) |record| self.notifyLogisticsChange(.{ .warehouse_changed = record });
+                    if (state.get(start.destination)) |record| self.notifyLogisticsChange(.{ .warehouse_changed = record });
                 },
                 .handover => {
-                    self.notifyDeliveryCapacity();
+                    self.notifyLogisticsChange(.delivery_capacity_released);
                 },
             };
         }
@@ -13380,7 +13301,7 @@ pub const WorldDataService = struct {
             } else {
                 // Reserving this slot can close an offer. It opens no space
                 // for another pile, so leave local searches running.
-                self.notifyWarehouseWorkChanged(warehouses.get(delivery.intent.destination).?);
+                self.notifyLogisticsChange(.{ .warehouse_log_pile_delivery_changed = warehouses.get(delivery.intent.destination).? });
             }
             self.observeDelivery(delivery);
         }
@@ -14480,7 +14401,7 @@ pub const WorldDataService = struct {
                 self.status.durable_sequence = job.sequence;
                 self.status.sequence = job.sequence;
                 self.status.wal_committed_ns = committed_at;
-                self.log_pile_dispatch.wakeCapacity();
+                self.notifyLogisticsChange(.log_pile_capacity_released);
                 if (self.captured_warehouse_revision) |revision| self.durable_warehouse_revision = revision;
                 self.captured_warehouse_revision = null;
                 if (self.captured_zone_revision) |revision| {
@@ -22481,7 +22402,7 @@ const LogPileHaulTest = struct {
         try record.putFood(try .init(.init(500)), .at(service.worker_state.time));
         try service.warehouse_food_deadlines.reserve(service.allocator, id.id);
         service.setWarehouseFoodExpiry(id.id, record.food_stock.expiry());
-        service.foodWarehouseChanged(record.*, true);
+        service.notifyLogisticsChange(.{ .food_warehouse_changed = .{ .record = record.*, .replenished = true } });
         return id;
     }
 };
@@ -22603,6 +22524,43 @@ test "log pile authority preserves manual winner and rolls back a failed departu
     try std.testing.expectError(error.StalePile, service.tryStartLogPileHaul(pile, warehouse));
     try std.testing.expectEqual(100, state.workbench_food.limited);
     try std.testing.expectEqual(1, state.warehouses.delivery_state.next_id);
+}
+
+test "logistics change keeps nearby pile searches current through a warehouse reservation and handover" {
+    const a = std.testing.allocator;
+    var f: WarehouseAuthorityFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state;
+    const world = service.layout.size_in_blocks;
+    state.log_piles = .init(world);
+    state.workbench_food = .unlimited;
+    const scheduler = &service.log_pile_dispatch;
+    defer scheduler.deinit(a);
+    service.warehouse_haul_opportunities = try .init(a, 1);
+    defer service.warehouse_haul_opportunities.deinit(a);
+
+    const receiver = try WorkbenchFreightTest.warehouse(service, .{ 32, 31, 145 }, .tree_trunk, .normal, 0);
+    const departing = try LogPileHaulTest.smallPile(service, .{ 26, 30, 145 });
+    const waiting = try LogPileHaulTest.smallPile(service, .{ 27, 30, 145 });
+    try scheduler.add(a, state.log_piles.get(waiting.lifetime).?, 0);
+    const entry = scheduler.entries.get(waiting.lifetime).?;
+    entry.reset(world);
+
+    const trip = try service.tryStartLogPileHaul(departing, receiver);
+    try std.testing.expect(service.warehouse_haul_opportunities.knownWarehouse(receiver).?.canAdd(1));
+    try std.testing.expectEqual(1, service.warehouse_haul_opportunities.knownWarehouse(receiver).?.incoming);
+    try std.testing.expect(entry.searchCurrent());
+    state.time.milliseconds = trip.work.log_pile_haul.arrival_ms;
+    service.processWarehouseHaulDeadlines();
+    try std.testing.expectEqual(1, service.warehouse_haul_opportunities.knownWarehouse(receiver).?.stock);
+    try std.testing.expect(entry.searchCurrent());
+
+    const bench = try WorkbenchTest.assemble(service, .{ .middle = .{ 24, 26, 145 }, .front = .north });
+    try std.testing.expect(entry.searchCurrent());
+    try service.trySelectWorkbenchRecipe(bench, .sapling);
+    try std.testing.expect(!entry.searchCurrent());
 }
 
 const LogPileDispatchTest = struct {
@@ -22783,7 +22741,7 @@ test "automatic log pile matching falls back from unfunded benches and shares on
             const store = state.warehouses.get(self.warehouse).?;
             const fee = (try log_pile_haul.warehouseSchedule(state.warehouses.world_size, self.pile.root, store.geometry, 0)).food_cost;
             try DirectDeliveryWorkloadBenchmark.replenish(service, self.payer, @intCast(fee));
-            service.notifyWarehouseChanged(store);
+            service.notifyLogisticsChange(.{ .warehouse_changed = store });
         }
 
         fn assertTrip(self: *@This(), service: *WorldDataService, id: u64, dispatch: u64, target: warehouse_state.Identity) !void {
@@ -22934,7 +22892,7 @@ test "automatic log pile picks a current receiver after food and capacity waits"
             try std.testing.expectEqual(service.workbenchFoodIdentity(self.bench.id), search.unfunded.?.destination);
             try DirectDeliveryWorkloadBenchmark.replenish(service, self.payer, 500);
             state.warehouses.delivery_state.record_limit = self.delivery_limit;
-            service.notifyDeliveryCapacity();
+            service.notifyLogisticsChange(.delivery_capacity_released);
         }
 
         fn check(self: *@This(), service: *WorldDataService) !void {
@@ -23777,7 +23735,7 @@ test "automatic construction quarry and warehouse haul share bounded admissions 
     defer service.warehouse_haul_opportunities.deinit(a);
     var records = service.worker_state.warehouses.records.valueIterator();
     while (records.next()) |record| {
-        service.notifyWarehouseChanged(record.*);
+        service.notifyLogisticsChange(.{ .warehouse_changed = record.* });
     }
     const instance = service.worker_state.blueprints.instances.get(1).?;
     const definition = service.worker_state.blueprints.definitions.get(instance.definition_id).?.definition;
@@ -36115,7 +36073,7 @@ pub const DirectDeliveryWorkloadBenchmark = if (@import("builtin").is_test) stru
         if (stock != 0) try updated.put(material, stock);
         if (material == .food_crate) _ = try updated.setEnabled(false);
         state.warehouseChanged(record);
-        service.notifyWarehouseChanged(updated.*);
+        service.notifyLogisticsChange(.{ .warehouse_changed = updated.* });
         return record.identity;
     }
 
@@ -36131,7 +36089,7 @@ pub const DirectDeliveryWorkloadBenchmark = if (@import("builtin").is_test) stru
         warehouses.warehouseChanged(before);
         warehouses.commitChanged();
         service.setWarehouseFoodExpiry(identity.id, record.food_stock.expiry());
-        service.foodWarehouseChanged(record.*, true);
+        service.notifyLogisticsChange(.{ .food_warehouse_changed = .{ .record = record.*, .replenished = true } });
     }
 
     pub const Unmatched = struct {
@@ -41647,7 +41605,7 @@ test "automatic shared stock visits 256 unsupported known sites linearly before 
     service.warehouse_haul_opportunities = try .init(a, state.warehouses.records.count());
     defer service.warehouse_haul_opportunities.deinit(a);
     var records = state.warehouses.records.valueIterator();
-    while (records.next()) |record| service.notifyWarehouseChanged(record.*);
+    while (records.next()) |record| service.notifyLogisticsChange(.{ .warehouse_changed = record.* });
     var instances = state.blueprints.instances.valueIterator();
     while (instances.next()) |instance| service.construction_opportunities.addSite(try service.construction_opportunities.prepareSite(a, service.constructionIdentity(instance.*), instance.*, state.blueprints.definitions.get(1).?.definition));
     // With no source stock, discover every geometric overlap and park every
@@ -41664,7 +41622,7 @@ test "automatic shared stock visits 256 unsupported known sites linearly before 
     const started_cpu = Io.Clock.cpu_thread.now(service.io).nanoseconds;
     try state.warehouses.getPtr(source.identity).?.put(.planks, 1);
     state.warehouses.commitChanged();
-    service.notifyWarehouseChanged(state.warehouses.get(source.identity).?);
+    service.notifyLogisticsChange(.{ .warehouse_changed = state.warehouses.get(source.identity).? });
     service.quarry_scheduling = .automatic;
     var scheduling_turns: usize = 0;
     for (0..10_000) |turn| {
@@ -41724,7 +41682,7 @@ const StockCompactionRegression = struct {
         service.warehouse_haul_opportunities = try .init(a, state.warehouses.records.count());
         errdefer service.warehouse_haul_opportunities.deinit(a);
         var records = state.warehouses.records.valueIterator();
-        while (records.next()) |record| service.notifyWarehouseChanged(record.*);
+        while (records.next()) |record| service.notifyLogisticsChange(.{ .warehouse_changed = record.* });
         // Publish B first and finish its links before publishing A. This fixes
         // the actual retained row at [B, A], independent of hash-map ordering.
         for ([_]u64{ 1, 2 }) |id| {
@@ -41806,7 +41764,7 @@ test "automatic shared stock source compaction cannot pay a resumed construction
     const nearer = result.nearer.?;
     try service.worker_state.warehouses.getPtr(nearer).?.put(.planks, 1);
     service.worker_state.warehouses.commitChanged();
-    service.notifyWarehouseChanged(service.worker_state.warehouses.get(nearer).?);
+    service.notifyLogisticsChange(.{ .warehouse_changed = service.worker_state.warehouses.get(nearer).? });
     try std.testing.expect(constructor.sites.items[result.building_slot].pending_stock.?.source.eql(result.source));
     for (0..128) |_| {
         _ = constructor.run(a, &service.worker_state.blueprints, &service.worker_state.warehouses, .{ .examinations = 1, .starts = 1 }, service, WorldDataService.tryAutomaticConstructionJob);
@@ -45576,7 +45534,7 @@ const DirectConstructionPersistenceTest = struct {
             try record.putFood(try .init(.init(900)), .at(state.time));
             try service.warehouse_food_deadlines.reserve(service.allocator, payer.id);
             service.setWarehouseFoodExpiry(payer.id, record.food_stock.expiry());
-            service.foodWarehouseChanged(record.*, true);
+            service.notifyLogisticsChange(.{ .food_warehouse_changed = .{ .record = record.*, .replenished = true } });
             return;
         }
         const site_instance = state.blueprints.instances.get(self.site_id).?;
@@ -45773,7 +45731,7 @@ test "direct workbench freight restores stopped endpoints exact cooldown and pai
                 try record.putFood(try .init(.init(500)), .at(state.time));
                 try service.warehouse_food_deadlines.reserve(service.allocator, payer.id);
                 service.setWarehouseFoodExpiry(payer.id, record.food_stock.expiry());
-                service.foodWarehouseChanged(record.*, true);
+                service.notifyLogisticsChange(.{ .food_warehouse_changed = .{ .record = record.*, .replenished = true } });
                 try service.trySelectWorkbenchRecipe(source, .planks);
                 try service.tryDepositWorkbenchInput(source, .tree_trunk);
                 try LocalWorkerFoodTest.runToIdle(service);
@@ -47555,7 +47513,7 @@ test "automatic workbench freight examines a dense yard in one-examination slice
     const receiver_geometry = try warehouse_layout.Geometry.fromMinimum(storage_state.world_size, .{ 100, 43, 113 }, .{ 1, 1 });
     const receiver = try storage_state.registerWithRole(allocator, receiver_geometry, .planks, .requesting);
     try storage_state.getPtr(receiver.identity).?.put(.planks, 4);
-    service.notifyWarehouseChanged(storage_state.get(receiver.identity).?);
+    service.notifyLogisticsChange(.{ .warehouse_changed = storage_state.get(receiver.identity).? });
 
     const bench = try WorkbenchTest.assemble(service, .{ .middle = .{ 14, 43, 113 }, .front = .north });
     try service.trySelectWorkbenchRecipe(bench, .planks);
@@ -47585,14 +47543,14 @@ test "automatic workbench freight examines a dense yard in one-examination slice
         identity.* = (try storage_state.register(allocator, geometry, .planks)).identity;
         const record = storage_state.getPtr(identity.*).?;
         try record.put(.planks, 1);
-        service.notifyWarehouseChanged(record.*);
+        service.notifyLogisticsChange(.{ .warehouse_changed = record.* });
     }
 
     const current = storage_state.getPtr(receiver.identity).?;
     const before = current.*;
     _ = try current.take(1);
     storage_state.warehouseChanged(before);
-    service.notifyWarehouseChanged(current.*);
+    service.notifyLogisticsChange(.{ .warehouse_changed = current.* });
     const examined = service.workbench_freight.stats.examinations;
     for (0..3_000) |_| {
         if (storage_state.delivery_state.next_id != 1) break;
@@ -47601,7 +47559,7 @@ test "automatic workbench freight examines a dense yard in one-examination slice
             const previous = record.*;
             if (previous.stock == 1) try record.put(.planks, 1) else _ = try record.take(1);
             storage_state.warehouseChanged(previous);
-            service.notifyWarehouseChanged(record.*);
+            service.notifyLogisticsChange(.{ .warehouse_changed = record.* });
         }
         const before_step = service.workbench_freight.stats.examinations;
         service.processWorkbenchFreightScheduling(budget);
@@ -47638,7 +47596,7 @@ test "automatic workbench freight releases an interrupted receiver comparison" {
             identity.* = (try storage_state.registerWithRole(allocator, geometry, material, .requesting)).identity;
             const record = storage_state.getPtr(identity.*).?;
             try record.put(material, 3);
-            service.notifyWarehouseChanged(record.*);
+            service.notifyLogisticsChange(.{ .warehouse_changed = record.* });
         }
         var benches: [2]workbench.Identity = undefined;
         for (&benches, materials, recipes, ingredients, [_]u32{ 30, 380 }) |*identity, material, recipe, ingredient, x| {
@@ -47754,7 +47712,7 @@ test "automatic workbench freight leaves the supplier verifier available while a
         const input = recipe.recipe().inputs[0].material;
         const bench = try T.bench(service, .{ x, 50, 113 }, recipe, false);
         const source = try WorkbenchFreightTest.warehouse(service, .{ x, 40, 113 }, input, .providing, 1);
-        service.notifyWarehouseChanged(state.warehouses.get(source).?);
+        service.notifyLogisticsChange(.{ .warehouse_changed = state.warehouses.get(source).? });
         candidate.* = .{ .workbench = .{ .start = .{ .source = source, .bench = service.workbenchFoodIdentity(bench.id), .material = input } } };
     }
 
@@ -47857,9 +47815,9 @@ test "direct construction keeps site order across suppliers and prefers a bench 
             if (bench_first) {
                 try D.stockOutput(service, sender, .planks, 1);
                 service.processDirectWorkbenchScheduling(.{ .examinations = 1, .starts = 1 });
-                service.notifyWarehouseChanged(state.get(source).?);
+                service.notifyLogisticsChange(.{ .warehouse_changed = state.get(source).? });
             } else {
-                service.notifyWarehouseChanged(state.get(source).?);
+                service.notifyLogisticsChange(.{ .warehouse_changed = state.get(source).? });
                 service.processConstructionScheduling(.{ .examinations = 1, .starts = 1 });
                 try D.stockOutput(service, sender, .planks, 1);
             }
@@ -48049,7 +48007,7 @@ test "direct construction wakes a cell that waited for warehouse haul food" {
     defer service.construction_opportunities.deinit(service.allocator);
     const site = try DirectConstructionAuthorityTest.site(&f, .{ 40, 30, 135 }, &.{.planks});
     const warehouse = try WorkbenchFreightTest.warehouse(service, .{ 80, 30, 135 }, .planks, .providing, 1);
-    service.notifyWarehouseChanged(state.warehouses.get(warehouse).?);
+    service.notifyLogisticsChange(.{ .warehouse_changed = state.warehouses.get(warehouse).? });
     service.setWorkbenchFood(.{ .limited = 50 });
     try T.runToIdle(service);
     try std.testing.expect(service.construction_opportunities.stats.attempts != 0);
@@ -48140,7 +48098,7 @@ test "direct construction and bench inputs share the producer turn across materi
         const sender = try T.bench(service, .{ 24, 30, 130 }, .planks, false);
         const receiver = try T.bench(service, .{ 47, 30, 130 }, .pallets, false);
         const warehouse = try WorkbenchFreightTest.warehouse(service, .{ 27, 36, 130 }, .planks, .requesting, 0);
-        service.notifyWarehouseChanged(state.warehouses.get(warehouse).?);
+        service.notifyLogisticsChange(.{ .warehouse_changed = state.warehouses.get(warehouse).? });
         const entry = try service.activeWorkbench(sender);
         var next = entry.record.production;
         next.output = if (runs_empty)
@@ -48311,7 +48269,7 @@ test "direct workbench freight holds warehouse fallback until a local comparison
         const direct_offer = try D.offer(service, from, to, .planks);
         try std.testing.expectEqual(20_000, direct_offer.travel_ms);
         try std.testing.expectEqual(2500, warehouse_trip.arrival_ms);
-        service.notifyWarehouseChanged(warehouse);
+        service.notifyLogisticsChange(.{ .warehouse_changed = warehouse });
         if (condition != .empty) try D.stockOutput(service, from, .planks, 1);
         if (condition == .stopped) try service.trySetWorkbenchEnabled(from, false);
         if (condition == .cooling) {
@@ -48362,8 +48320,8 @@ test "direct workbench freight guards both warehouse legs at the exact departure
     state.time = .{ .milliseconds = 1000 };
     const supply = try WorkbenchFreightTest.warehouse(service, .{ 47, 42, 113 }, .planks, .providing, 1);
     const surplus = try WorkbenchFreightTest.warehouse(service, .{ 28, 42, 113 }, .planks, .requesting, 0);
-    service.notifyWarehouseChanged(state.warehouses.get(supply).?);
-    service.notifyWarehouseChanged(state.warehouses.get(surplus).?);
+    service.notifyLogisticsChange(.{ .warehouse_changed = state.warehouses.get(supply).? });
+    service.notifyLogisticsChange(.{ .warehouse_changed = state.warehouses.get(surplus).? });
     const one: quarry_scheduler.Budget = .{ .examinations = 1, .starts = 1 };
     for (0..64) |_| service.processWorkbenchFreightScheduling(one);
     try std.testing.expectEqual(0, state.warehouses.delivery_state.records.count());
@@ -48391,8 +48349,8 @@ test "direct workbench freight retains the earlier warehouse supplier comparison
     const consumer = try T.bench(service, .{ 67, 42, 113 }, .pallets, false);
     const provider = try WorkbenchFreightTest.warehouse(service, .{ 40, 45, 113 }, .planks, .providing, 1);
     const requester = try WorkbenchFreightTest.warehouse(service, .{ 28, 45, 113 }, .planks, .requesting, 3);
-    service.notifyWarehouseChanged(warehouses.get(provider).?);
-    service.notifyWarehouseChanged(warehouses.get(requester).?);
+    service.notifyLogisticsChange(.{ .warehouse_changed = warehouses.get(provider).? });
+    service.notifyLogisticsChange(.{ .warehouse_changed = warehouses.get(requester).? });
     try D.stockOutput(service, bench, .planks, 1);
     const from = (try service.activeWorkbench(bench)).record.geometry;
     const to = (try service.activeWorkbench(consumer)).record.geometry;
@@ -48441,8 +48399,8 @@ test "direct workbench freight leaves a losing request open for warehouse stock 
     const second = try T.bench(service, .{ 53, 40, 113 }, .pallets, false);
     const supplier = try WorkbenchFreightTest.warehouse(service, .{ 54, 42, 113 }, .planks, .providing, 1);
     const destination = try WorkbenchFreightTest.warehouse(service, .{ 20, 48, 113 }, .planks, .requesting, 0);
-    service.notifyWarehouseChanged(state.warehouses.get(supplier).?);
-    service.notifyWarehouseChanged(state.warehouses.get(destination).?);
+    service.notifyLogisticsChange(.{ .warehouse_changed = state.warehouses.get(supplier).? });
+    service.notifyLogisticsChange(.{ .warehouse_changed = state.warehouses.get(destination).? });
     try D.stockOutput(service, from, .planks, 2);
     try T.runToIdle(service);
 
@@ -48478,7 +48436,7 @@ test "direct workbench freight paces another ready input and warehouse while the
     const first = try T.bench(service, .{ 35, 40, 113 }, .pallets, false);
     const second = try T.bench(service, .{ 53, 40, 113 }, .pallets, false);
     const warehouse = try WorkbenchFreightTest.warehouse(service, .{ 20, 48, 113 }, .planks, .requesting, 0);
-    service.notifyWarehouseChanged(state.warehouses.get(warehouse).?);
+    service.notifyLogisticsChange(.{ .warehouse_changed = state.warehouses.get(warehouse).? });
     try DirectWorkbenchAuthorityTest.stockOutput(service, source, .planks, 2);
     try T.runToIdle(service);
 
@@ -48630,7 +48588,7 @@ test "direct workbench freight reopens a failed funded comparison before warehou
     const fast_food = try T.foodWarehouse(&fixture, .{ 134, 48, 113 });
     const slow_food = try T.foodWarehouse(&fixture, .{ 10, 58, 113 });
     const warehouse = try WorkbenchFreightTest.warehouse(service, .{ 56, 53, 113 }, .planks, .providing, 1);
-    service.notifyWarehouseChanged(state.warehouses.get(warehouse).?);
+    service.notifyLogisticsChange(.{ .warehouse_changed = state.warehouses.get(warehouse).? });
     try T.deposit(service, fast_food, 50);
     try T.deposit(service, slow_food, 500);
     try D.stockOutput(service, faster, .planks, 1);
@@ -48931,8 +48889,8 @@ test "local worker food gives an older quarry its turn after a cheaper bench, th
     defer service.quarry_opportunities.deinit(a);
     service.construction_opportunities = try .init(a, 8);
     defer service.construction_opportunities.deinit(a);
-    service.notifyWarehouseChanged(destination);
-    service.notifyWarehouseChanged(state.warehouses.records.get(1).?);
+    service.notifyLogisticsChange(.{ .warehouse_changed = destination });
+    service.notifyLogisticsChange(.{ .warehouse_changed = state.warehouses.records.get(1).? });
     const quarry = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = .{ 7, 40, 20 }, .size = .{ 12, 1, 1 } } });
     const quarry_identity: warehouse_state.Identity = .{ .world_session = service.world_session, .kind = .quarry, .id = quarry.id, .lifetime = quarry.id };
     const quarry_work: FoodWork = .{ .object = quarry_identity, .kind = .quarry };
@@ -48986,7 +48944,7 @@ test "local worker food lets an affordable workbench use material an older hungr
     const warehouse = try T.foodWarehouse(&f, .{ 30, 28, 70 });
     service.construction_opportunities = try .init(a, 8);
     defer service.construction_opportunities.deinit(a);
-    service.notifyWarehouseChanged(state.get(supplier).?);
+    service.notifyLogisticsChange(.{ .warehouse_changed = state.get(supplier).? });
     const site = try T.addSite(service);
     try T.runToIdle(service);
     const construction: FoodWork = .{ .object = site, .kind = .construction };
@@ -49033,7 +48991,7 @@ test "local worker food honors the first site's material turn unless only the ol
         try state.blueprints.insertInstance(a, service.layout, second);
         service.construction_opportunities = try .init(a, 8);
         defer service.construction_opportunities.deinit(a);
-        service.notifyWarehouseChanged(warehouses.get(source).?);
+        service.notifyLogisticsChange(.{ .warehouse_changed = warehouses.get(source).? });
         const first = try T.addSite(service);
         const older = service.constructionIdentity(second);
         const definition = state.blueprints.definitions.get(1).?.definition;
@@ -49088,14 +49046,14 @@ test "local worker food keeps mixed material turns ahead of a sliced wake queue"
         const preferred, const work: FoodWork = if (requester_turn) selected: {
             const receiver = try warehouses.registerWithRole(a, try f.base(.{ 100, 10, 70 }, .{ 1, 1 }), .planks, .requesting);
             try warehouses.getPtr(receiver.identity).?.put(.planks, 3);
-            service.notifyWarehouseChanged(warehouses.get(receiver.identity).?);
+            service.notifyLogisticsChange(.{ .warehouse_changed = warehouses.get(receiver.identity).? });
             break :selected .{ receiver.identity, .{ .object = source, .kind = .warehouse_haul } };
         } else selected: {
             const bench = try T.bench(service, .{ 26, 14, 86 }, .pallets, false);
             const object = service.workbenchFoodIdentity(bench.id);
             break :selected .{ object, .{ .object = object, .kind = .workbench_inbound } };
         };
-        service.notifyWarehouseChanged(warehouses.get(source).?);
+        service.notifyLogisticsChange(.{ .warehouse_changed = warehouses.get(source).? });
         const site = try T.addSite(service);
         const construction: FoodWork = .{ .object = site, .kind = .construction };
         try T.runToIdle(service);
@@ -49149,7 +49107,7 @@ test "food wait inspection reports the quarry operation and updates on decay, st
     try T.deposit(service, payer, 55);
     service.quarry_opportunities = try .init(a, 8);
     defer service.quarry_opportunities.deinit(a);
-    service.notifyWarehouseChanged(receiver);
+    service.notifyLogisticsChange(.{ .warehouse_changed = receiver });
     const quarry = try service.tryRegisterExtractionZone(.{ .bounds = .{ .min = cell, .size = .{ 1, 1, 1 } } });
     const object: warehouse_state.Identity = .{ .world_session = service.world_session, .kind = .quarry, .id = quarry.id, .lifetime = quarry.id };
     try T.runToIdle(service);
@@ -49276,7 +49234,7 @@ test "spatial change wakes construction and tree blockers only after a relevant 
     state.test_food_fixture = false;
     service.construction_opportunities = try .init(a, 8);
     defer service.construction_opportunities.deinit(a);
-    service.notifyWarehouseChanged(state.warehouses.records.get(1).?);
+    service.notifyLogisticsChange(.{ .warehouse_changed = state.warehouses.records.get(1).? });
     const site = try T.addSite(service);
     try T.runToIdle(service);
     const instance = state.blueprints.instances.get(site.id).?;
@@ -49327,7 +49285,7 @@ test "food wait inspection finds a supported sibling at the same construction pi
     const source = state.warehouses.records.get(1).?;
     service.construction_opportunities = try .init(a, 8);
     defer service.construction_opportunities.deinit(a);
-    service.notifyWarehouseChanged(source);
+    service.notifyLogisticsChange(.{ .warehouse_changed = source });
     const site = try T.addSite(service);
     try T.runToIdle(service);
     const inspection = &f.client.food_wait_inspection;
@@ -49373,8 +49331,8 @@ test "food wait inspection keeps a construction fallback across polls beyond the
     try warehouses.getPtr(late.identity).?.put(.planks, 4);
     service.construction_opportunities = try .init(a, 8);
     defer service.construction_opportunities.deinit(a);
-    service.notifyWarehouseChanged(warehouses.get(early).?);
-    service.notifyWarehouseChanged(warehouses.get(late.identity).?);
+    service.notifyLogisticsChange(.{ .warehouse_changed = warehouses.get(early).? });
+    service.notifyLogisticsChange(.{ .warehouse_changed = warehouses.get(late.identity).? });
     const site = try T.addSite(service);
     try T.runToIdle(service);
 
@@ -49383,7 +49341,7 @@ test "food wait inspection keeps a construction fallback across polls beyond the
     service.wakeConstructionNeighbors(missing);
     try T.runToIdle(service);
     _ = try warehouses.getPtr(early).?.setEnabled(false);
-    service.notifyWarehouseChanged(warehouses.get(early).?);
+    service.notifyLogisticsChange(.{ .warehouse_changed = warehouses.get(early).? });
 
     try std.testing.expectEqual(null, f.inspectFoodWait(site));
     const sibling = f.inspectFoodWait(site).?;
@@ -49507,8 +49465,8 @@ test "local worker food keeps distinct pickup wakes and a feasible construction 
 
     service.construction_opportunities = try .init(a, 8);
     defer service.construction_opportunities.deinit(a);
-    service.notifyWarehouseChanged(planks);
-    service.notifyWarehouseChanged(storage_state.get(stone.identity).?);
+    service.notifyLogisticsChange(.{ .warehouse_changed = planks });
+    service.notifyLogisticsChange(.{ .warehouse_changed = storage_state.get(stone.identity).? });
     const site = try T.addSite(service);
     const work: FoodWork = .{ .object = site, .kind = .construction };
     const near_shape: food_coverage.Shape = .warehouse(storage_state.world_size, planks.geometry);
@@ -49572,9 +49530,9 @@ test "local worker food parks unfunded outbound and stone while a workbench acce
     const destination = try storage_state.registerWithRole(a, try f.base(.{ 11, 17, 130 }, .{ 1, 1 }), .plain_concrete, .requesting);
     try storage_state.getPtr(stone.identity).?.put(.crushed_stone, 3);
     try storage_state.getPtr(cement.identity).?.put(.cement, 1);
-    service.notifyWarehouseChanged(storage_state.get(stone.identity).?);
-    service.notifyWarehouseChanged(storage_state.get(cement.identity).?);
-    service.notifyWarehouseChanged(destination);
+    service.notifyLogisticsChange(.{ .warehouse_changed = storage_state.get(stone.identity).? });
+    service.notifyLogisticsChange(.{ .warehouse_changed = storage_state.get(cement.identity).? });
+    service.notifyLogisticsChange(.{ .warehouse_changed = destination });
     const payer = try T.foodWarehouse(&f, .{ 28, 20, 130 });
 
     const now = service.worker_state.time.milliseconds;
@@ -49612,7 +49570,7 @@ test "local worker food leaves an unfunded outbound-only bench idle until nearby
     service.processWorkbenchDeadlines();
 
     const receiver = try warehouses.registerWithRole(a, try f.base(.{ 11, 17, 130 }, .{ 1, 1 }), .planks, .requesting);
-    service.notifyWarehouseChanged(receiver);
+    service.notifyLogisticsChange(.{ .warehouse_changed = receiver });
     const payer = try T.foodWarehouse(&f, .{ 28, 20, 130 });
     const expected = try workbench_jobs.route(warehouses.world_size, entry.record.geometry, receiver.geometry, .outbound, service.worker_state.time.milliseconds);
     try T.runToIdle(service);
@@ -49719,7 +49677,7 @@ test "food wait inspection replaces the food freight receiver and clears an inef
     const before_stop = near_record.*;
     _ = try near_record.setEnabled(false);
     warehouses.warehouseChanged(before_stop);
-    service.notifyWarehouseChanged(near_record.*);
+    service.notifyLogisticsChange(.{ .warehouse_changed = near_record.* });
     try std.testing.expectEqual(null, f.inspectFoodWait(object));
     try T.runToIdle(service);
     try std.testing.expectEqual(far_route.haul.food, f.inspectFoodWait(object).?.shortage.cost.total());
@@ -49728,7 +49686,7 @@ test "food wait inspection replaces the food freight receiver and clears an inef
     const before_role = far_record.*;
     _ = try far_record.setRole(.normal);
     warehouses.warehouseChanged(before_role);
-    service.notifyWarehouseChanged(far_record.*);
+    service.notifyLogisticsChange(.{ .warehouse_changed = far_record.* });
     try std.testing.expectEqual(null, f.inspectFoodWait(object));
     try T.runToIdle(service);
     try std.testing.expectEqual(null, f.inspectFoodWait(object));
@@ -49736,7 +49694,7 @@ test "food wait inspection replaces the food freight receiver and clears an inef
     const before_request = far_record.*;
     _ = try far_record.setRole(.requesting);
     warehouses.warehouseChanged(before_request);
-    service.notifyWarehouseChanged(far_record.*);
+    service.notifyLogisticsChange(.{ .warehouse_changed = far_record.* });
     try T.runToIdle(service);
     try std.testing.expectEqual(far_route.haul.food, f.inspectFoodWait(object).?.shortage.cost.total());
     try T.deposit(service, payer, 600);
@@ -49774,6 +49732,51 @@ test "food freight stopped payer updates only nearby discovery and wakes local f
     try std.testing.expectEqual(@as(u32, 0), T.stock(service, payer));
     try std.testing.expectEqual(@as(usize, 1), service.food_freight_schedule.changes.len);
     try T.runToIdle(service);
+}
+
+test "logistics change reindexes both directions of a warehouse food material change" {
+    const a = std.testing.allocator;
+    var f: WarehouseAuthorityFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state;
+    state.test_food_fixture = false;
+    const material = &service.warehouse_haul_opportunities;
+    material.* = try .init(a, 1);
+    defer material.deinit(a);
+    const pallet: [3]u32 = .{ 45, 20, 130 };
+    const geometry = try f.base(pallet, .{ 1, 1 });
+    var request: WarehouseRequest = .{
+        .client = &f.client,
+        .request_id = 1,
+        .payload = .{
+            .actor = .{ .viewpoint = WarehouseAuthorityFixture.view(pallet) },
+            .action = .{ .register = .{ .aim_cell = pallet, .material = .planks, .role = .requesting } },
+        },
+    };
+    const identity = (try service.tryWarehouseAction(request, geometry)).warehouse.?.identity;
+    request.payload.action = .{ .stop = identity };
+    _ = try service.tryWarehouseAction(request, null);
+    const source = try LocalWorkerFoodTest.foodWarehouse(&f, .{ 56, 21, 130 });
+    try service.rebuildFoodFreightIndex();
+    const freight = &service.food_freight_schedule;
+    try std.testing.expectEqual(.planks, material.knownWarehouse(identity).?.material);
+    try std.testing.expectEqual(0, freight.changes.len);
+
+    request.payload.action = .{ .material = .{ .identity = identity, .material = .food_crate } };
+    _ = try service.tryWarehouseAction(request, null);
+    try std.testing.expectEqual(null, material.knownWarehouse(identity));
+    try std.testing.expectEqual(1, freight.changes.len);
+    try LocalWorkerFoodTest.runToIdle(service);
+
+    // A receiver's retained requester turn survives Stop and belongs to food freight.
+    try freight.requester_turns.put(a, identity, source);
+    request.payload.action = .{ .material = .{ .identity = identity, .material = .tree_trunk } };
+    _ = try service.tryWarehouseAction(request, null);
+    try std.testing.expectEqual(.tree_trunk, material.knownWarehouse(identity).?.material);
+    try std.testing.expectEqual(1, freight.changes.len);
+    try std.testing.expect(!freight.requester_turns.contains(identity));
 }
 
 test "food freight normal pair retries for an arrival boundary and merges at scheduled time" {
@@ -50057,7 +50060,7 @@ test "food mixed save restores the hand, harvest, freight, and paid construction
                 try payer_record.putFood(crate, .at(state.time));
                 try service.warehouse_food_deadlines.reserve(service.allocator, payer_record.identity.id);
                 service.setWarehouseFoodExpiry(payer_record.identity.id, payer_record.food_stock.expiry());
-                service.foodWarehouseChanged(payer_record.*, true);
+                service.notifyLogisticsChange(.{ .food_warehouse_changed = .{ .record = payer_record.*, .replenished = true } });
             }
             try LocalWorkerFoodTest.runToIdle(service);
             var freight: ?@import("warehouse_deliveries.zig").Delivery = null;
