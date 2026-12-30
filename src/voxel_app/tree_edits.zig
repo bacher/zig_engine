@@ -10,6 +10,14 @@ pub const Player = struct { id: u64, inventory_revision: u64 };
 
 pub const Claim = enum { quarry, blueprint, warehouse, workbench, gatherer, log_pile };
 
+pub fn memberMaterial(role: shapes.Role) BlockType {
+    return switch (role) {
+        .sapling => .sapling,
+        .trunk => .living_trunk,
+        .leaf => .leaves,
+    };
+}
+
 pub const Blocker = struct {
     cell: ?shapes.WorldCell,
     reason: union(enum) {
