@@ -26,6 +26,7 @@ const WORLD_SIZE = test_layout.size_in_chunks;
 const Side = @import("engine").voxel_chunk.Side;
 const transformations = @import("block_transformations.zig");
 pub const world_clock = @import("world_clock.zig");
+const world_change = @import("world_change.zig");
 pub const hand_crafting = @import("hand_crafting.zig");
 const rules = @import("block_rules.zig");
 const mutation_guard = @import("mutation_guard.zig");
@@ -3726,8 +3727,11 @@ pub const WorldDataService = struct {
         if (client.registered_player_id != id) return;
         const next_body: ?u64 = if (ready) id else null;
         if (client.body_player != next_body) {
-            if (client.body_player) |old| if (self.players.get(old)) |player| self.wakeTreeGrowthBody(player.feet, null);
+            const previous = client.body_player;
             client.body_player = next_body;
+            if (previous) |old| if (self.players.get(old)) |player| {
+                self.notifySpatialChange(.{ .occupancy_released = .{ .player_body = .{ .before = player.feet, .after = null } } });
+            };
         }
         client.registered_player_ready = ready;
         client.registered_player_queued = false;
@@ -5374,13 +5378,7 @@ pub const WorldDataService = struct {
         self.removeDirectWorkbenchRetry(entry);
         self.direct_workbench.removed(self.worker_state.liveAllocator(self.allocator), self.workbenchFoodIdentity(identity.id));
         if (configured) self.worker_state.workbench_schedule.removeConfigured();
-        if (self.worker_state.tree_growth.parked.count() != 0) {
-            const geometry = entry.record.geometry;
-            var cells = geometry.bounds(self.layout).?.cells(self.layout.size_in_blocks[0]);
-            while (cells.next()) |cell| if (geometry.requirement(self.layout.size_in_blocks[0], cell) != null) {
-                self.wakeTreeGrowthCell(cell);
-            };
-        }
+        self.notifySpatialChange(.{ .occupancy_released = .{ .workbench = entry.record.geometry } });
         self.workbenchDiscoveryChanged(entry.record.geometry);
         self.log_pile_dispatch.wakeCapacity();
         self.lifecycle.unsaved_work = true;
@@ -5865,8 +5863,7 @@ pub const WorldDataService = struct {
                 self.forgetFoodObject(food_freight.object(self.world_session, .{ .basket = record.id }));
                 self.basketFreightChanged(record.id, record.position);
                 gathererChanged(self, record.position);
-                self.wakeTreeGrowthCell(record.position);
-                if (record.position[2] != 0) self.wakeTreeGrowthCell(.{ record.position[0], record.position[1], record.position[2] - 1 });
+                self.notifySpatialChange(.{ .occupancy_released = .{ .gatherer = record.position } });
                 self.foodSourceChanged(.point(record.position), false);
             },
             .take => {
@@ -6886,7 +6883,7 @@ pub const WorldDataService = struct {
                     self.warehouseFreightChanged(removed, null);
                     self.forgetFoodObject(identity);
                 } else self.notifyWarehouseRemoved(identity);
-                self.wakeTreeGrowthWarehouse(removed.geometry);
+                self.notifySpatialChange(.{ .occupancy_released = .{ .warehouse = removed.geometry } });
                 self.warehouseDiscoveryChanged(removed.geometry);
                 result.retired = identity;
                 return result;
@@ -11263,7 +11260,7 @@ pub const WorldDataService = struct {
         self.construction_opportunities.targetChanged(instance, fulfillment.cell_index, self.layout.encodeChunkCoords(coords), true);
         self.construction_opportunities.releaseSite(instance.id, instance.phase != .building);
         if (instance.phase != .building) self.forgetFoodObject(self.constructionIdentity(instance));
-        self.wakeConstructionNeighbors(operation.block);
+        self.notifySpatialChange(.{ .construction_fulfilled = operation.block });
     }
 
     fn clearDirectConstructionShortfall(self: *WorldDataService, site: warehouse_state.Identity, index: u32) void {
@@ -11274,8 +11271,16 @@ pub const WorldDataService = struct {
         }
     }
 
+    inline fn notifySpatialChange(self: *WorldDataService, change: world_change.SpatialChange) void {
+        world_change.routeSpatial(self, change, .{
+            .construction_neighbors = wakeConstructionNeighbors,
+            .tree_cell = wakeTreeGrowthCell,
+            .tree_occupancy = wakeTreeGrowthOccupancy,
+            .quarry_terrain = wakeQuarryTerrain,
+        });
+    }
+
     fn wakeConstructionNeighbors(self: *WorldDataService, block: [3]u32) void {
-        self.wakeTreeGrowthCell(block);
         const center: rules.Cell = .{ block[0], block[1], block[2] };
         const offsets = [_]rules.Cell{ .{ 0, 0, 0 }, .{ 0, 0, 1 }, .{ -1, 0, 0 }, .{ 1, 0, 0 }, .{ 0, -1, 0 }, .{ 0, 1, 0 } };
         for (offsets) |offset| {
@@ -11515,7 +11520,7 @@ pub const WorldDataService = struct {
             .completion_tick = completion.completion_tick,
         });
         std.debug.assert(state.complete(instance_id));
-        self.worker_state.tree_growth.notify(.{ .blueprint = instance_id });
+        self.notifySpatialChange(.{ .occupancy_released = .{ .blueprint = instance_id } });
         self.publishWorkbenchRegistrations(&benches);
         benches.commit(&self.worker_state.workbenches, live);
         if (huts) |prepared| {
@@ -12408,6 +12413,30 @@ pub const WorldDataService = struct {
         growth.notify(.{ .food_expiry = cell });
     }
 
+    inline fn wakeTreeGrowthOccupancy(self: *WorldDataService, release: world_change.OccupancyRelease) void {
+        switch (release) {
+            .blueprint => |instance_id| self.worker_state.tree_growth.notify(.{ .blueprint = instance_id }),
+            .gatherer => |cell| {
+                self.wakeTreeGrowthCell(cell);
+                if (cell[2] != 0) self.wakeTreeGrowthCell(.{ cell[0], cell[1], cell[2] - 1 });
+            },
+            .log_pile => |withdrawal| {
+                self.wakeTreeGrowthCell(withdrawal.vacated_slot);
+                if (withdrawal.released_support) |floor| self.wakeTreeGrowthCell(floor);
+            },
+            .player_body => |body| self.wakeTreeGrowthBody(body.before, body.after),
+            .warehouse => |geometry| self.wakeTreeGrowthWarehouse(geometry),
+            .workbench => |geometry| {
+                if (self.worker_state.tree_growth.parked.count() == 0) return;
+                const width = self.layout.size_in_blocks[0];
+                var cells = geometry.bounds(self.layout).?.cells(width);
+                while (cells.next()) |cell| if (geometry.requirement(width, cell) != null) {
+                    self.wakeTreeGrowthCell(cell);
+                };
+            },
+        }
+    }
+
     fn wakeTreeGrowthWarehouse(self: *WorldDataService, geometry: warehouse_layout.Geometry) void {
         if (self.worker_state.tree_growth.parked.count() == 0) return;
         var z: i8 = 0;
@@ -12814,7 +12843,7 @@ pub const WorldDataService = struct {
         }
         self.publishWorkbenchRegistrations(&plan.benches);
         plan.benches.commit(&state.workbenches, live);
-        for (plan.writes.keys()) |cell| self.wakeConstructionNeighbors(cell);
+        self.notifySpatialChange(.{ .tree_terrain = plan.writes.keys() });
         self.lifecycle.unsaved_work = true;
     }
 
@@ -13281,7 +13310,7 @@ pub const WorldDataService = struct {
                 if (sub.mode == .blocks) sub.boundaries_pending = true;
             };
         }
-        for (removed.keys()) |cell| self.wakeConstructionNeighbors(cell);
+        self.notifySpatialChange(.{ .tree_terrain = removed.keys() });
         if (paid) |job| {
             const worker = regional_job_stream.Record.fromLumberjack(self.world_session, job);
             state.regional_observation.complete(allocator, worker.identity.key()) catch {};
@@ -13584,6 +13613,7 @@ pub const WorldDataService = struct {
 
         state.log_piles.commitTake(live, change);
         self.log_pile_dispatch.stockChanged(live, change.record, state.time.milliseconds);
+        self.notifySpatialChange(.{ .occupancy_released = .{ .log_pile = withdrawal } });
         self.publishLogPileChange(&change);
         if (grass_chunk) |id| {
             const chunk = state.modified_chunks.getPtr(id).?;
@@ -13602,10 +13632,6 @@ pub const WorldDataService = struct {
     }
 
     fn publishLogPileChange(self: *WorldDataService, change: *const log_pile_state.Change) void {
-        if (change.withdrawal) |withdrawal| {
-            self.wakeTreeGrowthCell(withdrawal.vacated_slot);
-            if (withdrawal.released_support) |floor| self.wakeTreeGrowthCell(floor);
-        }
         // Views use the whole split to cull packed faces across chunk edges.
         // Refresh every old claim chunk, even an empty one after withdrawal.
         for (change.chunks.items()) |coords| {
@@ -13631,11 +13657,14 @@ pub const WorldDataService = struct {
         return result;
     }
 
+    fn wakeQuarryTerrain(self: *WorldDataService, edit: world_change.PhysicalEdit) void {
+        if (self.worker_state.zones.recordAt(edit.cell)) |quarry| self.quarry_opportunities.wakeQuarry(quarry.id, edit.has_reply_client);
+    }
+
     /// Publication for every caller of the certified physical edit. All backing
     /// capacity was reserved by that edit before its resource commit.
     fn publishPhysicalEdit(self: *WorldDataService, block: [3]u32, result: WorkerState.ApplyResult, reply_client: ?*Client) void {
-        self.wakeConstructionNeighbors(block);
-        if (self.worker_state.zones.recordAt(block)) |quarry| self.quarry_opportunities.wakeQuarry(quarry.id, reply_client != null);
+        self.notifySpatialChange(.{ .physical_edit = .{ .cell = block, .has_reply_client = reply_client != null } });
         const coords, const local = world_module.splitBlockCoords(block);
         const position = self.layout.encodeChunkCoords(coords);
         for (self.worker_state.road_changes.items) |id| {
@@ -13718,8 +13747,10 @@ pub const WorldDataService = struct {
         player.craft_generation = old.craft_generation;
         player.craft = old.craft;
         if (!std.meta.eql(old, player)) {
-            if (client.body_player == player.id and !std.meta.eql(old.feet, player.feet)) self.wakeTreeGrowthBody(old.feet, player.feet);
             self.players.getPtr(player.id).?.* = player;
+            if (client.body_player == player.id and !std.meta.eql(old.feet, player.feet)) {
+                self.notifySpatialChange(.{ .occupancy_released = .{ .player_body = .{ .before = old.feet, .after = player.feet } } });
+            }
             self.player_generation +%= 1;
             self.lifecycle.unsaved_work = true;
         }
@@ -49229,6 +49260,58 @@ test "food wait inspection refreshes a directed food freight route across unrela
     try std.testing.expectEqual(before, service.inspectFoodWait(sender.identity, inspection).?);
     _ = try warehouses.getPtr(receiver.identity).?.setEnabled(false);
     try std.testing.expectEqual(null, service.inspectFoodWait(sender.identity, inspection));
+}
+
+test "spatial change wakes construction and tree blockers only after a relevant edit commits" {
+    const a = std.testing.allocator;
+    const T = LocalWorkerFoodTest;
+    const target: [3]u32 = .{ 10, 20, 70 };
+    const near: [3]u32 = .{ 9, 20, 70 };
+    const far: [3]u32 = .{ 9, 23, 70 };
+    var f: WarehouseAuthorityFixture = undefined;
+    try ConstructionJobAuthorityTest.direct(&f, target, .{ 1, 1, 1 }, &.{.planks});
+    defer f.deinit();
+    const service = &f.service;
+    const state = &service.worker_state;
+    state.test_food_fixture = false;
+    service.construction_opportunities = try .init(a, 8);
+    defer service.construction_opportunities.deinit(a);
+    service.notifyWarehouseChanged(state.warehouses.records.get(1).?);
+    const site = try T.addSite(service);
+    try T.runToIdle(service);
+    const instance = state.blueprints.instances.get(site.id).?;
+    const coords, _ = world_module.splitBlockCoords(target);
+    const chunk = service.layout.encodeChunkCoords(coords);
+    const opportunities = &service.construction_opportunities;
+    try std.testing.expect(opportunities.targetWaitingForFood(instance, 0, chunk));
+
+    // Seed just the dependency index so the test can inspect queued wakes at
+    // the exact commit boundary, independent of the next growth turn.
+    const growth = &state.tree_growth;
+    growth.* = .init(service.layout.size_in_blocks);
+    state.time.milliseconds = tree_growth.Stage.sapling.durationMs();
+    const blockers = [_]tree_growth.Dependency{ .{ .cell = near }, .{ .body = near }, .{ .cell = .{ 8, 20, 70 } } };
+    for (blockers, 0..) |blocker, i| {
+        const plant = try growth.preparePlant(a, 0, .{ @intCast(20 + i * 12), 20, 70 }, .{});
+        growth.commitPlant(plant);
+        _ = try growth.park(a, plant, state.time, blocker);
+    }
+    const edits = [_]BlockOperation{
+        .{ .block = near, .action = .{ .put = .snow }, .player = .{ .id = 1, .expected_sequence = 0, .inventory_revision = 1 } },
+        .{ .block = far, .action = .{ .put = .snow } },
+        .{ .block = near, .action = .{ .put = .snow } },
+    };
+    for (edits, [_]OperationStatus{ .inventory_mismatch, .success, .success }, 0..) |operation, status, i| {
+        service.processRequest(.{ .operation = .{ .client = &f.client, .request_id = i + 1, .operation = operation } });
+        try std.testing.expectEqual(i + 1, f.client.pending.responses.items.len);
+        try std.testing.expectEqual(status, f.client.pending.responses.items[i].operation.?.status);
+        const relevant_commit = i == edits.len - 1;
+        try std.testing.expectEqual(!relevant_commit, opportunities.targetWaitingForFood(instance, 0, chunk));
+        try std.testing.expectEqual(!relevant_commit, growth.parked.contains(blockers[0]));
+        try std.testing.expect(growth.parked.contains(blockers[1]));
+        try std.testing.expect(growth.parked.contains(blockers[2]));
+        try std.testing.expectEqual(relevant_commit, growth.hasWakeups());
+    }
 }
 
 test "food wait inspection finds a supported sibling at the same construction pickup" {
