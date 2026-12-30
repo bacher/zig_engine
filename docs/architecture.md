@@ -70,6 +70,7 @@ quarry admission and phase completion run locally on the executor.
 | [`world_service_publication.zig`](../src/voxel_app/world_service_publication.zig) | Worker-side chunk discovery and extraction projections, partial batches under publication limits, and mailbox handoff. |
 | [`world_service_regional_publication.zig`](../src/voxel_app/world_service_regional_publication.zig) | Bounded regional job pages, revision checks, and time references for each observer. |
 | [`world_service_restore.zig`](../src/voxel_app/world_service_restore.zig) | Saved-world readers and validation across records and terrain. |
+| [`automatic_work.zig`](../src/voxel_app/automatic_work.zig) | Shared pause, shutdown, and final-save gate and rotating budget shares for automatic NPC work. |
 | [`world_save_capacity.zig`](../src/voxel_app/world_save_capacity.zig) | Read-only save admission checks and capture memory bounds. |
 | [`tree_lifecycle.zig`](../src/voxel_app/tree_lifecycle.zig) | Planting and growth validation, tree inspections, pile placement checks, and spatial growth wakes. |
 | [`tree_terrain_plan.zig`](../src/voxel_app/tree_terrain_plan.zig), [`tree_felling.zig`](../src/voxel_app/tree_felling.zig) | Staged tree ownership, block and grass changes for planting, uprooting and growth, and exact outgoing membership and terrain edits for felling. |
@@ -148,6 +149,8 @@ For a saved world, `WorldDataService` owns startup and installs restored state b
 Save capacity checks borrow state from the executor. Admission reserves capacity for planned records, including unreturned construction baskets and reserved log piles, and uses conservative terrain bounds where possible. After applying eligible player checkpoints, the service checks the terrain and final working memory requirements and sets the encoder queue budget. The service applies admitted mutations, freezes sources, starts the persistence job, and tracks its completion.
 
 Tree validation borrows the worker's terrain reads, spatial claims, and eligible player bodies. An inspection can report known mask blockers while a saved chunk is still loading. The worker owns read and capture waits and save admission. Once all preparation succeeds, it commits tree terrain, inventory, growth records, log piles, cut progress and workbench changes together as required by the edit.
+
+The executor wakes food-dependent work, samples the nine admission classes, and uses `automatic_work.zig` to divide 256 examinations and 16 starts among the ready classes. The first position rotates each turn. The service keeps each scheduler's readiness and commit checks close to the live state and clock. Blueprint authority also gates tree growth and paid cut completion, while logistics admissions also wait for retained capture sources. Food turns and stock turns still arbitrate individual objects during scheduler work.
 
 Each producer/consumer thread uses its own `Client` endpoint and controls its request-ID counter. The service owns the endpoint and its queued replies until teardown. The worker owns subscription state and packages under construction. Client methods use the shared request mailbox for submission and command-ledger accounting, and the worker uses that same queue to order requests with helper completions. The service allocator must support concurrent allocation.
 
