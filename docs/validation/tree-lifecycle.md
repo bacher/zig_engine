@@ -48,6 +48,10 @@ supplement the committed regression tests.
 
 ## Forest generation workload
 
+The [forest authority benchmark](tree-workload.md) reproduces the matched save
+and reload with the current generator and format, the forest simulation with
+and without an observer, and the order subdivision and food contention cases.
+
 Seed 12345, three rounds, beaches disabled, using the same 16 XY columns for the
 generator comparison. Column time sums cold column initialization. Snapshot time
 sums chunk and surface extraction. Tree memory is retained descriptor storage,
@@ -97,6 +101,9 @@ saplings with one removable adult-mask blocker each, and provided 24 warehouse s
 for logs. The observer subscribed to four surface regions and drained regional
 updates. Each run requested a normal save immediately before advancing to the shared
 cut and growth deadline, then cleared the eight blockers and advanced 20 world seconds.
+The [reproducible benchmark](tree-workload.md#cuts-growth-delivery-and-observation)
+waits until the authority captures the 570-second snapshot before advancing
+to the deadline.
 
 | Mode | Cuts | Departures and handovers | Cut, dispatch and save median wall time | End-to-end median wall time |
 | --- | ---: | ---: | ---: | ---: |

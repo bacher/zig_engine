@@ -621,6 +621,34 @@ pub fn build(b: *std.Build) void {
     run_quarry_workload_benchmark.has_side_effects = true; // A benchmark must not replay cached test output.
     b.step("bench-quarry-workload", "Measure automatic quarry service work with explicit optional probe limits (ReleaseFast; see docs/validation/quarry-workload.md)").dependOn(&run_quarry_workload_benchmark.step);
 
+    const tree_workload_options = b.addOptions();
+    const tree_rounds = b.option(usize, "tree-workload-rounds", "Positive number of rounds per forest workload case") orelse 3;
+    tree_workload_options.addOption(usize, "rounds", tree_rounds);
+    const tree_workload_benchmark = b.addTest(.{
+        .name = "tree-workload-benchmark",
+        .filters = &.{"forest authority workload benchmark"},
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/voxel_app/tree_workload_benchmark.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    tree_workload_benchmark.root_module.addOptions("tree_workload_options", tree_workload_options);
+    tree_workload_benchmark.root_module.linkLibrary(voxel_engine_lib);
+    tree_workload_benchmark.root_module.addImport("engine", voxel_engine_lib.root_module);
+    tree_workload_benchmark.root_module.addImport("persistence_c", persistence_c.mod);
+    tree_workload_benchmark.root_module.addImport("zmath", zmath.module("root"));
+    const run_tree_workload_benchmark = b.addRunArtifact(tree_workload_benchmark);
+    run_tree_workload_benchmark.stdio = .inherit;
+    run_tree_workload_benchmark.has_side_effects = true;
+    const tree_workload_step = b.step("bench-tree-workload", "Measure forest simulation, food contention, and save/reload (see docs/validation/tree-workload.md)");
+    if (tree_rounds == 0) {
+        tree_workload_step.dependOn(&b.addFail("-Dtree-workload-rounds must be positive").step);
+    } else {
+        tree_workload_step.dependOn(&run_tree_workload_benchmark.step);
+    }
+
     const food_workload_benchmark = b.addTest(.{
         .name = "food-workload-benchmark",
         .filters = &.{"food simulation workload benchmark"},
