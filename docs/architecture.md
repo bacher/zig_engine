@@ -67,6 +67,8 @@ quarry admission and phase completion run locally on the executor.
 | [`world_data_service.zig`](../src/voxel_app/world_data_service.zig) | Command ordering, authoritative revisions, subscriptions, batching, and retained modifications. |
 | [`world_service_client.zig`](../src/voxel_app/world_service_client.zig) | Per-client request IDs, command submission, checkpoints, and reply consumption. |
 | [`world_service_protocol.zig`](../src/voxel_app/world_service_protocol.zig), [`world_service_mailbox.zig`](../src/voxel_app/world_service_mailbox.zig) | In-process request and reply types, payload cleanup, and synchronized batch transfer. |
+| [`world_service_publication.zig`](../src/voxel_app/world_service_publication.zig) | Worker-side chunk discovery and extraction projections, partial batches under publication limits, and mailbox handoff. |
+| [`world_service_regional_publication.zig`](../src/voxel_app/world_service_regional_publication.zig) | Bounded regional job pages, revision checks, and time references for each observer. |
 | [`world_service_restore.zig`](../src/voxel_app/world_service_restore.zig) | Saved-world readers and validation across records and terrain. |
 | [`world_save_capacity.zig`](../src/voxel_app/world_save_capacity.zig) | Read-only save admission checks and capture memory bounds. |
 | [`tree_terrain_plan.zig`](../src/voxel_app/tree_terrain_plan.zig) | Prepared tree terrain changes and their staged chunk images. |
@@ -147,6 +149,8 @@ Save capacity checks borrow state from the executor. Admission reserves capacity
 Each producer/consumer thread uses its own `Client` endpoint and controls its request-ID counter. The service owns the endpoint and its queued replies until teardown. The worker owns subscription state and packages under construction. Client methods use the shared request mailbox for submission and command-ledger accounting, and the worker uses that same queue to order requests with helper completions. The service allocator must support concurrent allocation.
 
 Submission transfers owned request payloads to the queue on acceptance. The worker publishes owned reply packages, which move to the caller when it takes or waits for them. The caller then consumes or frees them using the service allocator. This ownership includes publication leases until their corresponding payloads are released. The service cleans up unclaimed replies after callers stop using the endpoints and the worker exits.
+
+The service orders publication to observers before operation acknowledgments and resolves terrain dependencies and retry deadlines. The publication modules borrow the worker's current state to assemble terrain and discovery replies and project regional jobs. A partial batch can send a complete terrain and extraction pair while keeping operation acknowledgments queued. The mailbox handoff advances sent revisions and regional job cursors for matching subscription tokens after the mailbox accepts the package.
 
 The blueprint capture workflow follows these ownership boundaries:
 

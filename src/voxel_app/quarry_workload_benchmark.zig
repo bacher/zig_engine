@@ -1117,13 +1117,17 @@ fn reportObserverScopes(f: *Fixture, observers: []Observer, label: []const u8, e
         label: []const u8,
         exact: bool,
         fn read(service: *Service, context: *@This()) !void {
+            const index = &service.worker_state.regional_observation;
             for (context.observers, 0..) |*observer, client_index| {
                 var visible: std.AutoHashMapUnmanaged(job_stream.Identity, void) = .empty;
                 defer visible.deinit(service.allocator);
                 var interests = observer.cache.regions.keyIterator();
                 while (interests.next()) |chunk| {
-                    const region = service.worker_state.regional_observation.regions.getPtr(chunk.*) orelse continue;
-                    for (region.pages.items) |page| for (page.records.items) |record| try visible.put(service.allocator, record.identity, {});
+                    const region = index.regions.getPtr(chunk.*) orelse continue;
+                    for (region.pages.items) |page| for (page.records.items) |key| {
+                        const job = index.jobs.getPtr(key) orelse return error.WorkloadMissingRegionalJob;
+                        try visible.put(service.allocator, job.record.identity, {});
+                    };
                 }
                 std.debug.print("quarry_observer_scope label={s} client_index={d} subscribed_chunks={d} authority_unique_jobs={d} installed_unique_jobs={d} lifetime_peak_installed_jobs={d} exact={} paused=true\n", .{
                     context.label, client_index, observer.cache.regions.count(), visible.count(), observer.cache.jobs.count(), observer.peak_jobs, context.exact,
@@ -1157,8 +1161,10 @@ fn verifyObserverConvergence(f: *Fixture, observers: []Observer) !void {
                     for (region.pages.items, 0..) |page, slot| {
                         const installed = entry.value_ptr.pages.get(@intCast(slot)) orelse return;
                         if (installed.epoch != index.epoch or installed.revision != page.revision or installed.records.count() != page.records.items.len) return;
-                        for (page.records.items) |value| {
-                            const copy = installed.records.get(value.identity.id) orelse return;
+                        for (page.records.items) |key| {
+                            const job = index.jobs.getPtr(key) orelse return error.WorkloadMissingRegionalJob;
+                            const value = job.record;
+                            const copy = installed.records.get(key) orelse return;
                             if (!std.meta.eql(copy, value)) return;
                             const actual = observer.cache.jobs.get(value.identity) orelse return;
                             if (!std.meta.eql(actual.record, value)) return;
@@ -1410,7 +1416,7 @@ test "quarry workload regression staggered enables wait for executor time when t
 
 test "quarry workload regression staggered warmup accepts real jobs at their causal enable times" {
     var fixture: RegressionFixture = undefined;
-    try fixture.initConfig(.{ .sites = 2, .pattern = .dense, .observers = .none, .realtime = false, .warmup_ms = 6_000, .stagger_ms = 3_000, .step_ms = 250, .full_sample_ms = 1_000, .report_ms = 0 });
+    try fixture.initConfig(.{ .sites = 2, .pattern = .dense, .observers = .active, .realtime = false, .warmup_ms = 6_000, .stagger_ms = 3_000, .step_ms = 250, .full_sample_ms = 1_000, .report_ms = 0 });
     defer fixture.deinit();
     const f = &fixture.world;
     var editor: Editor = .{ .client = try f.service.?.createClient() };
@@ -1438,6 +1444,12 @@ test "quarry workload regression staggered warmup accepts real jobs at their cau
         }
     };
     try onWorker(f.service.?, {}, Check.check);
+    var observer: [1]Observer = .{.{ .client = try f.service.?.createClient() }};
+    defer observer[0].cache.deinit(f.a);
+    try observer[0].subscribe(f);
+    try verifyObserverConvergence(f, &observer);
+    try std.testing.expect(observer[0].cache.jobs.count() > 0);
+    try reportObserverScopes(f, &observer, "verified_final", true);
 }
 
 test "quarry workload regression image refusal reports the cut before capture and can retry" {
