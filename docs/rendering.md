@@ -509,7 +509,7 @@ Frame statistics include candidate object count, uploaded instance-range size, v
 
 ## Sources and verification
 
-- [`engine.zig`](../src/engine/engine.zig): `draw`, `drawGameObject`, `drawGameObjectToShadowMap`, transform adjustment, and resize handling.
+- Frame drawing in `draw`, `drawSceneForward`, and `drawGameObjectToShadowMap`, plus transform adjustment and resize handling. [`engine.zig`](../src/engine/engine.zig)
 - [`light.zig`](../src/engine/light.zig): directional diffuse settings, cascade fitting, and camera-relative origins.
 - [`lighting_tests.zig`](../src/engine/lighting_tests.zig): single-light setup, angle limits and shared cascade/lighting direction, hemisphere intensity, diffuse parameter bounds and shader uniform values, and reset behavior.
 - [`zgui_utils.zig`](../src/engine/zgui_utils.zig): headless ImGui drag, collapse, and reset clicks using a 1280×820 logical display at 2× framebuffer density.

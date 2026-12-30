@@ -408,7 +408,8 @@ fn checkScenes(engine: *Engine, params: Engine.CreateTerrainHeightMapDescriptorP
     try checkTerrainGBuffer(engine, terrain, params.layers[0].texture);
     const loader = try engine.initLoader("man/man.gltf");
     defer loader.deinit();
-    const id = try engine.loadModel(&loader, loader.findFirstObjectWithMesh().?, .{ .animations = &.{"walkLikeMan"} });
+    const mesh = loader.findFirstObjectWithMesh().?;
+    const id = try engine.loadModel(&loader, mesh, .{ .animations = &.{"walkLikeMan"} });
     const model = engine.models_hash.get(id).?;
     try checkSceneMutation(engine, id);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, checkMutationFailures, .{ engine, id });
@@ -436,6 +437,11 @@ fn checkScenes(engine: *Engine, params: Engine.CreateTerrainHeightMapDescriptorP
         engine.active_scene = second;
     }
     try std.testing.expectEqualDeep(baseline, counts(engine.gctx));
+
+    var unskinned_mesh = mesh.*;
+    unskinned_mesh.skin = null;
+    const unskinned_id = try engine.loadModel(&loader, &unskinned_mesh, .{});
+    try checkForwardMeshUniforms(engine, unskinned_id, id);
 }
 
 fn checkTerrainGBuffer(engine: *Engine, terrain: *@import("model.zig").TerrainHeightMapModel, material: wgpu.Texture) !void {
@@ -565,6 +571,46 @@ fn checkTerrainHeightViews(engine: *Engine, params: Engine.CreateTerrainHeightMa
             try std.testing.expectError(error.InvalidTerrainHeightFormat, engine.createTerrainHeightMapModel(options));
         }
     }
+}
+
+fn checkForwardMeshUniforms(engine: *Engine, unskinned_id: Engine.LoadedModelId, skinned_id: Engine.LoadedModelId) !void {
+    const gctx = engine.gctx;
+    const scene = try engine.createScene(.{ .size_in_chunks = .{ 8, 8, 8 } });
+    defer scene.deinit();
+    try scene.addDirectionalLight(@import("light.zig").default_directional_light);
+    const GameObject = @import("game_object.zig").GameObject;
+    const meshes = [_]*GameObject{
+        try scene.addObject(.{ .model_id = unskinned_id, .position = .{ -1, 4, 0 }, .parent = null }),
+        try scene.addObject(.{ .model_id = skinned_id, .position = .{ 1, 4, 0 }, .parent = null, .animation_name = "walkLikeMan" }),
+    };
+    engine.prepareSceneObjects();
+    for (meshes) |mesh| try std.testing.expect(objectInPass(engine, 3, mesh));
+
+    const encoder = gctx.device.createCommandEncoder(null);
+    defer encoder.release();
+    const colors = [_]wgpu.RenderPassColorAttachment{
+        .{ .view = engine.first_pass_color_output_texture.view, .load_op = .clear, .store_op = .discard },
+        .{ .view = engine.first_pass_normal_output_texture.view, .load_op = .clear, .store_op = .discard },
+    };
+    const cases = [_][]const *GameObject{ &.{}, &meshes };
+    var uniform_bytes: [cases.len]u32 = undefined;
+    for (cases, &uniform_bytes) |candidates, *bytes| {
+        const pass = encoder.beginRenderPass(.{
+            .color_attachments = &colors,
+            .color_attachment_count = colors.len,
+            .depth_stencil_attachment = &.{ .view = engine.depth_texture.view, .depth_load_op = .clear, .depth_store_op = .discard },
+        });
+        defer pass.release();
+        const start_offset = gctx.uniforms.offset;
+        engine.drawSceneForward(pass, scene, candidates);
+        bytes.* = gctx.uniforms.offset - start_offset;
+        pass.end();
+    }
+    // Dawn's validation scope also checks the bindings across both mesh pipelines.
+    const commands = encoder.finish(null);
+    defer commands.release();
+    gctx.submit(&.{commands});
+    try std.testing.expectEqual(uniform_bytes[0], uniform_bytes[1]);
 }
 
 fn checkSceneMutation(engine: *Engine, id: Engine.LoadedModelId) !void {
