@@ -65,6 +65,8 @@ quarry admission and phase completion run locally on the executor.
 | [`src/voxel_app/main.zig`](../src/voxel_app/main.zig) | Streaming policy, response reconciliation, tools, surface extraction, and upload coordination. |
 | [`world.zig`](../src/voxel_app/world.zig) | Block contents, operations, local cache, and optimistic replay. |
 | [`world_data_service.zig`](../src/voxel_app/world_data_service.zig) | Command ordering, authoritative revisions, subscriptions, batching, and retained modifications. |
+| [`world_service_client.zig`](../src/voxel_app/world_service_client.zig) | Per-client request IDs, command submission, checkpoints, and reply consumption. |
+| [`world_service_protocol.zig`](../src/voxel_app/world_service_protocol.zig), [`world_service_mailbox.zig`](../src/voxel_app/world_service_mailbox.zig) | In-process request and reply types, payload cleanup, and synchronized batch transfer. |
 | [`world_generator.zig`](../src/voxel_app/world_generator.zig), [`perlin_noise.zig`](../src/voxel_app/perlin_noise.zig) | Deterministic heightmap terrain and flat test terrain. |
 | [`persistence/`](../src/voxel_app/persistence) | Versioned codecs, bounded encoding, WAL, recovery, compaction, macOS durability adapter, and crash model. |
 | [`timer_kernel.zig`](../src/voxel_app/timer_kernel.zig) | Fallible local block-timer planning and allocation-free commit through a fixed cutoff. |
@@ -133,7 +135,11 @@ The warehouse implementation shares the world-service executor while retaining s
 | Local block cache, outstanding commands, streaming state, player/controller and five-second position history | Voxel application's main thread. |
 | Face arrays in a received surface | Receiver, until ownership transfers to `VoxelGrid`'s upload queue. |
 
-GPU operations run on the application thread. The service generates data and face records without accessing GPU resources. Each producer/consumer thread uses its own client endpoint; a client's request-ID counter is not a shared multi-thread API. Service mailboxes use short mutex-protected sections, and an allocator used by the service must support concurrent allocation.
+GPU operations run on the application thread. The service generates data and face records without accessing GPU resources.
+
+Each producer/consumer thread uses its own `Client` endpoint and controls its request-ID counter. The service owns the endpoint and its queued replies until teardown. The worker owns subscription state and packages under construction. Client methods use the shared request mailbox for submission and command-ledger accounting, and the worker uses that same queue to order requests with helper completions. The service allocator must support concurrent allocation.
+
+Submission transfers owned request payloads to the queue on acceptance. The worker publishes owned reply packages, which move to the caller when it takes or waits for them. The caller then consumes or frees them using the service allocator. This ownership includes publication leases until their corresponding payloads are released. The service cleans up unclaimed replies after callers stop using the endpoints and the worker exits.
 
 The blueprint capture workflow follows these ownership boundaries:
 
