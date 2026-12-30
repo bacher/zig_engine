@@ -27,7 +27,7 @@ const Side = @import("engine").voxel_chunk.Side;
 const transformations = @import("block_transformations.zig");
 pub const world_clock = @import("world_clock.zig");
 const world_change = @import("world_change.zig");
-const CellClaims = @import("space_queries.zig").CellClaims;
+const space_queries = @import("space_queries.zig");
 pub const hand_crafting = @import("hand_crafting.zig");
 const rules = @import("block_rules.zig");
 const mutation_guard = @import("mutation_guard.zig");
@@ -5995,31 +5995,7 @@ pub const WorldDataService = struct {
         const state = &self.worker_state;
         if (!try state.zones.canRegister(registration.bounds, self.limits.extraction_zone_budgets)) return error.ConflictingClaim;
         if (self.store) |store| try registration.bounds.validate(self.layout.size_in_blocks, store.limits.zones.zone_budgets);
-        if (state.workbenches.intersects(self.layout, registration.bounds)) return error.ConflictingClaim;
-        if (state.gatherersIntersect(registration.bounds)) return error.ConflictingClaim;
-        if (state.log_piles.intersects(registration.bounds)) return error.ConflictingClaim;
-        const width = self.layout.size_in_blocks[0];
-        var chunks = registration.bounds.chunks(self.layout.size_in_blocks);
-        while (chunks.next()) |coords| {
-            const id = self.layout.encodeChunkCoords(@bitCast(coords));
-            for (state.blueprints.chunkInstances(id)) |instance_id| {
-                const instance = state.blueprints.instances.get(instance_id) orelse return error.MissingData;
-                if (!instance.active) continue;
-                const definition = state.blueprints.definitions.get(instance.definition_id) orelse return error.MissingData;
-                const bounds: extraction_zone.Bounds = .{ .min = instance.origin, .size = blueprint.rotatedSize(definition.definition.size, instance.rotation) };
-                if (registration.bounds.intersects(width, bounds)) return error.ConflictingClaim;
-            }
-            for (state.warehouses.claims.chunkReferences(coords)) |reference| {
-                if (registration.bounds.intersects(width, warehouseEnvelope(self.layout.size_in_blocks, reference.geometry))) return error.ConflictingClaim;
-            }
-        }
-    }
-
-    fn warehouseEnvelope(world_size: [3]u32, geometry: warehouse_layout.Geometry) extraction_zone.Bounds {
-        return .{
-            .min = geometry.worldCell(world_size, .{ geometry.bounds.xmin - 1, geometry.bounds.ymin - 1, 0 }).?,
-            .size = .{ @as(u32, geometry.bounds.width()) + 2, @as(u32, geometry.bounds.height()) + 2, warehouse_layout.levels },
-        };
+        if (try state.spaceQueries().blocksExtractionZone(registration.bounds)) return error.ConflictingClaim;
     }
 
     fn processExtractionZone(self: *WorldDataService, request: ExtractionZoneRequest) void {
@@ -6644,8 +6620,8 @@ pub const WorldDataService = struct {
         const ymax = @as(i64, geometry.origin[1]) + geometry.bounds.ymax + 1;
         if (ymin < inset or ymax >= self.layout.size_in_blocks[1] - inset) return error.OutOfBounds;
         if (!try self.worker_state.warehouses.claims.canInsert(self.layout.size_in_blocks, geometry)) return error.ConflictingClaim;
-        if (!self.worker_state.warehouseFitsWorkbenches(geometry)) return error.ConflictingClaim;
-        const claims = self.worker_state.cellClaims();
+        const claims = self.worker_state.spaceQueries();
+        if (!claims.warehouseFitsWorkbenches(geometry)) return error.ConflictingClaim;
         var y = geometry.bounds.ymin;
         while (y <= geometry.bounds.ymax) : (y += 1) {
             var x = geometry.bounds.xmin;
@@ -6741,8 +6717,8 @@ pub const WorldDataService = struct {
         }
         if (payload.action == .register) {
             const candidate = geometry orelse return error.InvalidGeometry;
-            if (self.worker_state.zones.intersects(warehouseEnvelope(self.layout.size_in_blocks, candidate)) or
-                !self.worker_state.warehouseFitsWorkbenches(candidate)) return error.ConflictingClaim;
+            const claims = self.worker_state.spaceQueries();
+            if (claims.warehouseEnvelopeIntersectsQuarry(candidate) or !claims.warehouseFitsWorkbenches(candidate)) return error.ConflictingClaim;
             const registration = payload.action.register;
             try self.checkFoodWarehouseCapacity(@as(usize, state.records.count()) + 1, state.food_count + @as(usize, @intFromBool(registration.material == .food_crate)));
             const record = try state.registerWithRole(self.allocator, candidate, registration.material, registration.role);
@@ -10216,7 +10192,7 @@ pub const WorldDataService = struct {
             while (instances.next()) |instance| {
                 if (!instance.active) continue;
                 const definition = constructions.definitions.get(instance.definition_id) orelse return error.InvalidExtractionZoneTerrain;
-                if (zones.intersects(.{ .min = instance.origin, .size = blueprint.rotatedSize(definition.definition.size, instance.rotation) })) return error.InvalidExtractionZoneTerrain;
+                if (zones.intersects(space_queries.constructionBounds(definition.definition.size, instance.origin, instance.rotation))) return error.InvalidExtractionZoneTerrain;
             }
             var terrain: RestoreTerrain = .{ .service = self, .store = saved };
             defer terrain.deinit();
@@ -10249,13 +10225,13 @@ pub const WorldDataService = struct {
     fn restoreWarehouses(self: *WorldDataService, saved: *storage.Store) !void {
         var state = try warehouse_wire.decodeStateAt(self.allocator, saved.warehouses, @bitCast(self.layout.size_in_blocks), self.world_session, saved.limits.warehouses, .at(try format.decodeGlobal(saved.global)));
         errdefer state.deinit(self.allocator);
-        const claims = self.worker_state.cellClaims();
+        const claims = self.worker_state.spaceQueries();
         var terrain: RestoreTerrain = .{ .service = self, .store = saved };
         defer terrain.deinit();
         var records = state.records.valueIterator();
         while (records.next()) |record| {
             const geometry = record.geometry;
-            if (self.worker_state.zones.intersects(warehouseEnvelope(self.layout.size_in_blocks, geometry))) return error.InvalidWarehouseTerrain;
+            if (claims.warehouseEnvelopeIntersectsQuarry(geometry)) return error.InvalidWarehouseTerrain;
             const inset = self.worker_state.generator.playableYInset();
             const ymin = @as(i64, geometry.origin[1]) + geometry.bounds.ymin - 1;
             const ymax = @as(i64, geometry.origin[1]) + geometry.bounds.ymax + 1;
@@ -10292,7 +10268,7 @@ pub const WorldDataService = struct {
     fn validateRestoredLogPiles(self: *WorldDataService, saved: *storage.Store) !void {
         const state = &self.worker_state;
         const world_size = self.layout.size_in_blocks;
-        const claims = state.cellClaims();
+        const claims = state.spaceQueries();
         var terrain: RestoreTerrain = .{ .service = self, .store = saved };
         defer terrain.deinit();
         var records = state.log_piles.records.valueIterator();
@@ -10415,7 +10391,7 @@ pub const WorldDataService = struct {
             const record = snapshot.record;
             if (record.registered()) {
                 const geometry = record.geometry;
-                if (!WorkbenchView.compatible(&context, geometry) or self.worker_state.workbenchHitsConstructionTarget(geometry) or
+                if (!WorkbenchView.compatible(&context, geometry) or self.worker_state.spaceQueries().workbenchHitsConstructionTarget(geometry) or
                     !try workbench.matches(self.layout, geometry, context.view())) return error.InvalidWorkbench;
             } else if (record.phase == .deferred and !WorkbenchView.deferred(&context, record.geometry)) {
                 return error.InvalidWorkbench;
@@ -10448,7 +10424,7 @@ pub const WorldDataService = struct {
             if (!state.gathererSlotsFit(0)) return error.GathererCapacity;
             return;
         }
-        const claims = state.cellClaims();
+        const claims = state.spaceQueries();
         var terrain: RestoreTerrain = .{ .service = self, .store = saved };
         defer terrain.deinit();
         var reader: format.Reader = .{ .bytes = simulation.gatherer_records };
@@ -10723,7 +10699,7 @@ pub const WorldDataService = struct {
         const saved = state.definitions.get(apply.definition_id) orelse return error.UnknownDefinition;
         if (saved.owner != apply.owner or !self.players.contains(apply.owner)) return error.WrongOwner;
         if (!blueprint_runtime.validFootprint(self.layout, apply.origin, saved.definition.size, apply.rotation)) return error.InvalidFootprint;
-        const bounds: extraction_zone.Bounds = .{ .min = apply.origin, .size = blueprint.rotatedSize(saved.definition.size, apply.rotation) };
+        const bounds = space_queries.constructionBounds(saved.definition.size, apply.origin, apply.rotation);
         if (self.worker_state.zones.intersects(bounds)) return error.Overlap;
         const limits = if (self.store) |store| store.limits.blueprints else blueprint_wire.Limits{};
         if (state.instances.count() >= limits.max_instances) return error.Capacity;
@@ -10899,7 +10875,7 @@ pub const WorldDataService = struct {
     }
 
     fn checkClaimedBlueprintTargets(self: *const WorldDataService, definition: blueprint.Definition, instance: blueprint_runtime.Instance) !void {
-        const claims = self.worker_state.cellClaims();
+        const claims = self.worker_state.spaceQueries();
         for (definition.cells, 0..) |material, index| {
             if (material == .none) continue;
             const cell = blueprint_runtime.worldCell(self.layout, instance.origin, definition.size, instance.rotation, blueprint.cellAtIndex(definition.size, index)) orelse return error.InvalidFootprint;
@@ -10953,7 +10929,7 @@ pub const WorldDataService = struct {
             if (sources > self.limits.manifest_entries) return error.JournalBackpressure;
         }
         const proposed = prepared.publication.instance;
-        if (self.worker_state.zones.intersects(.{ .min = proposed.origin, .size = blueprint.rotatedSize(task.definition.size, proposed.rotation) })) return error.Overlap;
+        if (self.worker_state.zones.intersects(space_queries.constructionBounds(task.definition.size, proposed.origin, proposed.rotation))) return error.Overlap;
         try self.checkClaimedBlueprintTargets(task.definition, proposed);
         try self.reserveBlueprintJournalWithTerrain(.{ .instance = .{ .id = proposed.id, .definition_id = proposed.definition_id, .owner = proposed.owner, .origin = proposed.origin, .rotation = proposed.rotation } }, additional_chunks, gatherer_slots);
         var native = try self.constructionWindow(0);
@@ -11459,7 +11435,7 @@ pub const WorldDataService = struct {
         }
         if (!self.requireBase(work.chunk_id)) return error.DependencyPending;
         const state = &self.worker_state;
-        const claims = state.cellClaims();
+        const claims = state.spaceQueries();
         const coords = self.layout.decodeChunkId(work.chunk_id);
         try state.ensureResident(self.allocator, coords);
         var context: ReadContext = .{ .state = state, .allocator = self.allocator };
@@ -11696,7 +11672,7 @@ pub const WorldDataService = struct {
     fn treeSoilBlocker(self: *const WorldDataService, read: *ReadContext, root: tree_shapes.WorldCell) !?tree_edits.Blocker {
         if (root[2] == 0) return .{ .cell = root, .reason = .invalid_soil };
         const floor: tree_shapes.WorldCell = .{ root[0], root[1], root[2] - 1 };
-        if (self.worker_state.cellClaims().treeClaim(floor)) |claim| return .{ .cell = floor, .reason = .{ .claimed = claim } };
+        if (self.worker_state.spaceQueries().treeClaim(floor)) |claim| return .{ .cell = floor, .reason = .{ .claimed = claim } };
         const material = try read.tryRead(floor) orelse return error.MissingData;
         return if (material.isEarth()) null else .{ .cell = floor, .reason = .invalid_soil };
     }
@@ -11718,7 +11694,7 @@ pub const WorldDataService = struct {
         outgoing: *const tree_felling.Removals,
         incoming: ?tree_shapes.Role,
     ) !?tree_edits.Blocker {
-        if (self.worker_state.cellClaims().treeClaim(cell)) |claim| return .{ .cell = cell, .reason = .{ .claimed = claim } };
+        if (self.worker_state.spaceQueries().treeClaim(cell)) |claim| return .{ .cell = cell, .reason = .{ .claimed = claim } };
         const before = try read.tryRead(cell) orelse return error.MissingData;
         if (before != .none and !outgoing.contains(cell)) return .{ .cell = cell, .reason = .{ .occupied = before } };
         const collision = @import("block_collision.zig");
@@ -12558,7 +12534,7 @@ pub const WorldDataService = struct {
         const layout = self.layout;
         const size = layout.size_in_blocks;
         const state = &self.worker_state;
-        const claims = state.cellClaims();
+        const claims = state.spaceQueries();
         const allocator = self.allocator;
         const live = state.liveAllocator(allocator);
         const additions = if (next) |record| record.descriptor.variant.geometry().cells else &.{};
@@ -12627,7 +12603,7 @@ pub const WorldDataService = struct {
     fn prepareTreeGrass(self: *WorldDataService, read: *ReadContext, plan: *TreeTerrainPlan, cell: tree_shapes.WorldCell, covered: bool) !void {
         const below: tree_shapes.WorldCell = .{ cell[0], cell[1], cell[2] - 1 };
         const state = &self.worker_state;
-        const claims = state.cellClaims();
+        const claims = state.spaceQueries();
         if (plan.writes.contains(below) or claims.isBlueprintMember(below)) return;
         if (!covered and claims.pendingCoverAbove(below)) return;
         if (state.zones.cellAt(below)) |owned| {
@@ -12768,7 +12744,7 @@ pub const WorldDataService = struct {
             const layout = service.layout;
             const state = &service.worker_state;
             if (!@import("block_coordinates.zig").isPlayableY(layout, cell[1], state.generator.playableYInset())) return .blocked;
-            if (state.cellClaims().treeClaim(cell) != null) return .blocked;
+            if (state.spaceQueries().treeClaim(cell) != null) return .blocked;
             const material = (try self.read.tryRead(cell)) orelse return error.MissingData;
             if (kind == .floor) return if (material.canSupportPallet()) .available else .blocked;
             if (material != .none and !self.removed.contains(cell)) return .blocked;
@@ -13050,7 +13026,7 @@ pub const WorldDataService = struct {
             try tree_felling.collectChunkRemovals(target, layout, coords, try read.chunkAt(coords), &removed);
             (try self.fellingChunk(&chunks, id)).retire_tree = true;
         }
-        const claims = state.cellClaims();
+        const claims = state.spaceQueries();
         for (removed.keys()) |cell| if (claims.treeClaim(cell) != null) return error.ConflictingClaim;
         var view: FellingView = .{ .service = self, .read = &read, .removed = &removed, .root = target.instance.root, .body_position = body_position };
         const pile = log_pile.planPlacement(layout.size_in_blocks, target.descriptor(), state.log_piles.next_id, .{ .context = &view, .check = FellingView.check }) catch |err| {
@@ -13232,7 +13208,7 @@ pub const WorldDataService = struct {
         const live = state.liveAllocator(self.allocator);
         var plan: workbench.Plan = .{ .record_limit = record_limit };
         errdefer plan.deinit(live);
-        var context: WorkbenchView = .{ .state = state, .reader = read, .removed = removed, .incoming_pile = pile };
+        var context: WorkbenchView = .{ .state = state, .reader = read, .removed = removed, .piles = .{ .incoming = pile } };
         var candidates: workbench.Candidates = .empty;
         defer candidates.deinit(self.allocator);
         for (removed.keys()) |cell| {
@@ -13483,7 +13459,7 @@ pub const WorldDataService = struct {
 
         var benches: workbench.Plan = .{ .record_limit = self.workbenchSaveRecordLimit(0, save_delta) };
         defer benches.deinit(live);
-        var view: WorkbenchView = .{ .state = state, .reader = &read, .withdrawn_pile = change.record };
+        var view: WorkbenchView = .{ .state = state, .reader = &read, .piles = .{ .withdrawn = change.record } };
         var candidates: workbench.Candidates = .empty;
         defer candidates.deinit(self.allocator);
         try workbench.addCandidates(&candidates, self.allocator, self.layout, withdrawal.vacated_slot, .none, view.view());
@@ -13492,7 +13468,7 @@ pub const WorldDataService = struct {
         if (withdrawal.released_support) |floor| {
             const material = try read.tryRead(floor) orelse return error.MissingData;
             try workbench.addCandidates(&candidates, self.allocator, self.layout, floor, material, view.view());
-            const claims = state.cellClaims();
+            const claims = state.spaceQueries();
             if (material == .dirt and !claims.isBlueprintMember(floor) and
                 claims.pendingTargetAt(withdrawal.vacated_slot) == null and
                 (try read.tryRead(withdrawal.vacated_slot) orelse return error.MissingData) == .none)
@@ -15046,7 +15022,7 @@ pub const WorldDataService = struct {
 
     fn transformZoneChunk(self: *WorldDataService, coords: ChunkCoords) !bool {
         const state = &self.worker_state;
-        const claims = state.cellClaims();
+        const claims = state.spaceQueries();
         const zone = state.zones.chunk(@bitCast(coords)) orelse return false;
         const events = zone.timed.events.items;
         if (events.len == 0 or events[0].due_tick > state.time.terrainTick()) return false;
@@ -15189,7 +15165,7 @@ const ReadContext = struct {
 
     fn mutationAllowed(raw: *anyopaque, block: [3]u32, replacement: rules.BlockType) ?rules.Failure {
         const self: *ReadContext = @ptrCast(@alignCast(raw));
-        const claims = self.state.cellClaims();
+        const claims = self.state.spaceQueries();
         const cell: rules.Cell = .{ block[0], block[1], block[2] };
         if (claims.pendingTargetAt(block)) |target| {
             const instance = self.state.blueprints.instances.get(target.instance_id).?;
@@ -15444,8 +15420,7 @@ const WorkbenchView = struct {
     write: ?mutation_guard.Write = null,
     removed: ?*const tree_felling.Removals = null,
     tree_writes: ?*const WorldDataService.TreeWrites = null,
-    incoming_pile: ?log_pile.Record = null,
-    withdrawn_pile: ?log_pile.Record = null,
+    piles: space_queries.PileOverlay = .{},
     completing_site: ?u64 = null,
 
     fn view(self: *WorkbenchView) workbench.View {
@@ -15471,32 +15446,12 @@ const WorkbenchView = struct {
 
     fn compatible(raw: *anyopaque, geometry: workbench.Geometry) bool {
         const self: *WorkbenchView = @ptrCast(@alignCast(raw));
-        const layout = self.state.layout;
-        const box = geometry.bounds(layout).?;
-        const inset = self.state.generator.playableYInset();
-        if (box.min[1] < inset or box.min[1] + box.size[1] > layout.size_in_blocks[1] - inset) return false;
-        if (self.state.zones.intersects(box)) return false;
-        if (self.incoming_pile) |pile| if (pile.intersectsClaims(layout.size_in_blocks, box)) return false;
-        var chunks = box.chunks(layout.size_in_blocks);
-        while (chunks.next()) |coord| {
-            for (self.state.log_piles.inChunk(coord)) |id| {
-                const pile = if (self.withdrawn_pile != null and self.withdrawn_pile.?.identity.lifetime == id)
-                    self.withdrawn_pile.?
-                else
-                    self.state.log_piles.get(id).?;
-                if (pile.intersectsClaims(layout.size_in_blocks, box)) return false;
-            }
-            for (self.state.warehouses.claims.chunkReferences(coord)) |reference| {
-                if (!workbench.warehouseCompatible(layout, geometry, reference.geometry)) return false;
-            }
-        }
-        return true;
+        return self.state.spaceQueries().workbenchCompatible(geometry, self.state.generator.playableYInset(), self.piles);
     }
 
     fn deferred(raw: *anyopaque, geometry: workbench.Geometry) bool {
         const self: *WorkbenchView = @ptrCast(@alignCast(raw));
-        const box = geometry.bounds(self.state.layout).?;
-        return self.state.workbenchInActiveSite(box, self.completing_site);
+        return self.state.spaceQueries().workbenchInActiveSite(geometry, self.completing_site);
     }
 };
 
@@ -15607,7 +15562,7 @@ const WorkerState = struct {
         return self.reserved_gatherers <= slots and additional <= slots - self.reserved_gatherers;
     }
 
-    inline fn cellClaims(self: *const WorkerState) CellClaims {
+    inline fn spaceQueries(self: *const WorkerState) space_queries.SpaceQueries {
         return .{
             .layout = self.layout,
             .zones = &self.zones,
@@ -15617,19 +15572,6 @@ const WorkerState = struct {
             .gatherers = &self.gatherers,
             .log_piles = &self.log_piles,
         };
-    }
-
-    fn gatherersIntersect(self: *const WorkerState, bounds: extraction_zone.Bounds) bool {
-        var basket_bounds = bounds;
-        if (bounds.min[2] + bounds.size[2] < self.layout.size_in_blocks[2]) basket_bounds.size[2] += 1;
-        var chunks = basket_bounds.chunks(self.layout.size_in_blocks);
-        const width = self.layout.size_in_blocks[0];
-        while (chunks.next()) |coords| for (self.gatherers.inChunk(coords)) |id| {
-            const basket = self.gatherers.get(id).?.position;
-            const floor: [3]u32 = .{ basket[0], basket[1], basket[2] - 1 };
-            if (bounds.contains(width, basket) or bounds.contains(width, floor)) return true;
-        };
-        return false;
     }
 
     fn resolveRestoredPosition(self: *WorkerState, allocator: std.mem.Allocator, feet: [3]f64, body: @import("terrain_collision.zig").Body) StandingSpaceError!standing_space.Position {
@@ -15954,7 +15896,7 @@ const WorkerState = struct {
             return self.rejectOperation(allocator, coords, .{ .status = .resource_exhausted }, include_reply);
         }
 
-        const claims = self.cellClaims();
+        const claims = self.spaceQueries();
         const target_grass = if (operation.action == .put and operation.action.put == .dirt and !claims.pendingCoverAbove(operation.block)) exposed: {
             if (operation.block[2] + 1 >= self.layout.size_in_blocks[2]) break :exposed true;
             var above = operation.block;
@@ -16246,7 +16188,7 @@ const WorkerState = struct {
         var context: WorkbenchView = .{ .state = self, .reader = &read, .completing_site = instance.id };
         const definition = self.blueprints.definitions.get(instance.definition_id).?.definition;
         const width = self.layout.size_in_blocks[0];
-        const site = constructionBounds(definition, instance);
+        const site = space_queries.constructionBounds(definition.size, instance.origin, instance.rotation);
         for (instance.box_chunks) |chunk| {
             var refs = self.workbenches.chunkReferences(chunk);
             while (refs.next()) |entry| {
@@ -16262,42 +16204,6 @@ const WorkerState = struct {
         }
         try plan.reconsider(&self.workbenches, live, allocator, self.layout, &candidates, context.view());
         return plan;
-    }
-
-    fn constructionBounds(definition: blueprint.Definition, instance: blueprint_runtime.Instance) extraction_zone.Bounds {
-        return .{ .min = instance.origin, .size = blueprint.rotatedSize(definition.size, instance.rotation) };
-    }
-
-    fn workbenchInActiveSite(self: *const WorkerState, bounds: extraction_zone.Bounds, completing_site: ?u64) bool {
-        var chunks = bounds.chunks(self.layout.size_in_blocks);
-        while (chunks.next()) |coords| {
-            for (self.blueprints.chunkInstances(self.layout.encodeChunkCoords(@bitCast(coords)))) |id| {
-                if (completing_site == id) continue;
-                const instance = self.blueprints.instances.get(id) orelse continue;
-                if (!instance.active) continue;
-                const definition = self.blueprints.definitions.get(instance.definition_id).?.definition;
-                if (bounds.intersects(self.layout.size_in_blocks[0], constructionBounds(definition, instance))) return true;
-            }
-        }
-        return false;
-    }
-
-    fn workbenchHitsConstructionTarget(self: *const WorkerState, geometry: workbench.Geometry) bool {
-        var cells = geometry.bounds(self.layout).?.cells(self.layout.size_in_blocks[0]);
-        while (cells.next()) |cell| if (self.blueprints.memberAt(cell) != null) return true;
-        return false;
-    }
-
-    fn warehouseFitsWorkbenches(self: *const WorkerState, warehouse: warehouse_layout.Geometry) bool {
-        const box = WorldDataService.warehouseEnvelope(self.layout.size_in_blocks, warehouse);
-        var chunks = box.chunks(self.layout.size_in_blocks);
-        while (chunks.next()) |coord| {
-            var refs = self.workbenches.chunkReferences(self.layout.encodeChunkCoords(@bitCast(coord)));
-            while (refs.next()) |entry| {
-                if (entry.record.registered() and !workbench.warehouseCompatible(self.layout, entry.record.geometry, warehouse)) return false;
-            }
-        }
-        return true;
     }
 
     fn applyRoadPlan(self: *WorkerState, plan: @import("roads.zig").Plan, context: @import("roads.zig").Context, service: ?*WorldDataService, covered_terrain: ?ChunkId) void {
@@ -16412,7 +16318,7 @@ const WorkerState = struct {
                     @as(u32, @intCast(check.coords[1])) * CHUNK_SIZE + local[1],
                     @as(u32, @intCast(check.coords[2])) * CHUNK_SIZE + local[2],
                 };
-                const claims = check.reads.state.cellClaims();
+                const claims = check.reads.state.spaceQueries();
                 return !claims.isBlueprintMember(block) and !claims.pendingCoverAbove(block);
             }
             fn exposed(raw: *anyopaque, local: [3]u5) ?bool {
@@ -27952,7 +27858,7 @@ test "cell claims report tree blockers in priority order across overlapping inde
     const floor: [3]u32 = .{ 32, 24, 63 };
     const root: [3]u32 = .{ 32, 24, 64 };
     const below_floor: [3]u32 = .{ 32, 24, 62 };
-    const claims = state.cellClaims();
+    const claims = state.spaceQueries();
     try std.testing.expectEqual(null, claims.treeClaim(floor));
 
     // Seed overlapping indexes directly to exercise diagnostic precedence.
@@ -28006,7 +27912,7 @@ test "cell claims retain transferred blueprint membership after pending cover cl
     const basket: [3]u32 = .{ 31, 24, 65 };
     try installFulfillmentTestSite(&state, a, target, .{ 3, 1, 1 }, &.{ .planks, .none, .planks });
 
-    const claims = state.cellClaims();
+    const claims = state.spaceQueries();
     try std.testing.expect(claims.pendingCoverAbove(below));
     try std.testing.expect(!claims.isBlueprintMember(.{ 32, 24, 64 }));
     try std.testing.expect(claims.blocksRestoredPileCell(target));
@@ -28022,6 +27928,56 @@ test "cell claims retain transferred blueprint membership after pending cover cl
     try std.testing.expect(claims.blocksRestoredPileCell(target));
     try std.testing.expect(!claims.pendingCoverAbove(below));
     try std.testing.expectEqual(@as(u64, 0), state.generated_chunk_count);
+}
+
+test "region claims protect a gatherer floor across a chunk boundary" {
+    const a = std.testing.allocator;
+    var fixture: BlueprintSaveFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const service = &fixture.service;
+    const state = &service.worker_state;
+    const width = state.layout.size_in_blocks[0];
+    state.zones = .init(state.layout.size_in_blocks);
+    const basket: [3]u32 = .{ 0, 24, 2 * CHUNK_SIZE };
+    const prepared = try state.gatherers.prepareRegistration(a, state.gathererClimate(), &.{basket});
+    _ = state.gatherers.commitRegistration(prepared, state.time, null);
+
+    const floor: extraction_zone.Bounds = .{ .min = .{ width - 1, basket[1], basket[2] - 1 }, .size = .{ 2, 1, 1 } };
+    try std.testing.expectError(error.ConflictingClaim, service.extractionZoneRegistrationAllowed(.{ .bounds = floor }));
+    var below = floor;
+    below.min[2] -= 1;
+    try service.extractionZoneRegistrationAllowed(.{ .bounds = below });
+}
+
+test "region claims respect proposed and withdrawn pile support during workbench checks" {
+    const a = std.testing.allocator;
+    var state: WorkerState = .{
+        .layout = &test_layout,
+        .generator = try WorldGenerator.prepare(.flat, a, &test_layout),
+        .zones = .init(test_layout.size_in_blocks),
+        .log_piles = .init(test_layout.size_in_blocks),
+    };
+    defer state.deinit(a);
+    const bench: workbench.Geometry = .{ .middle = .{ 32, 24, 2 * CHUNK_SIZE - 4 }, .front = .north };
+    const pile: log_pile.Record = .{ .identity = .{ .root = .{ 32, 24, 2 * CHUNK_SIZE }, .lifetime = 1 }, .root_height = 2, .stock = 2 };
+    var view: WorkbenchView = .{ .state = &state };
+    try std.testing.expect(WorkbenchView.compatible(&view, bench));
+    view.piles = .{ .incoming = pile };
+    try std.testing.expect(!WorkbenchView.compatible(&view, bench));
+
+    try state.log_piles.prepareInsert(a, pile);
+    _ = state.log_piles.commitInsert();
+    const first = try state.log_piles.prepareTake(pile.identity, .manual);
+    view.piles = .{ .withdrawn = first.record };
+    try std.testing.expect(!WorkbenchView.compatible(&view, bench));
+    state.log_piles.commitTake(a, first);
+
+    const last = try state.log_piles.prepareTake(pile.identity, .manual);
+    view.piles = .{ .withdrawn = last.record };
+    try std.testing.expect(WorkbenchView.compatible(&view, bench));
+    view.piles = .{};
+    try std.testing.expect(!WorkbenchView.compatible(&view, bench));
 }
 
 fn exerciseBlueprintResponsePreparation(allocator: std.mem.Allocator) !void {
