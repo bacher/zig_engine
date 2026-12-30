@@ -15,6 +15,8 @@ const cut_orders = @import("tree_cut_orders.zig");
 const FoodStock = @import("food.zig").WarehouseStock;
 const warehouse = @import("warehouse_state.zig");
 const format = @import("persistence/format.zig");
+const saved_cuts = @import("persistence/tree_cut_orders.zig");
+const saved_growth = @import("persistence/tree_growth.zig");
 const Store = @import("persistence/storage.zig").Store;
 
 const allocator = std.testing.allocator;
@@ -55,7 +57,7 @@ const Lifecycle = struct {
     const Observer = Testing.RegionalObserver;
     const ObserverConnection = struct { client: *wds.Client, observer: *Observer };
     const Phase = enum { paid, blocked, settled };
-    const Timings = struct { cut_save: i96, elapsed: i96 };
+    const Timings = struct { capture: i96, cut_save: i96, elapsed: i96 };
 
     const Progress = struct {
         paid: usize,
@@ -197,6 +199,51 @@ const Lifecycle = struct {
         return error.ForestObserverTimeout;
     }
 
+    fn waitForCapture(service: *Service, intent: u64) !wds.persistence.Status {
+        const end = now() + timeout;
+        while (now() < end) {
+            const status = service.persistenceStatus();
+            if (status.intent_id == intent) {
+                if (status.phase == .failed) {
+                    std.debug.print("forest_lifecycle save failed: {s}\n", .{status.error_name orelse "unknown error"});
+                    return error.ForestSaveFailed;
+                }
+                // The worker assigns a sequence only after freezing the snapshot.
+                if (status.target_sequence != 0) return status;
+            }
+            try pollDelay();
+        }
+        return error.ForestCaptureTimeout;
+    }
+
+    fn verifySavedState(self: *const Lifecycle, f: *const Fixture, sequence: u64) !void {
+        try std.testing.expectEqual(sequence, f.store.sequence);
+        try std.testing.expectEqual(cut_start, try format.decodeGlobal(f.store.global));
+        const snapshot = try format.globalSimulation(f.store.global);
+        try std.testing.expectEqual(1, snapshot.piles.next_id);
+        try std.testing.expectEqual(0, snapshot.piles.records.len);
+        try std.testing.expectEqual(1, snapshot.cuts.order_count);
+        const size = f.layout.size_in_blocks;
+        var cuts = try saved_cuts.restore(allocator, snapshot.cuts, size, f.store.limits.zones.zone_budgets, cut_start, snapshot.growth.next_id);
+        defer cuts.deinit(allocator);
+        const order = cuts.get(self.order) orelse return error.ForestSavedOrderMissing;
+        try std.testing.expectEqual(tree_count, order.active);
+        try std.testing.expectEqual(0, order.pending);
+        var paid = order.activeCuts();
+        while (paid.next()) |cut|
+            try std.testing.expectEqual(cut_orders.Timing{ .start = cut_start, .deadline = cut_due }, cut.timing);
+        var growth = try saved_growth.restore(allocator, snapshot.growth, size, cut_start);
+        defer growth.deinit(allocator);
+        try std.testing.expectEqual(plant_count, growth.count());
+        for (self.blocked_plants) |blocked| {
+            const record = growth.get(blocked.instance.lifetime) orelse return error.ForestSavedPlantMissing;
+            try std.testing.expectEqual(blocked.instance, record.instance);
+            try std.testing.expectEqual(.sapling, record.stage);
+            try std.testing.expectEqual(cut_due, record.due);
+            try std.testing.expectEqual(false, record.waiting);
+        }
+    }
+
     fn run(observed: bool, round: usize) !Timings {
         const f = try Fixture.init(simulation_options);
         defer f.deinit();
@@ -219,13 +266,16 @@ const Lifecycle = struct {
 
         const start = now();
         const intent = service.requestSave(false);
+        const capture = try waitForCapture(service, intent);
+        const capture_elapsed = now() - start;
+        try std.testing.expectEqual(cut_start, capture.time);
         try service.advanceTo(cut_due);
         const blocked = try lifecycle.wait(service, .blocked, connection);
         const save = try f.waitSave(intent);
         const cut_save = now() - start;
         try std.testing.expectEqual(.complete, save.phase);
         try std.testing.expect(save.source_bytes > 0);
-        try std.testing.expect(save.durable_sequence > 0);
+        try std.testing.expectEqual(capture.target_sequence, save.durable_sequence);
         try std.testing.expectEqual(0, blocked.paid);
         try std.testing.expectEqual(0, blocked.handovers);
         try std.testing.expectEqual(plant_count, blocked.parked);
@@ -241,18 +291,20 @@ const Lifecycle = struct {
         try std.testing.expectEqual(tree_count, settled.departures);
         try std.testing.expectEqual(blocked.attempts + plant_count, settled.attempts);
         try expectBatch(settled.peak_batch);
+        try lifecycle.verifySavedState(f, capture.target_sequence);
         if (connection) |conn| {
             try waitForObserver(conn, lifecycle.order, false);
             try std.testing.expect(observer.row_packages > baseline_rows);
         }
 
-        std.debug.print("forest_lifecycle observer={any} round={d} cuts={d} departures={d} handovers={d} log_stock={d} blocked_attempts={d} wake_attempts={d} young={d} changed_cells={d} max_cut_commit_batch={d} save_source_bytes={d} regional_row_updates={d} cut_save_ms={d:.3} elapsed_ms={d:.3}\n", .{
-            observed,              round,             settled.cuts,       settled.departures,
-            settled.handovers,     settled.log_stock, blocked.attempts,   settled.attempts - blocked.attempts,
-            settled.young,         plant_count,       settled.peak_batch, save.source_bytes,
-            observer.row_packages, ms(cut_save),      ms(elapsed),
+        std.debug.print("forest_lifecycle observer={any} round={d} cuts={d} departures={d} handovers={d} log_stock={d} blocked_attempts={d} wake_attempts={d} young={d} changed_cells={d} max_cut_commit_batch={d} capture_world_ms={d} save_source_bytes={d} regional_row_updates={d} capture_ms={d:.3} cut_save_ms={d:.3} elapsed_ms={d:.3}\n", .{
+            observed,          round,                 settled.cuts,        settled.departures,
+            settled.handovers, settled.log_stock,     blocked.attempts,    settled.attempts - blocked.attempts,
+            settled.young,     plant_count,           settled.peak_batch,  capture.time.milliseconds,
+            save.source_bytes, observer.row_packages, ms(capture_elapsed), ms(cut_save),
+            ms(elapsed),
         });
-        return .{ .cut_save = cut_save, .elapsed = elapsed };
+        return .{ .capture = capture_elapsed, .cut_save = cut_save, .elapsed = elapsed };
     }
 };
 
@@ -498,8 +550,8 @@ test "forest authority workload benchmark" {
     defer allocator.free(lifecycle);
     for ([_]bool{ false, true }) |observed| {
         for (lifecycle, 1..) |*timing, round| timing.* = try Lifecycle.run(observed, round);
-        std.debug.print("forest_lifecycle_summary observer={any} rounds={d} cut_save_median_ms={d:.3} elapsed_median_ms={d:.3}\n", .{
-            observed, rounds, median("cut_save", lifecycle), median("elapsed", lifecycle),
+        std.debug.print("forest_lifecycle_summary observer={any} rounds={d} capture_median_ms={d:.3} cut_save_median_ms={d:.3} elapsed_median_ms={d:.3}\n", .{
+            observed, rounds, median("capture", lifecycle), median("cut_save", lifecycle), median("elapsed", lifecycle),
         });
     }
 

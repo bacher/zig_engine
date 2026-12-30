@@ -101,6 +101,9 @@ saplings with one removable adult-mask blocker each, and provided 24 warehouse s
 for logs. The observer subscribed to four surface regions and drained regional
 updates. Each run requested a normal save immediately before advancing to the shared
 cut and growth deadline, then cleared the eight blockers and advanced 20 world seconds.
+The [reproducible benchmark](tree-workload.md#cuts-growth-delivery-and-observation)
+waits until the authority captures the 570-second snapshot before advancing
+to the deadline.
 
 | Mode | Cuts | Departures and handovers | Cut, dispatch and save median wall time | End-to-end median wall time |
 | --- | ---: | ---: | ---: | ---: |

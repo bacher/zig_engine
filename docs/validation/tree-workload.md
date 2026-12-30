@@ -17,8 +17,12 @@ opt-in.
 `forest_lifecycle` runs on a flat 4×4×4-chunk world. It funds 24 compact adult
 cuts, plants eight saplings and places one stone blocker in each adult mask.
 One case has a regional client subscribed to four surface regions that drains
-and applies updates. Both cases request a regular save just before advancing
-the controlled clock from 570 to 600 seconds.
+and applies updates. Both cases request a regular save at 570 world seconds
+and wait for the authority to publish its capture sequence before advancing
+the clock to 600 seconds. The saved clock must be 570 seconds, with 24 paid
+cuts due at 600 seconds, eight saplings that have yet to attempt growth, and
+zero log piles. The writer and deadline work can run concurrently after
+capture. Their completion order can vary.
 
 Both cases must commit 24 cuts and dispatch 24 log trips, complete the save
 with modified chunks, and park all eight saplings on their stone blockers.
@@ -29,10 +33,13 @@ peak cut batch against the service's completion budget. The observer must see
 the initial order and 24 accepted lumberjack jobs and eventually see them
 retire. The regional row-update count can vary with publication and polling.
 
-`cut_save_ms` runs from the save request through cut, dispatch, growth parking
-and save completion. `elapsed_ms` also includes blocker removal, growth
-retries and delivery. The final observer verification happens after sampling
-the end-to-end time.
+`capture_ms` runs from the save request to observation of the authority's
+capture sequence. `cut_save_ms` runs from that request through cut, dispatch,
+growth parking and save completion. `elapsed_ms` also includes blocker
+removal, growth retries and delivery. Saved-state validation and the final
+observer verification happen after sampling the end-to-end time. The
+historical probe requested the save and advanced the clock back to back, so
+its timing samples could include a snapshot at either world time.
 
 ## Cutting orders and shared food
 
