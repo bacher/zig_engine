@@ -41,10 +41,15 @@ test "placed terrain survives the save cut" {
 
 `save` waits for a successful ordinary save. Use `waitSave` with the returned
 intent ID to inspect failures or exercise final-save fencing. `reopen` shuts down
-the authority, recovers the disk store and starts a fresh service with default
-service limits. Use `reopenWithLimits` for other limits. Create new clients after
-reopen. Use `stop` and `start` to install I/O faults on the open store between
-worker lifetimes. The same deferred cleanup covers each lifecycle state.
+the authority, recovers the disk store and starts a fresh service with the
+fixture's original scheduling and food options and default service limits. Use
+`reopenWithLimits` for other limits. Create new clients after reopen.
+
+Use `stop` and `start` to install I/O faults on the open store between worker
+lifetimes. `startUsing` selects a specific constructor for that start only. If
+the fixture was initialized with defaults, the next `reopen` returns to manual
+scheduling and the unlimited logistics food balance. The same deferred cleanup
+covers each lifecycle state.
 
 [Worker helpers](../src/voxel_app/testing/worker.zig) run setup or assertions at
 the authority's normal turn boundary. Call `run(service, context, callback)`
